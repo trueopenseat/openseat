@@ -1,0 +1,242 @@
+//! The project file, `openseat.toml`, schema 1.
+
+use crate::error::{Error, ErrorCode, Result};
+use crate::id::SpaceName;
+use crate::settings::{
+    CapacitySettings, LaunchSettings, ResourceSettings, RetentionSettings, SessionSettings,
+    SpaceSettings,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// The name of the project file at the root of a bundle.
+pub const FILE_NAME: &str = "openseat.toml";
+
+/// The schema version this release reads and writes.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// The largest project file accepted, in bytes.
+pub const MAX_SIZE: usize = 64 * 1024;
+
+/// Who may open a space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Visibility {
+    Private,
+    AllUsers,
+    Public,
+}
+
+/// The `[space]` table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceTable {
+    pub name: SpaceName,
+    /// The content type. Always explicit; never guessed at deploy time.
+    #[serde(rename = "type")]
+    pub content_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// The `[access]` table, applied only when the space is created.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessTable {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<Visibility>,
+}
+
+/// A value of a type setting in `[runtime]`. The content type declares which
+/// settings exist; they are texts.
+pub type RuntimeTable = BTreeMap<String, String>;
+
+/// A parsed project file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectFile {
+    pub schema_version: u32,
+    pub space: SpaceTable,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtime: RuntimeTable,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub capacity: CapacitySettings,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub session: SessionSettings,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub launch: LaunchSettings,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub resources: ResourceSettings,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub retention: RetentionSettings,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub access: AccessTable,
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+impl ProjectFile {
+    /// Reads a project file. An unknown key is an error, so that a misspelt
+    /// setting is not silently ignored.
+    pub fn parse(text: &str) -> Result<ProjectFile> {
+        let bad = |message: String| Error::new(ErrorCode::PlanInvalidProjectFile, message);
+        if text.len() > MAX_SIZE {
+            return Err(bad(format!(
+                "{FILE_NAME} is larger than {} KiB",
+                MAX_SIZE / 1024
+            )));
+        }
+        // The version is read first, so that a file of a later schema gets a
+        // message about its version and not about a key this release lacks.
+        let table: toml::Table = text
+            .parse()
+            .map_err(|e| bad(format!("{FILE_NAME} is not valid TOML: {e}")))?;
+        match table
+            .get("schema_version")
+            .and_then(toml::Value::as_integer)
+        {
+            Some(v) if v == i64::from(SCHEMA_VERSION) => {}
+            Some(v) => {
+                return Err(bad(format!(
+                    "{FILE_NAME} has schema_version = {v}; this server reads schema_version = {SCHEMA_VERSION}"
+                )));
+            }
+            None => {
+                return Err(bad(format!(
+                    "{FILE_NAME} must begin with `schema_version = {SCHEMA_VERSION}`"
+                )));
+            }
+        }
+        let file: ProjectFile = table
+            .try_into()
+            .map_err(|e| bad(format!("{FILE_NAME} is not valid: {e}")))?;
+        if file.space.content_type.is_empty() {
+            return Err(bad(format!("{FILE_NAME}: `[space] type` is empty")));
+        }
+        Ok(file)
+    }
+
+    /// Writes the file as `openseat init` does.
+    pub fn to_toml(&self) -> String {
+        toml::to_string(self).expect("a project file serialises to TOML")
+    }
+
+    /// The space settings the file sets.
+    pub fn settings(&self) -> SpaceSettings {
+        SpaceSettings {
+            capacity: self.capacity.clone(),
+            session: self.session.clone(),
+            launch: self.launch.clone(),
+            resources: self.resources.clone(),
+            retention: self.retention.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{Identity, Network};
+    use crate::units::{ByteSize, Duration};
+
+    const EXAMPLE: &str = r#"
+schema_version = 1
+
+[space]
+name = "sales-dashboard"
+type = "shiny-r"
+title = "Sales dashboard"
+
+[runtime]
+r = "4.5"
+entrypoint = "app.R"
+
+[capacity]
+min_instances = 0
+max_instances = 5
+slots_per_instance = 10
+spare_slots = 2
+idle_timeout = "10m"
+startup_timeout = "2m"
+
+[session]
+session_idle_timeout = "15m"
+identity = "header"
+
+[launch]
+env = { SHINY_LOG_LEVEL = "INFO" }
+
+[resources]
+cpu = 2.0
+memory = "4GiB"
+network = "deny"
+
+[access]
+visibility = "all_users"
+"#;
+
+    #[test]
+    fn the_example_of_the_specification_parses() {
+        let p = ProjectFile::parse(EXAMPLE).unwrap();
+        assert_eq!(p.space.name.as_str(), "sales-dashboard");
+        assert_eq!(p.space.content_type, "shiny-r");
+        assert_eq!(p.runtime["entrypoint"], "app.R");
+        assert_eq!(p.capacity.max_instances, Some(5));
+        assert_eq!(p.capacity.idle_timeout, Some(Duration::from_mins(10)));
+        assert_eq!(p.session.identity, Some(Identity::Header));
+        assert_eq!(p.launch.env["SHINY_LOG_LEVEL"], "INFO");
+        assert_eq!(p.resources.cpu, Some(2.0));
+        assert_eq!(p.resources.memory, Some(ByteSize::from_gib(4)));
+        assert_eq!(p.resources.network, Some(Network::Deny));
+        assert_eq!(p.access.visibility, Some(Visibility::AllUsers));
+        assert_eq!(p.settings().capacity.spare_slots, Some(2));
+    }
+
+    #[test]
+    fn a_written_file_reads_back_the_same() {
+        let p = ProjectFile::parse(EXAMPLE).unwrap();
+        assert_eq!(ProjectFile::parse(&p.to_toml()).unwrap(), p);
+    }
+
+    #[test]
+    fn the_smallest_file_is_accepted() {
+        let p =
+            ProjectFile::parse("schema_version = 1\n[space]\nname = \"api\"\ntype = \"fastapi\"\n")
+                .unwrap();
+        assert_eq!(p.settings(), SpaceSettings::default());
+        assert!(!p.to_toml().contains("[capacity]"));
+    }
+
+    fn refused(text: &str) -> String {
+        let e = ProjectFile::parse(text).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
+        e.message
+    }
+
+    #[test]
+    fn invalid_files_are_refused_with_a_reason() {
+        let head = "schema_version = 1\n[space]\nname = \"a\"\ntype = \"fastapi\"\n";
+        assert!(refused("not toml [").contains("not valid TOML"));
+        assert!(refused("[space]\nname = \"a\"\ntype = \"x\"\n").contains("must begin"));
+        assert!(refused(&head.replace("= 1", "= 2")).contains("schema_version = 2"));
+        assert!(refused("schema_version = 1\n").contains("space"));
+        assert!(refused(&head.replace("\"a\"", "\"Not A Label\"")).contains("space name"));
+        assert!(refused(&head.replace("\"fastapi\"", "\"\"")).contains("type"));
+        assert!(refused(&format!("{head}[capacity]\nmax_instance = 3\n")).contains("max_instance"));
+        assert!(
+            refused(&format!("{head}[capacity]\nidle_timeout = 600\n")).contains("idle_timeout")
+        );
+        assert!(
+            refused(&format!("{head}[capacity]\nidle_timeout = \"10 min\"\n")).contains("duration")
+        );
+        assert!(refused(&format!("{head}[resources]\nmemory = \"4GB\"\n")).contains("size"));
+        assert!(
+            refused(&format!("{head}[access]\nvisibility = \"everyone\"\n")).contains("everyone")
+        );
+        assert!(refused(&format!("{head}[surprise]\nx = 1\n")).contains("surprise"));
+        assert!(refused(&format!("{head}[runtime]\npython = 3.13\n")).contains("python"));
+        assert!(refused(&format!("{head}# {}\n", "x".repeat(MAX_SIZE))).contains("larger"));
+    }
+}

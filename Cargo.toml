@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/openseat-types", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/trueopenseat/openseat"
+authors = ["trueseat"]
+publish = false
+
+[workspace.dependencies]
+openseat-types = { path = "crates/openseat-types" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.9"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

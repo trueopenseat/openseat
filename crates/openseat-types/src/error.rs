@@ -1,0 +1,227 @@
+//! Error codes. Every code is a stable string of the form `<area>.<reason>`.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Who has to act for the error to go away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fault {
+    /// The request was wrong in itself.
+    Caller,
+    /// The bundle, or the application in it.
+    Bundle,
+    /// The server's configuration or its host.
+    Operator,
+    /// The Hub itself.
+    Hub,
+}
+
+macro_rules! codes {
+    ($( $variant:ident => $text:literal, $http:expr, $fault:ident; )*) => {
+        /// A stable error and reason code.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum ErrorCode {
+            $( #[serde(rename = $text)] $variant, )*
+        }
+
+        impl ErrorCode {
+            /// Every code, in the order of the specification's table.
+            pub const ALL: &'static [ErrorCode] = &[ $( ErrorCode::$variant, )* ];
+
+            /// The code as it appears in responses, events and logs.
+            pub const fn as_str(self) -> &'static str {
+                match self { $( ErrorCode::$variant => $text, )* }
+            }
+
+            /// The HTTP status, for codes that are themselves a response.
+            /// `None` for codes that appear only as the error of a
+            /// deployment or change, or as an event's reason.
+            pub const fn http_status(self) -> Option<u16> {
+                match self { $( ErrorCode::$variant => $http, )* }
+            }
+
+            /// Who has to act.
+            pub const fn fault(self) -> Fault {
+                match self { $( ErrorCode::$variant => Fault::$fault, )* }
+            }
+        }
+
+        impl std::str::FromStr for ErrorCode {
+            type Err = UnknownCode;
+            fn from_str(s: &str) -> std::result::Result<Self, UnknownCode> {
+                match s {
+                    $( $text => Ok(ErrorCode::$variant), )*
+                    _ => Err(UnknownCode),
+                }
+            }
+        }
+    };
+}
+
+codes! {
+    AuthInvalidCredentials => "auth.invalid_credentials", Some(401), Caller;
+    AuthTokenExpired => "auth.token_expired", Some(401), Caller;
+    AuthThrottled => "auth.throttled", Some(429), Caller;
+    AuthPasswordChangeRequired => "auth.password_change_required", Some(403), Caller;
+    AuthForbidden => "auth.forbidden", Some(403), Caller;
+    AuthOriginRefused => "auth.origin_refused", Some(403), Caller;
+    RequestInvalid => "request.invalid", Some(400), Caller;
+    SettingsInvalid => "settings.invalid", Some(400), Caller;
+    SettingsReservedName => "settings.reserved_name", Some(400), Caller;
+    RequestNotFound => "request.not_found", Some(404), Caller;
+    ConflictRevision => "conflict.revision", Some(409), Caller;
+    ConflictNameTaken => "conflict.name_taken", Some(409), Caller;
+    DeployInProgress => "deploy.in_progress", Some(409), Caller;
+    DeployTypeMismatch => "deploy.type_mismatch", Some(409), Caller;
+    DeployBundleRejected => "deploy.bundle_rejected", Some(400), Bundle;
+    DeployInterrupted => "deploy.interrupted", None, Hub;
+    DeployCancelled => "deploy.cancelled", None, Caller;
+    PlanUnknownType => "plan.unknown_type", None, Bundle;
+    PlanInvalidProjectFile => "plan.invalid_project_file", None, Bundle;
+    PlanLockfileMissing => "plan.lockfile_missing", None, Bundle;
+    PlanMissingPackage => "plan.missing_package", None, Bundle;
+    PlanLimitExceeded => "plan.limit_exceeded", None, Operator;
+    PlanScriptLimit => "plan.script_limit", None, Hub;
+    PlanScriptError => "plan.script_error", None, Hub;
+    RestorePackageBuildFailed => "restore.package_build_failed", None, Bundle;
+    RestoreUnsupportedSource => "restore.unsupported_source", None, Bundle;
+    RestoreInterpreterUnavailable => "restore.interpreter_unavailable", None, Operator;
+    RestoreRepositoryDenied => "restore.repository_denied", None, Operator;
+    RestoreRepositoryUnreachable => "restore.repository_unreachable", None, Operator;
+    RestoreTimeout => "restore.timeout", None, Operator;
+    InstanceReadinessTimeout => "instance.readiness_timeout", None, Bundle;
+    InstanceExitedAtStart => "instance.exited_at_start", None, Bundle;
+    InstanceOomKilled => "instance.oom_killed", None, Bundle;
+    InstanceStopped => "instance.stopped", None, Hub;
+    InstanceLost => "instance.lost", None, Hub;
+    SettingsNewSpecNotReady => "settings.new_spec_not_ready", None, Bundle;
+    SpaceNotDeployed => "space.not_deployed", Some(404), Caller;
+    SpaceAtCapacity => "space.at_capacity", Some(503), Operator;
+    NodeAtCapacity => "node.at_capacity", Some(503), Operator;
+    SpaceCrashLoop => "space.crash_loop", Some(503), Bundle;
+    IsolationProtectionMissing => "isolation.protection_missing", Some(503), Operator;
+    StorageNoSpace => "storage.no_space", Some(503), Operator;
+    StorageDatabaseUnavailable => "storage.database_unavailable", Some(503), Operator;
+}
+
+/// A text that is not one of the known codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnknownCode;
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Why a bundle was rejected: the `detail` of `deploy.bundle_rejected`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BundleRejection {
+    PathTraversal,
+    OutsideLink,
+    DeviceFile,
+    TooLarge,
+    TooManyFiles,
+}
+
+/// An error as the API returns it and the CLI prints it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Error {
+    pub code: ErrorCode,
+    pub fault: Fault,
+    /// One sentence for a person.
+    pub message: String,
+    /// Structured detail whose shape depends on the code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<serde_json::Value>,
+}
+
+impl Error {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            fault: code.fault(),
+            message: message.into(),
+            detail: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_detail(mut self, detail: impl Serialize) -> Self {
+        self.detail = serde_json::to_value(detail).ok();
+        self
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn codes_are_unique_and_well_formed() {
+        let mut seen = HashSet::new();
+        for code in ErrorCode::ALL {
+            let text = code.as_str();
+            assert!(seen.insert(text), "{text} appears twice");
+            let (area, reason) = text.split_once('.').expect("area.reason");
+            for part in [area, reason] {
+                assert!(!part.is_empty());
+                assert!(
+                    part.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                    "{text}"
+                );
+            }
+        }
+        assert_eq!(seen.len(), 43);
+    }
+
+    #[test]
+    fn codes_round_trip_as_text_and_json() {
+        for code in ErrorCode::ALL {
+            assert_eq!(code.as_str().parse::<ErrorCode>(), Ok(*code));
+            let json = serde_json::to_string(code).unwrap();
+            assert_eq!(json, format!("\"{code}\""));
+            assert_eq!(serde_json::from_str::<ErrorCode>(&json).unwrap(), *code);
+        }
+        assert_eq!("no.such_code".parse::<ErrorCode>(), Err(UnknownCode));
+    }
+
+    #[test]
+    fn status_and_fault_follow_the_table() {
+        use ErrorCode::*;
+        assert_eq!(AuthThrottled.http_status(), Some(429));
+        assert_eq!(DeployBundleRejected.http_status(), Some(400));
+        assert_eq!(DeployBundleRejected.fault(), Fault::Bundle);
+        assert_eq!(DeployInterrupted.http_status(), None);
+        assert_eq!(PlanLimitExceeded.fault(), Fault::Operator);
+        assert_eq!(SpaceCrashLoop.fault(), Fault::Bundle);
+        assert_eq!(SpaceNotDeployed.http_status(), Some(404));
+    }
+
+    #[test]
+    fn an_error_serialises_with_its_fault() {
+        let e = Error::new(
+            ErrorCode::DeployBundleRejected,
+            "the archive has a device file",
+        )
+        .with_detail(BundleRejection::DeviceFile);
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!(v["code"], "deploy.bundle_rejected");
+        assert_eq!(v["fault"], "bundle");
+        assert_eq!(v["detail"], "device_file");
+        assert_eq!(serde_json::from_value::<Error>(v).unwrap(), e);
+    }
+}
