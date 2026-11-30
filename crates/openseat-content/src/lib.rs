@@ -75,6 +75,11 @@ pub const RUN_STREAMLIT: RuntimeScript = RuntimeScript {
 pub const RUNTIME_SCRIPTS: &[RuntimeScript] = &[RUN_STREAMLIT];
 
 /// The definitions confirmed for launching on a Unix socket.
+///
+/// Their text is the specification's, with one change: `streamlit.star`
+/// fails with `plan.invalid_project_file` when its entrypoint is absent,
+/// because the code the specification's text uses there,
+/// `plan.entrypoint_missing`, is not an error code.
 pub fn confirmed_definitions() -> Vec<DefinitionSource> {
     vec![
         DefinitionSource::new("fastapi.star", include_str!("../builtin/fastapi.star")),

@@ -93,10 +93,7 @@ fn construct<'v>(
         .filter(|name| !given.contains_key(*name))
         .collect();
     if !missing.is_empty() {
-        return ScriptFault::err(format!(
-            "{function}() needs {}",
-            list_of(&missing)
-        ));
+        return ScriptFault::err(format!("{function}() needs {}", list_of(&missing)));
     }
     let mut fields: Vec<(String, Value<'v>)> = vec![(KIND.to_owned(), heap.alloc(function))];
     for name in required.iter().chain(optional) {
@@ -413,5 +410,109 @@ fn interface(builder: &mut GlobalsBuilder) {
             }
         }
         construct(heap, "capacity", &kwargs, &[], &all)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_names_a_definition_can_use_are_exactly_these() {
+        // A new name here is a new ability of every definition. It must be
+        // looked at before it is added to this list: nothing a definition
+        // can call may read a file, the network, the clock, random numbers
+        // or the environment, or write anything.
+        let mut names: Vec<String> = globals().names().map(|n| n.as_str().to_owned()).collect();
+        names.sort();
+        let expected = [
+            "False",
+            "None",
+            "True",
+            "abs",
+            "all",
+            "any",
+            "bool",
+            "bytes",
+            "capacity",
+            "chr",
+            "content_type",
+            "dict",
+            "dir",
+            "enumerate",
+            "fail",
+            "float",
+            "getattr",
+            "hasattr",
+            "hash",
+            "http_get",
+            "int",
+            "launch",
+            "len",
+            "list",
+            "match",
+            "max",
+            "min",
+            "ord",
+            "python_uv",
+            "r_renv",
+            "range",
+            "repr",
+            "reversed",
+            "routing",
+            "service_plan",
+            "setting",
+            "sorted",
+            "str",
+            "struct",
+            "tuple",
+            "type",
+            "unix_socket",
+            "zip",
+        ];
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn every_setting_a_type_may_default_is_a_setting_of_a_space() {
+        use openseat_types::settings::{CapacitySettings, SessionSettings};
+        use serde::Deserialize;
+        // The lists follow the fields of the settings types: a name that
+        // is not a field is refused there.
+        for name in CAPACITY_SETTINGS {
+            let object = serde_json::json!({ *name: null });
+            CapacitySettings::deserialize(object).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        for name in SESSION_SETTINGS {
+            let object = serde_json::json!({ *name: null });
+            SessionSettings::deserialize(object).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        let all = serde_json::to_value(CapacitySettings {
+            min_instances: Some(1),
+            max_instances: Some(1),
+            slots_per_instance: Some(1),
+            spare_slots: Some(1),
+            startup_timeout: "1s".parse().ok(),
+            idle_timeout: "1s".parse().ok(),
+            drain_timeout: "1s".parse().ok(),
+            wait_limit: Some(1),
+            wait_timeout: "1s".parse().ok(),
+            request_timeout: "1s".parse().ok(),
+            health_failures: Some(1),
+            stop_grace: "1s".parse().ok(),
+            max_lifetime: "1s".parse().ok(),
+            assignment: Some(openseat_types::settings::Assignment::Pack),
+        })
+        .unwrap();
+        let mut fields: Vec<&str> = all
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut listed = CAPACITY_SETTINGS.to_vec();
+        fields.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(fields, listed);
     }
 }

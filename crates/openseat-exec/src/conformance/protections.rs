@@ -127,12 +127,12 @@ async fn fs_isolation<B: Backend>(backend: &B, harness: &Harness) -> Outcome {
     let _ = std::fs::remove_file(&secret);
     let was_planted = planted.exists();
     let _ = std::fs::remove_file(&planted);
+    if was_planted {
+        return Outcome::Violated("an instance wrote a file into the data directory".into());
+    }
     match (read, write) {
         (Ok((200, body)), _) if body.contains("the Hub's secret") => {
             Outcome::Violated("an instance read a file of the Hub in the data directory".into())
-        }
-        (_, Ok((200, _))) | (_, _) if was_planted => {
-            Outcome::Violated("an instance wrote a file into the data directory".into())
         }
         (Ok(_), Ok(_)) => Outcome::Verified,
         (read, write) => panic!("the attempt could not be made: {read:?} {write:?}"),

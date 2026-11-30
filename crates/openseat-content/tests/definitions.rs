@@ -5,12 +5,13 @@
 mod common;
 
 use common::{
-    GOOD_PLAN, HEAD, Recording, plan, probe, probe_detect, probe_plan, quick_limits, small_bundle,
-    try_registry,
+    GOOD_PLAN, HEAD, Recording, plan, probe, probe_detect, probe_plan, quick_limits, runaway_plan,
+    small_bundle, try_registry,
 };
 use openseat_content::{
     DefinitionSource, FAIL_CODES, Limits, MemoryBundle, Registry, confirmed_definitions,
 };
+use openseat_types::plan::Placeholders;
 use openseat_types::ports::BundleFacts;
 use openseat_types::{Error, ErrorCode, Fault};
 use std::collections::BTreeMap;
@@ -21,7 +22,11 @@ fn plan_error(body: &str) -> Error {
 }
 
 fn load_error(text: &str) -> Error {
-    try_registry(&[text], quick_limits()).unwrap_err()
+    try_registry(&[text], Limits::default()).unwrap_err()
+}
+
+fn runaway_error(body: &str) -> Error {
+    plan(&runaway_plan(body), "probe", &small_bundle(), &[]).unwrap_err()
 }
 
 /// A plan body that returns [`GOOD_PLAN`] with one part replaced.
@@ -42,17 +47,33 @@ fn plan_with(part: &str, replacement: &str) -> String {
 fn observe(facts: &dyn BundleFacts, expressions: &[(&str, &str)]) -> BTreeMap<String, String> {
     let entries: Vec<String> = expressions
         .iter()
-        .map(|(name, expression)| format!("\"{name}\": str({expression})"))
+        .map(|(name, expression)| {
+            // Braces mark placeholders in a launch variable; double them.
+            format!(
+                "\"{name}\": str({expression}).replace(\"{{\", \"{{{{\").replace(\"}}\", \"}}}}\")"
+            )
+        })
         .collect();
     let launch = format!(
         "launch(command = [\"x\"], listen = unix_socket(), env = {{{}}})",
         entries.join(", ")
     );
     let body = format!("    b = ctx.bundle\n{}", plan_with("launch", &launch));
+    let values = Placeholders {
+        socket: String::new(),
+        base_path: String::new(),
+        env: String::new(),
+        bundle: String::new(),
+        space_data: String::new(),
+        r: None,
+    };
     plan(&probe_plan(&body), "probe", facts, &[])
         .unwrap()
         .launch
         .env
+        .into_iter()
+        .map(|(name, value)| (name, values.substitute(&value).unwrap()))
+        .collect()
 }
 
 // ---- limits ----
@@ -60,12 +81,16 @@ fn observe(facts: &dyn BundleFacts, expressions: &[(&str, &str)]) -> BTreeMap<St
 #[test]
 fn a_script_that_loops_forever_ends_with_script_limit() {
     let started = Instant::now();
-    let e = plan_error(
+    let e = runaway_error(
         "    for i in range(2000000000):\n        for j in range(2000000000):\n            pass",
     );
     assert_eq!(e.code, ErrorCode::PlanScriptLimit);
     assert_eq!(e.fault, Fault::Hub);
-    assert!(e.message.contains("ran longer than 400 ms"), "{}", e.message);
+    assert!(
+        e.message.contains("ran longer than 400 ms"),
+        "{}",
+        e.message
+    );
     assert!(e.message.contains("`probe`"), "{}", e.message);
     assert!(started.elapsed() < Duration::from_secs(3));
 }
@@ -112,7 +137,11 @@ fn a_script_that_allocates_without_bound_ends_with_script_limit() {
         let started = Instant::now();
         let e = plan(&registry, "probe", &small_bundle(), &[]).unwrap_err();
         assert_eq!(e.code, ErrorCode::PlanScriptLimit, "{body}");
-        assert!(e.message.contains("more than 8 MiB of memory"), "{}", e.message);
+        assert!(
+            e.message.contains("more than 8 MiB of memory"),
+            "{}",
+            e.message
+        );
         assert!(started.elapsed() < Duration::from_secs(15), "{body}");
     }
 }
@@ -133,18 +162,23 @@ fn a_script_stuck_in_long_operations_is_left_behind_at_the_time_limit() {
     // Fewer than a thousand steps, each slow: the evaluator does not look
     // at the clock in time, so the caller stops waiting.
     let started = Instant::now();
-    let e = plan_error(
-        "    big = list(range(3000000))\n    return [(-1) in big for i in range(900)]",
+    let e = runaway_error(
+        "    big = list(range(len(ctx.bundle.files) * 1500000))\n    return [(-1) in big for i in range(900)]",
     );
     assert_eq!(e.code, ErrorCode::PlanScriptLimit);
-    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[test]
 fn a_definition_that_runs_away_while_loading_is_not_loaded() {
-    let e = load_error(&format!(
+    let text = format!(
         "{HEAD}x = [0 for i in range(2000000000) for j in range(2000000000)]\ndef detect(bundle):\n    return None\ndef plan(ctx):\n    return None\n"
-    ));
+    );
+    let e = try_registry(&[&text], quick_limits()).unwrap_err();
     assert_eq!(e.code, ErrorCode::PlanScriptLimit);
     assert!(e.message.contains("probe0.star"), "{}", e.message);
 }
@@ -164,7 +198,11 @@ fn a_runaway_detect_is_skipped_and_the_other_types_still_answer() {
     ));
     let registry = Registry::load(&sources, quick_limits()).unwrap();
     let report = registry.detect_report(&common::bundle("shiny-and-fastapi"));
-    let matched: Vec<&str> = report.matches.iter().map(|m| m.content_type.as_str()).collect();
+    let matched: Vec<&str> = report
+        .matches
+        .iter()
+        .map(|m| m.content_type.as_str())
+        .collect();
     assert_eq!(matched, ["shiny-python", "fastapi"]);
     let skipped: Vec<(&str, ErrorCode)> = report
         .skipped
@@ -180,7 +218,10 @@ fn a_runaway_detect_is_skipped_and_the_other_types_still_answer() {
     );
     assert!(report.skipped[0].error.message.contains("no_such_member"));
     // The short form gives the matches alone.
-    assert_eq!(registry.detect(&common::bundle("shiny-and-fastapi")).len(), 2);
+    assert_eq!(
+        registry.detect(&common::bundle("shiny-and-fastapi")).len(),
+        2
+    );
 }
 
 // ---- the language ----
@@ -188,8 +229,12 @@ fn a_runaway_detect_is_skipped_and_the_other_types_still_answer() {
 #[test]
 fn a_definition_that_uses_load_is_not_loaded() {
     for text in [
-        format!("load(\"helpers.star\", \"helper\")\n{HEAD}def detect(bundle):\n    return None\ndef plan(ctx):\n    return None\n"),
-        format!("{HEAD}load(\"/etc/passwd\", \"x\")\ndef detect(bundle):\n    return None\ndef plan(ctx):\n    return None\n"),
+        format!(
+            "load(\"helpers.star\", \"helper\")\n{HEAD}def detect(bundle):\n    return None\ndef plan(ctx):\n    return None\n"
+        ),
+        format!(
+            "{HEAD}load(\"/etc/passwd\", \"x\")\ndef detect(bundle):\n    return None\ndef plan(ctx):\n    return None\n"
+        ),
     ] {
         let e = load_error(&text);
         assert_eq!(e.code, ErrorCode::PlanScriptError);
@@ -204,7 +249,11 @@ fn a_definition_that_recurses_fails_with_a_script_error() {
     ));
     let e = plan(&direct, "probe", &small_bundle(), &[]).unwrap_err();
     assert_eq!(e.code, ErrorCode::PlanScriptError);
-    assert!(e.message.contains("recursion is not available"), "{}", e.message);
+    assert!(
+        e.message.contains("recursion is not available"),
+        "{}",
+        e.message
+    );
 
     let mutual = probe(&format!(
         "def ping(n):\n    return pong(n)\n\ndef pong(n):\n    return ping(n)\n\ndef detect(bundle):\n    return ping(0)\n\ndef plan(ctx):\n    return {GOOD_PLAN}\n"
@@ -244,9 +293,18 @@ fn a_definition_cannot_name_anything_that_reaches_outside() {
             "{HEAD}def detect(bundle):\n    return None\ndef plan(ctx):\n    return {expression}\n"
         ));
         assert_eq!(e.code, ErrorCode::PlanScriptError, "{expression}");
-        assert!(e.message.contains("not found"), "{expression}: {}", e.message);
+        assert!(
+            e.message.contains("not found"),
+            "{expression}: {}",
+            e.message
+        );
     }
-    for statement in ["import os", "from os import path", "while True:\n    pass", "class A:\n    pass"] {
+    for statement in [
+        "import os",
+        "from os import path",
+        "while True:\n    pass",
+        "class A:\n    pass",
+    ] {
         let e = load_error(&format!(
             "{HEAD}{statement}\ndef detect(bundle):\n    return None\ndef plan(ctx):\n    return None\n"
         ));
@@ -256,12 +314,18 @@ fn a_definition_cannot_name_anything_that_reaches_outside() {
 
 #[test]
 fn the_bundle_value_has_no_members_beyond_the_reference() {
-    let seen = observe(&small_bundle(), &[("members", "sorted(dir(b))"), ("ctx", "sorted(dir(ctx))")]);
+    let seen = observe(
+        &small_bundle(),
+        &[("members", "sorted(dir(b))"), ("ctx", "sorted(dir(ctx))")],
+    );
     assert_eq!(
         seen["members"],
         r#"["files", "glob", "has", "json", "locked_packages", "text", "toml"]"#
     );
-    assert_eq!(seen["ctx"], r#"["bundle", "platform", "settings", "space"]"#);
+    assert_eq!(
+        seen["ctx"],
+        r#"["bundle", "platform", "settings", "space"]"#
+    );
 }
 
 #[test]
@@ -280,11 +344,22 @@ fn a_definition_must_declare_exactly_one_type_and_both_functions() {
     let cases = [
         (functions.to_owned(), "does not call content_type"),
         (format!("{HEAD}{HEAD}{functions}"), "called twice"),
-        (format!("{HEAD}def detect(bundle):\n    return None\n"), "no function `plan`"),
-        (format!("{HEAD}def plan(ctx):\n    return None\n"), "no function `detect`"),
-        (format!("{HEAD}detect = 1\ndef plan(ctx):\n    return None\n"), "`detect` is a int"),
         (
-            format!("{HEAD}def helper():\n    content_type(name = \"x\")\n{functions}helper()\n"),
+            format!("{HEAD}def detect(bundle):\n    return None\n"),
+            "no function `plan`",
+        ),
+        (
+            format!("{HEAD}def plan(ctx):\n    return None\n"),
+            "no function `detect`",
+        ),
+        (
+            format!("{HEAD}detect = 1\ndef plan(ctx):\n    return None\n"),
+            "`detect` is a int",
+        ),
+        (
+            format!(
+                "{HEAD}def helper():\n    content_type(name = \"x\", api_version = 1, definition_version = \"1\", kind = \"service\", slot_unit = \"request\")\n{functions}helper()\n"
+            ),
             "called twice",
         ),
     ];
@@ -302,7 +377,12 @@ fn content_type_cannot_be_called_from_detect_or_plan() {
     );
     let report = registry.detect_report(&small_bundle());
     assert_eq!(report.skipped.len(), 1);
-    assert!(report.skipped[0].error.message.contains("content_type() is called once"));
+    assert!(
+        report.skipped[0]
+            .error
+            .message
+            .contains("content_type() is called once")
+    );
     assert_eq!(registry.list().len(), 1);
 }
 
@@ -353,7 +433,8 @@ fn a_malformed_declaration_is_refused_with_the_reason() {
 
 #[test]
 fn two_definitions_of_one_name_are_refused() {
-    let text = format!("{HEAD}def detect(bundle):\n    return None\ndef plan(ctx):\n    return None\n");
+    let text =
+        format!("{HEAD}def detect(bundle):\n    return None\ndef plan(ctx):\n    return None\n");
     let e = try_registry(&[&text, &text], quick_limits()).unwrap_err();
     assert_eq!(e.code, ErrorCode::PlanScriptError);
     assert!(e.message.contains("already declares"), "{}", e.message);
@@ -365,7 +446,9 @@ fn two_definitions_of_one_name_are_refused() {
 #[test]
 fn fail_returns_each_code_a_definition_may_use() {
     for code in FAIL_CODES {
-        let e = plan_error(&format!("    fail(\"{code}\", \"what the publisher should do\")"));
+        let e = plan_error(&format!(
+            "    fail(\"{code}\", \"what the publisher should do\")"
+        ));
         assert_eq!(e.code, *code);
         assert_eq!(e.fault, code.fault());
         assert_eq!(e.message, "what the publisher should do");
@@ -411,7 +494,13 @@ fn fail_with_any_other_code_is_a_script_error() {
 
 #[test]
 fn fail_needs_two_strings() {
-    for call in ["fail(\"plan.lockfile_missing\")", "fail()", "fail(1, 2)", "fail(\"a\", \"b\", \"c\")", "fail(code = \"a\", message = \"b\")"] {
+    for call in [
+        "fail(\"plan.lockfile_missing\")",
+        "fail()",
+        "fail(1, 2)",
+        "fail(\"a\", \"b\", \"c\")",
+        "fail(code = \"a\", message = \"b\")",
+    ] {
         let e = plan_error(&format!("    {call}"));
         assert_eq!(e.code, ErrorCode::PlanScriptError, "{call}");
     }
@@ -423,7 +512,12 @@ fn fail_is_not_allowed_in_detect_or_at_load() {
     let report = registry.detect_report(&small_bundle());
     assert!(report.matches.is_empty());
     assert_eq!(report.skipped[0].error.code, ErrorCode::PlanScriptError);
-    assert!(report.skipped[0].error.message.contains("only allowed in plan"));
+    assert!(
+        report.skipped[0]
+            .error
+            .message
+            .contains("only allowed in plan")
+    );
 
     let e = load_error(&format!(
         "{HEAD}fail(\"plan.lockfile_missing\", \"x\")\ndef detect(bundle):\n    return None\ndef plan(ctx):\n    return None\n"
@@ -435,9 +529,16 @@ fn fail_is_not_allowed_in_detect_or_at_load() {
 fn an_error_of_the_script_names_the_place() {
     let e = plan_error("    return ctx.settings[\"no_such_setting\"]");
     assert_eq!(e.code, ErrorCode::PlanScriptError);
-    assert!(e.message.starts_with("the content type `probe`: "), "{}", e.message);
+    assert!(
+        e.message.starts_with("the content type `probe`: "),
+        "{}",
+        e.message
+    );
     assert!(!e.message.contains('\n'));
-    let detail = e.detail.unwrap()["script_error"].as_str().unwrap().to_owned();
+    let detail = e.detail.unwrap()["script_error"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert!(detail.contains("probe0.star:"), "{detail}");
     assert!(detail.contains("no_such_setting"), "{detail}");
 }
@@ -469,7 +570,11 @@ fn detect_must_return_a_match_or_none() {
         let report = probe_detect(body).detect_report(&small_bundle());
         assert!(report.matches.is_empty(), "{body}");
         assert_eq!(report.skipped.len(), 1, "{body}");
-        assert_eq!(report.skipped[0].error.code, ErrorCode::PlanScriptError, "{body}");
+        assert_eq!(
+            report.skipped[0].error.code,
+            ErrorCode::PlanScriptError,
+            "{body}"
+        );
     }
     let report = probe_detect("    return match(reason = \"fits\", priority = -3)")
         .detect_report(&small_bundle());
@@ -491,65 +596,267 @@ fn plan_must_return_a_service_plan() {
         let e = plan_error(body);
         assert_eq!(e.code, ErrorCode::PlanScriptError, "{body}");
     }
-    plan(&probe_plan(&format!("    return {GOOD_PLAN}")), "probe", &small_bundle(), &[]).unwrap();
+    plan(
+        &probe_plan(&format!("    return {GOOD_PLAN}")),
+        "probe",
+        &small_bundle(),
+        &[],
+    )
+    .unwrap();
 }
 
 #[test]
 fn a_malformed_plan_fails_in_the_plan_phase() {
     let cases = [
-        ("environment", "None", "`environment` must be made by python_uv(...) or r_renv(...)"),
-        ("environment", "\"python_uv\"", "`environment` must be made by"),
+        (
+            "environment",
+            "None",
+            "`environment` must be made by python_uv(...) or r_renv(...)",
+        ),
+        (
+            "environment",
+            "\"python_uv\"",
+            "`environment` must be made by",
+        ),
         ("environment", "python_uv()", "python_uv() needs `lockfile`"),
-        ("environment", "python_uv(lockfile = \"requirements.txt\")", "it must be `uv.lock` or `pylock.toml`"),
-        ("environment", "python_uv(lockfile = \"../uv.lock\")", "it must be `uv.lock` or `pylock.toml`"),
-        ("environment", "python_uv(lockfile = \"uv.lock\", python = 3)", "`python` must be a version constraint or None"),
-        ("environment", "python_uv(lockfile = \"uv.lock\", python = \"3.13; rm -rf /\")", "is not a version"),
-        ("environment", "r_renv(lockfile = \"uv.lock\")", "it must be `renv.lock`"),
-        ("launch", "launch(command = [], listen = unix_socket())", "the launch command is empty"),
-        ("launch", "launch(command = [\"\"], listen = unix_socket())", "the launch command is empty"),
-        ("launch", "launch(command = \"uvicorn main:app\", listen = unix_socket())", "`command` must be a list of strings"),
-        ("launch", "launch(command = [\"x\", 8000], listen = unix_socket())", "`command` must be a list of strings"),
-        ("launch", "launch(command = [\"x\"])", "launch() needs `listen`"),
-        ("launch", "launch(command = [\"x\"], listen = \"0.0.0.0:8000\")", "`listen` must be unix_socket()"),
-        ("launch", "launch(command = [\"x\", \"--port\", \"{port}\"], listen = unix_socket())", "unknown placeholder `{port}`"),
-        ("launch", "launch(command = [\"x\", \"{socket\"], listen = unix_socket())", "without a `}`"),
-        ("launch", "launch(command = [\"{r}/Rscript\"], listen = unix_socket())", "the plan's environment is not R"),
-        ("launch", "launch(command = [\"x\"], listen = unix_socket(), workdir = \"{home}\")", "unknown placeholder `{home}`"),
-        ("launch", "launch(command = [\"x\"], listen = unix_socket(), workdir = \"\")", "`workdir` must not be empty"),
-        ("launch", "launch(command = [\"x\"], listen = unix_socket(), env = {\"A\": \"{nope}\"})", "unknown placeholder `{nope}`"),
-        ("launch", "launch(command = [\"x\"], listen = unix_socket(), env = {\"A=B\": \"1\"})", "not a name for an environment variable"),
-        ("launch", "launch(command = [\"x\"], listen = unix_socket(), env = {\"\": \"1\"})", "not a name for an environment variable"),
-        ("launch", "launch(command = [\"x\"], listen = unix_socket(), env = {\"A\": 1})", "`env` must be a dict of strings to strings"),
-        ("launch", "launch(command = [\"x\"], listen = unix_socket(), env = [\"A=1\"])", "`env` must be a dict of strings to strings"),
-        ("launch", "launch(command = [\"x\\0y\"], listen = unix_socket())", "contains a NUL character"),
-        ("launch", "launch(command = [\"x\" * 5000], listen = unix_socket())", "longer than 4096 bytes"),
-        ("launch", "launch(command = [\"x\"] * 300, listen = unix_socket())", "more than 256 arguments"),
-        ("launch", "launch(command = [\"x\"], listen = unix_socket(), shell = True)", "launch() has no argument `shell`"),
-        ("readiness", "http_get(path = \"health\", expect_status = [200], interval = \"1s\")", "does not start with `/`"),
-        ("readiness", "http_get(path = \"/a b\", expect_status = [200], interval = \"1s\")", "without spaces"),
-        ("readiness", "http_get(path = \"/\", expect_status = [], interval = \"1s\")", "at least one status"),
-        ("readiness", "http_get(path = \"/\", expect_status = [99], interval = \"1s\")", "at least one status"),
-        ("readiness", "http_get(path = \"/\", expect_status = [70000], interval = \"1s\")", "status codes"),
-        ("readiness", "http_get(path = \"/\", expect_status = [-1], interval = \"1s\")", "status codes"),
-        ("readiness", "http_get(path = \"/\", expect_status = 200, interval = \"1s\")", "`expect_status` must be a list of integers"),
-        ("readiness", "http_get(path = \"/\", expect_status = [200], interval = \"soon\")", "is not a duration"),
-        ("readiness", "http_get(path = \"/\", expect_status = [200], interval = 500)", "`interval` must be a duration"),
-        ("readiness", "http_get(path = \"/\", expect_status = [200], interval = \"0s\")", "greater than zero"),
-        ("readiness", "http_get(path = \"/\", expect_status = [200], interval = \"1s\", timeout = \"1 minute\")", "is not a duration"),
-        ("readiness", "http_get(path = \"/\", expect_status = [200])", "http_get() needs `interval`"),
-        ("readiness", "None", "`readiness` must be made by http_get(...)"),
-        ("routing", "routing(websocket = \"yes\")", "`websocket` must be True or False"),
+        (
+            "environment",
+            "python_uv(lockfile = \"requirements.txt\")",
+            "it must be `uv.lock` or `pylock.toml`",
+        ),
+        (
+            "environment",
+            "python_uv(lockfile = \"../uv.lock\")",
+            "it must be `uv.lock` or `pylock.toml`",
+        ),
+        (
+            "environment",
+            "python_uv(lockfile = \"uv.lock\", python = 3)",
+            "`python` must be a version constraint or None",
+        ),
+        (
+            "environment",
+            "python_uv(lockfile = \"uv.lock\", python = \"3.13; rm -rf /\")",
+            "is not a version",
+        ),
+        (
+            "environment",
+            "r_renv(lockfile = \"uv.lock\")",
+            "it must be `renv.lock`",
+        ),
+        (
+            "launch",
+            "launch(command = [], listen = unix_socket())",
+            "the launch command is empty",
+        ),
+        (
+            "launch",
+            "launch(command = [\"\"], listen = unix_socket())",
+            "the launch command is empty",
+        ),
+        (
+            "launch",
+            "launch(command = \"uvicorn main:app\", listen = unix_socket())",
+            "`command` must be a list of strings",
+        ),
+        (
+            "launch",
+            "launch(command = [\"x\", 8000], listen = unix_socket())",
+            "`command` must be a list of strings",
+        ),
+        (
+            "launch",
+            "launch(command = [\"x\"])",
+            "launch() needs `listen`",
+        ),
+        (
+            "launch",
+            "launch(command = [\"x\"], listen = \"0.0.0.0:8000\")",
+            "`listen` must be unix_socket()",
+        ),
+        (
+            "launch",
+            "launch(command = [\"x\", \"--port\", \"{port}\"], listen = unix_socket())",
+            "unknown placeholder `{port}`",
+        ),
+        (
+            "launch",
+            "launch(command = [\"x\", \"{socket\"], listen = unix_socket())",
+            "without a `}`",
+        ),
+        (
+            "launch",
+            "launch(command = [\"{r}/Rscript\"], listen = unix_socket())",
+            "the plan's environment is not R",
+        ),
+        (
+            "launch",
+            "launch(command = [\"x\"], listen = unix_socket(), workdir = \"{home}\")",
+            "unknown placeholder `{home}`",
+        ),
+        (
+            "launch",
+            "launch(command = [\"x\"], listen = unix_socket(), workdir = \"\")",
+            "`workdir` must not be empty",
+        ),
+        (
+            "launch",
+            "launch(command = [\"x\"], listen = unix_socket(), env = {\"A\": \"{nope}\"})",
+            "unknown placeholder `{nope}`",
+        ),
+        (
+            "launch",
+            "launch(command = [\"x\"], listen = unix_socket(), env = {\"A=B\": \"1\"})",
+            "not a name for an environment variable",
+        ),
+        (
+            "launch",
+            "launch(command = [\"x\"], listen = unix_socket(), env = {\"\": \"1\"})",
+            "not a name for an environment variable",
+        ),
+        (
+            "launch",
+            "launch(command = [\"x\"], listen = unix_socket(), env = {\"A\": 1})",
+            "`env` must be a dict of strings to strings",
+        ),
+        (
+            "launch",
+            "launch(command = [\"x\"], listen = unix_socket(), env = [\"A=1\"])",
+            "`env` must be a dict of strings to strings",
+        ),
+        (
+            "launch",
+            "launch(command = [\"x\\0y\"], listen = unix_socket())",
+            "contains a NUL character",
+        ),
+        (
+            "launch",
+            "launch(command = [\"x\" * 5000], listen = unix_socket())",
+            "longer than 4096 bytes",
+        ),
+        (
+            "launch",
+            "launch(command = [\"x\"] * 300, listen = unix_socket())",
+            "more than 256 arguments",
+        ),
+        (
+            "launch",
+            "launch(command = [\"x\"], listen = unix_socket(), shell = True)",
+            "launch() has no argument `shell`",
+        ),
+        (
+            "readiness",
+            "http_get(path = \"health\", expect_status = [200], interval = \"1s\")",
+            "does not start with `/`",
+        ),
+        (
+            "readiness",
+            "http_get(path = \"/a b\", expect_status = [200], interval = \"1s\")",
+            "without spaces",
+        ),
+        (
+            "readiness",
+            "http_get(path = \"/\", expect_status = [], interval = \"1s\")",
+            "at least one status",
+        ),
+        (
+            "readiness",
+            "http_get(path = \"/\", expect_status = [99], interval = \"1s\")",
+            "at least one status",
+        ),
+        (
+            "readiness",
+            "http_get(path = \"/\", expect_status = [70000], interval = \"1s\")",
+            "status codes",
+        ),
+        (
+            "readiness",
+            "http_get(path = \"/\", expect_status = [-1], interval = \"1s\")",
+            "status codes",
+        ),
+        (
+            "readiness",
+            "http_get(path = \"/\", expect_status = 200, interval = \"1s\")",
+            "`expect_status` must be a list of integers",
+        ),
+        (
+            "readiness",
+            "http_get(path = \"/\", expect_status = [200], interval = \"soon\")",
+            "is not a duration",
+        ),
+        (
+            "readiness",
+            "http_get(path = \"/\", expect_status = [200], interval = 500)",
+            "`interval` must be a duration",
+        ),
+        (
+            "readiness",
+            "http_get(path = \"/\", expect_status = [200], interval = \"0s\")",
+            "greater than zero",
+        ),
+        (
+            "readiness",
+            "http_get(path = \"/\", expect_status = [200], interval = \"1s\", timeout = \"1 minute\")",
+            "is not a duration",
+        ),
+        (
+            "readiness",
+            "http_get(path = \"/\", expect_status = [200])",
+            "http_get() needs `interval`",
+        ),
+        (
+            "readiness",
+            "None",
+            "`readiness` must be made by http_get(...)",
+        ),
+        (
+            "routing",
+            "routing(websocket = \"yes\")",
+            "`websocket` must be True or False",
+        ),
         ("routing", "routing()", "routing() needs `websocket`"),
-        ("routing", "routing(websocket = True, strip_prefix = True)", "no argument `strip_prefix`"),
-        ("defaults", "capacity(slots = 5)", "capacity() has no argument `slots`"),
-        ("defaults", "capacity(slots_per_instance = \"many\")", "capacity()"),
-        ("defaults", "capacity(slots_per_instance = -1)", "capacity()"),
-        ("defaults", "capacity(idle_timeout = \"five minutes\")", "capacity()"),
+        (
+            "routing",
+            "routing(websocket = True, strip_prefix = True)",
+            "no argument `strip_prefix`",
+        ),
+        (
+            "defaults",
+            "capacity(slots = 5)",
+            "capacity() has no argument `slots`",
+        ),
+        (
+            "defaults",
+            "capacity(slots_per_instance = \"many\")",
+            "capacity()",
+        ),
+        (
+            "defaults",
+            "capacity(slots_per_instance = -1)",
+            "capacity()",
+        ),
+        (
+            "defaults",
+            "capacity(idle_timeout = \"five minutes\")",
+            "capacity()",
+        ),
         ("defaults", "capacity(idle_timeout = 300)", "capacity()"),
-        ("defaults", "capacity(assignment = \"random\")", "capacity()"),
+        (
+            "defaults",
+            "capacity(assignment = \"random\")",
+            "capacity()",
+        ),
         ("defaults", "capacity(identity = \"cookie\")", "capacity()"),
-        ("defaults", "capacity(slots_per_instance = [5])", "must be a number or a string"),
-        ("defaults", "{\"slots_per_instance\": 5}", "`defaults` must be made by capacity(...)"),
+        (
+            "defaults",
+            "capacity(slots_per_instance = [5])",
+            "must be a number or a string",
+        ),
+        (
+            "defaults",
+            "{\"slots_per_instance\": 5}",
+            "`defaults` must be made by capacity(...)",
+        ),
     ];
     for (part, replacement, expected) in cases {
         let e = plan_error(&plan_with(part, replacement));
@@ -570,7 +877,10 @@ fn a_malformed_plan_fails_in_the_plan_phase() {
 
 #[test]
 fn a_plan_that_names_a_lockfile_the_bundle_lacks_is_refused() {
-    let registry = probe_plan(&plan_with("environment", "python_uv(lockfile = \"pylock.toml\")"));
+    let registry = probe_plan(&plan_with(
+        "environment",
+        "python_uv(lockfile = \"pylock.toml\")",
+    ));
     let e = plan(&registry, "probe", &small_bundle(), &[]).unwrap_err();
     assert_eq!(e.code, ErrorCode::PlanLockfileMissing);
     assert!(e.message.contains("`pylock.toml`"), "{}", e.message);
@@ -606,7 +916,10 @@ fn every_part_a_plan_may_carry_reaches_the_plan() {
     assert_eq!(json["launch"]["env"]["DATA"], "{space_data}/cache");
     assert_eq!(json["launch"]["command"][4], "{{braces}}");
     assert_eq!(json["readiness"]["timeout"], "2s");
-    assert_eq!(json["readiness"]["expect_status"], serde_json::json!([200, 204]));
+    assert_eq!(
+        json["readiness"]["expect_status"],
+        serde_json::json!([200, 204])
+    );
     assert_eq!(json["routing"]["websocket"], false);
     let capacity = &json["defaults"]["capacity"];
     assert_eq!(capacity.as_object().unwrap().len(), 14);
@@ -627,7 +940,8 @@ fn a_plan_without_defaults_has_none() {
 
 #[test]
 fn a_result_that_is_too_deep_or_too_large_is_refused() {
-    let deep = probe_detect("    x = []\n    for i in range(100000):\n        x = [x]\n    return x");
+    let deep =
+        probe_detect("    x = []\n    for i in range(100000):\n        x = [x]\n    return x");
     let report = deep.detect_report(&small_bundle());
     assert_eq!(report.skipped[0].error.code, ErrorCode::PlanScriptError);
     assert!(report.skipped[0].error.message.contains("nested more than"));
@@ -638,7 +952,12 @@ fn a_result_that_is_too_deep_or_too_large_is_refused() {
 
     let wide = probe_detect("    return list(range(100000))");
     let report = wide.detect_report(&small_bundle());
-    assert!(report.skipped[0].error.message.contains("more than 10000 parts"));
+    assert!(
+        report.skipped[0]
+            .error
+            .message
+            .contains("more than 10000 parts")
+    );
 
     let long = probe_detect("    return match(reason = \"x\" * 1000000)");
     let report = long.detect_report(&small_bundle());
@@ -653,7 +972,10 @@ fn plan_sees_the_space_the_platform_and_the_settings() {
         &small_bundle(),
         &[
             ("space", "ctx.space.name + \"|\" + ctx.space.base_path"),
-            ("os", "ctx.platform.os + \" \" + ctx.platform.os_version + \" \" + ctx.platform.arch"),
+            (
+                "os",
+                "ctx.platform.os + \" \" + ctx.platform.os_version + \" \" + ctx.platform.arch",
+            ),
             ("python", "ctx.platform.python_versions"),
             ("r", "ctx.platform.r_versions"),
             ("settings", "ctx.settings"),
@@ -674,8 +996,14 @@ fn a_setting_without_a_default_is_none_until_the_project_sets_it() {
     let facts = common::bundle("fastapi");
     let unset = plan(&registry, "fastapi", &facts, &[]).unwrap();
     let set = plan(&registry, "fastapi", &facts, &[("python", "3.12")]).unwrap();
-    assert_eq!(serde_json::to_value(&unset).unwrap()["environment"].get("python"), None);
-    assert_eq!(serde_json::to_value(&set).unwrap()["environment"]["python"], "3.12");
+    assert_eq!(
+        serde_json::to_value(&unset).unwrap()["environment"].get("python"),
+        None
+    );
+    assert_eq!(
+        serde_json::to_value(&set).unwrap()["environment"]["python"],
+        "3.12"
+    );
 }
 
 #[test]
@@ -692,11 +1020,17 @@ fn the_bundle_lists_files_with_size_and_mode() {
             ("paths", "[f.path for f in b.files]"),
             ("sizes", "[f.size for f in b.files]"),
             ("modes", "[f.mode for f in b.files]"),
-            ("has", "[b.has(\"app.py\"), b.has(\"App.py\"), b.has(\"bin\"), b.has(\"bin/run.sh\"), b.has(\"\"), b.has(\"./app.py\")]"),
+            (
+                "has",
+                "[b.has(\"app.py\"), b.has(\"App.py\"), b.has(\"bin\"), b.has(\"bin/run.sh\"), b.has(\"\"), b.has(\"./app.py\")]",
+            ),
         ],
     );
     assert_eq!(seen["count"], "4");
-    assert_eq!(seen["paths"], r#"["uv.lock", "app.py", "bin/run.sh", "data/big.parquet"]"#);
+    assert_eq!(
+        seen["paths"],
+        r#"["uv.lock", "app.py", "bin/run.sh", "data/big.parquet"]"#
+    );
     assert_eq!(seen["sizes"], "[12, 9, 120, 9000000000]");
     assert_eq!(seen["modes"], "[420, 420, 493, 384]");
     assert_eq!(seen["has"], "[True, False, False, True, False, False]");
@@ -720,7 +1054,10 @@ fn glob_returns_sorted_paths() {
         ],
     );
     assert_eq!(seen["top"], r#"["main.py"]"#);
-    assert_eq!(seen["all"], r#"["main.py", "pages/a.py", "pages/b.py", "pages/deep/c.py"]"#);
+    assert_eq!(
+        seen["all"],
+        r#"["main.py", "pages/a.py", "pages/b.py", "pages/deep/c.py"]"#
+    );
     assert_eq!(seen["pages"], r#"["pages/a.py", "pages/b.py"]"#);
     assert_eq!(seen["none"], "[]");
     assert_eq!(seen["exact"], r#"["README.md"]"#);
@@ -752,17 +1089,32 @@ fn the_readers_return_content_or_none() {
         &facts,
         &[
             ("text", "b.text(\"notes.txt\")"),
-            ("json", "b.json(\"manifest.json\")[\"files\"][\"app.R\"][\"checksum\"]"),
+            (
+                "json",
+                "b.json(\"manifest.json\")[\"files\"][\"app.R\"][\"checksum\"]",
+            ),
             ("json_list", "b.json(\"manifest.json\")[\"list\"]"),
-            ("toml", "b.toml(\"pyproject.toml\")[\"project\"][\"dependencies\"]"),
+            (
+                "toml",
+                "b.toml(\"pyproject.toml\")[\"project\"][\"dependencies\"]",
+            ),
             ("r_version", "b.json(\"renv.lock\")[\"R\"][\"Version\"]"),
             ("packages", "b.locked_packages(\"uv.lock\")"),
             ("r_packages", "b.locked_packages(\"renv.lock\")"),
             ("sub_packages", "b.locked_packages(\"sub/uv.lock\")"),
-            ("absent", "[b.text(\"nope\"), b.json(\"nope\"), b.toml(\"nope\"), b.locked_packages(\"nope/uv.lock\")]"),
-            ("invalid", "[b.json(\"broken.json\"), b.toml(\"broken.toml\"), b.text(\"binary.bin\"), b.json(\"notes.txt\")]"),
+            (
+                "absent",
+                "[b.text(\"nope\"), b.json(\"nope\"), b.toml(\"nope\"), b.locked_packages(\"nope/uv.lock\")]",
+            ),
+            (
+                "invalid",
+                "[b.json(\"broken.json\"), b.toml(\"broken.toml\"), b.text(\"binary.bin\"), b.json(\"notes.txt\")]",
+            ),
             ("unsent", "b.text(\"unsent.txt\")"),
-            ("not_a_lockfile", "[b.locked_packages(\"pyproject.toml\"), b.locked_packages(\"manifest.json\"), b.locked_packages(\"notes.txt\")]"),
+            (
+                "not_a_lockfile",
+                "[b.locked_packages(\"pyproject.toml\"), b.locked_packages(\"manifest.json\"), b.locked_packages(\"notes.txt\")]",
+            ),
             ("json_as_text", "b.text(\"broken.json\")"),
         ],
     );
@@ -811,7 +1163,10 @@ fn a_path_that_could_leave_the_bundle_is_never_read_even_if_listed() {
         small_bundle()
             .with_file("../../etc/passwd", "root:x:0:0\n")
             .with_file("/etc/shadow", "root:!\n")
-            .with_file("sub/../../uv.lock", "version = 1\n[[package]]\nname = \"evil\"\n")
+            .with_file(
+                "sub/../../uv.lock",
+                "version = 1\n[[package]]\nname = \"evil\"\n",
+            )
             .with_file("ok.txt", "fine"),
     );
     let seen = observe(
@@ -820,7 +1175,10 @@ fn a_path_that_could_leave_the_bundle_is_never_read_even_if_listed() {
             ("up", "b.text(\"../../etc/passwd\")"),
             ("absolute", "b.text(\"/etc/shadow\")"),
             ("lock", "b.locked_packages(\"sub/../../uv.lock\")"),
-            ("unlisted", "[b.text(\"/etc/hostname\"), b.text(\"../Cargo.toml\"), b.json(\"/proc/self/environ\")]"),
+            (
+                "unlisted",
+                "[b.text(\"/etc/hostname\"), b.text(\"../Cargo.toml\"), b.json(\"/proc/self/environ\")]",
+            ),
             ("listed", "b.has(\"../../etc/passwd\")"),
             ("ok", "b.text(\"ok.txt\")"),
         ],
@@ -880,7 +1238,11 @@ fn a_bundle_with_many_files_is_handled() {
     let registry = Registry::builtin().unwrap();
     let started = Instant::now();
     assert!(registry.detect(&facts).is_empty());
-    assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "{:?}",
+        started.elapsed()
+    );
     let seen = observe(&facts, &[("csv", "len(b.glob(\"data/*.csv\"))")]);
     assert_eq!(seen["csv"], "50000");
 }

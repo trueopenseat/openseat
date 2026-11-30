@@ -207,7 +207,9 @@ impl Registry {
             if types.insert(name.clone(), definition).is_some() {
                 return Err(Error::new(
                     ErrorCode::PlanScriptError,
-                    format!("{subject} declares the content type `{name}`, which another definition already declares"),
+                    format!(
+                        "{subject} declares the content type `{name}`, which another definition already declares"
+                    ),
                 ));
             }
         }
@@ -254,14 +256,13 @@ impl Registry {
         let mut detection = Detection::default();
         for (name, definition) in &self.types {
             let subject = format!("the content type `{name}`");
-            let outcome =
-                engine::detect(&definition.module, listing.clone(), facts, &self.limits)
-                    .map_err(|failed| definition_error(&subject, failed.failure))
-                    .and_then(|returned| {
-                        match_from(&returned).map_err(|message| {
-                            Error::new(ErrorCode::PlanScriptError, format!("{subject}: {message}"))
-                        })
-                    });
+            let outcome = engine::detect(&definition.module, listing.clone(), facts, &self.limits)
+                .map_err(|failed| definition_error(&subject, failed.failure))
+                .and_then(|returned| {
+                    match_from(&returned).map_err(|message| {
+                        Error::new(ErrorCode::PlanScriptError, format!("{subject}: {message}"))
+                    })
+                });
             match outcome {
                 Ok(Some((reason, priority))) => detection.matches.push(Match {
                     content_type: name.clone(),

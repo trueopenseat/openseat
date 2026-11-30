@@ -60,7 +60,13 @@ pub fn plan(
     facts: &dyn BundleFacts,
     settings: &[(&str, &str)],
 ) -> openseat_types::Result<Plan> {
-    registry.plan(content_type, facts, &runtime(settings), &space(), &platform())
+    registry.plan(
+        content_type,
+        facts,
+        &runtime(settings),
+        &space(),
+        &platform(),
+    )
 }
 
 /// The first lines of a definition named `probe`, for tests that write
@@ -83,7 +89,8 @@ pub const GOOD_PLAN: &str = r#"service_plan(
     )"#;
 
 /// Limits with a short time limit, so that tests of runaway scripts are
-/// quick.
+/// quick. Only for scripts that never end: on a busy machine a correct
+/// script may need longer than this.
 pub fn quick_limits() -> Limits {
     Limits {
         eval_timeout: std::time::Duration::from_millis(400),
@@ -104,7 +111,7 @@ pub fn try_registry(texts: &[&str], limits: Limits) -> openseat_types::Result<Re
 /// A registry with one definition named `probe`, made of [`HEAD`] and
 /// `functions`.
 pub fn probe(functions: &str) -> Registry {
-    try_registry(&[&format!("{HEAD}{functions}")], quick_limits()).unwrap()
+    try_registry(&[&format!("{HEAD}{functions}")], Limits::default()).unwrap()
 }
 
 /// A registry whose `probe` type has the given body for `plan(ctx)`.
@@ -112,6 +119,12 @@ pub fn probe_plan(body: &str) -> Registry {
     probe(&format!(
         "def detect(bundle):\n    return None\n\ndef plan(ctx):\n{body}\n"
     ))
+}
+
+/// The same with a short time limit, for bodies that never end.
+pub fn runaway_plan(body: &str) -> Registry {
+    let text = format!("{HEAD}def detect(bundle):\n    return None\n\ndef plan(ctx):\n{body}\n");
+    try_registry(&[&text], quick_limits()).unwrap()
 }
 
 /// A registry whose `probe` type has the given body for `detect(bundle)`.

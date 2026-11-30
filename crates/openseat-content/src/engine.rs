@@ -11,8 +11,8 @@
 use crate::builtins;
 use crate::values;
 use openseat_types::ports::{BundleFacts, FileEntry};
-use starlark::environment::{FrozenModule, Module};
 use starlark::codemap::FileSpanRef;
+use starlark::environment::{FrozenModule, Module};
 use starlark::eval::{BeforeStmtFunc, BeforeStmtFuncDyn, Evaluator};
 use starlark::syntax::{AstModule, Dialect, DialectTypes};
 use starlark::values::dict::DictRef;
@@ -32,16 +32,23 @@ use std::time::{Duration, Instant};
 /// configuration.
 ///
 /// They guard against mistakes in a definition, not against an attacker.
+/// Reaching one ends the evaluation with `plan.script_limit`.
 ///
-/// *   `eval_timeout`: checked by the evaluator every thousand function
-///     calls and loop iterations. The caller also stops waiting shortly
-///     after the limit, whatever the script is doing; a thread that is
-///     stuck inside one long operation is left to finish in the background.
-/// *   `eval_memory`: the size of the script's heap plus a charge for every
-///     file content handed to it, checked at the same moments. One
-///     operation that allocates a great deal at once (a very long string
-///     repetition) is not stopped before it has allocated.
-/// *   `max_file`: a larger file reads as `None`.
+/// *   `eval_timeout`: the evaluator looks at the clock every thousand
+///     function calls and loop iterations. The caller also stops waiting a
+///     quarter of a second after the limit, whatever the script is doing; an
+///     evaluation that is inside one long operation then goes on in the
+///     background until its next look at the clock, and its result is
+///     dropped. An evaluation is also stopped after fifty million calls and
+///     iterations.
+/// *   `eval_memory`: the peak size of the script's heap, plus a charge for
+///     every file content handed to it (the size of a text, four times the
+///     size of a parsed JSON or TOML file). Checked before each statement of
+///     the script and when a file is read. It is not checked inside one
+///     statement: a single expression that builds a very large value has
+///     built it before the limit is seen. Memory the Starlark library keeps
+///     outside the script's heap (the tables of dicts) is not counted.
+/// *   `max_file`: a larger file reads as `None`; it is never asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub eval_timeout: Duration,
@@ -495,8 +502,8 @@ pub(crate) fn load(file_name: &str, text: &str, limits: &Limits) -> Result<Loade
 }
 
 fn load_on_thread(file_name: &str, text: String, host: &Host) -> Result<Loaded, Failure> {
-    let ast = AstModule::parse(file_name, text, &dialect())
-        .map_err(|e| Failure::Script(describe(&e)))?;
+    let ast =
+        AstModule::parse(file_name, text, &dialect()).map_err(|e| Failure::Script(describe(&e)))?;
     if !ast.loads().is_empty() {
         return Err(Failure::Script(
             "`load` is not available in a definition".to_owned(),
@@ -644,7 +651,11 @@ impl Budget {
 
 /// Copies a returned value out of the script's heap. Bounded in depth and
 /// size, because the value is the script's.
-fn to_json(value: Value<'_>, depth: usize, budget: &mut Budget) -> Result<serde_json::Value, String> {
+fn to_json(
+    value: Value<'_>,
+    depth: usize,
+    budget: &mut Budget,
+) -> Result<serde_json::Value, String> {
     use serde_json::Value as Json;
     if depth > MAX_RESULT_DEPTH {
         return Err(format!("is nested more than {MAX_RESULT_DEPTH} deep"));
@@ -692,7 +703,10 @@ fn to_json(value: Value<'_>, depth: usize, budget: &mut Budget) -> Result<serde_
     if let Some(fields) = StructRef::from_value(value) {
         let mut object = serde_json::Map::new();
         for (key, item) in fields.iter() {
-            object.insert(budget.text(key.as_str())?, to_json(item, depth + 1, budget)?);
+            object.insert(
+                budget.text(key.as_str())?,
+                to_json(item, depth + 1, budget)?,
+            );
         }
         return Ok(Json::Object(object));
     }

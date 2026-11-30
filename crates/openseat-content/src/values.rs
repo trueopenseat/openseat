@@ -45,8 +45,13 @@ pub(crate) fn bundle_value<'v>(heap: Heap<'v>, host: &Host) -> starlark::Result<
 
 /// Builds `ctx` for `plan`.
 pub(crate) fn ctx_value<'v>(heap: Heap<'v>, bundle: Value<'v>, input: &PlanInput) -> Value<'v> {
-    let versions =
-        |list: &[String]| heap.alloc(list.iter().map(|v| heap.alloc(v.as_str())).collect::<Vec<_>>());
+    let versions = |list: &[String]| {
+        heap.alloc(
+            list.iter()
+                .map(|v| heap.alloc(v.as_str()))
+                .collect::<Vec<_>>(),
+        )
+    };
     let space = heap.alloc(AllocStruct([
         ("name", heap.alloc(input.space_name.as_str())),
         ("base_path", heap.alloc(input.base_path.as_str())),
@@ -264,20 +269,22 @@ pub(crate) fn locked_package_names(kind: LockKind, bytes: &[u8]) -> Option<Vec<S
     match kind {
         LockKind::Uv | LockKind::Pylock => {
             let document = parse_toml(bytes)?;
-            let key = if kind == LockKind::Uv {
-                "package"
+            // `marker` is a key every lockfile of the kind has; it tells
+            // a lockfile without packages from some other TOML file.
+            let (key, marker) = if kind == LockKind::Uv {
+                ("package", "version")
             } else {
-                "packages"
+                ("packages", "lock-version")
             };
-            // A lockfile of a project without dependencies has no table.
-            if let Some(packages) = document.get(key) {
-                for package in packages.as_array()? {
-                    names.insert(normalise_python_name(package.get("name")?.as_str()?));
+            match document.get(key) {
+                Some(packages) => {
+                    for package in packages.as_array()? {
+                        names.insert(normalise_python_name(package.get("name")?.as_str()?));
+                    }
                 }
-            } else if kind == LockKind::Uv && document.get("version").is_none() {
-                return None;
-            } else if kind == LockKind::Pylock && document.get("lock-version").is_none() {
-                return None;
+                None => {
+                    document.get(marker)?;
+                }
             }
         }
         LockKind::Renv => {

@@ -177,7 +177,10 @@ fn type_settings_reach_the_plan() {
     let plan = check(
         "shiny-and-fastapi",
         "fastapi",
-        &[("entrypoint", "service.api:application"), ("python", "3.13")],
+        &[
+            ("entrypoint", "service.api:application"),
+            ("python", "3.13"),
+        ],
     );
     assert_eq!(plan.launch.command[1], "service.api:application");
     assert_eq!(
@@ -311,8 +314,16 @@ fn a_lockfile_listed_as_too_large_is_never_asked_for() {
     assert_eq!(facts.asked(), Vec::<String>::new());
     // The definition sees no packages and says so; the message adds why.
     assert_eq!(e.code, ErrorCode::PlanMissingPackage);
-    assert!(e.message.contains("could not read `uv.lock`"), "{}", e.message);
-    assert!(e.message.contains("content_types.max_file"), "{}", e.message);
+    assert!(
+        e.message.contains("could not read `uv.lock`"),
+        "{}",
+        e.message
+    );
+    assert!(
+        e.message.contains("content_types.max_file"),
+        "{}",
+        e.message
+    );
     assert_eq!(
         e.detail,
         Some(json!({"unreadable_files": ["uv.lock"], "max_file": 1_048_576}))
@@ -375,7 +386,12 @@ fn a_bundle_that_lies_about_a_file_size_does_not_get_the_file_read() {
         size: 10,
         mode: 0o644,
     }];
-    assert!(Registry::builtin().unwrap().detect(&Liar(inner, listed)).is_empty());
+    assert!(
+        Registry::builtin()
+            .unwrap()
+            .detect(&Liar(inner, listed))
+            .is_empty()
+    );
 }
 
 #[test]
@@ -399,8 +415,16 @@ fn a_runtime_key_the_type_does_not_declare_is_refused() {
     )
     .unwrap_err();
     assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
-    assert!(e.message.contains("`[runtime] entry_point`"), "{}", e.message);
-    assert!(e.message.contains("`entrypoint`, `python`"), "{}", e.message);
+    assert!(
+        e.message.contains("`[runtime] entry_point`"),
+        "{}",
+        e.message
+    );
+    assert!(
+        e.message.contains("`entrypoint`, `python`"),
+        "{}",
+        e.message
+    );
 }
 
 #[test]
@@ -426,8 +450,16 @@ fn a_runtime_value_of_the_wrong_form_is_refused() {
     ];
     for (case, content_type, key, value) in cases {
         let e = plan(&registry, content_type, &bundle(case), &[(key, value)]).unwrap_err();
-        assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile, "{key} = {value:?}");
-        assert!(e.message.contains(&format!("[runtime] {key}")), "{}", e.message);
+        assert_eq!(
+            e.code,
+            ErrorCode::PlanInvalidProjectFile,
+            "{key} = {value:?}"
+        );
+        assert!(
+            e.message.contains(&format!("[runtime] {key}")),
+            "{}",
+            e.message
+        );
         assert!(!e.message.contains('\n'), "{:?}", e.message);
     }
 }
@@ -436,10 +468,21 @@ fn a_runtime_value_of_the_wrong_form_is_refused() {
 fn a_streamlit_entrypoint_in_a_subdirectory_is_accepted_when_the_file_exists() {
     let registry = all_types();
     let facts = bundle("streamlit");
-    let plan_ok = plan(&registry, "streamlit", &facts, &[("entrypoint", "pages/details.py")]);
+    let plan_ok = plan(
+        &registry,
+        "streamlit",
+        &facts,
+        &[("entrypoint", "pages/details.py")],
+    );
     assert_eq!(plan_ok.unwrap().launch.command[2], "pages/details.py");
 
-    let e = plan(&registry, "streamlit", &facts, &[("entrypoint", "missing.py")]).unwrap_err();
+    let e = plan(
+        &registry,
+        "streamlit",
+        &facts,
+        &[("entrypoint", "missing.py")],
+    )
+    .unwrap_err();
     assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
     assert_eq!(e.message, "no such file: missing.py");
 }
@@ -530,5 +573,8 @@ fn a_registry_is_shared_between_threads() {
         })
         .collect();
     let detected: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    assert_eq!(detected, ["fastapi", "shiny-python", "streamlit", "fastapi"]);
+    assert_eq!(
+        detected,
+        ["fastapi", "shiny-python", "streamlit", "fastapi"]
+    );
 }

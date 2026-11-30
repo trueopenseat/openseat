@@ -540,7 +540,7 @@ mod tests {
             let report = caps.report(protection).unwrap();
             assert!(matches!(&report.instances, Established::Missing { reason } if !reason.is_empty()));
         }
-        assert!(caps.warning.unwrap().starts_with(TESTING_ONLY_WARNING));
+        assert!(caps.warning.as_deref().unwrap().starts_with(TESTING_ONLY_WARNING));
         assert!(caps.require(&[]).is_ok(), "it requires nothing by default");
         let err = caps_err(dir.path());
         assert_eq!(err.code, ErrorCode::IsolationProtectionMissing);

@@ -133,14 +133,21 @@ fn optional_text<'a>(
 }
 
 /// The object a constructor made, or an error naming what was expected.
-fn made_by<'a>(value: Option<&'a Json>, kinds: &[&str], argument: &str) -> Result<&'a Object, String> {
+fn made_by<'a>(
+    value: Option<&'a Json>,
+    kinds: &[&str],
+    argument: &str,
+) -> Result<&'a Object, String> {
     let object = value.and_then(Json::as_object);
     let kind = object.and_then(|o| o.get(KIND)).and_then(Json::as_str);
     match (object, kind) {
         (Some(object), Some(kind)) if kinds.contains(&kind) => Ok(object),
         _ => {
             let made: Vec<String> = kinds.iter().map(|k| format!("{k}(...)")).collect();
-            Err(format!("`{argument}` must be made by {}", made.join(" or ")))
+            Err(format!(
+                "`{argument}` must be made by {}",
+                made.join(" or ")
+            ))
         }
     }
 }
@@ -239,9 +246,7 @@ impl Declaration {
         };
         let default = optional_text(object, "setting", "default")?;
         if let Some(reason) = default.and_then(|d| kind.refuses(d)) {
-            return Err(format!(
-                "the default of the setting `{name}` {reason}"
-            ));
+            return Err(format!("the default of the setting `{name}` {reason}"));
         }
         let doc = optional_text(object, "setting", "doc")?;
         Ok(SettingInfo {
@@ -359,7 +364,9 @@ fn environment(object: &Object, listing: &Listing) -> Result<EnvironmentPlan, Er
     if listing.get(lockfile).is_none() {
         return Err(Error::new(
             ErrorCode::PlanLockfileMissing,
-            format!("the bundle has no `{lockfile}`; add the lockfile to the project and deploy again"),
+            format!(
+                "the bundle has no `{lockfile}`; add the lockfile to the project and deploy again"
+            ),
         ));
     }
     let interpreter = if kind == "python_uv" { "python" } else { "r" };
@@ -482,7 +489,11 @@ fn readiness(object: &Object) -> Result<Readiness, String> {
                 .ok_or("http_get(): `expect_status` must be a list of status codes")
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let interval = duration("http_get", "interval", text(object, "http_get", "interval")?)?;
+    let interval = duration(
+        "http_get",
+        "interval",
+        text(object, "http_get", "interval")?,
+    )?;
     let timeout = optional_text(object, "http_get", "timeout")?
         .map(|t| duration("http_get", "timeout", t))
         .transpose()?;

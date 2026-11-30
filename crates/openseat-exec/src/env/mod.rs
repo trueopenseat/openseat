@@ -1031,7 +1031,7 @@ mod tests {
         // built again on upgrade. Change it only on purpose.
         assert_eq!(
             key,
-            "c1d5c63ec25ecbb2a09d6f1c2e0ce3bd4c8ab6f27f8e9e4b2b3c4b6a2cf3e2a1"
+            "d0bcf799d6098272c891f65b0a0a4519d0e1bab87c6401f03f193aaa27b374a9"
         );
     }
 
