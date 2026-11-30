@@ -217,11 +217,7 @@ impl LogTail {
     /// Reads every file to its end and stops the thread.
     pub fn shutdown(&self) {
         let _ = self.commands.send(Command::Stop);
-        let handle = self
-            .thread
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(handle) = handle {
             let _ = handle.join();
         }
@@ -266,21 +262,22 @@ struct Tailer {
 
 impl Tailer {
     fn follow(&mut self, path: PathBuf, attributes: Arc<LineAttributes>, start: StartAt) {
-        match self.files.get_mut(&path) {
-            Some(existing) => existing.attributes = attributes,
-            None => {
-                self.files.insert(
-                    path,
-                    Followed {
-                        attributes,
-                        start,
-                        open: None,
-                        partial: Vec::new(),
-                        skipping: false,
-                    },
-                );
-            }
+        if let Some(existing) = self.files.get_mut(&path) {
+            existing.attributes = attributes;
+            return;
         }
+        let mut followed = Followed {
+            attributes,
+            start,
+            open: None,
+            partial: Vec::new(),
+            skipping: false,
+        };
+        // The position is taken now. A file that appears later is new, and
+        // is read from its first byte whatever `start` says.
+        self.open(&path, &mut followed);
+        followed.start = StartAt::Beginning;
+        self.files.insert(path, followed);
     }
 
     fn unfollow(&mut self, path: &Path) {
@@ -439,7 +436,9 @@ impl Tailer {
     }
 
     fn emit(&mut self, attributes: &Arc<LineAttributes>, line: &[u8], truncated: bool) {
-        let add = |c: &AtomicU64| c.fetch_add(1, Ordering::Relaxed);
+        let add = |c: &AtomicU64| {
+            c.fetch_add(1, Ordering::Relaxed);
+        };
         add(&self.counters.lines);
         if truncated {
             add(&self.counters.truncated);
@@ -455,14 +454,12 @@ impl Tailer {
             observed: SystemTime::now(),
             attributes: attributes.clone(),
         };
-        match sink.export(record) {
-            Ok(()) => add(&self.counters.exported),
-            Err(Refused) => {
-                add(&self.counters.dropped);
-                self.drops.add(Signal::Logs, 1);
-                0
-            }
-        };
+        if sink.export(record).is_ok() {
+            add(&self.counters.exported);
+        } else {
+            add(&self.counters.dropped);
+            self.drops.add(Signal::Logs, 1);
+        }
     }
 }
 
@@ -609,7 +606,7 @@ mod tests {
         let path = f.dir.path().join("later.log");
         // Even when following from the end: the file is new, so nothing in
         // it was exported before.
-        f.tail.follow(&path, attrs("i1"), StartAt::Beginning);
+        f.tail.follow(&path, attrs("i1"), StartAt::End);
         assert!(f.tail.sync(LIMIT));
         assert_eq!(f.sink.bodies(), Vec::<String>::new());
         append(&path, "first\n");
@@ -761,8 +758,7 @@ mod tests {
     #[test]
     fn something_that_is_not_a_file_is_not_read() {
         let f = fixture();
-        f.tail
-            .follow(f.dir.path(), attrs("i1"), StartAt::Beginning);
+        f.tail.follow(f.dir.path(), attrs("i1"), StartAt::Beginning);
         assert!(f.tail.sync(LIMIT));
         assert_eq!(f.tail.stats().lines, 0);
     }
@@ -823,10 +819,7 @@ mod tests {
         fs::write(&path, b"ok\r\n\xff\xfe bad\n\n\0nul\n").unwrap();
         f.tail.follow(&path, attrs("i1"), StartAt::Beginning);
         assert!(f.tail.sync(LIMIT));
-        assert_eq!(
-            f.sink.bodies(),
-            ["ok", "\u{fffd}\u{fffd} bad", "", "\0nul"]
-        );
+        assert_eq!(f.sink.bodies(), ["ok", "\u{fffd}\u{fffd} bad", "", "\0nul"]);
     }
 
     #[test]

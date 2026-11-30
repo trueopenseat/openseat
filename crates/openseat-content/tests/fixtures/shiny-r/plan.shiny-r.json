@@ -1,0 +1,41 @@
+{
+  "defaults": {
+    "capacity": {
+      "slots_per_instance": 20
+    },
+    "launch": {},
+    "resources": {},
+    "retention": {},
+    "session": {}
+  },
+  "environment": {
+    "kind": "r_renv",
+    "lockfile": "renv.lock"
+  },
+  "launch": {
+    "command": [
+      "{r}/Rscript",
+      "--vanilla",
+      "{env}/openseat/run-shiny.R",
+      ".",
+      "{socket}"
+    ],
+    "listen": {
+      "kind": "unix_socket"
+    },
+    "workdir": "{bundle}"
+  },
+  "plan_version": 1,
+  "readiness": {
+    "expect_status": [
+      200
+    ],
+    "interval": "1s",
+    "kind": "http_get",
+    "path": "/"
+  },
+  "routing": {
+    "websocket": true
+  },
+  "slot_unit": "session"
+}

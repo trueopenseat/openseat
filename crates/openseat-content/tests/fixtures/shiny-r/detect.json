@@ -1,0 +1,7 @@
+[
+  {
+    "content_type": "shiny-r",
+    "priority": 1,
+    "reason": "renv.lock with app.R or ui.R + server.R"
+  }
+]

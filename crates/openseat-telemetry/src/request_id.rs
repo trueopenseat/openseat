@@ -55,7 +55,12 @@ mod tests {
 
     #[test]
     fn a_short_incoming_id_of_safe_characters_is_kept() {
-        for id in ["a", "abc-123", "0193a5b2-7c1e-7000-8000-000000000000", "A_b.9"] {
+        for id in [
+            "a",
+            "abc-123",
+            "0193a5b2-7c1e-7000-8000-000000000000",
+            "A_b.9",
+        ] {
             assert_eq!(accept_or_generate(Some(id)), id);
         }
         let longest = "x".repeat(MAX_LEN);

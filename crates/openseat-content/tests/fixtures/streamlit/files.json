@@ -1,0 +1,18 @@
+{
+  "files": [
+    {
+      "path": "app.py"
+    },
+    {
+      "path": "pages/details.py"
+    },
+    {
+      "path": "uv.lock"
+    }
+  ],
+  "contents": {
+    "app.py": "import streamlit as st\n\nst.write(\"hello\")\n",
+    "pages/details.py": "import streamlit as st\n\nst.write(\"hello\")\n",
+    "uv.lock": "version = 1\nrevision = 2\nrequires-python = \">=3.12\"\n\n[[package]]\nname = \"anyio\"\nversion = \"4.9.0\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/anyio-4.9.0.tar.gz\", hash = \"sha256:0000\", size = 1 }\n\n[[package]]\nname = \"click\"\nversion = \"8.2.1\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/click-8.2.1.tar.gz\", hash = \"sha256:0000\", size = 1 }\n\n[[package]]\nname = \"h11\"\nversion = \"0.16.0\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/h11-0.16.0.tar.gz\", hash = \"sha256:0000\", size = 1 }\n\n[[package]]\nname = \"starlette\"\nversion = \"0.47.0\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/starlette-0.47.0.tar.gz\", hash = \"sha256:0000\", size = 1 }\n\n[[package]]\nname = \"uvicorn\"\nversion = \"0.35.0\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/uvicorn-0.35.0.tar.gz\", hash = \"sha256:0000\", size = 1 }\n\n[[package]]\nname = \"streamlit\"\nversion = \"1.67.0\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/streamlit-1.67.0.tar.gz\", hash = \"sha256:0000\", size = 1 }\n\n[[package]]\nname = \"tornado\"\nversion = \"6.5.1\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/tornado-6.5.1.tar.gz\", hash = \"sha256:0000\", size = 1 }\n"
+  }
+}

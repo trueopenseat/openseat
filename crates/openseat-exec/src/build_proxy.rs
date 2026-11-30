@@ -1,0 +1,552 @@
+//! The forward proxy that limits a build's network to the allowed package
+//! hosts.
+//!
+//! One proxy per build, on a loopback port used by that build alone. It
+//! serves `CONNECT` to the allowed hosts on port 443 and nothing else.
+//! Everything it refuses is written to the build's log, so that a publisher
+//! can see which host a package wanted.
+//!
+//! The proxy limits a build only where the build cannot reach the network
+//! any other way. That is the build sandbox's `network_policy` protection;
+//! on a backend without it, the proxy is a request, not a barrier.
+
+use crate::logs;
+use std::collections::BTreeSet;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::{JoinHandle, JoinSet};
+
+/// The longest request head accepted.
+const MAX_HEAD: usize = 8 * 1024;
+const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What a proxy serves.
+#[derive(Clone, Debug)]
+pub struct BuildProxyConfig {
+    /// Host names, compared whole and without regard to case.
+    pub allowed_hosts: Vec<String>,
+    /// Ports a `CONNECT` may name. `[443]` outside tests.
+    pub allowed_ports: Vec<u16>,
+    /// The build log, where refusals are written.
+    pub log: PathBuf,
+    /// How long connecting to a package host may take.
+    pub connect_timeout: Duration,
+}
+
+/// What a proxy saw, for classifying a failed build.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProxyReport {
+    /// Hosts that were asked for and refused, in order, each once.
+    pub denied: Vec<String>,
+    /// Allowed hosts that could not be connected to.
+    pub unreachable: Vec<String>,
+}
+
+struct Shared {
+    allowed_hosts: BTreeSet<String>,
+    allowed_ports: Vec<u16>,
+    log: PathBuf,
+    connect_timeout: Duration,
+    report: Mutex<ProxyReport>,
+}
+
+impl Shared {
+    fn note(&self, line: &str) {
+        // The log is for people; a failure to write it must not end a
+        // connection that is otherwise fine.
+        let _ = logs::append_line(&self.log, &format!("[proxy] {line}"));
+    }
+
+    fn record(&self, host: &str, denied: bool) {
+        let mut report = self.report.lock().unwrap_or_else(|e| e.into_inner());
+        let list = if denied {
+            &mut report.denied
+        } else {
+            &mut report.unreachable
+        };
+        if !list.iter().any(|h| h == host) {
+            list.push(host.to_owned());
+        }
+    }
+}
+
+/// A running proxy. It stops when `stop` is called or the value is dropped.
+pub struct BuildProxy {
+    port: u16,
+    shared: Arc<Shared>,
+    accept: JoinHandle<()>,
+}
+
+impl BuildProxy {
+    /// Starts a proxy for the allowed hosts on port 443.
+    pub async fn start(allowed_hosts: Vec<String>, log: PathBuf) -> io::Result<Self> {
+        Self::start_with(BuildProxyConfig {
+            allowed_hosts,
+            allowed_ports: vec![443],
+            log,
+            connect_timeout: Duration::from_secs(30),
+        })
+        .await
+    }
+
+    pub async fn start_with(config: BuildProxyConfig) -> io::Result<Self> {
+        // Loopback only, and a port the system chooses for this build.
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
+        let port = listener.local_addr()?.port();
+        let shared = Arc::new(Shared {
+            allowed_hosts: config
+                .allowed_hosts
+                .iter()
+                .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect(),
+            allowed_ports: config.allowed_ports,
+            log: config.log,
+            connect_timeout: config.connect_timeout,
+            report: Mutex::new(ProxyReport::default()),
+        });
+        let accept = tokio::spawn(accept_loop(listener, Arc::clone(&shared)));
+        Ok(Self {
+            port,
+            shared,
+            accept,
+        })
+    }
+
+    /// The loopback port the build is pointed at.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The value for `HTTPS_PROXY`.
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// What the proxy has seen so far.
+    pub fn report(&self) -> ProxyReport {
+        self.shared
+            .report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Stops the proxy and every connection through it.
+    pub async fn stop(mut self) -> ProxyReport {
+        self.accept.abort();
+        // Wait until the listener and the tunnels are really gone.
+        let _ = (&mut self.accept).await;
+        self.report()
+    }
+}
+
+impl Drop for BuildProxy {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
+    // The connections live in this set, so that they end with the loop.
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    connections.spawn(serve(stream, Arc::clone(&shared)));
+                }
+                // Out of descriptors or the like: wait and go on.
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            },
+            Some(_) = connections.join_next() => {}
+        }
+    }
+}
+
+/// What a request head asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum Request {
+    Connect { host: String, port: u16 },
+    /// A well-formed request that is not a `CONNECT`.
+    Other { method: String, target: String },
+}
+
+/// Parses the first line of a request head.
+fn parse_request(head: &[u8]) -> Option<Request> {
+    let line = head.split(|b| *b == b'\n').next()?;
+    let line = std::str::from_utf8(line).ok()?.trim_end_matches('\r');
+    let mut parts = line.split(' ');
+    let (method, target, version) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || !version.starts_with("HTTP/1.") || method.is_empty() {
+        return None;
+    }
+    if method != "CONNECT" {
+        return Some(Request::Other {
+            method: method.to_owned(),
+            target: target.to_owned(),
+        });
+    }
+    let (host, port) = target.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    let valid = !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+    valid.then(|| Request::Connect {
+        host: host.trim_end_matches('.').to_ascii_lowercase(),
+        port,
+    })
+}
+
+async fn refuse(stream: &mut TcpStream, status: &str, why: &str) {
+    let answer = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{why}",
+        why.len()
+    );
+    let _ = stream.write_all(answer.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+async fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
+    let mut head = Vec::new();
+    let mut buf = [0u8; 1024];
+    let read_head = async {
+        loop {
+            if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Some(end + 4);
+            }
+            if head.len() > MAX_HEAD {
+                return None;
+            }
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => head.extend_from_slice(&buf[..n]),
+            }
+        }
+    };
+    let Ok(Some(head_len)) = tokio::time::timeout(HEAD_TIMEOUT, read_head).await else {
+        shared.note("refused a request that was not a complete HTTP request head");
+        refuse(&mut stream, "400 Bad Request", "not an HTTP request\n").await;
+        return;
+    };
+    let (host, port) = match parse_request(&head[..head_len]) {
+        Some(Request::Connect { host, port }) => (host, port),
+        Some(Request::Other { method, target }) => {
+            shared.note(&format!(
+                "refused `{} {}`: only CONNECT to the allowed hosts is served",
+                method.escape_debug(),
+                target.escape_debug()
+            ));
+            if let Some(host) = host_of_target(&target) {
+                shared.record(&host, true);
+            }
+            refuse(
+                &mut stream,
+                "405 Method Not Allowed",
+                "this proxy serves only CONNECT to the allowed package hosts\n",
+            )
+            .await;
+            return;
+        }
+        None => {
+            shared.note("refused a request whose first line could not be read");
+            refuse(&mut stream, "400 Bad Request", "not a request this proxy reads\n").await;
+            return;
+        }
+    };
+    if !shared.allowed_hosts.contains(&host) || !shared.allowed_ports.contains(&port) {
+        shared.note(&format!(
+            "refused a connection to {host}:{port}: not in `repositories.allowed_hosts`"
+        ));
+        let name = if port == 443 {
+            host.clone()
+        } else {
+            format!("{host}:{port}")
+        };
+        shared.record(&name, true);
+        refuse(
+            &mut stream,
+            "403 Forbidden",
+            "this host is not in the server's allowed package hosts\n",
+        )
+        .await;
+        return;
+    }
+    let connecting = TcpStream::connect((host.as_str(), port));
+    let mut upstream = match tokio::time::timeout(shared.connect_timeout, connecting).await {
+        Ok(Ok(upstream)) => upstream,
+        Ok(Err(e)) => {
+            shared.note(&format!("cannot connect to {host}:{port}: {e}"));
+            shared.record(&host, false);
+            refuse(&mut stream, "502 Bad Gateway", "cannot connect to the package host\n").await;
+            return;
+        }
+        Err(_) => {
+            shared.note(&format!("cannot connect to {host}:{port}: timed out"));
+            shared.record(&host, false);
+            refuse(&mut stream, "504 Gateway Timeout", "the package host did not answer\n").await;
+            return;
+        }
+    };
+    if stream
+        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        .await
+        .is_err()
+    {
+        return;
+    }
+    // Bytes the client sent after the head belong to the tunnel.
+    if head.len() > head_len && upstream.write_all(&head[head_len..]).await.is_err() {
+        return;
+    }
+    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+}
+
+/// The host a plain-HTTP proxy request names, for the report.
+fn host_of_target(target: &str) -> Option<String> {
+    let rest = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = host.split(':').next()?;
+    let valid = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+    valid.then(|| host.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A TCP server on loopback that answers every connection by echoing
+    /// what it receives, in upper case.
+    async fn shouting_server() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut conn, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = conn.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = conn.write_all(&buf[..n].to_ascii_uppercase()).await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    async fn proxy_for(hosts: &[&str], ports: &[u16], dir: &std::path::Path) -> BuildProxy {
+        BuildProxy::start_with(BuildProxyConfig {
+            allowed_hosts: hosts.iter().map(|h| (*h).to_owned()).collect(),
+            allowed_ports: ports.to_vec(),
+            log: dir.join("build.log"),
+            connect_timeout: Duration::from_secs(5),
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Sends one request head through the proxy and returns the client's
+    /// connection and the proxy's answer head.
+    async fn request(proxy: &BuildProxy, head: &str) -> (TcpStream, String) {
+        let mut client = TcpStream::connect(("127.0.0.1", proxy.port())).await.unwrap();
+        client.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        let mut byte = [0u8; 1];
+        while !answer.ends_with(b"\r\n\r\n") {
+            if client.read(&mut byte).await.unwrap() == 0 {
+                break;
+            }
+            answer.push(byte[0]);
+        }
+        (client, String::from_utf8(answer).unwrap())
+    }
+
+    fn log(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join("build.log")).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_connect_to_an_allowed_host_is_tunnelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = shouting_server().await;
+        let proxy = proxy_for(&["LocalHost"], &[target], dir.path()).await;
+        let head = format!("CONNECT localhost:{target} HTTP/1.1\r\nHost: localhost:{target}\r\n\r\n");
+        let (mut client, answer) = request(&proxy, &head).await;
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        client.write_all(b"hello through the tunnel").await.unwrap();
+        let mut buf = [0u8; 24];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"HELLO THROUGH THE TUNNEL");
+        assert_eq!(proxy.stop().await, ProxyReport::default());
+        assert_eq!(log(dir.path()), "", "nothing was refused");
+    }
+
+    #[tokio::test]
+    async fn bytes_sent_with_the_request_head_reach_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = shouting_server().await;
+        let proxy = proxy_for(&["localhost"], &[target], dir.path()).await;
+        let head = format!("CONNECT localhost:{target} HTTP/1.1\r\n\r\nearly");
+        let (mut client, answer) = request(&proxy, &head).await;
+        assert!(answer.starts_with("HTTP/1.1 200 "));
+        let mut buf = [0u8; 5];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"EARLY");
+    }
+
+    #[tokio::test]
+    async fn a_connect_to_another_host_is_refused_and_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = shouting_server().await;
+        let proxy = proxy_for(&["localhost"], &[target], dir.path()).await;
+        for host in [
+            "evil.example",
+            // An allowed name as a part of another name is another host.
+            "localhost.evil.example",
+            "notlocalhost",
+            // The address of an allowed host is not the allowed host.
+            "127.0.0.1",
+        ] {
+            let head = format!("CONNECT {host}:{target} HTTP/1.1\r\n\r\n");
+            let (mut client, answer) = request(&proxy, &head).await;
+            assert!(answer.starts_with("HTTP/1.1 403 "), "{host}: {answer}");
+            // The connection is closed, not tunnelled.
+            let mut rest = Vec::new();
+            client.read_to_end(&mut rest).await.unwrap();
+            let _ = client.write_all(b"data").await;
+            assert!(!String::from_utf8_lossy(&rest).contains("DATA"));
+        }
+        let text = log(dir.path());
+        assert!(text.contains(&format!("[proxy] refused a connection to evil.example:{target}")), "{text}");
+        let report = proxy.stop().await;
+        assert_eq!(report.denied.len(), 4);
+        assert!(report.denied[0].starts_with("evil.example"));
+        assert!(report.unreachable.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_allowed_host_on_another_port_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = shouting_server().await;
+        // The real rule: port 443 only.
+        let proxy = BuildProxy::start(vec!["localhost".into()], dir.path().join("build.log"))
+            .await
+            .unwrap();
+        let head = format!("CONNECT localhost:{target} HTTP/1.1\r\n\r\n");
+        let (_client, answer) = request(&proxy, &head).await;
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        assert_eq!(proxy.report().denied, [format!("localhost:{target}")]);
+        assert!(proxy.url().starts_with("http://127.0.0.1:"));
+    }
+
+    #[tokio::test]
+    async fn anything_but_connect_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = proxy_for(&["localhost"], &[443], dir.path()).await;
+        let (_c, answer) = request(&proxy, "GET http://localhost/simple/ HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(answer.starts_with("HTTP/1.1 405 "), "{answer}");
+        let (_c, answer) = request(&proxy, "GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(answer.starts_with("HTTP/1.1 405 "), "{answer}");
+        for garbage in [
+            "\r\n\r\n",
+            "CONNECT localhost HTTP/1.1\r\n\r\n",
+            "CONNECT localhost:99999 HTTP/1.1\r\n\r\n",
+            "CONNECT [::1]:443 HTTP/1.1\r\n\r\n",
+            "CONNECT user@localhost:443 HTTP/1.1\r\n\r\n",
+            "CONNECT localhost:443 SPDY/3\r\n\r\n",
+            "CONNECT  localhost:443 HTTP/1.1\r\n\r\n",
+        ] {
+            let (_c, answer) = request(&proxy, garbage).await;
+            assert!(answer.starts_with("HTTP/1.1 400 "), "{garbage:?}: {answer}");
+        }
+        let text = log(dir.path());
+        assert!(text.contains("refused `GET http://localhost/simple/`"), "{text}");
+        assert_eq!(proxy.stop().await.denied, ["localhost"]);
+    }
+
+    #[tokio::test]
+    async fn an_endless_request_head_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = proxy_for(&["localhost"], &[443], dir.path()).await;
+        let mut client = TcpStream::connect(("127.0.0.1", proxy.port())).await.unwrap();
+        let junk = vec![b'a'; MAX_HEAD * 2];
+        // The proxy may close before everything is written.
+        let _ = client.write_all(&junk).await;
+        let mut answer = Vec::new();
+        let _ = client.read_to_end(&mut answer).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.is_empty() || text.starts_with("HTTP/1.1 400 "), "{text}");
+        assert!(log(dir.path()).contains("not a complete HTTP request head"));
+    }
+
+    #[tokio::test]
+    async fn an_allowed_host_that_does_not_answer_is_reported_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        // A port nothing listens on: bind, note the port, close.
+        let closed = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let proxy = proxy_for(&["localhost"], &[closed], dir.path()).await;
+        let head = format!("CONNECT localhost:{closed} HTTP/1.1\r\n\r\n");
+        let (_client, answer) = request(&proxy, &head).await;
+        assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
+        let report = proxy.stop().await;
+        assert_eq!(report.unreachable, ["localhost"]);
+        assert!(report.denied.is_empty());
+        assert!(log(dir.path()).contains("cannot connect to localhost"));
+    }
+
+    #[tokio::test]
+    async fn stopping_the_proxy_ends_its_tunnels_and_its_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = shouting_server().await;
+        let proxy = proxy_for(&["localhost"], &[target], dir.path()).await;
+        let port = proxy.port();
+        let head = format!("CONNECT localhost:{target} HTTP/1.1\r\n\r\n");
+        let (mut client, answer) = request(&proxy, &head).await;
+        assert!(answer.starts_with("HTTP/1.1 200 "));
+        proxy.stop().await;
+        let mut buf = [0u8; 8];
+        let _ = client.write_all(b"late").await;
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("the tunnel was closed")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+        assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    }
+
+    #[test]
+    fn request_lines_are_parsed_strictly() {
+        assert_eq!(
+            parse_request(b"CONNECT Files.PythonHosted.org.:443 HTTP/1.1\r\n"),
+            Some(Request::Connect {
+                host: "files.pythonhosted.org".into(),
+                port: 443
+            })
+        );
+        assert_eq!(parse_request(b"CONNECT a_b:443 HTTP/1.1\r\n"), None);
+        assert_eq!(parse_request(b"CONNECT :443 HTTP/1.1\r\n"), None);
+        assert_eq!(parse_request(b"\xff\xfe\r\n"), None);
+    }
+}

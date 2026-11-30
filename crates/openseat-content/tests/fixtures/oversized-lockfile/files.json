@@ -1,0 +1,14 @@
+{
+  "files": [
+    {
+      "path": "main.py"
+    },
+    {
+      "path": "uv.lock",
+      "size": 2097152
+    }
+  ],
+  "contents": {
+    "main.py": "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/\")\ndef root():\n    return {\"ok\": True}\n"
+  }
+}

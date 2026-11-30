@@ -1,0 +1,18 @@
+{
+  "files": [
+    {
+      "path": "main.py"
+    },
+    {
+      "path": "app.py"
+    },
+    {
+      "path": "requirements.txt"
+    }
+  ],
+  "contents": {
+    "main.py": "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/\")\ndef root():\n    return {\"ok\": True}\n",
+    "app.py": "import streamlit as st\n\nst.write(\"hello\")\n",
+    "requirements.txt": "fastapi\nuvicorn\nstreamlit\n"
+  }
+}

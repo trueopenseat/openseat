@@ -364,10 +364,20 @@ mod tests {
                 "openseat.space",
             ],
         ),
-        ("openseat.instances", "gauge", "", &["openseat.space", "state"]),
+        (
+            "openseat.instances",
+            "gauge",
+            "",
+            &["openseat.space", "state"],
+        ),
         ("openseat.slots.in_use", "gauge", "", &["openseat.space"]),
         ("openseat.slots.total", "gauge", "", &["openseat.space"]),
-        ("openseat.requests.waiting", "gauge", "", &["openseat.space"]),
+        (
+            "openseat.requests.waiting",
+            "gauge",
+            "",
+            &["openseat.space"],
+        ),
         (
             "openseat.slot.wait.duration",
             "histogram",
@@ -392,7 +402,12 @@ mod tests {
             "",
             &["openseat.content_type", "result", "error.type"],
         ),
-        ("openseat.build.duration", "histogram", "s", &["kind", "result"]),
+        (
+            "openseat.build.duration",
+            "histogram",
+            "s",
+            &["kind", "result"],
+        ),
         ("openseat.environment.reused", "counter", "", &["kind"]),
         ("openseat.telemetry.dropped", "counter", "", &["signal"]),
     ];
@@ -437,7 +452,11 @@ mod tests {
                                 }
                                 MetricData::Sum(s) => {
                                     s.data_points().for_each(|p| note(&mut p.attributes()));
-                                    if s.is_monotonic() { "counter" } else { "updown" }
+                                    if s.is_monotonic() {
+                                        "counter"
+                                    } else {
+                                        "updown"
+                                    }
                                 }
                                 MetricData::Histogram(h) => {
                                     h.data_points().for_each(|p| note(&mut p.attributes()));

@@ -1,0 +1,43 @@
+{
+  "defaults": {
+    "capacity": {
+      "slots_per_instance": 1
+    },
+    "launch": {},
+    "resources": {},
+    "retention": {},
+    "session": {}
+  },
+  "environment": {
+    "kind": "r_renv",
+    "lockfile": "renv.lock",
+    "r": "4.5"
+  },
+  "launch": {
+    "command": [
+      "{r}/Rscript",
+      "--vanilla",
+      "{env}/openseat/run-plumber.R",
+      "plumber.R",
+      "{socket}"
+    ],
+    "listen": {
+      "kind": "unix_socket"
+    },
+    "workdir": "{bundle}"
+  },
+  "plan_version": 1,
+  "readiness": {
+    "expect_status": [
+      200,
+      404
+    ],
+    "interval": "1s",
+    "kind": "http_get",
+    "path": "/"
+  },
+  "routing": {
+    "websocket": false
+  },
+  "slot_unit": "request"
+}

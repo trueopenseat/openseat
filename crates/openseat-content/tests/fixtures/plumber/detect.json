@@ -1,0 +1,7 @@
+[
+  {
+    "content_type": "plumber",
+    "priority": 0,
+    "reason": "plumber.R and renv.lock lists the plumber package"
+  }
+]

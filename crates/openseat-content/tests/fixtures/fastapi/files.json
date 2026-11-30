@@ -1,0 +1,31 @@
+{
+  "files": [
+    {
+      "path": "main.py"
+    },
+    {
+      "path": "pyproject.toml"
+    },
+    {
+      "path": "uv.lock"
+    },
+    {
+      "path": "openseat.toml"
+    },
+    {
+      "path": "data/cities.parquet",
+      "size": 48211003
+    },
+    {
+      "path": "scripts/seed.sh",
+      "size": 211,
+      "mode": 493
+    }
+  ],
+  "contents": {
+    "main.py": "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/\")\ndef root():\n    return {\"ok\": True}\n",
+    "pyproject.toml": "[project]\nname = \"demo\"\nversion = \"0.1.0\"\nrequires-python = \">=3.12\"\ndependencies = []\n",
+    "uv.lock": "version = 1\nrevision = 2\nrequires-python = \">=3.12\"\n\n[[package]]\nname = \"anyio\"\nversion = \"4.9.0\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/anyio-4.9.0.tar.gz\", hash = \"sha256:0000\", size = 1 }\n\n[[package]]\nname = \"click\"\nversion = \"8.2.1\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/click-8.2.1.tar.gz\", hash = \"sha256:0000\", size = 1 }\n\n[[package]]\nname = \"h11\"\nversion = \"0.16.0\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/h11-0.16.0.tar.gz\", hash = \"sha256:0000\", size = 1 }\n\n[[package]]\nname = \"starlette\"\nversion = \"0.47.0\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/starlette-0.47.0.tar.gz\", hash = \"sha256:0000\", size = 1 }\n\n[[package]]\nname = \"uvicorn\"\nversion = \"0.35.0\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/uvicorn-0.35.0.tar.gz\", hash = \"sha256:0000\", size = 1 }\n\n[[package]]\nname = \"fastapi\"\nversion = \"0.116.1\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/fastapi-0.116.1.tar.gz\", hash = \"sha256:0000\", size = 1 }\n\n[[package]]\nname = \"pydantic\"\nversion = \"2.11.7\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/pydantic-2.11.7.tar.gz\", hash = \"sha256:0000\", size = 1 }\n",
+    "openseat.toml": "schema_version = 1\n\n[space]\nname = \"api\"\ntype = \"fastapi\"\n"
+  }
+}

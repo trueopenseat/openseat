@@ -1,0 +1,7 @@
+[
+  {
+    "content_type": "shiny-python",
+    "priority": 1,
+    "reason": "app.py and the lockfile lists the shiny package"
+  }
+]

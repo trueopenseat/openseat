@@ -183,7 +183,13 @@ impl<T: Send + 'static> Queue<T> {
         self.shared.work.notify_one();
         while !state.stopped {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                // Account for what is queued now: the worker may be inside
+                // an export for a long time yet.
                 state.abandon = true;
+                let queued = state.items.len() as u64;
+                state.items.clear();
+                drop(state);
+                self.shared.drops.add(self.shared.signal, queued);
                 self.shared.work.notify_one();
                 return false;
             };
@@ -416,8 +422,10 @@ struct LogSink<E>(E);
 
 impl<E: LogExporter + 'static> BatchSink<OwnedLog> for LogSink<E> {
     fn export(&mut self, batch: Vec<OwnedLog>) -> bool {
-        let refs: Vec<(&SdkLogRecord, &InstrumentationScope)> =
-            batch.iter().map(|(record, scope)| (record, scope)).collect();
+        let refs: Vec<(&SdkLogRecord, &InstrumentationScope)> = batch
+            .iter()
+            .map(|(record, scope)| (record, scope))
+            .collect();
         block_on(self.0.export(LogBatch::new(&refs))).is_ok()
     }
     fn set_resource(&mut self, resource: &Resource) {
@@ -537,7 +545,12 @@ mod tests {
         }
     }
 
-    fn queue(capacity: usize, batch_size: usize, delay_ms: u64, probe: &Probe) -> (Queue<u32>, Arc<DropCounts>) {
+    fn queue(
+        capacity: usize,
+        batch_size: usize,
+        delay_ms: u64,
+        probe: &Probe,
+    ) -> (Queue<u32>, Arc<DropCounts>) {
         let drops = Arc::new(DropCounts::default());
         let q = Queue::start(
             Signal::Traces,
@@ -587,7 +600,11 @@ mod tests {
         for i in 0..10_000 {
             q.push(i);
         }
-        assert!(start.elapsed() < Duration::from_millis(250), "{:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "{:?}",
+            start.elapsed()
+        );
         probe.slow_ms.store(0, Ordering::SeqCst);
         assert!(q.close(Duration::from_secs(10)));
         let exported = probe.total() as u64;

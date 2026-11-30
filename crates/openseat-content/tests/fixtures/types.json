@@ -1,0 +1,112 @@
+[
+  {
+    "api_version": 1,
+    "definition_version": "1.0.0",
+    "kind": "service",
+    "name": "fastapi",
+    "settings": [
+      {
+        "default": "main:app",
+        "doc": "module:object of the ASGI application",
+        "name": "entrypoint",
+        "type": "string"
+      },
+      {
+        "default": null,
+        "doc": null,
+        "name": "python",
+        "type": "version"
+      }
+    ],
+    "slot_unit": "request",
+    "verified": true
+  },
+  {
+    "api_version": 1,
+    "definition_version": "0.1.0",
+    "kind": "service",
+    "name": "plumber",
+    "settings": [
+      {
+        "default": "plumber.R",
+        "doc": "the file that defines the API",
+        "name": "entrypoint",
+        "type": "path"
+      },
+      {
+        "default": null,
+        "doc": null,
+        "name": "r",
+        "type": "version"
+      }
+    ],
+    "slot_unit": "request",
+    "verified": false
+  },
+  {
+    "api_version": 1,
+    "definition_version": "1.0.0",
+    "kind": "service",
+    "name": "shiny-python",
+    "settings": [
+      {
+        "default": "app:app",
+        "doc": null,
+        "name": "entrypoint",
+        "type": "string"
+      },
+      {
+        "default": null,
+        "doc": null,
+        "name": "python",
+        "type": "version"
+      }
+    ],
+    "slot_unit": "session",
+    "verified": true
+  },
+  {
+    "api_version": 1,
+    "definition_version": "0.1.0",
+    "kind": "service",
+    "name": "shiny-r",
+    "settings": [
+      {
+        "default": ".",
+        "doc": null,
+        "name": "appdir",
+        "type": "path"
+      },
+      {
+        "default": null,
+        "doc": null,
+        "name": "r",
+        "type": "version"
+      }
+    ],
+    "slot_unit": "session",
+    "verified": false
+  },
+  {
+    "api_version": 1,
+    "definition_version": "0.1.0",
+    "kind": "service",
+    "name": "streamlit",
+    "settings": [
+      {
+        "default": "app.py",
+        "doc": null,
+        "name": "entrypoint",
+        "type": "path"
+      },
+      {
+        "default": null,
+        "doc": null,
+        "name": "python",
+        "type": "version"
+      }
+    ],
+    "slot_unit": "session",
+    "verified": true
+  }
+]

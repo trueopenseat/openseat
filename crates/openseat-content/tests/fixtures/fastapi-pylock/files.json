@@ -1,0 +1,14 @@
+{
+  "files": [
+    {
+      "path": "main.py"
+    },
+    {
+      "path": "pylock.toml"
+    }
+  ],
+  "contents": {
+    "main.py": "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/\")\ndef root():\n    return {\"ok\": True}\n",
+    "pylock.toml": "lock-version = \"1.0\"\ncreated-by = \"uv\"\nrequires-python = \">=3.12\"\n\n[[packages]]\nname = \"anyio\"\nversion = \"4.9.0\"\nwheels = [{ url = \"https://files.pythonhosted.org/packages/anyio-4.9.0-py3-none-any.whl\", hashes = { sha256 = \"0000\" } }]\n\n[[packages]]\nname = \"click\"\nversion = \"8.2.1\"\nwheels = [{ url = \"https://files.pythonhosted.org/packages/click-8.2.1-py3-none-any.whl\", hashes = { sha256 = \"0000\" } }]\n\n[[packages]]\nname = \"h11\"\nversion = \"0.16.0\"\nwheels = [{ url = \"https://files.pythonhosted.org/packages/h11-0.16.0-py3-none-any.whl\", hashes = { sha256 = \"0000\" } }]\n\n[[packages]]\nname = \"starlette\"\nversion = \"0.47.0\"\nwheels = [{ url = \"https://files.pythonhosted.org/packages/starlette-0.47.0-py3-none-any.whl\", hashes = { sha256 = \"0000\" } }]\n\n[[packages]]\nname = \"uvicorn\"\nversion = \"0.35.0\"\nwheels = [{ url = \"https://files.pythonhosted.org/packages/uvicorn-0.35.0-py3-none-any.whl\", hashes = { sha256 = \"0000\" } }]\n\n[[packages]]\nname = \"FastAPI\"\nversion = \"0.116.1\"\nwheels = [{ url = \"https://files.pythonhosted.org/packages/FastAPI-0.116.1-py3-none-any.whl\", hashes = { sha256 = \"0000\" } }]\n"
+  }
+}

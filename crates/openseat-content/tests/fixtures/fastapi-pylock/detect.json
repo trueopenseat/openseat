@@ -1,0 +1,7 @@
+[
+  {
+    "content_type": "fastapi",
+    "priority": 0,
+    "reason": "lockfile lists the fastapi package"
+  }
+]

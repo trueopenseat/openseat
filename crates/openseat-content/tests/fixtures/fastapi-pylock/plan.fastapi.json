@@ -1,0 +1,43 @@
+{
+  "defaults": {
+    "capacity": {
+      "slots_per_instance": 50
+    },
+    "launch": {},
+    "resources": {},
+    "retention": {},
+    "session": {}
+  },
+  "environment": {
+    "kind": "python_uv",
+    "lockfile": "pylock.toml"
+  },
+  "launch": {
+    "command": [
+      "{env}/bin/uvicorn",
+      "main:app",
+      "--uds",
+      "{socket}",
+      "--root-path",
+      "{base_path}"
+    ],
+    "listen": {
+      "kind": "unix_socket"
+    },
+    "workdir": "{bundle}"
+  },
+  "plan_version": 1,
+  "readiness": {
+    "expect_status": [
+      200,
+      404
+    ],
+    "interval": "500ms",
+    "kind": "http_get",
+    "path": "/openapi.json"
+  },
+  "routing": {
+    "websocket": true
+  },
+  "slot_unit": "request"
+}

@@ -1,0 +1,534 @@
+//! Each built-in definition against its fixtures. The expected results are
+//! JSON files beside the fixtures; a change to a definition or to the
+//! conversion shows up as a difference here.
+//!
+//! To write the expected files anew after an intended change, run the tests
+//! with `OPENSEAT_UPDATE_SNAPSHOTS=1` and read the differences before
+//! keeping them.
+
+mod common;
+
+use common::{Recording, all_types, bundle, fixtures, plan, platform, runtime, space};
+use openseat_content::{
+    BuiltinOptions, Limits, MemoryBundle, RUN_STREAMLIT, RUNTIME_SCRIPTS, Registry,
+};
+use openseat_types::ErrorCode;
+use openseat_types::plan::{EnvironmentPlan, Placeholders, Plan, SlotUnit};
+use openseat_types::settings::{OperatorLimits, ServerDefaults, SpaceSettings, resolve};
+use serde_json::{Value, json};
+
+/// Compares `actual` with the stored file, or stores it when asked to.
+fn assert_snapshot(case: &str, name: &str, actual: &Value) {
+    let path = fixtures().join(case).join(name);
+    let text = serde_json::to_string_pretty(actual).unwrap() + "\n";
+    if std::env::var_os("OPENSEAT_UPDATE_SNAPSHOTS").is_some() {
+        std::fs::write(&path, text).unwrap();
+        return;
+    }
+    let stored = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}; run with OPENSEAT_UPDATE_SNAPSHOTS=1 to write it",
+            path.display()
+        )
+    });
+    let stored: Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(
+        *actual,
+        stored,
+        "{} differs; the result now is:\n{text}",
+        path.display()
+    );
+}
+
+fn detection(registry: &Registry, case: &str) -> Value {
+    let report = registry.detect_report(&bundle(case));
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    serde_json::to_value(report.matches).unwrap()
+}
+
+/// Detects and plans a fixture for a type and compares both with the
+/// stored results.
+fn check(case: &str, content_type: &str, settings: &[(&str, &str)]) -> Plan {
+    let registry = all_types();
+    assert_snapshot(case, "detect.json", &detection(&registry, case));
+    let plan = plan(&registry, content_type, &bundle(case), settings).unwrap();
+    assert_snapshot(
+        case,
+        &format!("plan.{content_type}.json"),
+        &serde_json::to_value(&plan).unwrap(),
+    );
+    // What is stored reads back as the same plan, and is still valid.
+    let stored: Plan = serde_json::from_value(serde_json::to_value(&plan).unwrap()).unwrap();
+    assert_eq!(stored, plan);
+    stored.validate().unwrap();
+    plan
+}
+
+fn placeholders() -> Placeholders {
+    Placeholders {
+        socket: "/run/openseat/i/abc/s".to_owned(),
+        base_path: String::new(),
+        env: "/var/lib/openseat/envs/e1".to_owned(),
+        bundle: "/var/lib/openseat/bundles/b1".to_owned(),
+        space_data: "/var/lib/openseat/spaces/s1/data".to_owned(),
+        r: None,
+    }
+}
+
+fn command(plan: &Plan, values: &Placeholders) -> Vec<String> {
+    plan.launch
+        .command
+        .iter()
+        .map(|argument| values.substitute(argument).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_fastapi_project_is_detected_and_planned() {
+    let plan = check("fastapi", "fastapi", &[]);
+    assert_eq!(plan.slot_unit, SlotUnit::Request);
+    assert_eq!(
+        command(&plan, &placeholders()),
+        [
+            "/var/lib/openseat/envs/e1/bin/uvicorn",
+            "main:app",
+            "--uds",
+            "/run/openseat/i/abc/s",
+            "--root-path",
+            ""
+        ]
+    );
+    assert_eq!(plan.defaults.capacity.slots_per_instance, Some(50));
+}
+
+#[test]
+fn a_fastapi_project_with_a_pylock_file_is_planned_from_it() {
+    let plan = check("fastapi-pylock", "fastapi", &[]);
+    assert_eq!(
+        plan.environment,
+        EnvironmentPlan::PythonUv {
+            lockfile: "pylock.toml".to_owned(),
+            python: None
+        }
+    );
+}
+
+#[test]
+fn a_shiny_for_python_project_is_detected_and_planned() {
+    let plan = check("shiny-python", "shiny-python", &[]);
+    assert_eq!(plan.slot_unit, SlotUnit::Session);
+    assert!(plan.routing.websocket);
+}
+
+#[test]
+fn a_streamlit_project_is_planned_with_the_launch_script_the_crate_ships() {
+    let plan = check("streamlit", "streamlit", &[]);
+    let command = command(&plan, &placeholders());
+    assert_eq!(command[0], "/var/lib/openseat/envs/e1/bin/python");
+    // The plan names the script where the deployer installs it.
+    assert_eq!(
+        command[1],
+        format!(
+            "/var/lib/openseat/envs/e1/{}/{}",
+            openseat_content::ENV_SCRIPT_DIR,
+            RUN_STREAMLIT.file_name
+        )
+    );
+    assert_eq!(&command[2..], ["app.py", "/run/openseat/i/abc/s"]);
+    assert_eq!(RUNTIME_SCRIPTS, [RUN_STREAMLIT]);
+    assert_eq!(RUN_STREAMLIT.content_type, "streamlit");
+    assert!(RUN_STREAMLIT.text.contains("server._bind_socket = _bind"));
+    assert!(RUN_STREAMLIT.text.contains("socket.AF_UNIX"));
+}
+
+#[test]
+fn a_shiny_for_r_project_is_detected_and_planned_by_the_unconfirmed_type() {
+    let plan = check("shiny-r", "shiny-r", &[]);
+    assert_eq!(
+        plan.environment,
+        EnvironmentPlan::RRenv {
+            lockfile: "renv.lock".to_owned(),
+            r: None
+        }
+    );
+    let values = Placeholders {
+        r: Some("/opt/R/4.5.1/bin".to_owned()),
+        ..placeholders()
+    };
+    assert_eq!(command(&plan, &values)[0], "/opt/R/4.5.1/bin/Rscript");
+}
+
+#[test]
+fn a_plumber_project_is_detected_and_planned_by_the_unconfirmed_type() {
+    let plan = check("plumber", "plumber", &[("r", "4.5")]);
+    assert_eq!(plan.slot_unit, SlotUnit::Request);
+    assert_eq!(plan.defaults.capacity.slots_per_instance, Some(1));
+    assert_eq!(
+        plan.environment,
+        EnvironmentPlan::RRenv {
+            lockfile: "renv.lock".to_owned(),
+            r: Some("4.5".to_owned())
+        }
+    );
+}
+
+#[test]
+fn type_settings_reach_the_plan() {
+    let plan = check(
+        "shiny-and-fastapi",
+        "fastapi",
+        &[("entrypoint", "service.api:application"), ("python", "3.13")],
+    );
+    assert_eq!(plan.launch.command[1], "service.api:application");
+    assert_eq!(
+        plan.environment,
+        EnvironmentPlan::PythonUv {
+            lockfile: "uv.lock".to_owned(),
+            python: Some("3.13".to_owned())
+        }
+    );
+}
+
+#[test]
+fn a_project_that_fits_two_types_offers_the_higher_priority_first() {
+    let matches = all_types().detect(&bundle("shiny-and-fastapi"));
+    let names: Vec<(&str, i32)> = matches
+        .iter()
+        .map(|m| (m.content_type.as_str(), m.priority))
+        .collect();
+    assert_eq!(names, [("shiny-python", 1), ("fastapi", 0)]);
+    assert!(matches[0].reason.contains("shiny"));
+}
+
+#[test]
+fn equal_priorities_are_ordered_by_name() {
+    let both = MemoryBundle::new()
+        .with_file("app.R", "")
+        .with_file("app.py", "")
+        .with_file(
+            "uv.lock",
+            "version = 1\n[[package]]\nname = \"shiny\"\n[[package]]\nname = \"uvicorn\"\n",
+        )
+        .with_file("renv.lock", r#"{"R": {}, "Packages": {}}"#);
+    let names: Vec<String> = all_types()
+        .detect(&both)
+        .into_iter()
+        .map(|m| m.content_type)
+        .collect();
+    assert_eq!(names, ["shiny-python", "shiny-r"]);
+}
+
+#[test]
+fn the_default_registry_holds_only_the_confirmed_types() {
+    let registry = Registry::builtin().unwrap();
+    let names: Vec<String> = registry.list().into_iter().map(|t| t.name).collect();
+    assert_eq!(names, ["fastapi", "shiny-python", "streamlit"]);
+    assert!(registry.list().iter().all(|t| t.verified));
+    assert!(registry.get("shiny-r").is_none());
+    // An R project is not offered a type the server cannot run.
+    assert!(registry.detect(&bundle("shiny-r")).is_empty());
+    let e = plan(&registry, "shiny-r", &bundle("shiny-r"), &[]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanUnknownType);
+}
+
+#[test]
+fn the_r_types_are_loaded_only_on_request_and_marked_unverified() {
+    let registry = Registry::builtin_with(BuiltinOptions {
+        include_unverified_r: true,
+        limits: Limits::default(),
+    })
+    .unwrap();
+    let unverified: Vec<String> = registry
+        .list()
+        .into_iter()
+        .filter(|t| !t.verified)
+        .map(|t| t.name)
+        .collect();
+    assert_eq!(unverified, ["plumber", "shiny-r"]);
+}
+
+#[test]
+fn the_list_of_types_is_stable() {
+    let list = serde_json::to_value(all_types().list()).unwrap();
+    assert_snapshot(".", "types.json", &list);
+    assert_eq!(list[0]["name"], "fastapi");
+    assert_eq!(list[0]["api_version"], 1);
+    assert_eq!(list[0]["kind"], "service");
+    assert_eq!(list[0]["slot_unit"], "request");
+    assert_eq!(
+        list[0]["settings"][0],
+        json!({
+            "name": "entrypoint", "type": "string", "default": "main:app",
+            "doc": "module:object of the ASGI application",
+        })
+    );
+    assert_eq!(
+        list[0]["settings"][1],
+        json!({"name": "python", "type": "version", "default": null, "doc": null})
+    );
+}
+
+#[test]
+fn a_project_without_a_lockfile_matches_nothing_and_cannot_be_planned() {
+    let registry = all_types();
+    let facts = bundle("missing-lockfile");
+    assert!(registry.detect(&facts).is_empty());
+    for (content_type, needs) in [
+        ("fastapi", "uv.lock or pylock.toml"),
+        ("shiny-python", "uv.lock or pylock.toml"),
+        ("streamlit", "uv.lock or pylock.toml"),
+        ("shiny-r", "renv.lock"),
+        ("plumber", "renv.lock"),
+    ] {
+        let e = plan(&registry, content_type, &facts, &[]).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanLockfileMissing, "{content_type}");
+        assert_eq!(e.fault, openseat_types::Fault::Bundle);
+        assert!(e.message.contains(needs), "{}", e.message);
+    }
+}
+
+#[test]
+fn a_lockfile_without_uvicorn_is_refused_with_the_package_named() {
+    let registry = all_types();
+    let facts = bundle("no-uvicorn");
+    // Detection does not need uvicorn: the publisher learns what is missing
+    // when they deploy.
+    assert_eq!(registry.detect(&facts).len(), 2);
+    for content_type in ["fastapi", "shiny-python"] {
+        let e = plan(&registry, content_type, &facts, &[]).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanMissingPackage, "{content_type}");
+        assert!(e.message.contains("uvicorn"), "{}", e.message);
+        assert_eq!(e.detail, None);
+    }
+}
+
+#[test]
+fn a_lockfile_listed_as_too_large_is_never_asked_for() {
+    let registry = all_types();
+    let facts = Recording::new(bundle("oversized-lockfile"));
+    assert!(registry.detect(&facts).is_empty());
+    let e = plan(&registry, "fastapi", &facts, &[]).unwrap_err();
+    assert_eq!(facts.asked(), Vec::<String>::new());
+    // The definition sees no packages and says so; the message adds why.
+    assert_eq!(e.code, ErrorCode::PlanMissingPackage);
+    assert!(e.message.contains("could not read `uv.lock`"), "{}", e.message);
+    assert!(e.message.contains("content_types.max_file"), "{}", e.message);
+    assert_eq!(
+        e.detail,
+        Some(json!({"unreadable_files": ["uv.lock"], "max_file": 1_048_576}))
+    );
+}
+
+#[test]
+fn a_lockfile_larger_than_the_limit_reads_as_absent() {
+    // A real lockfile of more than 1 MiB, with fastapi and uvicorn in it.
+    let mut lock = String::from("version = 1\n");
+    for n in 0..12_000 {
+        lock.push_str(&format!(
+            "\n[[package]]\nname = \"filler-{n}\"\nversion = \"1.0.0\"\nsource = {{ registry = \"https://pypi.org/simple\" }}\n"
+        ));
+    }
+    lock.push_str("\n[[package]]\nname = \"fastapi\"\n\n[[package]]\nname = \"uvicorn\"\n");
+    assert!(lock.len() > 1024 * 1024);
+    let facts = MemoryBundle::new()
+        .with_file("main.py", "")
+        .with_file("uv.lock", lock.clone());
+
+    let registry = Registry::builtin().unwrap();
+    assert!(registry.detect(&facts).is_empty());
+    let e = plan(&registry, "fastapi", &facts, &[]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanMissingPackage);
+    assert!(e.message.contains("larger than 1024 KiB"), "{}", e.message);
+
+    // With a higher limit the same bundle is planned.
+    let roomy = Registry::builtin_with(BuiltinOptions {
+        include_unverified_r: false,
+        limits: Limits {
+            max_file: 4 * 1024 * 1024,
+            ..Limits::default()
+        },
+    })
+    .unwrap();
+    assert_eq!(roomy.detect(&facts)[0].content_type, "fastapi");
+    plan(&roomy, "fastapi", &facts, &[]).unwrap();
+}
+
+#[test]
+fn a_bundle_that_lies_about_a_file_size_does_not_get_the_file_read() {
+    // Listed as small, but the content is over the limit.
+    struct Liar(MemoryBundle, Vec<openseat_types::ports::FileEntry>);
+    impl openseat_types::ports::BundleFacts for Liar {
+        fn files(&self) -> &[openseat_types::ports::FileEntry] {
+            &self.1
+        }
+        fn read(&self, path: &str, _max_bytes: u64) -> Option<Vec<u8>> {
+            self.0.read(path, u64::MAX)
+        }
+    }
+    let big = format!(
+        "version = 1\n[[package]]\nname = \"fastapi\"\n# {}\n",
+        "x".repeat(2 * 1024 * 1024)
+    );
+    let inner = MemoryBundle::new().with_file("uv.lock", big);
+    let listed = vec![openseat_types::ports::FileEntry {
+        path: "uv.lock".to_owned(),
+        size: 10,
+        mode: 0o644,
+    }];
+    assert!(Registry::builtin().unwrap().detect(&Liar(inner, listed)).is_empty());
+}
+
+#[test]
+fn an_unknown_type_is_refused_with_the_known_ones_listed() {
+    let registry = Registry::builtin().unwrap();
+    for name in ["django", "", "FastAPI", "fastapi ", "fast\napi"] {
+        let e = plan(&registry, name, &bundle("fastapi"), &[]).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanUnknownType, "{name:?}");
+        assert!(e.message.contains("`fastapi`, `shiny-python`, `streamlit`"));
+        assert!(!e.message.contains('\n'));
+    }
+}
+
+#[test]
+fn a_runtime_key_the_type_does_not_declare_is_refused() {
+    let e = plan(
+        &all_types(),
+        "fastapi",
+        &bundle("fastapi"),
+        &[("entry_point", "main:app")],
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
+    assert!(e.message.contains("`[runtime] entry_point`"), "{}", e.message);
+    assert!(e.message.contains("`entrypoint`, `python`"), "{}", e.message);
+}
+
+#[test]
+fn a_runtime_value_of_the_wrong_form_is_refused() {
+    let registry = all_types();
+    let cases: &[(&str, &str, &str, &str)] = &[
+        ("fastapi", "fastapi", "python", "three"),
+        ("fastapi", "fastapi", "python", ">=3.12"),
+        ("fastapi", "fastapi", "python", "3.13.1.2"),
+        ("fastapi", "fastapi", "python", ""),
+        ("fastapi", "fastapi", "entrypoint", ""),
+        ("fastapi", "fastapi", "entrypoint", "main:app\n--reload"),
+        ("fastapi", "fastapi", "entrypoint", "{space_data}"),
+        ("streamlit", "streamlit", "entrypoint", "../app.py"),
+        ("streamlit", "streamlit", "entrypoint", "/etc/passwd"),
+        ("streamlit", "streamlit", "entrypoint", "pages/../../x.py"),
+        ("streamlit", "streamlit", "entrypoint", "app.py; rm -rf /"),
+        ("streamlit", "streamlit", "entrypoint", "app$(id).py"),
+        ("streamlit", "streamlit", "entrypoint", "a//b.py"),
+        ("streamlit", "streamlit", "entrypoint", "{socket}"),
+        ("shiny-r", "shiny-r", "appdir", "./../x"),
+        ("shiny-r", "shiny-r", "r", "4.5-devel"),
+    ];
+    for (case, content_type, key, value) in cases {
+        let e = plan(&registry, content_type, &bundle(case), &[(key, value)]).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile, "{key} = {value:?}");
+        assert!(e.message.contains(&format!("[runtime] {key}")), "{}", e.message);
+        assert!(!e.message.contains('\n'), "{:?}", e.message);
+    }
+}
+
+#[test]
+fn a_streamlit_entrypoint_in_a_subdirectory_is_accepted_when_the_file_exists() {
+    let registry = all_types();
+    let facts = bundle("streamlit");
+    let plan_ok = plan(&registry, "streamlit", &facts, &[("entrypoint", "pages/details.py")]);
+    assert_eq!(plan_ok.unwrap().launch.command[2], "pages/details.py");
+
+    let e = plan(&registry, "streamlit", &facts, &[("entrypoint", "missing.py")]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
+    assert_eq!(e.message, "no such file: missing.py");
+}
+
+#[test]
+fn hostile_file_names_are_listed_but_never_read() {
+    let registry = all_types();
+    let facts = Recording::new(bundle("hostile-names"));
+    assert_eq!(facts.files_len(), 12);
+
+    let report = registry.detect_report(&facts);
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    assert_snapshot(
+        "hostile-names",
+        "detect.json",
+        &serde_json::to_value(&report.matches).unwrap(),
+    );
+    let planned = plan(&registry, "streamlit", &facts, &[]).unwrap();
+    assert_snapshot(
+        "hostile-names",
+        "plan.streamlit.json",
+        &serde_json::to_value(&planned).unwrap(),
+    );
+    // No name from the bundle is in the plan.
+    let text = serde_json::to_string(&planned).unwrap();
+    for name in ["passwd", "shadow", "rm -rf", "gnp.exe"] {
+        assert!(!text.contains(name));
+    }
+    // Only the real lockfile was read, whatever else the bundle offered.
+    let mut asked = facts.asked();
+    asked.sort();
+    asked.dedup();
+    assert_eq!(asked, ["uv.lock"]);
+}
+
+impl Recording {
+    fn files_len(&self) -> usize {
+        use openseat_types::ports::BundleFacts;
+        self.files().len()
+    }
+}
+
+#[test]
+fn a_plan_merges_with_the_settings_of_a_space() {
+    // The type's defaults are a `SpaceSettings` the settings code accepts.
+    let plan = check("shiny-python", "shiny-python", &[]);
+    let effective = resolve(
+        &SpaceSettings::default(),
+        &plan.defaults,
+        &ServerDefaults::default(),
+        &OperatorLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(effective.slots_per_instance, 20);
+}
+
+#[test]
+fn planning_twice_gives_the_same_plan() {
+    let registry = all_types();
+    for (case, content_type) in [
+        ("fastapi", "fastapi"),
+        ("shiny-python", "shiny-python"),
+        ("streamlit", "streamlit"),
+        ("shiny-r", "shiny-r"),
+    ] {
+        let facts = bundle(case);
+        let first = plan(&registry, content_type, &facts, &[]).unwrap();
+        let second = registry
+            .plan(content_type, &facts, &runtime(&[]), &space(), &platform())
+            .unwrap();
+        assert_eq!(first, second);
+    }
+}
+
+#[test]
+fn a_registry_is_shared_between_threads() {
+    let registry = std::sync::Arc::new(all_types());
+    let handles: Vec<_> = ["fastapi", "shiny-python", "streamlit", "fastapi"]
+        .into_iter()
+        .map(|case| {
+            let registry = std::sync::Arc::clone(&registry);
+            std::thread::spawn(move || {
+                let case = if case == "fastapi" { "fastapi" } else { case };
+                let best = registry.detect(&bundle(case)).remove(0);
+                plan(&registry, &best.content_type, &bundle(case), &[]).unwrap();
+                best.content_type
+            })
+        })
+        .collect();
+    let detected: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(detected, ["fastapi", "shiny-python", "streamlit", "fastapi"]);
+}

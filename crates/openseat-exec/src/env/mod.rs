@@ -1,0 +1,1217 @@
+//! Environments: their identity, when they are shared, and how they are
+//! built.
+//!
+//! An environment is a directory `<data-dir>/envs/<key>/`. It is built at
+//! that path, because Python environments hold absolute paths, and counts
+//! as finished only once its record file exists. The record is written to a
+//! temporary name and renamed into place, so a build that was interrupted
+//! at any point leaves a directory without a record, which the next build
+//! of the same key removes and replaces.
+
+pub mod interpreters;
+pub mod lock_hosts;
+pub mod python_uv;
+pub mod r_renv;
+
+use crate::backend::{
+    EnvKind, EnvironmentRef, EnvironmentSpec, Interpreter, LogSink, io_error,
+};
+use crate::build_proxy::{BuildProxy, ProxyReport};
+use crate::logs;
+use crate::proc::KillGroupOnDrop;
+use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::id::{BuildId, SpaceId};
+use openseat_types::paths::Layout;
+use openseat_types::plan::EnvironmentPlan;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// The version of each kind's restore procedure. Raise it when the
+/// procedure changes in a way that makes old environments unsuitable.
+pub const PROCEDURE_VERSION: u32 = 1;
+
+/// The file inside an environment that marks it as finished.
+pub const RECORD_FILE: &str = ".openseat-env.json";
+
+/// The platform an environment is built for. Compiled packages built for
+/// one do not run on another.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Platform {
+    /// The distribution's id, such as `ubuntu`.
+    pub os: String,
+    /// The distribution's release, such as `24.04`.
+    pub os_version: String,
+    /// The processor architecture, such as `x86_64`.
+    pub arch: String,
+}
+
+impl Platform {
+    /// The platform of this host, from `/etc/os-release`.
+    pub fn detect() -> Self {
+        let text = std::fs::read_to_string("/etc/os-release")
+            .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
+            .unwrap_or_default();
+        Self::from_os_release(&text, std::env::consts::ARCH)
+    }
+
+    /// The platform that an `os-release` file describes.
+    pub fn from_os_release(text: &str, arch: &str) -> Self {
+        let field = |name: &str| {
+            text.lines()
+                .filter_map(|line| line.split_once('='))
+                .find(|(key, _)| key.trim() == name)
+                .map(|(_, value)| value.trim().trim_matches(['"', '\'']).to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        Self {
+            os: field("ID").unwrap_or_else(|| "unknown".to_owned()),
+            os_version: field("VERSION_ID").unwrap_or_else(|| "unknown".to_owned()),
+            arch: arch.to_owned(),
+        }
+    }
+}
+
+/// Which caches a build could read. Under the strategy `none`, the only
+/// one this release has, every build has a private cache and the scope is
+/// always `private`, generation 0.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheScope {
+    pub strategy: String,
+    pub scope: String,
+    pub generation: u64,
+}
+
+impl CacheScope {
+    /// The strategy `none`.
+    pub fn none() -> Self {
+        Self {
+            strategy: "none".to_owned(),
+            scope: "private".to_owned(),
+            generation: 0,
+        }
+    }
+}
+
+/// Everything an environment's key covers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct KeyInput<'a> {
+    pub kind: EnvKind,
+    pub procedure_version: u32,
+    /// SHA-256 of the lockfile's content, hexadecimal.
+    pub lockfile_sha256: &'a str,
+    pub interpreter_version: &'a str,
+    /// The path is part of the identity: the environment links to it.
+    pub interpreter_path: &'a str,
+    pub platform: &'a Platform,
+    /// The backend kind. One lockfile on two backends is two environments.
+    pub backend: &'a str,
+    pub cache: &'a CacheScope,
+    /// The hosts or URLs packages may come from.
+    pub repositories: &'a [String],
+    /// The version of uv or renv.
+    pub tool_version: &'a str,
+    /// Set when the environment is private to a space.
+    pub private_space_id: Option<SpaceId>,
+}
+
+/// The environment key: SHA-256, as lower-case hexadecimal, over the parts
+/// of the input, each with its name and length so that no two inputs give
+/// the same bytes.
+pub fn environment_key(input: &KeyInput<'_>) -> String {
+    let mut hasher = Sha256::new();
+    let mut part = |name: &str, value: &str| {
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+        hasher.update((value.len() as u64).to_be_bytes());
+        hasher.update(value.as_bytes());
+    };
+    part("openseat-env", "1");
+    part("kind", input.kind.as_str());
+    part("procedure", &input.procedure_version.to_string());
+    part("lockfile", input.lockfile_sha256);
+    part("interpreter.version", input.interpreter_version);
+    part("interpreter.path", input.interpreter_path);
+    part("platform.os", &input.platform.os);
+    part("platform.os_version", &input.platform.os_version);
+    part("platform.arch", &input.platform.arch);
+    part("backend", input.backend);
+    part("cache.strategy", &input.cache.strategy);
+    part("cache.scope", &input.cache.scope);
+    part("cache.generation", &input.cache.generation.to_string());
+    part("repositories", &input.repositories.len().to_string());
+    for repository in input.repositories {
+        part("repository", repository);
+    }
+    part("tool", input.tool_version);
+    part(
+        "space",
+        &input
+            .private_space_id
+            .map(|s| s.to_string())
+            .unwrap_or_default(),
+    );
+    hex(&hasher.finalize())
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn is_key(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// What is stored with a finished environment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvRecord {
+    pub key: String,
+    pub kind: EnvKind,
+    pub platform: Platform,
+    pub interpreter: Interpreter,
+    pub private_space_id: Option<SpaceId>,
+    /// Milliseconds since the Unix epoch, UTC.
+    pub built_at: i64,
+}
+
+/// Whether an environment was built for another platform than `now`. Such
+/// an environment is not used; its spaces show `platform_changed`.
+pub fn platform_changed(record: &EnvRecord, now: &Platform) -> bool {
+    record.platform != *now
+}
+
+/// Server settings that builds need.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildSettings {
+    /// `tools.uv`: the uv binary the Hub runs.
+    pub uv: PathBuf,
+    /// `tools.renv_version`.
+    pub renv_version: String,
+    /// `repositories.allowed_hosts`.
+    pub allowed_hosts: Vec<String>,
+    /// `repositories.r`: the URL R packages come from.
+    pub r_repository: String,
+    /// `interpreters.python`.
+    pub python: Vec<Interpreter>,
+    /// `interpreters.r`.
+    pub r: Vec<Interpreter>,
+    /// The time limit of one build.
+    pub timeout: Duration,
+    /// How many builds may run at once on this server.
+    pub max_concurrent: usize,
+    /// The backend kind, which is part of every key.
+    pub backend: String,
+    /// Variables added to every build's environment by the operator, such
+    /// as `SSL_CERT_FILE` at a site whose network inspects TLS. Never
+    /// anything of a space.
+    pub extra_env: BTreeMap<String, String>,
+}
+
+impl Default for BuildSettings {
+    fn default() -> Self {
+        Self {
+            uv: PathBuf::from("/usr/lib/openseat/uv"),
+            renv_version: "1.1.4".to_owned(),
+            allowed_hosts: vec!["pypi.org".to_owned(), "files.pythonhosted.org".to_owned()],
+            r_repository: "https://packagemanager.posit.co/cran/latest".to_owned(),
+            python: Vec::new(),
+            r: Vec::new(),
+            timeout: Duration::from_secs(30 * 60),
+            max_concurrent: 2,
+            backend: "process".to_owned(),
+            extra_env: BTreeMap::new(),
+        }
+    }
+}
+
+/// One command of a build.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildStep {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
+/// A build as commands: what a backend runs in its build sandbox. The
+/// `process` backend runs them as plain child processes; a backend with a
+/// sandbox runs the same commands inside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildJob {
+    pub build_id: BuildId,
+    pub steps: Vec<BuildStep>,
+    /// The whole environment of every step. Nothing is inherited.
+    pub env: BTreeMap<String, String>,
+    pub workdir: PathBuf,
+    /// The file every step's output is appended to.
+    pub log: PathBuf,
+    /// The time limit of all steps together.
+    pub timeout: Duration,
+}
+
+/// How a build's commands ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuildOutcome {
+    Succeeded,
+    /// A step ended with a failure. `step` counts from 0.
+    Failed { step: usize, code: Option<i32> },
+    TimedOut,
+}
+
+/// Runs the commands of a build somewhere.
+pub trait BuildRunner: Send + Sync {
+    fn run(&self, job: &BuildJob) -> impl Future<Output = Result<BuildOutcome>> + Send;
+}
+
+/// Runs a build as plain child processes of the Hub: no sandbox, the Hub's
+/// user, the Hub's network. Only the `process` backend uses it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalRunner;
+
+impl BuildRunner for LocalRunner {
+    async fn run(&self, job: &BuildJob) -> Result<BuildOutcome> {
+        let deadline = Instant::now() + job.timeout;
+        for (n, step) in job.steps.iter().enumerate() {
+            let shown = std::iter::once(step.program.display().to_string())
+                .chain(step.args.iter().cloned())
+                .collect::<Vec<_>>()
+                .join(" ");
+            logs::append_line(&job.log, &format!("$ {shown}"))
+                .map_err(|e| io_error("cannot write the build log", &e))?;
+            let open_log = || {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&job.log)
+                    .map_err(|e| io_error("cannot open the build log", &e))
+            };
+            let mut child = tokio::process::Command::new(&step.program)
+                .args(&step.args)
+                .env_clear()
+                .envs(&job.env)
+                .current_dir(&job.workdir)
+                .stdin(Stdio::null())
+                .stdout(open_log()?)
+                .stderr(open_log()?)
+                .process_group(0)
+                .spawn()
+                .map_err(|e| {
+                    Error::new(
+                        ErrorCode::RestorePackageBuildFailed,
+                        format!(
+                            "cannot run `{}`: {e}. Check `tools` and `interpreters` in the \
+                             server configuration",
+                            step.program.display()
+                        ),
+                    )
+                })?;
+            // If the caller gives up, the build's processes must not stay.
+            let mut guard =
+                KillGroupOnDrop::new(child.id().and_then(|pid| i32::try_from(pid).ok()));
+            let left = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(left, child.wait()).await {
+                Ok(Ok(status)) => {
+                    // Processes the step left behind go with it.
+                    guard.kill_now();
+                    guard.disarm();
+                    if !status.success() {
+                        return Ok(BuildOutcome::Failed {
+                            step: n,
+                            code: status.code(),
+                        });
+                    }
+                }
+                Ok(Err(e)) => return Err(io_error("cannot wait for the build", &e)),
+                Err(_) => {
+                    guard.kill_now();
+                    let _ = child.wait().await;
+                    guard.disarm();
+                    return Ok(BuildOutcome::TimedOut);
+                }
+            }
+        }
+        Ok(BuildOutcome::Succeeded)
+    }
+}
+
+/// Plans and builds environments for one backend.
+#[derive(Debug)]
+pub struct EnvBuilder {
+    layout: Layout,
+    settings: BuildSettings,
+    platform: Platform,
+    /// One build of a key at a time. Entries are kept: removing one while
+    /// a caller waits on it would let a third caller build beside it.
+    building: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    slots: tokio::sync::Semaphore,
+    uv_version: OnceLock<String>,
+    /// How many builds actually ran, for tests of reuse.
+    builds_run: AtomicU64,
+}
+
+impl EnvBuilder {
+    pub fn new(layout: Layout, settings: BuildSettings) -> Self {
+        Self::with_platform(layout, settings, Platform::detect())
+    }
+
+    pub fn with_platform(layout: Layout, settings: BuildSettings, platform: Platform) -> Self {
+        Self {
+            slots: tokio::sync::Semaphore::new(settings.max_concurrent.max(1)),
+            layout,
+            settings,
+            platform,
+            building: Mutex::new(HashMap::new()),
+            uv_version: OnceLock::new(),
+            builds_run: AtomicU64::new(0),
+        }
+    }
+
+    pub fn settings(&self) -> &BuildSettings {
+        &self.settings
+    }
+
+    pub fn platform(&self) -> &Platform {
+        &self.platform
+    }
+
+    /// How many builds ran to their end or failed, not counting reuse.
+    pub fn builds_run(&self) -> u64 {
+        self.builds_run.load(Ordering::Relaxed)
+    }
+
+    /// The version uv reports, read once. It is part of every Python key.
+    fn uv_version(&self) -> Result<&str> {
+        if let Some(version) = self.uv_version.get() {
+            return Ok(version);
+        }
+        let failed = |why: String| {
+            Error::new(
+                ErrorCode::RestorePackageBuildFailed,
+                format!(
+                    "cannot run uv at `{}`: {why}. Set `tools.uv` in the server configuration \
+                     to the uv binary",
+                    self.settings.uv.display()
+                ),
+            )
+        };
+        let output = std::process::Command::new(&self.settings.uv)
+            .arg("--version")
+            .env_clear()
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| failed(e.to_string()))?;
+        if !output.status.success() {
+            return Err(failed(format!("`--version` ended with {}", output.status)));
+        }
+        let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        Ok(self.uv_version.get_or_init(|| version))
+    }
+
+    /// Reads the lockfile a plan names, checks it, chooses the interpreter
+    /// and computes the key. Nothing is built.
+    ///
+    /// Fails with `plan.lockfile_missing`, `restore.interpreter_unavailable`,
+    /// `restore.repository_denied` or `restore.unsupported_source`.
+    pub fn plan(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space_id: SpaceId,
+    ) -> Result<EnvironmentSpec> {
+        let (lockfile_name, wanted, expect_r) = match plan {
+            EnvironmentPlan::PythonUv { lockfile, python } => (lockfile, python, false),
+            EnvironmentPlan::RRenv { lockfile, r } => (lockfile, r, true),
+        };
+        let kind = Path::new(lockfile_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(lock_hosts::kind_of)
+            .filter(|kind| (*kind == EnvKind::RRenv) == expect_r)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::PlanLockfileMissing,
+                    format!(
+                        "`{lockfile_name}` is not a lockfile this environment kind restores \
+                         from; expected `uv.lock`, `pylock.toml` or `renv.lock`"
+                    ),
+                )
+            })?;
+        let lockfile = lockfile_in_bundle(bundle_dir, lockfile_name)?;
+        let text = read_lockfile(&lockfile)?;
+        let info = lock_hosts::read(kind, &text)?;
+        info.check(&self.settings.allowed_hosts)?;
+
+        let (language, installed, recorded, tool_version) = if expect_r {
+            let r_host = lock_hosts::host_of(&self.settings.r_repository).map_err(|why| {
+                Error::new(
+                    ErrorCode::RestoreRepositoryDenied,
+                    format!(
+                        "`repositories.r` is `{}`, which {why}; set it to an https URL",
+                        self.settings.r_repository
+                    ),
+                )
+            })?;
+            if !self.settings.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&r_host)) {
+                return Err(Error::new(
+                    ErrorCode::RestoreRepositoryDenied,
+                    format!(
+                        "R packages come from `{r_host}`, which is not in \
+                         `repositories.allowed_hosts`. Add the host there"
+                    ),
+                ));
+            }
+            (
+                "R",
+                &self.settings.r,
+                info.r_version.clone(),
+                format!("renv {}", self.settings.renv_version),
+            )
+        } else {
+            (
+                "Python",
+                &self.settings.python,
+                info.requires_python.clone(),
+                self.uv_version()?.to_owned(),
+            )
+        };
+        let wanted = wanted.clone().or(recorded).ok_or_else(|| {
+            Error::new(
+                ErrorCode::RestoreInterpreterUnavailable,
+                format!(
+                    "neither the plan nor `{lockfile_name}` says which {language} version is \
+                     wanted; set it in the project file"
+                ),
+            )
+        })?;
+        let interpreter = interpreters::match_interpreter(language, &wanted, installed)?;
+
+        // Sharing: equal keys mean one directory, unless the lockfile names
+        // something outside the repositories; then the space is in the key.
+        let private_space_id = info.is_private().then_some(space_id);
+        let repositories: Vec<String> = if expect_r {
+            vec![self.settings.r_repository.clone()]
+        } else {
+            let mut hosts = self.settings.allowed_hosts.clone();
+            hosts.sort();
+            hosts
+        };
+        let key = environment_key(&KeyInput {
+            kind,
+            procedure_version: PROCEDURE_VERSION,
+            lockfile_sha256: &hex(&Sha256::digest(text.as_bytes())),
+            interpreter_version: &interpreter.version,
+            interpreter_path: &interpreter.path.to_string_lossy(),
+            platform: &self.platform,
+            backend: &self.settings.backend,
+            cache: &CacheScope::none(),
+            repositories: &repositories,
+            tool_version: &tool_version,
+            private_space_id,
+        });
+        Ok(EnvironmentSpec {
+            key,
+            kind,
+            lockfile,
+            interpreter,
+            build_id: BuildId::new(),
+            space_id,
+            private_space_id,
+        })
+    }
+
+    /// The record of a finished environment, or `None` when there is no
+    /// finished environment with this key.
+    pub fn record(&self, key: &str) -> Option<EnvRecord> {
+        if !is_key(key) {
+            return None;
+        }
+        let path = self.layout.environment(key).join(RECORD_FILE);
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let record: EnvRecord = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+        (record.key == key).then_some(record)
+    }
+
+    /// Whether the environment was built for another platform than this
+    /// host's. `None` when there is no finished environment with this key.
+    pub fn platform_changed(&self, key: &str) -> Option<bool> {
+        self.record(key)
+            .map(|record| platform_changed(&record, &self.platform))
+    }
+
+    /// Removes an environment, finished or not. Succeeds when there is none.
+    pub fn remove(&self, key: &str) -> Result<()> {
+        if !is_key(key) {
+            return Err(invalid_key(key));
+        }
+        remove_tree(&self.layout.environment(key))
+            .map_err(|e| io_error("cannot remove the environment", &e))
+    }
+
+    /// Builds the environment, or returns the finished one with this key.
+    ///
+    /// Safe to repeat after a crash or a failure: an unfinished directory
+    /// is removed first. Two calls for one key build once.
+    pub async fn prepare(
+        &self,
+        spec: EnvironmentSpec,
+        log: LogSink,
+        runner: &impl BuildRunner,
+    ) -> Result<EnvironmentRef> {
+        if !is_key(&spec.key) {
+            return Err(invalid_key(&spec.key));
+        }
+        let env_dir = self.layout.environment(&spec.key);
+        let reused = |path: &Path| EnvironmentRef {
+            key: spec.key.clone(),
+            path: path.to_path_buf(),
+            reused: true,
+        };
+        if self.record(&spec.key).is_some() {
+            return Ok(reused(&env_dir));
+        }
+        let key_lock = {
+            let mut building = self.building.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(building.entry(spec.key.clone()).or_default())
+        };
+        let _one_build_of_this_key = key_lock.lock().await;
+        // Another caller may have finished it while this one waited.
+        if self.record(&spec.key).is_some() {
+            return Ok(reused(&env_dir));
+        }
+        let _slot = self.slots.acquire().await.map_err(|_| {
+            Error::new(ErrorCode::DeployInterrupted, "the Hub is shutting down")
+        })?;
+
+        let build_dir = self.layout.build(spec.build_id);
+        let log_path = logs::build_log(&self.layout, spec.build_id);
+        let result = self
+            .build(&spec, &env_dir, &build_dir, &log_path, &log, runner)
+            .await;
+        self.builds_run.fetch_add(1, Ordering::Relaxed);
+        // The scratch directory and its private cache never outlive a build.
+        let _ = remove_tree(&build_dir);
+        if result.is_err() {
+            let _ = remove_tree(&env_dir);
+        }
+        result.map(|()| EnvironmentRef {
+            key: spec.key.clone(),
+            path: env_dir,
+            reused: false,
+        })
+    }
+
+    async fn build(
+        &self,
+        spec: &EnvironmentSpec,
+        env_dir: &Path,
+        build_dir: &Path,
+        log_path: &Path,
+        sink: &LogSink,
+        runner: &impl BuildRunner,
+    ) -> Result<()> {
+        // The lockfile is read again: a spec may be older than the file, and
+        // the checks must hold for what is built.
+        let text = read_lockfile(&spec.lockfile)?;
+        let info = lock_hosts::read(spec.kind, &text)?;
+        info.check(&self.settings.allowed_hosts)?;
+
+        let fs_error = |what: &str, e: std::io::Error| io_error(what, &e);
+        remove_tree(env_dir).map_err(|e| fs_error("cannot remove an unfinished environment", e))?;
+        remove_tree(build_dir).map_err(|e| fs_error("cannot remove an old build directory", e))?;
+        for dir in ["cache", "home", "tmp", "project"] {
+            std::fs::create_dir_all(build_dir.join(dir))
+                .map_err(|e| fs_error("cannot create the build directory", e))?;
+        }
+        if let Some(parent) = env_dir.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| fs_error("cannot create the environments directory", e))?;
+        }
+        logs::append_line(
+            log_path,
+            &format!(
+                "building environment {} ({}) with {} {}",
+                spec.key,
+                spec.kind.as_str(),
+                spec.interpreter.path.display(),
+                spec.interpreter.version
+            ),
+        )
+        .map_err(|e| fs_error("cannot write the build log", e))?;
+
+        let proxy = BuildProxy::start(self.settings.allowed_hosts.clone(), log_path.to_path_buf())
+            .await
+            .map_err(|e| fs_error("cannot start the build's proxy", e))?;
+        let inputs = BuildInputs {
+            spec,
+            info: &info,
+            lockfile_text: &text,
+            env_dir,
+            build_dir,
+            log: log_path,
+            proxy_port: proxy.port(),
+            settings: &self.settings,
+        };
+        let job = match spec.kind {
+            EnvKind::PythonUvLock | EnvKind::PythonPylock => python_uv::job(&inputs)?,
+            EnvKind::RRenv => r_renv::job(&inputs)?,
+        };
+
+        // The build writes to its log file; the sink hears it from there.
+        let forwarded = Arc::new(AtomicU64::new(0));
+        let follower = {
+            let mut stream = logs::read(log_path, 0, true);
+            let sink = sink.clone();
+            let forwarded = Arc::clone(&forwarded);
+            tokio::spawn(async move {
+                while let Some(line) = stream.next().await {
+                    sink.line(&line.text);
+                    forwarded.store(line.next_offset, Ordering::SeqCst);
+                }
+            })
+        };
+        let outcome = runner.run(&job).await;
+        let report = proxy.stop().await;
+        follower.abort();
+        let _ = follower.await;
+        let mut rest = logs::read(log_path, forwarded.load(Ordering::SeqCst), false);
+        while let Some(line) = rest.next().await {
+            sink.line(&line.text);
+        }
+
+        match outcome? {
+            BuildOutcome::Succeeded => {}
+            BuildOutcome::TimedOut => {
+                return Err(Error::new(
+                    ErrorCode::RestoreTimeout,
+                    format!(
+                        "the build did not finish within {} seconds. Raise the build time \
+                         limit, or look at the build log for what it was doing",
+                        job.timeout.as_secs()
+                    ),
+                ));
+            }
+            BuildOutcome::Failed { step, code } => {
+                let tail = log_tail(log_path, 4096);
+                return Err(classify_failure(step, code, &tail, &report));
+            }
+        }
+        if spec.kind == EnvKind::RRenv {
+            r_renv::finish(env_dir).map_err(|e| fs_error("cannot write the launch script", e))?;
+        }
+        let record = EnvRecord {
+            key: spec.key.clone(),
+            kind: spec.kind,
+            platform: self.platform.clone(),
+            interpreter: spec.interpreter.clone(),
+            private_space_id: spec.private_space_id,
+            built_at: now_millis(),
+        };
+        finish(env_dir, &record).map_err(|e| fs_error("cannot finish the environment", e))
+    }
+}
+
+/// What a kind's procedure needs to make its commands.
+pub struct BuildInputs<'a> {
+    pub spec: &'a EnvironmentSpec,
+    pub info: &'a lock_hosts::LockInfo,
+    pub lockfile_text: &'a str,
+    /// The final path of the environment, which is also where it is built.
+    pub env_dir: &'a Path,
+    /// The scratch directory, with `cache`, `home`, `tmp` and `project`.
+    pub build_dir: &'a Path,
+    pub log: &'a Path,
+    /// The loopback port of this build's proxy.
+    pub proxy_port: u16,
+    pub settings: &'a BuildSettings,
+}
+
+impl BuildInputs<'_> {
+    /// The variables every build has: a home and a temporary directory of
+    /// its own, a plain path, the proxy, and what the operator adds.
+    pub fn base_env(&self) -> BTreeMap<String, String> {
+        let dir = |name: &str| self.build_dir.join(name).to_string_lossy().into_owned();
+        let proxy = format!("http://127.0.0.1:{}", self.proxy_port);
+        let mut env = BTreeMap::new();
+        // The operator's variables first, so that they cannot replace the
+        // ones below.
+        env.extend(self.settings.extra_env.clone());
+        env.insert("HOME".to_owned(), dir("home"));
+        env.insert("TMPDIR".to_owned(), dir("tmp"));
+        env.insert(
+            "PATH".to_owned(),
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
+        );
+        env.insert("LANG".to_owned(), "C.UTF-8".to_owned());
+        for name in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY"] {
+            env.insert(name.to_owned(), proxy.clone());
+        }
+        // Nothing bypasses the proxy.
+        env.insert("NO_PROXY".to_owned(), String::new());
+        env.insert("no_proxy".to_owned(), String::new());
+        env
+    }
+}
+
+fn invalid_key(key: &str) -> Error {
+    Error::new(
+        ErrorCode::RequestInvalid,
+        format!(
+            "`{}` is not an environment key; a key is 64 hexadecimal characters",
+            key.escape_debug()
+        ),
+    )
+}
+
+/// The path of the plan's lockfile inside the bundle. The name must stay
+/// inside the bundle, and the file must be a regular file, not a link out
+/// of it.
+fn lockfile_in_bundle(bundle_dir: &Path, name: &str) -> Result<PathBuf> {
+    let missing = |why: &str| {
+        Error::new(
+            ErrorCode::PlanLockfileMissing,
+            format!("the lockfile `{name}` {why}"),
+        )
+    };
+    let relative = Path::new(name);
+    if name.is_empty()
+        || !relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(missing("is not a path inside the bundle"));
+    }
+    let path = bundle_dir.join(relative);
+    // No part of the path below the bundle may be a link.
+    let mut walked = bundle_dir.to_path_buf();
+    for component in relative.components() {
+        walked.push(component);
+        match std::fs::symlink_metadata(&walked) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(missing("is or lies behind a link, which is not followed"));
+            }
+            Ok(_) => {}
+            Err(_) => return Err(missing("is not in the bundle")),
+        }
+    }
+    if !path.is_file() {
+        return Err(missing("is not a file"));
+    }
+    Ok(path)
+}
+
+fn read_lockfile(path: &Path) -> Result<String> {
+    let missing = |why: String| {
+        Error::new(
+            ErrorCode::PlanLockfileMissing,
+            format!("the lockfile `{}` {why}", path.display()),
+        )
+    };
+    let meta = std::fs::symlink_metadata(path).map_err(|e| missing(format!("cannot be read: {e}")))?;
+    if !meta.is_file() {
+        return Err(missing("is not a regular file".to_owned()));
+    }
+    if meta.len() > lock_hosts::MAX_LOCKFILE_BYTES {
+        return Err(missing(format!(
+            "is larger than {} bytes",
+            lock_hosts::MAX_LOCKFILE_BYTES
+        )));
+    }
+    std::fs::read_to_string(path).map_err(|e| missing(format!("cannot be read as text: {e}")))
+}
+
+/// Why a build's command failed, from what the proxy saw and what the tool
+/// printed.
+fn classify_failure(step: usize, code: Option<i32>, tail: &str, proxy: &ProxyReport) -> Error {
+    let last_lines: Vec<&str> = tail.lines().rev().take(12).collect();
+    let last_lines: String = last_lines.into_iter().rev().collect::<Vec<_>>().join("\n");
+    let detail = serde_json::json!({
+        "step": step,
+        "exit_code": code,
+        "denied_hosts": proxy.denied,
+        "unreachable_hosts": proxy.unreachable,
+        "log_tail": last_lines,
+    });
+    if let Some(host) = proxy.denied.first() {
+        return Error::new(
+            ErrorCode::RestoreRepositoryDenied,
+            format!(
+                "the build tried to reach `{host}`, which is not in \
+                 `repositories.allowed_hosts`. Add the host there if packages may come from it"
+            ),
+        )
+        .with_detail(detail);
+    }
+    let lower = tail.to_ascii_lowercase();
+    let network_words = [
+        "failed to fetch",
+        "error sending request",
+        "connection refused",
+        "connection reset",
+        "dns error",
+        "failed to lookup address",
+        "timed out",
+        "tunnel error",
+        "unsuccessful tunnel",
+        "certificate",
+        "cannot open url",
+        "could not resolve host",
+    ];
+    if !proxy.unreachable.is_empty() || network_words.iter().any(|w| lower.contains(w)) {
+        let host = proxy
+            .unreachable
+            .first()
+            .map(|h| format!(" `{h}`"))
+            .unwrap_or_default();
+        return Error::new(
+            ErrorCode::RestoreRepositoryUnreachable,
+            format!(
+                "the build could not download from the package repository{host}. Check the \
+                 server's network and the repository, then deploy again. The build log has \
+                 the tool's own message"
+            ),
+        )
+        .with_detail(detail);
+    }
+    Error::new(
+        ErrorCode::RestorePackageBuildFailed,
+        format!(
+            "restoring the environment failed in step {} (exit code {}). The end of the \
+             build log:\n{last_lines}",
+            step + 1,
+            code.map_or_else(|| "none, ended by a signal".to_owned(), |c| c.to_string())
+        ),
+    )
+    .with_detail(detail)
+}
+
+fn log_tail(path: &Path, bytes: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let _ = file.seek(SeekFrom::Start(len.saturating_sub(bytes)));
+    let mut data = Vec::new();
+    let _ = file.read_to_end(&mut data);
+    String::from_utf8_lossy(&data).into_owned()
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// Marks an environment as finished: writes its record under a temporary
+/// name, renames it into place, and makes the tree read-only.
+fn finish(env_dir: &Path, record: &EnvRecord) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = env_dir.join(format!("{RECORD_FILE}.tmp"));
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(&serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, env_dir.join(RECORD_FILE))?;
+    make_read_only(env_dir)
+}
+
+/// Takes the write permission from every file and directory of a tree.
+/// Links are left as they are and never followed.
+fn make_read_only(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            make_read_only(&entry?.path())?;
+        }
+    }
+    let mode = meta.permissions().mode();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & !0o222))
+}
+
+/// Removes a tree that may hold read-only directories. Links are removed,
+/// never followed. Succeeds when nothing is there.
+pub(crate) fn remove_tree(path: &Path) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_dir() {
+        return std::fs::remove_file(path);
+    }
+    // A directory must be writable for its entries to be removed.
+    let mode = meta.permissions().mode();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o700))?;
+    for entry in std::fs::read_dir(path)? {
+        remove_tree(&entry?.path())?;
+    }
+    std::fs::remove_dir(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn platform() -> Platform {
+        Platform {
+            os: "ubuntu".into(),
+            os_version: "24.04".into(),
+            arch: "x86_64".into(),
+        }
+    }
+
+    struct Parts {
+        kind: EnvKind,
+        procedure: u32,
+        lockfile: String,
+        version: String,
+        path: String,
+        platform: Platform,
+        backend: String,
+        cache: CacheScope,
+        repositories: Vec<String>,
+        tool: String,
+        space: Option<SpaceId>,
+    }
+
+    impl Parts {
+        fn new() -> Self {
+            Self {
+                kind: EnvKind::PythonUvLock,
+                procedure: 1,
+                lockfile: "aa".repeat(32),
+                version: "3.13.1".into(),
+                path: "/usr/bin/python3.13".into(),
+                platform: platform(),
+                backend: "systemd".into(),
+                cache: CacheScope::none(),
+                repositories: vec!["files.pythonhosted.org".into(), "pypi.org".into()],
+                tool: "uv 0.11.0".into(),
+                space: None,
+            }
+        }
+
+        fn key(&self) -> String {
+            environment_key(&KeyInput {
+                kind: self.kind,
+                procedure_version: self.procedure,
+                lockfile_sha256: &self.lockfile,
+                interpreter_version: &self.version,
+                interpreter_path: &self.path,
+                platform: &self.platform,
+                backend: &self.backend,
+                cache: &self.cache,
+                repositories: &self.repositories,
+                tool_version: &self.tool,
+                private_space_id: self.space,
+            })
+        }
+    }
+
+    #[test]
+    fn the_key_is_stable() {
+        let key = Parts::new().key();
+        assert!(is_key(&key));
+        assert_eq!(key, Parts::new().key());
+        // A change to this value means every environment of every server is
+        // built again on upgrade. Change it only on purpose.
+        assert_eq!(
+            key,
+            "c1d5c63ec25ecbb2a09d6f1c2e0ce3bd4c8ab6f27f8e9e4b2b3c4b6a2cf3e2a1"
+        );
+    }
+
+    #[test]
+    fn every_part_changes_the_key() {
+        let base = Parts::new().key();
+        let changes: Vec<Box<dyn Fn(&mut Parts)>> = vec![
+            Box::new(|p| p.kind = EnvKind::PythonPylock),
+            Box::new(|p| p.procedure = 2),
+            Box::new(|p| p.lockfile = "bb".repeat(32)),
+            Box::new(|p| p.version = "3.13.2".into()),
+            Box::new(|p| p.path = "/opt/python/bin/python3.13".into()),
+            Box::new(|p| p.platform.os = "debian".into()),
+            Box::new(|p| p.platform.os_version = "26.04".into()),
+            Box::new(|p| p.platform.arch = "aarch64".into()),
+            Box::new(|p| p.backend = "podman".into()),
+            Box::new(|p| p.cache.strategy = "shared".into()),
+            Box::new(|p| p.cache.scope = "user:1".into()),
+            Box::new(|p| p.cache.generation = 1),
+            Box::new(|p| p.repositories.push("mirror.example".into())),
+            Box::new(|p| p.tool = "uv 0.12.0".into()),
+            Box::new(|p| p.space = Some(SpaceId::new())),
+        ];
+        let mut seen = std::collections::HashSet::from([base]);
+        for (n, change) in changes.iter().enumerate() {
+            let mut parts = Parts::new();
+            change(&mut parts);
+            assert!(seen.insert(parts.key()), "case {n} did not change the key");
+        }
+    }
+
+    #[test]
+    fn parts_cannot_be_shifted_into_each_other() {
+        let mut a = Parts::new();
+        a.version = "3.13".into();
+        a.path = ".1/usr/bin/python".into();
+        let mut b = Parts::new();
+        b.version = "3.13.1".into();
+        b.path = "/usr/bin/python".into();
+        assert_ne!(a.key(), b.key());
+        let mut c = Parts::new();
+        c.repositories = vec!["a".into(), "b".into()];
+        let mut d = Parts::new();
+        d.repositories = vec!["ab".into()];
+        assert_ne!(c.key(), d.key());
+    }
+
+    #[test]
+    fn two_private_spaces_never_share() {
+        let mut a = Parts::new();
+        a.space = Some(SpaceId::new());
+        let mut b = Parts::new();
+        b.space = Some(SpaceId::new());
+        assert_ne!(a.key(), b.key());
+    }
+
+    #[test]
+    fn the_platform_is_read_from_os_release() {
+        let text = "PRETTY_NAME=\"Ubuntu 24.04.5 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nID=ubuntu\nID_LIKE=debian\n";
+        assert_eq!(Platform::from_os_release(text, "x86_64"), platform());
+        let unknown = Platform::from_os_release("garbage\n=\nID=\n", "riscv64");
+        assert_eq!(unknown.os, "unknown");
+        assert_eq!(unknown.os_version, "unknown");
+        let here = Platform::detect();
+        assert!(!here.arch.is_empty());
+    }
+
+    #[test]
+    fn an_environment_built_for_another_release_has_changed_platform() {
+        let record = EnvRecord {
+            key: "a".repeat(64),
+            kind: EnvKind::PythonUvLock,
+            platform: platform(),
+            interpreter: Interpreter {
+                version: "3.13.1".into(),
+                path: "/usr/bin/python3".into(),
+            },
+            private_space_id: None,
+            built_at: 0,
+        };
+        assert!(!platform_changed(&record, &platform()));
+        let mut upgraded = platform();
+        upgraded.os_version = "26.04".into();
+        assert!(platform_changed(&record, &upgraded));
+        let mut other_arch = platform();
+        other_arch.arch = "aarch64".into();
+        assert!(platform_changed(&record, &other_arch));
+    }
+
+    #[test]
+    fn a_lockfile_name_cannot_leave_the_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir_all(bundle.join("sub")).unwrap();
+        std::fs::write(bundle.join("uv.lock"), "version = 1").unwrap();
+        std::fs::write(bundle.join("sub/uv.lock"), "version = 1").unwrap();
+        std::fs::write(dir.path().join("outside.lock"), "secret").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside.lock"), bundle.join("link.lock"))
+            .unwrap();
+        std::os::unix::fs::symlink(dir.path(), bundle.join("up")).unwrap();
+
+        assert!(lockfile_in_bundle(&bundle, "uv.lock").is_ok());
+        assert!(lockfile_in_bundle(&bundle, "sub/uv.lock").is_ok());
+        for name in [
+            "../outside.lock",
+            "/etc/passwd",
+            "sub/../../outside.lock",
+            "link.lock",
+            "up/outside.lock",
+            "missing.lock",
+            "sub",
+            "",
+        ] {
+            let err = lockfile_in_bundle(&bundle, name).unwrap_err();
+            assert_eq!(err.code, ErrorCode::PlanLockfileMissing, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_finished_tree_is_read_only_and_can_still_be_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("env");
+        std::fs::create_dir_all(env.join("lib/pkg")).unwrap();
+        std::fs::write(env.join("lib/pkg/mod.py"), "x = 1").unwrap();
+        std::fs::write(dir.path().join("target"), "outside").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("target"), env.join("link")).unwrap();
+        make_read_only(&env).unwrap();
+        let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&env) & 0o222, 0);
+        assert_eq!(mode(&env.join("lib/pkg/mod.py")) & 0o222, 0);
+        // What a link points to is not touched.
+        assert_ne!(mode(&dir.path().join("target")) & 0o200, 0);
+        remove_tree(&env).unwrap();
+        assert!(!env.exists());
+        assert!(dir.path().join("target").exists());
+        remove_tree(&env).unwrap();
+    }
+
+    #[test]
+    fn failures_are_classified_by_what_the_proxy_saw_first() {
+        let quiet = ProxyReport::default();
+        let denied = ProxyReport {
+            denied: vec!["evil.example".into()],
+            unreachable: vec!["pypi.org".into()],
+        };
+        let err = classify_failure(1, Some(1), "error: Failed to fetch", &denied);
+        assert_eq!(err.code, ErrorCode::RestoreRepositoryDenied);
+        assert!(err.message.contains("evil.example"));
+
+        let unreachable = ProxyReport {
+            denied: vec![],
+            unreachable: vec!["pypi.org".into()],
+        };
+        let err = classify_failure(1, Some(2), "", &unreachable);
+        assert_eq!(err.code, ErrorCode::RestoreRepositoryUnreachable);
+        assert!(err.message.contains("pypi.org"));
+
+        let err = classify_failure(1, Some(2), "error: Failed to fetch `https://x`\n  dns error", &quiet);
+        assert_eq!(err.code, ErrorCode::RestoreRepositoryUnreachable);
+
+        let err = classify_failure(1, Some(1), "x Failed to build `pkg==1.0`\nerror: command 'gcc' failed", &quiet);
+        assert_eq!(err.code, ErrorCode::RestorePackageBuildFailed);
+        assert!(err.message.contains("gcc"));
+        assert!(err.message.contains("step 2"));
+        assert_eq!(err.detail.unwrap()["exit_code"], 1);
+    }
+
+    #[test]
+    fn a_key_that_is_not_a_hash_is_refused_everywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let builder = EnvBuilder::with_platform(
+            Layout::new(dir.path().join("d"), dir.path().join("r")),
+            BuildSettings::default(),
+            platform(),
+        );
+        for key in ["", "../../etc", &"A".repeat(64), &"g".repeat(64), &"a".repeat(63)] {
+            assert!(builder.record(key).is_none());
+            assert_eq!(builder.platform_changed(key), None);
+            assert_eq!(builder.remove(key).unwrap_err().code, ErrorCode::RequestInvalid);
+        }
+        assert!(builder.remove(&"a".repeat(64)).is_ok());
+    }
+}

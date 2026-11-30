@@ -1,0 +1,7 @@
+[
+  {
+    "content_type": "streamlit",
+    "priority": 2,
+    "reason": "the lockfile lists the streamlit package"
+  }
+]

@@ -1,0 +1,18 @@
+{
+  "files": [
+    {
+      "path": "app.py"
+    },
+    {
+      "path": "main.py"
+    },
+    {
+      "path": "uv.lock"
+    }
+  ],
+  "contents": {
+    "app.py": "from shiny import App, ui\n\napp = App(ui.page_fluid(\"hello\"), None)\n",
+    "main.py": "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/\")\ndef root():\n    return {\"ok\": True}\n",
+    "uv.lock": "version = 1\nrevision = 2\nrequires-python = \">=3.12\"\n\n[[package]]\nname = \"anyio\"\nversion = \"4.9.0\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/anyio-4.9.0.tar.gz\", hash = \"sha256:0000\", size = 1 }\n\n[[package]]\nname = \"click\"\nversion = \"8.2.1\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/click-8.2.1.tar.gz\", hash = \"sha256:0000\", size = 1 }\n\n[[package]]\nname = \"h11\"\nversion = \"0.16.0\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/h11-0.16.0.tar.gz\", hash = \"sha256:0000\", size = 1 }\n\n[[package]]\nname = \"starlette\"\nversion = \"0.47.0\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/starlette-0.47.0.tar.gz\", hash = \"sha256:0000\", size = 1 }\n\n[[package]]\nname = \"uvicorn\"\nversion = \"0.35.0\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/uvicorn-0.35.0.tar.gz\", hash = \"sha256:0000\", size = 1 }\n\n[[package]]\nname = \"shiny\"\nversion = \"1.4.0\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/shiny-1.4.0.tar.gz\", hash = \"sha256:0000\", size = 1 }\n\n[[package]]\nname = \"fastapi\"\nversion = \"0.116.1\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/fastapi-0.116.1.tar.gz\", hash = \"sha256:0000\", size = 1 }\n"
+  }
+}

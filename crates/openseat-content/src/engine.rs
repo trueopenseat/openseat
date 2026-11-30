@@ -87,7 +87,8 @@ pub(crate) enum Failure {
     Limit(String),
     /// The script called `fail(code, message)`.
     Fail { code: String, message: String },
-    /// Anything else: the definition is wrong.
+    /// Anything else: the definition is wrong. The text's first line says
+    /// what; the rest, if any, says where.
     Script(String),
 }
 
@@ -306,11 +307,25 @@ impl Host {
                 "calls are nested more than {MAX_CALL_DEPTH} deep; recursion is not available in a definition"
             ));
         }
-        Failure::Script(format!("{error}").trim_end().to_owned())
+        Failure::Script(describe(error))
     }
 
     fn oversized(&self) -> Vec<String> {
         self.oversized.borrow().iter().cloned().collect()
+    }
+}
+
+/// The evaluator's error as text: what went wrong on the first line, then
+/// the place in the definition.
+fn describe(error: &starlark::Error) -> String {
+    let what = format!("{}", error.without_diagnostic());
+    let what = what.lines().next().unwrap_or_default().trim().to_owned();
+    let full = format!("{error}");
+    let full = full.trim_end();
+    if full == what {
+        what
+    } else {
+        format!("{what}\n{full}")
     }
 }
 
@@ -481,7 +496,7 @@ pub(crate) fn load(file_name: &str, text: &str, limits: &Limits) -> Result<Loade
 
 fn load_on_thread(file_name: &str, text: String, host: &Host) -> Result<Loaded, Failure> {
     let ast = AstModule::parse(file_name, text, &dialect())
-        .map_err(|e| Failure::Script(format!("{e}").trim_end().to_owned()))?;
+        .map_err(|e| Failure::Script(describe(&e)))?;
     if !ast.loads().is_empty() {
         return Err(Failure::Script(
             "`load` is not available in a definition".to_owned(),
