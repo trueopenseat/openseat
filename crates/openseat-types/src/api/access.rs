@@ -21,7 +21,7 @@ pub fn access_path(space: &SpaceName) -> String {
 }
 
 /// One rule: a user or a group, and the role it has on the space.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessRule {
     pub principal_kind: PrincipalKind,
@@ -112,7 +112,10 @@ mod tests {
             json!({"principal_kind": "user", "principal": "bob", "role": "viewer", "x": 1}),
             json!({"principal_kind": "user", "role": "viewer"}),
         ] {
-            assert!(serde_json::from_value::<AccessRule>(bad.clone()).is_err(), "{bad}");
+            assert!(
+                serde_json::from_value::<AccessRule>(bad.clone()).is_err(),
+                "{bad}"
+            );
         }
     }
 

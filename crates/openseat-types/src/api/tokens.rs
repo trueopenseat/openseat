@@ -208,7 +208,14 @@ mod tests {
     #[test]
     fn a_text_that_is_not_a_scope_is_refused() {
         for bad in [
-            "", "Read", "run", "deploy:", "deploy:Not_A_Name", "deploy:a:b", "read:x", "admin ",
+            "",
+            "Read",
+            "run",
+            "deploy:",
+            "deploy:Not_A_Name",
+            "deploy:a:b",
+            "read:x",
+            "admin ",
             "deploy:*",
         ] {
             assert!(bad.parse::<TokenScope>().is_err(), "{bad}");
@@ -236,12 +243,36 @@ mod tests {
     fn wider_scopes_cover_narrower_ones_and_not_the_reverse() {
         let one = space("one");
         assert!(TokenScope::allows(&[TokenScope::Read], Needed::Read, None));
-        assert!(!TokenScope::allows(&[TokenScope::Read], Needed::Deploy, Some(&one)));
-        assert!(TokenScope::allows(&[TokenScope::DEPLOY], Needed::Read, None));
-        assert!(TokenScope::allows(&[TokenScope::DEPLOY], Needed::Deploy, Some(&one)));
-        assert!(!TokenScope::allows(&[TokenScope::DEPLOY], Needed::Admin, None));
-        assert!(TokenScope::allows(&[TokenScope::Admin], Needed::Admin, None));
-        assert!(TokenScope::allows(&[TokenScope::Admin], Needed::Deploy, Some(&one)));
+        assert!(!TokenScope::allows(
+            &[TokenScope::Read],
+            Needed::Deploy,
+            Some(&one)
+        ));
+        assert!(TokenScope::allows(
+            &[TokenScope::DEPLOY],
+            Needed::Read,
+            None
+        ));
+        assert!(TokenScope::allows(
+            &[TokenScope::DEPLOY],
+            Needed::Deploy,
+            Some(&one)
+        ));
+        assert!(!TokenScope::allows(
+            &[TokenScope::DEPLOY],
+            Needed::Admin,
+            None
+        ));
+        assert!(TokenScope::allows(
+            &[TokenScope::Admin],
+            Needed::Admin,
+            None
+        ));
+        assert!(TokenScope::allows(
+            &[TokenScope::Admin],
+            Needed::Deploy,
+            Some(&one)
+        ));
         assert!(!TokenScope::allows(&[], Needed::Read, None));
     }
 
@@ -276,12 +307,18 @@ mod tests {
             value: None,
             ..token
         };
-        assert!(serde_json::to_value(&listed).unwrap().get("value").is_none());
+        assert!(
+            serde_json::to_value(&listed)
+                .unwrap()
+                .get("value")
+                .is_none()
+        );
     }
 
     #[test]
     fn creating_a_token_round_trips_and_refuses_unknown_fields() {
-        let body = json!({"label": "ci", "scopes": ["deploy"], "expires_at": "2027-01-01T00:00:00.000Z"});
+        let body =
+            json!({"label": "ci", "scopes": ["deploy"], "expires_at": "2027-01-01T00:00:00.000Z"});
         round_trip(
             &CreateToken {
                 label: "ci".into(),

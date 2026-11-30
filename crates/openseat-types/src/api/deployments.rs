@@ -228,8 +228,8 @@ impl DeploymentLogEvent {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testing::*;
     use super::super::SseDecoder;
+    use super::super::testing::*;
     use super::*;
     use crate::error::{Error, ErrorCode};
     use serde_json::json;
@@ -306,8 +306,14 @@ mod tests {
         assert_eq!(
             texts,
             [
-                "queued", "planning", "restoring", "starting", "activating", "succeeded",
-                "failed", "cancelled"
+                "queued",
+                "planning",
+                "restoring",
+                "starting",
+                "activating",
+                "succeeded",
+                "failed",
+                "cancelled"
             ]
         );
         assert_eq!(Queued.phase(), None);

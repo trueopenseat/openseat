@@ -880,7 +880,10 @@ mod tests {
             },
             json!({"items": [1, 2], "next": "0193"}),
         );
-        round_trip(&Page::<u8>::last(vec![]), json!({"items": [], "next": null}));
+        round_trip(
+            &Page::<u8>::last(vec![]),
+            json!({"items": [], "next": null}),
+        );
     }
 
     #[test]
@@ -896,7 +899,10 @@ mod tests {
 
     #[test]
     fn a_timestamp_is_rfc_3339_in_utc_with_milliseconds() {
-        assert_eq!(Timestamp::from_millis(0).to_string(), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            Timestamp::from_millis(0).to_string(),
+            "1970-01-01T00:00:00.000Z"
+        );
         let t = Timestamp::from_millis(1_795_953_600_123);
         assert_eq!(t.to_string(), "2026-11-29T12:00:00.123Z");
         round_trip(&t, json!("2026-11-29T12:00:00.123Z"));
@@ -919,7 +925,10 @@ mod tests {
             ts("2026-11-29T12:00:00.123456789Z").as_millis(),
             want.as_millis() + 123
         );
-        assert_eq!(ts("2026-11-29T12:00:00.5Z").as_millis(), want.as_millis() + 500);
+        assert_eq!(
+            ts("2026-11-29T12:00:00.5Z").as_millis(),
+            want.as_millis() + 500
+        );
     }
 
     #[test]
@@ -999,7 +1008,8 @@ mod tests {
         );
         assert_eq!(body.http_status(), 409);
         // A newer server may add fields.
-        let newer = json!({"code": "auth.forbidden", "message": "No.", "fault": "caller", "hint": 1});
+        let newer =
+            json!({"code": "auth.forbidden", "message": "No.", "fault": "caller", "hint": 1});
         assert_eq!(
             serde_json::from_value::<ErrorBody>(newer).unwrap().code,
             ErrorCode::AuthForbidden

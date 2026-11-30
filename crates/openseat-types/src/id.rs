@@ -73,6 +73,7 @@ uuid_id! {
     GroupId;
     TokenId;
     SessionId;
+    ContentSessionId;
     SpaceId;
     BundleId;
     DeploymentId;

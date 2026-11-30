@@ -189,7 +189,9 @@ impl UpdateSpace {
             if let Some(name) = key.strip_prefix("launch.env.") {
                 check_env_name(name)?;
                 merged.launch.env.remove(name);
-                if let Some(env) = tree.pointer_mut("/launch/env").and_then(|e| e.as_object_mut())
+                if let Some(env) = tree
+                    .pointer_mut("/launch/env")
+                    .and_then(|e| e.as_object_mut())
                 {
                     env.remove(name);
                 }
@@ -418,7 +420,10 @@ mod tests {
         let env: Vec<_> = after.launch.env.iter().collect();
         assert_eq!(
             env,
-            [(&"B".to_owned(), &"two".to_owned()), (&"C".to_owned(), &"3".to_owned())]
+            [
+                (&"B".to_owned(), &"two".to_owned()),
+                (&"C".to_owned(), &"3".to_owned())
+            ]
         );
         // Nothing named: nothing changes.
         assert_eq!(UpdateSpace::default().apply(&current).unwrap(), current);

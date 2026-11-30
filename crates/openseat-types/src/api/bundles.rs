@@ -41,8 +41,7 @@ mod tests {
     fn a_bundle_round_trips_and_knows_its_status() {
         let bundle = Bundle {
             id: "0193a5b0-0000-7000-8000-000000000030".parse().unwrap(),
-            content_hash: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
-                .into(),
+            content_hash: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".into(),
             existing: false,
         };
         round_trip(

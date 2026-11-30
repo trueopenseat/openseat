@@ -1,0 +1,121 @@
+# True Open Seat Hub: example configuration, /etc/openseat/hub.toml.
+#
+# Every key is shown with its default. Only `server.hub_host`,
+# `content.mode` and one interpreter are required. An unknown key is an
+# error. Check a file with `openseat-hub check`.
+
+[server]
+# The Hub's own host name. Required.
+hub_host = "hub.example.com"
+# Listening address.
+listen = "0.0.0.0:443"
+# Certificate for the Hub host. Omit both to serve plain HTTP behind a
+# reverse proxy.
+# tls_cert = "/etc/openseat/tls/hub.crt"
+# tls_key = "/etc/openseat/tls/hub.key"
+# Peers whose forwarded headers are trusted.
+trusted_proxies = []
+data_dir = "/var/lib/openseat"
+keys_dir = "/etc/openseat/keys"
+# Development only: set cookies over plain HTTP.
+allow_insecure_cookies = false
+
+[content]
+# "subdomain" or "same-origin". Required.
+mode = "subdomain"
+# Spaces are served at <space>.<domain>. Required in "subdomain" mode.
+domain = "example-apps.com"
+# Wildcard certificate for the content domain.
+# tls_cert = "/etc/openseat/tls/apps.crt"
+# tls_key = "/etc/openseat/tls/apps.key"
+# Must be true to use "same-origin", which is for a development machine.
+allow_insecure_same_origin = false
+
+[isolation]
+# User ids the helper may give to spaces and builds: first and last.
+uid_range = [61184, 65519]
+# Protections that must be present. Shorten only on a development machine.
+require = [
+    "fs_isolation",
+    "distinct_identity",
+    "resource_limits",
+    "peer_isolation",
+    "network_policy",
+    "survives_hub_restart",
+]
+
+[limits]
+# The most a space may ask for.
+max_instances = 20
+slots_per_instance = 200
+cpu = 8
+memory = "16GiB"
+pids = 512
+# Whether publishers may replace the plan's launch command.
+allow_launch_override = true
+# The host budget: no instance is started beyond it.
+host_instances = 200
+# host_memory = "64GiB"
+# Largest bundle accepted.
+bundle_size = "1GiB"
+bundle_files = 50000
+
+[defaults.resources]
+# Used where a space sets none.
+cpu = 1
+memory = "2GiB"
+pids = 256
+network = "allow"
+
+[defaults.env]
+# Variables given to every instance, lowest precedence.
+# TZ = "UTC"
+
+[builds]
+concurrent = 2
+cpu = 4
+memory = "8GiB"
+timeout = "30m"
+
+[repositories]
+# Hosts a build may reach.
+allowed_hosts = ["pypi.org", "files.pythonhosted.org"]
+# The R package repository.
+# r = "https://cran.example.com"
+# The platform part of a binary repository path.
+r_platform = "noble"
+
+# Installed interpreters. At least one in total.
+[[interpreters.python]]
+version = "3.12"
+path = "/usr/bin/python3.12"
+
+# [[interpreters.r]]
+# version = "4.4.1"
+# path = "/opt/R/4.4.1/bin/R"
+
+[tools]
+uv = "/usr/lib/openseat/uv"
+renv_version = "1.1.5"
+
+[access]
+cache_ttl = "30s"
+max_stale = "5m"
+
+[dispatch]
+crash_threshold = 3
+crash_window = "5m"
+
+[content_types]
+eval_timeout = "2s"
+eval_memory = "64MiB"
+max_file = "1MiB"
+
+[retention]
+env_unused = "30d"
+logs = "14d"
+events = "90d"
+
+[telemetry]
+# No export when unset.
+# otlp_endpoint = "http://localhost:4317"

@@ -4,6 +4,8 @@
 //! and the CLI must agree on, and the interfaces one crate implements for
 //! another.
 
+pub mod api;
+pub mod config;
 pub mod error;
 pub mod event;
 pub mod id;

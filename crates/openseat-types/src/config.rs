@@ -1,0 +1,1896 @@
+//! The configuration file, `/etc/openseat/hub.toml`. The Hub and the helper
+//! both read it, each for itself.
+
+use crate::api::meta::ContentMode;
+use crate::settings::{Network, OperatorLimits, ServerDefaults, check_env_name};
+use crate::units::{ByteSize, Duration};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+/// Where the configuration file is.
+pub const PATH: &str = "/etc/openseat/hub.toml";
+
+/// The example file the package ships: every key with its default.
+pub const EXAMPLE: &str = include_str!("../hub.example.toml");
+
+/// The renv version this release installs into build libraries.
+pub const DEFAULT_RENV_VERSION: &str = "1.1.5";
+
+/// The name of the one backend of a configuration without `[[backends]]`.
+pub const DEFAULT_BACKEND_NAME: &str = "default";
+
+/// What is wrong with a configuration file: the key, and what to change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigError {
+    pub message: String,
+}
+
+impl ConfigError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// A protection of core §8 that a backend reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protection {
+    /// An instance sees only its own files and the system paths it needs.
+    FsIsolation,
+    /// Instances of different spaces run as different users.
+    DistinctIdentity,
+    /// CPU, memory and process-count limits are enforced.
+    ResourceLimits,
+    /// An instance cannot reach another instance's listener.
+    PeerIsolation,
+    /// Outbound network access can be denied per sandbox.
+    NetworkPolicy,
+    /// Instances keep running when the Hub stops.
+    SurvivesHubRestart,
+}
+
+impl Protection {
+    /// All six, in the order of the specification.
+    pub const ALL: [Protection; 6] = [
+        Protection::FsIsolation,
+        Protection::DistinctIdentity,
+        Protection::ResourceLimits,
+        Protection::PeerIsolation,
+        Protection::NetworkPolicy,
+        Protection::SurvivesHubRestart,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Protection::FsIsolation => "fs_isolation",
+            Protection::DistinctIdentity => "distinct_identity",
+            Protection::ResourceLimits => "resource_limits",
+            Protection::PeerIsolation => "peer_isolation",
+            Protection::NetworkPolicy => "network_policy",
+            Protection::SurvivesHubRestart => "survives_hub_restart",
+        }
+    }
+}
+
+impl fmt::Display for Protection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The `[server]` table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerConfig {
+    /// The Hub's own host name. Required.
+    pub hub_host: String,
+    pub listen: SocketAddr,
+    /// Certificate for the Hub host. Without both, the Hub serves plain
+    /// HTTP behind a reverse proxy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_cert: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_key: Option<PathBuf>,
+    /// Peers whose forwarded headers are trusted.
+    pub trusted_proxies: Vec<IpAddr>,
+    pub data_dir: PathBuf,
+    pub keys_dir: PathBuf,
+    /// Development only: set cookies over plain HTTP.
+    pub allow_insecure_cookies: bool,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            hub_host: String::new(),
+            listen: SocketAddr::from(([0, 0, 0, 0], 443)),
+            tls_cert: None,
+            tls_key: None,
+            trusted_proxies: Vec::new(),
+            data_dir: PathBuf::from("/var/lib/openseat"),
+            keys_dir: PathBuf::from("/etc/openseat/keys"),
+            allow_insecure_cookies: false,
+        }
+    }
+}
+
+/// The `[content]` table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContentConfig {
+    /// Required. `parse` refuses a file without it; the value a default
+    /// carries is only a placeholder.
+    pub mode: ContentMode,
+    /// Spaces are served at `<space>.<domain>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// Wildcard certificate for the content domain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_cert: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_key: Option<PathBuf>,
+    /// Must be true to use `same-origin`.
+    pub allow_insecure_same_origin: bool,
+}
+
+impl Default for ContentConfig {
+    fn default() -> Self {
+        Self {
+            mode: ContentMode::Subdomain,
+            domain: None,
+            tls_cert: None,
+            tls_key: None,
+            allow_insecure_same_origin: false,
+        }
+    }
+}
+
+/// The `[isolation]` table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IsolationConfig {
+    /// The first and the last user id the helper may give out.
+    #[serde(deserialize_with = "two_numbers")]
+    pub uid_range: [u32; 2],
+    /// Protections that must be present.
+    pub require: Vec<Protection>,
+}
+
+// An array would be read from a longer list without complaint.
+fn two_numbers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u32; 2], D::Error> {
+    let numbers = Vec::<u32>::deserialize(d)?;
+    <[u32; 2]>::try_from(numbers).map_err(|numbers| {
+        serde::de::Error::custom(format!(
+            "expected two numbers, the first and the last id, found {}",
+            numbers.len()
+        ))
+    })
+}
+
+impl Default for IsolationConfig {
+    fn default() -> Self {
+        Self {
+            uid_range: [61184, 65519],
+            require: Protection::ALL.to_vec(),
+        }
+    }
+}
+
+/// The `[limits]` table.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LimitsConfig {
+    pub max_instances: u32,
+    pub slots_per_instance: u32,
+    pub cpu: f64,
+    pub memory: ByteSize,
+    pub pids: u32,
+    pub allow_launch_override: bool,
+    /// No instance is started beyond this many on the host.
+    pub host_instances: u32,
+    /// Unset means the host's memory is not checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_memory: Option<ByteSize>,
+    pub bundle_size: ByteSize,
+    pub bundle_files: u32,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        let limits = OperatorLimits::default();
+        Self {
+            max_instances: limits.max_instances,
+            slots_per_instance: limits.slots_per_instance,
+            cpu: limits.cpu,
+            memory: limits.memory,
+            pids: limits.pids,
+            allow_launch_override: limits.allow_launch_override,
+            host_instances: 200,
+            host_memory: None,
+            bundle_size: ByteSize::from_gib(1),
+            bundle_files: 50_000,
+        }
+    }
+}
+
+/// The `[defaults.resources]` table.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DefaultResources {
+    pub cpu: f64,
+    pub memory: ByteSize,
+    pub pids: u32,
+    pub network: Network,
+}
+
+impl Default for DefaultResources {
+    fn default() -> Self {
+        let defaults = ServerDefaults::default();
+        Self {
+            cpu: defaults.cpu,
+            memory: defaults.memory,
+            pids: defaults.pids,
+            network: defaults.network,
+        }
+    }
+}
+
+/// The `[defaults]` table.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DefaultsConfig {
+    pub resources: DefaultResources,
+    /// Variables given to every instance, lowest precedence.
+    pub env: BTreeMap<String, String>,
+}
+
+/// The `[builds]` table.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BuildsConfig {
+    pub concurrent: u32,
+    pub cpu: f64,
+    pub memory: ByteSize,
+    pub timeout: Duration,
+}
+
+impl Default for BuildsConfig {
+    fn default() -> Self {
+        Self {
+            concurrent: 2,
+            cpu: 4.0,
+            memory: ByteSize::from_gib(8),
+            timeout: Duration::from_mins(30),
+        }
+    }
+}
+
+/// The `[repositories]` table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RepositoriesConfig {
+    /// Hosts a build may reach.
+    pub allowed_hosts: Vec<String>,
+    /// The R package repository. No default: an R deployment fails with
+    /// `restore.repository_denied` until the operator names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r: Option<String>,
+    /// The platform part of a binary repository path.
+    pub r_platform: String,
+}
+
+impl Default for RepositoriesConfig {
+    fn default() -> Self {
+        Self {
+            allowed_hosts: vec!["pypi.org".to_owned(), "files.pythonhosted.org".to_owned()],
+            r: None,
+            r_platform: "noble".to_owned(),
+        }
+    }
+}
+
+/// One installed interpreter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Interpreter {
+    /// For example `3.12` or `4.4.1`.
+    pub version: String,
+    /// The executable.
+    pub path: PathBuf,
+}
+
+/// The `[interpreters]` table.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InterpretersConfig {
+    pub python: Vec<Interpreter>,
+    pub r: Vec<Interpreter>,
+}
+
+/// The `[tools]` table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToolsConfig {
+    /// The uv binary the Hub runs.
+    pub uv: PathBuf,
+    /// The renv version installed into build libraries.
+    pub renv_version: String,
+}
+
+impl Default for ToolsConfig {
+    fn default() -> Self {
+        Self {
+            uv: PathBuf::from("/usr/lib/openseat/uv"),
+            renv_version: DEFAULT_RENV_VERSION.to_owned(),
+        }
+    }
+}
+
+/// The `[access]` table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AccessConfig {
+    /// A revoked session, token or rule stops working within this time.
+    pub cache_ttl: Duration,
+    /// How long cached entries are trusted while the database is
+    /// unreachable.
+    pub max_stale: Duration,
+}
+
+impl Default for AccessConfig {
+    fn default() -> Self {
+        Self {
+            cache_ttl: Duration::from_secs(30),
+            max_stale: Duration::from_mins(5),
+        }
+    }
+}
+
+/// The `[dispatch]` table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DispatchConfig {
+    /// This many crashes within the window put a space in the back-off.
+    pub crash_threshold: u32,
+    pub crash_window: Duration,
+}
+
+impl Default for DispatchConfig {
+    fn default() -> Self {
+        Self {
+            crash_threshold: 3,
+            crash_window: Duration::from_mins(5),
+        }
+    }
+}
+
+/// The `[content_types]` table: limits for evaluating definitions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContentTypesConfig {
+    pub eval_timeout: Duration,
+    pub eval_memory: ByteSize,
+    /// The largest file a definition may read.
+    pub max_file: ByteSize,
+}
+
+impl Default for ContentTypesConfig {
+    fn default() -> Self {
+        Self {
+            eval_timeout: Duration::from_secs(2),
+            eval_memory: ByteSize::from_mib(64),
+            max_file: ByteSize::from_mib(1),
+        }
+    }
+}
+
+/// The `[retention]` table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetentionConfig {
+    /// How long an unused environment is kept.
+    pub env_unused: Duration,
+    pub logs: Duration,
+    pub events: Duration,
+}
+
+const DAY: u64 = 24 * 60;
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            env_unused: Duration::from_mins(30 * DAY),
+            logs: Duration::from_mins(14 * DAY),
+            events: Duration::from_mins(90 * DAY),
+        }
+    }
+}
+
+/// The `[telemetry]` table.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TelemetryConfig {
+    /// No export when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub otlp_endpoint: Option<String>,
+}
+
+/// How a backend runs content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendKind {
+    /// Transient systemd units started by the helper.
+    Systemd,
+    /// Plain processes of the Hub's own user. For testing only: content is
+    /// not separated from the Hub.
+    Process,
+}
+
+impl BackendKind {
+    /// Whether the kind offers no protection and exists for tests.
+    pub const fn testing_only(self) -> bool {
+        matches!(self, BackendKind::Process)
+    }
+}
+
+/// One `[[backends]]` entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendConfig {
+    /// Letters, digits and `-`; unique.
+    pub name: String,
+    pub kind: BackendKind,
+    /// The backend of a space that names none. Exactly one entry has it.
+    #[serde(default)]
+    pub default: bool,
+}
+
+fn one_systemd_backend() -> Vec<BackendConfig> {
+    vec![BackendConfig {
+        name: DEFAULT_BACKEND_NAME.to_owned(),
+        kind: BackendKind::Systemd,
+        default: true,
+    }]
+}
+
+/// The whole file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HubConfig {
+    pub server: ServerConfig,
+    pub content: ContentConfig,
+    pub isolation: IsolationConfig,
+    pub limits: LimitsConfig,
+    pub defaults: DefaultsConfig,
+    pub builds: BuildsConfig,
+    pub repositories: RepositoriesConfig,
+    pub interpreters: InterpretersConfig,
+    pub tools: ToolsConfig,
+    pub access: AccessConfig,
+    pub dispatch: DispatchConfig,
+    pub content_types: ContentTypesConfig,
+    pub retention: RetentionConfig,
+    pub telemetry: TelemetryConfig,
+    /// Without the table: one backend named `default` of kind `systemd`.
+    pub backends: Vec<BackendConfig>,
+}
+
+impl Default for HubConfig {
+    /// Every key at its default. Not valid by itself: the required keys
+    /// are still to be set.
+    fn default() -> Self {
+        Self {
+            server: ServerConfig::default(),
+            content: ContentConfig::default(),
+            isolation: IsolationConfig::default(),
+            limits: LimitsConfig::default(),
+            defaults: DefaultsConfig::default(),
+            builds: BuildsConfig::default(),
+            repositories: RepositoriesConfig::default(),
+            interpreters: InterpretersConfig::default(),
+            tools: ToolsConfig::default(),
+            access: AccessConfig::default(),
+            dispatch: DispatchConfig::default(),
+            content_types: ContentTypesConfig::default(),
+            retention: RetentionConfig::default(),
+            telemetry: TelemetryConfig::default(),
+            backends: one_systemd_backend(),
+        }
+    }
+}
+
+/// Whether `name` is a host name: lower-case labels of letters, digits and
+/// hyphens, separated by dots.
+fn is_host_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+/// Whether `url` is an `http` or `https` URL with a host and no spaces.
+fn is_http_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    rest.is_some_and(|rest| {
+        let host = rest.split(['/', ':', '?', '#']).next().unwrap_or("");
+        !host.is_empty()
+            && !url
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    })
+}
+
+type Check = Result<(), ConfigError>;
+
+fn fail(key: &str, problem: impl fmt::Display) -> ConfigError {
+    ConfigError::new(format!("{key}: {problem}"))
+}
+
+fn ensure(ok: bool, key: &str, problem: &str) -> Check {
+    if ok { Ok(()) } else { Err(fail(key, problem)) }
+}
+
+fn absolute(key: &str, path: &Path) -> Check {
+    ensure(
+        path.is_absolute(),
+        key,
+        &format!("`{}` must be an absolute path", path.display()),
+    )
+}
+
+fn pair(table: &str, cert: Option<&PathBuf>, key: Option<&PathBuf>) -> Check {
+    match (cert, key) {
+        (Some(cert), Some(key)) => {
+            absolute(&format!("{table}.tls_cert"), cert)?;
+            absolute(&format!("{table}.tls_key"), key)
+        }
+        (None, None) => Ok(()),
+        (Some(_), None) => Err(fail(
+            &format!("{table}.tls_key"),
+            format!("is missing; give {table}.tls_cert and {table}.tls_key together, or neither"),
+        )),
+        (None, Some(_)) => Err(fail(
+            &format!("{table}.tls_cert"),
+            format!("is missing; give {table}.tls_cert and {table}.tls_key together, or neither"),
+        )),
+    }
+}
+
+fn positive_cpu(key: &str, cpu: f64) -> Check {
+    ensure(
+        cpu.is_finite() && cpu > 0.0,
+        key,
+        "must be a number greater than 0",
+    )
+}
+
+impl HubConfig {
+    /// Reads and checks a configuration file. The error names the key and
+    /// says what to change.
+    pub fn parse(text: &str) -> Result<HubConfig, ConfigError> {
+        let table: toml::Table = toml::from_str(text).map_err(|e| {
+            ConfigError::new(format!("the file is not valid TOML: {}", e.message()))
+        })?;
+        // Required keys are looked for by hand, so that the message names
+        // the key the way the documentation writes it.
+        for (section, key, hint) in [
+            (
+                "server",
+                "hub_host",
+                "set it to the Hub's own host name, for example \"hub.example.com\"",
+            ),
+            (
+                "content",
+                "mode",
+                "set it to \"subdomain\", or to \"same-origin\" on a development machine",
+            ),
+        ] {
+            let present = table
+                .get(section)
+                .and_then(|s| s.as_table())
+                .is_some_and(|s| s.contains_key(key));
+            if !present {
+                return Err(fail(
+                    &format!("{section}.{key}"),
+                    format!("is required; {hint}"),
+                ));
+            }
+        }
+        let config: HubConfig = toml::from_str(text).map_err(|e| {
+            let at = e
+                .span()
+                .map(|span| text[..span.start.min(text.len())].lines().count().max(1))
+                .map(|line| format!("line {line}: "))
+                .unwrap_or_default();
+            ConfigError::new(format!("{at}{}", e.message()))
+        })?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Checks the rules a configuration must satisfy. `parse` has already
+    /// done so; this is for a configuration built in code.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_server()?;
+        self.validate_content()?;
+        self.validate_isolation()?;
+        self.validate_limits()?;
+        self.validate_builds_and_tools()?;
+        self.validate_interpreters()?;
+        self.validate_rest()?;
+        self.validate_backends()
+    }
+
+    fn validate_server(&self) -> Check {
+        let s = &self.server;
+        ensure(
+            !s.hub_host.is_empty(),
+            "server.hub_host",
+            "is required; set it to the Hub's own host name, for example \"hub.example.com\"",
+        )?;
+        ensure(
+            is_host_name(&s.hub_host),
+            "server.hub_host",
+            "must be a host name in lower case, without a scheme, port or path",
+        )?;
+        pair("server", s.tls_cert.as_ref(), s.tls_key.as_ref())?;
+        absolute("server.data_dir", &s.data_dir)?;
+        absolute("server.keys_dir", &s.keys_dir)
+    }
+
+    fn validate_content(&self) -> Check {
+        let c = &self.content;
+        pair("content", c.tls_cert.as_ref(), c.tls_key.as_ref())?;
+        match c.mode {
+            ContentMode::Subdomain => {
+                let Some(domain) = &c.domain else {
+                    return Err(fail(
+                        "content.domain",
+                        "is required in \"subdomain\" mode; spaces are served at <space>.<domain>",
+                    ));
+                };
+                ensure(
+                    is_host_name(domain),
+                    "content.domain",
+                    "must be a domain name in lower case, without a scheme, port, path or wildcard",
+                )?;
+                // A space's page must never share an origin with the Hub.
+                ensure(
+                    *domain != self.server.hub_host,
+                    "content.domain",
+                    "must differ from server.hub_host; use a domain of its own for spaces",
+                )?;
+                ensure(
+                    !domain.ends_with(&format!(".{}", self.server.hub_host)),
+                    "content.domain",
+                    "must not be a name under server.hub_host",
+                )
+            }
+            ContentMode::SameOrigin => ensure(
+                c.allow_insecure_same_origin,
+                "content.allow_insecure_same_origin",
+                "must be true to use content.mode = \"same-origin\", which is for a development machine only; in production use \"subdomain\"",
+            ),
+        }
+    }
+
+    fn validate_isolation(&self) -> Check {
+        let [first, last] = self.isolation.uid_range;
+        let key = "isolation.uid_range";
+        ensure(
+            first < last,
+            key,
+            "the first id must be lower than the last, for example [61184, 65519]",
+        )?;
+        ensure(
+            first >= 1000,
+            key,
+            "must not include ids below 1000, which belong to the system",
+        )?;
+        // 65534 is `nobody`; 65535 and 4294967295 mean "no id" to the kernel.
+        for reserved in [65_534, 65_535, u32::MAX] {
+            ensure(
+                !(first..=last).contains(&reserved),
+                key,
+                &format!("must not include the reserved id {reserved}"),
+            )?;
+        }
+        let mut seen = Vec::new();
+        for protection in &self.isolation.require {
+            ensure(
+                !seen.contains(protection),
+                "isolation.require",
+                &format!("lists `{protection}` twice"),
+            )?;
+            seen.push(*protection);
+        }
+        Ok(())
+    }
+
+    fn validate_limits(&self) -> Check {
+        let l = &self.limits;
+        ensure(
+            l.max_instances >= 1,
+            "limits.max_instances",
+            "must be at least 1",
+        )?;
+        ensure(
+            l.slots_per_instance >= 1,
+            "limits.slots_per_instance",
+            "must be at least 1",
+        )?;
+        positive_cpu("limits.cpu", l.cpu)?;
+        ensure(
+            l.memory.as_bytes() > 0,
+            "limits.memory",
+            "must be greater than 0",
+        )?;
+        ensure(l.pids >= 1, "limits.pids", "must be at least 1")?;
+        ensure(
+            l.host_instances >= 1,
+            "limits.host_instances",
+            "must be at least 1",
+        )?;
+        ensure(
+            l.host_memory.is_none_or(|m| m.as_bytes() > 0),
+            "limits.host_memory",
+            "must be greater than 0; leave it out to not check memory",
+        )?;
+        ensure(
+            l.bundle_size.as_bytes() > 0,
+            "limits.bundle_size",
+            "must be greater than 0",
+        )?;
+        ensure(
+            l.bundle_files >= 1,
+            "limits.bundle_files",
+            "must be at least 1",
+        )?;
+
+        let d = &self.defaults.resources;
+        positive_cpu("defaults.resources.cpu", d.cpu)?;
+        ensure(
+            d.cpu <= l.cpu,
+            "defaults.resources.cpu",
+            "must not be greater than limits.cpu",
+        )?;
+        ensure(
+            d.memory.as_bytes() > 0,
+            "defaults.resources.memory",
+            "must be greater than 0",
+        )?;
+        ensure(
+            d.memory <= l.memory,
+            "defaults.resources.memory",
+            "must not be greater than limits.memory",
+        )?;
+        ensure(d.pids >= 1, "defaults.resources.pids", "must be at least 1")?;
+        ensure(
+            d.pids <= l.pids,
+            "defaults.resources.pids",
+            "must not be greater than limits.pids",
+        )?;
+        for name in self.defaults.env.keys() {
+            check_env_name(name).map_err(|e| fail("defaults.env", e.message))?;
+        }
+        Ok(())
+    }
+
+    fn validate_builds_and_tools(&self) -> Check {
+        let b = &self.builds;
+        ensure(b.concurrent >= 1, "builds.concurrent", "must be at least 1")?;
+        positive_cpu("builds.cpu", b.cpu)?;
+        ensure(
+            b.memory.as_bytes() > 0,
+            "builds.memory",
+            "must be greater than 0",
+        )?;
+        ensure(
+            b.timeout.as_millis() > 0,
+            "builds.timeout",
+            "must be greater than 0",
+        )?;
+        absolute("tools.uv", &self.tools.uv)?;
+        ensure(
+            !self.tools.renv_version.is_empty()
+                && self
+                    .tools
+                    .renv_version
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-'),
+            "tools.renv_version",
+            "must be a version number, for example \"1.1.5\"",
+        )?;
+        for host in &self.repositories.allowed_hosts {
+            ensure(
+                is_host_name(host),
+                "repositories.allowed_hosts",
+                &format!(
+                    "`{host}` must be a host name in lower case, without a scheme, port or path"
+                ),
+            )?;
+        }
+        if let Some(url) = &self.repositories.r {
+            ensure(
+                is_http_url(url),
+                "repositories.r",
+                "must be a URL that begins with https:// or http://",
+            )?;
+        }
+        ensure(
+            !self.repositories.r_platform.is_empty()
+                && self
+                    .repositories
+                    .r_platform
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')),
+            "repositories.r_platform",
+            "must be one path segment, for example \"noble\"",
+        )
+    }
+
+    fn validate_interpreters(&self) -> Check {
+        let i = &self.interpreters;
+        if i.python.is_empty() && i.r.is_empty() {
+            return Err(fail(
+                "interpreters",
+                "at least one interpreter is required; add an [[interpreters.python]] or [[interpreters.r]] entry with `version` and `path` (`openseat-hub detect-interpreters` prints a starting list)",
+            ));
+        }
+        for (key, list) in [("interpreters.python", &i.python), ("interpreters.r", &i.r)] {
+            let mut versions: Vec<&str> = Vec::new();
+            for interpreter in list {
+                let version = interpreter.version.as_str();
+                ensure(
+                    version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                        && version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                        && !version.ends_with('.')
+                        && !version.contains(".."),
+                    key,
+                    &format!(
+                        "the version `{version}` must be numbers separated by dots, for example \"3.12\""
+                    ),
+                )?;
+                ensure(
+                    !versions.contains(&version),
+                    key,
+                    &format!("the version `{version}` is listed twice"),
+                )?;
+                versions.push(version);
+                absolute(key, &interpreter.path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_rest(&self) -> Check {
+        let a = &self.access;
+        ensure(
+            a.cache_ttl.as_millis() > 0,
+            "access.cache_ttl",
+            "must be greater than 0",
+        )?;
+        ensure(
+            a.max_stale >= a.cache_ttl,
+            "access.max_stale",
+            "must not be shorter than access.cache_ttl",
+        )?;
+        ensure(
+            self.dispatch.crash_threshold >= 1,
+            "dispatch.crash_threshold",
+            "must be at least 1",
+        )?;
+        ensure(
+            self.dispatch.crash_window.as_millis() > 0,
+            "dispatch.crash_window",
+            "must be greater than 0",
+        )?;
+        let c = &self.content_types;
+        ensure(
+            c.eval_timeout.as_millis() > 0,
+            "content_types.eval_timeout",
+            "must be greater than 0",
+        )?;
+        ensure(
+            c.eval_memory.as_bytes() > 0,
+            "content_types.eval_memory",
+            "must be greater than 0",
+        )?;
+        ensure(
+            c.max_file.as_bytes() > 0,
+            "content_types.max_file",
+            "must be greater than 0",
+        )?;
+        for (key, value) in [
+            ("retention.env_unused", self.retention.env_unused),
+            ("retention.logs", self.retention.logs),
+            ("retention.events", self.retention.events),
+        ] {
+            ensure(value.as_millis() > 0, key, "must be greater than 0")?;
+        }
+        if let Some(url) = &self.telemetry.otlp_endpoint {
+            ensure(
+                is_http_url(url),
+                "telemetry.otlp_endpoint",
+                "must be a URL that begins with http:// or https://",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_backends(&self) -> Check {
+        let key = "backends";
+        ensure(
+            !self.backends.is_empty(),
+            key,
+            "at least one backend is required; remove the table to get one `systemd` backend",
+        )?;
+        let mut names: Vec<&str> = Vec::new();
+        for backend in &self.backends {
+            let name = backend.name.as_str();
+            ensure(
+                !name.is_empty()
+                    && name.len() <= 63
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                key,
+                &format!("the name `{name}` may only have letters, digits and `-`"),
+            )?;
+            ensure(
+                !names.contains(&name),
+                key,
+                &format!("the name `{name}` is used twice"),
+            )?;
+            names.push(name);
+        }
+        let defaults = self.backends.iter().filter(|b| b.default).count();
+        ensure(
+            defaults == 1,
+            key,
+            &format!("exactly one backend must have `default = true`; {defaults} have it"),
+        )?;
+        // Content of a `process` backend runs as the Hub's own user and
+        // could read what every other backend protects.
+        ensure(
+            self.backends.len() == 1 || !self.backends.iter().any(|b| b.kind.testing_only()),
+            key,
+            "a backend of kind `process` is for testing only and must be the only backend",
+        )
+    }
+
+    /// The backend of a space that names none.
+    pub fn default_backend(&self) -> &BackendConfig {
+        self.backends
+            .iter()
+            .find(|b| b.default)
+            .or_else(|| self.backends.first())
+            .unwrap_or(&FALLBACK_BACKEND)
+    }
+
+    /// The protections a backend must have: `isolation.require` for
+    /// `systemd`, none for the testing-only `process` kind.
+    pub fn required_protections(&self, backend: &BackendConfig) -> Vec<Protection> {
+        match backend.kind {
+            BackendKind::Systemd => self.isolation.require.clone(),
+            BackendKind::Process => Vec::new(),
+        }
+    }
+
+    /// What an operator is warned about at start and in `admin status`.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.content.mode == ContentMode::SameOrigin {
+            warnings.push(
+                "content.mode is \"same-origin\": spaces share the Hub's origin. For development only."
+                    .to_owned(),
+            );
+        }
+        if self.server.allow_insecure_cookies {
+            warnings.push(
+                "server.allow_insecure_cookies is true: cookies are set over plain HTTP. For development only."
+                    .to_owned(),
+            );
+        }
+        for backend in &self.backends {
+            if backend.kind.testing_only() {
+                warnings.push(format!(
+                    "backend `{}` is of kind `process`: content runs as the Hub's own user with no protection. For testing only.",
+                    backend.name
+                ));
+                continue;
+            }
+            let missing: Vec<&str> = Protection::ALL
+                .iter()
+                .filter(|p| !self.isolation.require.contains(p))
+                .map(|p| p.as_str())
+                .collect();
+            if !missing.is_empty() {
+                warnings.push(format!(
+                    "isolation.require does not list {}: content may run without it.",
+                    missing.join(", ")
+                ));
+            }
+        }
+        warnings
+    }
+
+    /// The most a space may ask for, as the settings rules take it.
+    pub fn operator_limits(&self) -> OperatorLimits {
+        OperatorLimits {
+            max_instances: self.limits.max_instances,
+            slots_per_instance: self.limits.slots_per_instance,
+            cpu: self.limits.cpu,
+            memory: self.limits.memory,
+            pids: self.limits.pids,
+            allow_launch_override: self.limits.allow_launch_override,
+        }
+    }
+
+    /// What a space gets where it sets nothing, as the settings rules take
+    /// it.
+    pub fn server_defaults(&self) -> ServerDefaults {
+        ServerDefaults {
+            cpu: self.defaults.resources.cpu,
+            memory: self.defaults.resources.memory,
+            pids: self.defaults.resources.pids,
+            network: self.defaults.resources.network,
+        }
+    }
+}
+
+// Only reached for a configuration built in code with no backend at all,
+// which `validate` refuses.
+static FALLBACK_BACKEND: BackendConfig = BackendConfig {
+    name: String::new(),
+    kind: BackendKind::Systemd,
+    default: true,
+};
+
+impl From<&HubConfig> for OperatorLimits {
+    fn from(config: &HubConfig) -> Self {
+        config.operator_limits()
+    }
+}
+
+impl From<&HubConfig> for ServerDefaults {
+    fn from(config: &HubConfig) -> Self {
+        config.server_defaults()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINIMAL: &str = r#"
+[server]
+hub_host = "hub.example.com"
+
+[content]
+mode = "subdomain"
+domain = "example-apps.com"
+
+[[interpreters.python]]
+version = "3.12"
+path = "/usr/bin/python3.12"
+"#;
+
+    /// The minimal file with one line added to a table, or text appended.
+    fn with(table: &str, line: &str) -> String {
+        let header = format!("[{table}]\n");
+        if MINIMAL.contains(&header) {
+            MINIMAL.replacen(&header, &format!("{header}{line}\n"), 1)
+        } else {
+            format!("{MINIMAL}\n{header}{line}\n")
+        }
+    }
+
+    fn error_of(text: &str) -> String {
+        HubConfig::parse(text).unwrap_err().message
+    }
+
+    #[track_caller]
+    fn refused(text: &str, key: &str, part: &str) {
+        let message = error_of(text);
+        assert!(
+            message.contains(key) && message.contains(part),
+            "expected `{key}` and `{part}` in: {message}"
+        );
+    }
+
+    fn expected_defaults() -> HubConfig {
+        let mut want = HubConfig::default();
+        want.server.hub_host = "hub.example.com".into();
+        want.content.domain = Some("example-apps.com".into());
+        want.interpreters.python = vec![Interpreter {
+            version: "3.12".into(),
+            path: "/usr/bin/python3.12".into(),
+        }];
+        want
+    }
+
+    #[test]
+    fn the_shipped_example_parses_to_the_documented_defaults() {
+        let config = HubConfig::parse(EXAMPLE).unwrap();
+        assert_eq!(config, expected_defaults());
+
+        // The defaults, spelled out once against the table of the
+        // specification.
+        assert_eq!(config.server.listen.to_string(), "0.0.0.0:443");
+        assert_eq!(config.server.tls_cert, None);
+        assert!(config.server.trusted_proxies.is_empty());
+        assert_eq!(config.server.data_dir, Path::new("/var/lib/openseat"));
+        assert_eq!(config.server.keys_dir, Path::new("/etc/openseat/keys"));
+        assert!(!config.server.allow_insecure_cookies);
+        assert!(!config.content.allow_insecure_same_origin);
+        assert_eq!(config.isolation.uid_range, [61184, 65519]);
+        assert_eq!(config.isolation.require, Protection::ALL);
+        assert_eq!(config.limits.max_instances, 20);
+        assert_eq!(config.limits.slots_per_instance, 200);
+        assert_eq!(config.limits.cpu, 8.0);
+        assert_eq!(config.limits.memory, ByteSize::from_gib(16));
+        assert_eq!(config.limits.pids, 512);
+        assert!(config.limits.allow_launch_override);
+        assert_eq!(config.limits.host_instances, 200);
+        assert_eq!(config.limits.host_memory, None);
+        assert_eq!(config.limits.bundle_size, ByteSize::from_gib(1));
+        assert_eq!(config.limits.bundle_files, 50_000);
+        assert_eq!(config.defaults.resources.cpu, 1.0);
+        assert_eq!(config.defaults.resources.memory, ByteSize::from_gib(2));
+        assert_eq!(config.defaults.resources.pids, 256);
+        assert_eq!(config.defaults.resources.network, Network::Allow);
+        assert!(config.defaults.env.is_empty());
+        assert_eq!(config.builds.concurrent, 2);
+        assert_eq!(config.builds.cpu, 4.0);
+        assert_eq!(config.builds.memory, ByteSize::from_gib(8));
+        assert_eq!(config.builds.timeout, Duration::from_mins(30));
+        assert_eq!(
+            config.repositories.allowed_hosts,
+            ["pypi.org", "files.pythonhosted.org"]
+        );
+        assert_eq!(config.repositories.r, None);
+        assert_eq!(config.repositories.r_platform, "noble");
+        assert_eq!(config.tools.uv, Path::new("/usr/lib/openseat/uv"));
+        assert_eq!(config.tools.renv_version, DEFAULT_RENV_VERSION);
+        assert_eq!(config.access.cache_ttl, Duration::from_secs(30));
+        assert_eq!(config.access.max_stale, Duration::from_mins(5));
+        assert_eq!(config.dispatch.crash_threshold, 3);
+        assert_eq!(config.dispatch.crash_window, Duration::from_mins(5));
+        assert_eq!(config.content_types.eval_timeout, Duration::from_secs(2));
+        assert_eq!(config.content_types.eval_memory, ByteSize::from_mib(64));
+        assert_eq!(config.content_types.max_file, ByteSize::from_mib(1));
+        assert_eq!(config.retention.env_unused, "30d".parse().unwrap());
+        assert_eq!(config.retention.logs, "14d".parse().unwrap());
+        assert_eq!(config.retention.events, "90d".parse().unwrap());
+        assert_eq!(config.telemetry.otlp_endpoint, None);
+        assert_eq!(
+            config.backends,
+            [BackendConfig {
+                name: "default".into(),
+                kind: BackendKind::Systemd,
+                default: true
+            }]
+        );
+        assert!(config.warnings().is_empty());
+    }
+
+    #[test]
+    fn a_minimal_file_gets_the_same_defaults_as_the_example() {
+        assert_eq!(HubConfig::parse(MINIMAL).unwrap(), expected_defaults());
+    }
+
+    #[test]
+    fn every_commented_key_of_the_example_is_accepted_when_enabled() {
+        // Enable each `# key = value` line of the example in turn.
+        let mut enabled = 0;
+        for (index, line) in EXAMPLE.lines().enumerate() {
+            let Some(setting) = line.strip_prefix("# ") else {
+                continue;
+            };
+            let is_setting = setting.split_once(" = ").is_some_and(|(key, _)| {
+                key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            });
+            // A certificate needs its key; the pair is tested below.
+            if !is_setting
+                || setting.starts_with("tls_")
+                || setting.starts_with("version")
+                || setting.starts_with("path")
+            {
+                continue;
+            }
+            let text: Vec<&str> = EXAMPLE
+                .lines()
+                .enumerate()
+                .map(|(i, l)| if i == index { setting } else { l })
+                .collect();
+            HubConfig::parse(&text.join("\n"))
+                .unwrap_or_else(|e| panic!("with `{setting}` enabled: {e}"));
+            enabled += 1;
+        }
+        assert_eq!(enabled, 4, "host_memory, TZ, r and otlp_endpoint");
+
+        let both = EXAMPLE
+            .replace("# tls_cert", "tls_cert")
+            .replace("# tls_key", "tls_key")
+            .replace("# [[interpreters.r]]", "[[interpreters.r]]")
+            .replace("# version", "version")
+            .replace("# path", "path");
+        let config = HubConfig::parse(&both).unwrap();
+        assert_eq!(
+            config.content.tls_key.as_deref(),
+            Some(Path::new("/etc/openseat/tls/apps.key"))
+        );
+        assert_eq!(config.interpreters.r[0].version, "4.4.1");
+    }
+
+    #[test]
+    fn a_configuration_survives_writing_and_reading() {
+        let config = HubConfig::parse(EXAMPLE).unwrap();
+        let text = toml::to_string(&config).unwrap();
+        assert_eq!(HubConfig::parse(&text).unwrap(), config);
+    }
+
+    #[test]
+    fn an_unknown_key_is_an_error_at_every_level() {
+        refused(
+            &format!("{MINIMAL}\n[sever]\nx = 1\n"),
+            "sever",
+            "unknown field",
+        );
+        refused(
+            &with("server", "hubhost = \"x\""),
+            "hubhost",
+            "unknown field",
+        );
+        refused(
+            &with("defaults.resources", "gpu = 1"),
+            "gpu",
+            "unknown field",
+        );
+        refused(
+            &format!("{MINIMAL}cmd = \"python\"\n"),
+            "cmd",
+            "unknown field",
+        );
+        // The message says where.
+        let message = error_of(&with("limits", "max_instancez = 3"));
+        assert!(message.starts_with("line "), "{message}");
+    }
+
+    #[test]
+    fn text_that_is_not_toml_or_has_the_wrong_type_is_an_error() {
+        assert!(error_of("[server\n").contains("not valid TOML"));
+        refused(
+            &with("limits", "max_instances = \"many\""),
+            "line",
+            "expected u32",
+        );
+        refused(
+            &with("limits", "max_instances = -1"),
+            "line",
+            "invalid value",
+        );
+        refused(&with("limits", "memory = \"16 gigs\""), "line", "");
+        refused(&with("builds", "timeout = 30"), "line", "");
+        refused(&with("server", "listen = \"everywhere\""), "line", "");
+        refused(
+            &with("server", "trusted_proxies = [\"proxy.local\"]"),
+            "line",
+            "",
+        );
+        refused(
+            &with("isolation", "require = [\"magic\"]"),
+            "magic",
+            "unknown variant",
+        );
+        refused(
+            &with("isolation", "uid_range = [61184, 65519, 70000]"),
+            "line",
+            "expected two numbers",
+        );
+        refused(
+            &with("isolation", "uid_range = [61184]"),
+            "line",
+            "expected two numbers",
+        );
+        refused(
+            &with("defaults.resources", "network = \"maybe\""),
+            "maybe",
+            "",
+        );
+    }
+
+    #[test]
+    fn the_hub_host_is_required() {
+        let text = MINIMAL.replace("hub_host = \"hub.example.com\"\n", "");
+        refused(&text, "server.hub_host", "is required");
+        refused("", "server.hub_host", "is required");
+        let empty = MINIMAL.replace("hub.example.com", "");
+        refused(&empty, "server.hub_host", "is required");
+    }
+
+    #[test]
+    fn the_hub_host_must_be_a_bare_host_name() {
+        for bad in [
+            "https://hub.example.com",
+            "hub.example.com:443",
+            "hub.example.com/",
+            "Hub.Example.com",
+            "hub..example.com",
+            "-hub.example.com",
+            "*.example.com",
+            "hub example",
+        ] {
+            let text = MINIMAL.replace("\"hub.example.com\"", &format!("\"{bad}\""));
+            refused(&text, "server.hub_host", "host name");
+        }
+    }
+
+    #[test]
+    fn the_content_mode_is_required_and_has_two_values() {
+        let text = MINIMAL.replace("mode = \"subdomain\"\n", "");
+        refused(&text, "content.mode", "is required");
+        let text = MINIMAL.replace("\"subdomain\"", "\"host\"");
+        refused(&text, "host", "unknown variant");
+    }
+
+    #[test]
+    fn subdomain_mode_needs_a_content_domain_of_its_own() {
+        let text = MINIMAL.replace("domain = \"example-apps.com\"\n", "");
+        refused(&text, "content.domain", "required in \"subdomain\" mode");
+
+        let same = MINIMAL.replace("example-apps.com", "hub.example.com");
+        refused(&same, "content.domain", "must differ from server.hub_host");
+        let under = MINIMAL.replace("example-apps.com", "apps.hub.example.com");
+        refused(&under, "content.domain", "under server.hub_host");
+        for bad in [
+            "*.example-apps.com",
+            "https://example-apps.com",
+            "Example.com",
+            "",
+        ] {
+            let text = MINIMAL.replace("\"example-apps.com\"", &format!("\"{bad}\""));
+            refused(&text, "content.domain", "domain name");
+        }
+        // The Hub under the content domain is allowed: `hub` is a reserved
+        // space name.
+        let text = MINIMAL.replace("example-apps.com", "example.com");
+        HubConfig::parse(&text).unwrap();
+    }
+
+    #[test]
+    fn same_origin_mode_must_be_allowed_explicitly() {
+        let same_origin = MINIMAL
+            .replace("\"subdomain\"", "\"same-origin\"")
+            .replace("domain = \"example-apps.com\"\n", "");
+        refused(
+            &same_origin,
+            "content.allow_insecure_same_origin",
+            "must be true",
+        );
+        let explicit_false = same_origin.replace(
+            "[content]\n",
+            "[content]\nallow_insecure_same_origin = false\n",
+        );
+        refused(
+            &explicit_false,
+            "content.allow_insecure_same_origin",
+            "must be true",
+        );
+
+        let allowed = same_origin.replace(
+            "[content]\n",
+            "[content]\nallow_insecure_same_origin = true\n",
+        );
+        let config = HubConfig::parse(&allowed).unwrap();
+        assert_eq!(config.content.mode, ContentMode::SameOrigin);
+        assert_eq!(config.content.domain, None);
+        assert!(config.warnings()[0].contains("same-origin"));
+    }
+
+    #[test]
+    fn a_certificate_and_its_key_are_given_together() {
+        for table in ["server", "content"] {
+            refused(
+                &with(table, "tls_cert = \"/etc/openseat/tls/a.crt\""),
+                &format!("{table}.tls_key"),
+                "together",
+            );
+            refused(
+                &with(table, "tls_key = \"/etc/openseat/tls/a.key\""),
+                &format!("{table}.tls_cert"),
+                "together",
+            );
+            let both = with(
+                table,
+                "tls_cert = \"/etc/openseat/tls/a.crt\"\ntls_key = \"/etc/openseat/tls/a.key\"",
+            );
+            HubConfig::parse(&both).unwrap();
+            let relative = with(table, "tls_cert = \"a.crt\"\ntls_key = \"/a.key\"");
+            refused(&relative, &format!("{table}.tls_cert"), "absolute path");
+        }
+    }
+
+    #[test]
+    fn at_least_one_interpreter_is_required() {
+        let none = MINIMAL
+            .split("[[interpreters.python]]")
+            .next()
+            .unwrap()
+            .to_owned();
+        refused(&none, "interpreters", "at least one interpreter");
+        refused(
+            &format!("{none}[interpreters]\npython = []\nr = []\n"),
+            "interpreters",
+            "at least one interpreter",
+        );
+        // One R interpreter alone is enough.
+        let only_r = format!(
+            "{none}[[interpreters.r]]\nversion = \"4.4.1\"\npath = \"/opt/R/4.4.1/bin/R\"\n"
+        );
+        let config = HubConfig::parse(&only_r).unwrap();
+        assert!(config.interpreters.python.is_empty());
+        assert_eq!(config.interpreters.r.len(), 1);
+    }
+
+    #[test]
+    fn an_interpreter_needs_a_plain_version_and_an_absolute_path() {
+        let entry = |version: &str, path: &str| {
+            format!(
+                "{MINIMAL}\n[[interpreters.python]]\nversion = \"{version}\"\npath = \"{path}\"\n"
+            )
+        };
+        HubConfig::parse(&entry("3.13", "/usr/bin/python3.13")).unwrap();
+        refused(
+            &entry("3.12", "/opt/python3.12"),
+            "interpreters.python",
+            "listed twice",
+        );
+        refused(
+            &entry("3.13", "python3.13"),
+            "interpreters.python",
+            "absolute path",
+        );
+        for bad in ["", "latest", "3.", ".3", "3..1", "3.13; rm -rf /", "3.13 "] {
+            refused(
+                &entry(bad, "/usr/bin/python3"),
+                "interpreters.python",
+                "version",
+            );
+        }
+        refused(
+            &format!("{MINIMAL}\n[[interpreters.r]]\nversion = \"4.4.1\"\n"),
+            "path",
+            "missing field",
+        );
+        refused(
+            &format!(
+                "{MINIMAL}\n[[interpreters.r]]\nversion = \"4.4.1\"\npath = \"/r\"\nflags = 1\n"
+            ),
+            "flags",
+            "unknown field",
+        );
+    }
+
+    #[test]
+    fn the_uid_range_must_be_sane() {
+        let range = |a: i64, b: i64| with("isolation", &format!("uid_range = [{a}, {b}]"));
+        HubConfig::parse(&range(70_000, 80_000)).unwrap();
+        refused(
+            &range(65_519, 61_184),
+            "isolation.uid_range",
+            "lower than the last",
+        );
+        refused(
+            &range(61_184, 61_184),
+            "isolation.uid_range",
+            "lower than the last",
+        );
+        refused(&range(0, 100), "isolation.uid_range", "below 1000");
+        refused(&range(999, 2000), "isolation.uid_range", "below 1000");
+        refused(
+            &range(61_184, 65_534),
+            "isolation.uid_range",
+            "reserved id 65534",
+        );
+        refused(
+            &range(65_535, 70_000),
+            "isolation.uid_range",
+            "reserved id 65535",
+        );
+        refused(
+            &range(100_000, 4_294_967_295),
+            "isolation.uid_range",
+            "reserved id 4294967295",
+        );
+        refused(&range(-5, 2000), "line", "");
+        refused(&range(1000, 4_294_967_296), "line", "");
+    }
+
+    #[test]
+    fn a_shortened_protection_list_is_accepted_with_a_warning() {
+        let text = with(
+            "isolation",
+            "require = [\"fs_isolation\", \"distinct_identity\"]",
+        );
+        let config = HubConfig::parse(&text).unwrap();
+        assert_eq!(
+            config.isolation.require,
+            [Protection::FsIsolation, Protection::DistinctIdentity]
+        );
+        let warnings = config.warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("network_policy"), "{warnings:?}");
+        assert!(!warnings[0].contains("fs_isolation"));
+
+        refused(
+            &with(
+                "isolation",
+                "require = [\"fs_isolation\", \"fs_isolation\"]",
+            ),
+            "isolation.require",
+            "twice",
+        );
+    }
+
+    #[test]
+    fn limits_must_be_positive_and_defaults_within_them() {
+        for (table, line, key) in [
+            ("limits", "max_instances = 0", "limits.max_instances"),
+            (
+                "limits",
+                "slots_per_instance = 0",
+                "limits.slots_per_instance",
+            ),
+            ("limits", "cpu = 0", "limits.cpu"),
+            ("limits", "cpu = -2.5", "limits.cpu"),
+            ("limits", "cpu = nan", "limits.cpu"),
+            ("limits", "cpu = inf", "limits.cpu"),
+            ("limits", "memory = \"0B\"", "limits.memory"),
+            ("limits", "pids = 0", "limits.pids"),
+            ("limits", "host_instances = 0", "limits.host_instances"),
+            ("limits", "host_memory = \"0B\"", "limits.host_memory"),
+            ("limits", "bundle_size = \"0B\"", "limits.bundle_size"),
+            ("limits", "bundle_files = 0", "limits.bundle_files"),
+            ("defaults.resources", "cpu = 0", "defaults.resources.cpu"),
+            ("defaults.resources", "cpu = 9", "defaults.resources.cpu"),
+            (
+                "defaults.resources",
+                "memory = \"0B\"",
+                "defaults.resources.memory",
+            ),
+            (
+                "defaults.resources",
+                "memory = \"17GiB\"",
+                "defaults.resources.memory",
+            ),
+            ("defaults.resources", "pids = 0", "defaults.resources.pids"),
+            (
+                "defaults.resources",
+                "pids = 513",
+                "defaults.resources.pids",
+            ),
+            ("builds", "concurrent = 0", "builds.concurrent"),
+            ("builds", "cpu = 0", "builds.cpu"),
+            ("builds", "memory = \"0B\"", "builds.memory"),
+            ("builds", "timeout = \"0s\"", "builds.timeout"),
+            (
+                "dispatch",
+                "crash_threshold = 0",
+                "dispatch.crash_threshold",
+            ),
+            ("dispatch", "crash_window = \"0s\"", "dispatch.crash_window"),
+            (
+                "content_types",
+                "eval_timeout = \"0ms\"",
+                "content_types.eval_timeout",
+            ),
+            (
+                "content_types",
+                "eval_memory = \"0B\"",
+                "content_types.eval_memory",
+            ),
+            (
+                "content_types",
+                "max_file = \"0B\"",
+                "content_types.max_file",
+            ),
+            ("retention", "env_unused = \"0d\"", "retention.env_unused"),
+            ("retention", "logs = \"0d\"", "retention.logs"),
+            ("retention", "events = \"0d\"", "retention.events"),
+            ("access", "cache_ttl = \"0s\"", "access.cache_ttl"),
+        ] {
+            refused(&with(table, line), key, "must");
+        }
+        // Lowering a limit below the default it bounds is caught as well.
+        refused(
+            &with("limits", "memory = \"1GiB\""),
+            "defaults.resources.memory",
+            "limits.memory",
+        );
+    }
+
+    #[test]
+    fn the_access_cache_may_not_outlive_its_staleness_bound() {
+        refused(
+            &with("access", "cache_ttl = \"10m\""),
+            "access.max_stale",
+            "shorter than access.cache_ttl",
+        );
+        HubConfig::parse(&with("access", "cache_ttl = \"5m\"")).unwrap();
+    }
+
+    #[test]
+    fn default_variables_may_not_use_reserved_or_malformed_names() {
+        HubConfig::parse(&with("defaults.env", "TZ = \"UTC\"")).unwrap();
+        refused(
+            &with("defaults.env", "OPENSEAT_URL = \"x\""),
+            "defaults.env",
+            "reserved",
+        );
+        refused(
+            &with("defaults.env", "\"MY-VAR\" = \"x\""),
+            "defaults.env",
+            "not a valid variable name",
+        );
+        refused(&with("defaults.env", "TZ = 1"), "line", "string");
+    }
+
+    #[test]
+    fn hosts_urls_and_tool_paths_are_checked() {
+        refused(
+            &with("repositories", "allowed_hosts = [\"https://pypi.org\"]"),
+            "repositories.allowed_hosts",
+            "host name",
+        );
+        refused(
+            &with("repositories", "allowed_hosts = [\"*\"]"),
+            "repositories.allowed_hosts",
+            "host name",
+        );
+        HubConfig::parse(&with("repositories", "allowed_hosts = []")).unwrap();
+        HubConfig::parse(&with(
+            "repositories",
+            "r = \"https://cran.example.com/cran\"",
+        ))
+        .unwrap();
+        refused(
+            &with("repositories", "r = \"cran.example.com\""),
+            "repositories.r",
+            "URL",
+        );
+        refused(
+            &with("repositories", "r = \"file:///srv/cran\""),
+            "repositories.r",
+            "URL",
+        );
+        refused(
+            &with("repositories", "r = \"https://\""),
+            "repositories.r",
+            "URL",
+        );
+        refused(
+            &with("repositories", "r_platform = \"../x\""),
+            "repositories.r_platform",
+            "segment",
+        );
+        refused(&with("tools", "uv = \"uv\""), "tools.uv", "absolute path");
+        refused(
+            &with("tools", "renv_version = \"latest\""),
+            "tools.renv_version",
+            "version",
+        );
+        refused(
+            &with("server", "data_dir = \"data\""),
+            "server.data_dir",
+            "absolute path",
+        );
+        refused(
+            &with("server", "keys_dir = \"./keys\""),
+            "server.keys_dir",
+            "absolute path",
+        );
+        refused(
+            &with("telemetry", "otlp_endpoint = \"localhost:4317\""),
+            "telemetry.otlp_endpoint",
+            "URL",
+        );
+        HubConfig::parse(&with(
+            "telemetry",
+            "otlp_endpoint = \"http://localhost:4317\"",
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn trusted_proxies_and_the_listen_address_are_read_as_addresses() {
+        let config = HubConfig::parse(&with(
+            "server",
+            "listen = \"[::1]:8443\"\ntrusted_proxies = [\"10.0.0.1\", \"::1\"]\nallow_insecure_cookies = true",
+        ))
+        .unwrap();
+        assert_eq!(config.server.listen.port(), 8443);
+        assert_eq!(config.server.trusted_proxies.len(), 2);
+        assert!(config.warnings()[0].contains("allow_insecure_cookies"));
+    }
+
+    fn backends(entries: &str) -> String {
+        format!("{MINIMAL}\n{entries}")
+    }
+
+    #[test]
+    fn a_named_systemd_backend_replaces_the_implicit_one() {
+        let config = HubConfig::parse(&backends(
+            "[[backends]]\nname = \"host\"\nkind = \"systemd\"\ndefault = true\n",
+        ))
+        .unwrap();
+        assert_eq!(config.backends.len(), 1);
+        assert_eq!(config.default_backend().name, "host");
+        assert_eq!(
+            config.required_protections(config.default_backend()),
+            Protection::ALL
+        );
+    }
+
+    #[test]
+    fn exactly_one_backend_is_the_default() {
+        refused(
+            &backends("[[backends]]\nname = \"host\"\nkind = \"systemd\"\n"),
+            "backends",
+            "exactly one",
+        );
+        refused(
+            &backends(
+                "[[backends]]\nname = \"a\"\nkind = \"systemd\"\ndefault = true\n\n[[backends]]\nname = \"b\"\nkind = \"systemd\"\ndefault = true\n",
+            ),
+            "backends",
+            "2 have it",
+        );
+        let two = HubConfig::parse(&backends(
+            "[[backends]]\nname = \"a\"\nkind = \"systemd\"\n\n[[backends]]\nname = \"b\"\nkind = \"systemd\"\ndefault = true\n",
+        ))
+        .unwrap();
+        assert_eq!(two.default_backend().name, "b");
+        refused(
+            &format!("backends = []\n{MINIMAL}"),
+            "backends",
+            "at least one",
+        );
+    }
+
+    #[test]
+    fn backend_names_are_unique_and_plain() {
+        refused(
+            &backends(
+                "[[backends]]\nname = \"a\"\nkind = \"systemd\"\ndefault = true\n\n[[backends]]\nname = \"a\"\nkind = \"systemd\"\n",
+            ),
+            "backends",
+            "used twice",
+        );
+        for bad in ["", "my backend", "a/b", "a_b", "ünï"] {
+            refused(
+                &backends(&format!(
+                    "[[backends]]\nname = \"{bad}\"\nkind = \"systemd\"\ndefault = true\n"
+                )),
+                "backends",
+                "letters, digits",
+            );
+        }
+        refused(
+            &backends("[[backends]]\nkind = \"systemd\"\ndefault = true\n"),
+            "name",
+            "missing field",
+        );
+    }
+
+    #[test]
+    fn a_process_backend_is_alone_requires_nothing_and_warns() {
+        let config = HubConfig::parse(&backends(
+            "[[backends]]\nname = \"test\"\nkind = \"process\"\ndefault = true\n",
+        ))
+        .unwrap();
+        let backend = config.default_backend();
+        assert!(backend.kind.testing_only());
+        assert!(config.required_protections(backend).is_empty());
+        let warnings = config.warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("testing only"), "{warnings:?}");
+
+        for order in [["systemd", "process"], ["process", "systemd"]] {
+            refused(
+                &backends(&format!(
+                    "[[backends]]\nname = \"a\"\nkind = \"{}\"\ndefault = true\n\n[[backends]]\nname = \"b\"\nkind = \"{}\"\n",
+                    order[0], order[1]
+                )),
+                "backends",
+                "must be the only backend",
+            );
+        }
+    }
+
+    #[test]
+    fn a_backend_kind_or_key_of_a_later_stage_is_refused() {
+        refused(
+            &backends("[[backends]]\nname = \"c\"\nkind = \"podman\"\ndefault = true\n"),
+            "podman",
+            "unknown variant",
+        );
+        refused(
+            &backends(
+                "[[backends]]\nname = \"c\"\nkind = \"systemd\"\ndefault = true\npublishers = [\"x\"]\n",
+            ),
+            "publishers",
+            "unknown field",
+        );
+    }
+
+    #[test]
+    fn the_configuration_converts_to_limits_and_defaults() {
+        let text = with(
+            "limits",
+            "max_instances = 4\nslots_per_instance = 50\ncpu = 2.5\nmemory = \"4GiB\"\npids = 300\nallow_launch_override = false",
+        );
+        let text = format!(
+            "{text}\n[defaults.resources]\ncpu = 0.5\nmemory = \"512MiB\"\npids = 64\nnetwork = \"deny\"\n"
+        );
+        let config = HubConfig::parse(&text).unwrap();
+        assert_eq!(
+            config.operator_limits(),
+            OperatorLimits {
+                max_instances: 4,
+                slots_per_instance: 50,
+                cpu: 2.5,
+                memory: ByteSize::from_gib(4),
+                pids: 300,
+                allow_launch_override: false,
+            }
+        );
+        assert_eq!(
+            ServerDefaults::from(&config),
+            ServerDefaults {
+                cpu: 0.5,
+                memory: ByteSize::from_mib(512),
+                pids: 64,
+                network: Network::Deny,
+            }
+        );
+        // Untouched, the conversions give the defaults of the settings rules.
+        let plain = HubConfig::parse(MINIMAL).unwrap();
+        assert_eq!(OperatorLimits::from(&plain), OperatorLimits::default());
+        assert_eq!(plain.server_defaults(), ServerDefaults::default());
+    }
+
+    #[test]
+    fn validate_checks_a_configuration_built_in_code() {
+        // The defaults alone lack the required keys.
+        let err = HubConfig::default().validate().unwrap_err();
+        assert!(err.to_string().contains("server.hub_host"), "{err}");
+
+        let mut config = expected_defaults();
+        config.validate().unwrap();
+        config.backends.clear();
+        assert!(config.validate().unwrap_err().message.contains("backends"));
+        assert_eq!(config.default_backend().kind, BackendKind::Systemd);
+    }
+}

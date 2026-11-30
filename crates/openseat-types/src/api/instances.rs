@@ -71,7 +71,7 @@ mod tests {
     fn an_instance_has_the_shape_of_the_specification() {
         round_trip(
             &Instance {
-                id: "k3v9abcd2345".parse().unwrap(),
+                id: "k3v7abcd2345".parse().unwrap(),
                 version: 4,
                 state: InstanceState::Ready,
                 slots_in_use: 3,
@@ -80,7 +80,7 @@ mod tests {
                 spec_current: true,
             },
             json!({
-                "id": "k3v9abcd2345", "version": 4, "state": "ready", "slots_in_use": 3,
+                "id": "k3v7abcd2345", "version": 4, "state": "ready", "slots_in_use": 3,
                 "slots": 20, "started_at": "2026-11-29T12:00:00.000Z", "spec_current": true
             }),
         );

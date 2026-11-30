@@ -162,7 +162,7 @@ mod tests {
     fn line() -> LogLine {
         LogLine {
             at: ts("2026-11-29T12:00:00.250Z"),
-            instance: "k3v9abcd2345".parse().unwrap(),
+            instance: "k3v7abcd2345".parse().unwrap(),
             stream: LogStream::Stderr,
             text: "Listening on unix socket".into(),
         }
@@ -175,7 +175,7 @@ mod tests {
                 items: vec![line()],
             },
             json!({"items": [{
-                "at": "2026-11-29T12:00:00.250Z", "instance": "k3v9abcd2345",
+                "at": "2026-11-29T12:00:00.250Z", "instance": "k3v7abcd2345",
                 "stream": "stderr", "text": "Listening on unix socket"
             }]}),
         );
@@ -185,9 +185,13 @@ mod tests {
     fn a_followed_line_is_one_frame_whatever_the_application_printed() {
         let mut hostile = line();
         hostile.text = "x\r\n\r\nevent: line\ndata: {}\n\n".into();
-        let wire = format!("{}{}", line().to_frame().encode(), hostile.to_frame().encode());
+        let wire = format!(
+            "{}{}",
+            line().to_frame().encode(),
+            hostile.to_frame().encode()
+        );
         assert!(wire.starts_with(
-            "event: line\ndata: {\"at\":\"2026-11-29T12:00:00.250Z\",\"instance\":\"k3v9abcd2345\",\"stream\":\"stderr\",\"text\":\"Listening on unix socket\"}\n\n"
+            "event: line\ndata: {\"at\":\"2026-11-29T12:00:00.250Z\",\"instance\":\"k3v7abcd2345\",\"stream\":\"stderr\",\"text\":\"Listening on unix socket\"}\n\n"
         ));
         let frames = SseDecoder::new().push(wire.as_bytes()).unwrap();
         let read: Vec<_> = frames
@@ -205,7 +209,7 @@ mod tests {
             kind: "instance.crashed".into(),
             reason: Some(ErrorCode::InstanceOomKilled),
             actor: None,
-            detail: json!({"instance": "k3v9abcd2345"}),
+            detail: json!({"instance": "k3v7abcd2345"}),
         };
         round_trip(
             &event,
@@ -213,7 +217,7 @@ mod tests {
                 "id": "0193a5b0-0000-7000-8000-000000000070",
                 "at": "2026-11-29T12:00:00.000Z", "kind": "instance.crashed",
                 "reason": "instance.oom_killed", "actor": null,
-                "detail": {"instance": "k3v9abcd2345"}
+                "detail": {"instance": "k3v7abcd2345"}
             }),
         );
         let frame = event.to_frame();
@@ -233,18 +237,18 @@ mod tests {
     fn log_and_event_queries_name_only_what_is_set() {
         assert_eq!(LogsQuery::default().to_query(), "");
         let q = LogsQuery {
-            instance: Some("k3v9abcd2345".parse().unwrap()),
+            instance: Some("k3v7abcd2345".parse().unwrap()),
             follow: Some(true),
             since: Some(ts("2026-11-29T12:00:00Z")),
             limit: Some(100),
         };
         assert_eq!(
             q.to_query(),
-            "?instance=k3v9abcd2345&follow=true&since=2026-11-29T12%3A00%3A00.000Z&limit=100"
+            "?instance=k3v7abcd2345&follow=true&since=2026-11-29T12%3A00%3A00.000Z&limit=100"
         );
         round_trip(
             &q,
-            json!({"instance": "k3v9abcd2345", "follow": true,
+            json!({"instance": "k3v7abcd2345", "follow": true,
                    "since": "2026-11-29T12:00:00.000Z", "limit": 100}),
         );
         refuses_unknown::<LogsQuery>(json!({"follow": false}));

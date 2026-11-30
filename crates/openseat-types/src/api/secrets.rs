@@ -16,10 +16,7 @@ pub const PUT: Route = Route::new(Method::Put, "/api/v1/spaces/{name}/secrets/{s
 
 /// `DELETE /spaces/{name}/secrets/{secret}`. `collaborator`, scope
 /// `deploy`. Query [`DeleteSecretQuery`]; answers `202` with a change.
-pub const DELETE: Route = Route::new(
-    Method::Delete,
-    "/api/v1/spaces/{name}/secrets/{secret}",
-);
+pub const DELETE: Route = Route::new(Method::Delete, "/api/v1/spaces/{name}/secrets/{secret}");
 
 /// The path the secrets of a space are listed from.
 pub fn secrets_path(space: &SpaceName) -> String {
@@ -66,7 +63,9 @@ pub struct DeleteSecretQuery {
 
 impl DeleteSecretQuery {
     pub fn to_query(&self) -> String {
-        QueryBuilder::new().opt("force", self.force.as_ref()).finish()
+        QueryBuilder::new()
+            .opt("force", self.force.as_ref())
+            .finish()
     }
 }
 
