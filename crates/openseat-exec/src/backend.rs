@@ -1,0 +1,585 @@
+//! The execution backend: the only way the rest of the Hub starts, stops,
+//! lists and reaches instances, and builds environments.
+
+use crate::logs::LogStream;
+use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::id::{BuildId, InstanceId, SpaceId};
+use openseat_types::plan::Readiness;
+use openseat_types::spec::{InstanceMetadata, InstanceSpec};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::UnixStream;
+
+/// A protection a backend may provide. The meanings are those of the core
+/// specification, section 8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protection {
+    FsIsolation,
+    DistinctIdentity,
+    ResourceLimits,
+    PeerIsolation,
+    NetworkPolicy,
+    SurvivesHubRestart,
+}
+
+impl Protection {
+    pub const ALL: [Protection; 6] = [
+        Protection::FsIsolation,
+        Protection::DistinctIdentity,
+        Protection::ResourceLimits,
+        Protection::PeerIsolation,
+        Protection::NetworkPolicy,
+        Protection::SurvivesHubRestart,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Protection::FsIsolation => "fs_isolation",
+            Protection::DistinctIdentity => "distinct_identity",
+            Protection::ResourceLimits => "resource_limits",
+            Protection::PeerIsolation => "peer_isolation",
+            Protection::NetworkPolicy => "network_policy",
+            Protection::SurvivesHubRestart => "survives_hub_restart",
+        }
+    }
+}
+
+impl fmt::Display for Protection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How a backend knows whether a protection is in effect.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Established {
+    /// A test attempted the forbidden action and it was refused.
+    Tested,
+    /// Follows from a fact about the backend, stated in `from`.
+    Derived { from: String },
+    /// In effect with a stated limit. Does not meet a requirement.
+    Partial { limit: String },
+    /// Not in effect.
+    Missing { reason: String },
+}
+
+impl Established {
+    /// Whether this meets a requirement for the protection.
+    pub fn is_present(&self) -> bool {
+        matches!(self, Established::Tested | Established::Derived { .. })
+    }
+
+    pub fn missing(reason: impl Into<String>) -> Self {
+        Established::Missing {
+            reason: reason.into(),
+        }
+    }
+}
+
+/// The state of one protection, separately for instances and for builds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectionReport {
+    pub protection: Protection,
+    pub instances: Established,
+    pub builds: Established,
+}
+
+/// How an instance listens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListenMode {
+    Unix,
+}
+
+/// What a backend declares about itself. The rest of the Hub reads this and
+/// never asks which kind a backend is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    /// The kind's name, for display only.
+    pub kind: String,
+    /// One entry for each of the six protections.
+    pub protections: Vec<ProtectionReport>,
+    pub listen_modes: Vec<ListenMode>,
+    /// A standing warning to show wherever the backend's state is shown.
+    /// Set by a backend that must not be used for real work.
+    pub warning: Option<String>,
+}
+
+impl Capabilities {
+    /// A declaration with every protection in the same state.
+    pub fn uniform(kind: &str, state: &Established) -> Self {
+        Self {
+            kind: kind.to_owned(),
+            protections: Protection::ALL
+                .into_iter()
+                .map(|protection| ProtectionReport {
+                    protection,
+                    instances: state.clone(),
+                    builds: state.clone(),
+                })
+                .collect(),
+            listen_modes: vec![ListenMode::Unix],
+            warning: None,
+        }
+    }
+
+    pub fn report(&self, protection: Protection) -> Option<&ProtectionReport> {
+        self.protections.iter().find(|r| r.protection == protection)
+    }
+
+    /// Whether the protection is in effect for instances.
+    pub fn has(&self, protection: Protection) -> bool {
+        self.report(protection)
+            .is_some_and(|r| r.instances.is_present())
+    }
+
+    /// Whether the protection is in effect for builds.
+    pub fn has_for_builds(&self, protection: Protection) -> bool {
+        self.report(protection)
+            .is_some_and(|r| r.builds.is_present())
+    }
+
+    /// The required protections that are not in effect for instances.
+    pub fn missing(&self, required: &[Protection]) -> Vec<Protection> {
+        required
+            .iter()
+            .copied()
+            .filter(|p| !self.has(*p))
+            .collect()
+    }
+
+    /// Fails with `isolation.protection_missing`, naming what is missing.
+    pub fn require(&self, required: &[Protection]) -> Result<()> {
+        let missing = self.missing(required);
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<&str> = missing.iter().map(|p| p.as_str()).collect();
+        Err(Error::new(
+            ErrorCode::IsolationProtectionMissing,
+            format!(
+                "the `{}` backend cannot provide: {}. Fix the host, or remove these from the \
+                 required protections if this is a development machine",
+                self.kind,
+                names.join(", ")
+            ),
+        )
+        .with_detail(names))
+    }
+}
+
+/// A handle to an instance of a backend.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct InstanceRef {
+    pub instance_id: InstanceId,
+}
+
+impl InstanceRef {
+    pub fn new(instance_id: InstanceId) -> Self {
+        Self { instance_id }
+    }
+}
+
+impl fmt::Display for InstanceRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.instance_id.fmt(f)
+    }
+}
+
+/// Why an instance is no longer running.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitReason {
+    /// The process ended by itself.
+    Exited,
+    /// A signal ended it. The number is the signal.
+    Signalled(i32),
+    /// The kernel ended it for using too much memory.
+    OomKilled,
+    /// The backend stopped it on request.
+    Stopped,
+    /// It is gone and nothing recorded how.
+    Lost,
+}
+
+/// The state of an instance as its backend sees it. Readiness is not part
+/// of it: that is what `probe` answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// The process exists and does not listen yet.
+    Starting,
+    /// The process exists and its listener exists.
+    Running,
+    Exited {
+        code: Option<i32>,
+        reason: ExitReason,
+    },
+}
+
+impl Status {
+    pub fn is_exited(&self) -> bool {
+        matches!(self, Status::Exited { .. })
+    }
+}
+
+/// One entry of `list`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListedInstance {
+    pub instance: InstanceRef,
+    /// `None` when the metadata cannot be read. The Hub stops such an
+    /// instance.
+    pub metadata: Option<InstanceMetadata>,
+    pub status: Status,
+}
+
+/// A check made against an instance's listener.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Check {
+    pub path: String,
+    pub expect_status: Vec<u16>,
+    pub timeout: Duration,
+}
+
+impl Check {
+    /// The timeout of a check whose plan gives none.
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    pub fn from_readiness(readiness: &Readiness) -> Self {
+        match readiness {
+            Readiness::HttpGet {
+                path,
+                expect_status,
+                timeout,
+                ..
+            } => Self {
+                path: path.clone(),
+                expect_status: expect_status.clone(),
+                timeout: timeout.map_or(Self::DEFAULT_TIMEOUT, |t| t.as_std()),
+            },
+        }
+    }
+}
+
+/// The result of a check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbeResult {
+    Passed,
+    Failed(String),
+}
+
+impl ProbeResult {
+    pub fn passed(&self) -> bool {
+        matches!(self, ProbeResult::Passed)
+    }
+}
+
+/// The kind of an environment, with the lockfile format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvKind {
+    /// `python_uv` from `uv.lock`.
+    PythonUvLock,
+    /// `python_uv` from `pylock.toml`.
+    PythonPylock,
+    /// `r_renv` from `renv.lock`.
+    RRenv,
+}
+
+impl EnvKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            EnvKind::PythonUvLock => "python_uv/uv.lock",
+            EnvKind::PythonPylock => "python_uv/pylock.toml",
+            EnvKind::RRenv => "r_renv/renv.lock",
+        }
+    }
+}
+
+/// An installed interpreter, as the operator lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Interpreter {
+    pub version: String,
+    pub path: PathBuf,
+}
+
+/// What `prepare` builds. Make one with `env::EnvBuilder::plan`, which
+/// checks the lockfile and computes the key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvironmentSpec {
+    /// The environment key: 64 hexadecimal characters.
+    pub key: String,
+    pub kind: EnvKind,
+    /// The lockfile inside the unpacked bundle. Nothing else of the bundle
+    /// is read.
+    pub lockfile: PathBuf,
+    pub interpreter: Interpreter,
+    pub build_id: BuildId,
+    /// The space the build is for.
+    pub space_id: SpaceId,
+    /// Set when the environment is private to its space.
+    pub private_space_id: Option<SpaceId>,
+}
+
+/// A finished environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvironmentRef {
+    pub key: String,
+    pub path: PathBuf,
+    /// True when a finished environment with this key existed and nothing
+    /// was built.
+    pub reused: bool,
+}
+
+/// Where the lines of a build go while it runs. Cheap to clone.
+#[derive(Clone)]
+pub struct LogSink(Arc<dyn Fn(&str) + Send + Sync>);
+
+impl LogSink {
+    pub fn new(f: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    /// A sink that drops every line.
+    pub fn discard() -> Self {
+        Self::new(|_| {})
+    }
+
+    /// A sink that collects lines, for tests and short builds.
+    pub fn collect() -> (Self, Arc<std::sync::Mutex<Vec<String>>>) {
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = Arc::clone(&lines);
+        let sink = Self::new(move |line| {
+            if let Ok(mut lines) = writer.lock() {
+                lines.push(line.to_owned());
+            }
+        });
+        (sink, lines)
+    }
+
+    pub fn line(&self, text: &str) {
+        (self.0)(text);
+    }
+}
+
+impl fmt::Debug for LogSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LogSink")
+    }
+}
+
+/// The execution backend of the core specification, section 8.
+///
+/// Every method that names an instance the backend does not know fails with
+/// `instance.lost`.
+pub trait Backend: Send + Sync + 'static {
+    /// What the backend can do and which protections are in effect.
+    fn capabilities(&self) -> Capabilities;
+
+    /// Builds an environment, or returns the finished one with the same key.
+    fn prepare(
+        &self,
+        spec: EnvironmentSpec,
+        log: LogSink,
+    ) -> impl Future<Output = Result<EnvironmentRef>> + Send;
+
+    /// Starts an instance. Returns as soon as the workload exists; it is
+    /// not ready yet.
+    fn start(&self, spec: InstanceSpec) -> impl Future<Output = Result<InstanceRef>> + Send;
+
+    /// Asks the instance to end, ends it by force after `grace`, and
+    /// removes what the backend kept for it except its log. Stopping an
+    /// instance that is already gone succeeds.
+    fn stop(
+        &self,
+        instance: &InstanceRef,
+        grace: Duration,
+    ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Every instance the backend holds, including those started by an
+    /// earlier Hub process.
+    fn list(&self) -> impl Future<Output = Result<Vec<ListedInstance>>> + Send;
+
+    fn status(&self, instance: &InstanceRef) -> impl Future<Output = Result<Status>> + Send;
+
+    /// Performs a check against the instance's listener.
+    fn probe(
+        &self,
+        instance: &InstanceRef,
+        check: &Check,
+    ) -> impl Future<Output = ProbeResult> + Send;
+
+    /// A new connection to the instance's listener.
+    fn connect(&self, instance: &InstanceRef) -> impl Future<Output = Result<UnixStream>> + Send;
+
+    /// The instance's output from a byte offset. With `follow` the stream
+    /// stays open and yields lines as they are written.
+    fn logs(
+        &self,
+        instance: &InstanceRef,
+        from_offset: u64,
+        follow: bool,
+    ) -> impl Future<Output = Result<LogStream>> + Send;
+
+    /// Creates a space's data directory, owned as the backend needs.
+    fn prepare_space(&self, space: SpaceId) -> impl Future<Output = Result<PathBuf>> + Send;
+
+    /// Removes a space's data directory. Succeeds when it does not exist.
+    fn remove_space(&self, space: SpaceId) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// A boxed future, as the object-safe interface returns.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// `Backend` in a form that works behind `Arc<dyn DynBackend>`. Every
+/// `Backend` is one.
+pub trait DynBackend: Send + Sync + 'static {
+    fn capabilities(&self) -> Capabilities;
+    fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> BoxFuture<'_, Result<EnvironmentRef>>;
+    fn start(&self, spec: InstanceSpec) -> BoxFuture<'_, Result<InstanceRef>>;
+    fn stop<'a>(&'a self, instance: &'a InstanceRef, grace: Duration)
+    -> BoxFuture<'a, Result<()>>;
+    fn list(&self) -> BoxFuture<'_, Result<Vec<ListedInstance>>>;
+    fn status<'a>(&'a self, instance: &'a InstanceRef) -> BoxFuture<'a, Result<Status>>;
+    fn probe<'a>(&'a self, instance: &'a InstanceRef, check: &'a Check)
+    -> BoxFuture<'a, ProbeResult>;
+    fn connect<'a>(&'a self, instance: &'a InstanceRef) -> BoxFuture<'a, Result<UnixStream>>;
+    fn logs<'a>(
+        &'a self,
+        instance: &'a InstanceRef,
+        from_offset: u64,
+        follow: bool,
+    ) -> BoxFuture<'a, Result<LogStream>>;
+    fn prepare_space(&self, space: SpaceId) -> BoxFuture<'_, Result<PathBuf>>;
+    fn remove_space(&self, space: SpaceId) -> BoxFuture<'_, Result<()>>;
+}
+
+impl<T: Backend> DynBackend for T {
+    fn capabilities(&self) -> Capabilities {
+        Backend::capabilities(self)
+    }
+    fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> BoxFuture<'_, Result<EnvironmentRef>> {
+        Box::pin(Backend::prepare(self, spec, log))
+    }
+    fn start(&self, spec: InstanceSpec) -> BoxFuture<'_, Result<InstanceRef>> {
+        Box::pin(Backend::start(self, spec))
+    }
+    fn stop<'a>(
+        &'a self,
+        instance: &'a InstanceRef,
+        grace: Duration,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(Backend::stop(self, instance, grace))
+    }
+    fn list(&self) -> BoxFuture<'_, Result<Vec<ListedInstance>>> {
+        Box::pin(Backend::list(self))
+    }
+    fn status<'a>(&'a self, instance: &'a InstanceRef) -> BoxFuture<'a, Result<Status>> {
+        Box::pin(Backend::status(self, instance))
+    }
+    fn probe<'a>(
+        &'a self,
+        instance: &'a InstanceRef,
+        check: &'a Check,
+    ) -> BoxFuture<'a, ProbeResult> {
+        Box::pin(Backend::probe(self, instance, check))
+    }
+    fn connect<'a>(&'a self, instance: &'a InstanceRef) -> BoxFuture<'a, Result<UnixStream>> {
+        Box::pin(Backend::connect(self, instance))
+    }
+    fn logs<'a>(
+        &'a self,
+        instance: &'a InstanceRef,
+        from_offset: u64,
+        follow: bool,
+    ) -> BoxFuture<'a, Result<LogStream>> {
+        Box::pin(Backend::logs(self, instance, from_offset, follow))
+    }
+    fn prepare_space(&self, space: SpaceId) -> BoxFuture<'_, Result<PathBuf>> {
+        Box::pin(Backend::prepare_space(self, space))
+    }
+    fn remove_space(&self, space: SpaceId) -> BoxFuture<'_, Result<()>> {
+        Box::pin(Backend::remove_space(self, space))
+    }
+}
+
+/// An error for something the Hub's own host got wrong, such as a file that
+/// cannot be written. A full disk is reported as `storage.no_space`.
+pub(crate) fn io_error(what: &str, err: &std::io::Error) -> Error {
+    let code = if err.kind() == std::io::ErrorKind::StorageFull {
+        ErrorCode::StorageNoSpace
+    } else {
+        ErrorCode::InstanceLost
+    };
+    Error::new(code, format!("{what}: {err}"))
+}
+
+/// The error for an instance the backend does not hold.
+pub(crate) fn unknown_instance(instance: &InstanceRef) -> Error {
+    Error::new(
+        ErrorCode::InstanceLost,
+        format!("the backend holds no instance `{instance}`; it has ended or was never started"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_required_protection_is_named() {
+        let mut caps = Capabilities::uniform("test", &Established::Tested);
+        caps.protections[2].instances = Established::missing("no cgroup");
+        caps.protections[4].instances = Established::Partial {
+            limit: "deny only".into(),
+        };
+        assert!(caps.require(&[Protection::FsIsolation]).is_ok());
+        let err = caps.require(&Protection::ALL).unwrap_err();
+        assert_eq!(err.code, ErrorCode::IsolationProtectionMissing);
+        assert!(err.message.contains("resource_limits"));
+        // A partial protection does not meet a requirement.
+        assert!(err.message.contains("network_policy"));
+        assert!(!err.message.contains("fs_isolation"));
+        assert_eq!(
+            caps.missing(&Protection::ALL),
+            vec![Protection::ResourceLimits, Protection::NetworkPolicy]
+        );
+    }
+
+    #[test]
+    fn nothing_required_is_always_met() {
+        let caps = Capabilities::uniform("test", &Established::missing("none"));
+        assert!(caps.require(&[]).is_ok());
+        assert!(!caps.has(Protection::PeerIsolation));
+        assert!(!caps.has_for_builds(Protection::NetworkPolicy));
+    }
+
+    #[test]
+    fn a_check_takes_its_values_from_the_plan() {
+        let readiness = Readiness::HttpGet {
+            path: "/healthz".into(),
+            expect_status: vec![200, 204],
+            interval: openseat_types::units::Duration::from_secs(1),
+            timeout: Some(openseat_types::units::Duration::from_millis(250)),
+        };
+        let check = Check::from_readiness(&readiness);
+        assert_eq!(check.path, "/healthz");
+        assert_eq!(check.expect_status, vec![200, 204]);
+        assert_eq!(check.timeout, Duration::from_millis(250));
+    }
+
+    #[test]
+    fn a_full_disk_has_its_own_code() {
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        assert_eq!(io_error("x", &full).code, ErrorCode::StorageNoSpace);
+        let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(io_error("x", &other).code, ErrorCode::InstanceLost);
+    }
+}

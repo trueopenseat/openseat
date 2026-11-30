@@ -1,0 +1,315 @@
+//! API tokens.
+
+use super::{Method, QueryBuilder, Route, Timestamp, path};
+use crate::id::{SpaceName, TokenId};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
+use std::str::FromStr;
+
+/// `GET /tokens`. Any role, scope `read`: the caller's own tokens. Query
+/// [`TokenListQuery`]; answers `200` with a page of [`Token`].
+pub const LIST: Route = Route::new(Method::Get, "/api/v1/tokens");
+
+/// `POST /tokens`. Body [`CreateToken`]; answers `201` with the [`Token`],
+/// including its value. A token cannot create one with a scope it lacks.
+pub const CREATE: Route = Route::new(Method::Post, "/api/v1/tokens");
+
+/// `DELETE /tokens/{id}`. Own tokens; `admin` for others'. Answers `204`.
+pub const DELETE: Route = Route::new(Method::Delete, "/api/v1/tokens/{id}");
+
+/// The path of one token.
+pub fn token_path(id: TokenId) -> String {
+    path(&DELETE, &[&id.to_string()])
+}
+
+/// What a token may do. Written as `read`, `deploy`, `admin`, or
+/// `deploy:<space>` for a token that may deploy to that space only.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TokenScope {
+    /// Read what its user may read.
+    Read,
+    /// Deploy and change spaces: every space its user may, or only one.
+    Deploy { space: Option<SpaceName> },
+    /// Administer the server. Only for users with the `admin` role.
+    Admin,
+}
+
+impl TokenScope {
+    /// `deploy` for every space.
+    pub const DEPLOY: TokenScope = TokenScope::Deploy { space: None };
+
+    /// Whether a token with `held` may make a request that needs `needed`
+    /// on `space` (`None` for a request about no space). `admin` covers
+    /// everything; `deploy` covers `read` only where it may deploy.
+    pub fn allows(held: &[TokenScope], needed: Needed, space: Option<&SpaceName>) -> bool {
+        held.iter().any(|scope| match (scope, needed) {
+            (TokenScope::Admin, _) => true,
+            (TokenScope::Read, Needed::Read) => true,
+            (TokenScope::Deploy { space: limit }, Needed::Read | Needed::Deploy) => {
+                limit.is_none() || limit.as_ref() == space
+            }
+            _ => false,
+        })
+    }
+}
+
+/// The scope a route asks for, in the brackets of the specification's table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Needed {
+    Read,
+    Deploy,
+    Admin,
+}
+
+impl fmt::Display for TokenScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TokenScope::Read => f.write_str("read"),
+            TokenScope::Admin => f.write_str("admin"),
+            TokenScope::Deploy { space: None } => f.write_str("deploy"),
+            TokenScope::Deploy { space: Some(name) } => write!(f, "deploy:{name}"),
+        }
+    }
+}
+
+/// A text that is not a scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidScope(pub String);
+
+impl fmt::Display for InvalidScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "`{}` is not a scope; use `read`, `deploy`, `deploy:<space>` or `admin`",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for InvalidScope {}
+
+impl FromStr for TokenScope {
+    type Err = InvalidScope;
+
+    fn from_str(s: &str) -> Result<Self, InvalidScope> {
+        match s {
+            "read" => Ok(TokenScope::Read),
+            "admin" => Ok(TokenScope::Admin),
+            "deploy" => Ok(TokenScope::DEPLOY),
+            _ => s
+                .strip_prefix("deploy:")
+                .and_then(|name| name.parse().ok())
+                .map(|name| TokenScope::Deploy { space: Some(name) })
+                .ok_or_else(|| InvalidScope(s.to_owned())),
+        }
+    }
+}
+
+impl Serialize for TokenScope {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for TokenScope {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Token {
+    pub id: TokenId,
+    /// The name of the user it belongs to.
+    pub user: String,
+    pub label: String,
+    pub scopes: Vec<TokenScope>,
+    pub expires_at: Timestamp,
+    pub last_used_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    /// The token value. Present only in the answer that created it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Token")
+            .field("id", &self.id)
+            .field("user", &self.user)
+            .field("label", &self.label)
+            .field("scopes", &self.scopes)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenListQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Another user's tokens, by user name. `admin` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+}
+
+impl TokenListQuery {
+    pub fn to_query(&self) -> String {
+        QueryBuilder::new()
+            .opt("limit", self.limit.as_ref())
+            .opt("after", self.after.as_ref())
+            .opt("user", self.user.as_ref())
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateToken {
+    pub label: String,
+    /// At least one.
+    pub scopes: Vec<TokenScope>,
+    /// When absent, 30 days from now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+    /// Create it for another user, by name. `admin` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::*;
+    use super::*;
+    use serde_json::json;
+
+    fn space(name: &str) -> SpaceName {
+        name.parse().unwrap()
+    }
+
+    #[test]
+    fn scopes_are_written_as_short_texts() {
+        round_trip(&TokenScope::Read, json!("read"));
+        round_trip(&TokenScope::DEPLOY, json!("deploy"));
+        round_trip(&TokenScope::Admin, json!("admin"));
+        round_trip(
+            &TokenScope::Deploy {
+                space: Some(space("sales-dashboard")),
+            },
+            json!("deploy:sales-dashboard"),
+        );
+    }
+
+    #[test]
+    fn a_text_that_is_not_a_scope_is_refused() {
+        for bad in [
+            "", "Read", "run", "deploy:", "deploy:Not_A_Name", "deploy:a:b", "read:x", "admin ",
+            "deploy:*",
+        ] {
+            assert!(bad.parse::<TokenScope>().is_err(), "{bad}");
+        }
+        assert!(serde_json::from_value::<TokenScope>(json!(["read"])).is_err());
+    }
+
+    #[test]
+    fn a_limited_deploy_scope_reaches_only_its_space() {
+        let limited = [TokenScope::Deploy {
+            space: Some(space("one")),
+        }];
+        let one = space("one");
+        let two = space("two");
+        assert!(TokenScope::allows(&limited, Needed::Deploy, Some(&one)));
+        assert!(TokenScope::allows(&limited, Needed::Read, Some(&one)));
+        assert!(!TokenScope::allows(&limited, Needed::Deploy, Some(&two)));
+        assert!(!TokenScope::allows(&limited, Needed::Read, Some(&two)));
+        // Creating a space, or listing, is about no space.
+        assert!(!TokenScope::allows(&limited, Needed::Deploy, None));
+        assert!(!TokenScope::allows(&limited, Needed::Admin, Some(&one)));
+    }
+
+    #[test]
+    fn wider_scopes_cover_narrower_ones_and_not_the_reverse() {
+        let one = space("one");
+        assert!(TokenScope::allows(&[TokenScope::Read], Needed::Read, None));
+        assert!(!TokenScope::allows(&[TokenScope::Read], Needed::Deploy, Some(&one)));
+        assert!(TokenScope::allows(&[TokenScope::DEPLOY], Needed::Read, None));
+        assert!(TokenScope::allows(&[TokenScope::DEPLOY], Needed::Deploy, Some(&one)));
+        assert!(!TokenScope::allows(&[TokenScope::DEPLOY], Needed::Admin, None));
+        assert!(TokenScope::allows(&[TokenScope::Admin], Needed::Admin, None));
+        assert!(TokenScope::allows(&[TokenScope::Admin], Needed::Deploy, Some(&one)));
+        assert!(!TokenScope::allows(&[], Needed::Read, None));
+    }
+
+    #[test]
+    fn a_token_round_trips_and_hides_its_value_in_debug() {
+        let token = Token {
+            id: "0193a5b0-0000-7000-8000-000000000003".parse().unwrap(),
+            user: "alice".into(),
+            label: "ci".into(),
+            scopes: vec![
+                TokenScope::Read,
+                TokenScope::Deploy {
+                    space: Some(space("sales")),
+                },
+            ],
+            expires_at: ts("2026-12-29T12:00:00Z"),
+            last_used_at: None,
+            created_at: ts("2026-11-29T12:00:00Z"),
+            value: Some("ost_secretvalue".into()),
+        };
+        round_trip(
+            &token,
+            json!({
+                "id": "0193a5b0-0000-7000-8000-000000000003", "user": "alice", "label": "ci",
+                "scopes": ["read", "deploy:sales"], "expires_at": "2026-12-29T12:00:00.000Z",
+                "last_used_at": null, "created_at": "2026-11-29T12:00:00.000Z",
+                "value": "ost_secretvalue"
+            }),
+        );
+        assert!(!format!("{token:?}").contains("ost_secretvalue"));
+        let listed = Token {
+            value: None,
+            ..token
+        };
+        assert!(serde_json::to_value(&listed).unwrap().get("value").is_none());
+    }
+
+    #[test]
+    fn creating_a_token_round_trips_and_refuses_unknown_fields() {
+        let body = json!({"label": "ci", "scopes": ["deploy"], "expires_at": "2027-01-01T00:00:00.000Z"});
+        round_trip(
+            &CreateToken {
+                label: "ci".into(),
+                scopes: vec![TokenScope::DEPLOY],
+                expires_at: Some(ts("2027-01-01T00:00:00Z")),
+                user: None,
+            },
+            body.clone(),
+        );
+        refuses_unknown::<CreateToken>(body);
+        assert!(
+            serde_json::from_value::<CreateToken>(json!({"label": "ci", "scopes": ["root"]}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn token_paths_and_queries() {
+        let id: TokenId = "0193a5b0-0000-7000-8000-000000000003".parse().unwrap();
+        assert_eq!(
+            token_path(id),
+            "/api/v1/tokens/0193a5b0-0000-7000-8000-000000000003"
+        );
+        let q = TokenListQuery {
+            user: Some("bob".into()),
+            ..TokenListQuery::default()
+        };
+        assert_eq!(q.to_query(), "?user=bob");
+        refuses_unknown::<TokenListQuery>(json!({"user": "bob"}));
+    }
+}

@@ -1,0 +1,161 @@
+//! `GET /admin/status`: what an operator checks first.
+
+use super::meta::ContentMode;
+use super::{Method, Route};
+use crate::config::{BackendKind, Protection};
+use crate::units::ByteSize;
+use serde::{Deserialize, Serialize};
+
+/// `GET /admin/status`. `admin`, scope `admin`. Answers `200` with
+/// [`AdminStatus`].
+pub const STATUS: Route = Route::new(Method::Get, "/api/v1/admin/status");
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeStatus {
+    /// The node's id; `local` on a single host.
+    pub id: String,
+    /// The host's name as the operating system reports it.
+    pub host: String,
+    /// For example `ubuntu 24.04 x86_64`.
+    pub platform: String,
+}
+
+/// One protection of core §8 on this backend.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectionStatus {
+    pub name: Protection,
+    /// Whether it is in effect.
+    pub present: bool,
+    /// Whether the configuration requires it.
+    pub required: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendStatus {
+    pub name: String,
+    pub kind: BackendKind,
+    pub protections: Vec<ProtectionStatus>,
+    /// Whether instances can be started: no required protection is missing.
+    pub ready: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseStatus {
+    /// `sqlite` in stage 1.
+    pub kind: String,
+    pub available: bool,
+    /// The number of the newest migration applied.
+    pub schema_version: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionsStatus {
+    pub hub: String,
+    pub api: Vec<String>,
+    pub project_schema: Vec<u32>,
+    pub plan: u32,
+    pub uv: Option<String>,
+    pub renv: Option<String>,
+}
+
+/// How much of the host budget is in use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostBudget {
+    pub instances: u32,
+    pub max_instances: u32,
+    /// The sum of the memory limits of running instances.
+    pub memory: ByteSize,
+    /// `null` when `limits.host_memory` is unset and memory is not checked.
+    pub max_memory: Option<ByteSize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminStatus {
+    pub node: NodeStatus,
+    pub backend: BackendStatus,
+    pub database: DatabaseStatus,
+    pub versions: VersionsStatus,
+    pub host_budget: HostBudget,
+    pub content_mode: ContentMode,
+    /// What an operator should know: a shortened `isolation.require`, the
+    /// `same-origin` mode, a testing-only backend.
+    pub warnings: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::*;
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_status_round_trips() {
+        let status = AdminStatus {
+            node: NodeStatus {
+                id: "local".into(),
+                host: "hub01".into(),
+                platform: "ubuntu 24.04 x86_64".into(),
+            },
+            backend: BackendStatus {
+                name: "default".into(),
+                kind: BackendKind::Systemd,
+                protections: vec![
+                    ProtectionStatus {
+                        name: Protection::FsIsolation,
+                        present: true,
+                        required: true,
+                    },
+                    ProtectionStatus {
+                        name: Protection::NetworkPolicy,
+                        present: false,
+                        required: false,
+                    },
+                ],
+                ready: true,
+            },
+            database: DatabaseStatus {
+                kind: "sqlite".into(),
+                available: true,
+                schema_version: 1,
+            },
+            versions: VersionsStatus {
+                hub: "0.1.0".into(),
+                api: vec!["v1".into()],
+                project_schema: vec![1],
+                plan: 1,
+                uv: Some("0.11.0".into()),
+                renv: None,
+            },
+            host_budget: HostBudget {
+                instances: 12,
+                max_instances: 200,
+                memory: ByteSize::from_gib(24),
+                max_memory: None,
+            },
+            content_mode: ContentMode::Subdomain,
+            warnings: vec!["isolation.require does not list network_policy".into()],
+        };
+        round_trip(
+            &status,
+            json!({
+                "node": {"id": "local", "host": "hub01", "platform": "ubuntu 24.04 x86_64"},
+                "backend": {
+                    "name": "default", "kind": "systemd",
+                    "protections": [
+                        {"name": "fs_isolation", "present": true, "required": true},
+                        {"name": "network_policy", "present": false, "required": false}
+                    ],
+                    "ready": true
+                },
+                "database": {"kind": "sqlite", "available": true, "schema_version": 1},
+                "versions": {"hub": "0.1.0", "api": ["v1"], "project_schema": [1],
+                    "plan": 1, "uv": "0.11.0", "renv": null},
+                "host_budget": {"instances": 12, "max_instances": 200,
+                    "memory": "24GiB", "max_memory": null},
+                "content_mode": "subdomain",
+                "warnings": ["isolation.require does not list network_policy"]
+            }),
+        );
+        assert_eq!(STATUS.path, "/api/v1/admin/status");
+    }
+}

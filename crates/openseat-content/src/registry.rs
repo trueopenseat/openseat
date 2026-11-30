@@ -1,0 +1,375 @@
+//! The registry of content types: load, look up, `detect`, `plan`.
+//!
+//! The functions here block for as long as a script runs, at most a little
+//! over `Limits::eval_timeout` for each definition asked. A caller on an
+//! asynchronous runtime calls them from a blocking task.
+
+use crate::convert::{Declaration, SettingInfo, match_from, plan_from};
+use crate::engine::{self, Failed, Failure, Limits, Listing, PlanInput};
+use openseat_types::plan::{Plan, SlotUnit};
+use openseat_types::ports::BundleFacts;
+use openseat_types::project::RuntimeTable;
+use openseat_types::{Error, ErrorCode, Result};
+use serde::{Deserialize, Serialize};
+use starlark::environment::FrozenModule;
+use std::collections::BTreeMap;
+
+/// The text of one definition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefinitionSource {
+    /// Used in messages about the definition.
+    pub file_name: String,
+    /// The Starlark text.
+    pub text: String,
+    /// False for a definition whose launch has not been confirmed on a
+    /// real host. It is listed as unverified.
+    pub verified: bool,
+}
+
+impl DefinitionSource {
+    pub fn new(file_name: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            file_name: file_name.into(),
+            text: text.into(),
+            verified: true,
+        }
+    }
+
+    #[must_use]
+    pub fn unverified(mut self) -> Self {
+        self.verified = false;
+        self
+    }
+}
+
+/// Which built-in definitions a registry holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BuiltinOptions {
+    /// Also load `shiny-r` and `plumber`. Their launch commands are
+    /// placeholders: the experiments that decide how R listens on a Unix
+    /// socket have not been run. Both are listed with `verified = false`.
+    /// For development and tests only.
+    pub include_unverified_r: bool,
+    pub limits: Limits,
+}
+
+/// The space a plan is made for: `ctx.space`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceInfo {
+    pub name: String,
+    /// Empty where a space is served at the root of a host.
+    pub base_path: String,
+}
+
+/// The host a plan is made for: `ctx.platform`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Platform {
+    /// The identifier of the distribution, such as `ubuntu`.
+    pub os: String,
+    pub os_version: String,
+    /// Such as `x86_64`.
+    pub arch: String,
+    /// The versions of the installed Python interpreters.
+    pub python_versions: Vec<String>,
+    /// The versions of the installed R interpreters.
+    pub r_versions: Vec<String>,
+}
+
+/// A content type that fits a bundle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Match {
+    pub content_type: String,
+    /// One line for the publisher.
+    pub reason: String,
+    /// The higher priority is offered first.
+    pub priority: i32,
+}
+
+/// A definition that could not answer `detect`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Skipped {
+    pub content_type: String,
+    /// `plan.script_limit` or `plan.script_error`.
+    pub error: Error,
+}
+
+/// The outcome of `detect` over every type.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Detection {
+    /// Best first: by priority, then by name.
+    pub matches: Vec<Match>,
+    /// Definitions that failed. Their failure does not affect the others.
+    pub skipped: Vec<Skipped>,
+}
+
+/// What a registry knows about one content type.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeInfo {
+    pub name: String,
+    pub api_version: u32,
+    pub definition_version: String,
+    /// Always `service` in this release.
+    pub kind: String,
+    pub slot_unit: SlotUnit,
+    /// Sorted by name.
+    pub settings: Vec<SettingInfo>,
+    /// False for a definition whose launch is not confirmed.
+    pub verified: bool,
+}
+
+struct Definition {
+    declaration: Declaration,
+    module: FrozenModule,
+    verified: bool,
+}
+
+impl Definition {
+    fn info(&self) -> TypeInfo {
+        TypeInfo {
+            name: self.declaration.name.clone(),
+            api_version: self.declaration.api_version,
+            definition_version: self.declaration.definition_version.clone(),
+            kind: "service".to_owned(),
+            slot_unit: self.declaration.slot_unit,
+            settings: self.declaration.settings.clone(),
+            verified: self.verified,
+        }
+    }
+}
+
+/// The loaded content types.
+pub struct Registry {
+    limits: Limits,
+    types: BTreeMap<String, Definition>,
+}
+
+impl std::fmt::Debug for Registry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registry")
+            .field("limits", &self.limits)
+            .field("types", &self.types.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// The codes a definition may pass to `fail`. The other `plan.*` and
+/// `restore.*` codes describe what the Hub or a build found, which a
+/// definition cannot know.
+pub const FAIL_CODES: &[ErrorCode] = &[
+    ErrorCode::PlanInvalidProjectFile,
+    ErrorCode::PlanLockfileMissing,
+    ErrorCode::PlanMissingPackage,
+    ErrorCode::RestoreUnsupportedSource,
+    ErrorCode::RestoreInterpreterUnavailable,
+];
+
+fn first_line(text: &str) -> &str {
+    text.lines().find(|l| !l.trim().is_empty()).unwrap_or(text)
+}
+
+/// An error about the definition itself.
+fn definition_error(subject: &str, failure: Failure) -> Error {
+    match failure {
+        Failure::Limit(message) => {
+            Error::new(ErrorCode::PlanScriptLimit, format!("{subject}: {message}"))
+        }
+        Failure::Fail { code, message } => Error::new(
+            ErrorCode::PlanScriptError,
+            format!("{subject} called fail() with `{code}` where it is not allowed: {message}"),
+        ),
+        Failure::Script(text) => Error::new(
+            ErrorCode::PlanScriptError,
+            format!("{subject}: {}", first_line(&text).trim()),
+        )
+        .with_detail(serde_json::json!({ "script_error": text })),
+    }
+}
+
+impl Registry {
+    /// Loads definitions. Every one must load: a definition that fails, an
+    /// unsupported `api_version`, or a name used twice is an error, with the
+    /// code `plan.script_error` or `plan.script_limit`.
+    pub fn load(definitions: &[DefinitionSource], limits: Limits) -> Result<Registry> {
+        let mut types = BTreeMap::new();
+        for source in definitions {
+            let subject = format!("the definition `{}`", source.file_name);
+            let loaded = engine::load(&source.file_name, &source.text, &limits)
+                .map_err(|failure| definition_error(&subject, failure))?;
+            let declaration = Declaration::from_json(&loaded.declaration).map_err(|message| {
+                Error::new(ErrorCode::PlanScriptError, format!("{subject}: {message}"))
+            })?;
+            let name = declaration.name.clone();
+            let definition = Definition {
+                declaration,
+                module: loaded.module,
+                verified: source.verified,
+            };
+            if types.insert(name.clone(), definition).is_some() {
+                return Err(Error::new(
+                    ErrorCode::PlanScriptError,
+                    format!("{subject} declares the content type `{name}`, which another definition already declares"),
+                ));
+            }
+        }
+        Ok(Registry { limits, types })
+    }
+
+    /// The confirmed built-in types, `fastapi`, `shiny-python` and
+    /// `streamlit`, with the default limits.
+    pub fn builtin() -> Result<Registry> {
+        Self::builtin_with(BuiltinOptions::default())
+    }
+
+    /// The built-in types an operator's configuration asks for.
+    pub fn builtin_with(options: BuiltinOptions) -> Result<Registry> {
+        let mut definitions = crate::confirmed_definitions();
+        if options.include_unverified_r {
+            definitions.extend(crate::unverified_r_definitions());
+        }
+        Self::load(&definitions, options.limits)
+    }
+
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    /// One type by name.
+    pub fn get(&self, name: &str) -> Option<TypeInfo> {
+        self.types.get(name).map(Definition::info)
+    }
+
+    /// Every type, sorted by name.
+    pub fn list(&self) -> Vec<TypeInfo> {
+        self.types.values().map(Definition::info).collect()
+    }
+
+    /// The types that fit a bundle, best first.
+    pub fn detect(&self, facts: &dyn BundleFacts) -> Vec<Match> {
+        self.detect_report(facts).matches
+    }
+
+    /// As [`Registry::detect`], and also which definitions failed.
+    pub fn detect_report(&self, facts: &dyn BundleFacts) -> Detection {
+        let listing = Listing::of(facts);
+        let mut detection = Detection::default();
+        for (name, definition) in &self.types {
+            let subject = format!("the content type `{name}`");
+            let outcome =
+                engine::detect(&definition.module, listing.clone(), facts, &self.limits)
+                    .map_err(|failed| definition_error(&subject, failed.failure))
+                    .and_then(|returned| {
+                        match_from(&returned).map_err(|message| {
+                            Error::new(ErrorCode::PlanScriptError, format!("{subject}: {message}"))
+                        })
+                    });
+            match outcome {
+                Ok(Some((reason, priority))) => detection.matches.push(Match {
+                    content_type: name.clone(),
+                    reason,
+                    priority,
+                }),
+                Ok(None) => {}
+                Err(error) => detection.skipped.push(Skipped {
+                    content_type: name.clone(),
+                    error,
+                }),
+            }
+        }
+        detection.matches.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.content_type.cmp(&b.content_type))
+        });
+        detection
+    }
+
+    /// The plan of a bundle for a type.
+    ///
+    /// `runtime` is the `[runtime]` table of the project file.
+    ///
+    /// Errors: `plan.unknown_type`; `plan.invalid_project_file` for a
+    /// `[runtime]` key the type does not declare or a value of the wrong
+    /// form; a code the definition gave with `fail`; `plan.lockfile_missing`
+    /// if the plan names a lockfile the bundle lacks; `plan.script_limit`;
+    /// and `plan.script_error` for every other fault of the definition,
+    /// including a malformed plan.
+    pub fn plan(
+        &self,
+        content_type: &str,
+        facts: &dyn BundleFacts,
+        runtime: &RuntimeTable,
+        space: &SpaceInfo,
+        platform: &Platform,
+    ) -> Result<Plan> {
+        let Some(definition) = self.types.get(content_type) else {
+            let known: Vec<String> = self.types.keys().map(|n| format!("`{n}`")).collect();
+            return Err(Error::new(
+                ErrorCode::PlanUnknownType,
+                format!(
+                    "this server has no content type `{}`; it has {}",
+                    content_type.escape_default(),
+                    known.join(", ")
+                ),
+            ));
+        };
+        let subject = format!("the content type `{content_type}`");
+        let input = PlanInput {
+            settings: definition.declaration.resolve_settings(runtime)?,
+            space_name: space.name.clone(),
+            base_path: space.base_path.clone(),
+            platform: platform.clone(),
+        };
+        let listing = Listing::of(facts);
+        let returned = engine::plan(
+            &definition.module,
+            input,
+            listing.clone(),
+            facts,
+            &self.limits,
+        )
+        .map_err(|failed| self.plan_error(&subject, failed))?;
+        plan_from(&definition.declaration, &returned, &listing).map_err(|mut error| {
+            if error.code == ErrorCode::PlanScriptError {
+                error.message = format!("{subject}: {}", error.message);
+            }
+            error
+        })
+    }
+
+    fn plan_error(&self, subject: &str, failed: Failed) -> Error {
+        let Failure::Fail { code, message } = &failed.failure else {
+            return definition_error(subject, failed.failure);
+        };
+        let Some(code) = code
+            .parse::<ErrorCode>()
+            .ok()
+            .filter(|c| FAIL_CODES.contains(c))
+        else {
+            return Error::new(
+                ErrorCode::PlanScriptError,
+                format!(
+                    "{subject} failed with the code `{}`, which a definition may not use: {message}",
+                    code.escape_default()
+                ),
+            );
+        };
+        if failed.oversized.is_empty() {
+            return Error::new(code, message.clone());
+        }
+        // The definition could not see a file and may have drawn the wrong
+        // conclusion from that. Say so, or the message misleads.
+        let files: Vec<String> = failed.oversized.iter().map(|p| format!("`{p}`")).collect();
+        Error::new(
+            code,
+            format!(
+                "{message} (the content type could not read {}: larger than {} KiB, the limit `content_types.max_file` of this server)",
+                files.join(", "),
+                self.limits.max_file / 1024
+            ),
+        )
+        .with_detail(serde_json::json!({
+            "unreadable_files": failed.oversized,
+            "max_file": self.limits.max_file,
+        }))
+    }
+}

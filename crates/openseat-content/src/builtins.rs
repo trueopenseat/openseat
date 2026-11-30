@@ -1,0 +1,417 @@
+//! The functions a definition may call: the reference of the content-type
+//! interface, `api_version = 1`, in code.
+//!
+//! Every constructor returns a plain struct with a field that names it.
+//! `convert.rs` reads the structs after they are copied out as JSON, so a
+//! plan is checked in one place whatever the script did to build it.
+
+use crate::engine::{Host, Phase, ScriptFault, value_to_json};
+use starlark::collections::SmallMap;
+use starlark::environment::{Globals, GlobalsBuilder, LibraryExtension};
+use starlark::eval::Evaluator;
+use starlark::starlark_module;
+use starlark::values::dict::DictRef;
+use starlark::values::list::ListRef;
+use starlark::values::none::NoneType;
+use starlark::values::structs::AllocStruct;
+use starlark::values::{Heap, Value};
+use std::sync::OnceLock;
+
+/// The field of a constructed struct that names its constructor.
+pub(crate) const KIND: &str = "openseat_kind";
+
+/// The `[capacity]` settings a type may give a default for.
+pub(crate) const CAPACITY_SETTINGS: &[&str] = &[
+    "min_instances",
+    "max_instances",
+    "slots_per_instance",
+    "spare_slots",
+    "startup_timeout",
+    "idle_timeout",
+    "drain_timeout",
+    "wait_limit",
+    "wait_timeout",
+    "request_timeout",
+    "health_failures",
+    "stop_grace",
+    "max_lifetime",
+    "assignment",
+];
+
+/// The `[session]` settings a type may give a default for.
+pub(crate) const SESSION_SETTINGS: &[&str] = &[
+    "session_idle_timeout",
+    "session_confirm_timeout",
+    "max_sessions_per_user",
+    "identity",
+];
+
+/// Everything a definition can name: the Starlark standard functions,
+/// `struct`, and the functions below. Nothing here reads a file, the
+/// network, the clock, random numbers or the process environment.
+pub(crate) fn globals() -> &'static Globals {
+    static GLOBALS: OnceLock<Globals> = OnceLock::new();
+    GLOBALS.get_or_init(|| {
+        GlobalsBuilder::extended_by(&[LibraryExtension::StructType])
+            .with(interface)
+            .build()
+    })
+}
+
+type Arguments<'v> = SmallMap<String, Value<'v>>;
+
+fn list_of(names: &[&str]) -> String {
+    names
+        .iter()
+        .map(|n| format!("`{n}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Checks the names of keyword arguments and builds the struct. A missing
+/// optional argument becomes `None`, so that every struct of one kind has
+/// the same fields.
+fn construct<'v>(
+    heap: Heap<'v>,
+    function: &str,
+    given: &Arguments<'v>,
+    required: &[&str],
+    optional: &[&str],
+) -> starlark::Result<Value<'v>> {
+    for name in given.keys() {
+        if !required.contains(&name.as_str()) && !optional.contains(&name.as_str()) {
+            let all: Vec<&str> = required.iter().chain(optional).copied().collect();
+            return ScriptFault::err(format!(
+                "{function}() has no argument `{name}`; its arguments are {}",
+                list_of(&all)
+            ));
+        }
+    }
+    let missing: Vec<&str> = required
+        .iter()
+        .copied()
+        .filter(|name| !given.contains_key(*name))
+        .collect();
+    if !missing.is_empty() {
+        return ScriptFault::err(format!(
+            "{function}() needs {}",
+            list_of(&missing)
+        ));
+    }
+    let mut fields: Vec<(String, Value<'v>)> = vec![(KIND.to_owned(), heap.alloc(function))];
+    for name in required.iter().chain(optional) {
+        let value = given.get(*name).copied().unwrap_or_else(Value::new_none);
+        fields.push(((*name).to_owned(), value));
+    }
+    Ok(heap.alloc(AllocStruct(fields)))
+}
+
+fn want<'v>(
+    function: &str,
+    given: &Arguments<'v>,
+    name: &str,
+    what: &str,
+    fits: impl Fn(Value<'v>) -> bool,
+) -> starlark::Result<()> {
+    match given.get(name) {
+        Some(value) if !fits(*value) => ScriptFault::err(format!(
+            "{function}(): `{name}` must be {what}, not {} of type {}",
+            value.to_repr(),
+            value.get_type()
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn is_text(value: Value<'_>) -> bool {
+    value.unpack_str().is_some()
+}
+
+fn is_text_or_none(value: Value<'_>) -> bool {
+    value.is_none() || is_text(value)
+}
+
+fn is_int(value: Value<'_>) -> bool {
+    value.get_type() == "int"
+}
+
+fn kind_of(value: Value<'_>) -> Option<String> {
+    let fields = starlark::values::structs::StructRef::from_value(value)?;
+    fields
+        .iter()
+        .find(|(name, _)| name.as_str() == KIND)
+        .and_then(|(_, kind)| kind.unpack_str().map(str::to_owned))
+}
+
+#[starlark_module]
+fn interface(builder: &mut GlobalsBuilder) {
+    /// Declares the type. Called exactly once, when the definition is
+    /// loaded.
+    fn content_type<'v>(
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneType> {
+        let host = Host::current();
+        if host.phase() != Phase::Load {
+            return ScriptFault::err(
+                "content_type() is called once, at the top of the definition, not from a function",
+            );
+        }
+        let declared = construct(
+            eval.heap(),
+            "content_type",
+            &kwargs,
+            &[
+                "name",
+                "api_version",
+                "definition_version",
+                "kind",
+                "slot_unit",
+            ],
+            &["settings"],
+        )?;
+        want("content_type", &kwargs, "name", "a string", is_text)?;
+        want("content_type", &kwargs, "api_version", "an integer", is_int)?;
+        want(
+            "content_type",
+            &kwargs,
+            "definition_version",
+            "a string",
+            is_text,
+        )?;
+        want("content_type", &kwargs, "kind", "a string", is_text)?;
+        want("content_type", &kwargs, "slot_unit", "a string", is_text)?;
+        want(
+            "content_type",
+            &kwargs,
+            "settings",
+            "a dict of name to setting(...)",
+            |v| v.is_none() || DictRef::from_value(v).is_some(),
+        )?;
+        let json = value_to_json(declared)
+            .map_err(|e| ScriptFault(format!("content_type(): an argument {e}")))?;
+        if !host.declare(json) {
+            return ScriptFault::err("content_type() is called twice; a file defines one type");
+        }
+        Ok(NoneType)
+    }
+
+    /// Declares one type setting, read from `[runtime]`.
+    fn setting<'v>(
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        want("setting", &kwargs, "type", "a string", is_text)?;
+        want(
+            "setting",
+            &kwargs,
+            "default",
+            "a string or None",
+            is_text_or_none,
+        )?;
+        want("setting", &kwargs, "doc", "a string", is_text_or_none)?;
+        construct(heap, "setting", &kwargs, &["type", "default"], &["doc"])
+    }
+
+    /// Returned by `detect` when the type fits.
+    fn r#match<'v>(
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        want("match", &kwargs, "reason", "a string", is_text)?;
+        want("match", &kwargs, "priority", "an integer", is_int)?;
+        let mut kwargs = kwargs;
+        if !kwargs.contains_key("priority") {
+            kwargs.insert("priority".to_owned(), heap.alloc(0));
+        }
+        construct(heap, "match", &kwargs, &["reason", "priority"], &[])
+    }
+
+    /// Ends `plan` with an error shown to the publisher.
+    fn fail<'v>(
+        #[starlark(require = pos)] code: Value<'v>,
+        #[starlark(require = pos)] message: Value<'v>,
+    ) -> starlark::Result<NoneType> {
+        let host = Host::current();
+        let (Some(code), Some(message)) = (code.unpack_str(), message.unpack_str()) else {
+            return ScriptFault::err("fail(code, message) takes two strings");
+        };
+        if host.phase() != Phase::Plan {
+            return ScriptFault::err(format!(
+                "fail() is only allowed in plan; it was called with `{code}`: {message}"
+            ));
+        }
+        host.fail(code, message);
+        ScriptFault::err(format!("{code}: {message}"))
+    }
+
+    /// The plan of a service: what `plan` returns.
+    fn service_plan<'v>(
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        for (name, kinds) in [
+            ("environment", &["python_uv", "r_renv"][..]),
+            ("launch", &["launch"][..]),
+            ("readiness", &["http_get"][..]),
+            ("routing", &["routing"][..]),
+            ("defaults", &["capacity"][..]),
+        ] {
+            let Some(value) = kwargs.get(name) else {
+                continue;
+            };
+            if name == "defaults" && value.is_none() {
+                continue;
+            }
+            let kind = kind_of(*value);
+            if !kind.as_deref().is_some_and(|k| kinds.contains(&k)) {
+                let made_by: Vec<String> = kinds.iter().map(|k| format!("{k}(...)")).collect();
+                return ScriptFault::err(format!(
+                    "service_plan(): `{name}` must be made by {}, not {} of type {}",
+                    made_by.join(" or "),
+                    value.to_repr(),
+                    value.get_type()
+                ));
+            }
+        }
+        construct(
+            heap,
+            "service_plan",
+            &kwargs,
+            &["environment", "launch", "readiness", "routing"],
+            &["defaults"],
+        )
+    }
+
+    /// A Python environment restored by uv.
+    fn python_uv<'v>(
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        want("python_uv", &kwargs, "lockfile", "a string", is_text)?;
+        want(
+            "python_uv",
+            &kwargs,
+            "python",
+            "a version constraint or None",
+            is_text_or_none,
+        )?;
+        construct(heap, "python_uv", &kwargs, &["lockfile"], &["python"])
+    }
+
+    /// An R library restored by renv.
+    fn r_renv<'v>(
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        want("r_renv", &kwargs, "lockfile", "a string", is_text)?;
+        want("r_renv", &kwargs, "r", "a version or None", is_text_or_none)?;
+        construct(heap, "r_renv", &kwargs, &["lockfile"], &["r"])
+    }
+
+    /// How an instance is started.
+    fn launch<'v>(
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        want("launch", &kwargs, "command", "a list of strings", |v| {
+            ListRef::from_value(v).is_some_and(|list| list.iter().all(is_text))
+        })?;
+        want("launch", &kwargs, "listen", "unix_socket()", |v| {
+            kind_of(v).as_deref() == Some("unix_socket")
+        })?;
+        want(
+            "launch",
+            &kwargs,
+            "env",
+            "a dict of strings to strings",
+            |v| {
+                v.is_none()
+                    || DictRef::from_value(v)
+                        .is_some_and(|dict| dict.iter().all(|(k, v)| is_text(k) && is_text(v)))
+            },
+        )?;
+        want("launch", &kwargs, "workdir", "a string", is_text_or_none)?;
+        construct(
+            heap,
+            "launch",
+            &kwargs,
+            &["command", "listen"],
+            &["env", "workdir"],
+        )
+    }
+
+    /// The instance listens on the Unix socket the Hub names.
+    fn unix_socket<'v>(heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+        construct(heap, "unix_socket", &SmallMap::new(), &[], &[])
+    }
+
+    /// A readiness check: a GET request repeated until a status fits.
+    fn http_get<'v>(
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        want("http_get", &kwargs, "path", "a string", is_text)?;
+        want(
+            "http_get",
+            &kwargs,
+            "expect_status",
+            "a list of integers",
+            |v| ListRef::from_value(v).is_some_and(|list| list.iter().all(is_int)),
+        )?;
+        want(
+            "http_get",
+            &kwargs,
+            "interval",
+            "a duration such as \"500ms\"",
+            is_text,
+        )?;
+        want(
+            "http_get",
+            &kwargs,
+            "timeout",
+            "a duration such as \"2s\", or None",
+            is_text_or_none,
+        )?;
+        construct(
+            heap,
+            "http_get",
+            &kwargs,
+            &["path", "expect_status", "interval"],
+            &["timeout"],
+        )
+    }
+
+    /// What the proxy must support for the type.
+    fn routing<'v>(
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        want("routing", &kwargs, "websocket", "True or False", |v| {
+            v.unpack_bool().is_some()
+        })?;
+        construct(heap, "routing", &kwargs, &["websocket"], &[])
+    }
+
+    /// The type's defaults for `[capacity]` and `[session]` settings.
+    fn capacity<'v>(
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        let all: Vec<&str> = CAPACITY_SETTINGS
+            .iter()
+            .chain(SESSION_SETTINGS)
+            .copied()
+            .collect();
+        for (name, value) in kwargs.iter() {
+            if all.contains(&name.as_str()) && !is_text(*value) && !is_int(*value) {
+                return ScriptFault::err(format!(
+                    "capacity(): `{name}` must be a number or a string, not {} of type {}",
+                    value.to_repr(),
+                    value.get_type()
+                ));
+            }
+        }
+        construct(heap, "capacity", &kwargs, &[], &all)
+    }
+}

@@ -1,0 +1,213 @@
+//! Accounts.
+
+use super::{Method, QueryBuilder, Route, ServerRole, Timestamp, path};
+use crate::id::UserId;
+use serde::{Deserialize, Serialize};
+
+/// `GET /users/me`. Any role, scope `read`. Answers `200` with [`User`].
+pub const ME: Route = Route::new(Method::Get, "/api/v1/users/me");
+
+/// `GET /users`. `admin`. Query [`UserListQuery`]; answers `200` with a
+/// page of [`User`].
+pub const LIST: Route = Route::new(Method::Get, "/api/v1/users");
+
+/// `POST /users`. `admin`. Body [`CreateUser`]; answers `201` with the
+/// [`User`], including its one-time password.
+pub const CREATE: Route = Route::new(Method::Post, "/api/v1/users");
+
+/// `GET /users/{name}`. `admin`. Answers `200` with [`User`].
+pub const GET: Route = Route::new(Method::Get, "/api/v1/users/{name}");
+
+/// `PATCH /users/{name}`. `admin`. Takes `If-Match`. Body [`UpdateUser`];
+/// answers `200` with [`User`].
+pub const UPDATE: Route = Route::new(Method::Patch, "/api/v1/users/{name}").with_if_match();
+
+/// `DELETE /users/{name}`. `admin`. Answers `204`.
+pub const DELETE: Route = Route::new(Method::Delete, "/api/v1/users/{name}");
+
+/// The path of one user.
+pub fn user_path(name: &str) -> String {
+    path(&GET, &[name])
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct User {
+    pub id: UserId,
+    pub name: String,
+    pub email: Option<String>,
+    pub role: ServerRole,
+    pub disabled: bool,
+    /// The user signs in next with a one-time password and must replace it.
+    pub must_change_password: bool,
+    /// The names of the groups the user is in.
+    pub groups: Vec<String>,
+    pub revision: i64,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    /// Present only in the answer that created it: after `POST /users`, and
+    /// after `PATCH` with `reset_password`. Valid for 24 hours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_time_password: Option<String>,
+}
+
+impl std::fmt::Debug for User {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("User")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("role", &self.role)
+            .field("disabled", &self.disabled)
+            .field("revision", &self.revision)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserListQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Only users whose name contains this text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q: Option<String>,
+}
+
+impl UserListQuery {
+    pub fn to_query(&self) -> String {
+        QueryBuilder::new()
+            .opt("limit", self.limit.as_ref())
+            .opt("after", self.after.as_ref())
+            .opt("q", self.q.as_ref())
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateUser {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    pub role: ServerRole,
+}
+
+/// A partial update: a field that is absent is left alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateUser {
+    /// `null` removes the email address.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::clearable::deserialize"
+    )]
+    pub email: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<ServerRole>,
+    /// Disabling ends the user's sessions and content sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    /// Replace the password with a new one-time password, returned once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset_password: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::*;
+    use super::*;
+    use serde_json::json;
+
+    fn alice() -> User {
+        User {
+            id: "0193a5b0-0000-7000-8000-000000000001".parse().unwrap(),
+            name: "alice".into(),
+            email: Some("alice@example.com".into()),
+            role: ServerRole::Publisher,
+            disabled: false,
+            must_change_password: true,
+            groups: vec!["data-science".into()],
+            revision: 1,
+            created_at: ts("2026-11-29T12:00:00Z"),
+            updated_at: ts("2026-11-29T12:00:00Z"),
+            one_time_password: None,
+        }
+    }
+
+    #[test]
+    fn a_user_round_trips() {
+        let body = json!({
+            "id": "0193a5b0-0000-7000-8000-000000000001", "name": "alice",
+            "email": "alice@example.com", "role": "publisher", "disabled": false,
+            "must_change_password": true, "groups": ["data-science"], "revision": 1,
+            "created_at": "2026-11-29T12:00:00.000Z", "updated_at": "2026-11-29T12:00:00.000Z"
+        });
+        round_trip(&alice(), body.clone());
+
+        let mut created = alice();
+        created.one_time_password = Some("otp-value-1234".into());
+        let mut with_otp = body;
+        with_otp["one_time_password"] = json!("otp-value-1234");
+        round_trip(&created, with_otp);
+        assert!(!format!("{created:?}").contains("otp-value-1234"));
+    }
+
+    #[test]
+    fn creating_a_user_round_trips_and_refuses_unknown_fields() {
+        let body = json!({"name": "bob", "role": "viewer"});
+        round_trip(
+            &CreateUser {
+                name: "bob".into(),
+                email: None,
+                role: ServerRole::Viewer,
+            },
+            body.clone(),
+        );
+        refuses_unknown::<CreateUser>(body);
+        // A password cannot be chosen by the administrator.
+        assert!(
+            serde_json::from_value::<CreateUser>(
+                json!({"name": "bob", "role": "viewer", "password": "x"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn an_update_tells_absent_from_null() {
+        round_trip(&UpdateUser::default(), json!({}));
+        round_trip(
+            &UpdateUser {
+                email: Some(None),
+                role: Some(ServerRole::Admin),
+                disabled: Some(true),
+                reset_password: true,
+            },
+            json!({"email": null, "role": "admin", "disabled": true, "reset_password": true}),
+        );
+        round_trip(
+            &UpdateUser {
+                email: Some(Some("a@b.example".into())),
+                ..UpdateUser::default()
+            },
+            json!({"email": "a@b.example"}),
+        );
+        refuses_unknown::<UpdateUser>(json!({"disabled": false}));
+    }
+
+    #[test]
+    fn user_paths_encode_the_name() {
+        assert_eq!(ME.path, "/api/v1/users/me");
+        assert_eq!(user_path("alice"), "/api/v1/users/alice");
+        assert_eq!(user_path("a/b c@d"), "/api/v1/users/a%2Fb%20c%40d");
+        let q = UserListQuery {
+            limit: Some(5),
+            after: None,
+            q: Some("al".into()),
+        };
+        assert_eq!(q.to_query(), "?limit=5&q=al");
+        refuses_unknown::<UserListQuery>(json!({"q": "al"}));
+    }
+}

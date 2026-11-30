@@ -1,0 +1,506 @@
+//! Spaces: create, list, read, change settings, delete.
+
+use super::changes::Change;
+use super::{Method, QueryBuilder, Route, Timestamp, path};
+use crate::error::{Error, ErrorCode};
+use crate::id::{SpaceId, SpaceName};
+use crate::project::Visibility;
+use crate::settings::{SpaceSettings, check_env_name};
+use serde::{Deserialize, Serialize};
+
+/// `GET /spaces`. Any role, scope `read`. Query [`SpaceListQuery`]; answers
+/// `200` with a page of [`SpaceSummary`], only spaces the caller may see.
+pub const LIST: Route = Route::new(Method::Get, "/api/v1/spaces");
+
+/// `POST /spaces`. `publisher`, scope `deploy`. Body [`CreateSpace`];
+/// answers `201` with [`Space`].
+pub const CREATE: Route = Route::new(Method::Post, "/api/v1/spaces");
+
+/// `GET /spaces/{name}`. Space `viewer`, scope `read`. Answers `200` with
+/// [`Space`].
+pub const GET: Route = Route::new(Method::Get, "/api/v1/spaces/{name}");
+
+/// `PATCH /spaces/{name}`. `collaborator`, scope `deploy`. Takes `If-Match`.
+/// Body [`UpdateSpace`]; answers `200` with [`Space`] when only dispatch
+/// settings changed, and `202` with a [`Change`] when instances must be
+/// replaced. See [`SpaceUpdated`].
+pub const UPDATE: Route = Route::new(Method::Patch, "/api/v1/spaces/{name}").with_if_match();
+
+/// `DELETE /spaces/{name}`. `owner`, scope `deploy`. Answers `204`.
+pub const DELETE: Route = Route::new(Method::Delete, "/api/v1/spaces/{name}");
+
+/// The path of one space.
+pub fn space_path(name: &SpaceName) -> String {
+    path(&GET, &[name.as_str()])
+}
+
+/// What a space serves. Stage 1 has services only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceKind {
+    Service,
+}
+
+/// What a space is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceState {
+    /// No version is active.
+    NotDeployed,
+    /// No instance; one starts on the next request.
+    Idle,
+    /// The first instance is starting.
+    Starting,
+    Serving,
+    /// Every slot is in use and no further instance may start.
+    AtCapacity,
+    /// Instances keep crashing; the next probe start is at `next_probe_at`.
+    CrashLoop,
+    /// Its environment was built for another platform; deploy it again.
+    PlatformChanged,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Space {
+    pub id: SpaceId,
+    pub name: SpaceName,
+    /// The content type, for example `shiny-r`.
+    #[serde(rename = "type")]
+    pub content_type: String,
+    pub kind: SpaceKind,
+    pub title: Option<String>,
+    /// The owner's user name.
+    pub owner: String,
+    pub visibility: Visibility,
+    /// The primary address.
+    pub url: String,
+    pub state: SpaceState,
+    /// Set in the state `crash_loop`.
+    pub next_probe_at: Option<Timestamp>,
+    /// The number of the active version.
+    pub active_version: Option<u32>,
+    /// What was set for the space; defaults are not filled in.
+    pub settings: SpaceSettings,
+    pub revision: i64,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+/// A space in a list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceSummary {
+    pub id: SpaceId,
+    pub name: SpaceName,
+    #[serde(rename = "type")]
+    pub content_type: String,
+    pub kind: SpaceKind,
+    pub title: Option<String>,
+    pub owner: String,
+    pub visibility: Visibility,
+    pub url: String,
+    pub state: SpaceState,
+    pub active_version: Option<u32>,
+    pub updated_at: Timestamp,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceListQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Only spaces of this content type.
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// Only spaces owned by this user name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Only spaces whose name or title contains this text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q: Option<String>,
+}
+
+impl SpaceListQuery {
+    pub fn to_query(&self) -> String {
+        QueryBuilder::new()
+            .opt("limit", self.limit.as_ref())
+            .opt("after", self.after.as_ref())
+            .opt("type", self.content_type.as_ref())
+            .opt("owner", self.owner.as_ref())
+            .opt("q", self.q.as_ref())
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSpace {
+    pub name: SpaceName,
+    #[serde(rename = "type")]
+    pub content_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// `private` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<Visibility>,
+}
+
+/// A partial update. What is absent is left alone.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSpace {
+    /// `null` removes the title.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::clearable::deserialize"
+    )]
+    pub title: Option<Option<String>>,
+    /// Settings to set. A setting not named keeps its value; variables in
+    /// `launch.env` are added to those already set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<SpaceSettings>,
+    /// Settings to return to their default, as `<table>.<key>`, for example
+    /// `capacity.max_instances`; a variable as `launch.env.<NAME>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unset: Vec<String>,
+}
+
+fn invalid(message: String) -> Error {
+    Error::new(ErrorCode::SettingsInvalid, message)
+}
+
+impl UpdateSpace {
+    /// The settings a space has after this update, from those it has now.
+    /// `unset` is applied after `settings`. The result is not yet checked
+    /// against the rules of [`crate::settings`].
+    pub fn apply(&self, current: &SpaceSettings) -> Result<SpaceSettings, Error> {
+        let mut merged = match &self.settings {
+            Some(patch) => patch.clone().or(current),
+            None => current.clone(),
+        };
+        if self.unset.is_empty() {
+            return Ok(merged);
+        }
+        let broken = |_| invalid("the settings could not be rewritten".to_owned());
+        let mut tree = serde_json::to_value(&merged).map_err(broken)?;
+        for key in &self.unset {
+            if let Some(name) = key.strip_prefix("launch.env.") {
+                check_env_name(name)?;
+                merged.launch.env.remove(name);
+                if let Some(env) = tree.pointer_mut("/launch/env").and_then(|e| e.as_object_mut())
+                {
+                    env.remove(name);
+                }
+                continue;
+            }
+            let known = key.split_once('.').filter(|(table, field)| {
+                // A setting exists if the settings accept it as unset.
+                !field.contains('.')
+                    && serde_json::from_value::<SpaceSettings>(
+                        serde_json::json!({ *table: { *field: null } }),
+                    )
+                    .is_ok()
+                    && *key != "launch.env"
+            });
+            let Some((table, field)) = known else {
+                return Err(invalid(format!(
+                    "`{key}` is not a setting; name one as `<table>.<key>`, for example `capacity.max_instances`, or a variable as `launch.env.<NAME>`"
+                )));
+            };
+            if let Some(table) = tree.get_mut(table).and_then(|t| t.as_object_mut()) {
+                table.remove(field);
+            }
+        }
+        serde_json::from_value(tree).map_err(broken)
+    }
+}
+
+/// The two answers of `PATCH /spaces/{name}`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpaceUpdated {
+    /// `200`: the change is in effect.
+    Space(Box<Space>),
+    /// `202`: instances are being replaced; follow the change.
+    Change(Change),
+}
+
+impl SpaceUpdated {
+    pub const fn http_status(&self) -> u16 {
+        match self {
+            SpaceUpdated::Space(_) => 200,
+            SpaceUpdated::Change(_) => 202,
+        }
+    }
+
+    /// Reads the answer by its status. `None` for any other status.
+    pub fn from_response(status: u16, body: &str) -> Option<Result<Self, serde_json::Error>> {
+        match status {
+            200 => Some(serde_json::from_str(body).map(|s| SpaceUpdated::Space(Box::new(s)))),
+            202 => Some(serde_json::from_str(body).map(SpaceUpdated::Change)),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::changes::{ChangeKind, ChangeState};
+    use super::super::testing::*;
+    use super::*;
+    use crate::units::ByteSize;
+    use serde_json::json;
+
+    fn space() -> Space {
+        let mut settings = SpaceSettings::default();
+        settings.capacity.max_instances = Some(3);
+        Space {
+            id: "0193a5b0-0000-7000-8000-000000000010".parse().unwrap(),
+            name: "sales-dashboard".parse().unwrap(),
+            content_type: "shiny-r".into(),
+            kind: SpaceKind::Service,
+            title: Some("Sales dashboard".into()),
+            owner: "alice".into(),
+            visibility: Visibility::AllUsers,
+            url: "https://sales-dashboard.example-apps.com/".into(),
+            state: SpaceState::Serving,
+            next_probe_at: None,
+            active_version: Some(4),
+            settings,
+            revision: 12,
+            created_at: ts("2026-11-01T08:00:00Z"),
+            updated_at: ts("2026-11-29T12:00:00Z"),
+        }
+    }
+
+    fn space_json() -> serde_json::Value {
+        json!({
+            "id": "0193a5b0-0000-7000-8000-000000000010", "name": "sales-dashboard",
+            "type": "shiny-r", "kind": "service", "title": "Sales dashboard",
+            "owner": "alice", "visibility": "all_users",
+            "url": "https://sales-dashboard.example-apps.com/",
+            "state": "serving", "next_probe_at": null, "active_version": 4,
+            "settings": { "capacity": { "max_instances": 3 }, "session": {},
+                "launch": {}, "resources": {}, "retention": {} },
+            "revision": 12, "created_at": "2026-11-01T08:00:00.000Z",
+            "updated_at": "2026-11-29T12:00:00.000Z"
+        })
+    }
+
+    #[test]
+    fn a_space_has_the_shape_of_the_specification() {
+        round_trip(&space(), space_json());
+    }
+
+    #[test]
+    fn every_space_state_has_its_text() {
+        use SpaceState::*;
+        for (state, text) in [
+            (NotDeployed, "not_deployed"),
+            (Idle, "idle"),
+            (Starting, "starting"),
+            (Serving, "serving"),
+            (AtCapacity, "at_capacity"),
+            (CrashLoop, "crash_loop"),
+            (PlatformChanged, "platform_changed"),
+        ] {
+            round_trip(&state, json!(text));
+        }
+    }
+
+    #[test]
+    fn a_space_summary_round_trips() {
+        round_trip(
+            &SpaceSummary {
+                id: "0193a5b0-0000-7000-8000-000000000010".parse().unwrap(),
+                name: "sales-dashboard".parse().unwrap(),
+                content_type: "shiny-r".into(),
+                kind: SpaceKind::Service,
+                title: None,
+                owner: "alice".into(),
+                visibility: Visibility::Private,
+                url: "https://sales-dashboard.example-apps.com/".into(),
+                state: SpaceState::CrashLoop,
+                active_version: None,
+                updated_at: ts("2026-11-29T12:00:00Z"),
+            },
+            json!({
+                "id": "0193a5b0-0000-7000-8000-000000000010", "name": "sales-dashboard",
+                "type": "shiny-r", "kind": "service", "title": null, "owner": "alice",
+                "visibility": "private", "url": "https://sales-dashboard.example-apps.com/",
+                "state": "crash_loop", "active_version": null,
+                "updated_at": "2026-11-29T12:00:00.000Z"
+            }),
+        );
+    }
+
+    #[test]
+    fn creating_a_space_round_trips_and_refuses_bad_input() {
+        let body = json!({"name": "sales-dashboard", "type": "shiny-r", "visibility": "public"});
+        round_trip(
+            &CreateSpace {
+                name: "sales-dashboard".parse().unwrap(),
+                content_type: "shiny-r".into(),
+                title: None,
+                visibility: Some(Visibility::Public),
+            },
+            body.clone(),
+        );
+        refuses_unknown::<CreateSpace>(body);
+        // The name is checked as it is read.
+        for bad in ["Sales", "a/b", "", "-x", "x.y"] {
+            assert!(
+                serde_json::from_value::<CreateSpace>(json!({"name": bad, "type": "shiny-r"}))
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        // The owner is the caller, never a field.
+        assert!(
+            serde_json::from_value::<CreateSpace>(
+                json!({"name": "x", "type": "shiny-r", "owner": "mallory"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn an_update_round_trips_and_refuses_unknown_fields_at_any_depth() {
+        let mut settings = SpaceSettings::default();
+        settings.resources.memory = Some(ByteSize::from_gib(4));
+        let update = UpdateSpace {
+            title: Some(None),
+            settings: Some(settings),
+            unset: vec!["capacity.max_instances".into()],
+        };
+        let body: serde_json::Value = serde_json::from_str(
+            r#"{"title": null,
+                "settings": {"capacity": {}, "session": {}, "launch": {},
+                             "resources": {"memory": "4GiB"}, "retention": {}},
+                "unset": ["capacity.max_instances"]}"#,
+        )
+        .unwrap();
+        round_trip(&update, body);
+        round_trip(&UpdateSpace::default(), json!({}));
+        refuses_unknown::<UpdateSpace>(json!({"title": "T"}));
+        assert!(
+            serde_json::from_value::<UpdateSpace>(
+                json!({"settings": {"capacity": {"max_instancez": 1}}})
+            )
+            .is_err()
+        );
+        // Visibility and owner are not settings.
+        assert!(serde_json::from_value::<UpdateSpace>(json!({"visibility": "public"})).is_err());
+    }
+
+    #[test]
+    fn applying_an_update_sets_what_is_named_and_keeps_the_rest() {
+        let mut current = SpaceSettings::default();
+        current.capacity.max_instances = Some(3);
+        current.capacity.min_instances = Some(1);
+        current.launch.env.insert("A".into(), "1".into());
+        current.launch.env.insert("B".into(), "2".into());
+
+        let mut patch = SpaceSettings::default();
+        patch.capacity.max_instances = Some(5);
+        patch.launch.env.insert("B".into(), "two".into());
+        patch.launch.env.insert("C".into(), "3".into());
+        let update = UpdateSpace {
+            title: None,
+            settings: Some(patch),
+            unset: vec!["capacity.min_instances".into(), "launch.env.A".into()],
+        };
+
+        let after = update.apply(&current).unwrap();
+        assert_eq!(after.capacity.max_instances, Some(5));
+        assert_eq!(after.capacity.min_instances, None);
+        let env: Vec<_> = after.launch.env.iter().collect();
+        assert_eq!(
+            env,
+            [(&"B".to_owned(), &"two".to_owned()), (&"C".to_owned(), &"3".to_owned())]
+        );
+        // Nothing named: nothing changes.
+        assert_eq!(UpdateSpace::default().apply(&current).unwrap(), current);
+    }
+
+    #[test]
+    fn unsetting_something_that_is_not_a_setting_is_refused() {
+        let current = SpaceSettings::default();
+        for bad in [
+            "max_instances",
+            "capacity",
+            "capacity.max_instancez",
+            "capacity.max_instances.x",
+            "nonsense.key",
+            "launch.env",
+            "launch.env.",
+            "launch.env.NOT-A-NAME",
+            "",
+            ".",
+        ] {
+            let update = UpdateSpace {
+                unset: vec![bad.into()],
+                ..UpdateSpace::default()
+            };
+            let err = update.apply(&current).unwrap_err();
+            assert_eq!(err.code, ErrorCode::SettingsInvalid, "{bad}");
+        }
+        // Unsetting a known setting that has no value is fine.
+        let update = UpdateSpace {
+            unset: vec!["launch.command".into(), "retention.versions_kept".into()],
+            ..UpdateSpace::default()
+        };
+        assert_eq!(update.apply(&current).unwrap(), current);
+    }
+
+    #[test]
+    fn the_answer_of_an_update_is_read_by_its_status() {
+        let body = space_json().to_string();
+        let got = SpaceUpdated::from_response(200, &body).unwrap().unwrap();
+        assert_eq!(got, SpaceUpdated::Space(Box::new(space())));
+        assert_eq!(got.http_status(), 200);
+
+        let change = Change {
+            id: "0193a5b0-0000-7000-8000-000000000020".parse().unwrap(),
+            space: "sales-dashboard".parse().unwrap(),
+            kind: ChangeKind::Settings,
+            state: ChangeState::Starting,
+            error: None,
+            created_at: ts("2026-11-29T12:00:00Z"),
+            finished_at: None,
+        };
+        let body = serde_json::to_string(&change).unwrap();
+        let got = SpaceUpdated::from_response(202, &body).unwrap().unwrap();
+        assert_eq!(got.http_status(), 202);
+        assert_eq!(got, SpaceUpdated::Change(change));
+        assert!(SpaceUpdated::from_response(409, "{}").is_none());
+        assert!(SpaceUpdated::from_response(200, "{}").unwrap().is_err());
+    }
+
+    #[test]
+    fn space_paths_and_queries() {
+        assert_eq!(LIST.path, "/api/v1/spaces");
+        assert_eq!(
+            space_path(&"sales-dashboard".parse().unwrap()),
+            "/api/v1/spaces/sales-dashboard"
+        );
+        assert_eq!(UPDATE.relative(), "/spaces/{name}");
+        let q = SpaceListQuery {
+            limit: Some(20),
+            after: Some("0193".into()),
+            content_type: Some("shiny-r".into()),
+            owner: Some("alice".into()),
+            q: Some("sales & more".into()),
+        };
+        assert_eq!(
+            q.to_query(),
+            "?limit=20&after=0193&type=shiny-r&owner=alice&q=sales%20%26%20more"
+        );
+        round_trip(
+            &q,
+            json!({"limit": 20, "after": "0193", "type": "shiny-r", "owner": "alice", "q": "sales & more"}),
+        );
+        refuses_unknown::<SpaceListQuery>(json!({"type": "shiny-r"}));
+    }
+}

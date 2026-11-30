@@ -1,0 +1,379 @@
+//! Log files of instances and builds: where they are, how they are kept
+//! small, and how they are read from a byte offset.
+//!
+//! Output is appended to these files by the workload itself, never through
+//! a pipe held by the Hub, so a Hub restart neither blocks nor ends an
+//! instance.
+
+use openseat_types::id::{BuildId, InstanceId};
+use openseat_types::paths::Layout;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::mpsc;
+
+/// The longest line a reader yields. A longer line is split, so that one
+/// endless line cannot fill the Hub's memory.
+pub const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// How often a following reader looks for new output.
+const FOLLOW_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The log file of an instance.
+pub fn instance_log(layout: &Layout, instance: &InstanceId) -> PathBuf {
+    layout.instance_logs().join(format!("{instance}.log"))
+}
+
+/// The log file of an environment build.
+pub fn build_log(layout: &Layout, build: BuildId) -> PathBuf {
+    layout.build_logs().join(format!("{build}.log"))
+}
+
+/// The name of the `n`th older generation of a log file. `n` starts at 1.
+pub fn rotated(path: &Path, n: u32) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{n}"));
+    PathBuf::from(name)
+}
+
+/// One line of output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogLine {
+    /// The line without its line ending. Bytes that are not UTF-8 are
+    /// replaced.
+    pub text: String,
+    /// The offset just after this line: where to read from next time.
+    pub next_offset: u64,
+}
+
+/// A stream of log lines. It ends when the file ends, or, when following,
+/// when the stream is dropped.
+#[derive(Debug)]
+pub struct LogStream {
+    rx: mpsc::Receiver<LogLine>,
+}
+
+impl LogStream {
+    /// The next line, or `None` at the end.
+    pub async fn next(&mut self) -> Option<LogLine> {
+        self.rx.recv().await
+    }
+
+    /// Every remaining line. Do not call this on a following stream: it
+    /// would never return.
+    pub async fn collect(mut self) -> Vec<LogLine> {
+        let mut lines = Vec::new();
+        while let Some(line) = self.next().await {
+            lines.push(line);
+        }
+        lines
+    }
+
+    /// A stream over lines held in memory, for backends without files.
+    pub fn from_lines(lines: Vec<String>, from_offset: u64) -> Self {
+        let (tx, rx) = mpsc::channel(lines.len().max(1));
+        let mut offset = 0u64;
+        for text in lines {
+            offset += text.len() as u64 + 1;
+            if offset > from_offset {
+                // The channel has room for every line.
+                let _ = tx.try_send(LogLine {
+                    text,
+                    next_offset: offset,
+                });
+            }
+        }
+        Self { rx }
+    }
+}
+
+/// Reads a log file from a byte offset.
+///
+/// Without `follow` the stream ends at the end of the file and yields a
+/// last line even when it has no line ending. With `follow` it waits for
+/// more output, also when the file does not exist yet. If the file has
+/// become shorter than the offset, it was rotated, and reading starts again
+/// from its beginning.
+pub fn read(path: impl Into<PathBuf>, from_offset: u64, follow: bool) -> LogStream {
+    let path = path.into();
+    let (tx, rx) = mpsc::channel(256);
+    tokio::spawn(async move {
+        // An error ends the stream; the reader sees a log that stops.
+        let _ = pump(&path, from_offset, follow, &tx).await;
+    });
+    LogStream { rx }
+}
+
+async fn pump(
+    path: &Path,
+    mut offset: u64,
+    follow: bool,
+    tx: &mpsc::Sender<LogLine>,
+) -> io::Result<()> {
+    let mut pending: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let read_any = match tokio::fs::File::open(path).await {
+            Ok(mut file) => {
+                let len = file.metadata().await?.len();
+                if len < offset {
+                    offset = 0;
+                    pending.clear();
+                }
+                file.seek(io::SeekFrom::Start(offset + pending.len() as u64))
+                    .await?;
+                let mut read_any = false;
+                loop {
+                    let n = file.read(&mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    read_any = true;
+                    pending.extend_from_slice(&buf[..n]);
+                    if !emit(&mut pending, &mut offset, tx, false).await {
+                        return Ok(());
+                    }
+                }
+                read_any
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        if !follow {
+            emit(&mut pending, &mut offset, tx, true).await;
+            return Ok(());
+        }
+        if !read_any {
+            tokio::select! {
+                () = tx.closed() => return Ok(()),
+                () = tokio::time::sleep(FOLLOW_INTERVAL) => {}
+            }
+        }
+    }
+}
+
+/// Sends the complete lines in `pending`. With `flush`, also what remains.
+/// Returns false when the reader has gone away.
+async fn emit(
+    pending: &mut Vec<u8>,
+    offset: &mut u64,
+    tx: &mpsc::Sender<LogLine>,
+    flush: bool,
+) -> bool {
+    loop {
+        let (take, skip) = match pending.iter().position(|b| *b == b'\n') {
+            Some(at) if at <= MAX_LINE_BYTES => (at, 1),
+            _ if pending.len() > MAX_LINE_BYTES => (MAX_LINE_BYTES, 0),
+            _ if flush && !pending.is_empty() => (pending.len(), 0),
+            _ => return true,
+        };
+        let mut line: Vec<u8> = pending.drain(..take + skip).collect();
+        line.truncate(take);
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        *offset += (take + skip) as u64;
+        let line = LogLine {
+            text: String::from_utf8_lossy(&line).into_owned(),
+            next_offset: *offset,
+        };
+        if tx.send(line).await.is_err() {
+            return false;
+        }
+    }
+}
+
+/// Keeps a log file under `max_bytes` by size-based rotation, keeping
+/// `keep` older generations (`<file>.1` is the newest of them).
+///
+/// The file is copied and then emptied in place, not renamed: the workload
+/// holds it open for appending and cannot be told to open a new one. Output
+/// written between the copy and the emptying is lost; that is the price of
+/// never holding a pipe. Returns whether a rotation happened.
+pub fn rotate(path: &Path, max_bytes: u64, keep: u32) -> io::Result<bool> {
+    let len = match std::fs::metadata(path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if len <= max_bytes {
+        return Ok(false);
+    }
+    if keep == 0 {
+        std::fs::OpenOptions::new().write(true).open(path)?.set_len(0)?;
+        return Ok(true);
+    }
+    for n in (1..keep).rev() {
+        match std::fs::rename(rotated(path, n), rotated(path, n + 1)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    std::fs::copy(path, rotated(path, 1))?;
+    std::fs::OpenOptions::new().write(true).open(path)?.set_len(0)?;
+    Ok(true)
+}
+
+/// Appends one line to a log file, creating it if needed. Used for what the
+/// Hub itself has to say in an instance's or a build's log.
+pub fn append_line(path: &Path, text: &str) -> io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    // One write, so that lines from several writers do not interleave.
+    file.write_all(format!("{}\n", text.trim_end_matches('\n')).as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn texts(lines: &[LogLine]) -> Vec<&str> {
+        lines.iter().map(|l| l.text.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_file_is_read_as_lines_with_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.log");
+        std::fs::write(&path, "one\ntwo\r\nthree").unwrap();
+        let lines = read(&path, 0, false).collect().await;
+        assert_eq!(texts(&lines), ["one", "two", "three"]);
+        assert_eq!(lines[0].next_offset, 4);
+        assert_eq!(lines[1].next_offset, 9);
+        assert_eq!(lines[2].next_offset, 14);
+    }
+
+    #[tokio::test]
+    async fn reading_resumes_at_an_offset_a_line_gave() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.log");
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let first = read(&path, 0, false).collect().await;
+        let rest = read(&path, first[0].next_offset, false).collect().await;
+        assert_eq!(texts(&rest), ["two", "three"]);
+        let none = read(&path, rest[1].next_offset, false).collect().await;
+        assert!(none.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_is_an_empty_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = read(dir.path().join("none.log"), 0, false).collect().await;
+        assert!(lines.is_empty());
+    }
+
+    #[tokio::test]
+    async fn following_yields_lines_written_later_and_only_whole_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.log");
+        let mut stream = read(&path, 0, true);
+        // The file does not exist yet.
+        let early = tokio::time::timeout(Duration::from_millis(150), stream.next()).await;
+        assert!(early.is_err());
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(b"first\nhalf").unwrap();
+        assert_eq!(stream.next().await.unwrap().text, "first");
+        let partial = tokio::time::timeout(Duration::from_millis(250), stream.next()).await;
+        assert!(partial.is_err(), "a line without its ending is not yielded");
+        file.write_all(b" done\n").unwrap();
+        let line = stream.next().await.unwrap();
+        assert_eq!(line.text, "half done");
+        assert_eq!(line.next_offset, 16);
+    }
+
+    #[tokio::test]
+    async fn an_endless_line_is_split_and_bad_bytes_are_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.log");
+        let mut data = vec![b'x'; MAX_LINE_BYTES * 2 + 10];
+        data.extend_from_slice(b"\n\xff\xfe ok\n");
+        std::fs::write(&path, &data).unwrap();
+        let lines = read(&path, 0, false).collect().await;
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].text.len(), MAX_LINE_BYTES);
+        assert_eq!(lines[2].text.len(), 10);
+        assert!(lines[3].text.ends_with(" ok"));
+        assert_eq!(lines[3].next_offset, data.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn a_reader_starts_again_after_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.log");
+        std::fs::write(&path, "old line one\nold line two\n").unwrap();
+        let offset = read(&path, 0, false).collect().await[1].next_offset;
+        assert!(rotate(&path, 10, 2).unwrap());
+        append_line(&path, "new").unwrap();
+        let lines = read(&path, offset, false).collect().await;
+        assert_eq!(texts(&lines), ["new"]);
+    }
+
+    #[test]
+    fn rotation_keeps_the_asked_number_of_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.log");
+        assert!(!rotate(&path, 10, 2).unwrap(), "no file, nothing to do");
+        for generation in ["first", "second", "third"] {
+            std::fs::write(&path, format!("{generation} generation\n")).unwrap();
+            assert!(rotate(&path, 10, 2).unwrap());
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        }
+        let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+        assert_eq!(read(rotated(&path, 1)), "third generation\n");
+        assert_eq!(read(rotated(&path, 2)), "second generation\n");
+        assert!(!rotated(&path, 3).exists());
+        std::fs::write(&path, "small\n").unwrap();
+        assert!(!rotate(&path, 10, 2).unwrap(), "a small file is left alone");
+    }
+
+    #[test]
+    fn a_writer_that_holds_the_file_open_keeps_writing_after_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.log");
+        let mut writer = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writer.write_all(b"before rotation\n").unwrap();
+        assert!(rotate(&path, 4, 1).unwrap());
+        writer.write_all(b"after\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
+    }
+
+    #[tokio::test]
+    async fn lines_in_memory_honour_the_offset() {
+        let all = LogStream::from_lines(vec!["ab".into(), "cd".into()], 0)
+            .collect()
+            .await;
+        assert_eq!(texts(&all), ["ab", "cd"]);
+        let rest = LogStream::from_lines(vec!["ab".into(), "cd".into()], all[0].next_offset)
+            .collect()
+            .await;
+        assert_eq!(texts(&rest), ["cd"]);
+    }
+
+    #[test]
+    fn log_paths_are_under_the_layout() {
+        let layout = Layout::new("/d", "/r");
+        let id: InstanceId = "abcdefghijkl".parse().unwrap();
+        assert_eq!(
+            instance_log(&layout, &id),
+            Path::new("/d/logs/instances/abcdefghijkl.log")
+        );
+        let build = BuildId::new();
+        assert_eq!(
+            build_log(&layout, build),
+            PathBuf::from(format!("/d/logs/builds/{build}.log"))
+        );
+    }
+}

@@ -1,0 +1,569 @@
+//! The `process` backend: for testing only.
+//!
+//! Every instance is a plain child process of the Hub, running as the Hub's
+//! own user with the Hub's view of the host. Nothing keeps spaces apart or
+//! keeps content away from the Hub's database and keys, and the backend
+//! says so in what it declares.
+//!
+//! State is kept in files in the instance's runtime directory, so that a
+//! restarted Hub finds the instances an earlier process started:
+//!
+//! * `meta.json`: the metadata, the process id and the process's start time;
+//! * `exit.json`: how it ended, written by the process that started it;
+//! * `s`: the socket the instance listens on.
+
+use crate::backend::{
+    Backend, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Established, ExitReason,
+    InstanceRef, ListedInstance, LogSink, ProbeResult, Status, io_error, unknown_instance,
+};
+use crate::env::{BuildSettings, EnvBuilder, LocalRunner};
+use crate::logs::{self, LogStream};
+use crate::probe;
+use crate::proc::{Liveness, liveness, read_stat, signal_group};
+use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::id::{InstanceId, SpaceId};
+use openseat_types::paths::Layout;
+use openseat_types::spec::{InstanceMetadata, InstanceSpec};
+use rustix::process::{Pid, Signal};
+use serde::{Deserialize, Serialize};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::UnixStream;
+
+/// The first line of everything that shows this backend's state.
+pub const TESTING_ONLY_WARNING: &str = "TESTING ONLY: content is not isolated";
+
+/// The log size at which `rotate_logs` rotates.
+pub const DEFAULT_MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
+
+const META_FILE: &str = "meta.json";
+const EXIT_FILE: &str = "exit.json";
+const POLL: Duration = Duration::from_millis(20);
+/// How long to wait for a process to disappear after `SIGKILL`.
+const KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// What the backend records about a started instance.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct StateFile {
+    metadata: InstanceMetadata,
+    pid: i32,
+    /// The process's start time in clock ticks since boot, from `/proc`.
+    /// A process id alone is not an identity: ids are reused.
+    start_time: u64,
+}
+
+/// How a process ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ExitFile {
+    code: Option<i32>,
+    signal: Option<i32>,
+}
+
+/// Options of the `process` backend.
+#[derive(Clone, Debug, Default)]
+pub struct ProcessOptions {
+    /// Limit each instance's address space to its memory limit. Off by
+    /// default: many runtimes reserve far more address space than they use.
+    /// Even when on, `resource_limits` is reported missing, because nothing
+    /// limits CPU, the number of processes, or the memory of child
+    /// processes taken together.
+    pub limit_address_space: bool,
+}
+
+/// The testing-only backend.
+#[derive(Clone, Debug)]
+pub struct ProcessBackend {
+    layout: Layout,
+    options: ProcessOptions,
+    builder: Arc<EnvBuilder>,
+}
+
+impl ProcessBackend {
+    pub fn new(layout: Layout, builds: BuildSettings) -> Self {
+        Self::with_options(layout, builds, ProcessOptions::default())
+    }
+
+    pub fn with_options(layout: Layout, builds: BuildSettings, options: ProcessOptions) -> Self {
+        let builder = Arc::new(EnvBuilder::new(layout.clone(), builds));
+        Self {
+            layout,
+            options,
+            builder,
+        }
+    }
+
+    /// The environment builder, for planning a build before `prepare`.
+    pub fn env_builder(&self) -> &EnvBuilder {
+        &self.builder
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// Rotates every instance log larger than `max_bytes`. The Hub calls
+    /// this from its housekeeping. Returns how many files were rotated.
+    pub fn rotate_logs(&self, max_bytes: u64, keep: u32) -> Result<usize> {
+        let dir = self.layout.instance_logs();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(io_error("cannot read the instance log directory", &e)),
+        };
+        let mut rotated = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "log")
+                && logs::rotate(&path, max_bytes, keep)
+                    .map_err(|e| io_error("cannot rotate an instance log", &e))?
+            {
+                rotated += 1;
+            }
+        }
+        Ok(rotated)
+    }
+
+    fn run_dir(&self, instance: &InstanceRef) -> PathBuf {
+        self.layout.instance_run_dir(&instance.instance_id)
+    }
+
+    /// The metadata, the status, and whether the process has ended without
+    /// its exit being recorded yet.
+    fn status_in(&self, dir: &Path) -> (Option<InstanceMetadata>, Status, bool) {
+        let lost = Status::Exited {
+            code: None,
+            reason: ExitReason::Lost,
+        };
+        let Some(state) = read_json::<StateFile>(&dir.join(META_FILE)) else {
+            return (None, lost, false);
+        };
+        let mut unrecorded_exit = false;
+        let status = if let Some(exit) = read_json::<ExitFile>(&dir.join(EXIT_FILE)) {
+            exit_status(exit)
+        } else {
+            match liveness(state.pid, state.start_time) {
+                Liveness::Alive if dir.join(openseat_types::paths::SOCKET_NAME).exists() => {
+                    Status::Running
+                }
+                Liveness::Alive => Status::Starting,
+                Liveness::Zombie => {
+                    unrecorded_exit = true;
+                    lost
+                }
+                Liveness::Gone => lost,
+            }
+        };
+        (Some(state.metadata), status, unrecorded_exit)
+    }
+}
+
+fn exit_status(exit: ExitFile) -> Status {
+    Status::Exited {
+        code: exit.code,
+        reason: match exit.signal {
+            Some(signal) => ExitReason::Signalled(signal),
+            None => ExitReason::Exited,
+        },
+    }
+}
+
+impl Backend for ProcessBackend {
+    fn capabilities(&self) -> Capabilities {
+        let mut caps = Capabilities::uniform(
+            "process",
+            &Established::missing("content runs as the Hub's own user with the Hub's view of the host"),
+        );
+        let reasons = [
+            "an instance can read and write every file the Hub's user can, including the \
+             database, the keys and other spaces' files",
+            "every instance and every build runs as the Hub's own user",
+            "nothing limits CPU, memory or the number of processes; an unprivileged process \
+             has no cgroup of its own to give",
+            "an instance can open any other instance's socket and can listen anywhere",
+            "instances and builds use the host's network; a build is asked to use the proxy \
+             and nothing forces it to",
+            "instances are children of the Hub and nothing restarts or contains them; they \
+             are not relied on to outlive the Hub, although a restarted Hub adopts those \
+             that did",
+        ];
+        for (report, reason) in caps.protections.iter_mut().zip(reasons) {
+            report.instances = Established::missing(reason);
+            report.builds = Established::missing(reason);
+        }
+        caps.warning = Some(format!(
+            "{TESTING_ONLY_WARNING}. The `process` backend runs publishers' code, including \
+             code run while packages are installed, as the Hub's own user. That code can read \
+             the Hub's database and keys and every space's secrets and files. Use it only \
+             where every publisher is fully trusted and no secret of value is stored."
+        ));
+        caps
+    }
+
+    async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
+        log.line(TESTING_ONLY_WARNING);
+        self.builder.prepare(spec, log, &LocalRunner).await
+    }
+
+    async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
+        let instance = InstanceRef::new(spec.instance_id.clone());
+        let Some((program, args)) = spec.command.split_first() else {
+            return Err(Error::new(
+                ErrorCode::InstanceExitedAtStart,
+                "the launch command is empty; the content type or the space's `[launch]` \
+                 must give one",
+            ));
+        };
+        let dir = self.run_dir(&instance);
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| io_error("cannot create the runtime directory", &e))?;
+        }
+        // Creating the directory is also the check that the id is unused.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| {
+                io_error(
+                    &format!("cannot create the runtime directory of `{instance}`"),
+                    &e,
+                )
+            })?;
+        let started = self.spawn(&spec, program, args, &dir);
+        if started.is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        started.map(|()| instance)
+    }
+
+    async fn stop(&self, instance: &InstanceRef, grace: Duration) -> Result<()> {
+        let dir = self.run_dir(instance);
+        if !dir.exists() {
+            return Ok(());
+        }
+        if let Some(state) = read_json::<StateFile>(&dir.join(META_FILE)) {
+            end_process(state.pid, state.start_time, grace).await?;
+        }
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io_error("cannot remove the runtime directory", &e)),
+        }
+    }
+
+    async fn list(&self) -> Result<Vec<ListedInstance>> {
+        let root = self
+            .layout
+            .instance_run_dir(&InstanceId::new())
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let entries = match std::fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(io_error("cannot read the runtime directory", &e)),
+        };
+        let mut listed = Vec::new();
+        for entry in entries.flatten() {
+            // Anything that is not named like an instance is not ours.
+            let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<InstanceId>().ok())
+            else {
+                continue;
+            };
+            let (metadata, status, _) = self.status_in(&entry.path());
+            // Metadata that names another instance is not to be believed.
+            let metadata = metadata.filter(|m| m.instance_id == id);
+            listed.push(ListedInstance {
+                instance: InstanceRef::new(id),
+                metadata,
+                status,
+            });
+        }
+        listed.sort_by(|a, b| a.instance.instance_id.cmp(&b.instance.instance_id));
+        Ok(listed)
+    }
+
+    async fn status(&self, instance: &InstanceRef) -> Result<Status> {
+        let dir = self.run_dir(instance);
+        if !dir.exists() {
+            return Err(unknown_instance(instance));
+        }
+        let (_, mut status, mut unrecorded) = self.status_in(&dir);
+        // Between a child's exit and the record of it there is a moment in
+        // which only "ended" is known. Give the record that moment.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while unrecorded && Instant::now() < deadline {
+            tokio::time::sleep(POLL).await;
+            (_, status, unrecorded) = self.status_in(&dir);
+        }
+        Ok(status)
+    }
+
+    async fn probe(&self, instance: &InstanceRef, check: &Check) -> ProbeResult {
+        probe::probe_socket(&self.layout.instance_socket(&instance.instance_id), check).await
+    }
+
+    async fn connect(&self, instance: &InstanceRef) -> Result<UnixStream> {
+        if !self.run_dir(instance).exists() {
+            return Err(unknown_instance(instance));
+        }
+        UnixStream::connect(self.layout.instance_socket(&instance.instance_id))
+            .await
+            .map_err(|e| {
+                Error::new(
+                    ErrorCode::InstanceLost,
+                    format!("cannot connect to instance `{instance}`: {e}"),
+                )
+            })
+    }
+
+    async fn logs(
+        &self,
+        instance: &InstanceRef,
+        from_offset: u64,
+        follow: bool,
+    ) -> Result<LogStream> {
+        let path = logs::instance_log(&self.layout, &instance.instance_id);
+        // The log outlives the instance, so that one can read why it ended.
+        if !path.exists() && !self.run_dir(instance).exists() {
+            return Err(unknown_instance(instance));
+        }
+        Ok(logs::read(path, from_offset, follow))
+    }
+
+    async fn prepare_space(&self, space: SpaceId) -> Result<PathBuf> {
+        let path = self.layout.space_data(space);
+        std::fs::create_dir_all(&path)
+            .map_err(|e| io_error("cannot create the space's data directory", &e))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| io_error("cannot set the mode of the space's data directory", &e))?;
+        Ok(path)
+    }
+
+    async fn remove_space(&self, space: SpaceId) -> Result<()> {
+        let data = self.layout.space_data(space);
+        let Some(dir) = data.parent() else {
+            return Ok(());
+        };
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io_error("cannot remove the space's data directory", &e)),
+        }
+    }
+}
+
+impl ProcessBackend {
+    fn spawn(&self, spec: &InstanceSpec, program: &str, args: &[String], dir: &Path) -> Result<()> {
+        let log_path = logs::instance_log(&self.layout, &spec.instance_id);
+        if let Some(parent) = log_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| io_error("cannot create the log directory", &e))?;
+        }
+        let open_log = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .map_err(|e| io_error("cannot open the instance's log file", &e))
+        };
+        let mut command = tokio::process::Command::new(program);
+        command
+            .args(args)
+            // Only what the spec gives. Nothing of the Hub's own environment,
+            // which holds the Hub's secrets, reaches an instance.
+            .env_clear()
+            .envs(&spec.env)
+            .current_dir(&spec.workdir)
+            .stdin(Stdio::null())
+            // Files, not pipes: the instance must not depend on the Hub
+            // reading its output.
+            .stdout(open_log()?)
+            .stderr(open_log()?)
+            // Its own process group, so that stopping reaches its children
+            // and a signal sent to the Hub's group does not reach it.
+            .process_group(0)
+            .kill_on_drop(false);
+        let mut child = command.spawn().map_err(|e| {
+            Error::new(
+                ErrorCode::InstanceExitedAtStart,
+                format!(
+                    "cannot run `{program}` in `{}`: {e}. Check the launch command and that \
+                     the environment was built",
+                    spec.workdir.display()
+                ),
+            )
+        })?;
+        let pid = child.id().and_then(|pid| i32::try_from(pid).ok());
+        // The child is not reaped yet, so its entry in /proc exists even if
+        // it has ended already.
+        let identity = pid.and_then(|pid| read_stat(pid).map(|stat| (pid, stat.start_time)));
+        let Some((pid, start_time)) = identity else {
+            let _ = child.start_kill();
+            return Err(Error::new(
+                ErrorCode::InstanceLost,
+                "cannot read the new process's start time from /proc; the `process` backend \
+                 needs /proc mounted",
+            ));
+        };
+        let state = StateFile {
+            metadata: spec.metadata.clone(),
+            pid,
+            start_time,
+        };
+        if let Err(e) = write_json(&dir.join(META_FILE), &state) {
+            signal_group(pid, Signal::KILL);
+            return Err(io_error("cannot write the instance's metadata file", &e));
+        }
+        if self.options.limit_address_space {
+            limit_address_space(pid, spec.limits.memory.as_bytes());
+        }
+        let exit_path = dir.join(EXIT_FILE);
+        let meta_path = dir.join(META_FILE);
+        tokio::spawn(async move {
+            let exit = match child.wait().await {
+                Ok(status) => {
+                    use std::os::unix::process::ExitStatusExt;
+                    ExitFile {
+                        code: status.code(),
+                        signal: status.signal(),
+                    }
+                }
+                Err(_) => return,
+            };
+            // Only while the directory is still this instance's: `stop` may
+            // have removed it, and the id is never used twice.
+            if read_json::<StateFile>(&meta_path).is_some_and(|s| s == state) {
+                let _ = write_json(&exit_path, &exit);
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Ends the process group led by `pid`: `SIGTERM`, and `SIGKILL` once
+/// `grace` has passed. Does nothing when the process with that start time
+/// no longer exists, so a reused process id is never signalled.
+async fn end_process(pid: i32, start_time: u64, grace: Duration) -> Result<()> {
+    if liveness(pid, start_time) == Liveness::Alive {
+        signal_group(pid, Signal::TERM);
+        if !wait_gone(pid, start_time, grace).await {
+            signal_group(pid, Signal::KILL);
+            if !wait_gone(pid, start_time, KILL_WAIT).await {
+                return Err(Error::new(
+                    ErrorCode::InstanceLost,
+                    format!("process {pid} did not end after SIGKILL; look at it on the host"),
+                ));
+            }
+            return Ok(());
+        }
+    }
+    // The leader is gone; processes it left behind in its group are not
+    // wanted either. If the id now belongs to an unrelated process, leave
+    // that one alone.
+    if read_stat(pid).is_none_or(|stat| stat.start_time == start_time) {
+        signal_group(pid, Signal::KILL);
+    }
+    Ok(())
+}
+
+async fn wait_gone(pid: i32, start_time: u64, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if liveness(pid, start_time) != Liveness::Alive {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+fn limit_address_space(pid: i32, bytes: u64) {
+    use rustix::process::{Resource, Rlimit, prlimit};
+    let limit = Rlimit {
+        current: Some(bytes),
+        maximum: Some(bytes),
+    };
+    // Best effort: the protection is reported missing either way.
+    if pid > 1 {
+        let _ = prlimit(Pid::from_raw(pid), Resource::As, limit);
+    }
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    // A link here would let whoever made it choose what the Hub believes.
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return None;
+    }
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Writes a file so that a reader sees the old content or the new, never a
+/// part of it.
+fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(&serde_json::to_vec(value).map_err(std::io::Error::other)?)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Protection;
+
+    #[test]
+    fn every_protection_is_declared_missing_and_the_warning_is_plain() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("d"), dir.path().join("r"));
+        let caps = ProcessBackend::new(layout, BuildSettings::default()).capabilities();
+        assert_eq!(caps.protections.len(), 6);
+        for protection in Protection::ALL {
+            assert!(!caps.has(protection), "{protection}");
+            assert!(!caps.has_for_builds(protection), "{protection}");
+            let report = caps.report(protection).unwrap();
+            assert!(matches!(&report.instances, Established::Missing { reason } if !reason.is_empty()));
+        }
+        assert!(caps.warning.unwrap().starts_with(TESTING_ONLY_WARNING));
+        assert!(caps.require(&[]).is_ok(), "it requires nothing by default");
+        let err = caps_err(dir.path());
+        assert_eq!(err.code, ErrorCode::IsolationProtectionMissing);
+    }
+
+    fn caps_err(dir: &Path) -> Error {
+        let layout = Layout::new(dir.join("d"), dir.join("r"));
+        ProcessBackend::new(layout, BuildSettings::default())
+            .capabilities()
+            .require(&[Protection::FsIsolation])
+            .unwrap_err()
+    }
+
+    #[test]
+    fn a_state_file_that_is_a_link_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.json");
+        write_json(&real, &ExitFile { code: Some(0), signal: None }).unwrap();
+        assert!(read_json::<ExitFile>(&real).is_some());
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_json::<ExitFile>(&link).is_none());
+        std::fs::write(&real, b"{ not json").unwrap();
+        assert!(read_json::<ExitFile>(&real).is_none());
+    }
+}

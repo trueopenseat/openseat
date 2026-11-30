@@ -1,0 +1,608 @@
+//! An in-memory backend for the tests of other crates. Nothing is started;
+//! a test scripts how each instance behaves and reads back what was called.
+
+use crate::backend::{
+    Backend, BoxFuture, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Established,
+    ExitReason, InstanceRef, ListedInstance, LogSink, ProbeResult, Status, unknown_instance,
+};
+use crate::logs::LogStream;
+use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::id::{InstanceId, SpaceId};
+use openseat_types::spec::{InstanceMetadata, InstanceSpec};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+
+/// How an instance of the fake backend behaves.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Behaviour {
+    /// The first `n` probes fail, later ones pass. `0`: ready at once.
+    ReadyAfterProbes(u32),
+    /// Every probe fails and the instance stays in `starting`.
+    NeverReady,
+    /// `start` succeeds and the instance has exited with this code by the
+    /// time anyone looks.
+    ExitsAtStart { code: i32 },
+    /// `start` fails with this error.
+    StartFails(Error),
+}
+
+/// One call made to the fake backend.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Call {
+    Prepare { key: String },
+    Start { instance: InstanceId },
+    Stop { instance: InstanceId, grace: Duration },
+    List,
+    Status { instance: InstanceId },
+    Probe { instance: InstanceId, path: String },
+    Connect { instance: InstanceId },
+    Logs { instance: InstanceId, from_offset: u64 },
+    PrepareSpace { space: SpaceId },
+    RemoveSpace { space: SpaceId },
+}
+
+/// Serves one connection that a test opened with `connect`.
+pub type Handler = Arc<dyn Fn(InstanceRef, UnixStream) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// A handler that reads one request head and answers with a fixed status
+/// and body, then closes.
+pub fn http_handler(status: u16, body: &'static str) -> Handler {
+    Arc::new(move |_instance, mut stream| {
+        Box::pin(async move {
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            let answer = format!(
+                "HTTP/1.1 {status} Fake\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(answer.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        })
+    })
+}
+
+struct FakeInstance {
+    spec: Option<InstanceSpec>,
+    metadata: Option<InstanceMetadata>,
+    behaviour: Behaviour,
+    probes: u32,
+    exited: Option<Status>,
+    log: Vec<String>,
+}
+
+impl FakeInstance {
+    fn status(&self) -> Status {
+        if let Some(exited) = &self.exited {
+            return exited.clone();
+        }
+        match self.behaviour {
+            Behaviour::ReadyAfterProbes(n) if self.probes >= n => Status::Running,
+            _ => Status::Starting,
+        }
+    }
+}
+
+struct Inner {
+    capabilities: Capabilities,
+    default_behaviour: Behaviour,
+    queued: VecDeque<Behaviour>,
+    instances: BTreeMap<InstanceId, FakeInstance>,
+    calls: Vec<Call>,
+    handler: Handler,
+    prepare_error: Option<Error>,
+    prepared: Vec<EnvironmentSpec>,
+    spaces: Vec<SpaceId>,
+}
+
+/// The in-memory backend. Clones share one state, so a test can keep one
+/// clone and give the other to the code under test.
+#[derive(Clone)]
+pub struct FakeBackend {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl Default for FakeBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakeBackend {
+    /// A backend that declares every protection as derived, whose instances
+    /// are ready at once and answer every connection with `200 ok`.
+    pub fn new() -> Self {
+        let state = Established::Derived {
+            from: "the fake backend starts nothing".to_owned(),
+        };
+        Self::with_capabilities(Capabilities::uniform("fake", &state))
+    }
+
+    pub fn with_capabilities(capabilities: Capabilities) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner {
+                capabilities,
+                default_behaviour: Behaviour::ReadyAfterProbes(0),
+                queued: VecDeque::new(),
+                instances: BTreeMap::new(),
+                calls: Vec::new(),
+                handler: http_handler(200, "ok"),
+                prepare_error: None,
+                prepared: Vec::new(),
+                spaces: Vec::new(),
+            })),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // A panic in another test thread must not hide this test's result.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How instances behave when nothing is queued.
+    pub fn set_behaviour(&self, behaviour: Behaviour) {
+        self.lock().default_behaviour = behaviour;
+    }
+
+    /// The behaviour of the next start that has none queued before it.
+    pub fn push_behaviour(&self, behaviour: Behaviour) {
+        self.lock().queued.push_back(behaviour);
+    }
+
+    /// What serves the connections `connect` opens.
+    pub fn set_handler(&self, handler: Handler) {
+        self.lock().handler = handler;
+    }
+
+    pub fn set_capabilities(&self, capabilities: Capabilities) {
+        self.lock().capabilities = capabilities;
+    }
+
+    /// Makes `prepare` fail with this error until cleared with `None`.
+    pub fn set_prepare_error(&self, error: Option<Error>) {
+        self.lock().prepare_error = error;
+    }
+
+    /// Ends a running instance, as if it had died by itself. Returns false
+    /// when there is no such instance or it has exited already.
+    pub fn kill(&self, instance: &InstanceRef, code: i32) -> bool {
+        match self.lock().instances.get_mut(&instance.instance_id) {
+            Some(found) if found.exited.is_none() => {
+                found.exited = Some(Status::Exited {
+                    code: Some(code),
+                    reason: ExitReason::Exited,
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Puts an instance into the backend as if an earlier Hub process had
+    /// started it. With `None` its metadata is unreadable.
+    pub fn insert_existing(&self, instance: &InstanceRef, metadata: Option<InstanceMetadata>) {
+        self.lock().instances.insert(
+            instance.instance_id.clone(),
+            FakeInstance {
+                spec: None,
+                metadata,
+                behaviour: Behaviour::ReadyAfterProbes(0),
+                probes: 0,
+                exited: None,
+                log: Vec::new(),
+            },
+        );
+    }
+
+    /// Adds a line to an instance's output.
+    pub fn log(&self, instance: &InstanceRef, line: &str) {
+        if let Some(found) = self.lock().instances.get_mut(&instance.instance_id) {
+            found.log.push(line.to_owned());
+        }
+    }
+
+    /// Every call so far, in order.
+    pub fn calls(&self) -> Vec<Call> {
+        self.lock().calls.clone()
+    }
+
+    pub fn clear_calls(&self) {
+        self.lock().calls.clear();
+    }
+
+    /// The specs of every instance started and not yet stopped.
+    pub fn specs(&self) -> Vec<InstanceSpec> {
+        let inner = self.lock();
+        inner
+            .instances
+            .values()
+            .filter_map(|i| i.spec.clone())
+            .collect()
+    }
+
+    /// The environment specs given to `prepare`, including failed ones.
+    pub fn prepared(&self) -> Vec<EnvironmentSpec> {
+        self.lock().prepared.clone()
+    }
+
+    /// The spaces whose data directory exists.
+    pub fn spaces(&self) -> Vec<SpaceId> {
+        self.lock().spaces.clone()
+    }
+
+    /// The number of instances held, exited ones included.
+    pub fn instance_count(&self) -> usize {
+        self.lock().instances.len()
+    }
+}
+
+impl Backend for FakeBackend {
+    fn capabilities(&self) -> Capabilities {
+        self.lock().capabilities.clone()
+    }
+
+    async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::Prepare {
+            key: spec.key.clone(),
+        });
+        let reused = inner.prepared.iter().any(|p| p.key == spec.key);
+        inner.prepared.push(spec.clone());
+        if let Some(error) = inner.prepare_error.clone() {
+            log.line(&format!("fake build failed: {error}"));
+            return Err(error);
+        }
+        log.line("fake build finished");
+        Ok(EnvironmentRef {
+            path: PathBuf::from("/fake/envs").join(&spec.key),
+            key: spec.key,
+            reused,
+        })
+    }
+
+    async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::Start {
+            instance: spec.instance_id.clone(),
+        });
+        if inner.instances.contains_key(&spec.instance_id) {
+            return Err(Error::new(
+                ErrorCode::InstanceLost,
+                format!("instance `{}` exists already", spec.instance_id),
+            ));
+        }
+        let behaviour = inner
+            .queued
+            .pop_front()
+            .unwrap_or_else(|| inner.default_behaviour.clone());
+        let exited = match &behaviour {
+            Behaviour::StartFails(error) => return Err(error.clone()),
+            Behaviour::ExitsAtStart { code } => Some(Status::Exited {
+                code: Some(*code),
+                reason: ExitReason::Exited,
+            }),
+            _ => None,
+        };
+        let instance = InstanceRef::new(spec.instance_id.clone());
+        inner.instances.insert(
+            spec.instance_id.clone(),
+            FakeInstance {
+                metadata: Some(spec.metadata.clone()),
+                spec: Some(spec),
+                behaviour,
+                probes: 0,
+                exited,
+                log: Vec::new(),
+            },
+        );
+        Ok(instance)
+    }
+
+    async fn stop(&self, instance: &InstanceRef, grace: Duration) -> Result<()> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::Stop {
+            instance: instance.instance_id.clone(),
+            grace,
+        });
+        inner.instances.remove(&instance.instance_id);
+        Ok(())
+    }
+
+    async fn list(&self) -> Result<Vec<ListedInstance>> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::List);
+        Ok(inner
+            .instances
+            .iter()
+            .map(|(id, found)| ListedInstance {
+                instance: InstanceRef::new(id.clone()),
+                metadata: found.metadata.clone(),
+                status: found.status(),
+            })
+            .collect())
+    }
+
+    async fn status(&self, instance: &InstanceRef) -> Result<Status> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::Status {
+            instance: instance.instance_id.clone(),
+        });
+        inner
+            .instances
+            .get(&instance.instance_id)
+            .map(FakeInstance::status)
+            .ok_or_else(|| unknown_instance(instance))
+    }
+
+    async fn probe(&self, instance: &InstanceRef, check: &Check) -> ProbeResult {
+        let mut inner = self.lock();
+        inner.calls.push(Call::Probe {
+            instance: instance.instance_id.clone(),
+            path: check.path.clone(),
+        });
+        let Some(found) = inner.instances.get_mut(&instance.instance_id) else {
+            return ProbeResult::Failed("no such instance".to_owned());
+        };
+        if found.exited.is_some() {
+            return ProbeResult::Failed("the instance has exited".to_owned());
+        }
+        found.probes += 1;
+        match found.behaviour {
+            Behaviour::ReadyAfterProbes(n) if found.probes > n => ProbeResult::Passed,
+            _ => ProbeResult::Failed("the instance is not ready".to_owned()),
+        }
+    }
+
+    async fn connect(&self, instance: &InstanceRef) -> Result<UnixStream> {
+        let handler = {
+            let mut inner = self.lock();
+            inner.calls.push(Call::Connect {
+                instance: instance.instance_id.clone(),
+            });
+            match inner.instances.get(&instance.instance_id) {
+                None => return Err(unknown_instance(instance)),
+                Some(found) if found.exited.is_some() => {
+                    return Err(Error::new(
+                        ErrorCode::InstanceLost,
+                        format!("instance `{instance}` has exited and accepts no connection"),
+                    ));
+                }
+                Some(_) => Arc::clone(&inner.handler),
+            }
+        };
+        let (ours, theirs) = UnixStream::pair().map_err(|e| {
+            Error::new(
+                ErrorCode::InstanceLost,
+                format!("cannot make a socket pair: {e}"),
+            )
+        })?;
+        tokio::spawn(handler(instance.clone(), theirs));
+        Ok(ours)
+    }
+
+    async fn logs(
+        &self,
+        instance: &InstanceRef,
+        from_offset: u64,
+        _follow: bool,
+    ) -> Result<LogStream> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::Logs {
+            instance: instance.instance_id.clone(),
+            from_offset,
+        });
+        let found = inner
+            .instances
+            .get(&instance.instance_id)
+            .ok_or_else(|| unknown_instance(instance))?;
+        // The fake has no writer to follow: the stream ends after what
+        // exists, also when asked to follow.
+        Ok(LogStream::from_lines(found.log.clone(), from_offset))
+    }
+
+    async fn prepare_space(&self, space: SpaceId) -> Result<PathBuf> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::PrepareSpace { space });
+        if !inner.spaces.contains(&space) {
+            inner.spaces.push(space);
+        }
+        Ok(PathBuf::from("/fake/spaces")
+            .join(space.to_string())
+            .join("data"))
+    }
+
+    async fn remove_space(&self, space: SpaceId) -> Result<()> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::RemoveSpace { space });
+        inner.spaces.retain(|s| *s != space);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{DynBackend, EnvKind, Interpreter, Protection};
+    use crate::conformance::test_spec;
+    use openseat_types::id::BuildId;
+
+    fn check() -> Check {
+        Check {
+            path: "/".into(),
+            expect_status: vec![200],
+            timeout: Duration::from_secs(1),
+        }
+    }
+
+    fn spec() -> InstanceSpec {
+        test_spec(vec!["unused".into()], BTreeMap::new())
+    }
+
+    #[tokio::test]
+    async fn an_instance_becomes_ready_after_the_scripted_number_of_probes() {
+        let fake = FakeBackend::new();
+        fake.push_behaviour(Behaviour::ReadyAfterProbes(2));
+        let instance = Backend::start(&fake, spec()).await.unwrap();
+        assert_eq!(Backend::status(&fake, &instance).await.unwrap(), Status::Starting);
+        assert!(!Backend::probe(&fake, &instance, &check()).await.passed());
+        assert!(!Backend::probe(&fake, &instance, &check()).await.passed());
+        assert!(Backend::probe(&fake, &instance, &check()).await.passed());
+        assert_eq!(Backend::status(&fake, &instance).await.unwrap(), Status::Running);
+    }
+
+    #[tokio::test]
+    async fn the_scripted_failures_happen_in_order_and_then_the_default_applies() {
+        let fake = FakeBackend::new();
+        let refused = Error::new(ErrorCode::NodeAtCapacity, "no room");
+        fake.push_behaviour(Behaviour::StartFails(refused.clone()));
+        fake.push_behaviour(Behaviour::ExitsAtStart { code: 3 });
+        fake.set_behaviour(Behaviour::NeverReady);
+
+        assert_eq!(Backend::start(&fake, spec()).await.unwrap_err(), refused);
+        assert_eq!(fake.instance_count(), 0);
+
+        let exited = Backend::start(&fake, spec()).await.unwrap();
+        assert_eq!(
+            Backend::status(&fake, &exited).await.unwrap(),
+            Status::Exited {
+                code: Some(3),
+                reason: ExitReason::Exited
+            }
+        );
+        assert!(!Backend::probe(&fake, &exited, &check()).await.passed());
+        assert!(Backend::connect(&fake, &exited).await.is_err());
+
+        let stuck = Backend::start(&fake, spec()).await.unwrap();
+        for _ in 0..5 {
+            assert!(!Backend::probe(&fake, &stuck, &check()).await.passed());
+        }
+        assert_eq!(Backend::status(&fake, &stuck).await.unwrap(), Status::Starting);
+    }
+
+    #[tokio::test]
+    async fn an_instance_dies_on_command_and_stop_removes_it() {
+        let fake = FakeBackend::new();
+        let instance = Backend::start(&fake, spec()).await.unwrap();
+        assert!(fake.kill(&instance, 137));
+        assert!(!fake.kill(&instance, 1), "it is dead already");
+        assert!(Backend::status(&fake, &instance).await.unwrap().is_exited());
+        assert_eq!(Backend::list(&fake).await.unwrap().len(), 1);
+        Backend::stop(&fake, &instance, Duration::from_secs(1)).await.unwrap();
+        assert!(Backend::list(&fake).await.unwrap().is_empty());
+        let err = Backend::status(&fake, &instance).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InstanceLost);
+        // Stopping what is gone succeeds.
+        Backend::stop(&fake, &instance, Duration::ZERO).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_reaches_the_handler_and_calls_are_recorded() {
+        let fake = FakeBackend::new();
+        fake.set_handler(http_handler(418, "teapot"));
+        let s = spec();
+        let id = s.instance_id.clone();
+        let instance = Backend::start(&fake, s).await.unwrap();
+        let mut stream = Backend::connect(&fake, &instance).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 418 "), "{answer}");
+        assert!(answer.ends_with("teapot"));
+        assert_eq!(
+            fake.calls(),
+            vec![
+                Call::Start {
+                    instance: id.clone()
+                },
+                Call::Connect { instance: id }
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn it_works_behind_a_shared_object() {
+        let fake = FakeBackend::new();
+        let shared: Arc<dyn DynBackend> = Arc::new(fake.clone());
+        let instance = shared.start(spec()).await.unwrap();
+        fake.log(&instance, "hello");
+        fake.log(&instance, "world");
+        let lines = shared.logs(&instance, 0, false).await.unwrap().collect().await;
+        assert_eq!(lines.len(), 2);
+        let rest = shared
+            .logs(&instance, lines[0].next_offset, true)
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert_eq!(rest[0].text, "world");
+        assert!(shared.probe(&instance, &check()).await.passed());
+        assert!(shared.capabilities().has(Protection::PeerIsolation));
+        let listed = shared.list().await.unwrap();
+        assert_eq!(listed[0].metadata.as_ref().unwrap().instance_id, instance.instance_id);
+    }
+
+    #[tokio::test]
+    async fn an_adopted_instance_can_have_unreadable_metadata() {
+        let fake = FakeBackend::new();
+        let orphan = InstanceRef::new(InstanceId::new());
+        fake.insert_existing(&orphan, None);
+        let listed = Backend::list(&fake).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].metadata.is_none());
+        assert_eq!(listed[0].status, Status::Running);
+    }
+
+    #[tokio::test]
+    async fn prepare_reports_reuse_and_scripted_failure() {
+        let fake = FakeBackend::new();
+        let env = EnvironmentSpec {
+            key: "ab".repeat(32),
+            kind: EnvKind::PythonUvLock,
+            lockfile: "/b/uv.lock".into(),
+            interpreter: Interpreter {
+                version: "3.13.1".into(),
+                path: "/usr/bin/python3".into(),
+            },
+            build_id: BuildId::new(),
+            space_id: SpaceId::new(),
+            private_space_id: None,
+        };
+        let (sink, lines) = LogSink::collect();
+        let first = Backend::prepare(&fake, env.clone(), sink).await.unwrap();
+        assert!(!first.reused);
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        let second = Backend::prepare(&fake, env.clone(), LogSink::discard())
+            .await
+            .unwrap();
+        assert!(second.reused);
+        let failure = Error::new(ErrorCode::RestoreTimeout, "too slow");
+        fake.set_prepare_error(Some(failure.clone()));
+        let err = Backend::prepare(&fake, env, LogSink::discard()).await;
+        assert_eq!(err.unwrap_err(), failure);
+        assert_eq!(fake.prepared().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn space_directories_are_tracked() {
+        let fake = FakeBackend::new();
+        let space = SpaceId::new();
+        Backend::prepare_space(&fake, space).await.unwrap();
+        Backend::prepare_space(&fake, space).await.unwrap();
+        assert_eq!(fake.spaces(), vec![space]);
+        Backend::remove_space(&fake, space).await.unwrap();
+        assert!(fake.spaces().is_empty());
+    }
+}

@@ -1,0 +1,584 @@
+//! From what a script returned, copied out as JSON, to the types of
+//! `openseat-types`. Everything a definition could get wrong is caught
+//! here, in the plan phase of a deployment, and not at a later start.
+
+use crate::builtins::{CAPACITY_SETTINGS, KIND, SESSION_SETTINGS};
+use crate::engine::Listing;
+use openseat_types::plan::{
+    EnvironmentPlan, LaunchPlan, Listen, PLAN_VERSION, Plan, Readiness, Routing, SlotUnit,
+};
+use openseat_types::project::RuntimeTable;
+use openseat_types::settings::{CapacitySettings, SessionSettings, SpaceSettings};
+use openseat_types::units::Duration;
+use openseat_types::{Error, ErrorCode};
+use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
+use std::collections::BTreeMap;
+
+/// The interface version this release evaluates.
+pub const API_VERSION: u32 = 1;
+
+type Object = serde_json::Map<String, Json>;
+
+/// The kind of value a type setting holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingType {
+    /// Any text without control characters or braces.
+    String,
+    /// A version: one to three numbers with dots, such as `3.13`.
+    Version,
+    /// A relative path inside the bundle, of letters, digits and `._-/`.
+    Path,
+}
+
+impl SettingType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SettingType::String => "string",
+            SettingType::Version => "version",
+            SettingType::Path => "path",
+        }
+    }
+
+    /// Why `value` is not a value of this type, or `None` if it is one.
+    fn refuses(self, value: &str) -> Option<&'static str> {
+        match self {
+            SettingType::String => {
+                if value.is_empty() {
+                    Some("must not be empty")
+                } else if value.len() > 1024 {
+                    Some("must not be longer than 1024 bytes")
+                } else if value.chars().any(char::is_control) {
+                    Some("must not contain control characters")
+                } else if value.contains(['{', '}']) {
+                    // The value becomes part of a launch command, where
+                    // braces mark placeholders.
+                    Some("must not contain `{` or `}`")
+                } else {
+                    None
+                }
+            }
+            SettingType::Version => {
+                let parts: Vec<&str> = value.split('.').collect();
+                let numbers = parts.iter().all(|p| {
+                    !p.is_empty() && p.len() <= 4 && p.bytes().all(|b| b.is_ascii_digit())
+                });
+                if numbers && parts.len() <= 3 {
+                    None
+                } else {
+                    Some("must be a version such as `3.13`")
+                }
+            }
+            SettingType::Path => {
+                if value == "." {
+                    return None;
+                }
+                let allowed = |c: char| c.is_ascii_alphanumeric() || "._-/".contains(c);
+                if value.is_empty() || value.len() > 1024 || !value.chars().all(allowed) {
+                    Some("must be a path of letters, digits and `._-/`")
+                } else if value
+                    .split('/')
+                    .any(|part| part.is_empty() || part == "." || part == "..")
+                {
+                    Some("must be a relative path inside the bundle, without `..`")
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// One declared type setting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingInfo {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: SettingType,
+    /// The value used where `[runtime]` gives none. `None`: the setting is
+    /// then unset, and the definition decides.
+    pub default: Option<String>,
+    pub doc: Option<String>,
+}
+
+/// What `content_type(...)` declared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Declaration {
+    pub name: String,
+    pub api_version: u32,
+    pub definition_version: String,
+    pub slot_unit: SlotUnit,
+    /// Sorted by name.
+    pub settings: Vec<SettingInfo>,
+}
+
+fn text<'a>(object: &'a Object, function: &str, name: &str) -> Result<&'a str, String> {
+    object
+        .get(name)
+        .and_then(Json::as_str)
+        .ok_or_else(|| format!("{function}(): `{name}` must be a string"))
+}
+
+fn optional_text<'a>(
+    object: &'a Object,
+    function: &str,
+    name: &str,
+) -> Result<Option<&'a str>, String> {
+    match object.get(name) {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::String(s)) => Ok(Some(s)),
+        Some(_) => Err(format!("{function}(): `{name}` must be a string or None")),
+    }
+}
+
+/// The object a constructor made, or an error naming what was expected.
+fn made_by<'a>(value: Option<&'a Json>, kinds: &[&str], argument: &str) -> Result<&'a Object, String> {
+    let object = value.and_then(Json::as_object);
+    let kind = object.and_then(|o| o.get(KIND)).and_then(Json::as_str);
+    match (object, kind) {
+        (Some(object), Some(kind)) if kinds.contains(&kind) => Ok(object),
+        _ => {
+            let made: Vec<String> = kinds.iter().map(|k| format!("{k}(...)")).collect();
+            Err(format!("`{argument}` must be made by {}", made.join(" or ")))
+        }
+    }
+}
+
+fn is_name(name: &str, extra: char) -> bool {
+    let mut chars = name.chars();
+    name.len() <= 64
+        && chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == extra)
+}
+
+impl Declaration {
+    /// Checks the arguments of `content_type(...)`.
+    pub fn from_json(value: &Json) -> Result<Declaration, String> {
+        let object = made_by(Some(value), &["content_type"], "declaration")?;
+        let name = text(object, "content_type", "name")?;
+        if !is_name(name, '-') {
+            return Err(format!(
+                "content_type(): the name `{name}` must start with a lower-case letter and hold only lower-case letters, digits and `-`"
+            ));
+        }
+        let api_version = object.get("api_version").and_then(Json::as_u64);
+        if api_version != Some(u64::from(API_VERSION)) {
+            return Err(format!(
+                "content_type(): `api_version` is {}; this server supports api_version = {API_VERSION}",
+                object.get("api_version").unwrap_or(&Json::Null)
+            ));
+        }
+        let definition_version = text(object, "content_type", "definition_version")?;
+        if definition_version.is_empty()
+            || definition_version.len() > 64
+            || !definition_version
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c))
+        {
+            return Err(format!(
+                "content_type(): `definition_version` is `{definition_version}`; write a version such as `1.0.0`"
+            ));
+        }
+        match text(object, "content_type", "kind")? {
+            "service" => {}
+            other => {
+                return Err(format!(
+                    "content_type(): `kind` is `{other}`; this server supports only `service`"
+                ));
+            }
+        }
+        let slot_unit = match text(object, "content_type", "slot_unit")? {
+            "session" => SlotUnit::Session,
+            "request" => SlotUnit::Request,
+            other => {
+                return Err(format!(
+                    "content_type(): `slot_unit` is `{other}`; it must be `session` or `request`"
+                ));
+            }
+        };
+        let mut settings = Vec::new();
+        match object.get("settings") {
+            None | Some(Json::Null) => {}
+            Some(Json::Object(declared)) => {
+                for (setting_name, setting) in declared {
+                    settings.push(Self::setting(setting_name, setting)?);
+                }
+            }
+            Some(_) => {
+                return Err("content_type(): `settings` must be a dict".to_owned());
+            }
+        }
+        settings.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Declaration {
+            name: name.to_owned(),
+            api_version: API_VERSION,
+            definition_version: definition_version.to_owned(),
+            slot_unit,
+            settings,
+        })
+    }
+
+    fn setting(name: &str, value: &Json) -> Result<SettingInfo, String> {
+        if !is_name(name, '_') {
+            return Err(format!(
+                "the setting name `{name}` must start with a lower-case letter and hold only lower-case letters, digits and `_`"
+            ));
+        }
+        let object = made_by(Some(value), &["setting"], name)
+            .map_err(|_| format!("the setting `{name}` must be made by setting(...)"))?;
+        let kind = match text(object, "setting", "type")? {
+            "string" => SettingType::String,
+            "version" => SettingType::Version,
+            "path" => SettingType::Path,
+            other => {
+                return Err(format!(
+                    "the setting `{name}` has type `{other}`; the types are `string`, `version` and `path`"
+                ));
+            }
+        };
+        let default = optional_text(object, "setting", "default")?;
+        if let Some(reason) = default.and_then(|d| kind.refuses(d)) {
+            return Err(format!(
+                "the default of the setting `{name}` {reason}"
+            ));
+        }
+        let doc = optional_text(object, "setting", "doc")?;
+        Ok(SettingInfo {
+            name: name.to_owned(),
+            kind,
+            default: default.map(str::to_owned),
+            doc: doc.map(str::to_owned),
+        })
+    }
+
+    /// The type settings of a project: `[runtime]` checked against what the
+    /// type declares, with defaults for what is not set. Each value is a
+    /// text or null.
+    pub fn resolve_settings(&self, runtime: &RuntimeTable) -> Result<Object, Error> {
+        let invalid = |message: String| Error::new(ErrorCode::PlanInvalidProjectFile, message);
+        for name in runtime.keys() {
+            if !self.settings.iter().any(|s| &s.name == name) {
+                let known = if self.settings.is_empty() {
+                    "it has no settings".to_owned()
+                } else {
+                    let names: Vec<String> = self
+                        .settings
+                        .iter()
+                        .map(|s| format!("`{}`", s.name))
+                        .collect();
+                    format!("its settings are {}", names.join(", "))
+                };
+                return Err(invalid(format!(
+                    "`[runtime] {name}` is not a setting of the content type `{}`; {known}",
+                    self.name
+                )));
+            }
+        }
+        let mut resolved = Object::new();
+        for setting in &self.settings {
+            let value = match runtime.get(&setting.name) {
+                Some(value) => {
+                    if let Some(reason) = setting.kind.refuses(value) {
+                        return Err(invalid(format!(
+                            "`[runtime] {} = \"{}\"` {reason}",
+                            setting.name,
+                            value.escape_default()
+                        )));
+                    }
+                    Json::String(value.clone())
+                }
+                None => setting.default.clone().map_or(Json::Null, Json::String),
+            };
+            resolved.insert(setting.name.clone(), value);
+        }
+        Ok(resolved)
+    }
+}
+
+/// What `detect` returned: a reason and a priority, or nothing.
+pub(crate) fn match_from(value: &Json) -> Result<Option<(String, i32)>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let object = made_by(Some(value), &["match"], "result")
+        .map_err(|_| "`detect` must return match(...) or None".to_owned())?;
+    let reason = text(object, "match", "reason")?;
+    if reason.is_empty() || reason.len() > 500 || reason.chars().any(char::is_control) {
+        return Err(
+            "match(): `reason` must be one line of at most 500 bytes, and not empty".to_owned(),
+        );
+    }
+    let priority = object
+        .get("priority")
+        .and_then(Json::as_i64)
+        .and_then(|p| i32::try_from(p).ok())
+        .filter(|p| (-1000..=1000).contains(p))
+        .ok_or("match(): `priority` must be an integer between -1000 and 1000")?;
+    Ok(Some((reason.to_owned(), priority)))
+}
+
+const MAX_ARGUMENTS: usize = 256;
+const MAX_ARGUMENT: usize = 4096;
+
+fn launch_text(what: &str, value: &str) -> Result<String, String> {
+    if value.len() > MAX_ARGUMENT {
+        return Err(format!("{what} is longer than {MAX_ARGUMENT} bytes"));
+    }
+    if value.contains('\0') {
+        return Err(format!("{what} contains a NUL character"));
+    }
+    Ok(value.to_owned())
+}
+
+fn duration(function: &str, name: &str, value: &str) -> Result<Duration, String> {
+    value
+        .parse::<Duration>()
+        .map_err(|e| format!("{function}(): `{name}`: {e}"))
+}
+
+fn environment(object: &Object, listing: &Listing) -> Result<EnvironmentPlan, Error> {
+    let script = |message: String| Error::new(ErrorCode::PlanScriptError, message);
+    let kind = object.get(KIND).and_then(Json::as_str).unwrap_or_default();
+    let lockfile = text(object, kind, "lockfile").map_err(script)?;
+    let accepted: &[&str] = if kind == "python_uv" {
+        &["uv.lock", "pylock.toml"]
+    } else {
+        &["renv.lock"]
+    };
+    if !accepted.contains(&lockfile) {
+        return Err(script(format!(
+            "{kind}(): `lockfile` is `{lockfile}`; it must be {}",
+            accepted
+                .iter()
+                .map(|a| format!("`{a}`"))
+                .collect::<Vec<_>>()
+                .join(" or ")
+        )));
+    }
+    if listing.get(lockfile).is_none() {
+        return Err(Error::new(
+            ErrorCode::PlanLockfileMissing,
+            format!("the bundle has no `{lockfile}`; add the lockfile to the project and deploy again"),
+        ));
+    }
+    let interpreter = if kind == "python_uv" { "python" } else { "r" };
+    let version = optional_text(object, kind, interpreter).map_err(script)?;
+    if let Some(version) = version {
+        let allowed = |c: char| c.is_ascii_alphanumeric() || ".*,<>=!~ ".contains(c);
+        let fits = if kind == "python_uv" {
+            !version.is_empty() && version.len() <= 64 && version.chars().all(allowed)
+        } else {
+            SettingType::Version.refuses(version).is_none()
+        };
+        if !fits {
+            return Err(script(format!(
+                "{kind}(): `{interpreter}` is `{}`, which is not a version",
+                version.escape_default()
+            )));
+        }
+    }
+    let version = version.map(str::to_owned);
+    Ok(if kind == "python_uv" {
+        EnvironmentPlan::PythonUv {
+            lockfile: lockfile.to_owned(),
+            python: version,
+        }
+    } else {
+        EnvironmentPlan::RRenv {
+            lockfile: lockfile.to_owned(),
+            r: version,
+        }
+    })
+}
+
+fn launch(object: &Object) -> Result<LaunchPlan, String> {
+    let command = object
+        .get("command")
+        .and_then(Json::as_array)
+        .ok_or("launch(): `command` must be a list of strings")?;
+    if command.len() > MAX_ARGUMENTS {
+        return Err(format!(
+            "launch(): `command` has more than {MAX_ARGUMENTS} arguments"
+        ));
+    }
+    let command = command
+        .iter()
+        .map(|argument| {
+            let argument = argument
+                .as_str()
+                .ok_or("launch(): `command` must be a list of strings")?;
+            launch_text("launch(): an argument of `command`", argument)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    made_by(object.get("listen"), &["unix_socket"], "listen")
+        .map_err(|e| format!("launch(): {e}"))?;
+    let mut env = BTreeMap::new();
+    match object.get("env") {
+        None | Some(Json::Null) => {}
+        Some(Json::Object(variables)) => {
+            if variables.len() > MAX_ARGUMENTS {
+                return Err(format!(
+                    "launch(): `env` has more than {MAX_ARGUMENTS} variables"
+                ));
+            }
+            for (name, value) in variables {
+                let mut chars = name.chars();
+                let named = chars
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && name.len() <= 255;
+                if !named {
+                    return Err(format!(
+                        "launch(): `{}` is not a name for an environment variable",
+                        name.escape_default()
+                    ));
+                }
+                let value = value
+                    .as_str()
+                    .ok_or("launch(): `env` must be a dict of strings to strings")?;
+                env.insert(
+                    name.clone(),
+                    launch_text(&format!("launch(): the value of `{name}`"), value)?,
+                );
+            }
+        }
+        Some(_) => return Err("launch(): `env` must be a dict of strings to strings".to_owned()),
+    }
+    let workdir = optional_text(object, "launch", "workdir")?.unwrap_or("{bundle}");
+    if workdir.is_empty() {
+        return Err("launch(): `workdir` must not be empty".to_owned());
+    }
+    Ok(LaunchPlan {
+        command,
+        listen: Listen::UnixSocket,
+        env,
+        workdir: launch_text("launch(): `workdir`", workdir)?,
+    })
+}
+
+fn readiness(object: &Object) -> Result<Readiness, String> {
+    let path = text(object, "http_get", "path")?;
+    if path.len() > 1024 || path.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(
+            "http_get(): `path` must be at most 1024 bytes, without spaces or control characters"
+                .to_owned(),
+        );
+    }
+    let statuses = object
+        .get("expect_status")
+        .and_then(Json::as_array)
+        .ok_or("http_get(): `expect_status` must be a list of integers")?;
+    if statuses.len() > 64 {
+        return Err("http_get(): `expect_status` has more than 64 entries".to_owned());
+    }
+    let expect_status = statuses
+        .iter()
+        .map(|status| {
+            status
+                .as_u64()
+                .and_then(|s| u16::try_from(s).ok())
+                .ok_or("http_get(): `expect_status` must be a list of status codes")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let interval = duration("http_get", "interval", text(object, "http_get", "interval")?)?;
+    let timeout = optional_text(object, "http_get", "timeout")?
+        .map(|t| duration("http_get", "timeout", t))
+        .transpose()?;
+    Ok(Readiness::HttpGet {
+        path: path.to_owned(),
+        expect_status,
+        interval,
+        timeout,
+    })
+}
+
+fn defaults(value: Option<&Json>) -> Result<SpaceSettings, String> {
+    let object = match value {
+        None | Some(Json::Null) => return Ok(SpaceSettings::default()),
+        some => made_by(some, &["capacity"], "defaults")?,
+    };
+    let mut capacity = Object::new();
+    let mut session = Object::new();
+    for (name, value) in object {
+        if name == KIND || value.is_null() {
+            continue;
+        }
+        if CAPACITY_SETTINGS.contains(&name.as_str()) {
+            capacity.insert(name.clone(), value.clone());
+        } else if SESSION_SETTINGS.contains(&name.as_str()) {
+            session.insert(name.clone(), value.clone());
+        } else {
+            return Err(format!("capacity(): `{name}` is not a setting"));
+        }
+    }
+    let capacity = CapacitySettings::deserialize(Json::Object(capacity))
+        .map_err(|e| format!("capacity(): {e}"))?;
+    let session = SessionSettings::deserialize(Json::Object(session))
+        .map_err(|e| format!("capacity(): {e}"))?;
+    Ok(SpaceSettings {
+        capacity,
+        session,
+        ..SpaceSettings::default()
+    })
+}
+
+/// The plan `plan` returned. `listing` is the bundle's file list: the
+/// lockfile the plan names must be in it.
+pub(crate) fn plan_from(
+    declaration: &Declaration,
+    value: &Json,
+    listing: &Listing,
+) -> Result<Plan, Error> {
+    let script = |message: String| Error::new(ErrorCode::PlanScriptError, message);
+    let object = made_by(Some(value), &["service_plan"], "result")
+        .map_err(|_| script("`plan` must return service_plan(...)".to_owned()))?;
+    let in_plan = |e: String| script(format!("service_plan(): {e}"));
+    let environment_object = made_by(
+        object.get("environment"),
+        &["python_uv", "r_renv"],
+        "environment",
+    )
+    .map_err(in_plan)?;
+    let environment = environment(environment_object, listing)?;
+    let launch = launch(made_by(object.get("launch"), &["launch"], "launch").map_err(in_plan)?)
+        .map_err(script)?;
+    let readiness =
+        readiness(made_by(object.get("readiness"), &["http_get"], "readiness").map_err(in_plan)?)
+            .map_err(script)?;
+    let websocket = made_by(object.get("routing"), &["routing"], "routing")
+        .map_err(in_plan)?
+        .get("websocket")
+        .and_then(Json::as_bool)
+        .ok_or_else(|| script("routing(): `websocket` must be True or False".to_owned()))?;
+    let defaults = defaults(object.get("defaults")).map_err(script)?;
+
+    let plan = Plan {
+        plan_version: PLAN_VERSION,
+        slot_unit: declaration.slot_unit,
+        environment,
+        launch,
+        readiness,
+        routing: Routing { websocket },
+        defaults,
+    };
+    plan.validate()?;
+    // `{r}` has a value only where the environment is R.
+    if !matches!(plan.environment, EnvironmentPlan::RRenv { .. }) {
+        let texts = plan
+            .launch
+            .command
+            .iter()
+            .chain(plan.launch.env.values())
+            .chain(std::iter::once(&plan.launch.workdir));
+        for text in texts {
+            if text.replace("{{", "").contains("{r}") {
+                return Err(script(format!(
+                    "`{text}` uses `{{r}}`, but the plan's environment is not R"
+                )));
+            }
+        }
+    }
+    Ok(plan)
+}
