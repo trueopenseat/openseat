@@ -14,6 +14,8 @@ pub mod token;
 
 #[cfg(test)]
 mod testing;
+#[cfg(test)]
+mod tests;
 
 use crate::access::Subject;
 use crate::cache::{AccessCache, Decider, StoreSource, TokenLookup};
@@ -263,18 +265,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
         source_addr: Option<IpAddr>,
     ) -> Result<Principal> {
         match self.inner.cache.token_lookup(value).await {
-            TokenLookup::Found {
-                token,
-                scopes,
-                user,
-                groups,
-            } => Ok(Principal {
-                role: user.role,
-                user,
-                groups,
-                scopes: Some(scopes),
+            TokenLookup::Found(found) => Ok(Principal {
+                role: found.user.role,
+                user: found.user,
+                groups: found.groups,
+                scopes: Some(found.scopes),
                 session: None,
-                token: Some(token.id),
+                token: Some(found.token.id),
                 source_addr,
             }),
             TokenLookup::Unknown => Err(Error::new(

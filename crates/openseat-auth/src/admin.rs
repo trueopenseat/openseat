@@ -1,0 +1,373 @@
+//! Changes to users, groups and the access of spaces. Each checks that
+//! the actor may make it, applies it to the cache at once, and records an
+//! event.
+
+use crate::access::{self, SpaceAccess};
+use crate::local::{ONE_TIME_PASSWORD_LIFE, OneTimePassword};
+use crate::{Auth, Principal, db};
+use openseat_store::model::{
+    AccessRule, Group, Principal as RulePrincipal, ServerRole, Space, SpaceRole, User,
+};
+use openseat_store::repo::Store;
+use openseat_types::api::tokens::Needed;
+use openseat_types::id::{GroupId, SpaceId, UserId};
+use openseat_types::project::Visibility;
+use openseat_types::{Error, ErrorCode, Result};
+use serde_json::json;
+use std::collections::HashSet;
+
+/// A partial change to an account: a field that is `None` is left alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserChange {
+    /// `Some(None)` removes the email address.
+    pub email: Option<Option<String>>,
+    pub role: Option<ServerRole>,
+    /// Disabling ends the user's sessions and content sessions.
+    pub disabled: Option<bool>,
+}
+
+/// User and group names: 1 to 64 letters, digits, `.`, `_`, `-` or `@`,
+/// starting with a letter or digit.
+pub(crate) fn check_name(what: &str, name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'));
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorCode::RequestInvalid,
+            format!(
+                "`{name}` cannot be a {what} name. Use 1 to 64 letters, digits, `.`, `_`, `-` \
+                 or `@`, starting with a letter or digit."
+            ),
+        ))
+    }
+}
+
+fn require_admin(actor: &Principal) -> Result<()> {
+    if access::may_administer(&actor.subject()) && actor.allows(Needed::Admin, None) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorCode::AuthForbidden,
+            "Only an administrator, with a token that has the `admin` scope, may do this.",
+        ))
+    }
+}
+
+fn not_found(what: &str) -> Error {
+    Error::new(
+        ErrorCode::RequestNotFound,
+        format!("The {what} does not exist."),
+    )
+}
+
+impl<S: Store + Clone + 'static> Auth<S> {
+    /// Creates an account with a one-time password, which is returned once
+    /// and is valid for 24 hours.
+    pub async fn create_user(
+        &self,
+        actor: &Principal,
+        name: &str,
+        email: Option<&str>,
+        role: ServerRole,
+    ) -> Result<OneTimePassword> {
+        require_admin(actor)?;
+        let created = self.insert_user(name, email, role).await?;
+        self.record(
+            self.event_by("user.created", actor)
+                .detail(json!({ "user": created.user.name, "role": role.as_str() })),
+        );
+        Ok(created)
+    }
+
+    /// Replaces an account's password with a new one-time password and
+    /// ends its sessions.
+    pub async fn reset_password(&self, actor: &Principal, user: UserId) -> Result<OneTimePassword> {
+        require_admin(actor)?;
+        let store = &self.inner.store;
+        let Some(mut user) = store.user(user).await.map_err(db)? else {
+            return Err(not_found("user"));
+        };
+        let now = self.now();
+        let (password, hash) = self.new_one_time_password().await?;
+        user.password_hash = hash;
+        user.must_change_password = true;
+        user.otp_expires_at = Some(now + ONE_TIME_PASSWORD_LIFE);
+        user.updated_at = now;
+        let user = store.update_user(&user).await.map_err(db)?;
+        self.end_sessions(user.id, None).await?;
+        self.record(
+            self.event_by("user.password_reset", actor)
+                .detail(json!({ "user": user.name })),
+        );
+        Ok(OneTimePassword {
+            expires_at: now + ONE_TIME_PASSWORD_LIFE,
+            user,
+            password,
+        })
+    }
+
+    /// Whether an enabled administrator other than `user` exists.
+    async fn another_admin_exists(&self, user: UserId) -> Result<bool> {
+        let users = self.inner.store.list_users().await.map_err(db)?;
+        Ok(users
+            .iter()
+            .any(|u| u.id != user && u.role == ServerRole::Admin && !u.disabled))
+    }
+
+    fn last_admin() -> Error {
+        Error::new(
+            ErrorCode::RequestInvalid,
+            "This is the only administrator who can sign in. Make another user an administrator \
+             first.",
+        )
+    }
+
+    /// Changes an account's email, role or disabled state, if `revision`
+    /// is the stored one. The last administrator who can sign in cannot be
+    /// demoted or disabled.
+    pub async fn update_user(
+        &self,
+        actor: &Principal,
+        user: UserId,
+        revision: i64,
+        change: UserChange,
+    ) -> Result<User> {
+        require_admin(actor)?;
+        let store = &self.inner.store;
+        let Some(mut user) = store.user(user).await.map_err(db)? else {
+            return Err(not_found("user"));
+        };
+        let was_admin = user.role == ServerRole::Admin && !user.disabled;
+        let was_disabled = user.disabled;
+        if let Some(email) = change.email.clone() {
+            user.email = email;
+        }
+        if let Some(role) = change.role {
+            user.role = role;
+        }
+        if let Some(disabled) = change.disabled {
+            user.disabled = disabled;
+        }
+        let is_admin = user.role == ServerRole::Admin && !user.disabled;
+        if was_admin && !is_admin && !self.another_admin_exists(user.id).await? {
+            return Err(Self::last_admin());
+        }
+        user.revision = revision;
+        user.updated_at = self.now();
+        let user = store.update_user(&user).await.map_err(db)?;
+        if user.disabled && !was_disabled {
+            self.end_sessions(user.id, None).await?;
+        }
+        self.inner.cache.invalidate_user(user.id);
+        self.record(self.event_by("user.updated", actor).detail(json!({
+            "user": user.name,
+            "role": user.role.as_str(),
+            "disabled": user.disabled,
+            "email_changed": change.email.is_some(),
+        })));
+        Ok(user)
+    }
+
+    /// Deletes an account with its tokens, sessions and memberships, if
+    /// `revision` is the stored one. Fails with `conflict.revision` while
+    /// a space, deployment or change still refers to the account.
+    pub async fn delete_user(&self, actor: &Principal, user: UserId, revision: i64) -> Result<()> {
+        require_admin(actor)?;
+        let store = &self.inner.store;
+        let Some(user) = store.user(user).await.map_err(db)? else {
+            return Ok(());
+        };
+        let is_admin = user.role == ServerRole::Admin && !user.disabled;
+        if is_admin && !self.another_admin_exists(user.id).await? {
+            return Err(Self::last_admin());
+        }
+        store.delete_user(user.id, revision).await.map_err(db)?;
+        // Rules that named the user went with it.
+        self.inner.cache.invalidate_all();
+        self.record(
+            self.event_by("user.deleted", actor)
+                .detail(json!({ "user": user.name })),
+        );
+        Ok(())
+    }
+
+    /// Creates a group with the given members.
+    pub async fn create_group(
+        &self,
+        actor: &Principal,
+        name: &str,
+        members: &[UserId],
+    ) -> Result<Group> {
+        require_admin(actor)?;
+        check_name("group", name)?;
+        let now = self.now();
+        let group = Group {
+            id: GroupId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            name: name.to_owned(),
+        };
+        let store = &self.inner.store;
+        store.insert_group(&group).await.map_err(db)?;
+        store
+            .set_group_members(group.id, members, now)
+            .await
+            .map_err(db)?;
+        self.inner.cache.invalidate_groups();
+        self.record(
+            self.event_by("group.created", actor)
+                .detail(json!({ "group": group.name, "members": members.len() })),
+        );
+        Ok(group)
+    }
+
+    /// Renames a group and replaces its members, if `revision` is the
+    /// stored one.
+    pub async fn update_group(
+        &self,
+        actor: &Principal,
+        group: GroupId,
+        revision: i64,
+        name: &str,
+        members: &[UserId],
+    ) -> Result<Group> {
+        require_admin(actor)?;
+        check_name("group", name)?;
+        let store = &self.inner.store;
+        let Some(mut group) = store.group(group).await.map_err(db)? else {
+            return Err(not_found("group"));
+        };
+        let now = self.now();
+        group.name = name.to_owned();
+        group.revision = revision;
+        group.updated_at = now;
+        let group = store.update_group(&group).await.map_err(db)?;
+        store
+            .set_group_members(group.id, members, now)
+            .await
+            .map_err(db)?;
+        self.inner.cache.invalidate_groups();
+        self.record(
+            self.event_by("group.updated", actor)
+                .detail(json!({ "group": group.name, "members": members.len() })),
+        );
+        Ok(group)
+    }
+
+    /// Deletes a group with its memberships and the rules that name it, if
+    /// `revision` is the stored one.
+    pub async fn delete_group(
+        &self,
+        actor: &Principal,
+        group: GroupId,
+        revision: i64,
+    ) -> Result<()> {
+        require_admin(actor)?;
+        let store = &self.inner.store;
+        let Some(group) = store.group(group).await.map_err(db)? else {
+            return Ok(());
+        };
+        store.delete_group(group.id, revision).await.map_err(db)?;
+        self.inner.cache.invalidate_all();
+        self.record(
+            self.event_by("group.deleted", actor)
+                .detail(json!({ "group": group.name })),
+        );
+        Ok(())
+    }
+
+    /// Replaces a space's visibility and rules, if `revision` is the
+    /// space's stored one. Only an owner may. Every content session of the
+    /// space ends, so that everyone's access is decided again.
+    pub async fn set_access(
+        &self,
+        actor: &Principal,
+        space: SpaceId,
+        revision: i64,
+        visibility: Visibility,
+        rules: &[(RulePrincipal, SpaceRole)],
+    ) -> Result<Space> {
+        let store = &self.inner.store;
+        let Some(mut space) = store.space(space).await.map_err(db)? else {
+            return Err(not_found("space"));
+        };
+        let current = store.list_access_rules(space.id).await.map_err(db)?;
+        let allowed =
+            access::may_manage_access(&actor.subject(), &SpaceAccess::of(&space, &current))
+                && actor.allows(Needed::Deploy, Some(&space.name));
+        if !allowed {
+            return Err(Error::new(
+                ErrorCode::AuthForbidden,
+                "Only an owner of the space may change who has access to it.",
+            ));
+        }
+        let mut seen = HashSet::new();
+        for (principal, _) in rules {
+            if !seen.insert(*principal) {
+                return Err(Error::new(
+                    ErrorCode::RequestInvalid,
+                    "A user or group is listed twice. Give each one rule.",
+                ));
+            }
+            let exists = match principal {
+                RulePrincipal::User(id) => store.user(*id).await.map_err(db)?.is_some(),
+                RulePrincipal::Group(id) => store.group(*id).await.map_err(db)?.is_some(),
+            };
+            if !exists {
+                return Err(Error::new(
+                    ErrorCode::RequestInvalid,
+                    "A rule names a user or group that does not exist.",
+                ));
+            }
+        }
+        let now = self.now();
+        let rows: Vec<AccessRule> = rules
+            .iter()
+            .map(|(principal, role)| AccessRule {
+                created_at: now,
+                space_id: space.id,
+                principal: *principal,
+                role: *role,
+            })
+            .collect();
+        // The space first: a stale revision stops here and changes nothing.
+        space.visibility = visibility;
+        space.revision = revision;
+        space.updated_at = now;
+        let space = store.update_space(&space).await.map_err(db)?;
+        store
+            .replace_access_rules(space.id, &rows)
+            .await
+            .map_err(db)?;
+        store
+            .delete_content_sessions_of_space(space.id)
+            .await
+            .map_err(db)?;
+        self.inner.cache.invalidate(space.id);
+        let listed: Vec<_> = rows
+            .iter()
+            .map(|rule| match rule.principal {
+                RulePrincipal::User(id) => {
+                    json!({ "user_id": id.to_string(), "role": rule.role.as_str() })
+                }
+                RulePrincipal::Group(id) => {
+                    json!({ "group_id": id.to_string(), "role": rule.role.as_str() })
+                }
+            })
+            .collect();
+        let visibility_text = serde_json::to_value(visibility).unwrap_or_default();
+        self.record(
+            self.event_by("access.changed", actor)
+                .space(space.id)
+                .detail(json!({ "visibility": visibility_text, "rules": listed })),
+        );
+        Ok(space)
+    }
+}

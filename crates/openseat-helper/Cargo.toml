@@ -10,6 +10,14 @@ publish.workspace = true
 
 [dependencies]
 openseat-types.workspace = true
+listenfd.workspace = true
+rustix = { workspace = true, features = ["net"] }
+serde.workspace = true
+serde_json.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

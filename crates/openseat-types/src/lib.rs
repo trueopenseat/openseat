@@ -8,6 +8,7 @@ pub mod api;
 pub mod config;
 pub mod error;
 pub mod event;
+pub mod helper_protocol;
 pub mod id;
 pub mod paths;
 pub mod plan;

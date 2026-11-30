@@ -226,7 +226,11 @@ mod tests {
         let mut checked = 0;
         for &(role, grant, expected) in EXPECTED {
             for via in [Via::User, Via::Group] {
-                for visibility in [Visibility::Private, Visibility::AllUsers, Visibility::Public] {
+                for visibility in [
+                    Visibility::Private,
+                    Visibility::AllUsers,
+                    Visibility::Public,
+                ] {
                     let subject = Subject {
                         user_id: UserId::new(),
                         role,
@@ -265,18 +269,24 @@ mod tests {
                         visibility == Visibility::Public,
                         "{case}"
                     );
-                    let collaborator = matches!(
-                        expected,
-                        Some(SpaceRole::Collaborator | SpaceRole::Owner)
-                    );
+                    let collaborator =
+                        matches!(expected, Some(SpaceRole::Collaborator | SpaceRole::Owner));
                     assert_eq!(may_deploy(&subject, &space), collaborator, "{case}");
-                    assert_eq!(may_change_settings(&subject, &space), collaborator, "{case}");
+                    assert_eq!(
+                        may_change_settings(&subject, &space),
+                        collaborator,
+                        "{case}"
+                    );
                     assert_eq!(
                         may_manage_access(&subject, &space),
                         expected == Some(SpaceRole::Owner),
                         "{case}"
                     );
-                    assert_eq!(may_administer(&subject), role == ServerRole::Admin, "{case}");
+                    assert_eq!(
+                        may_administer(&subject),
+                        role == ServerRole::Admin,
+                        "{case}"
+                    );
                     assert_eq!(
                         may_create_space(&subject),
                         role != ServerRole::Viewer,
@@ -319,7 +329,11 @@ mod tests {
             groups: vec![group],
         };
         let rules = [
-            rule(space_id, Principal::User(subject.user_id), SpaceRole::Viewer),
+            rule(
+                space_id,
+                Principal::User(subject.user_id),
+                SpaceRole::Viewer,
+            ),
             rule(space_id, Principal::Group(group), SpaceRole::Collaborator),
         ];
         let space = SpaceAccess {

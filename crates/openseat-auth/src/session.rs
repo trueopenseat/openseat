@@ -137,7 +137,12 @@ impl Cookies {
 
     /// The value of the cookie in a `Cookie` header. `None` when it is
     /// absent, empty, or sent twice: of two values neither can be trusted.
-    pub fn read<'a>(&self, cookie_header: &'a str, kind: CookieKind, https: bool) -> Option<&'a str> {
+    pub fn read<'a>(
+        &self,
+        cookie_header: &'a str,
+        kind: CookieKind,
+        https: bool,
+    ) -> Option<&'a str> {
         let name = self.name(kind, https)?;
         let mut found = None;
         for pair in cookie_header.split(';') {
@@ -217,8 +222,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
     ) -> Result<SignIn> {
         let user = self.verified_user(username, password, client_addr).await?;
         let signed_in = self.create_session(user).await?;
-        let mut event = Event::new("sign_in.succeeded", self.now())
-            .actor(signed_in.user.id, Some(client_addr));
+        let mut event =
+            Event::new("sign_in.succeeded", self.now()).actor(signed_in.user.id, Some(client_addr));
         event.detail = serde_json::json!({ "user": signed_in.user.name, "by": "password" });
         self.record(event);
         Ok(signed_in)
@@ -285,11 +290,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// Ends a sign-in session and its content sessions.
     pub async fn sign_out(&self, session: SessionId) -> Result<()> {
         let store = &self.inner.store;
-        let user = store
-            .session(session)
-            .await
-            .map_err(db)?
-            .map(|s| s.user_id);
+        let user = store.session(session).await.map_err(db)?.map(|s| s.user_id);
         store.delete_session(session).await.map_err(db)?;
         if let Some(user) = user {
             // The user's content sessions leave the cache with it; those of

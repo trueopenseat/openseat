@@ -46,8 +46,7 @@ pub trait AccessSource: Send + Sync + 'static {
         last_seen_at: Millis,
         expires_at: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
-    fn token_by_hash(&self, hash: &str)
-    -> impl Future<Output = StoreResult<Option<Token>>> + Send;
+    fn token_by_hash(&self, hash: &str) -> impl Future<Output = StoreResult<Option<Token>>> + Send;
     fn touch_token(&self, id: TokenId, now: Millis)
     -> impl Future<Output = StoreResult<()>> + Send;
     fn user(&self, id: UserId) -> impl Future<Output = StoreResult<Option<User>>> + Send;
@@ -207,15 +206,19 @@ struct SpaceEntry {
     rules: Vec<AccessRule>,
 }
 
+/// A token that may be used, with its account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundToken {
+    pub token: Token,
+    pub scopes: Vec<TokenScope>,
+    pub user: User,
+    pub groups: Vec<Group>,
+}
+
 /// What [`AccessCache::token_lookup`] found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TokenLookup {
-    Found {
-        token: Token,
-        scopes: Vec<TokenScope>,
-        user: User,
-        groups: Vec<Group>,
-    },
+    Found(Box<FoundToken>),
     /// No such token, or its account is gone or disabled.
     Unknown,
     Expired,
@@ -464,12 +467,12 @@ impl<D: AccessSource> AccessCache<D> {
             token.last_used_at = Some(now);
             let _ = self.source.touch_token(token.id, now).await;
         }
-        TokenLookup::Found {
+        TokenLookup::Found(Box::new(FoundToken {
             token,
             scopes: entry.scopes,
             user: user.user,
             groups: user.groups,
-        }
+        }))
     }
 
     fn remember_token(&self, id: TokenId, hash: &str) {
@@ -486,15 +489,14 @@ impl<D: AccessSource> AccessCache<D> {
     /// unknown, expired, or can no longer be vouched for.
     pub async fn token(&self, value: &TokenValue) -> Option<Viewer> {
         match self.token_lookup(value.expose()).await {
-            TokenLookup::Found {
-                token,
-                user,
-                groups,
-                ..
-            } => Some(Self::viewer(
-                UserEntry { user, groups },
-                Credential::Token { id: token.id },
-            )),
+            TokenLookup::Found(found) => {
+                let id = found.token.id;
+                let entry = UserEntry {
+                    user: found.user,
+                    groups: found.groups,
+                };
+                Some(Self::viewer(entry, Credential::Token { id }))
+            }
             _ => None,
         }
     }

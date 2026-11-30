@@ -1,0 +1,329 @@
+//! What the tests share: a Hub over a real database and real keys in a
+//! temporary directory, with a clock the test moves.
+
+use crate::cache::{AccessSource, StoreSource};
+use crate::local::HashParams;
+use crate::session::{Authorized, SignIn};
+use crate::{Auth, AuthConfig, Clock, Principal, SpaceOrigins};
+use openseat_secrets::Keys;
+use openseat_store::model::{
+    AccessRule, ContentSession, Group, Millis, Principal as RulePrincipal, ServerRole, Session,
+    Space, SpaceKind, SpaceRole, Token, User,
+};
+use openseat_store::repo::{AccessRepo, GroupRepo, SpaceRepo, StoreError, StoreResult, UserRepo};
+use openseat_store::sqlite::SqliteStore;
+use openseat_types::event::{Event, EventSink};
+use openseat_types::id::{GroupId, SessionId, SpaceId, TokenId, UserId};
+use openseat_types::ports::{AuthCode, ContentSessionValue, ReturnPath, Signer, StateValue};
+use openseat_types::project::Visibility;
+use openseat_types::settings::SpaceSettings;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// 2026-01-01T00:00:00Z.
+pub const T0: Millis = 1_767_225_600_000;
+pub const PASSWORD: &str = "correct horse battery";
+
+pub struct ManualClock(AtomicI64);
+
+impl ManualClock {
+    pub fn advance(&self, by: Millis) {
+        self.0.fetch_add(by, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> Millis {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Default)]
+pub struct Recorder(Mutex<Vec<Event>>);
+
+impl Recorder {
+    pub fn kinds(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.kind.clone())
+            .collect()
+    }
+
+    pub fn count(&self, kind: &str) -> usize {
+        self.kinds().iter().filter(|k| *k == kind).count()
+    }
+
+    /// Everything recorded, as the text that would be stored.
+    pub fn text(&self) -> String {
+        serde_json::to_string(&*self.0.lock().unwrap()).unwrap()
+    }
+}
+
+impl EventSink for Recorder {
+    fn record(&self, event: Event) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
+pub struct Hub {
+    pub auth: Auth<SqliteStore>,
+    pub store: SqliteStore,
+    pub clock: Arc<ManualClock>,
+    pub events: Arc<Recorder>,
+    pub signer: Arc<dyn Signer>,
+    _dir: tempfile::TempDir,
+}
+
+pub fn addr(text: &str) -> IpAddr {
+    text.parse().unwrap()
+}
+
+pub fn config() -> AuthConfig {
+    let mut config = AuthConfig::new(
+        "https://hub.example.com",
+        SpaceOrigins {
+            scheme: "https".into(),
+            domain: "example-apps.com".into(),
+            port: None,
+        },
+    );
+    // The real cost would make the tests take minutes.
+    config.hash = HashParams {
+        memory_kib: 8,
+        iterations: 1,
+        lanes: 1,
+    };
+    config
+}
+
+pub async fn hub() -> Hub {
+    hub_with(config()).await
+}
+
+pub async fn hub_with(config: AuthConfig) -> Hub {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("hub.db"), T0)
+        .await
+        .unwrap();
+    let keys = Keys::load_or_create(&dir.path().join("keys")).unwrap();
+    let signer: Arc<dyn Signer> = Arc::new(keys.signer());
+    let clock = Arc::new(ManualClock(AtomicI64::new(T0)));
+    let events = Arc::new(Recorder::default());
+    let auth = Auth::new(
+        store.clone(),
+        Arc::clone(&signer),
+        events.clone(),
+        clock.clone(),
+        config,
+    )
+    .unwrap();
+    Hub {
+        auth,
+        store,
+        clock,
+        events,
+        signer,
+        _dir: dir,
+    }
+}
+
+impl Hub {
+    pub fn now(&self) -> Millis {
+        self.clock.now()
+    }
+
+    /// An account whose password is [`PASSWORD`].
+    pub async fn user(&self, name: &str, role: ServerRole) -> User {
+        let user = User {
+            id: UserId::new(),
+            created_at: self.now(),
+            updated_at: self.now(),
+            revision: 1,
+            name: name.to_owned(),
+            email: None,
+            role,
+            password_hash: self.auth.inner.hasher.hash(PASSWORD).unwrap(),
+            must_change_password: false,
+            otp_expires_at: None,
+            disabled: false,
+        };
+        self.store.insert_user(&user).await.unwrap();
+        user
+    }
+
+    pub async fn group(&self, name: &str, members: &[&User]) -> Group {
+        let group = Group {
+            id: GroupId::new(),
+            created_at: self.now(),
+            updated_at: self.now(),
+            revision: 1,
+            name: name.to_owned(),
+        };
+        self.store.insert_group(&group).await.unwrap();
+        for member in members {
+            self.store
+                .add_group_member(group.id, member.id, self.now())
+                .await
+                .unwrap();
+        }
+        group
+    }
+
+    pub async fn space(&self, name: &str, owner: &User, visibility: Visibility) -> Space {
+        let space = Space {
+            id: SpaceId::new(),
+            created_at: self.now(),
+            updated_at: self.now(),
+            revision: 1,
+            name: name.parse().unwrap(),
+            content_type: "fastapi".to_owned(),
+            kind: SpaceKind::Service,
+            title: None,
+            owner_id: owner.id,
+            visibility,
+            settings: SpaceSettings::default(),
+            active_version_id: None,
+            secrets_revision: 0,
+            node_id: "node-1".to_owned(),
+        };
+        self.store.insert_space(&space).await.unwrap();
+        space
+    }
+
+    pub async fn grant(&self, space: &Space, principal: RulePrincipal, role: SpaceRole) {
+        self.store
+            .put_access_rule(&AccessRule {
+                created_at: self.now(),
+                space_id: space.id,
+                principal,
+                role,
+            })
+            .await
+            .unwrap();
+    }
+
+    pub async fn sign_in(&self, name: &str) -> SignIn {
+        self.auth
+            .sign_in(name, PASSWORD, addr("192.0.2.1"))
+            .await
+            .unwrap()
+    }
+
+    /// The principal of a new sign-in session of the user.
+    pub async fn principal(&self, user: &User) -> Principal {
+        let signed_in = self.sign_in(&user.name).await;
+        self.auth
+            .authenticate_session(&signed_in.value, Some(addr("192.0.2.1")))
+            .await
+            .unwrap()
+    }
+
+    /// Runs the first two steps of the content-session flow and returns
+    /// the state and the code of the redirect to the space.
+    pub async fn code_for(
+        &self,
+        signed_in: &SignIn,
+        space: &Space,
+        path: &str,
+    ) -> (StateValue, AuthCode) {
+        let start = self
+            .auth
+            .begin_content_session(space.id, &ReturnPath::new(path).unwrap());
+        let outcome = self
+            .auth
+            .authorize(Some(&signed_in.value), space.id, &start.state)
+            .await
+            .unwrap();
+        let Authorized::Redirect(url) = outcome else {
+            panic!("expected a redirect, got {outcome:?}");
+        };
+        let query = url.as_str().split_once('?').unwrap().1;
+        let code = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("code="))
+            .unwrap();
+        (start.state, AuthCode::new(code))
+    }
+
+    /// Runs the whole flow.
+    pub async fn content_session(&self, signed_in: &SignIn, space: &Space) -> ContentSessionValue {
+        let (state, code) = self.code_for(signed_in, space, "/").await;
+        self.auth
+            .finish_content_session(space.id, &code, &state)
+            .await
+            .unwrap()
+            .session
+    }
+}
+
+/// A source in front of the store that fails while `down` is set, and
+/// counts what it is asked.
+pub struct Flaky {
+    pub inner: StoreSource<SqliteStore>,
+    pub down: Arc<AtomicBool>,
+    pub reads: Arc<AtomicUsize>,
+    pub token_touches: Arc<AtomicUsize>,
+}
+
+impl Flaky {
+    pub fn new(store: &SqliteStore) -> Self {
+        Self {
+            inner: StoreSource(store.clone()),
+            down: Arc::default(),
+            reads: Arc::default(),
+            token_touches: Arc::default(),
+        }
+    }
+
+    fn check(&self) -> StoreResult<()> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.down.load(Ordering::SeqCst) {
+            Err(StoreError::Unavailable("switched off by the test".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl AccessSource for Flaky {
+    async fn content_session_by_hash(&self, hash: &str) -> StoreResult<Option<ContentSession>> {
+        self.check()?;
+        self.inner.content_session_by_hash(hash).await
+    }
+    async fn session(&self, id: SessionId) -> StoreResult<Option<Session>> {
+        self.check()?;
+        self.inner.session(id).await
+    }
+    async fn touch_session(&self, id: SessionId, seen: Millis, expires: Millis) -> StoreResult<()> {
+        self.check()?;
+        self.inner.touch_session(id, seen, expires).await
+    }
+    async fn token_by_hash(&self, hash: &str) -> StoreResult<Option<Token>> {
+        self.check()?;
+        self.inner.token_by_hash(hash).await
+    }
+    async fn touch_token(&self, id: TokenId, now: Millis) -> StoreResult<()> {
+        self.token_touches.fetch_add(1, Ordering::SeqCst);
+        self.check()?;
+        self.inner.touch_token(id, now).await
+    }
+    async fn user(&self, id: UserId) -> StoreResult<Option<User>> {
+        self.check()?;
+        self.inner.user(id).await
+    }
+    async fn groups_of_user(&self, id: UserId) -> StoreResult<Vec<Group>> {
+        self.check()?;
+        self.inner.groups_of_user(id).await
+    }
+    async fn space(&self, id: SpaceId) -> StoreResult<Option<Space>> {
+        self.check()?;
+        self.inner.space(id).await
+    }
+    async fn access_rules(&self, space: SpaceId) -> StoreResult<Vec<AccessRule>> {
+        self.check()?;
+        self.inner.access_rules(space).await
+    }
+}

@@ -392,7 +392,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .await?;
         let user = self.store_new_password(user, new_password).await?;
         self.end_sessions(user.id, keep).await?;
-        let mut event = Event::new("password.changed", self.now()).actor(user.id, Some(client_addr));
+        let mut event =
+            Event::new("password.changed", self.now()).actor(user.id, Some(client_addr));
         event.detail = serde_json::json!({ "user": user.name });
         self.record(event);
         Ok(user)
@@ -455,9 +456,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 ),
             ));
         }
-        let created = self
-            .insert_user(name, email, ServerRole::Admin)
-            .await?;
+        let created = self.insert_user(name, email, ServerRole::Admin).await?;
         let mut event = Event::new("user.created", self.now());
         event.detail = serde_json::json!({
             "user": created.user.name, "role": "admin", "by": "init-admin"
@@ -533,7 +532,10 @@ mod tests {
     fn a_hash_is_argon2id_with_the_stated_cost_and_verifies_only_its_password() {
         let hasher = Hasher::new(HashParams::default());
         let hash = hasher.hash("correct horse battery").unwrap();
-        assert!(hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"), "{hash}");
+        assert!(
+            hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
+            "{hash}"
+        );
         assert!(hasher.verify("correct horse battery", &hash));
         assert!(!hasher.verify("correct horse batterz", &hash));
         assert!(!hasher.verify("", &hash));

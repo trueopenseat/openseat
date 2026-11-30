@@ -31,6 +31,8 @@ sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 starlark = "0.14"
 tempfile = "3"
+zbus = "5"
+listenfd = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 toml = "0.9"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
