@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/openseat-types", "crates/openseat-store", "xtask"]
+members = ["crates/*", "xtask"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,17 @@ publish = false
 [workspace.dependencies]
 openseat-types = { path = "crates/openseat-types" }
 openseat-store = { path = "crates/openseat-store" }
+openseat-secrets = { path = "crates/openseat-secrets" }
+openseat-telemetry = { path = "crates/openseat-telemetry" }
+openseat-content = { path = "crates/openseat-content" }
+openseat-exec = { path = "crates/openseat-exec" }
+openseat-helper = { path = "crates/openseat-helper" }
+openseat-dispatch = { path = "crates/openseat-dispatch" }
+openseat-auth = { path = "crates/openseat-auth" }
+openseat-proxy = { path = "crates/openseat-proxy" }
+openseat-deploy = { path = "crates/openseat-deploy" }
+openseat-hub = { path = "crates/openseat-hub" }
+openseat-cli = { path = "crates/openseat-cli" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

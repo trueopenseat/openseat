@@ -1,0 +1,16 @@
+[package]
+name = "openseat-dispatch"
+description = "Capacity and dispatch: instances, slots, sessions and the scaler."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+openseat-types.workspace = true
+openseat-exec.workspace = true
+
+[lints]
+workspace = true

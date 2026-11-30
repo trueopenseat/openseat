@@ -1,0 +1,15 @@
+[package]
+name = "openseat-secrets"
+description = "Key files, sealing of secret values, and signing."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+openseat-types.workspace = true
+
+[lints]
+workspace = true

@@ -559,6 +559,94 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "openseat-auth"
+version = "0.1.0"
+dependencies = [
+ "openseat-secrets",
+ "openseat-store",
+ "openseat-types",
+]
+
+[[package]]
+name = "openseat-cli"
+version = "0.1.0"
+dependencies = [
+ "openseat-types",
+]
+
+[[package]]
+name = "openseat-content"
+version = "0.1.0"
+dependencies = [
+ "openseat-types",
+]
+
+[[package]]
+name = "openseat-deploy"
+version = "0.1.0"
+dependencies = [
+ "openseat-content",
+ "openseat-dispatch",
+ "openseat-exec",
+ "openseat-secrets",
+ "openseat-store",
+ "openseat-types",
+]
+
+[[package]]
+name = "openseat-dispatch"
+version = "0.1.0"
+dependencies = [
+ "openseat-exec",
+ "openseat-types",
+]
+
+[[package]]
+name = "openseat-exec"
+version = "0.1.0"
+dependencies = [
+ "openseat-types",
+]
+
+[[package]]
+name = "openseat-helper"
+version = "0.1.0"
+dependencies = [
+ "openseat-types",
+]
+
+[[package]]
+name = "openseat-hub"
+version = "0.1.0"
+dependencies = [
+ "openseat-auth",
+ "openseat-content",
+ "openseat-deploy",
+ "openseat-dispatch",
+ "openseat-exec",
+ "openseat-proxy",
+ "openseat-secrets",
+ "openseat-store",
+ "openseat-telemetry",
+ "openseat-types",
+]
+
+[[package]]
+name = "openseat-proxy"
+version = "0.1.0"
+dependencies = [
+ "openseat-dispatch",
+ "openseat-types",
+]
+
+[[package]]
+name = "openseat-secrets"
+version = "0.1.0"
+dependencies = [
+ "openseat-types",
+]
+
+[[package]]
 name = "openseat-store"
 version = "0.1.0"
 dependencies = [
@@ -568,6 +656,10 @@ dependencies = [
  "tempfile",
  "tokio",
 ]
+
+[[package]]
+name = "openseat-telemetry"
+version = "0.1.0"
 
 [[package]]
 name = "openseat-types"

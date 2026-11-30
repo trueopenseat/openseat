@@ -1,0 +1,15 @@
+[package]
+name = "openseat-exec"
+description = "The execution backend interface, its implementations and environment builds."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+openseat-types.workspace = true
+
+[lints]
+workspace = true
