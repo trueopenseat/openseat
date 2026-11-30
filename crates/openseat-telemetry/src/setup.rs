@@ -572,8 +572,11 @@ mod tests {
         assert!(telemetry.shutdown(Duration::from_millis(10)));
     }
 
+    /// Path and body of each request.
+    type Requests = Mutex<Vec<(String, Vec<u8>)>>;
+
     /// A collector that takes everything and remembers path and body.
-    fn collector() -> (String, Arc<Mutex<Vec<(String, Vec<u8>)>>>) {
+    fn collector() -> (String, Arc<Requests>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -587,7 +590,7 @@ mod tests {
         (endpoint, seen)
     }
 
-    fn serve(mut stream: TcpStream, store: &Mutex<Vec<(String, Vec<u8>)>>) {
+    fn serve(mut stream: TcpStream, store: &Requests) {
         let mut buffer = Vec::new();
         let mut chunk = [0u8; 8192];
         loop {
@@ -710,6 +713,27 @@ mod tests {
         // The SDK discards spans made after the end by itself; log records
         // still reach the closed queue, which counts them.
         assert_eq!(telemetry.dropped().get(Signal::Logs), 10);
+    }
+
+    #[test]
+    fn set_up_recording_and_shutdown_work_inside_an_async_runtime() {
+        // The Hub calls all of this from its runtime, where a blocking
+        // HTTP client must be neither created nor dropped.
+        let (endpoint, seen) = collector();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (telemetry, subscriber) = build_with(&config(Some(endpoint)), quick()).unwrap();
+            tracing::subscriber::with_default(subscriber, || record(&telemetry, 50));
+            assert!(telemetry.shutdown(Duration::from_secs(10)));
+            assert_eq!(telemetry.dropped().total(), 0);
+            drop(telemetry);
+        });
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().any(|(path, _)| path == "/v1/traces"));
+        assert!(seen.iter().any(|(path, _)| path == "/v1/metrics"));
     }
 
     #[test]

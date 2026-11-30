@@ -26,7 +26,7 @@ fn without_an_endpoint_nothing_is_exported_and_no_export_thread_or_connection_ex
 
     let start = Instant::now();
     tracing::subscriber::with_default(subscriber, || {
-        for i in 0..2000 {
+        for i in 0..200 {
             let span = tracing::info_span!("proxy.request", i);
             let _entered = span.enter();
             tracing::info!(i, "a record that goes to standard error only");

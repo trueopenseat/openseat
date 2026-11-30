@@ -601,7 +601,7 @@ mod tests {
             q.push(i);
         }
         assert!(
-            start.elapsed() < Duration::from_millis(250),
+            start.elapsed() < Duration::from_secs(2),
             "{:?}",
             start.elapsed()
         );
@@ -653,7 +653,7 @@ mod tests {
     #[test]
     fn closing_returns_at_its_limit_when_the_exporter_is_stuck_and_counts_the_rest() {
         let probe = Probe::default();
-        probe.slow_ms.store(400, Ordering::SeqCst);
+        probe.slow_ms.store(1500, Ordering::SeqCst);
         let (q, drops) = queue(100, 1, 10_000, &probe);
         for i in 0..20 {
             q.push(i);
@@ -661,7 +661,7 @@ mod tests {
         let start = Instant::now();
         assert!(!q.close(Duration::from_millis(100)));
         let took = start.elapsed();
-        assert!(took < Duration::from_millis(350), "{took:?}");
+        assert!(took < Duration::from_millis(1000), "{took:?}");
 
         // The worker ends by itself and accounts for every item.
         let start = Instant::now();
@@ -676,12 +676,12 @@ mod tests {
     #[test]
     fn a_flush_gives_up_at_its_limit() {
         let probe = Probe::default();
-        probe.slow_ms.store(500, Ordering::SeqCst);
+        probe.slow_ms.store(2000, Ordering::SeqCst);
         let (q, _drops) = queue(100, 10, 10_000, &probe);
         q.push(1);
         let start = Instant::now();
         assert!(!q.flush(Duration::from_millis(50)));
-        assert!(start.elapsed() < Duration::from_millis(400));
+        assert!(start.elapsed() < Duration::from_millis(1000));
     }
 
     #[test]

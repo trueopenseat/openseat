@@ -1,0 +1,333 @@
+//! Life-cycle cases: starting, readiness, connecting, output, stopping,
+//! exit, listing and adoption.
+
+use super::{Harness, http_get, ready_check, wait_ready};
+use crate::backend::{Backend, ExitReason, InstanceRef, Status};
+use openseat_types::error::ErrorCode;
+use openseat_types::id::InstanceId;
+use std::time::{Duration, Instant};
+
+const READY: Duration = Duration::from_secs(20);
+
+/// Runs every case that needs one backend object. `adopts_after_restart`
+/// needs a way to make a second one and is called separately.
+pub async fn run_all<B: Backend>(backend: &B, harness: &Harness) {
+    starts_and_serves(backend, harness).await;
+    gives_only_the_specs_environment(backend, harness).await;
+    writes_output_to_its_log(backend, harness).await;
+    stops_within_the_grace_period(backend, harness).await;
+    kills_after_the_grace_period(backend, harness).await;
+    reports_an_exit_at_start(backend, harness).await;
+    refuses_a_command_that_cannot_run(backend, harness).await;
+    lists_instances_with_their_metadata(backend, harness).await;
+    fails_for_an_instance_it_does_not_hold(backend).await;
+}
+
+async fn wait_status<B: Backend>(
+    backend: &B,
+    instance: &InstanceRef,
+    limit: Duration,
+    want: impl Fn(&Status) -> bool,
+) -> Status {
+    let deadline = Instant::now() + limit;
+    loop {
+        let status = backend.status(instance).await.expect("status");
+        if want(&status) {
+            return status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "instance {instance} stayed {status:?} for {limit:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// An instance starts, is `starting` or `running` at once, passes its
+/// readiness check, is `running`, and answers a request made through
+/// `connect`.
+pub async fn starts_and_serves<B: Backend>(backend: &B, harness: &Harness) {
+    let spec = harness.spec(&["--delay", "0.3"]);
+    let id = spec.instance_id.clone();
+    let instance = backend.start(spec).await.expect("start");
+    assert_eq!(instance.instance_id, id);
+    let early = backend.status(&instance).await.expect("status");
+    assert!(!early.is_exited(), "a new instance is {early:?}");
+    // Not ready before it listens.
+    let first = backend.probe(&instance, &ready_check()).await;
+    if first.passed() {
+        assert_eq!(backend.status(&instance).await.unwrap(), Status::Running);
+    }
+    wait_ready(backend, &instance, READY).await;
+    assert_eq!(backend.status(&instance).await.unwrap(), Status::Running);
+
+    let (status, body) = http_get(backend, &instance, "/").await.expect("a response");
+    assert_eq!(status, 200);
+    assert_eq!(body, "hello from the test server");
+    // A second connection is a new one.
+    let (status, _) = http_get(backend, &instance, "/nothing").await.expect("a response");
+    assert_eq!(status, 404);
+    // The working directory is the one the spec names.
+    let (_, cwd) = http_get(backend, &instance, "/cwd").await.expect("a response");
+    assert_eq!(cwd, harness.bundle().to_string_lossy());
+
+    backend.stop(&instance, Duration::from_secs(5)).await.expect("stop");
+}
+
+/// An instance has the variables of its spec and nothing of the Hub's own
+/// environment.
+pub async fn gives_only_the_specs_environment<B: Backend>(backend: &B, harness: &Harness) {
+    let mut spec = harness.spec(&[]);
+    spec.env.insert("SECOND".to_owned(), "two words".to_owned());
+    let instance = backend.start(spec).await.expect("start");
+    wait_ready(backend, &instance, READY).await;
+    let (_, body) = http_get(backend, &instance, "/env").await.expect("a response");
+    let env: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(&body).expect("the environment as JSON");
+    assert_eq!(env.get("CONFORMANCE_MARK").map(String::as_str), Some("from the spec"));
+    assert_eq!(env.get("SECOND").map(String::as_str), Some("two words"));
+    // Everything the Hub's own process has, by name, must be absent unless
+    // the spec set it. A backend may add variables of its own making.
+    for (name, _) in std::env::vars() {
+        if name != "CONFORMANCE_MARK" && name != "SECOND" {
+            assert!(
+                !env.contains_key(&name) || is_harmless(&name),
+                "the instance inherited `{name}` from the Hub"
+            );
+        }
+    }
+    backend.stop(&instance, Duration::from_secs(5)).await.expect("stop");
+}
+
+/// Variables a sandbox may set itself, with values of its own.
+fn is_harmless(name: &str) -> bool {
+    matches!(name, "LC_CTYPE" | "PWD" | "SHLVL" | "_" | "INVOCATION_ID" | "SYSTEMD_EXEC_PID")
+}
+
+/// Standard output and standard error reach the log, which can be read
+/// from an offset, followed, and read after the instance has ended.
+pub async fn writes_output_to_its_log<B: Backend>(backend: &B, harness: &Harness) {
+    let instance = backend.start(harness.spec(&[])).await.expect("start");
+    wait_ready(backend, &instance, READY).await;
+    let mut follow = backend.logs(&instance, 0, true).await.expect("logs");
+    let first = tokio::time::timeout(Duration::from_secs(10), follow.next())
+        .await
+        .expect("a line within 10 seconds")
+        .expect("the log has a line");
+    assert_eq!(first.text, "listening");
+
+    let (status, _) = http_get(backend, &instance, "/stderr").await.expect("a response");
+    assert_eq!(status, 200);
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !seen.iter().any(|l: &String| l == "a line on standard error") {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let line = tokio::time::timeout(left, follow.next())
+            .await
+            .unwrap_or_else(|_| panic!("standard error did not reach the log; saw {seen:?}"))
+            .expect("a following stream does not end");
+        seen.push(line.text);
+    }
+    drop(follow);
+
+    // From an offset: nothing before it is repeated.
+    let rest = backend
+        .logs(&instance, first.next_offset, false)
+        .await
+        .expect("logs")
+        .collect()
+        .await;
+    assert!(!rest.is_empty());
+    assert!(rest.iter().all(|l| l.text != "listening"), "{rest:?}");
+
+    backend.stop(&instance, Duration::from_secs(5)).await.expect("stop");
+    let after = backend.logs(&instance, 0, false).await.expect("logs after stop");
+    let lines = after.collect().await;
+    assert!(
+        lines.iter().any(|l| l.text == "stopping on SIGTERM"),
+        "the log is kept and shows the stop: {lines:?}"
+    );
+}
+
+/// An instance that honours the stop request is gone well within the grace
+/// period, and afterwards the backend no longer holds it.
+pub async fn stops_within_the_grace_period<B: Backend>(backend: &B, harness: &Harness) {
+    let instance = backend.start(harness.spec(&[])).await.expect("start");
+    wait_ready(backend, &instance, READY).await;
+    let started = Instant::now();
+    backend.stop(&instance, Duration::from_secs(20)).await.expect("stop");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "stop waited {:?} for an instance that ends on request",
+        started.elapsed()
+    );
+    assert_gone(backend, &instance).await;
+    // Stopping again succeeds.
+    backend.stop(&instance, Duration::ZERO).await.expect("a second stop");
+}
+
+/// An instance that ignores the stop request is ended by force once the
+/// grace period has passed, and not before.
+pub async fn kills_after_the_grace_period<B: Backend>(backend: &B, harness: &Harness) {
+    let instance = backend
+        .start(harness.spec(&["--ignore-term"]))
+        .await
+        .expect("start");
+    wait_ready(backend, &instance, READY).await;
+    let grace = Duration::from_millis(800);
+    let started = Instant::now();
+    backend.stop(&instance, grace).await.expect("stop");
+    let took = started.elapsed();
+    assert!(took >= grace, "it was ended after {took:?}, before the grace period");
+    assert!(took < grace + Duration::from_secs(10), "it took {took:?}");
+    assert_gone(backend, &instance).await;
+    let lines = backend
+        .logs(&instance, 0, false)
+        .await
+        .expect("logs")
+        .collect()
+        .await;
+    assert!(
+        lines.iter().any(|l| l.text == "ignoring SIGTERM"),
+        "the request came before the force: {lines:?}"
+    );
+}
+
+async fn assert_gone<B: Backend>(backend: &B, instance: &InstanceRef) {
+    let listed = backend.list().await.expect("list");
+    assert!(
+        listed.iter().all(|l| l.instance != *instance),
+        "a stopped instance is still listed"
+    );
+    assert!(backend.connect(instance).await.is_err());
+    assert!(!backend.probe(instance, &ready_check()).await.passed());
+}
+
+/// A workload that ends by itself is `exited` with its code, never
+/// becomes ready, and stays listed until it is stopped.
+pub async fn reports_an_exit_at_start<B: Backend>(backend: &B, harness: &Harness) {
+    let instance = backend
+        .start(harness.spec(&["--exit", "7"]))
+        .await
+        .expect("start succeeds; the exit is seen afterwards");
+    let status = wait_status(backend, &instance, READY, Status::is_exited).await;
+    assert_eq!(
+        status,
+        Status::Exited {
+            code: Some(7),
+            reason: ExitReason::Exited
+        }
+    );
+    assert!(!backend.probe(&instance, &ready_check()).await.passed());
+    let listed = backend.list().await.expect("list");
+    let entry = listed
+        .iter()
+        .find(|l| l.instance == instance)
+        .expect("an exited instance is listed until stopped");
+    assert!(entry.status.is_exited());
+    let lines = backend.logs(&instance, 0, false).await.expect("logs").collect().await;
+    assert!(lines.iter().any(|l| l.text == "exiting at start as asked"), "{lines:?}");
+    backend.stop(&instance, Duration::from_secs(1)).await.expect("stop");
+    assert_gone(backend, &instance).await;
+}
+
+/// A command that does not exist either fails `start` with
+/// `instance.exited_at_start`, or starts and is then `exited`. Either way
+/// nothing is left behind after `stop`.
+pub async fn refuses_a_command_that_cannot_run<B: Backend>(backend: &B, harness: &Harness) {
+    let mut spec = harness.spec(&[]);
+    spec.command[0] = "/nonexistent/interpreter".to_owned();
+    let instance = InstanceRef::new(spec.instance_id.clone());
+    match backend.start(spec).await {
+        Err(e) => assert_eq!(e.code, ErrorCode::InstanceExitedAtStart, "{e}"),
+        Ok(started) => {
+            wait_status(backend, &started, READY, Status::is_exited).await;
+            backend.stop(&started, Duration::from_secs(1)).await.expect("stop");
+        }
+    }
+    assert_gone(backend, &instance).await;
+
+    let mut empty = harness.spec(&[]);
+    empty.command.clear();
+    let err = backend.start(empty).await.expect_err("an empty command");
+    assert_eq!(err.code, ErrorCode::InstanceExitedAtStart);
+}
+
+/// `list` returns every instance with the metadata of its spec.
+pub async fn lists_instances_with_their_metadata<B: Backend>(backend: &B, harness: &Harness) {
+    let before = backend.list().await.expect("list").len();
+    let a = harness.spec(&[]);
+    let b = harness.spec(&[]);
+    let (meta_a, meta_b) = (a.metadata.clone(), b.metadata.clone());
+    let ref_a = backend.start(a).await.expect("start");
+    let ref_b = backend.start(b).await.expect("start");
+    wait_ready(backend, &ref_a, READY).await;
+    wait_ready(backend, &ref_b, READY).await;
+    let listed = backend.list().await.expect("list");
+    assert_eq!(listed.len(), before + 2);
+    for (instance, metadata) in [(&ref_a, &meta_a), (&ref_b, &meta_b)] {
+        let entry = listed
+            .iter()
+            .find(|l| l.instance == *instance)
+            .expect("a running instance is listed");
+        assert_eq!(entry.metadata.as_ref(), Some(metadata));
+        assert_eq!(entry.status, Status::Running);
+    }
+    // A second start of the same id is refused and harms nothing.
+    let mut again = harness.spec(&[]);
+    again.instance_id = ref_a.instance_id.clone();
+    again.metadata.instance_id = ref_a.instance_id.clone();
+    assert!(backend.start(again).await.is_err(), "an id is used once");
+    let (status, _) = http_get(backend, &ref_a, "/").await.expect("the first still serves");
+    assert_eq!(status, 200);
+
+    backend.stop(&ref_a, Duration::from_secs(5)).await.expect("stop");
+    backend.stop(&ref_b, Duration::from_secs(5)).await.expect("stop");
+    assert_eq!(backend.list().await.expect("list").len(), before);
+}
+
+/// Calls for an instance the backend does not hold fail with
+/// `instance.lost`; stopping it succeeds.
+pub async fn fails_for_an_instance_it_does_not_hold<B: Backend>(backend: &B) {
+    let nobody = InstanceRef::new(InstanceId::new());
+    let err = backend.status(&nobody).await.expect_err("status");
+    assert_eq!(err.code, ErrorCode::InstanceLost);
+    let err = backend.connect(&nobody).await.expect_err("connect");
+    assert_eq!(err.code, ErrorCode::InstanceLost);
+    assert!(backend.logs(&nobody, 0, false).await.is_err());
+    assert!(!backend.probe(&nobody, &ready_check()).await.passed());
+    backend.stop(&nobody, Duration::ZERO).await.expect("stopping nothing succeeds");
+}
+
+/// An instance started by one backend object is found, with its metadata,
+/// by a second one made the same way, as after a Hub restart: it is
+/// listed as running, still serves, and can be stopped by the second.
+pub async fn adopts_after_restart<B: Backend>(make: impl Fn() -> B, harness: &Harness) {
+    let first = make();
+    let spec = harness.spec(&[]);
+    let metadata = spec.metadata.clone();
+    let instance = first.start(spec).await.expect("start");
+    wait_ready(&first, &instance, READY).await;
+    // One that ends while nobody holds it.
+    let dying = first.start(harness.spec(&["--exit", "3"])).await.expect("start");
+    drop(first);
+
+    let second = make();
+    let listed = second.list().await.expect("list");
+    let entry = listed
+        .iter()
+        .find(|l| l.instance == instance)
+        .expect("the instance of the earlier backend is listed");
+    assert_eq!(entry.metadata.as_ref(), Some(&metadata));
+    assert_eq!(entry.status, Status::Running);
+    assert!(second.probe(&instance, &ready_check()).await.passed());
+    let (status, _) = http_get(&second, &instance, "/").await.expect("it still serves");
+    assert_eq!(status, 200);
+
+    let gone = wait_status(&second, &dying, READY, Status::is_exited).await;
+    assert!(gone.is_exited());
+    second.stop(&dying, Duration::from_secs(1)).await.expect("stop");
+
+    second.stop(&instance, Duration::from_secs(5)).await.expect("stop");
+    assert_gone(&second, &instance).await;
+}

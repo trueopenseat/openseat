@@ -1622,6 +1622,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "tempfile",
+ "tokio",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
