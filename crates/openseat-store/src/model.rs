@@ -1,8 +1,17 @@
 //! Row types, shared by every implementation.
 
-use openseat_types::id::{SpaceId, SpaceName, UserId, VersionId};
+use openseat_types::id::{
+    BundleId, ChangeId, DeploymentId, EnvironmentId, GroupId, InvalidId, SessionId, SpaceId,
+    SpaceName, TokenId, UserId, VersionId,
+};
+use openseat_types::plan::Plan;
 use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
+use openseat_types::{ErrorCode, Fault};
+use std::fmt;
+use std::net::IpAddr;
+use std::str::FromStr;
+use uuid::Uuid;
 
 /// Milliseconds since the Unix epoch, UTC. The Hub writes every timestamp;
 /// the database never does.
@@ -85,4 +94,344 @@ pub struct Lease {
     /// can be recognised.
     pub fencing: i64,
     pub expires_at: Millis,
+}
+
+/// Ids of rows that only the store names. They have the form of the ids of
+/// `openseat_types::id`: UUIDv7 values in their canonical text.
+macro_rules! row_id {
+    ($( $(#[$doc:meta])* $name:ident; )*) => { $(
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(Uuid);
+
+        impl $name {
+            /// A new id. Ids sort by creation time.
+            pub fn new() -> Self {
+                Self(Uuid::now_v7())
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.as_hyphenated().fmt(f)
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = InvalidId;
+            fn from_str(s: &str) -> Result<Self, InvalidId> {
+                // Only the canonical form, so that one id has one text.
+                match Uuid::try_parse(s) {
+                    Ok(u) if s.len() == 36 && !s.bytes().any(|b| b.is_ascii_uppercase()) => {
+                        Ok(Self(u))
+                    }
+                    _ => Err(InvalidId(format!(
+                        "`{s}` is not a valid {}", stringify!($name)
+                    ))),
+                }
+            }
+        }
+    )* };
+}
+
+row_id! {
+    IdentityId;
+    ContentSessionId;
+    AuthCodeId;
+}
+
+text_enum! {
+    /// What a principal may do in a space.
+    SpaceRole { Owner => "owner", Collaborator => "collaborator", Viewer => "viewer" }
+}
+
+text_enum! {
+    /// The state of a deployment.
+    DeploymentState {
+        Queued => "queued",
+        Planning => "planning",
+        Restoring => "restoring",
+        Starting => "starting",
+        Activating => "activating",
+        Succeeded => "succeeded",
+        Failed => "failed",
+        Cancelled => "cancelled",
+    }
+}
+
+impl DeploymentState {
+    /// Whether the deployment is over. A deployment that is not over holds
+    /// its space's deploy lock.
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            DeploymentState::Succeeded | DeploymentState::Failed | DeploymentState::Cancelled
+        )
+    }
+}
+
+text_enum! {
+    /// What a change does to a space.
+    ChangeKind {
+        Settings => "settings",
+        Secrets => "secrets",
+        Rollback => "rollback",
+        Restart => "restart",
+    }
+}
+
+text_enum! {
+    /// The state of a change.
+    ChangeState {
+        Pending => "pending",
+        Applying => "applying",
+        Succeeded => "succeeded",
+        Failed => "failed",
+    }
+}
+
+impl ChangeState {
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, ChangeState::Succeeded | ChangeState::Failed)
+    }
+}
+
+text_enum! {
+    /// The tool that restores an environment.
+    EnvironmentKind { PythonUv => "python_uv", RRenv => "r_renv" }
+}
+
+text_enum! {
+    /// The state of an environment.
+    EnvironmentState {
+        Building => "building",
+        Ready => "ready",
+        Failed => "failed",
+        Deleting => "deleting",
+    }
+}
+
+/// A group of accounts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group {
+    pub id: GroupId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub name: String,
+}
+
+/// A sign-in identity of an account at an external provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub id: IdentityId,
+    pub created_at: Millis,
+    pub user_id: UserId,
+    pub provider: String,
+    pub subject: String,
+}
+
+/// An API token. Only the hash of its value is stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Token {
+    pub id: TokenId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub user_id: UserId,
+    pub hash: String,
+    pub scopes: Vec<String>,
+    pub expires_at: Millis,
+    pub last_used_at: Option<Millis>,
+    pub label: String,
+}
+
+/// The count of failed sign-ins for one account name from one address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginAttempt {
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    /// 0 in a row that is not stored yet.
+    pub revision: i64,
+    /// The name as it was typed; it need not be the name of an account.
+    pub user_name: String,
+    pub client_addr: IpAddr,
+    pub failures: i64,
+    pub next_allowed_at: Millis,
+}
+
+/// A sign-in session on the Hub host. Only the hash of its value is stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Session {
+    pub id: SessionId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub user_id: UserId,
+    pub value_hash: String,
+    /// When the session ends if it is not used: the earlier of the end of
+    /// its inactivity period and of its longest life.
+    pub expires_at: Millis,
+    pub last_seen_at: Millis,
+}
+
+/// A session on one space's host, made from a sign-in session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentSession {
+    pub id: ContentSessionId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub session_id: SessionId,
+    pub space_id: SpaceId,
+    pub value_hash: String,
+    pub expires_at: Millis,
+}
+
+/// The single-use code of a content-session flow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthCode {
+    pub id: AuthCodeId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub code_hash: String,
+    pub state_hash: String,
+    pub session_id: SessionId,
+    pub space_id: SpaceId,
+    pub expires_at: Millis,
+    pub used_at: Option<Millis>,
+}
+
+/// Who an access rule names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Principal {
+    User(UserId),
+    Group(GroupId),
+}
+
+/// The role of one principal in one space. A space has at most one rule for
+/// a principal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccessRule {
+    pub created_at: Millis,
+    pub space_id: SpaceId,
+    pub principal: Principal,
+    pub role: SpaceRole,
+}
+
+/// An encrypted environment variable of a space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Secret {
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub space_id: SpaceId,
+    pub name: String,
+    /// The key the value is encrypted with.
+    pub key_id: String,
+    pub ciphertext: Vec<u8>,
+}
+
+/// One change to a space's secrets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecretChange {
+    Set {
+        name: String,
+        key_id: String,
+        ciphertext: Vec<u8>,
+    },
+    Delete {
+        name: String,
+    },
+}
+
+/// An uploaded set of files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bundle {
+    pub id: BundleId,
+    pub created_at: Millis,
+    pub space_id: SpaceId,
+    pub content_hash: String,
+    /// Bytes.
+    pub size: i64,
+    pub file_count: i64,
+}
+
+/// A deployment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Deployment {
+    pub id: DeploymentId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub space_id: SpaceId,
+    pub bundle_id: BundleId,
+    pub user_id: UserId,
+    pub state: DeploymentState,
+    pub error_code: Option<ErrorCode>,
+    pub fault: Option<Fault>,
+    /// The version a successful deployment produced.
+    pub version_id: Option<VersionId>,
+    pub finished_at: Option<Millis>,
+    /// The node that carries the deployment out.
+    pub node_id: String,
+}
+
+/// A change to a space that replaces its instances without a new bundle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub id: ChangeId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub space_id: SpaceId,
+    pub user_id: UserId,
+    pub kind: ChangeKind,
+    pub state: ChangeState,
+    pub error_code: Option<ErrorCode>,
+    pub finished_at: Option<Millis>,
+}
+
+/// A version: a bundle with its stored plan, environment and settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Version {
+    pub id: VersionId,
+    pub created_at: Millis,
+    pub space_id: SpaceId,
+    pub bundle_id: BundleId,
+    /// The store sets it at insert: one more than the space's highest.
+    pub number: i64,
+    pub plan: Plan,
+    pub plan_version: u32,
+    /// The version of the content-type definition that made the plan.
+    pub definition_version: String,
+    pub environment_id: Option<EnvironmentId>,
+    pub interpreter_version: Option<String>,
+    pub interpreter_path: Option<String>,
+    /// The space settings the version was activated with.
+    pub settings: SpaceSettings,
+}
+
+/// A restored environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Environment {
+    pub id: EnvironmentId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub key: String,
+    pub kind: EnvironmentKind,
+    /// The only space that may use the environment. `None`: it is shared.
+    pub private_space_id: Option<SpaceId>,
+    pub state: EnvironmentState,
+    /// Bytes on disk, once known.
+    pub size: Option<i64>,
+    pub last_used_at: Millis,
 }

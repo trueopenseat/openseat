@@ -1,0 +1,517 @@
+//! `bundles`, `deployments`, `changes` and `versions`.
+
+use super::{
+    SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, json, map_error, parsed, parsed_opt,
+    repeated_insert, unmatched, word,
+};
+use crate::model::{
+    Bundle, Change, ChangeKind, ChangeState, Deployment, DeploymentState, Millis, Version,
+};
+use crate::repo::{DeploymentRepo, StoreError, StoreResult};
+use openseat_types::Fault;
+use openseat_types::id::{BundleId, ChangeId, DeploymentId, SpaceId, VersionId};
+use sqlx::sqlite::SqliteRow;
+
+/// The condition on `deployments` that selects those that are over. It
+/// lists the states for which [`DeploymentState::is_terminal`] holds.
+const DEPLOYMENT_OVER: &str = "state IN ('succeeded', 'failed', 'cancelled')";
+
+/// The same for `changes` and [`ChangeState::is_terminal`].
+const CHANGE_OVER: &str = "state IN ('succeeded', 'failed')";
+
+fn fault_text(fault: Fault) -> &'static str {
+    match fault {
+        Fault::Caller => "caller",
+        Fault::Bundle => "bundle",
+        Fault::Operator => "operator",
+        Fault::Hub => "hub",
+    }
+}
+
+fn fault_from(row: &SqliteRow) -> StoreResult<Option<Fault>> {
+    let text: Option<String> = get(row, "fault")?;
+    text.map(|text| match text.as_str() {
+        "caller" => Ok(Fault::Caller),
+        "bundle" => Ok(Fault::Bundle),
+        "operator" => Ok(Fault::Operator),
+        "hub" => Ok(Fault::Hub),
+        _ => Err(corrupt("fault", &text)),
+    })
+    .transpose()
+}
+
+fn bundle_from(row: &SqliteRow) -> StoreResult<Bundle> {
+    Ok(Bundle {
+        id: parsed(row, "id")?,
+        created_at: get(row, "created_at")?,
+        space_id: parsed(row, "space_id")?,
+        content_hash: get(row, "content_hash")?,
+        size: get(row, "size")?,
+        file_count: get(row, "file_count")?,
+    })
+}
+
+fn deployment_from(row: &SqliteRow) -> StoreResult<Deployment> {
+    Ok(Deployment {
+        id: parsed(row, "id")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+        revision: get(row, "revision")?,
+        space_id: parsed(row, "space_id")?,
+        bundle_id: parsed(row, "bundle_id")?,
+        user_id: parsed(row, "user_id")?,
+        state: word(row, "state", DeploymentState::parse)?,
+        error_code: parsed_opt(row, "error_code")?,
+        fault: fault_from(row)?,
+        version_id: parsed_opt(row, "version_id")?,
+        finished_at: get(row, "finished_at")?,
+        node_id: get(row, "node_id")?,
+    })
+}
+
+fn change_from(row: &SqliteRow) -> StoreResult<Change> {
+    Ok(Change {
+        id: parsed(row, "id")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+        revision: get(row, "revision")?,
+        space_id: parsed(row, "space_id")?,
+        user_id: parsed(row, "user_id")?,
+        kind: word(row, "kind", ChangeKind::parse)?,
+        state: word(row, "state", ChangeState::parse)?,
+        error_code: parsed_opt(row, "error_code")?,
+        finished_at: get(row, "finished_at")?,
+    })
+}
+
+fn version_from(row: &SqliteRow) -> StoreResult<Version> {
+    Ok(Version {
+        id: parsed(row, "id")?,
+        created_at: get(row, "created_at")?,
+        space_id: parsed(row, "space_id")?,
+        bundle_id: parsed(row, "bundle_id")?,
+        number: get(row, "number")?,
+        plan: json(row, "plan")?,
+        plan_version: get(row, "plan_version")?,
+        definition_version: get(row, "definition_version")?,
+        environment_id: parsed_opt(row, "environment_id")?,
+        interpreter_version: get(row, "interpreter_version")?,
+        interpreter_path: get(row, "interpreter_path")?,
+        settings: json(row, "settings")?,
+    })
+}
+
+impl SqliteStore {
+    async fn bundle_on(
+        &self,
+        pool: &sqlx::SqlitePool,
+        id: BundleId,
+    ) -> StoreResult<Option<Bundle>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM bundles WHERE id = ?").bind(id.to_string()),
+            pool,
+            bundle_from,
+        )
+        .await
+    }
+
+    async fn deployment_on(
+        &self,
+        pool: &sqlx::SqlitePool,
+        id: DeploymentId,
+    ) -> StoreResult<Option<Deployment>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM deployments WHERE id = ?").bind(id.to_string()),
+            pool,
+            deployment_from,
+        )
+        .await
+    }
+
+    async fn change_on(
+        &self,
+        pool: &sqlx::SqlitePool,
+        id: ChangeId,
+    ) -> StoreResult<Option<Change>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM changes WHERE id = ?").bind(id.to_string()),
+            pool,
+            change_from,
+        )
+        .await
+    }
+
+    async fn version_on(
+        &self,
+        pool: &sqlx::SqlitePool,
+        id: VersionId,
+    ) -> StoreResult<Option<Version>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM versions WHERE id = ?").bind(id.to_string()),
+            pool,
+            version_from,
+        )
+        .await
+    }
+}
+
+impl DeploymentRepo for SqliteStore {
+    async fn insert_bundle(&self, bundle: &Bundle) -> StoreResult<()> {
+        let changed = execute(
+            sqlx::query(
+                "INSERT INTO bundles (id, created_at, space_id, content_hash, size, file_count)
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(bundle.id.to_string())
+            .bind(bundle.created_at)
+            .bind(bundle.space_id.to_string())
+            .bind(&bundle.content_hash)
+            .bind(bundle.size)
+            .bind(bundle.file_count),
+            &self.writer,
+        )
+        .await?;
+        if changed == 0 {
+            return repeated_insert(self.bundle_on(&self.writer, bundle.id).await?, bundle);
+        }
+        Ok(())
+    }
+
+    async fn bundle(&self, id: BundleId) -> StoreResult<Option<Bundle>> {
+        self.bundle_on(&self.readers, id).await
+    }
+
+    async fn bundle_by_hash(
+        &self,
+        space: SpaceId,
+        content_hash: &str,
+    ) -> StoreResult<Option<Bundle>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM bundles WHERE space_id = ? AND content_hash = ?")
+                .bind(space.to_string())
+                .bind(content_hash),
+            &self.readers,
+            bundle_from,
+        )
+        .await
+    }
+
+    async fn list_bundles(&self, space: SpaceId) -> StoreResult<Vec<Bundle>> {
+        fetch_list(
+            sqlx::query("SELECT * FROM bundles WHERE space_id = ? ORDER BY id DESC")
+                .bind(space.to_string()),
+            &self.readers,
+            bundle_from,
+        )
+        .await
+    }
+
+    async fn delete_bundle(&self, id: BundleId) -> StoreResult<()> {
+        execute(
+            sqlx::query("DELETE FROM bundles WHERE id = ?").bind(id.to_string()),
+            &self.writer,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn lock_space(&self, deployment: &Deployment) -> StoreResult<()> {
+        // One statement decides who gets the lock: it stores the deployment
+        // only while the space has none that is not over. The database runs
+        // one write at a time, so of two callers the second sees the row of
+        // the first.
+        let sql = format!(
+            "INSERT INTO deployments (id, created_at, updated_at, revision, space_id, bundle_id,
+                user_id, state, error_code, fault, version_id, finished_at, node_id)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
+             WHERE NOT EXISTS
+                (SELECT 1 FROM deployments WHERE space_id = ?5 AND NOT {DEPLOYMENT_OVER})
+             ON CONFLICT (id) DO NOTHING"
+        );
+        let changed = execute(
+            sqlx::query(&sql)
+                .bind(deployment.id.to_string())
+                .bind(deployment.created_at)
+                .bind(deployment.updated_at)
+                .bind(deployment.revision)
+                .bind(deployment.space_id.to_string())
+                .bind(deployment.bundle_id.to_string())
+                .bind(deployment.user_id.to_string())
+                .bind(deployment.state.as_str())
+                .bind(deployment.error_code.map(|c| c.as_str()))
+                .bind(deployment.fault.map(fault_text))
+                .bind(deployment.version_id.map(|v| v.to_string()))
+                .bind(deployment.finished_at)
+                .bind(&deployment.node_id),
+            &self.writer,
+        )
+        .await?;
+        if changed == 0 {
+            // Either this deployment is stored already, which makes this a
+            // repeat, or another one holds the lock.
+            return match self.deployment_on(&self.writer, deployment.id).await? {
+                None => Err(StoreError::InProgress),
+                stored => repeated_insert(stored, deployment),
+            };
+        }
+        Ok(())
+    }
+
+    async fn deployment(&self, id: DeploymentId) -> StoreResult<Option<Deployment>> {
+        self.deployment_on(&self.readers, id).await
+    }
+
+    async fn list_deployments(
+        &self,
+        space: SpaceId,
+        before: Option<DeploymentId>,
+        limit: u32,
+    ) -> StoreResult<Vec<Deployment>> {
+        // Ids are UUIDv7 in their canonical text, so their order as text is
+        // their order in time.
+        fetch_list(
+            sqlx::query(
+                "SELECT * FROM deployments
+                 WHERE space_id = ?1 AND (?2 IS NULL OR id < ?2)
+                 ORDER BY id DESC LIMIT ?3",
+            )
+            .bind(space.to_string())
+            .bind(before.map(|b| b.to_string()))
+            .bind(limit),
+            &self.readers,
+            deployment_from,
+        )
+        .await
+    }
+
+    async fn list_unfinished_deployments(&self) -> StoreResult<Vec<Deployment>> {
+        let sql = format!("SELECT * FROM deployments WHERE NOT {DEPLOYMENT_OVER} ORDER BY id");
+        fetch_list(sqlx::query(&sql), &self.readers, deployment_from).await
+    }
+
+    async fn update_deployment(
+        &self,
+        deployment: &Deployment,
+        expected: DeploymentState,
+    ) -> StoreResult<Deployment> {
+        let changed = execute(
+            sqlx::query(
+                "UPDATE deployments SET updated_at = ?, revision = revision + 1, state = ?,
+                    error_code = ?, fault = ?, version_id = ?, finished_at = ?
+                 WHERE id = ? AND revision = ? AND state = ?",
+            )
+            .bind(deployment.updated_at)
+            .bind(deployment.state.as_str())
+            .bind(deployment.error_code.map(|c| c.as_str()))
+            .bind(deployment.fault.map(fault_text))
+            .bind(deployment.version_id.map(|v| v.to_string()))
+            .bind(deployment.finished_at)
+            .bind(deployment.id.to_string())
+            .bind(deployment.revision)
+            .bind(expected.as_str()),
+            &self.writer,
+        )
+        .await?;
+        if changed == 0 {
+            return Err(unmatched(
+                self.deployment_on(&self.writer, deployment.id).await?,
+            ));
+        }
+        // Read back: the columns this update does not write stay as stored.
+        self.deployment_on(&self.writer, deployment.id)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    async fn insert_change(&self, change: &Change) -> StoreResult<()> {
+        let changed = execute(
+            sqlx::query(
+                "INSERT INTO changes (id, created_at, updated_at, revision, space_id, user_id,
+                    kind, state, error_code, finished_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(change.id.to_string())
+            .bind(change.created_at)
+            .bind(change.updated_at)
+            .bind(change.revision)
+            .bind(change.space_id.to_string())
+            .bind(change.user_id.to_string())
+            .bind(change.kind.as_str())
+            .bind(change.state.as_str())
+            .bind(change.error_code.map(|c| c.as_str()))
+            .bind(change.finished_at),
+            &self.writer,
+        )
+        .await?;
+        if changed == 0 {
+            return repeated_insert(self.change_on(&self.writer, change.id).await?, change);
+        }
+        Ok(())
+    }
+
+    async fn change(&self, id: ChangeId) -> StoreResult<Option<Change>> {
+        self.change_on(&self.readers, id).await
+    }
+
+    async fn list_changes(
+        &self,
+        space: SpaceId,
+        before: Option<ChangeId>,
+        limit: u32,
+    ) -> StoreResult<Vec<Change>> {
+        fetch_list(
+            sqlx::query(
+                "SELECT * FROM changes
+                 WHERE space_id = ?1 AND (?2 IS NULL OR id < ?2)
+                 ORDER BY id DESC LIMIT ?3",
+            )
+            .bind(space.to_string())
+            .bind(before.map(|b| b.to_string()))
+            .bind(limit),
+            &self.readers,
+            change_from,
+        )
+        .await
+    }
+
+    async fn list_unfinished_changes(&self) -> StoreResult<Vec<Change>> {
+        let sql = format!("SELECT * FROM changes WHERE NOT {CHANGE_OVER} ORDER BY id");
+        fetch_list(sqlx::query(&sql), &self.readers, change_from).await
+    }
+
+    async fn update_change(&self, change: &Change, expected: ChangeState) -> StoreResult<Change> {
+        let changed = execute(
+            sqlx::query(
+                "UPDATE changes SET updated_at = ?, revision = revision + 1, state = ?,
+                    error_code = ?, finished_at = ?
+                 WHERE id = ? AND revision = ? AND state = ?",
+            )
+            .bind(change.updated_at)
+            .bind(change.state.as_str())
+            .bind(change.error_code.map(|c| c.as_str()))
+            .bind(change.finished_at)
+            .bind(change.id.to_string())
+            .bind(change.revision)
+            .bind(expected.as_str()),
+            &self.writer,
+        )
+        .await?;
+        if changed == 0 {
+            return Err(unmatched(self.change_on(&self.writer, change.id).await?));
+        }
+        self.change_on(&self.writer, change.id)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    async fn insert_version(&self, version: &Version) -> StoreResult<Version> {
+        // One statement reads the highest number and stores the next, so
+        // two inserts cannot take the same one.
+        let number: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO versions (id, created_at, space_id, bundle_id, number, plan,
+                plan_version, definition_version, environment_id, interpreter_version,
+                interpreter_path, settings)
+             SELECT ?1, ?2, ?3, ?4,
+                COALESCE((SELECT MAX(number) FROM versions WHERE space_id = ?3), 0) + 1,
+                ?5, ?6, ?7, ?8, ?9, ?10, ?11
+             WHERE true
+             ON CONFLICT (id) DO NOTHING
+             RETURNING number",
+        )
+        .bind(version.id.to_string())
+        .bind(version.created_at)
+        .bind(version.space_id.to_string())
+        .bind(version.bundle_id.to_string())
+        .bind(serde_json::to_string(&version.plan).expect("a plan serialises to JSON"))
+        .bind(version.plan_version)
+        .bind(&version.definition_version)
+        .bind(version.environment_id.map(|e| e.to_string()))
+        .bind(&version.interpreter_version)
+        .bind(&version.interpreter_path)
+        .bind(serde_json::to_string(&version.settings).expect("settings serialise to JSON"))
+        .fetch_optional(&self.writer)
+        .await
+        .map_err(map_error)?;
+        if let Some(number) = number {
+            return Ok(Version {
+                number,
+                ..version.clone()
+            });
+        }
+        // The id is stored: a repeat, if all but the number is the same.
+        match self.version_on(&self.writer, version.id).await? {
+            Some(stored) => {
+                let same = Version {
+                    number: stored.number,
+                    ..version.clone()
+                };
+                if stored == same {
+                    Ok(stored)
+                } else {
+                    Err(StoreError::Conflict)
+                }
+            }
+            None => Err(StoreError::Conflict),
+        }
+    }
+
+    async fn version(&self, id: VersionId) -> StoreResult<Option<Version>> {
+        self.version_on(&self.readers, id).await
+    }
+
+    async fn version_by_number(&self, space: SpaceId, number: i64) -> StoreResult<Option<Version>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM versions WHERE space_id = ? AND number = ?")
+                .bind(space.to_string())
+                .bind(number),
+            &self.readers,
+            version_from,
+        )
+        .await
+    }
+
+    async fn list_versions(&self, space: SpaceId) -> StoreResult<Vec<Version>> {
+        fetch_list(
+            sqlx::query("SELECT * FROM versions WHERE space_id = ? ORDER BY number DESC")
+                .bind(space.to_string()),
+            &self.readers,
+            version_from,
+        )
+        .await
+    }
+
+    async fn delete_version(&self, id: VersionId, now: Millis) -> StoreResult<()> {
+        let id = id.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        // `spaces.active_version_id` is not a declared reference, so the
+        // database would not refuse this by itself.
+        let active: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM spaces WHERE active_version_id = ?")
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        if active.is_some() {
+            return Err(StoreError::InUse);
+        }
+        execute(
+            sqlx::query(
+                "UPDATE deployments SET version_id = NULL, updated_at = ?,
+                    revision = revision + 1
+                 WHERE version_id = ?",
+            )
+            .bind(now)
+            .bind(&id),
+            &mut *tx,
+        )
+        .await?;
+        execute(
+            sqlx::query("DELETE FROM versions WHERE id = ?").bind(&id),
+            &mut *tx,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)
+    }
+}

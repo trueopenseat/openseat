@@ -2,8 +2,11 @@
 //! process.
 
 mod accounts;
+mod deploys;
+mod environments;
 mod events;
 mod leases;
+mod sessions;
 mod spaces;
 
 pub use events::EventWriter;
@@ -12,8 +15,8 @@ use crate::model::Millis;
 use crate::repo::{StoreError, StoreResult};
 use sqlx::Row;
 use sqlx::sqlite::{
-    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow,
-    SqliteSynchronous,
+    SqliteArguments, SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
+    SqliteRow, SqliteSynchronous,
 };
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
@@ -202,5 +205,72 @@ fn repeated_insert<T: PartialEq>(stored: Option<T>, inserted: &T) -> StoreResult
     match stored {
         Some(row) if row == *inserted => Ok(()),
         _ => Err(StoreError::Conflict),
+    }
+}
+
+type Query<'q> = sqlx::query::Query<'q, sqlx::Sqlite, SqliteArguments<'q>>;
+
+/// Runs a query for at most one row.
+async fn fetch_opt<'c, E, T>(
+    query: Query<'_>,
+    on: E,
+    from: fn(&SqliteRow) -> StoreResult<T>,
+) -> StoreResult<Option<T>>
+where
+    E: sqlx::Executor<'c, Database = sqlx::Sqlite>,
+{
+    query
+        .fetch_optional(on)
+        .await
+        .map_err(map_error)?
+        .as_ref()
+        .map(from)
+        .transpose()
+}
+
+/// Runs a query for any number of rows.
+async fn fetch_list<'c, E, T>(
+    query: Query<'_>,
+    on: E,
+    from: fn(&SqliteRow) -> StoreResult<T>,
+) -> StoreResult<Vec<T>>
+where
+    E: sqlx::Executor<'c, Database = sqlx::Sqlite>,
+{
+    query
+        .fetch_all(on)
+        .await
+        .map_err(map_error)?
+        .iter()
+        .map(from)
+        .collect()
+}
+
+/// Runs a statement. Returns how many rows it changed.
+async fn execute<'c, E>(query: Query<'_>, on: E) -> StoreResult<u64>
+where
+    E: sqlx::Executor<'c, Database = sqlx::Sqlite>,
+{
+    Ok(query.execute(on).await.map_err(map_error)?.rows_affected())
+}
+
+/// Reads a text column that holds one of a fixed set of words.
+fn word<T>(row: &SqliteRow, column: &str, parse: fn(&str) -> Option<T>) -> StoreResult<T> {
+    let text: String = get(row, column)?;
+    parse(&text).ok_or_else(|| corrupt(column, &text))
+}
+
+/// Reads a text column that holds JSON.
+fn json<T: serde::de::DeserializeOwned>(row: &SqliteRow, column: &str) -> StoreResult<T> {
+    let text: String = get(row, column)?;
+    serde_json::from_str(&text).map_err(|_| corrupt(column, &text))
+}
+
+/// What a write that matched no row means, for a write that compares
+/// revisions.
+fn unmatched<T>(stored: Option<T>) -> StoreError {
+    match stored {
+        Some(_) => StoreError::Conflict,
+        None => StoreError::NotFound,
     }
 }

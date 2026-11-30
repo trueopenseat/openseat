@@ -1,13 +1,23 @@
 //! Reading and writing each kind of row.
 
-use super::{T0, space, user};
-use crate::model::ServerRole;
+use super::{
+    T0, auth_code, bundle, change, content_session, deployment, environment, group, session, space,
+    token, user, version,
+};
+use crate::model::{
+    AccessRule, ChangeKind, ChangeState, DeploymentState, EnvironmentKind, EnvironmentState,
+    Identity, IdentityId, LoginAttempt, Principal, SecretChange, ServerRole, SpaceRole,
+};
 use crate::repo::{Store, StoreError};
-use openseat_types::ErrorCode;
 use openseat_types::event::Event;
-use openseat_types::id::{SpaceId, UserId, VersionId};
+use openseat_types::id::{
+    BundleId, ChangeId, DeploymentId, EnvironmentId, GroupId, SessionId, SpaceId, TokenId, UserId,
+    VersionId,
+};
 use openseat_types::project::Visibility;
 use openseat_types::units::Duration;
+use openseat_types::{ErrorCode, Fault};
+use std::net::IpAddr;
 
 pub async fn users<S: Store>(store: &S) {
     let mut ada = user("ada");
@@ -243,4 +253,1611 @@ pub async fn events<S: Store>(store: &S) {
     assert_eq!(store.delete_events_before(T0 + 3).await.unwrap(), 3);
     assert_eq!(store.list_events(None, None, 100).await.unwrap().len(), 3);
     assert_eq!(store.delete_events_before(T0 + 3).await.unwrap(), 0);
+}
+
+pub async fn groups_and_identities<S: Store>(store: &S) {
+    let ada = user("ada");
+    let bob = user("bob");
+    store.insert_user(&ada).await.unwrap();
+    store.insert_user(&bob).await.unwrap();
+
+    let staff = group("staff");
+    let analysts = group("analysts");
+    store.insert_group(&staff).await.unwrap();
+    store.insert_group(&staff).await.unwrap();
+    store.insert_group(&analysts).await.unwrap();
+    assert_eq!(store.group(staff.id).await.unwrap(), Some(staff.clone()));
+    assert_eq!(
+        store.group_by_name("analysts").await.unwrap(),
+        Some(analysts.clone())
+    );
+    assert_eq!(store.group(GroupId::new()).await.unwrap(), None);
+    assert_eq!(store.group_by_name("nobody").await.unwrap(), None);
+    assert_eq!(
+        store.list_groups().await.unwrap(),
+        [analysts.clone(), staff.clone()]
+    );
+    assert_eq!(
+        store.insert_group(&group("staff")).await,
+        Err(StoreError::NameTaken)
+    );
+
+    let mut renamed = staff.clone();
+    renamed.name = "everyone".to_owned();
+    renamed.updated_at = T0 + 1;
+    let staff = store.update_group(&renamed).await.unwrap();
+    assert_eq!(staff.revision, 2);
+    assert_eq!(store.group(staff.id).await.unwrap(), Some(staff.clone()));
+    assert_eq!(
+        store.update_group(&renamed).await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        store.update_group(&group("ghost")).await,
+        Err(StoreError::NotFound)
+    );
+    let mut clash = analysts.clone();
+    clash.name = "everyone".to_owned();
+    assert_eq!(store.update_group(&clash).await, Err(StoreError::NameTaken));
+
+    // Membership: adding twice is one membership.
+    store.add_group_member(staff.id, bob.id, T0).await.unwrap();
+    store.add_group_member(staff.id, ada.id, T0).await.unwrap();
+    store
+        .add_group_member(staff.id, ada.id, T0 + 5)
+        .await
+        .unwrap();
+    store
+        .add_group_member(analysts.id, ada.id, T0)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list_group_members(staff.id).await.unwrap(),
+        [ada.clone(), bob.clone()]
+    );
+    assert_eq!(
+        store.list_groups_of_user(ada.id).await.unwrap(),
+        [analysts.clone(), staff.clone()]
+    );
+    assert_eq!(
+        store.list_groups_of_user(bob.id).await.unwrap(),
+        vec![staff.clone()]
+    );
+    // A member must be an account, and a group must exist.
+    assert_eq!(
+        store.add_group_member(staff.id, UserId::new(), T0).await,
+        Err(StoreError::InUse)
+    );
+    assert_eq!(
+        store.add_group_member(GroupId::new(), ada.id, T0).await,
+        Err(StoreError::InUse)
+    );
+
+    store.remove_group_member(staff.id, ada.id).await.unwrap();
+    store.remove_group_member(staff.id, ada.id).await.unwrap();
+    assert_eq!(
+        store.list_group_members(staff.id).await.unwrap(),
+        vec![bob.clone()]
+    );
+
+    // Setting the members replaces them, and changes nothing if one of
+    // them is not an account.
+    store
+        .set_group_members(analysts.id, &[bob.id], T0)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list_group_members(analysts.id).await.unwrap(),
+        vec![bob.clone()]
+    );
+    assert_eq!(
+        store
+            .set_group_members(analysts.id, &[ada.id, UserId::new()], T0)
+            .await,
+        Err(StoreError::InUse)
+    );
+    assert_eq!(
+        store.list_group_members(analysts.id).await.unwrap(),
+        vec![bob.clone()]
+    );
+    store
+        .set_group_members(analysts.id, &[ada.id, bob.id], T0)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list_group_members(analysts.id).await.unwrap(),
+        [ada.clone(), bob.clone()]
+    );
+    store.set_group_members(analysts.id, &[], T0).await.unwrap();
+    assert_eq!(store.list_group_members(analysts.id).await.unwrap(), []);
+
+    // Deleting a group needs the current revision, removes its memberships
+    // and the rules that name it, and is safe to repeat.
+    let sales = space("sales", &ada);
+    store.insert_space(&sales).await.unwrap();
+    store
+        .put_access_rule(&AccessRule {
+            created_at: T0,
+            space_id: sales.id,
+            principal: Principal::Group(staff.id),
+            role: SpaceRole::Viewer,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store.delete_group(staff.id, 1).await,
+        Err(StoreError::Conflict)
+    );
+    store.delete_group(staff.id, staff.revision).await.unwrap();
+    store.delete_group(staff.id, staff.revision).await.unwrap();
+    assert_eq!(store.group(staff.id).await.unwrap(), None);
+    assert_eq!(store.list_groups_of_user(bob.id).await.unwrap(), []);
+    assert_eq!(store.list_access_rules(sales.id).await.unwrap(), []);
+
+    // Identities.
+    let first = Identity {
+        id: IdentityId::new(),
+        created_at: T0,
+        user_id: ada.id,
+        provider: "oidc".to_owned(),
+        subject: "subject-1".to_owned(),
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let second = Identity {
+        id: IdentityId::new(),
+        subject: "subject-2".to_owned(),
+        ..first.clone()
+    };
+    store.insert_identity(&first).await.unwrap();
+    store.insert_identity(&first).await.unwrap();
+    store.insert_identity(&second).await.unwrap();
+    assert_eq!(
+        store
+            .identity_by_subject("oidc", "subject-1")
+            .await
+            .unwrap(),
+        Some(first.clone())
+    );
+    assert_eq!(
+        store
+            .identity_by_subject("saml", "subject-1")
+            .await
+            .unwrap(),
+        None
+    );
+    // One external identity belongs to one account.
+    let stolen = Identity {
+        id: IdentityId::new(),
+        user_id: bob.id,
+        ..first.clone()
+    };
+    assert_eq!(
+        store.insert_identity(&stolen).await,
+        Err(StoreError::NameTaken)
+    );
+    assert_eq!(
+        store.list_identities(ada.id).await.unwrap(),
+        [first.clone(), second.clone()]
+    );
+    store.delete_identity(first.id).await.unwrap();
+    store.delete_identity(first.id).await.unwrap();
+    assert_eq!(store.list_identities(ada.id).await.unwrap(), [second]);
+}
+
+pub async fn tokens<S: Store>(store: &S) {
+    let ada = user("ada");
+    let bob = user("bob");
+    store.insert_user(&ada).await.unwrap();
+    store.insert_user(&bob).await.unwrap();
+
+    let mut first = token(&ada, "hash-1");
+    first.scopes = vec!["admin".to_owned(), "it's \"quoted\"".to_owned()];
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let mut second = token(&ada, "hash-2");
+    second.expires_at = T0 + 5000;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let third = token(&bob, "hash-3");
+    for t in [&first, &second, &third, &first] {
+        store.insert_token(t).await.unwrap();
+    }
+    assert_eq!(store.token(first.id).await.unwrap(), Some(first.clone()));
+    assert_eq!(
+        store.token_by_hash("hash-2").await.unwrap(),
+        Some(second.clone())
+    );
+    assert_eq!(store.token_by_hash("hash-0").await.unwrap(), None);
+    assert_eq!(store.token(TokenId::new()).await.unwrap(), None);
+    assert_eq!(
+        store.list_tokens(Some(ada.id)).await.unwrap(),
+        [first.clone(), second.clone()]
+    );
+    assert_eq!(
+        store.list_tokens(None).await.unwrap(),
+        [first.clone(), second.clone(), third.clone()]
+    );
+
+    // A hash is unique, and a token belongs to an account that exists.
+    assert_eq!(
+        store.insert_token(&token(&bob, "hash-1")).await,
+        Err(StoreError::NameTaken)
+    );
+    assert_eq!(
+        store.insert_token(&token(&user("ghost"), "hash-9")).await,
+        Err(StoreError::InUse)
+    );
+
+    // A use is recorded, never moves back, and leaves the revision.
+    store.touch_token(first.id, T0 + 50).await.unwrap();
+    store.touch_token(first.id, T0 + 20).await.unwrap();
+    store.touch_token(TokenId::new(), T0 + 20).await.unwrap();
+    let touched = store.token(first.id).await.unwrap().unwrap();
+    assert_eq!(touched.last_used_at, Some(T0 + 50));
+    assert_eq!(touched.revision, 1);
+
+    // A token expires at `expires_at`, not before.
+    assert_eq!(store.delete_expired_tokens(T0 + 999).await.unwrap(), 0);
+    assert_eq!(store.delete_expired_tokens(T0 + 1000).await.unwrap(), 2);
+    assert_eq!(store.list_tokens(None).await.unwrap(), vec![second.clone()]);
+
+    store.delete_token(second.id).await.unwrap();
+    store.delete_token(second.id).await.unwrap();
+    assert_eq!(store.token_by_hash("hash-2").await.unwrap(), None);
+}
+
+pub async fn login_attempts<S: Store>(store: &S) {
+    let home: IpAddr = "2001:db8::1".parse().unwrap();
+    let cafe: IpAddr = "192.0.2.7".parse().unwrap();
+    // The name is whatever was typed: no account need exist.
+    let name = "Ada'; DROP TABLE users; --";
+    assert_eq!(store.login_attempt(name, home).await.unwrap(), None);
+
+    let new = LoginAttempt {
+        created_at: T0,
+        updated_at: T0,
+        revision: 0,
+        user_name: name.to_owned(),
+        client_addr: home,
+        failures: 1,
+        next_allowed_at: T0,
+    };
+    let first = store.put_login_attempt(&new).await.unwrap();
+    assert_eq!(first.revision, 1);
+    assert_eq!(first.failures, 1);
+    assert_eq!(
+        store.login_attempt(name, home).await.unwrap(),
+        Some(first.clone())
+    );
+    // A second writer that also saw no row is told to read again.
+    assert_eq!(
+        store.put_login_attempt(&new).await,
+        Err(StoreError::Conflict)
+    );
+
+    let mut more = first.clone();
+    more.failures = 6;
+    more.next_allowed_at = T0 + 2000;
+    more.updated_at = T0 + 10;
+    let second = store.put_login_attempt(&more).await.unwrap();
+    assert_eq!((second.revision, second.failures), (2, 6));
+    assert_eq!((second.created_at, second.updated_at), (T0, T0 + 10));
+    assert_eq!(
+        store.put_login_attempt(&more).await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        store.login_attempt(name, home).await.unwrap(),
+        Some(second.clone())
+    );
+
+    // Counts are per name and per address.
+    let elsewhere = LoginAttempt {
+        client_addr: cafe,
+        next_allowed_at: T0 + 100,
+        ..new.clone()
+    };
+    store.put_login_attempt(&elsewhere).await.unwrap();
+    let other_name = LoginAttempt {
+        user_name: "bob".to_owned(),
+        next_allowed_at: T0 + 9000,
+        ..new.clone()
+    };
+    store.put_login_attempt(&other_name).await.unwrap();
+    assert_eq!(
+        store.login_attempt(name, home).await.unwrap(),
+        Some(second.clone())
+    );
+
+    // Rows whose delay has passed are deleted, and only those.
+    assert_eq!(
+        store.delete_passed_login_attempts(T0 + 99).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        store.delete_passed_login_attempts(T0 + 2000).await.unwrap(),
+        2
+    );
+    assert_eq!(store.login_attempt(name, home).await.unwrap(), None);
+    assert!(store.login_attempt("bob", home).await.unwrap().is_some());
+
+    // A successful sign-in clears the count.
+    store.delete_login_attempt("bob", home).await.unwrap();
+    store.delete_login_attempt("bob", home).await.unwrap();
+    assert_eq!(store.login_attempt("bob", home).await.unwrap(), None);
+}
+
+pub async fn sessions<S: Store>(store: &S) {
+    let ada = user("ada");
+    let bob = user("bob");
+    store.insert_user(&ada).await.unwrap();
+    store.insert_user(&bob).await.unwrap();
+    let sales = space("sales", &ada);
+    let api = space("api-1", &ada);
+    store.insert_space(&sales).await.unwrap();
+    store.insert_space(&api).await.unwrap();
+
+    let laptop = session(&ada, "s-laptop");
+    let phone = session(&ada, "s-phone");
+    let mut old = session(&ada, "s-old");
+    old.expires_at = T0 + 10;
+    let bobs = session(&bob, "s-bob");
+    for s in [&laptop, &phone, &old, &bobs, &laptop] {
+        store.insert_session(s).await.unwrap();
+    }
+    assert_eq!(
+        store.session(laptop.id).await.unwrap(),
+        Some(laptop.clone())
+    );
+    assert_eq!(
+        store.session_by_hash("s-phone").await.unwrap(),
+        Some(phone.clone())
+    );
+    assert_eq!(store.session_by_hash("s-none").await.unwrap(), None);
+    assert_eq!(store.session(SessionId::new()).await.unwrap(), None);
+    assert_eq!(
+        store.insert_session(&session(&bob, "s-laptop")).await,
+        Err(StoreError::NameTaken)
+    );
+    assert_eq!(
+        store.insert_session(&session(&user("ghost"), "s-x")).await,
+        Err(StoreError::InUse)
+    );
+
+    // A use moves the session's times forward; a late one changes nothing.
+    store
+        .touch_session(laptop.id, T0 + 100, T0 + 1100)
+        .await
+        .unwrap();
+    store
+        .touch_session(laptop.id, T0 + 50, T0 + 1050)
+        .await
+        .unwrap();
+    let touched = store.session(laptop.id).await.unwrap().unwrap();
+    assert_eq!(
+        (touched.last_seen_at, touched.expires_at, touched.revision),
+        (T0 + 100, T0 + 1100, 1)
+    );
+
+    // Content sessions and codes hang on a session and a space.
+    let on_sales = content_session(&laptop, &sales, "c-laptop-sales");
+    let on_api = content_session(&laptop, &api, "c-laptop-api");
+    let mut short = content_session(&phone, &sales, "c-phone-sales");
+    short.expires_at = T0 + 10;
+    let from_old = content_session(&old, &sales, "c-old-sales");
+    let bobs_content = content_session(&bobs, &sales, "c-bob-sales");
+    for c in [
+        &on_sales,
+        &on_api,
+        &short,
+        &from_old,
+        &bobs_content,
+        &on_api,
+    ] {
+        store.insert_content_session(c).await.unwrap();
+    }
+    assert_eq!(
+        store.content_session_by_hash("c-laptop-api").await.unwrap(),
+        Some(on_api.clone())
+    );
+    assert_eq!(store.content_session_by_hash("c-none").await.unwrap(), None);
+    assert_eq!(
+        store
+            .insert_content_session(&content_session(&bobs, &api, "c-laptop-api"))
+            .await,
+        Err(StoreError::NameTaken)
+    );
+    let mut dangling = content_session(&laptop, &sales, "c-dangling");
+    dangling.session_id = SessionId::new();
+    assert_eq!(
+        store.insert_content_session(&dangling).await,
+        Err(StoreError::InUse)
+    );
+
+    let code = auth_code(&laptop, &sales, "code-1");
+    let mut stale = auth_code(&old, &sales, "code-old");
+    stale.expires_at = T0 + 10;
+    let phone_code = auth_code(&phone, &api, "code-phone");
+    for c in [&code, &stale, &phone_code, &code] {
+        store.insert_auth_code(c).await.unwrap();
+    }
+    assert_eq!(
+        store.auth_code_by_hash("code-1").await.unwrap(),
+        Some(code.clone())
+    );
+    assert_eq!(store.auth_code_by_hash("code-0").await.unwrap(), None);
+    assert_eq!(
+        store
+            .insert_auth_code(&auth_code(&bobs, &api, "code-1"))
+            .await,
+        Err(StoreError::NameTaken)
+    );
+
+    // A code is used once, and only before it expires.
+    assert_eq!(store.use_auth_code("code-0", T0).await.unwrap(), None);
+    assert_eq!(
+        store.use_auth_code("code-old", T0 + 10).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store.auth_code_by_hash("code-old").await.unwrap(),
+        Some(stale.clone())
+    );
+    let used = store
+        .use_auth_code("code-1", T0 + 5)
+        .await
+        .unwrap()
+        .expect("an unused code is given out");
+    assert_eq!((used.used_at, used.revision), (Some(T0 + 5), 2));
+    assert_eq!((used.id, used.space_id), (code.id, sales.id));
+    assert_eq!(store.use_auth_code("code-1", T0 + 6).await.unwrap(), None);
+    assert_eq!(
+        store.auth_code_by_hash("code-1").await.unwrap(),
+        Some(used.clone())
+    );
+
+    // The hourly clean-up: what expired goes, with what hangs on it.
+    assert_eq!(store.delete_expired_auth_codes(T0 + 9).await.unwrap(), 0);
+    assert_eq!(
+        store.delete_expired_content_sessions(T0 + 9).await.unwrap(),
+        0
+    );
+    assert_eq!(store.delete_expired_sessions(T0 + 9).await.unwrap(), 0);
+    assert_eq!(
+        store
+            .delete_expired_content_sessions(T0 + 10)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .content_session_by_hash("c-phone-sales")
+            .await
+            .unwrap(),
+        None
+    );
+    // The expired session takes its code and content session with it.
+    assert_eq!(store.delete_expired_sessions(T0 + 10).await.unwrap(), 1);
+    assert_eq!(store.session(old.id).await.unwrap(), None);
+    assert_eq!(store.auth_code_by_hash("code-old").await.unwrap(), None);
+    assert_eq!(
+        store.content_session_by_hash("c-old-sales").await.unwrap(),
+        None
+    );
+    assert_eq!(store.delete_expired_auth_codes(T0 + 10).await.unwrap(), 0);
+    assert_eq!(
+        store.delete_expired_auth_codes(T0 + 60_000).await.unwrap(),
+        2
+    );
+    store.insert_auth_code(&code).await.unwrap();
+    store.insert_auth_code(&phone_code).await.unwrap();
+
+    // A change of a space's access ends its content sessions.
+    assert_eq!(
+        store
+            .delete_content_sessions_of_space(api.id)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store.content_session_by_hash("c-laptop-api").await.unwrap(),
+        None
+    );
+    store.insert_content_session(&on_api).await.unwrap();
+
+    // A password change ends every session of the user but the one that
+    // made it, with their content sessions and codes.
+    assert_eq!(
+        store
+            .delete_sessions_of_user(ada.id, Some(laptop.id))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(store.session(phone.id).await.unwrap(), None);
+    assert_eq!(store.auth_code_by_hash("code-phone").await.unwrap(), None);
+    assert!(store.session(laptop.id).await.unwrap().is_some());
+    assert!(store.auth_code_by_hash("code-1").await.unwrap().is_some());
+    assert!(
+        store
+            .content_session_by_hash("c-laptop-sales")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(store.session(bobs.id).await.unwrap().is_some());
+
+    // Disabling an account ends all of them.
+    assert_eq!(
+        store.delete_sessions_of_user(ada.id, None).await.unwrap(),
+        1
+    );
+    assert_eq!(store.session(laptop.id).await.unwrap(), None);
+    assert_eq!(store.auth_code_by_hash("code-1").await.unwrap(), None);
+    assert_eq!(
+        store
+            .content_session_by_hash("c-laptop-sales")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store.content_session_by_hash("c-laptop-api").await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store.delete_sessions_of_user(ada.id, None).await.unwrap(),
+        0
+    );
+
+    // Signing out ends one session, with what hangs on it.
+    store.delete_session(bobs.id).await.unwrap();
+    store.delete_session(bobs.id).await.unwrap();
+    assert_eq!(store.session_by_hash("s-bob").await.unwrap(), None);
+    assert_eq!(
+        store.content_session_by_hash("c-bob-sales").await.unwrap(),
+        None
+    );
+}
+
+pub async fn access_rules<S: Store>(store: &S) {
+    let ada = user("ada");
+    let bob = user("bob");
+    let eve = user("eve");
+    for u in [&ada, &bob, &eve] {
+        store.insert_user(u).await.unwrap();
+    }
+    let staff = group("staff");
+    store.insert_group(&staff).await.unwrap();
+    store.add_group_member(staff.id, bob.id, T0).await.unwrap();
+    let sales = space("sales", &ada);
+    let api = space("api-1", &ada);
+    store.insert_space(&sales).await.unwrap();
+    store.insert_space(&api).await.unwrap();
+
+    let rule = |space: SpaceId, principal, role| AccessRule {
+        created_at: T0,
+        space_id: space,
+        principal,
+        role,
+    };
+    let bob_views = rule(sales.id, Principal::User(bob.id), SpaceRole::Viewer);
+    let staff_work = rule(
+        sales.id,
+        Principal::Group(staff.id),
+        SpaceRole::Collaborator,
+    );
+    let eve_views_api = rule(api.id, Principal::User(eve.id), SpaceRole::Viewer);
+    for r in [&bob_views, &staff_work, &eve_views_api, &bob_views] {
+        store.put_access_rule(r).await.unwrap();
+    }
+    assert_eq!(
+        store.list_access_rules(sales.id).await.unwrap(),
+        [bob_views.clone(), staff_work.clone()]
+    );
+    assert_eq!(
+        store.list_access_rules(api.id).await.unwrap(),
+        vec![eve_views_api.clone()]
+    );
+    assert_eq!(store.list_access_rules(SpaceId::new()).await.unwrap(), []);
+
+    // A rule is for a space that exists.
+    assert_eq!(
+        store
+            .put_access_rule(&rule(
+                SpaceId::new(),
+                Principal::User(bob.id),
+                SpaceRole::Viewer
+            ))
+            .await,
+        Err(StoreError::InUse)
+    );
+
+    // A principal has one role in a space: putting again replaces it.
+    let bob_owns = rule(sales.id, Principal::User(bob.id), SpaceRole::Owner);
+    store.put_access_rule(&bob_owns).await.unwrap();
+    assert_eq!(
+        store.list_access_rules(sales.id).await.unwrap(),
+        [bob_owns.clone(), staff_work.clone()]
+    );
+
+    // What a user may reach: rules naming the user, and the user's groups.
+    let of_bob = store.list_access_rules_of_user(bob.id).await.unwrap();
+    assert_eq!(of_bob, [bob_owns.clone(), staff_work.clone()]);
+    assert_eq!(
+        store.list_access_rules_of_user(eve.id).await.unwrap(),
+        vec![eve_views_api.clone()]
+    );
+    assert_eq!(store.list_access_rules_of_user(ada.id).await.unwrap(), []);
+    // A group's id does not act as a user's id.
+    assert_eq!(
+        store
+            .list_access_rules_of_user(UserId::from_uuid(staff.id.as_uuid()))
+            .await
+            .unwrap(),
+        []
+    );
+
+    store
+        .delete_access_rule(sales.id, Principal::User(bob.id))
+        .await
+        .unwrap();
+    store
+        .delete_access_rule(sales.id, Principal::User(bob.id))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list_access_rules(sales.id).await.unwrap(),
+        vec![staff_work.clone()]
+    );
+
+    // Replacing sets the whole list of one space, or nothing.
+    let eve_works = rule(sales.id, Principal::User(eve.id), SpaceRole::Collaborator);
+    store
+        .replace_access_rules(sales.id, &[eve_works.clone(), bob_views.clone()])
+        .await
+        .unwrap();
+    let mut expected = vec![eve_works.clone(), bob_views.clone()];
+    expected.sort_by_key(|r| match r.principal {
+        Principal::User(id) => id.to_string(),
+        Principal::Group(id) => id.to_string(),
+    });
+    assert_eq!(store.list_access_rules(sales.id).await.unwrap(), expected);
+    assert_eq!(
+        store.list_access_rules(api.id).await.unwrap(),
+        vec![eve_views_api.clone()]
+    );
+    assert_eq!(
+        store
+            .replace_access_rules(sales.id, std::slice::from_ref(&eve_views_api))
+            .await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        store
+            .replace_access_rules(sales.id, &[bob_views.clone(), bob_owns.clone()])
+            .await,
+        Ok(()),
+        "the later rule of one principal wins"
+    );
+    assert_eq!(
+        store.list_access_rules(sales.id).await.unwrap(),
+        vec![bob_owns.clone()]
+    );
+    store.replace_access_rules(sales.id, &[]).await.unwrap();
+    assert_eq!(store.list_access_rules(sales.id).await.unwrap(), []);
+}
+
+pub async fn secrets<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let sales = space("sales", &ada);
+    let api = space("api-1", &ada);
+    store.insert_space(&sales).await.unwrap();
+    store.insert_space(&api).await.unwrap();
+
+    let set = |name: &str, bytes: &[u8]| SecretChange::Set {
+        name: name.to_owned(),
+        key_id: "key-1".to_owned(),
+        ciphertext: bytes.to_vec(),
+    };
+    // Every change raises the space's secrets revision, and its revision.
+    assert_eq!(
+        store
+            .change_secret(sales.id, &set("DB_URL", &[0, 255, 39, 0, 10]), T0 + 1)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .change_secret(sales.id, &set("API_KEY", b"abc"), T0 + 2)
+            .await
+            .unwrap(),
+        2
+    );
+    let stored = store.space(sales.id).await.unwrap().unwrap();
+    assert_eq!(
+        (stored.secrets_revision, stored.revision, stored.updated_at),
+        (2, 3, T0 + 2)
+    );
+    // A writer that read the space before the change cannot undo it.
+    assert_eq!(store.update_space(&sales).await, Err(StoreError::Conflict));
+
+    let db_url = store.secret(sales.id, "DB_URL").await.unwrap().unwrap();
+    assert_eq!(db_url.ciphertext, [0, 255, 39, 0, 10]);
+    assert_eq!(
+        (db_url.revision, db_url.created_at, db_url.key_id.as_str()),
+        (1, T0 + 1, "key-1")
+    );
+    let names: Vec<_> = store
+        .list_secrets(sales.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, ["API_KEY", "DB_URL"]);
+    assert_eq!(store.list_secrets(api.id).await.unwrap(), []);
+    assert_eq!(store.secret(api.id, "DB_URL").await.unwrap(), None);
+
+    // Setting a name again replaces its value.
+    let rotated = SecretChange::Set {
+        name: "DB_URL".to_owned(),
+        key_id: "key-2".to_owned(),
+        ciphertext: vec![7],
+    };
+    assert_eq!(
+        store
+            .change_secret(sales.id, &rotated, T0 + 3)
+            .await
+            .unwrap(),
+        3
+    );
+    let db_url = store.secret(sales.id, "DB_URL").await.unwrap().unwrap();
+    assert_eq!(
+        (db_url.revision, db_url.created_at, db_url.updated_at),
+        (2, T0 + 1, T0 + 3)
+    );
+    assert_eq!(
+        (db_url.key_id.as_str(), db_url.ciphertext),
+        ("key-2", vec![7])
+    );
+    assert_eq!(store.list_secrets(sales.id).await.unwrap().len(), 2);
+
+    // Deleting a secret that is not there fails and raises nothing.
+    let delete = |name: &str| SecretChange::Delete {
+        name: name.to_owned(),
+    };
+    assert_eq!(
+        store.change_secret(sales.id, &delete("NOPE"), T0 + 4).await,
+        Err(StoreError::NotFound)
+    );
+    let stored = store.space(sales.id).await.unwrap().unwrap();
+    assert_eq!((stored.secrets_revision, stored.revision), (3, 4));
+    assert_eq!(stored.updated_at, T0 + 3);
+    assert_eq!(
+        store
+            .change_secret(sales.id, &delete("API_KEY"), T0 + 5)
+            .await
+            .unwrap(),
+        4
+    );
+    assert_eq!(store.secret(sales.id, "API_KEY").await.unwrap(), None);
+
+    // The other space was never touched, and a space must exist.
+    let other = store.space(api.id).await.unwrap().unwrap();
+    assert_eq!((other.secrets_revision, other.revision), (0, 1));
+    assert_eq!(
+        store
+            .change_secret(SpaceId::new(), &set("X", b"x"), T0)
+            .await,
+        Err(StoreError::NotFound)
+    );
+}
+
+pub async fn bundles_and_deployments<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let sales = space("sales", &ada);
+    let api = space("api-1", &ada);
+    store.insert_space(&sales).await.unwrap();
+    store.insert_space(&api).await.unwrap();
+
+    let first = bundle(&sales, "sha256:aaaa");
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let second = bundle(&sales, "sha256:bbbb");
+    // The same files in another space are another bundle.
+    let elsewhere = bundle(&api, "sha256:aaaa");
+    for b in [&first, &second, &elsewhere, &first] {
+        store.insert_bundle(b).await.unwrap();
+    }
+    assert_eq!(store.bundle(first.id).await.unwrap(), Some(first.clone()));
+    assert_eq!(store.bundle(BundleId::new()).await.unwrap(), None);
+    assert_eq!(
+        store.bundle_by_hash(sales.id, "sha256:bbbb").await.unwrap(),
+        Some(second.clone())
+    );
+    assert_eq!(
+        store.bundle_by_hash(api.id, "sha256:bbbb").await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store.list_bundles(sales.id).await.unwrap(),
+        [second.clone(), first.clone()]
+    );
+    assert_eq!(
+        store.insert_bundle(&bundle(&sales, "sha256:aaaa")).await,
+        Err(StoreError::NameTaken)
+    );
+
+    // The first deployment takes the space's lock.
+    let one = deployment(&first, &ada);
+    store.lock_space(&one).await.unwrap();
+    store.lock_space(&one).await.unwrap();
+    assert_eq!(store.deployment(one.id).await.unwrap(), Some(one.clone()));
+    assert_eq!(store.deployment(DeploymentId::new()).await.unwrap(), None);
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let two = deployment(&second, &ada);
+    assert_eq!(store.lock_space(&two).await, Err(StoreError::InProgress));
+    assert_eq!(store.deployment(two.id).await.unwrap(), None);
+    // The same id with other content is not a repeat.
+    let mut other = one.clone();
+    other.node_id = "node-2".to_owned();
+    assert_eq!(store.lock_space(&other).await, Err(StoreError::Conflict));
+    // Another space has a lock of its own.
+    let on_api = deployment(&elsewhere, &ada);
+    store.lock_space(&on_api).await.unwrap();
+    // A deployment needs a bundle that exists.
+    let mut no_bundle = deployment(&elsewhere, &ada);
+    no_bundle.bundle_id = BundleId::new();
+    no_bundle.space_id = SpaceId::new();
+    assert_eq!(store.lock_space(&no_bundle).await, Err(StoreError::InUse));
+
+    assert_eq!(
+        store.list_unfinished_deployments().await.unwrap(),
+        [one.clone(), on_api.clone()]
+    );
+
+    // A state change names the state it leaves.
+    let mut planning = one.clone();
+    planning.state = DeploymentState::Planning;
+    planning.updated_at = T0 + 1;
+    assert_eq!(
+        store
+            .update_deployment(&planning, DeploymentState::Restoring)
+            .await,
+        Err(StoreError::Conflict)
+    );
+    let planning = store
+        .update_deployment(&planning, DeploymentState::Queued)
+        .await
+        .unwrap();
+    assert_eq!(
+        (planning.state, planning.revision, planning.updated_at),
+        (DeploymentState::Planning, 2, T0 + 1)
+    );
+    assert_eq!(
+        store.deployment(one.id).await.unwrap(),
+        Some(planning.clone())
+    );
+    // The right state with a stale revision is refused too.
+    let mut stale = one.clone();
+    stale.state = DeploymentState::Cancelled;
+    assert_eq!(
+        store
+            .update_deployment(&stale, DeploymentState::Planning)
+            .await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        store
+            .update_deployment(&deployment(&first, &ada), DeploymentState::Queued)
+            .await,
+        Err(StoreError::NotFound)
+    );
+    // The lock is held through every state that is not an end.
+    let mut current = planning;
+    for next in [
+        DeploymentState::Restoring,
+        DeploymentState::Starting,
+        DeploymentState::Activating,
+    ] {
+        let leaving = current.state;
+        current.state = next;
+        current = store.update_deployment(&current, leaving).await.unwrap();
+        assert_eq!(store.lock_space(&two).await, Err(StoreError::InProgress));
+    }
+
+    // A failure records its code and fault, and gives the lock up.
+    let mut failed = current.clone();
+    failed.state = DeploymentState::Failed;
+    failed.error_code = Some(ErrorCode::DeployInterrupted);
+    failed.fault = Some(Fault::Hub);
+    failed.finished_at = Some(T0 + 9);
+    // What a state change does not write stays as stored.
+    failed.node_id = "node-9".to_owned();
+    let failed = store
+        .update_deployment(&failed, DeploymentState::Activating)
+        .await
+        .unwrap();
+    assert_eq!(failed.node_id, "node-1");
+    assert_eq!(
+        (failed.error_code, failed.fault, failed.finished_at),
+        (
+            Some(ErrorCode::DeployInterrupted),
+            Some(Fault::Hub),
+            Some(T0 + 9)
+        )
+    );
+    assert_eq!(
+        store.deployment(one.id).await.unwrap(),
+        Some(failed.clone())
+    );
+    assert_eq!(
+        store.list_unfinished_deployments().await.unwrap(),
+        vec![on_api.clone()]
+    );
+    store.lock_space(&two).await.unwrap();
+
+    // A success names its version; a cancelled one frees the lock as well.
+    let made = store.insert_version(&version(&second)).await.unwrap();
+    let mut succeeded = two.clone();
+    succeeded.state = DeploymentState::Succeeded;
+    succeeded.version_id = Some(made.id);
+    succeeded.finished_at = Some(T0 + 20);
+    let succeeded = store
+        .update_deployment(&succeeded, DeploymentState::Queued)
+        .await
+        .unwrap();
+    assert_eq!(succeeded.version_id, Some(made.id));
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let three = deployment(&second, &ada);
+    store.lock_space(&three).await.unwrap();
+    let mut cancelled = three.clone();
+    cancelled.state = DeploymentState::Cancelled;
+    let cancelled = store
+        .update_deployment(&cancelled, DeploymentState::Queued)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let four = deployment(&second, &ada);
+    store.lock_space(&four).await.unwrap();
+
+    // Lists are newest first and paged.
+    assert_eq!(
+        store.list_deployments(sales.id, None, 10).await.unwrap(),
+        [
+            four.clone(),
+            cancelled.clone(),
+            succeeded.clone(),
+            failed.clone()
+        ]
+    );
+    assert_eq!(
+        store
+            .list_deployments(sales.id, Some(cancelled.id), 1)
+            .await
+            .unwrap(),
+        vec![succeeded.clone()]
+    );
+    assert_eq!(
+        store.list_deployments(api.id, None, 10).await.unwrap(),
+        vec![on_api.clone()]
+    );
+
+    // A bundle in use is kept.
+    assert_eq!(store.delete_bundle(first.id).await, Err(StoreError::InUse));
+    let unused = bundle(&sales, "sha256:cccc");
+    store.insert_bundle(&unused).await.unwrap();
+    store.delete_bundle(unused.id).await.unwrap();
+    store.delete_bundle(unused.id).await.unwrap();
+    assert_eq!(store.bundle(unused.id).await.unwrap(), None);
+}
+
+pub async fn changes<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let sales = space("sales", &ada);
+    let api = space("api-1", &ada);
+    store.insert_space(&sales).await.unwrap();
+    store.insert_space(&api).await.unwrap();
+
+    let mut all = Vec::new();
+    for kind in [
+        ChangeKind::Settings,
+        ChangeKind::Secrets,
+        ChangeKind::Rollback,
+        ChangeKind::Restart,
+    ] {
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let c = change(&sales, &ada, kind);
+        store.insert_change(&c).await.unwrap();
+        store.insert_change(&c).await.unwrap();
+        all.push(c);
+    }
+    let on_api = change(&api, &ada, ChangeKind::Restart);
+    store.insert_change(&on_api).await.unwrap();
+    assert_eq!(store.change(all[2].id).await.unwrap(), Some(all[2].clone()));
+    assert_eq!(store.change(ChangeId::new()).await.unwrap(), None);
+    let mut differs = all[0].clone();
+    differs.kind = ChangeKind::Restart;
+    assert_eq!(
+        store.insert_change(&differs).await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        store
+            .insert_change(&change(&sales, &user("ghost"), ChangeKind::Restart))
+            .await,
+        Err(StoreError::InUse)
+    );
+
+    let newest_first: Vec<_> = all.iter().rev().cloned().collect();
+    assert_eq!(
+        store.list_changes(sales.id, None, 10).await.unwrap(),
+        newest_first
+    );
+    assert_eq!(
+        store
+            .list_changes(sales.id, Some(all[2].id), 1)
+            .await
+            .unwrap(),
+        [all[1].clone()]
+    );
+
+    let mut applying = all[0].clone();
+    applying.state = ChangeState::Applying;
+    applying.updated_at = T0 + 1;
+    assert_eq!(
+        store.update_change(&applying, ChangeState::Applying).await,
+        Err(StoreError::Conflict)
+    );
+    let applying = store
+        .update_change(&applying, ChangeState::Pending)
+        .await
+        .unwrap();
+    assert_eq!(
+        (applying.state, applying.revision),
+        (ChangeState::Applying, 2)
+    );
+    let mut failed = applying.clone();
+    failed.state = ChangeState::Failed;
+    failed.error_code = Some(ErrorCode::InstanceReadinessTimeout);
+    failed.finished_at = Some(T0 + 7);
+    let failed = store
+        .update_change(&failed, ChangeState::Applying)
+        .await
+        .unwrap();
+    assert_eq!(store.change(all[0].id).await.unwrap(), Some(failed.clone()));
+    assert_eq!(failed.error_code, Some(ErrorCode::InstanceReadinessTimeout));
+    assert_eq!(
+        store.update_change(&applying, ChangeState::Applying).await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        store
+            .update_change(
+                &change(&sales, &ada, ChangeKind::Restart),
+                ChangeState::Pending
+            )
+            .await,
+        Err(StoreError::NotFound)
+    );
+
+    let mut done = all[1].clone();
+    done.state = ChangeState::Succeeded;
+    store
+        .update_change(&done, ChangeState::Pending)
+        .await
+        .unwrap();
+    let mut unfinished = vec![all[2].clone(), all[3].clone(), on_api.clone()];
+    unfinished.sort_by_key(|c| c.id);
+    assert_eq!(store.list_unfinished_changes().await.unwrap(), unfinished);
+}
+
+pub async fn versions<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let mut sales = space("sales", &ada);
+    let api = space("api-1", &ada);
+    store.insert_space(&sales).await.unwrap();
+    store.insert_space(&api).await.unwrap();
+    let files = bundle(&sales, "sha256:aaaa");
+    let api_files = bundle(&api, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+    store.insert_bundle(&api_files).await.unwrap();
+    let env = environment("key-1");
+    store.insert_environment(&env).await.unwrap();
+
+    // Numbers start at 1 in each space; the number given is not used.
+    let mut wanted = version(&files);
+    wanted.number = 77;
+    wanted.environment_id = Some(env.id);
+    wanted.settings.capacity.max_instances = Some(3);
+    let one = store.insert_version(&wanted).await.unwrap();
+    assert_eq!(one.number, 1);
+    assert_eq!(store.version(one.id).await.unwrap(), Some(one.clone()));
+    assert_eq!(one.plan, super::plan());
+    assert_eq!(one.settings.capacity.max_instances, Some(3));
+    // A repeat stores nothing and returns the first number.
+    assert_eq!(store.insert_version(&wanted).await.unwrap(), one);
+    let two = store.insert_version(&version(&files)).await.unwrap();
+    let three = store.insert_version(&version(&files)).await.unwrap();
+    assert_eq!((two.number, three.number), (2, 3));
+    let api_one = store.insert_version(&version(&api_files)).await.unwrap();
+    assert_eq!(api_one.number, 1);
+    let mut differs = wanted.clone();
+    differs.definition_version = "2.0.0".to_owned();
+    assert_eq!(
+        store.insert_version(&differs).await,
+        Err(StoreError::Conflict)
+    );
+    let mut no_bundle = version(&files);
+    no_bundle.bundle_id = BundleId::new();
+    assert_eq!(
+        store.insert_version(&no_bundle).await,
+        Err(StoreError::InUse)
+    );
+
+    assert_eq!(store.version(VersionId::new()).await.unwrap(), None);
+    assert_eq!(
+        store.version_by_number(sales.id, 2).await.unwrap(),
+        Some(two.clone())
+    );
+    assert_eq!(store.version_by_number(sales.id, 9).await.unwrap(), None);
+    assert_eq!(store.version_by_number(api.id, 2).await.unwrap(), None);
+    assert_eq!(
+        store.list_versions(sales.id).await.unwrap(),
+        [three.clone(), two.clone(), one.clone()]
+    );
+
+    // Activating a version is an update of the space.
+    sales.active_version_id = Some(three.id);
+    let sales = store.update_space(&sales).await.unwrap();
+    assert_eq!(sales.active_version_id, Some(three.id));
+
+    // The active version cannot be deleted; an old one can, and the
+    // deployment that made it stays, without it.
+    assert_eq!(
+        store.delete_version(three.id, T0 + 1).await,
+        Err(StoreError::InUse)
+    );
+    let mut made_one = deployment(&files, &ada);
+    made_one.state = DeploymentState::Succeeded;
+    made_one.version_id = Some(one.id);
+    store.lock_space(&made_one).await.unwrap();
+    store.delete_version(one.id, T0 + 1).await.unwrap();
+    store.delete_version(one.id, T0 + 1).await.unwrap();
+    assert_eq!(store.version(one.id).await.unwrap(), None);
+    let kept = store.deployment(made_one.id).await.unwrap().unwrap();
+    assert_eq!(
+        (kept.version_id, kept.revision, kept.updated_at),
+        (None, 2, T0 + 1)
+    );
+    assert_eq!(
+        store.list_versions(sales.id).await.unwrap(),
+        [three.clone(), two.clone()]
+    );
+    // A number is not given twice while a higher one is stored.
+    let four = store.insert_version(&version(&files)).await.unwrap();
+    assert_eq!(four.number, 4);
+    // A bundle with versions is kept.
+    assert_eq!(store.delete_bundle(files.id).await, Err(StoreError::InUse));
+}
+
+pub async fn environments<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let sales = space("sales", &ada);
+    store.insert_space(&sales).await.unwrap();
+    let files = bundle(&sales, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+
+    let shared = environment("key-shared");
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let mut private = environment("key-private");
+    private.kind = EnvironmentKind::RRenv;
+    private.private_space_id = Some(sales.id);
+    private.last_used_at = T0 + 500;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let mut idle = environment("key-idle");
+    idle.last_used_at = T0 - 500;
+    for e in [&shared, &private, &idle, &shared] {
+        store.insert_environment(e).await.unwrap();
+    }
+    assert_eq!(
+        store.environment(private.id).await.unwrap(),
+        Some(private.clone())
+    );
+    assert_eq!(
+        store.environment_by_key("key-shared").await.unwrap(),
+        Some(shared.clone())
+    );
+    assert_eq!(store.environment_by_key("key-none").await.unwrap(), None);
+    assert_eq!(store.environment(EnvironmentId::new()).await.unwrap(), None);
+    assert_eq!(
+        store.insert_environment(&environment("key-shared")).await,
+        Err(StoreError::NameTaken)
+    );
+    let mut orphan = environment("key-orphan");
+    orphan.private_space_id = Some(SpaceId::new());
+    assert_eq!(
+        store.insert_environment(&orphan).await,
+        Err(StoreError::InUse)
+    );
+
+    // A change of state compares revisions.
+    let ready = store
+        .set_environment_state(
+            shared.id,
+            1,
+            EnvironmentState::Ready,
+            Some(123_456_789_012),
+            T0 + 3,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (ready.state, ready.size, ready.revision, ready.updated_at),
+        (EnvironmentState::Ready, Some(123_456_789_012), 2, T0 + 3)
+    );
+    assert_eq!(
+        store.environment(shared.id).await.unwrap(),
+        Some(ready.clone())
+    );
+    assert_eq!(
+        store
+            .set_environment_state(shared.id, 1, EnvironmentState::Failed, None, T0 + 4)
+            .await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        store
+            .set_environment_state(EnvironmentId::new(), 1, EnvironmentState::Failed, None, T0)
+            .await,
+        Err(StoreError::NotFound)
+    );
+    assert_eq!(
+        store
+            .list_environments_in_state(EnvironmentState::Building)
+            .await
+            .unwrap(),
+        [private.clone(), idle.clone()]
+    );
+    assert_eq!(
+        store
+            .list_environments_in_state(EnvironmentState::Ready)
+            .await
+            .unwrap(),
+        vec![ready.clone()]
+    );
+    assert_eq!(
+        store
+            .list_environments_in_state(EnvironmentState::Deleting)
+            .await
+            .unwrap(),
+        []
+    );
+
+    // A use is recorded, never moves back, and does not disturb a change
+    // of state made with the revision read before it.
+    store.touch_environment(shared.id, T0 + 900).await.unwrap();
+    store.touch_environment(shared.id, T0 + 100).await.unwrap();
+    store
+        .touch_environment(EnvironmentId::new(), T0)
+        .await
+        .unwrap();
+    let touched = store.environment(shared.id).await.unwrap().unwrap();
+    assert_eq!((touched.last_used_at, touched.revision), (T0 + 900, 2));
+    let deleting = store
+        .set_environment_state(shared.id, 2, EnvironmentState::Deleting, ready.size, T0 + 5)
+        .await
+        .unwrap();
+    assert_eq!(deleting.last_used_at, T0 + 900);
+
+    // Retention: unused since a time, and no version refers to it.
+    let mut uses_idle = version(&files);
+    uses_idle.environment_id = Some(idle.id);
+    let uses_idle = store.insert_version(&uses_idle).await.unwrap();
+    assert_eq!(
+        store
+            .list_environments_unused_since(T0 + 501)
+            .await
+            .unwrap(),
+        vec![private.clone()]
+    );
+    assert_eq!(
+        store
+            .list_environments_unused_since(T0 + 500)
+            .await
+            .unwrap(),
+        []
+    );
+    assert_eq!(
+        store.delete_environment(idle.id, 1).await,
+        Err(StoreError::InUse)
+    );
+    store.delete_version(uses_idle.id, T0).await.unwrap();
+    assert_eq!(
+        store
+            .list_environments_unused_since(T0 + 501)
+            .await
+            .unwrap(),
+        [idle.clone(), private.clone()]
+    );
+
+    // Deleting needs the current revision, and is safe to repeat.
+    assert_eq!(
+        store.delete_environment(shared.id, 1).await,
+        Err(StoreError::Conflict)
+    );
+    store.delete_environment(shared.id, 3).await.unwrap();
+    store.delete_environment(shared.id, 3).await.unwrap();
+    assert_eq!(store.environment_by_key("key-shared").await.unwrap(), None);
+    store.delete_environment(idle.id, 1).await.unwrap();
+}
+
+pub async fn deleting_a_space_with_all_it_owns<S: Store>(store: &S) {
+    let ada = user("ada");
+    let bob = user("bob");
+    store.insert_user(&ada).await.unwrap();
+    store.insert_user(&bob).await.unwrap();
+    let sales = space("sales", &ada);
+    let api = space("api-1", &ada);
+    store.insert_space(&sales).await.unwrap();
+    store.insert_space(&api).await.unwrap();
+
+    // Give both spaces one of everything.
+    let shared_env = environment("key-shared");
+    store.insert_environment(&shared_env).await.unwrap();
+    let signed_in = session(&bob, "s-bob");
+    store.insert_session(&signed_in).await.unwrap();
+    let mut kept = Vec::new();
+    for sp in [&sales, &api] {
+        let n = sp.name.as_str();
+        store
+            .put_access_rule(&AccessRule {
+                created_at: T0,
+                space_id: sp.id,
+                principal: Principal::User(bob.id),
+                role: SpaceRole::Viewer,
+            })
+            .await
+            .unwrap();
+        let secret = SecretChange::Set {
+            name: "KEY".to_owned(),
+            key_id: "key-1".to_owned(),
+            ciphertext: vec![1, 2, 3],
+        };
+        store.change_secret(sp.id, &secret, T0).await.unwrap();
+        store
+            .insert_content_session(&content_session(&signed_in, sp, &format!("c-{n}")))
+            .await
+            .unwrap();
+        store
+            .insert_auth_code(&auth_code(&signed_in, sp, &format!("code-{n}")))
+            .await
+            .unwrap();
+        let files = bundle(sp, "sha256:aaaa");
+        store.insert_bundle(&files).await.unwrap();
+        let mut private_env = environment(&format!("key-private-{n}"));
+        private_env.private_space_id = Some(sp.id);
+        store.insert_environment(&private_env).await.unwrap();
+        let mut with_private = version(&files);
+        with_private.environment_id = Some(private_env.id);
+        let with_private = store.insert_version(&with_private).await.unwrap();
+        let mut with_shared = version(&files);
+        with_shared.environment_id = Some(shared_env.id);
+        let with_shared = store.insert_version(&with_shared).await.unwrap();
+        let mut done = deployment(&files, &ada);
+        done.state = DeploymentState::Succeeded;
+        done.version_id = Some(with_private.id);
+        store.lock_space(&done).await.unwrap();
+        let running = deployment(&files, &ada);
+        store.lock_space(&running).await.unwrap();
+        let restart = change(sp, &ada, ChangeKind::Restart);
+        store.insert_change(&restart).await.unwrap();
+        store
+            .insert_events(&[Event::new("space.created", T0).space(sp.id)])
+            .await
+            .unwrap();
+        let mut current = store.space(sp.id).await.unwrap().unwrap();
+        current.active_version_id = Some(with_shared.id);
+        let current = store.update_space(&current).await.unwrap();
+        kept.push((current, files, private_env, with_private, running, restart));
+    }
+    let (sales_now, files, private_env, a_version, running, restart) = kept.remove(0);
+    let (api_now, api_files, api_env, api_version, api_running, api_restart) = kept.remove(0);
+
+    // The plain delete refuses a space that still owns rows.
+    assert_eq!(
+        store.delete_space(sales.id, sales_now.revision).await,
+        Err(StoreError::InUse)
+    );
+    // The cascade needs the current revision, and changes nothing without.
+    assert_eq!(
+        store.delete_space_cascade(sales.id, 1).await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(store.list_secrets(sales.id).await.unwrap().len(), 1);
+
+    store
+        .delete_space_cascade(sales.id, sales_now.revision)
+        .await
+        .unwrap();
+    store
+        .delete_space_cascade(sales.id, sales_now.revision)
+        .await
+        .unwrap();
+    assert_eq!(store.space(sales.id).await.unwrap(), None);
+    assert_eq!(store.list_access_rules(sales.id).await.unwrap(), []);
+    assert_eq!(store.list_secrets(sales.id).await.unwrap(), []);
+    assert_eq!(
+        store.content_session_by_hash("c-sales").await.unwrap(),
+        None
+    );
+    assert_eq!(store.auth_code_by_hash("code-sales").await.unwrap(), None);
+    assert_eq!(
+        store.list_deployments(sales.id, None, 10).await.unwrap(),
+        []
+    );
+    assert_eq!(store.deployment(running.id).await.unwrap(), None);
+    assert_eq!(store.change(restart.id).await.unwrap(), None);
+    assert_eq!(store.list_versions(sales.id).await.unwrap(), []);
+    assert_eq!(store.version(a_version.id).await.unwrap(), None);
+    assert_eq!(store.bundle(files.id).await.unwrap(), None);
+    assert_eq!(store.environment(private_env.id).await.unwrap(), None);
+
+    // Events are kept, and so is everything that is not the space's.
+    assert_eq!(
+        store
+            .list_events(Some(sales.id), None, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(store.environment(shared_env.id).await.unwrap().is_some());
+    assert!(store.session(signed_in.id).await.unwrap().is_some());
+    assert!(store.user(ada.id).await.unwrap().is_some());
+    assert_eq!(store.space(api.id).await.unwrap(), Some(api_now.clone()));
+    assert_eq!(store.list_access_rules(api.id).await.unwrap().len(), 1);
+    assert_eq!(store.list_secrets(api.id).await.unwrap().len(), 1);
+    assert!(
+        store
+            .content_session_by_hash("c-api-1")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .auth_code_by_hash("code-api-1")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        store
+            .list_deployments(api.id, None, 10)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(store.deployment(api_running.id).await.unwrap().is_some());
+    assert!(store.change(api_restart.id).await.unwrap().is_some());
+    assert_eq!(store.list_versions(api.id).await.unwrap().len(), 2);
+    assert!(store.version(api_version.id).await.unwrap().is_some());
+    assert!(store.bundle(api_files.id).await.unwrap().is_some());
+    assert!(store.environment(api_env.id).await.unwrap().is_some());
+    assert_eq!(
+        store.list_unfinished_deployments().await.unwrap(),
+        [api_running]
+    );
+
+    // The name is free again.
+    store.insert_space(&space("sales", &ada)).await.unwrap();
+}
+
+pub async fn deleting_a_user<S: Store>(store: &S) {
+    let ada = user("ada");
+    let bob = user("bob");
+    store.insert_user(&ada).await.unwrap();
+    store.insert_user(&bob).await.unwrap();
+    let sales = space("sales", &ada);
+    store.insert_space(&sales).await.unwrap();
+    let staff = group("staff");
+    store.insert_group(&staff).await.unwrap();
+
+    // Bob has a token, a session with a content session and a code, a
+    // membership, an identity and a rule.
+    store.insert_token(&token(&bob, "hash-bob")).await.unwrap();
+    let signed_in = session(&bob, "s-bob");
+    store.insert_session(&signed_in).await.unwrap();
+    store
+        .insert_content_session(&content_session(&signed_in, &sales, "c-bob"))
+        .await
+        .unwrap();
+    store
+        .insert_auth_code(&auth_code(&signed_in, &sales, "code-bob"))
+        .await
+        .unwrap();
+    store.add_group_member(staff.id, bob.id, T0).await.unwrap();
+    store.add_group_member(staff.id, ada.id, T0).await.unwrap();
+    store
+        .insert_identity(&Identity {
+            id: IdentityId::new(),
+            created_at: T0,
+            user_id: bob.id,
+            provider: "oidc".to_owned(),
+            subject: "bob".to_owned(),
+        })
+        .await
+        .unwrap();
+    for who in [&ada, &bob] {
+        store
+            .put_access_rule(&AccessRule {
+                created_at: T0,
+                space_id: sales.id,
+                principal: Principal::User(who.id),
+                role: SpaceRole::Collaborator,
+            })
+            .await
+            .unwrap();
+    }
+    store.insert_token(&token(&ada, "hash-ada")).await.unwrap();
+
+    // An account that owns a space, or made a deployment, is kept whole.
+    assert_eq!(store.delete_user(ada.id, 1).await, Err(StoreError::InUse));
+    assert!(store.token_by_hash("hash-ada").await.unwrap().is_some());
+    assert_eq!(store.list_groups_of_user(ada.id).await.unwrap().len(), 1);
+    let files = bundle(&sales, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+    let by_bob = deployment(&files, &bob);
+    store.lock_space(&by_bob).await.unwrap();
+    assert_eq!(store.delete_user(bob.id, 1).await, Err(StoreError::InUse));
+    assert!(store.token_by_hash("hash-bob").await.unwrap().is_some());
+    assert!(store.session(signed_in.id).await.unwrap().is_some());
+    assert!(store.auth_code_by_hash("code-bob").await.unwrap().is_some());
+
+    // Once nothing of that kind refers to it, it goes with what is its own.
+    let sales_now = store.space(sales.id).await.unwrap().unwrap();
+    store
+        .delete_space_cascade(sales.id, sales_now.revision)
+        .await
+        .unwrap();
+    let again = space("sales", &ada);
+    store.insert_space(&again).await.unwrap();
+    store
+        .put_access_rule(&AccessRule {
+            created_at: T0,
+            space_id: again.id,
+            principal: Principal::User(bob.id),
+            role: SpaceRole::Viewer,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store.delete_user(bob.id, 7).await,
+        Err(StoreError::Conflict)
+    );
+    store.delete_user(bob.id, 1).await.unwrap();
+    store.delete_user(bob.id, 1).await.unwrap();
+    assert_eq!(store.user(bob.id).await.unwrap(), None);
+    assert_eq!(store.token_by_hash("hash-bob").await.unwrap(), None);
+    assert_eq!(store.session(signed_in.id).await.unwrap(), None);
+    assert_eq!(
+        store.identity_by_subject("oidc", "bob").await.unwrap(),
+        None
+    );
+    assert_eq!(store.list_access_rules(again.id).await.unwrap(), []);
+    assert_eq!(
+        store.list_group_members(staff.id).await.unwrap(),
+        vec![ada.clone()]
+    );
+    assert!(store.token_by_hash("hash-ada").await.unwrap().is_some());
+    // The name is free again.
+    store.insert_user(&user("bob")).await.unwrap();
 }

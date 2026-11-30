@@ -7,9 +7,17 @@
 pub mod concurrency;
 pub mod crud;
 
-use crate::model::{ServerRole, Space, SpaceKind, User};
+use crate::model::{
+    AuthCode, AuthCodeId, Bundle, Change, ChangeKind, ChangeState, ContentSession,
+    ContentSessionId, Deployment, DeploymentState, Environment, EnvironmentKind, EnvironmentState,
+    Group, ServerRole, Session, Space, SpaceKind, Token, User, Version,
+};
 use crate::repo::Store;
-use openseat_types::id::{SpaceId, UserId};
+use openseat_types::id::{
+    BundleId, ChangeId, DeploymentId, EnvironmentId, GroupId, SessionId, SpaceId, TokenId, UserId,
+    VersionId,
+};
+use openseat_types::plan::Plan;
 use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
 use std::future::Future;
@@ -25,10 +33,27 @@ where
     crud::spaces(&open().await).await;
     crud::leases(&open().await).await;
     crud::events(&open().await).await;
+    crud::groups_and_identities(&open().await).await;
+    crud::tokens(&open().await).await;
+    crud::login_attempts(&open().await).await;
+    crud::sessions(&open().await).await;
+    crud::access_rules(&open().await).await;
+    crud::secrets(&open().await).await;
+    crud::bundles_and_deployments(&open().await).await;
+    crud::changes(&open().await).await;
+    crud::versions(&open().await).await;
+    crud::environments(&open().await).await;
+    crud::deleting_a_space_with_all_it_owns(&open().await).await;
+    crud::deleting_a_user(&open().await).await;
     concurrency::one_lease_two_holders(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::a_retry_after_a_conflict_succeeds(&open().await).await;
     concurrency::a_write_repeated_after_an_unknown_outcome(&open().await).await;
+    concurrency::two_deployments_to_one_space(&open().await).await;
+    concurrency::one_code_used_twice(&open().await).await;
+    concurrency::version_numbers_are_distinct_and_consecutive(&open().await).await;
+    concurrency::no_failed_sign_in_is_lost(&open().await).await;
+    concurrency::every_secret_change_raises_the_revision(&open().await).await;
 }
 
 pub(crate) const T0: i64 = 1_800_000_000_000;
@@ -65,5 +90,165 @@ pub(crate) fn space(name: &str, owner: &User) -> Space {
         active_version_id: None,
         secrets_revision: 0,
         node_id: "node-1".to_owned(),
+    }
+}
+
+pub(crate) fn group(name: &str) -> Group {
+    Group {
+        id: GroupId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        name: name.to_owned(),
+    }
+}
+
+pub(crate) fn token(owner: &User, hash: &str) -> Token {
+    Token {
+        id: TokenId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        user_id: owner.id,
+        hash: hash.to_owned(),
+        scopes: vec!["read".to_owned(), "deploy".to_owned()],
+        expires_at: T0 + 1000,
+        last_used_at: None,
+        label: "laptop".to_owned(),
+    }
+}
+
+pub(crate) fn session(owner: &User, value_hash: &str) -> Session {
+    Session {
+        id: SessionId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        user_id: owner.id,
+        value_hash: value_hash.to_owned(),
+        expires_at: T0 + 1000,
+        last_seen_at: T0,
+    }
+}
+
+pub(crate) fn content_session(from: &Session, of: &Space, value_hash: &str) -> ContentSession {
+    ContentSession {
+        id: ContentSessionId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        session_id: from.id,
+        space_id: of.id,
+        value_hash: value_hash.to_owned(),
+        expires_at: T0 + 1000,
+    }
+}
+
+pub(crate) fn auth_code(from: &Session, of: &Space, code_hash: &str) -> AuthCode {
+    AuthCode {
+        id: AuthCodeId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        code_hash: code_hash.to_owned(),
+        state_hash: "state".to_owned(),
+        session_id: from.id,
+        space_id: of.id,
+        expires_at: T0 + 60_000,
+        used_at: None,
+    }
+}
+
+pub(crate) fn bundle(of: &Space, content_hash: &str) -> Bundle {
+    Bundle {
+        id: BundleId::new(),
+        created_at: T0,
+        space_id: of.id,
+        content_hash: content_hash.to_owned(),
+        size: 4096,
+        file_count: 3,
+    }
+}
+
+pub(crate) fn deployment(of: &Bundle, by: &User) -> Deployment {
+    Deployment {
+        id: DeploymentId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        space_id: of.space_id,
+        bundle_id: of.id,
+        user_id: by.id,
+        state: DeploymentState::Queued,
+        error_code: None,
+        fault: None,
+        version_id: None,
+        finished_at: None,
+        node_id: "node-1".to_owned(),
+    }
+}
+
+pub(crate) fn change(of: &Space, by: &User, kind: ChangeKind) -> Change {
+    Change {
+        id: ChangeId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        space_id: of.id,
+        user_id: by.id,
+        kind,
+        state: ChangeState::Pending,
+        error_code: None,
+        finished_at: None,
+    }
+}
+
+pub(crate) fn plan() -> Plan {
+    serde_json::from_value(serde_json::json!({
+        "plan_version": 1,
+        "slot_unit": "request",
+        "environment": { "kind": "python_uv", "lockfile": "uv.lock" },
+        "launch": {
+            "command": ["{env}/bin/uvicorn", "app:app", "--uds", "{socket}"],
+            "listen": { "kind": "unix_socket" },
+            "env": { "NOTE": "żółć '); DROP TABLE versions; --" }
+        },
+        "readiness": {
+            "kind": "http_get", "path": "/", "expect_status": [200], "interval": "1s"
+        },
+        "routing": { "websocket": true }
+    }))
+    .expect("a valid plan")
+}
+
+pub(crate) fn version(of: &Bundle) -> Version {
+    Version {
+        id: VersionId::new(),
+        created_at: T0,
+        space_id: of.space_id,
+        bundle_id: of.id,
+        number: 0,
+        plan: plan(),
+        plan_version: 1,
+        definition_version: "1.0.0".to_owned(),
+        environment_id: None,
+        interpreter_version: Some("3.13.1".to_owned()),
+        interpreter_path: Some("/opt/python/3.13.1/bin/python3".to_owned()),
+        settings: SpaceSettings::default(),
+    }
+}
+
+pub(crate) fn environment(key: &str) -> Environment {
+    Environment {
+        id: EnvironmentId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        key: key.to_owned(),
+        kind: EnvironmentKind::PythonUv,
+        private_space_id: None,
+        state: EnvironmentState::Building,
+        size: None,
+        last_used_at: T0,
     }
 }

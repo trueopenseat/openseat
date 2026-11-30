@@ -1,9 +1,14 @@
-//! `spaces`.
+//! `spaces`, `access_rules` and `secrets`.
 
-use super::{SqliteStore, corrupt, get, map_error, parsed, parsed_opt, repeated_insert};
-use crate::model::{Space, SpaceKind};
-use crate::repo::{SpaceRepo, StoreError, StoreResult};
-use openseat_types::id::SpaceId;
+use super::{
+    SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt,
+    repeated_insert, word,
+};
+use crate::model::{
+    AccessRule, Millis, Principal, Secret, SecretChange, Space, SpaceKind, SpaceRole,
+};
+use crate::repo::{AccessRepo, SpaceRepo, StoreError, StoreResult};
+use openseat_types::id::{EventId, SpaceId, UserId};
 use openseat_types::project::Visibility;
 use sqlx::sqlite::SqliteRow;
 
@@ -148,6 +153,248 @@ impl SpaceRepo for SqliteStore {
             return Err(StoreError::Conflict);
         }
         Ok(())
+    }
+
+    async fn delete_space_cascade(&self, id: SpaceId, revision: i64) -> StoreResult<()> {
+        let id = id.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let stored: Option<i64> = sqlx::query_scalar("SELECT revision FROM spaces WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        match stored {
+            None => return Ok(()),
+            Some(stored) if stored != revision => return Err(StoreError::Conflict),
+            Some(_) => {}
+        }
+        // In the order that leaves no row referring to a deleted one.
+        for sql in [
+            "DELETE FROM auth_codes WHERE space_id = ?",
+            "DELETE FROM content_sessions WHERE space_id = ?",
+            "DELETE FROM access_rules WHERE space_id = ?",
+            "DELETE FROM secrets WHERE space_id = ?",
+            "DELETE FROM changes WHERE space_id = ?",
+            "DELETE FROM deployments WHERE space_id = ?",
+            "DELETE FROM versions WHERE space_id = ?",
+            "DELETE FROM bundles WHERE space_id = ?",
+            "DELETE FROM environments WHERE private_space_id = ?",
+            "DELETE FROM spaces WHERE id = ?",
+        ] {
+            execute(sqlx::query(sql).bind(&id), &mut *tx).await?;
+        }
+        tx.commit().await.map_err(map_error)
+    }
+}
+
+fn principal_columns(principal: Principal) -> (&'static str, String) {
+    match principal {
+        Principal::User(id) => ("user", id.to_string()),
+        Principal::Group(id) => ("group", id.to_string()),
+    }
+}
+
+fn access_rule_from(row: &SqliteRow) -> StoreResult<AccessRule> {
+    let kind: String = get(row, "principal_kind")?;
+    Ok(AccessRule {
+        created_at: get(row, "created_at")?,
+        space_id: parsed(row, "space_id")?,
+        principal: match kind.as_str() {
+            "user" => Principal::User(parsed(row, "principal_id")?),
+            "group" => Principal::Group(parsed(row, "principal_id")?),
+            _ => return Err(corrupt("principal_kind", &kind)),
+        },
+        role: word(row, "role", SpaceRole::parse)?,
+    })
+}
+
+fn secret_from(row: &SqliteRow) -> StoreResult<Secret> {
+    Ok(Secret {
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+        revision: get(row, "revision")?,
+        space_id: parsed(row, "space_id")?,
+        name: get(row, "name")?,
+        key_id: get(row, "key_id")?,
+        ciphertext: get(row, "ciphertext")?,
+    })
+}
+
+const PUT_RULE: &str = "INSERT INTO access_rules (id, created_at, space_id, principal_kind,
+        principal_id, role)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT (space_id, principal_kind, principal_id) DO UPDATE SET role = excluded.role";
+
+fn put_rule(rule: &AccessRule) -> super::Query<'static> {
+    let (kind, principal) = principal_columns(rule.principal);
+    sqlx::query(PUT_RULE)
+        // Any unique text serves as the row's id; a rule is found by its
+        // space and principal.
+        .bind(EventId::new().to_string())
+        .bind(rule.created_at)
+        .bind(rule.space_id.to_string())
+        .bind(kind)
+        .bind(principal)
+        .bind(rule.role.as_str())
+}
+
+impl AccessRepo for SqliteStore {
+    async fn list_access_rules(&self, space: SpaceId) -> StoreResult<Vec<AccessRule>> {
+        fetch_list(
+            sqlx::query(
+                "SELECT * FROM access_rules WHERE space_id = ?
+                 ORDER BY principal_kind DESC, principal_id",
+            )
+            .bind(space.to_string()),
+            &self.readers,
+            access_rule_from,
+        )
+        .await
+    }
+
+    async fn list_access_rules_of_user(&self, user: UserId) -> StoreResult<Vec<AccessRule>> {
+        fetch_list(
+            sqlx::query(
+                "SELECT * FROM access_rules
+                 WHERE (principal_kind = 'user' AND principal_id = ?1)
+                    OR (principal_kind = 'group' AND principal_id IN
+                        (SELECT group_id FROM group_members WHERE user_id = ?1))
+                 ORDER BY space_id, principal_kind DESC, principal_id",
+            )
+            .bind(user.to_string()),
+            &self.readers,
+            access_rule_from,
+        )
+        .await
+    }
+
+    async fn put_access_rule(&self, rule: &AccessRule) -> StoreResult<()> {
+        execute(put_rule(rule), &self.writer).await?;
+        Ok(())
+    }
+
+    async fn delete_access_rule(&self, space: SpaceId, principal: Principal) -> StoreResult<()> {
+        let (kind, principal) = principal_columns(principal);
+        execute(
+            sqlx::query(
+                "DELETE FROM access_rules
+                 WHERE space_id = ? AND principal_kind = ? AND principal_id = ?",
+            )
+            .bind(space.to_string())
+            .bind(kind)
+            .bind(principal),
+            &self.writer,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn replace_access_rules(&self, space: SpaceId, rules: &[AccessRule]) -> StoreResult<()> {
+        if rules.iter().any(|rule| rule.space_id != space) {
+            return Err(StoreError::Conflict);
+        }
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        execute(
+            sqlx::query("DELETE FROM access_rules WHERE space_id = ?").bind(space.to_string()),
+            &mut *tx,
+        )
+        .await?;
+        for rule in rules {
+            execute(put_rule(rule), &mut *tx).await?;
+        }
+        tx.commit().await.map_err(map_error)
+    }
+
+    async fn secret(&self, space: SpaceId, name: &str) -> StoreResult<Option<Secret>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM secrets WHERE space_id = ? AND name = ?")
+                .bind(space.to_string())
+                .bind(name),
+            &self.readers,
+            secret_from,
+        )
+        .await
+    }
+
+    async fn list_secrets(&self, space: SpaceId) -> StoreResult<Vec<Secret>> {
+        fetch_list(
+            sqlx::query("SELECT * FROM secrets WHERE space_id = ? ORDER BY name")
+                .bind(space.to_string()),
+            &self.readers,
+            secret_from,
+        )
+        .await
+    }
+
+    async fn change_secret(
+        &self,
+        space: SpaceId,
+        change: &SecretChange,
+        now: Millis,
+    ) -> StoreResult<i64> {
+        let space = space.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        // The space's own revision rises too, so that a writer holding the
+        // space as it was cannot store the old `secrets_revision` again.
+        let secrets_revision: Option<i64> = sqlx::query_scalar(
+            "UPDATE spaces SET secrets_revision = secrets_revision + 1,
+                revision = revision + 1, updated_at = ?
+             WHERE id = ?
+             RETURNING secrets_revision",
+        )
+        .bind(now)
+        .bind(&space)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        let Some(secrets_revision) = secrets_revision else {
+            return Err(StoreError::NotFound);
+        };
+        match change {
+            SecretChange::Set {
+                name,
+                key_id,
+                ciphertext,
+            } => {
+                execute(
+                    sqlx::query(
+                        "INSERT INTO secrets (id, created_at, updated_at, revision, space_id,
+                            name, key_id, ciphertext)
+                         VALUES (?1, ?2, ?2, 1, ?3, ?4, ?5, ?6)
+                         ON CONFLICT (space_id, name) DO UPDATE SET
+                            updated_at = excluded.updated_at,
+                            revision = secrets.revision + 1,
+                            key_id = excluded.key_id,
+                            ciphertext = excluded.ciphertext",
+                    )
+                    // Any unique text serves as the row's id; a secret is
+                    // found by its space and name.
+                    .bind(EventId::new().to_string())
+                    .bind(now)
+                    .bind(&space)
+                    .bind(name)
+                    .bind(key_id)
+                    .bind(ciphertext),
+                    &mut *tx,
+                )
+                .await?;
+            }
+            SecretChange::Delete { name } => {
+                let deleted = execute(
+                    sqlx::query("DELETE FROM secrets WHERE space_id = ? AND name = ?")
+                        .bind(&space)
+                        .bind(name),
+                    &mut *tx,
+                )
+                .await?;
+                if deleted == 0 {
+                    // Dropping the transaction undoes the space's revisions.
+                    return Err(StoreError::NotFound);
+                }
+            }
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(secrets_revision)
     }
 }
 

@@ -8,13 +8,24 @@
 //!   [`StoreError::Conflict`] if the stored revision differs; the caller
 //!   reads again and retries.
 //! * The caller supplies every timestamp.
+//! * A method that changes several rows changes all of them or none.
+//! * Rows that expire are expired at the moment `expires_at`: a row is valid
+//!   at `now` if `expires_at > now`.
 
-use crate::model::{Lease, Millis, Space, User};
+use crate::model::{
+    AccessRule, AuthCode, Bundle, Change, ChangeState, ContentSession, Deployment, DeploymentState,
+    Environment, EnvironmentState, Group, Identity, IdentityId, Lease, LoginAttempt, Millis,
+    Principal, Secret, SecretChange, Session, Space, Token, User, Version,
+};
 use openseat_types::event::Event;
-use openseat_types::id::{EventId, SpaceId, UserId};
+use openseat_types::id::{
+    BundleId, ChangeId, DeploymentId, EnvironmentId, EventId, GroupId, SessionId, SpaceId, TokenId,
+    UserId, VersionId,
+};
 use openseat_types::{Error, ErrorCode};
 use std::fmt;
 use std::future::Future;
+use std::net::IpAddr;
 
 /// Why a storage operation failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,8 +37,11 @@ pub enum StoreError {
     NameTaken,
     /// The row does not exist.
     NotFound,
-    /// Other rows still refer to the row.
+    /// Other rows still refer to the row, or the row refers to one that
+    /// does not exist.
     InUse,
+    /// The space already has a deployment that is not over.
+    InProgress,
     /// The disk is full.
     NoSpace,
     /// The database cannot be used: it is unreachable, damaged, newer than
@@ -42,6 +56,9 @@ impl fmt::Display for StoreError {
             StoreError::NameTaken => f.write_str("the name is already taken"),
             StoreError::NotFound => f.write_str("the record does not exist"),
             StoreError::InUse => f.write_str("other records still refer to the record"),
+            StoreError::InProgress => f.write_str(
+                "the space has a deployment in progress; wait for it to end, or cancel it",
+            ),
             StoreError::NoSpace => f.write_str("the disk is full"),
             StoreError::Unavailable(why) => write!(f, "the database is unavailable: {why}"),
         }
@@ -55,6 +72,7 @@ impl From<StoreError> for Error {
         let code = match e {
             StoreError::Conflict | StoreError::InUse => ErrorCode::ConflictRevision,
             StoreError::NameTaken => ErrorCode::ConflictNameTaken,
+            StoreError::InProgress => ErrorCode::DeployInProgress,
             StoreError::NotFound => ErrorCode::RequestNotFound,
             StoreError::NoSpace => ErrorCode::StorageNoSpace,
             StoreError::Unavailable(_) => ErrorCode::StorageDatabaseUnavailable,
@@ -75,6 +93,199 @@ pub trait UserRepo: Send + Sync {
     /// Stores `user` if its `revision` is the stored one. Returns the row as
     /// stored, with the next revision.
     fn update_user(&self, user: &User) -> impl Future<Output = StoreResult<User>> + Send;
+    /// Deletes the account if `revision` is the stored one, with its
+    /// tokens, sessions, content sessions, group memberships, identities
+    /// and the access rules that name it. Fails with
+    /// [`StoreError::InUse`] while a space, deployment or change refers to
+    /// the account. Deleting an account that does not exist succeeds.
+    fn delete_user(
+        &self,
+        id: UserId,
+        revision: i64,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+}
+
+/// Groups, their members, and identities at sign-in providers.
+pub trait GroupRepo: Send + Sync {
+    fn insert_group(&self, group: &Group) -> impl Future<Output = StoreResult<()>> + Send;
+    fn group(&self, id: GroupId) -> impl Future<Output = StoreResult<Option<Group>>> + Send;
+    fn group_by_name(&self, name: &str) -> impl Future<Output = StoreResult<Option<Group>>> + Send;
+    /// All groups, ordered by name.
+    fn list_groups(&self) -> impl Future<Output = StoreResult<Vec<Group>>> + Send;
+    fn update_group(&self, group: &Group) -> impl Future<Output = StoreResult<Group>> + Send;
+    /// Deletes the group if `revision` is the stored one, with its
+    /// memberships and the access rules that name it. Deleting a group that
+    /// does not exist succeeds.
+    fn delete_group(
+        &self,
+        id: GroupId,
+        revision: i64,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+
+    /// Makes the user a member. Does nothing if it is one.
+    fn add_group_member(
+        &self,
+        group: GroupId,
+        user: UserId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Ends the membership. Does nothing if there is none.
+    fn remove_group_member(
+        &self,
+        group: GroupId,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Makes `users` the members of the group, and nobody else.
+    fn set_group_members(
+        &self,
+        group: GroupId,
+        users: &[UserId],
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// The members of a group, ordered by name.
+    fn list_group_members(
+        &self,
+        group: GroupId,
+    ) -> impl Future<Output = StoreResult<Vec<User>>> + Send;
+    /// The groups a user is a member of, ordered by name.
+    fn list_groups_of_user(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<Vec<Group>>> + Send;
+
+    fn insert_identity(&self, identity: &Identity) -> impl Future<Output = StoreResult<()>> + Send;
+    fn identity_by_subject(
+        &self,
+        provider: &str,
+        subject: &str,
+    ) -> impl Future<Output = StoreResult<Option<Identity>>> + Send;
+    /// The identities of a user, oldest first.
+    fn list_identities(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<Vec<Identity>>> + Send;
+    /// Does nothing if the identity does not exist.
+    fn delete_identity(&self, id: IdentityId) -> impl Future<Output = StoreResult<()>> + Send;
+}
+
+/// API tokens and the throttling of sign-ins.
+pub trait TokenRepo: Send + Sync {
+    fn insert_token(&self, token: &Token) -> impl Future<Output = StoreResult<()>> + Send;
+    fn token(&self, id: TokenId) -> impl Future<Output = StoreResult<Option<Token>>> + Send;
+    fn token_by_hash(&self, hash: &str) -> impl Future<Output = StoreResult<Option<Token>>> + Send;
+    /// The tokens of one user, or of all, oldest first.
+    fn list_tokens(
+        &self,
+        user: Option<UserId>,
+    ) -> impl Future<Output = StoreResult<Vec<Token>>> + Send;
+    /// Records that the token was used at `now`. The time never moves back.
+    /// The revision stays: a use is not a change to wait for.
+    fn touch_token(&self, id: TokenId, now: Millis)
+    -> impl Future<Output = StoreResult<()>> + Send;
+    /// Does nothing if the token does not exist.
+    fn delete_token(&self, id: TokenId) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Deletes tokens that expired at or before `now`. Returns how many.
+    fn delete_expired_tokens(&self, now: Millis) -> impl Future<Output = StoreResult<u64>> + Send;
+
+    fn login_attempt(
+        &self,
+        user_name: &str,
+        client_addr: IpAddr,
+    ) -> impl Future<Output = StoreResult<Option<LoginAttempt>>> + Send;
+    /// Stores the count for its name and address. `revision` is the one
+    /// read, or 0 if no row was read; if the stored row has another, the
+    /// result is [`StoreError::Conflict`], and the caller reads again and
+    /// counts again, so that no failure is lost. Returns the row as stored.
+    fn put_login_attempt(
+        &self,
+        attempt: &LoginAttempt,
+    ) -> impl Future<Output = StoreResult<LoginAttempt>> + Send;
+    /// Clears the count. Does nothing if there is none.
+    fn delete_login_attempt(
+        &self,
+        user_name: &str,
+        client_addr: IpAddr,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Deletes counts whose `next_allowed_at` is at or before `now`. Returns
+    /// how many.
+    fn delete_passed_login_attempts(
+        &self,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+}
+
+/// Sign-in sessions, content sessions and the codes that make them.
+pub trait SessionRepo: Send + Sync {
+    fn insert_session(&self, session: &Session) -> impl Future<Output = StoreResult<()>> + Send;
+    fn session(&self, id: SessionId) -> impl Future<Output = StoreResult<Option<Session>>> + Send;
+    fn session_by_hash(
+        &self,
+        value_hash: &str,
+    ) -> impl Future<Output = StoreResult<Option<Session>>> + Send;
+    /// Records a use of the session and its new expiry. `last_seen_at`
+    /// never moves back. The revision stays.
+    fn touch_session(
+        &self,
+        id: SessionId,
+        last_seen_at: Millis,
+        expires_at: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Deletes a session with its content sessions and codes. Does nothing
+    /// if it does not exist.
+    fn delete_session(&self, id: SessionId) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Deletes the sessions of a user, except `keep`, with their content
+    /// sessions and codes. Returns how many sessions.
+    fn delete_sessions_of_user(
+        &self,
+        user: UserId,
+        keep: Option<SessionId>,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// Deletes sessions that expired at or before `now`, with their content
+    /// sessions and codes. Returns how many sessions.
+    fn delete_expired_sessions(&self, now: Millis)
+    -> impl Future<Output = StoreResult<u64>> + Send;
+
+    fn insert_content_session(
+        &self,
+        session: &ContentSession,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn content_session_by_hash(
+        &self,
+        value_hash: &str,
+    ) -> impl Future<Output = StoreResult<Option<ContentSession>>> + Send;
+    /// Ends every content session of a space, for a change of its access.
+    /// Returns how many.
+    fn delete_content_sessions_of_space(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// Deletes content sessions that expired at or before `now`. Returns
+    /// how many.
+    fn delete_expired_content_sessions(
+        &self,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+
+    fn insert_auth_code(&self, code: &AuthCode) -> impl Future<Output = StoreResult<()>> + Send;
+    fn auth_code_by_hash(
+        &self,
+        code_hash: &str,
+    ) -> impl Future<Output = StoreResult<Option<AuthCode>>> + Send;
+    /// Uses the code: marks it used at `now` if it exists, is unused and
+    /// has not expired, and returns it. Of several callers exactly one gets
+    /// the code; the others, and a caller with an unknown, used or expired
+    /// code, get `None`.
+    fn use_auth_code(
+        &self,
+        code_hash: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<AuthCode>>> + Send;
+    /// Deletes codes that expired at or before `now`, used or not. Returns
+    /// how many.
+    fn delete_expired_auth_codes(
+        &self,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
 }
 
 /// Spaces.
@@ -90,6 +301,222 @@ pub trait SpaceRepo: Send + Sync {
     fn delete_space(
         &self,
         id: SpaceId,
+        revision: i64,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Deletes the space if `revision` is the stored one, with its access
+    /// rules, secrets, content sessions, codes, deployments, changes,
+    /// versions, bundles and private environments. Events are kept.
+    /// Deleting a space that does not exist succeeds.
+    fn delete_space_cascade(
+        &self,
+        id: SpaceId,
+        revision: i64,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+}
+
+/// Access rules and secrets of spaces.
+pub trait AccessRepo: Send + Sync {
+    /// The rules of a space: users first, then groups, each by id.
+    fn list_access_rules(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Vec<AccessRule>>> + Send;
+    /// The rules of all spaces that name the user or a group the user is a
+    /// member of, ordered by space.
+    fn list_access_rules_of_user(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<Vec<AccessRule>>> + Send;
+    /// Gives the rule's principal the rule's role in its space, replacing
+    /// the role the principal had.
+    fn put_access_rule(&self, rule: &AccessRule) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Does nothing if the principal has no rule in the space.
+    fn delete_access_rule(
+        &self,
+        space: SpaceId,
+        principal: Principal,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Makes `rules` the rules of the space, and no others. A rule of
+    /// another space is a [`StoreError::Conflict`].
+    fn replace_access_rules(
+        &self,
+        space: SpaceId,
+        rules: &[AccessRule],
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+
+    fn secret(
+        &self,
+        space: SpaceId,
+        name: &str,
+    ) -> impl Future<Output = StoreResult<Option<Secret>>> + Send;
+    /// The secrets of a space, ordered by name.
+    fn list_secrets(&self, space: SpaceId)
+    -> impl Future<Output = StoreResult<Vec<Secret>>> + Send;
+    /// Sets or deletes one secret and raises the space's `secrets_revision`
+    /// and `revision`, together. Returns the new `secrets_revision`.
+    /// [`StoreError::NotFound`] if the space, or the secret to delete, does
+    /// not exist; then nothing changes.
+    fn change_secret(
+        &self,
+        space: SpaceId,
+        change: &SecretChange,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<i64>> + Send;
+}
+
+/// Bundles, deployments, changes and versions.
+pub trait DeploymentRepo: Send + Sync {
+    /// Stores a bundle. [`StoreError::NameTaken`] if the space already has
+    /// a bundle with the content hash under another id.
+    fn insert_bundle(&self, bundle: &Bundle) -> impl Future<Output = StoreResult<()>> + Send;
+    fn bundle(&self, id: BundleId) -> impl Future<Output = StoreResult<Option<Bundle>>> + Send;
+    fn bundle_by_hash(
+        &self,
+        space: SpaceId,
+        content_hash: &str,
+    ) -> impl Future<Output = StoreResult<Option<Bundle>>> + Send;
+    /// The bundles of a space, newest first.
+    fn list_bundles(&self, space: SpaceId)
+    -> impl Future<Output = StoreResult<Vec<Bundle>>> + Send;
+    /// Deletes a bundle. [`StoreError::InUse`] while a version or
+    /// deployment refers to it. Does nothing if it does not exist.
+    fn delete_bundle(&self, id: BundleId) -> impl Future<Output = StoreResult<()>> + Send;
+
+    /// Takes the deploy lock of the deployment's space by storing the
+    /// deployment. This is the only way to create a deployment. A space has
+    /// at most one deployment that is not over; if it has one,
+    /// the result is [`StoreError::InProgress`] and nothing is stored. Of
+    /// several callers at once exactly one succeeds. The lock is given up
+    /// by moving the deployment to a state that ends it. Safe to repeat.
+    fn lock_space(&self, deployment: &Deployment) -> impl Future<Output = StoreResult<()>> + Send;
+    fn deployment(
+        &self,
+        id: DeploymentId,
+    ) -> impl Future<Output = StoreResult<Option<Deployment>>> + Send;
+    /// Deployments of a space, newest first, older than `before`, at most
+    /// `limit`.
+    fn list_deployments(
+        &self,
+        space: SpaceId,
+        before: Option<DeploymentId>,
+        limit: u32,
+    ) -> impl Future<Output = StoreResult<Vec<Deployment>>> + Send;
+    /// Deployments of all spaces that are not over, oldest first. At start
+    /// the Hub marks them as interrupted.
+    fn list_unfinished_deployments(
+        &self,
+    ) -> impl Future<Output = StoreResult<Vec<Deployment>>> + Send;
+    /// Stores the deployment's state, error, version and finishing time if
+    /// its `revision` is the stored one and the stored state is
+    /// `expected`. Otherwise [`StoreError::Conflict`]. Returns the row as
+    /// stored.
+    fn update_deployment(
+        &self,
+        deployment: &Deployment,
+        expected: DeploymentState,
+    ) -> impl Future<Output = StoreResult<Deployment>> + Send;
+
+    fn insert_change(&self, change: &Change) -> impl Future<Output = StoreResult<()>> + Send;
+    fn change(&self, id: ChangeId) -> impl Future<Output = StoreResult<Option<Change>>> + Send;
+    /// Changes of a space, newest first, older than `before`, at most
+    /// `limit`.
+    fn list_changes(
+        &self,
+        space: SpaceId,
+        before: Option<ChangeId>,
+        limit: u32,
+    ) -> impl Future<Output = StoreResult<Vec<Change>>> + Send;
+    /// Changes of all spaces that are not over, oldest first.
+    fn list_unfinished_changes(&self) -> impl Future<Output = StoreResult<Vec<Change>>> + Send;
+    /// As [`DeploymentRepo::update_deployment`], for a change's state,
+    /// error and finishing time.
+    fn update_change(
+        &self,
+        change: &Change,
+        expected: ChangeState,
+    ) -> impl Future<Output = StoreResult<Change>> + Send;
+
+    /// Stores a version under the next number of its space: one more than
+    /// the highest stored, starting at 1. The `number` given is not used.
+    /// Versions inserted at once get distinct numbers. Returns the row as
+    /// stored. Safe to repeat: the repeat returns the number given the
+    /// first time.
+    fn insert_version(
+        &self,
+        version: &Version,
+    ) -> impl Future<Output = StoreResult<Version>> + Send;
+    fn version(&self, id: VersionId) -> impl Future<Output = StoreResult<Option<Version>>> + Send;
+    fn version_by_number(
+        &self,
+        space: SpaceId,
+        number: i64,
+    ) -> impl Future<Output = StoreResult<Option<Version>>> + Send;
+    /// The versions of a space, newest first.
+    fn list_versions(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Vec<Version>>> + Send;
+    /// Deletes a version, and clears it from the deployments that produced
+    /// it. [`StoreError::InUse`] if it is the active version of its space.
+    /// Does nothing if it does not exist.
+    fn delete_version(
+        &self,
+        id: VersionId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+}
+
+/// Environments.
+pub trait EnvironmentRepo: Send + Sync {
+    /// Stores an environment. [`StoreError::NameTaken`] if the key is
+    /// stored under another id.
+    fn insert_environment(
+        &self,
+        environment: &Environment,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn environment(
+        &self,
+        id: EnvironmentId,
+    ) -> impl Future<Output = StoreResult<Option<Environment>>> + Send;
+    fn environment_by_key(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = StoreResult<Option<Environment>>> + Send;
+    /// Environments in a state, oldest first.
+    fn list_environments_in_state(
+        &self,
+        state: EnvironmentState,
+    ) -> impl Future<Output = StoreResult<Vec<Environment>>> + Send;
+    /// Environments that no version refers to and that were last used
+    /// before `cutoff`, least recently used first.
+    fn list_environments_unused_since(
+        &self,
+        cutoff: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<Environment>>> + Send;
+    /// Stores a new state and size if `revision` is the stored one.
+    /// Returns the row as stored.
+    fn set_environment_state(
+        &self,
+        id: EnvironmentId,
+        revision: i64,
+        state: EnvironmentState,
+        size: Option<i64>,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Environment>> + Send;
+    /// Records that the environment was used at `now`. The time never
+    /// moves back. The revision stays, so that a use does not make a change
+    /// of state fail.
+    fn touch_environment(
+        &self,
+        id: EnvironmentId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Deletes the environment if `revision` is the stored one.
+    /// [`StoreError::InUse`] while a version refers to it. Deleting an
+    /// environment that does not exist succeeds.
+    fn delete_environment(
+        &self,
+        id: EnvironmentId,
         revision: i64,
     ) -> impl Future<Output = StoreResult<()>> + Send;
 }
@@ -136,6 +563,30 @@ pub trait EventRepo: Send + Sync {
 }
 
 /// Everything a database implementation provides.
-pub trait Store: UserRepo + SpaceRepo + LeaseRepo + EventRepo {}
+pub trait Store:
+    UserRepo
+    + GroupRepo
+    + TokenRepo
+    + SessionRepo
+    + SpaceRepo
+    + AccessRepo
+    + DeploymentRepo
+    + EnvironmentRepo
+    + LeaseRepo
+    + EventRepo
+{
+}
 
-impl<T: UserRepo + SpaceRepo + LeaseRepo + EventRepo> Store for T {}
+impl<T> Store for T where
+    T: UserRepo
+        + GroupRepo
+        + TokenRepo
+        + SessionRepo
+        + SpaceRepo
+        + AccessRepo
+        + DeploymentRepo
+        + EnvironmentRepo
+        + LeaseRepo
+        + EventRepo
+{
+}

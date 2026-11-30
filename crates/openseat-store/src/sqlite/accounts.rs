@@ -1,10 +1,15 @@
-//! `users`.
+//! `users`, `groups`, `group_members`, `identities`, `tokens` and
+//! `login_attempts`.
 
-use super::{SqliteStore, corrupt, get, map_error, parsed, repeated_insert};
-use crate::model::{ServerRole, User};
-use crate::repo::{StoreError, StoreResult, UserRepo};
-use openseat_types::id::UserId;
+use super::{
+    SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, json, map_error, parsed,
+    repeated_insert, unmatched,
+};
+use crate::model::{Group, Identity, IdentityId, LoginAttempt, Millis, ServerRole, Token, User};
+use crate::repo::{GroupRepo, StoreError, StoreResult, TokenRepo, UserRepo};
+use openseat_types::id::{EventId, GroupId, TokenId, UserId};
 use sqlx::sqlite::SqliteRow;
+use std::net::IpAddr;
 
 fn user_from(row: &SqliteRow) -> StoreResult<User> {
     let role: String = get(row, "role")?;
@@ -107,6 +112,479 @@ impl UserRepo for SqliteStore {
             ..user.clone()
         })
     }
+
+    async fn delete_user(&self, id: UserId, revision: i64) -> StoreResult<()> {
+        let id = id.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let stored: Option<i64> = sqlx::query_scalar("SELECT revision FROM users WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        match stored {
+            None => return Ok(()),
+            Some(stored) if stored != revision => return Err(StoreError::Conflict),
+            Some(_) => {}
+        }
+        for sql in [
+            "DELETE FROM auth_codes
+             WHERE session_id IN (SELECT id FROM sessions WHERE user_id = ?)",
+            "DELETE FROM content_sessions
+             WHERE session_id IN (SELECT id FROM sessions WHERE user_id = ?)",
+            "DELETE FROM sessions WHERE user_id = ?",
+            "DELETE FROM tokens WHERE user_id = ?",
+            "DELETE FROM group_members WHERE user_id = ?",
+            "DELETE FROM identities WHERE user_id = ?",
+            "DELETE FROM access_rules WHERE principal_kind = 'user' AND principal_id = ?",
+            // Fails, and undoes the above, while a space, deployment or
+            // change refers to the account.
+            "DELETE FROM users WHERE id = ?",
+        ] {
+            execute(sqlx::query(sql).bind(&id), &mut *tx).await?;
+        }
+        tx.commit().await.map_err(map_error)
+    }
+}
+
+fn group_from(row: &SqliteRow) -> StoreResult<Group> {
+    Ok(Group {
+        id: parsed(row, "id")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+        revision: get(row, "revision")?,
+        name: get(row, "name")?,
+    })
+}
+
+fn identity_from(row: &SqliteRow) -> StoreResult<Identity> {
+    Ok(Identity {
+        id: parsed(row, "id")?,
+        created_at: get(row, "created_at")?,
+        user_id: parsed(row, "user_id")?,
+        provider: get(row, "provider")?,
+        subject: get(row, "subject")?,
+    })
+}
+
+const ADD_MEMBER: &str = "INSERT INTO group_members (id, created_at, group_id, user_id)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT (group_id, user_id) DO NOTHING";
+
+impl GroupRepo for SqliteStore {
+    async fn insert_group(&self, group: &Group) -> StoreResult<()> {
+        let changed = execute(
+            sqlx::query(
+                "INSERT INTO groups (id, created_at, updated_at, revision, name)
+                 VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(group.id.to_string())
+            .bind(group.created_at)
+            .bind(group.updated_at)
+            .bind(group.revision)
+            .bind(&group.name),
+            &self.writer,
+        )
+        .await?;
+        if changed == 0 {
+            return repeated_insert(self.group_on(&self.writer, group.id).await?, group);
+        }
+        Ok(())
+    }
+
+    async fn group(&self, id: GroupId) -> StoreResult<Option<Group>> {
+        self.group_on(&self.readers, id).await
+    }
+
+    async fn group_by_name(&self, name: &str) -> StoreResult<Option<Group>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM groups WHERE name = ?").bind(name),
+            &self.readers,
+            group_from,
+        )
+        .await
+    }
+
+    async fn list_groups(&self) -> StoreResult<Vec<Group>> {
+        fetch_list(
+            sqlx::query("SELECT * FROM groups ORDER BY name"),
+            &self.readers,
+            group_from,
+        )
+        .await
+    }
+
+    async fn update_group(&self, group: &Group) -> StoreResult<Group> {
+        let changed = execute(
+            sqlx::query(
+                "UPDATE groups SET updated_at = ?, revision = revision + 1, name = ?
+                 WHERE id = ? AND revision = ?",
+            )
+            .bind(group.updated_at)
+            .bind(&group.name)
+            .bind(group.id.to_string())
+            .bind(group.revision),
+            &self.writer,
+        )
+        .await?;
+        if changed == 0 {
+            return Err(unmatched(self.group_on(&self.writer, group.id).await?));
+        }
+        Ok(Group {
+            revision: group.revision + 1,
+            ..group.clone()
+        })
+    }
+
+    async fn delete_group(&self, id: GroupId, revision: i64) -> StoreResult<()> {
+        let id = id.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let stored: Option<i64> = sqlx::query_scalar("SELECT revision FROM groups WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        match stored {
+            None => return Ok(()),
+            Some(stored) if stored != revision => return Err(StoreError::Conflict),
+            Some(_) => {}
+        }
+        for sql in [
+            "DELETE FROM group_members WHERE group_id = ?",
+            "DELETE FROM access_rules WHERE principal_kind = 'group' AND principal_id = ?",
+            "DELETE FROM groups WHERE id = ?",
+        ] {
+            execute(sqlx::query(sql).bind(&id), &mut *tx).await?;
+        }
+        tx.commit().await.map_err(map_error)
+    }
+
+    async fn add_group_member(&self, group: GroupId, user: UserId, now: Millis) -> StoreResult<()> {
+        execute(
+            sqlx::query(ADD_MEMBER)
+                // Any unique text serves as the row's id; a membership is
+                // found by its group and user.
+                .bind(EventId::new().to_string())
+                .bind(now)
+                .bind(group.to_string())
+                .bind(user.to_string()),
+            &self.writer,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn remove_group_member(&self, group: GroupId, user: UserId) -> StoreResult<()> {
+        execute(
+            sqlx::query("DELETE FROM group_members WHERE group_id = ? AND user_id = ?")
+                .bind(group.to_string())
+                .bind(user.to_string()),
+            &self.writer,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn set_group_members(
+        &self,
+        group: GroupId,
+        users: &[UserId],
+        now: Millis,
+    ) -> StoreResult<()> {
+        let group = group.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        // Members that stay keep their rows: only the others are removed.
+        let wanted = serde_json::to_string(&users).expect("ids serialise to JSON");
+        execute(
+            sqlx::query(
+                "DELETE FROM group_members
+                 WHERE group_id = ? AND user_id NOT IN (SELECT value FROM json_each(?))",
+            )
+            .bind(&group)
+            .bind(wanted),
+            &mut *tx,
+        )
+        .await?;
+        for user in users {
+            execute(
+                sqlx::query(ADD_MEMBER)
+                    .bind(EventId::new().to_string())
+                    .bind(now)
+                    .bind(&group)
+                    .bind(user.to_string()),
+                &mut *tx,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(map_error)
+    }
+
+    async fn list_group_members(&self, group: GroupId) -> StoreResult<Vec<User>> {
+        fetch_list(
+            sqlx::query(
+                "SELECT users.* FROM users
+                 JOIN group_members ON group_members.user_id = users.id
+                 WHERE group_members.group_id = ?
+                 ORDER BY users.name",
+            )
+            .bind(group.to_string()),
+            &self.readers,
+            user_from,
+        )
+        .await
+    }
+
+    async fn list_groups_of_user(&self, user: UserId) -> StoreResult<Vec<Group>> {
+        fetch_list(
+            sqlx::query(
+                "SELECT groups.* FROM groups
+                 JOIN group_members ON group_members.group_id = groups.id
+                 WHERE group_members.user_id = ?
+                 ORDER BY groups.name",
+            )
+            .bind(user.to_string()),
+            &self.readers,
+            group_from,
+        )
+        .await
+    }
+
+    async fn insert_identity(&self, identity: &Identity) -> StoreResult<()> {
+        let changed = execute(
+            sqlx::query(
+                "INSERT INTO identities (id, created_at, user_id, provider, subject)
+                 VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(identity.id.to_string())
+            .bind(identity.created_at)
+            .bind(identity.user_id.to_string())
+            .bind(&identity.provider)
+            .bind(&identity.subject),
+            &self.writer,
+        )
+        .await?;
+        if changed == 0 {
+            let stored = fetch_opt(
+                sqlx::query("SELECT * FROM identities WHERE id = ?").bind(identity.id.to_string()),
+                &self.writer,
+                identity_from,
+            )
+            .await?;
+            return repeated_insert(stored, identity);
+        }
+        Ok(())
+    }
+
+    async fn identity_by_subject(
+        &self,
+        provider: &str,
+        subject: &str,
+    ) -> StoreResult<Option<Identity>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM identities WHERE provider = ? AND subject = ?")
+                .bind(provider)
+                .bind(subject),
+            &self.readers,
+            identity_from,
+        )
+        .await
+    }
+
+    async fn list_identities(&self, user: UserId) -> StoreResult<Vec<Identity>> {
+        fetch_list(
+            sqlx::query("SELECT * FROM identities WHERE user_id = ? ORDER BY id")
+                .bind(user.to_string()),
+            &self.readers,
+            identity_from,
+        )
+        .await
+    }
+
+    async fn delete_identity(&self, id: IdentityId) -> StoreResult<()> {
+        execute(
+            sqlx::query("DELETE FROM identities WHERE id = ?").bind(id.to_string()),
+            &self.writer,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+fn token_from(row: &SqliteRow) -> StoreResult<Token> {
+    Ok(Token {
+        id: parsed(row, "id")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+        revision: get(row, "revision")?,
+        user_id: parsed(row, "user_id")?,
+        hash: get(row, "hash")?,
+        scopes: json(row, "scopes")?,
+        expires_at: get(row, "expires_at")?,
+        last_used_at: get(row, "last_used_at")?,
+        label: get(row, "label")?,
+    })
+}
+
+fn login_attempt_from(row: &SqliteRow) -> StoreResult<LoginAttempt> {
+    Ok(LoginAttempt {
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+        revision: get(row, "revision")?,
+        user_name: get(row, "user_name")?,
+        client_addr: parsed(row, "client_addr")?,
+        failures: get(row, "failures")?,
+        next_allowed_at: get(row, "next_allowed_at")?,
+    })
+}
+
+impl TokenRepo for SqliteStore {
+    async fn insert_token(&self, token: &Token) -> StoreResult<()> {
+        let changed = execute(
+            sqlx::query(
+                "INSERT INTO tokens (id, created_at, updated_at, revision, user_id, hash, scopes,
+                    expires_at, last_used_at, label)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(token.id.to_string())
+            .bind(token.created_at)
+            .bind(token.updated_at)
+            .bind(token.revision)
+            .bind(token.user_id.to_string())
+            .bind(&token.hash)
+            .bind(serde_json::to_string(&token.scopes).expect("scopes serialise to JSON"))
+            .bind(token.expires_at)
+            .bind(token.last_used_at)
+            .bind(&token.label),
+            &self.writer,
+        )
+        .await?;
+        if changed == 0 {
+            return repeated_insert(self.token_on(&self.writer, token.id).await?, token);
+        }
+        Ok(())
+    }
+
+    async fn token(&self, id: TokenId) -> StoreResult<Option<Token>> {
+        self.token_on(&self.readers, id).await
+    }
+
+    async fn token_by_hash(&self, hash: &str) -> StoreResult<Option<Token>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM tokens WHERE hash = ?").bind(hash),
+            &self.readers,
+            token_from,
+        )
+        .await
+    }
+
+    async fn list_tokens(&self, user: Option<UserId>) -> StoreResult<Vec<Token>> {
+        fetch_list(
+            sqlx::query("SELECT * FROM tokens WHERE ?1 IS NULL OR user_id = ?1 ORDER BY id")
+                .bind(user.map(|u| u.to_string())),
+            &self.readers,
+            token_from,
+        )
+        .await
+    }
+
+    async fn touch_token(&self, id: TokenId, now: Millis) -> StoreResult<()> {
+        execute(
+            sqlx::query(
+                "UPDATE tokens SET last_used_at = MAX(COALESCE(last_used_at, ?1), ?1)
+                 WHERE id = ?2",
+            )
+            .bind(now)
+            .bind(id.to_string()),
+            &self.writer,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_token(&self, id: TokenId) -> StoreResult<()> {
+        execute(
+            sqlx::query("DELETE FROM tokens WHERE id = ?").bind(id.to_string()),
+            &self.writer,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_expired_tokens(&self, now: Millis) -> StoreResult<u64> {
+        execute(
+            sqlx::query("DELETE FROM tokens WHERE expires_at <= ?").bind(now),
+            &self.writer,
+        )
+        .await
+    }
+
+    async fn login_attempt(
+        &self,
+        user_name: &str,
+        client_addr: IpAddr,
+    ) -> StoreResult<Option<LoginAttempt>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM login_attempts WHERE user_name = ? AND client_addr = ?")
+                .bind(user_name)
+                .bind(client_addr.to_string()),
+            &self.readers,
+            login_attempt_from,
+        )
+        .await
+    }
+
+    async fn put_login_attempt(&self, attempt: &LoginAttempt) -> StoreResult<LoginAttempt> {
+        // One statement decides: it inserts the first count, and replaces a
+        // stored one only if that is the one the caller read.
+        let stored = fetch_opt(
+            sqlx::query(
+                "INSERT INTO login_attempts (id, created_at, updated_at, revision, user_name,
+                    client_addr, failures, next_allowed_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (user_name, client_addr) DO UPDATE SET
+                    updated_at = excluded.updated_at,
+                    revision = login_attempts.revision + 1,
+                    failures = excluded.failures,
+                    next_allowed_at = excluded.next_allowed_at
+                 WHERE login_attempts.revision = ?8
+                 RETURNING *",
+            )
+            // Any unique text serves as the row's id.
+            .bind(EventId::new().to_string())
+            .bind(attempt.created_at)
+            .bind(attempt.updated_at)
+            .bind(&attempt.user_name)
+            .bind(attempt.client_addr.to_string())
+            .bind(attempt.failures)
+            .bind(attempt.next_allowed_at)
+            .bind(attempt.revision),
+            &self.writer,
+            login_attempt_from,
+        )
+        .await?;
+        stored.ok_or(StoreError::Conflict)
+    }
+
+    async fn delete_login_attempt(&self, user_name: &str, client_addr: IpAddr) -> StoreResult<()> {
+        execute(
+            sqlx::query("DELETE FROM login_attempts WHERE user_name = ? AND client_addr = ?")
+                .bind(user_name)
+                .bind(client_addr.to_string()),
+            &self.writer,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_passed_login_attempts(&self, now: Millis) -> StoreResult<u64> {
+        execute(
+            sqlx::query("DELETE FROM login_attempts WHERE next_allowed_at <= ?").bind(now),
+            &self.writer,
+        )
+        .await
+    }
 }
 
 impl SqliteStore {
@@ -121,5 +599,23 @@ impl SqliteStore {
             .as_ref()
             .map(user_from)
             .transpose()
+    }
+
+    async fn group_on(&self, pool: &sqlx::SqlitePool, id: GroupId) -> StoreResult<Option<Group>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM groups WHERE id = ?").bind(id.to_string()),
+            pool,
+            group_from,
+        )
+        .await
+    }
+
+    async fn token_on(&self, pool: &sqlx::SqlitePool, id: TokenId) -> StoreResult<Option<Token>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM tokens WHERE id = ?").bind(id.to_string()),
+            pool,
+            token_from,
+        )
+        .await
     }
 }

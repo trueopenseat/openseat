@@ -1,7 +1,9 @@
 //! Cases with more than one writer.
 
-use super::{T0, user};
+use super::{T0, auth_code, bundle, deployment, session, space, user, version};
+use crate::model::{DeploymentState, LoginAttempt, SecretChange};
 use crate::repo::{Store, StoreError};
+use std::net::IpAddr;
 
 const WRITERS: usize = 16;
 
@@ -100,4 +102,211 @@ pub async fn a_write_repeated_after_an_unknown_outcome<S: Store>(store: &S) {
     let stored = store.update_user(&change).await.unwrap();
     assert_eq!(store.update_user(&change).await, Err(StoreError::Conflict));
     assert_eq!(store.user(row.id).await.unwrap(), Some(stored));
+}
+
+/// Many deployments to one space start at once. Exactly one gets the
+/// space's lock, and the others are told that one is in progress.
+pub async fn two_deployments_to_one_space<S: Store + Clone + 'static>(store: &S) {
+    let owner = user("owner");
+    store.insert_user(&owner).await.unwrap();
+    let sales = space("sales", &owner);
+    store.insert_space(&sales).await.unwrap();
+    let files = bundle(&sales, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+
+    for round in 0..3 {
+        let mut attempts = Vec::new();
+        for _ in 0..WRITERS {
+            let store = store.clone();
+            let mine = deployment(&files, &owner);
+            attempts.push(tokio::spawn(async move {
+                store.lock_space(&mine).await.map(|()| mine)
+            }));
+        }
+        let mut won = Vec::new();
+        for attempt in attempts {
+            match attempt.await.unwrap() {
+                Ok(deployment) => won.push(deployment),
+                Err(e) => assert_eq!(e, StoreError::InProgress),
+            }
+        }
+        assert_eq!(won.len(), 1, "exactly one deployment starts");
+        let unfinished = store.list_unfinished_deployments().await.unwrap();
+        assert_eq!(unfinished, won);
+        assert_eq!(
+            store
+                .list_deployments(sales.id, None, 100)
+                .await
+                .unwrap()
+                .len(),
+            round + 1,
+            "the refused deployments are not stored"
+        );
+        // Ending it frees the lock for the next round.
+        let mut over = won.remove(0);
+        over.state = DeploymentState::Failed;
+        store
+            .update_deployment(&over, DeploymentState::Queued)
+            .await
+            .unwrap();
+    }
+}
+
+/// Many callers present one code at once. Exactly one gets it.
+pub async fn one_code_used_twice<S: Store + Clone + 'static>(store: &S) {
+    let owner = user("owner");
+    store.insert_user(&owner).await.unwrap();
+    let sales = space("sales", &owner);
+    store.insert_space(&sales).await.unwrap();
+    let signed_in = session(&owner, "s-1");
+    store.insert_session(&signed_in).await.unwrap();
+    let code = auth_code(&signed_in, &sales, "code-1");
+    store.insert_auth_code(&code).await.unwrap();
+
+    let mut uses = Vec::new();
+    for n in 0..WRITERS {
+        let store = store.clone();
+        uses.push(tokio::spawn(async move {
+            store.use_auth_code("code-1", T0 + n as i64).await.unwrap()
+        }));
+    }
+    let mut given = Vec::new();
+    for use_ in uses {
+        if let Some(code) = use_.await.unwrap() {
+            given.push(code);
+        }
+    }
+    assert_eq!(given.len(), 1, "exactly one caller gets the code");
+    assert_eq!(given[0].id, code.id);
+    assert_eq!(
+        store.auth_code_by_hash("code-1").await.unwrap(),
+        Some(given.remove(0))
+    );
+}
+
+/// Many versions of one space are stored at once. Their numbers are
+/// distinct and have no gap.
+pub async fn version_numbers_are_distinct_and_consecutive<S: Store + Clone + 'static>(store: &S) {
+    let owner = user("owner");
+    store.insert_user(&owner).await.unwrap();
+    let sales = space("sales", &owner);
+    let other = space("other", &owner);
+    store.insert_space(&sales).await.unwrap();
+    store.insert_space(&other).await.unwrap();
+    let files = bundle(&sales, "sha256:aaaa");
+    let other_files = bundle(&other, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+    store.insert_bundle(&other_files).await.unwrap();
+
+    let mut inserts = Vec::new();
+    for n in 0..2 * WRITERS {
+        let store = store.clone();
+        // Two spaces at once: each counts for itself.
+        let mine = version(if n % 2 == 0 { &files } else { &other_files });
+        inserts.push(tokio::spawn(async move {
+            let stored = store.insert_version(&mine).await.unwrap();
+            // A repeat by the same caller gets the same number.
+            assert_eq!(store.insert_version(&mine).await.unwrap(), stored);
+            stored
+        }));
+    }
+    let mut numbers = (Vec::new(), Vec::new());
+    for insert in inserts {
+        let stored = insert.await.unwrap();
+        if stored.space_id == sales.id {
+            numbers.0.push(stored.number);
+        } else {
+            numbers.1.push(stored.number);
+        }
+    }
+    let expected: Vec<i64> = (1..=WRITERS as i64).collect();
+    for mut of_space in [numbers.0, numbers.1] {
+        of_space.sort_unstable();
+        assert_eq!(of_space, expected);
+    }
+    let stored: Vec<i64> = store
+        .list_versions(sales.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|v| v.number)
+        .collect();
+    assert_eq!(stored, expected.iter().rev().copied().collect::<Vec<_>>());
+}
+
+/// Many failed sign-ins for one name from one address are counted at once,
+/// each reading the count and writing one more. None is lost.
+pub async fn no_failed_sign_in_is_lost<S: Store + Clone + 'static>(store: &S) {
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    let mut counters = Vec::new();
+    for _ in 0..WRITERS {
+        let store = store.clone();
+        counters.push(tokio::spawn(async move {
+            loop {
+                let mut row =
+                    store
+                        .login_attempt("ada", addr)
+                        .await
+                        .unwrap()
+                        .unwrap_or(LoginAttempt {
+                            created_at: T0,
+                            updated_at: T0,
+                            revision: 0,
+                            user_name: "ada".to_owned(),
+                            client_addr: addr,
+                            failures: 0,
+                            next_allowed_at: T0,
+                        });
+                row.failures += 1;
+                match store.put_login_attempt(&row).await {
+                    Ok(_) => return,
+                    Err(StoreError::Conflict) => tokio::task::yield_now().await,
+                    Err(other) => panic!("unexpected error: {other}"),
+                }
+            }
+        }));
+    }
+    for counter in counters {
+        counter.await.unwrap();
+    }
+    let end = store.login_attempt("ada", addr).await.unwrap().unwrap();
+    assert_eq!(end.failures, WRITERS as i64);
+    assert_eq!(end.revision, WRITERS as i64);
+}
+
+/// Many secrets of one space change at once. The secrets revision counts
+/// every change, and every caller is given a different one.
+pub async fn every_secret_change_raises_the_revision<S: Store + Clone + 'static>(store: &S) {
+    let owner = user("owner");
+    store.insert_user(&owner).await.unwrap();
+    let sales = space("sales", &owner);
+    store.insert_space(&sales).await.unwrap();
+
+    let mut changes = Vec::new();
+    for n in 0..WRITERS {
+        let store = store.clone();
+        let space_id = sales.id;
+        changes.push(tokio::spawn(async move {
+            let change = SecretChange::Set {
+                // Half the writers set the same name.
+                name: format!("NAME_{}", n % (WRITERS / 2)),
+                key_id: "key-1".to_owned(),
+                ciphertext: vec![n as u8],
+            };
+            store.change_secret(space_id, &change, T0).await.unwrap()
+        }));
+    }
+    let mut revisions = Vec::new();
+    for change in changes {
+        revisions.push(change.await.unwrap());
+    }
+    revisions.sort_unstable();
+    assert_eq!(revisions, (1..=WRITERS as i64).collect::<Vec<_>>());
+    let end = store.space(sales.id).await.unwrap().unwrap();
+    assert_eq!(end.secrets_revision, WRITERS as i64);
+    assert_eq!(end.revision, 1 + WRITERS as i64);
+    assert_eq!(
+        store.list_secrets(sales.id).await.unwrap().len(),
+        WRITERS / 2
+    );
 }
