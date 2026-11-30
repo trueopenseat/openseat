@@ -1,0 +1,206 @@
+//! The SQLite implementation: one file in the data directory, used by one
+//! process.
+
+mod accounts;
+mod events;
+mod leases;
+mod spaces;
+
+pub use events::EventWriter;
+
+use crate::model::Millis;
+use crate::repo::{StoreError, StoreResult};
+use sqlx::Row;
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow,
+    SqliteSynchronous,
+};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::Path;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The migrations, in order. Forward-only: a file is never changed after a
+/// release contains it.
+const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../../migrations/sqlite/0001_initial.sql"))];
+
+/// A store over one SQLite file.
+#[derive(Clone)]
+pub struct SqliteStore {
+    /// One connection: SQLite has one writer, and one connection makes every
+    /// write wait its turn here and not fail as busy in the database.
+    writer: SqlitePool,
+    readers: SqlitePool,
+    /// Held for as long as any clone of the store lives.
+    _process_lock: Arc<File>,
+}
+
+impl SqliteStore {
+    /// Opens the database at `path`, creating it if absent, and applies
+    /// pending migrations.
+    ///
+    /// Fails with [`StoreError::Unavailable`] if another process has the
+    /// database open, or if the database was written by a newer release.
+    pub async fn open(path: &Path, now: Millis) -> StoreResult<SqliteStore> {
+        let process_lock = lock_for_this_process(path)?;
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+        let writer = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone().create_if_missing(true))
+            .await
+            .map_err(map_error)?;
+        migrate(&writer, now).await?;
+        let readers = SqlitePoolOptions::new()
+            .max_connections(8)
+            .connect_with(options.read_only(true))
+            .await
+            .map_err(map_error)?;
+        Ok(SqliteStore {
+            writer,
+            readers,
+            _process_lock: Arc::new(process_lock),
+        })
+    }
+
+    /// The number of the newest migration this release knows.
+    pub fn schema_version() -> i64 {
+        MIGRATIONS[MIGRATIONS.len() - 1].0
+    }
+
+    /// Closes the connections. Outstanding clones stop working.
+    pub async fn close(&self) {
+        self.writer.close().await;
+        self.readers.close().await;
+    }
+}
+
+/// Takes the lock that keeps a second process off the database. SQLite's own
+/// locks let several processes share a file; the Hub relies on being alone,
+/// because state it holds in memory would otherwise go stale.
+fn lock_for_this_process(path: &Path) -> StoreResult<File> {
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| {
+            StoreError::Unavailable(format!(
+                "cannot open the lock file {}: {e}",
+                Path::new(&lock_path).display()
+            ))
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(StoreError::Unavailable(format!(
+            "another process has the database {} open",
+            path.display()
+        ))),
+        Err(TryLockError::Error(e)) => Err(StoreError::Unavailable(format!(
+            "cannot lock the database {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+async fn migrate(writer: &SqlitePool, now: Millis) -> StoreResult<()> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            number INTEGER PRIMARY KEY NOT NULL,
+            applied_at INTEGER NOT NULL
+        ) STRICT",
+    )
+    .execute(writer)
+    .await
+    .map_err(map_error)?;
+    let applied: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(number), 0) FROM schema_migrations")
+        .fetch_one(writer)
+        .await
+        .map_err(map_error)?;
+    let known = SqliteStore::schema_version();
+    if applied > known {
+        return Err(StoreError::Unavailable(format!(
+            "the database is at schema {applied}, and this release knows schema {known}: \
+             it was written by a newer release"
+        )));
+    }
+    for (number, sql) in MIGRATIONS.iter().filter(|(n, _)| *n > applied) {
+        // The schema change and its record are one transaction: a crash
+        // leaves the migration either applied and recorded, or neither.
+        let mut tx = writer.begin().await.map_err(map_error)?;
+        sqlx::raw_sql(sql)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        sqlx::query("INSERT INTO schema_migrations (number, applied_at) VALUES (?, ?)")
+            .bind(number)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        tx.commit().await.map_err(map_error)?;
+    }
+    Ok(())
+}
+
+/// SQLite's primary result codes for a full disk and a failed write.
+const SQLITE_FULL: &str = "13";
+
+fn map_error(e: sqlx::Error) -> StoreError {
+    if let sqlx::Error::Database(db) = &e {
+        if db.is_unique_violation() {
+            return StoreError::NameTaken;
+        }
+        if db.is_foreign_key_violation() {
+            return StoreError::InUse;
+        }
+        if db.code().as_deref() == Some(SQLITE_FULL) {
+            return StoreError::NoSpace;
+        }
+    }
+    StoreError::Unavailable(e.to_string())
+}
+
+/// A stored value that does not have the form its column must have.
+fn corrupt(column: &str, value: &str) -> StoreError {
+    StoreError::Unavailable(format!(
+        "the database holds an invalid value in `{column}`: `{value}`"
+    ))
+}
+
+/// Reads a text column and parses it.
+fn parsed<T: FromStr>(row: &SqliteRow, column: &str) -> StoreResult<T> {
+    let text: String = row.try_get(column).map_err(map_error)?;
+    text.parse().map_err(|_| corrupt(column, &text))
+}
+
+/// Reads a nullable text column and parses it.
+fn parsed_opt<T: FromStr>(row: &SqliteRow, column: &str) -> StoreResult<Option<T>> {
+    let text: Option<String> = row.try_get(column).map_err(map_error)?;
+    text.map(|t| t.parse().map_err(|_| corrupt(column, &t)))
+        .transpose()
+}
+
+fn get<'r, T>(row: &'r SqliteRow, column: &str) -> StoreResult<T>
+where
+    T: sqlx::Decode<'r, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite>,
+{
+    row.try_get(column).map_err(map_error)
+}
+
+/// What an insert that changed no row means: the id is already stored. That
+/// is success if the stored row is the one being inserted, and a conflict
+/// otherwise.
+fn repeated_insert<T: PartialEq>(stored: Option<T>, inserted: &T) -> StoreResult<()> {
+    match stored {
+        Some(row) if row == *inserted => Ok(()),
+        _ => Err(StoreError::Conflict),
+    }
+}

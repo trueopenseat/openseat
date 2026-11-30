@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/openseat-types", "xtask"]
+members = ["crates/openseat-types", "crates/openseat-store", "xtask"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,9 +12,13 @@ publish = false
 
 [workspace.dependencies]
 openseat-types = { path = "crates/openseat-types" }
+openseat-store = { path = "crates/openseat-store" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 toml = "0.9"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 

@@ -14,7 +14,7 @@ This repository follows the build order of its stage 1 document.
 | Step | Crate | State |
 | --- | --- | --- |
 | 1 | `openseat-types` | Identifiers, error codes, units, the project file, settings, plans, specs, events, paths. The API request and response types are not written yet. |
-| 2 | `openseat-store` | Not started |
+| 2 | `openseat-store` | The schema of stage 1 as migration 1; the SQLite store with users, spaces, leases and the event log; the conformance suite. The other tables have no repository yet. |
 | 3 | `openseat-secrets`, `openseat-telemetry` | Not started |
 | 4 | `openseat-content` | Not started |
 | 5 | `openseat-helper`, `openseat-exec` | Not started. Waits for the host experiments of the specification |
