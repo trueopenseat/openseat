@@ -33,16 +33,37 @@ pub enum Behaviour {
 /// One call made to the fake backend.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Call {
-    Prepare { key: String },
-    Start { instance: InstanceId },
-    Stop { instance: InstanceId, grace: Duration },
+    Prepare {
+        key: String,
+    },
+    Start {
+        instance: InstanceId,
+    },
+    Stop {
+        instance: InstanceId,
+        grace: Duration,
+    },
     List,
-    Status { instance: InstanceId },
-    Probe { instance: InstanceId, path: String },
-    Connect { instance: InstanceId },
-    Logs { instance: InstanceId, from_offset: u64 },
-    PrepareSpace { space: SpaceId },
-    RemoveSpace { space: SpaceId },
+    Status {
+        instance: InstanceId,
+    },
+    Probe {
+        instance: InstanceId,
+        path: String,
+    },
+    Connect {
+        instance: InstanceId,
+    },
+    Logs {
+        instance: InstanceId,
+        from_offset: u64,
+    },
+    PrepareSpace {
+        space: SpaceId,
+    },
+    RemoveSpace {
+        space: SpaceId,
+    },
 }
 
 /// Serves one connection that a test opened with `connect`.
@@ -453,11 +474,17 @@ mod tests {
         let fake = FakeBackend::new();
         fake.push_behaviour(Behaviour::ReadyAfterProbes(2));
         let instance = Backend::start(&fake, spec()).await.unwrap();
-        assert_eq!(Backend::status(&fake, &instance).await.unwrap(), Status::Starting);
+        assert_eq!(
+            Backend::status(&fake, &instance).await.unwrap(),
+            Status::Starting
+        );
         assert!(!Backend::probe(&fake, &instance, &check()).await.passed());
         assert!(!Backend::probe(&fake, &instance, &check()).await.passed());
         assert!(Backend::probe(&fake, &instance, &check()).await.passed());
-        assert_eq!(Backend::status(&fake, &instance).await.unwrap(), Status::Running);
+        assert_eq!(
+            Backend::status(&fake, &instance).await.unwrap(),
+            Status::Running
+        );
     }
 
     #[tokio::test]
@@ -486,7 +513,10 @@ mod tests {
         for _ in 0..5 {
             assert!(!Backend::probe(&fake, &stuck, &check()).await.passed());
         }
-        assert_eq!(Backend::status(&fake, &stuck).await.unwrap(), Status::Starting);
+        assert_eq!(
+            Backend::status(&fake, &stuck).await.unwrap(),
+            Status::Starting
+        );
     }
 
     #[tokio::test]
@@ -497,12 +527,16 @@ mod tests {
         assert!(!fake.kill(&instance, 1), "it is dead already");
         assert!(Backend::status(&fake, &instance).await.unwrap().is_exited());
         assert_eq!(Backend::list(&fake).await.unwrap().len(), 1);
-        Backend::stop(&fake, &instance, Duration::from_secs(1)).await.unwrap();
+        Backend::stop(&fake, &instance, Duration::from_secs(1))
+            .await
+            .unwrap();
         assert!(Backend::list(&fake).await.unwrap().is_empty());
         let err = Backend::status(&fake, &instance).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::InstanceLost);
         // Stopping what is gone succeeds.
-        Backend::stop(&fake, &instance, Duration::ZERO).await.unwrap();
+        Backend::stop(&fake, &instance, Duration::ZERO)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -539,7 +573,12 @@ mod tests {
         let instance = shared.start(spec()).await.unwrap();
         fake.log(&instance, "hello");
         fake.log(&instance, "world");
-        let lines = shared.logs(&instance, 0, false).await.unwrap().collect().await;
+        let lines = shared
+            .logs(&instance, 0, false)
+            .await
+            .unwrap()
+            .collect()
+            .await;
         assert_eq!(lines.len(), 2);
         let rest = shared
             .logs(&instance, lines[0].next_offset, true)
@@ -551,7 +590,10 @@ mod tests {
         assert!(shared.probe(&instance, &check()).await.passed());
         assert!(shared.capabilities().has(Protection::PeerIsolation));
         let listed = shared.list().await.unwrap();
-        assert_eq!(listed[0].metadata.as_ref().unwrap().instance_id, instance.instance_id);
+        assert_eq!(
+            listed[0].metadata.as_ref().unwrap().instance_id,
+            instance.instance_id
+        );
     }
 
     #[tokio::test]

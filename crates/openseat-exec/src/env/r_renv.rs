@@ -53,6 +53,10 @@ pub fn job(inputs: &BuildInputs<'_>) -> Result<BuildJob> {
         .map_err(|e| io_error("cannot create the build's bootstrap library", &e))?;
     Ok(BuildJob {
         build_id: inputs.spec.build_id,
+        kind: inputs.spec.kind,
+        environment_key: inputs.spec.key.clone(),
+        interpreter: inputs.spec.interpreter.path.clone(),
+        proxy_port: inputs.proxy_port,
         steps: steps(inputs),
         env: env(inputs),
         workdir: project_dir,
@@ -97,7 +101,11 @@ pub fn steps(inputs: &BuildInputs<'_>) -> Vec<BuildStep> {
 /// The whole environment of the build's commands.
 pub fn env(inputs: &BuildInputs<'_>) -> std::collections::BTreeMap<String, String> {
     let mut env = inputs.base_env();
-    let cache = inputs.build_dir.join("cache").to_string_lossy().into_owned();
+    let cache = inputs
+        .build_dir
+        .join("cache")
+        .to_string_lossy()
+        .into_owned();
     env.insert("RENV_PATHS_CACHE".to_owned(), cache);
     // Real files in the library, no links into the cache.
     env.insert("RENV_CONFIG_CACHE_SYMLINKS".to_owned(), "FALSE".to_owned());
@@ -106,7 +114,10 @@ pub fn env(inputs: &BuildInputs<'_>) -> std::collections::BTreeMap<String, Strin
         inputs.settings.r_repository.clone(),
     );
     // The bundle's renv files must not run.
-    env.insert("RENV_CONFIG_AUTOLOADER_ENABLED".to_owned(), "FALSE".to_owned());
+    env.insert(
+        "RENV_CONFIG_AUTOLOADER_ENABLED".to_owned(),
+        "FALSE".to_owned(),
+    );
     env
 }
 

@@ -75,7 +75,7 @@ fn parse_toml(file: &str, text: &str) -> Result<toml::Table> {
         .map_err(|e| unreadable(file, e.message()))
 }
 
-fn tables<'a>(value: Option<&'a toml::Value>) -> impl Iterator<Item = &'a toml::Table> {
+fn tables(value: Option<&toml::Value>) -> impl Iterator<Item = &toml::Table> {
     value
         .and_then(toml::Value::as_array)
         .into_iter()
@@ -100,7 +100,11 @@ pub fn read_uv_lock(text: &str) -> Result<LockInfo> {
     for package in tables(packages) {
         let name = package_name(package);
         let source = package.get("source").and_then(toml::Value::as_table);
-        let get = |key: &str| source.and_then(|s| s.get(key)).and_then(toml::Value::as_str);
+        let get = |key: &str| {
+            source
+                .and_then(|s| s.get(key))
+                .and_then(toml::Value::as_str)
+        };
         if let Some(url) = get("git") {
             info.vcs.push(format!("{name} from {url}"));
         } else if let Some(url) = get("url") {
@@ -113,8 +117,7 @@ pub fn read_uv_lock(text: &str) -> Result<LockInfo> {
         {
             // Every uv.lock records the project itself with a local source.
             // That entry is not a dependency on a local path.
-            let is_project =
-                path == "." && (get("editable").is_some() || get("virtual").is_some());
+            let is_project = path == "." && (get("editable").is_some() || get("virtual").is_some());
             if is_project && info.project_name.is_none() {
                 info.project_name = Some(name.clone());
             } else {
@@ -129,8 +132,9 @@ pub fn read_uv_lock(text: &str) -> Result<LockInfo> {
                 info.local_paths.push(format!("{name} from {registry}"));
             }
         } else {
-            info.unusable
-                .push(format!("{name}: its source is of a form this server does not know"));
+            info.unusable.push(format!(
+                "{name}: its source is of a form this server does not know"
+            ));
         }
         let sdist = package.get("sdist").and_then(toml::Value::as_table);
         let wheels = tables(package.get("wheels"));
@@ -165,7 +169,10 @@ pub fn read_pylock(text: &str) -> Result<LockInfo> {
     };
     let packages = root.get("packages");
     if packages.is_some_and(|p| !p.is_array()) {
-        return Err(unreadable("pylock.toml", "`packages` is not a list of tables"));
+        return Err(unreadable(
+            "pylock.toml",
+            "`packages` is not a list of tables",
+        ));
     }
     for package in tables(packages) {
         let name = package_name(package);
@@ -188,7 +195,9 @@ pub fn read_pylock(text: &str) -> Result<LockInfo> {
         if let Some(archive) = archive {
             match archive.get("url").and_then(toml::Value::as_str) {
                 Some(url) => info.direct_urls.push(format!("{name} from {url}")),
-                None => info.local_paths.push(format!("{name} from a local archive")),
+                None => info
+                    .local_paths
+                    .push(format!("{name} from a local archive")),
             }
         }
         let wheels = tables(package.get("wheels"));
@@ -246,9 +255,9 @@ pub fn read_renv_lock(text: &str) -> Result<LockInfo> {
                 info.direct_urls.push(format!("{name} from {url}"));
                 info.note_url(name, url);
             }
-            other => info
-                .unusable
-                .push(format!("{name}: source `{other}` is not restored by this server")),
+            other => info.unusable.push(format!(
+                "{name}: source `{other}` is not restored by this server"
+            )),
         }
     }
     Ok(info)
@@ -403,7 +412,11 @@ mod tests {
         let info = read_uv_lock(UV_LOCK).unwrap();
         let err = info.check(&["pypi.org".to_owned()]).unwrap_err();
         assert_eq!(err.code, ErrorCode::RestoreRepositoryDenied);
-        assert!(err.message.contains("`files.pythonhosted.org`"), "{}", err.message);
+        assert!(
+            err.message.contains("`files.pythonhosted.org`"),
+            "{}",
+            err.message
+        );
         assert_eq!(err.detail.unwrap()["hosts"][0], "files.pythonhosted.org");
         // The allow-list is compared without regard to case.
         info.check(&["PyPI.org".to_owned(), " files.pythonhosted.org ".to_owned()])
@@ -412,7 +425,10 @@ mod tests {
 
     #[test]
     fn a_host_is_not_allowed_because_it_ends_like_an_allowed_one() {
-        let lock = UV_LOCK.replace("files.pythonhosted.org", "evil-files.pythonhosted.org.attacker.example");
+        let lock = UV_LOCK.replace(
+            "files.pythonhosted.org",
+            "evil-files.pythonhosted.org.attacker.example",
+        );
         let err = read_uv_lock(&lock).unwrap().check(&pypi()).unwrap_err();
         assert_eq!(err.code, ErrorCode::RestoreRepositoryDenied);
         assert!(err.message.contains("attacker.example"));
@@ -556,7 +572,10 @@ mod tests {
         let info = read_renv_lock(lock).unwrap();
         assert_eq!(info.r_version.as_deref(), Some("4.4.1"));
         assert_eq!(info.vcs, ["mine from mine"]);
-        assert!(info.hosts.is_empty(), "the lockfile's repository URL is overridden");
+        assert!(
+            info.hosts.is_empty(),
+            "the lockfile's repository URL is overridden"
+        );
         let only_cran = lock.replace("GitHub", "Repository");
         read_renv_lock(&only_cran).unwrap().check(&[]).unwrap();
     }
@@ -567,7 +586,13 @@ mod tests {
         assert_eq!(kind_of("pylock.toml"), Some(EnvKind::PythonPylock));
         assert_eq!(kind_of("pylock.prod.toml"), Some(EnvKind::PythonPylock));
         assert_eq!(kind_of("renv.lock"), Some(EnvKind::RRenv));
-        for name in ["pylock..toml", "pylock.a.b.toml", "requirements.txt", "poetry.lock", ""] {
+        for name in [
+            "pylock..toml",
+            "pylock.a.b.toml",
+            "requirements.txt",
+            "poetry.lock",
+            "",
+        ] {
             assert_eq!(kind_of(name), None, "{name}");
         }
     }

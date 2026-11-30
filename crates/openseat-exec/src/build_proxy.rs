@@ -172,9 +172,15 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
 /// What a request head asks for.
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
-    Connect { host: String, port: u16 },
+    Connect {
+        host: String,
+        port: u16,
+    },
     /// A well-formed request that is not a `CONNECT`.
-    Other { method: String, target: String },
+    Other {
+        method: String,
+        target: String,
+    },
 }
 
 /// Parses the first line of a request head.
@@ -258,7 +264,12 @@ async fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
         }
         None => {
             shared.note("refused a request whose first line could not be read");
-            refuse(&mut stream, "400 Bad Request", "not a request this proxy reads\n").await;
+            refuse(
+                &mut stream,
+                "400 Bad Request",
+                "not a request this proxy reads\n",
+            )
+            .await;
             return;
         }
     };
@@ -286,13 +297,23 @@ async fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
         Ok(Err(e)) => {
             shared.note(&format!("cannot connect to {host}:{port}: {e}"));
             shared.record(&host, false);
-            refuse(&mut stream, "502 Bad Gateway", "cannot connect to the package host\n").await;
+            refuse(
+                &mut stream,
+                "502 Bad Gateway",
+                "cannot connect to the package host\n",
+            )
+            .await;
             return;
         }
         Err(_) => {
             shared.note(&format!("cannot connect to {host}:{port}: timed out"));
             shared.record(&host, false);
-            refuse(&mut stream, "504 Gateway Timeout", "the package host did not answer\n").await;
+            refuse(
+                &mut stream,
+                "504 Gateway Timeout",
+                "the package host did not answer\n",
+            )
+            .await;
             return;
         }
     };
@@ -367,7 +388,9 @@ mod tests {
     /// Sends one request head through the proxy and returns the client's
     /// connection and the proxy's answer head.
     async fn request(proxy: &BuildProxy, head: &str) -> (TcpStream, String) {
-        let mut client = TcpStream::connect(("127.0.0.1", proxy.port())).await.unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", proxy.port()))
+            .await
+            .unwrap();
         client.write_all(head.as_bytes()).await.unwrap();
         let mut answer = Vec::new();
         let mut byte = [0u8; 1];
@@ -389,7 +412,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = shouting_server().await;
         let proxy = proxy_for(&["LocalHost"], &[target], dir.path()).await;
-        let head = format!("CONNECT localhost:{target} HTTP/1.1\r\nHost: localhost:{target}\r\n\r\n");
+        let head =
+            format!("CONNECT localhost:{target} HTTP/1.1\r\nHost: localhost:{target}\r\n\r\n");
         let (mut client, answer) = request(&proxy, &head).await;
         assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
         client.write_all(b"hello through the tunnel").await.unwrap();
@@ -436,7 +460,12 @@ mod tests {
             assert!(!String::from_utf8_lossy(&rest).contains("DATA"));
         }
         let text = log(dir.path());
-        assert!(text.contains(&format!("[proxy] refused a connection to evil.example:{target}")), "{text}");
+        assert!(
+            text.contains(&format!(
+                "[proxy] refused a connection to evil.example:{target}"
+            )),
+            "{text}"
+        );
         let report = proxy.stop().await;
         assert_eq!(report.denied.len(), 4);
         assert!(report.denied[0].starts_with("evil.example"));
@@ -462,7 +491,11 @@ mod tests {
     async fn anything_but_connect_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let proxy = proxy_for(&["localhost"], &[443], dir.path()).await;
-        let (_c, answer) = request(&proxy, "GET http://localhost/simple/ HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        let (_c, answer) = request(
+            &proxy,
+            "GET http://localhost/simple/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
         assert!(answer.starts_with("HTTP/1.1 405 "), "{answer}");
         let (_c, answer) = request(&proxy, "GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
         assert!(answer.starts_with("HTTP/1.1 405 "), "{answer}");
@@ -479,7 +512,10 @@ mod tests {
             assert!(answer.starts_with("HTTP/1.1 400 "), "{garbage:?}: {answer}");
         }
         let text = log(dir.path());
-        assert!(text.contains("refused `GET http://localhost/simple/`"), "{text}");
+        assert!(
+            text.contains("refused `GET http://localhost/simple/`"),
+            "{text}"
+        );
         assert_eq!(proxy.stop().await.denied, ["localhost"]);
     }
 
@@ -487,14 +523,19 @@ mod tests {
     async fn an_endless_request_head_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let proxy = proxy_for(&["localhost"], &[443], dir.path()).await;
-        let mut client = TcpStream::connect(("127.0.0.1", proxy.port())).await.unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", proxy.port()))
+            .await
+            .unwrap();
         let junk = vec![b'a'; MAX_HEAD * 2];
         // The proxy may close before everything is written.
         let _ = client.write_all(&junk).await;
         let mut answer = Vec::new();
         let _ = client.read_to_end(&mut answer).await;
         let text = String::from_utf8_lossy(&answer);
-        assert!(text.is_empty() || text.starts_with("HTTP/1.1 400 "), "{text}");
+        assert!(
+            text.is_empty() || text.starts_with("HTTP/1.1 400 "),
+            "{text}"
+        );
         assert!(log(dir.path()).contains("not a complete HTTP request head"));
     }
 

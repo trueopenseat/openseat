@@ -201,7 +201,10 @@ pub fn rotate(path: &Path, max_bytes: u64, keep: u32) -> io::Result<bool> {
         return Ok(false);
     }
     if keep == 0 {
-        std::fs::OpenOptions::new().write(true).open(path)?.set_len(0)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .set_len(0)?;
         return Ok(true);
     }
     for n in (1..keep).rev() {
@@ -212,7 +215,10 @@ pub fn rotate(path: &Path, max_bytes: u64, keep: u32) -> io::Result<bool> {
         }
     }
     std::fs::copy(path, rotated(path, 1))?;
-    std::fs::OpenOptions::new().write(true).open(path)?.set_len(0)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_len(0)?;
     Ok(true)
 }
 

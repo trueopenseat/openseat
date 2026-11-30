@@ -37,6 +37,7 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 base64 = "0.22"
 chacha20poly1305 = "0.10"
 getrandom = "0.3"
+argon2 = "0.5"
 hmac = "0.12"
 subtle = "2.6"
 zeroize = "1.8"

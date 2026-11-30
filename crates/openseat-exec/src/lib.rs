@@ -22,8 +22,8 @@ pub mod process;
 pub mod systemd;
 
 pub use backend::{
-    Backend, BoxFuture, Capabilities, Check, DynBackend, EnvKind, EnvironmentRef,
-    EnvironmentSpec, Established, ExitReason, InstanceRef, Interpreter, ListedInstance,
-    ListenMode, LogSink, ProbeResult, Protection, ProtectionReport, Status,
+    Backend, BoxFuture, Capabilities, Check, DynBackend, EnvKind, EnvironmentRef, EnvironmentSpec,
+    Established, ExitReason, InstanceRef, Interpreter, ListedInstance, ListenMode, LogSink,
+    ProbeResult, Protection, ProtectionReport, Status,
 };
 pub use logs::{LogLine, LogStream};

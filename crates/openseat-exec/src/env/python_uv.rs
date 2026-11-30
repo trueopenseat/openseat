@@ -72,6 +72,10 @@ pub fn job(inputs: &BuildInputs<'_>) -> Result<BuildJob> {
     }
     Ok(BuildJob {
         build_id: inputs.spec.build_id,
+        kind: inputs.spec.kind,
+        environment_key: inputs.spec.key.clone(),
+        interpreter: inputs.spec.interpreter.path.clone(),
+        proxy_port: inputs.proxy_port,
         steps: steps(inputs),
         env: env(inputs),
         workdir: project_dir,
@@ -115,7 +119,11 @@ pub fn steps(inputs: &BuildInputs<'_>) -> Vec<BuildStep> {
 pub fn env(inputs: &BuildInputs<'_>) -> std::collections::BTreeMap<String, String> {
     let mut env = inputs.base_env();
     let env_dir = inputs.env_dir.to_string_lossy().into_owned();
-    let cache = inputs.build_dir.join("cache").to_string_lossy().into_owned();
+    let cache = inputs
+        .build_dir
+        .join("cache")
+        .to_string_lossy()
+        .into_owned();
     env.insert("UV_CACHE_DIR".to_owned(), cache);
     // Real files in the environment, no links into the cache.
     env.insert("UV_LINK_MODE".to_owned(), "copy".to_owned());
@@ -175,14 +183,23 @@ mod tests {
 
     #[test]
     fn the_commands_for_uv_lock_are_those_of_the_specification() {
-        let (spec, info, settings) = (spec(EnvKind::PythonUvLock), LockInfo::default(), BuildSettings::default());
+        let (spec, info, settings) = (
+            spec(EnvKind::PythonUvLock),
+            LockInfo::default(),
+            BuildSettings::default(),
+        );
         let inputs = inputs(&spec, &info, &settings, Path::new("/data/builds/b"));
         let steps = steps(&inputs);
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0].program, Path::new("/usr/lib/openseat/uv"));
         assert_eq!(
             steps[0].args,
-            ["venv", "--python", "/opt/python/3.13.1/bin/python3", "/data/envs/aaaa"]
+            [
+                "venv",
+                "--python",
+                "/opt/python/3.13.1/bin/python3",
+                "/data/envs/aaaa"
+            ]
         );
         assert_eq!(
             steps[1].args,
@@ -209,11 +226,21 @@ mod tests {
 
     #[test]
     fn the_commands_for_pylock_use_the_virtual_environment_variable() {
-        let (spec, info, settings) = (spec(EnvKind::PythonPylock), LockInfo::default(), BuildSettings::default());
+        let (spec, info, settings) = (
+            spec(EnvKind::PythonPylock),
+            LockInfo::default(),
+            BuildSettings::default(),
+        );
         let inputs = inputs(&spec, &info, &settings, Path::new("/data/builds/b"));
         assert_eq!(
             steps(&inputs)[1].args,
-            ["pip", "sync", "--require-hashes", "--compile-bytecode", "pylock.toml"]
+            [
+                "pip",
+                "sync",
+                "--require-hashes",
+                "--compile-bytecode",
+                "pylock.toml"
+            ]
         );
         let env = env(&inputs);
         assert_eq!(env["VIRTUAL_ENV"], "/data/envs/aaaa");
@@ -223,9 +250,15 @@ mod tests {
     #[test]
     fn the_operator_cannot_replace_the_builds_own_variables_by_accident() {
         let mut settings = BuildSettings::default();
-        settings.extra_env.insert("SSL_CERT_FILE".into(), "/etc/ca.pem".into());
-        settings.extra_env.insert("HTTPS_PROXY".into(), "http://elsewhere:1".into());
-        settings.extra_env.insert("UV_LINK_MODE".into(), "symlink".into());
+        settings
+            .extra_env
+            .insert("SSL_CERT_FILE".into(), "/etc/ca.pem".into());
+        settings
+            .extra_env
+            .insert("HTTPS_PROXY".into(), "http://elsewhere:1".into());
+        settings
+            .extra_env
+            .insert("UV_LINK_MODE".into(), "symlink".into());
         let (spec, info) = (spec(EnvKind::PythonUvLock), LockInfo::default());
         let env = env(&inputs(&spec, &info, &settings, Path::new("/b")));
         assert_eq!(env["SSL_CERT_FILE"], "/etc/ca.pem");
@@ -238,7 +271,10 @@ mod tests {
         let text = project_file("tiny-app", Some(">=3.11"));
         let parsed: toml::Table = text.parse().unwrap();
         assert_eq!(parsed["project"]["name"].as_str(), Some("tiny-app"));
-        assert_eq!(parsed["project"]["requires-python"].as_str(), Some(">=3.11"));
+        assert_eq!(
+            parsed["project"]["requires-python"].as_str(),
+            Some(">=3.11")
+        );
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed["project"].as_table().unwrap().len(), 3);
     }
@@ -262,7 +298,10 @@ mod tests {
         inputs.lockfile_text = text;
         let job = job(&inputs).unwrap();
         assert_eq!(job.workdir, dir.path().join("project"));
-        assert_eq!(std::fs::read_to_string(job.workdir.join("uv.lock")).unwrap(), text);
+        assert_eq!(
+            std::fs::read_to_string(job.workdir.join("uv.lock")).unwrap(),
+            text
+        );
         let project = std::fs::read_to_string(job.workdir.join("pyproject.toml")).unwrap();
         assert!(project.contains("tiny-app"));
         assert_eq!(job.timeout, settings.timeout);
@@ -272,7 +311,11 @@ mod tests {
     fn a_uv_lock_without_its_project_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("project")).unwrap();
-        let (spec, info, settings) = (spec(EnvKind::PythonUvLock), LockInfo::default(), BuildSettings::default());
+        let (spec, info, settings) = (
+            spec(EnvKind::PythonUvLock),
+            LockInfo::default(),
+            BuildSettings::default(),
+        );
         let err = job(&inputs(&spec, &info, &settings, dir.path())).unwrap_err();
         assert_eq!(err.code, ErrorCode::RestorePackageBuildFailed);
         assert!(err.message.contains("uv lock"));

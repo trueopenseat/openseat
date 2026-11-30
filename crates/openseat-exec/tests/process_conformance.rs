@@ -21,7 +21,10 @@ impl Fixture {
     fn new() -> Self {
         // Socket paths are limited to 107 bytes, so the runtime directory
         // gets a short path of its own.
-        let dir = tempfile::Builder::new().prefix("osx").tempdir_in("/tmp").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("osx")
+            .tempdir_in("/tmp")
+            .unwrap();
         let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
         let harness = Harness::new(&layout, PYTHON).unwrap();
         Self {
@@ -41,7 +44,10 @@ async fn the_process_backend_passes_the_lifecycle_cases() {
     let fixture = Fixture::new();
     let backend = fixture.backend();
     lifecycle::run_all(&backend, &fixture.harness).await;
-    assert!(backend.list().await.unwrap().is_empty(), "nothing is left behind");
+    assert!(
+        backend.list().await.unwrap().is_empty(),
+        "nothing is left behind"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -63,9 +69,16 @@ async fn an_instance_has_no_variable_of_the_hubs_environment() {
     let env: std::collections::BTreeMap<String, String> = serde_json::from_str(&body).unwrap();
     assert!(!env.contains_key("PATH"), "{env:?}");
     assert!(!env.contains_key("HOME"), "{env:?}");
-    let names: Vec<&str> = env.keys().map(String::as_str).filter(|n| *n != "LC_CTYPE").collect();
+    let names: Vec<&str> = env
+        .keys()
+        .map(String::as_str)
+        .filter(|n| *n != "LC_CTYPE")
+        .collect();
     assert_eq!(names, ["CONFORMANCE_MARK"]);
-    backend.stop(&instance, Duration::from_secs(5)).await.unwrap();
+    backend
+        .stop(&instance, Duration::from_secs(5))
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -87,19 +100,31 @@ async fn stopping_ends_the_children_of_an_instance_too() {
     let instance = backend.start(spec).await.unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let child: u32 = loop {
-        if let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|t| t.trim().parse().ok()) {
+        if let Some(pid) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+        {
             break pid;
         }
-        assert!(std::time::Instant::now() < deadline, "the child did not start");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the child did not start"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert!(std::path::Path::new(&format!("/proc/{child}")).exists());
     assert_eq!(backend.status(&instance).await.unwrap(), Status::Starting);
-    backend.stop(&instance, Duration::from_millis(200)).await.unwrap();
+    backend
+        .stop(&instance, Duration::from_millis(200))
+        .await
+        .unwrap();
     // The child is reparented and reaped by init; give that a moment.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while child_is_running(child) {
-        assert!(std::time::Instant::now() < deadline, "the child outlived the stop");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the child outlived the stop"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -107,7 +132,12 @@ async fn stopping_ends_the_children_of_an_instance_too() {
 fn child_is_running(pid: u32) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         // A zombie has ended; it only waits to be collected.
-        Ok(stat) => !stat.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'),
+        Ok(stat) => !stat
+            .rsplit(')')
+            .next()
+            .unwrap_or("")
+            .trim_start()
+            .starts_with('Z'),
         Err(_) => false,
     }
 }
@@ -126,12 +156,18 @@ async fn a_metadata_file_that_cannot_be_read_is_listed_without_metadata() {
     let listed = backend.list().await.unwrap();
     assert_eq!(listed.len(), 1);
     assert!(listed[0].metadata.is_none());
-    assert!(listed[0].status.is_exited(), "nothing is believed without metadata");
+    assert!(
+        listed[0].status.is_exited(),
+        "nothing is believed without metadata"
+    );
     // A directory that is not named like an instance is not listed.
     std::fs::create_dir(run_dir.parent().unwrap().join("not-an-instance")).unwrap();
     assert_eq!(backend.list().await.unwrap().len(), 1);
     std::fs::write(&meta, saved).unwrap();
-    backend.stop(&instance, Duration::from_secs(5)).await.unwrap();
+    backend
+        .stop(&instance, Duration::from_secs(5))
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -155,9 +191,18 @@ async fn a_recorded_process_id_that_now_belongs_to_another_process_is_not_signal
     state["pid"] = serde_json::json!(bystander.id());
     std::fs::write(&meta, state.to_string()).unwrap();
 
-    assert!(backend.status(&instance).await.unwrap().is_exited(), "the start time does not match");
-    backend.stop(&instance, Duration::from_millis(100)).await.unwrap();
-    assert!(bystander.try_wait().unwrap().is_none(), "the bystander was signalled");
+    assert!(
+        backend.status(&instance).await.unwrap().is_exited(),
+        "the start time does not match"
+    );
+    backend
+        .stop(&instance, Duration::from_millis(100))
+        .await
+        .unwrap();
+    assert!(
+        bystander.try_wait().unwrap().is_none(),
+        "the bystander was signalled"
+    );
     bystander.kill().unwrap();
     bystander.wait().unwrap();
     // The real instance was left running by that stop; end it here.
@@ -170,12 +215,20 @@ async fn no_protection_is_declared_and_the_attempts_show_why() {
     let fixture = Fixture::new();
     let backend = fixture.backend();
     let caps = backend.capabilities();
-    assert!(caps.warning.as_deref().unwrap().starts_with(TESTING_ONLY_WARNING));
+    assert!(
+        caps.warning
+            .as_deref()
+            .unwrap()
+            .starts_with(TESTING_ONLY_WARNING)
+    );
 
     // As declared: nothing is attempted, and nothing can be required.
     let outcomes = protections::check_all(&backend, || fixture.backend(), &fixture.harness).await;
     assert_eq!(outcomes.len(), 6);
-    assert!(outcomes.iter().all(|(_, o)| *o == Outcome::NotDeclared), "{outcomes:?}");
+    assert!(
+        outcomes.iter().all(|(_, o)| *o == Outcome::NotDeclared),
+        "{outcomes:?}"
+    );
     protections::assert_protections(&backend, || fixture.backend(), &fixture.harness, &[]).await;
 
     // The attempts themselves find the holes, which shows that the cases
@@ -224,13 +277,18 @@ async fn the_optional_address_space_limit_stops_a_large_allocation() {
     spec.limits.memory = openseat_types::units::ByteSize::from_mib(512);
     let instance = backend.start(spec).await.unwrap();
     wait_ready(&backend, &instance, Duration::from_secs(20)).await;
-    let (status, body) = http_get(&backend, &instance, "/alloc?mb=2048").await.unwrap();
+    let (status, body) = http_get(&backend, &instance, "/alloc?mb=2048")
+        .await
+        .unwrap();
     assert_eq!(status, 500, "{body}");
     assert!(body.contains("MemoryError"), "{body}");
     // Still declared missing: one process's address space is not a limit
     // on a space.
     assert!(!backend.capabilities().has(Protection::ResourceLimits));
-    backend.stop(&instance, Duration::from_secs(5)).await.unwrap();
+    backend
+        .stop(&instance, Duration::from_secs(5))
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -254,19 +312,32 @@ async fn instance_logs_are_rotated_by_size() {
     let backend = fixture.backend();
     let instance = backend.start(fixture.harness.spec(&[])).await.unwrap();
     wait_ready(&backend, &instance, Duration::from_secs(20)).await;
-    assert_eq!(backend.rotate_logs(1024 * 1024, 2).unwrap(), 0, "a small log is left alone");
+    assert_eq!(
+        backend.rotate_logs(1024 * 1024, 2).unwrap(),
+        0,
+        "a small log is left alone"
+    );
     assert_eq!(backend.rotate_logs(4, 2).unwrap(), 1);
     // The instance keeps writing to the emptied file.
     http_get(&backend, &instance, "/stderr").await.unwrap();
     let mut lines = backend.logs(&instance, 0, true).await.unwrap();
     let mut seen = Vec::new();
-    while !seen.iter().any(|l: &String| l == "a line on standard error") {
+    while !seen
+        .iter()
+        .any(|l: &String| l == "a line on standard error")
+    {
         let line = tokio::time::timeout(Duration::from_secs(10), lines.next())
             .await
             .expect("output after rotation")
             .unwrap();
         seen.push(line.text);
     }
-    assert!(!seen.iter().any(|l| l == "listening"), "the old content moved away");
-    backend.stop(&instance, Duration::from_secs(5)).await.unwrap();
+    assert!(
+        !seen.iter().any(|l| l == "listening"),
+        "the old content moved away"
+    );
+    backend
+        .stop(&instance, Duration::from_secs(5))
+        .await
+        .unwrap();
 }

@@ -1,0 +1,482 @@
+//! The Hub's side of the helper's socket: one connection, one request, one
+//! response.
+
+use super::protocol::{
+    FrameError, HELPER_SOCKET, HelperErrorCode, Operation, Outcome, PROTOCOL_VERSION, Reply,
+    Request, Response, UnitInfo, decode_body, decode_len, encode_frame,
+};
+use openseat_types::error::{Error, ErrorCode};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+
+/// What went wrong with a request to the helper.
+#[derive(Debug)]
+pub enum HelperError {
+    /// The helper cannot be reached or did not answer in time.
+    Unavailable(String),
+    /// The helper answered with something that is not a valid response to
+    /// this request.
+    Protocol(String),
+    /// The helper answered and refused.
+    Refused {
+        code: HelperErrorCode,
+        message: String,
+    },
+}
+
+impl HelperError {
+    pub fn is_not_found(&self) -> bool {
+        matches!(
+            self,
+            HelperError::Refused {
+                code: HelperErrorCode::NotFound,
+                ..
+            }
+        )
+    }
+}
+
+impl std::fmt::Display for HelperError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HelperError::Unavailable(why) => write!(
+                f,
+                "cannot reach openseat-helper: {why}. Check that `openseat-helper.service` \
+                 is running"
+            ),
+            HelperError::Protocol(why) => write!(
+                f,
+                "openseat-helper gave an answer the Hub cannot use: {why}. Check that the \
+                 Hub and the helper are of the same release"
+            ),
+            HelperError::Refused { code, message } => {
+                write!(f, "openseat-helper refused ({code:?}): {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HelperError {}
+
+impl From<HelperError> for Error {
+    fn from(err: HelperError) -> Self {
+        let code = match &err {
+            // Without the helper nothing can be started in a sandbox.
+            HelperError::Unavailable(_) => ErrorCode::IsolationProtectionMissing,
+            HelperError::Protocol(_) | HelperError::Refused { .. } => ErrorCode::InstanceLost,
+        };
+        Error::new(code, err.to_string())
+    }
+}
+
+/// A client of the helper.
+#[derive(Debug)]
+pub struct HelperClient {
+    socket: PathBuf,
+    timeout: Duration,
+    next_id: AtomicU64,
+}
+
+impl Default for HelperClient {
+    fn default() -> Self {
+        Self::new(HELPER_SOCKET)
+    }
+}
+
+impl HelperClient {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+            // Stopping a unit waits for its grace period; see `stop`.
+            timeout: Duration::from_secs(30),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    /// Sends one operation and returns the helper's reply.
+    pub async fn call(&self, operation: Operation) -> std::result::Result<Reply, HelperError> {
+        self.call_within(operation, self.timeout).await
+    }
+
+    async fn call_within(
+        &self,
+        operation: Operation,
+        limit: Duration,
+    ) -> std::result::Result<Reply, HelperError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let name = operation.name();
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            id,
+            operation,
+        };
+        let frame = encode_frame(&request)
+            .map_err(|e| HelperError::Protocol(format!("the `{name}` request: {e}")))?;
+        let exchange = async {
+            let mut stream = UnixStream::connect(&self.socket)
+                .await
+                .map_err(|e| HelperError::Unavailable(format!("{}: {e}", self.socket.display())))?;
+            let io = |e: std::io::Error| HelperError::Unavailable(format!("during `{name}`: {e}"));
+            stream.write_all(&frame).await.map_err(io)?;
+            let mut prefix = [0u8; 4];
+            stream.read_exact(&mut prefix).await.map_err(io)?;
+            let len = decode_len(prefix).map_err(|e| HelperError::Protocol(e.to_string()))?;
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).await.map_err(io)?;
+            decode_body::<Response>(&body)
+                .map_err(|e: FrameError| HelperError::Protocol(e.to_string()))
+        };
+        let response = tokio::time::timeout(limit, exchange).await.map_err(|_| {
+            HelperError::Unavailable(format!("no answer to `{name}` within {limit:?}"))
+        })??;
+        if response.version != PROTOCOL_VERSION {
+            return Err(HelperError::Protocol(format!(
+                "it speaks protocol version {}, the Hub speaks {PROTOCOL_VERSION}",
+                response.version
+            )));
+        }
+        if response.id != id {
+            return Err(HelperError::Protocol(format!(
+                "the answer is to request {}, not to request {id}",
+                response.id
+            )));
+        }
+        match response.outcome {
+            Outcome::Ok { reply } => Ok(reply),
+            Outcome::Error { code, message } => Err(HelperError::Refused { code, message }),
+        }
+    }
+
+    async fn done(&self, operation: Operation) -> std::result::Result<(), HelperError> {
+        let name = operation.name();
+        match self.call(operation).await? {
+            Reply::Done => Ok(()),
+            other => Err(unexpected(name, &other)),
+        }
+    }
+
+    /// Starts a unit: `StartInstance` or `StartBuild`.
+    pub async fn start(&self, operation: Operation) -> std::result::Result<(), HelperError> {
+        debug_assert!(matches!(
+            operation,
+            Operation::StartInstance { .. } | Operation::StartBuild { .. }
+        ));
+        self.done(operation).await
+    }
+
+    /// Stops a unit. The helper answers once the unit is gone, so the
+    /// grace period is added to the time allowed for the answer.
+    pub async fn stop(&self, unit: &str, grace: Duration) -> std::result::Result<(), HelperError> {
+        let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+        let operation = Operation::Stop {
+            unit: unit.to_owned(),
+            grace_ms,
+        };
+        match self.call_within(operation, self.timeout + grace).await? {
+            Reply::Done => Ok(()),
+            other => Err(unexpected("stop", &other)),
+        }
+    }
+
+    pub async fn list(&self) -> std::result::Result<Vec<UnitInfo>, HelperError> {
+        match self.call(Operation::List).await? {
+            Reply::Units { units } => Ok(units),
+            other => Err(unexpected("list", &other)),
+        }
+    }
+
+    pub async fn unit_status(&self, unit: &str) -> std::result::Result<UnitInfo, HelperError> {
+        let operation = Operation::UnitStatus {
+            unit: unit.to_owned(),
+        };
+        match self.call(operation).await? {
+            // An answer about another unit is not an answer.
+            Reply::Unit { unit: info } if info.unit == unit => Ok(info),
+            other => Err(unexpected("unit_status", &other)),
+        }
+    }
+
+    /// Runs an operation whose reply is a path: `PrepareSpace`.
+    pub async fn path(&self, operation: Operation) -> std::result::Result<PathBuf, HelperError> {
+        let name = operation.name();
+        match self.call(operation).await? {
+            Reply::Path { path } => Ok(path),
+            other => Err(unexpected(name, &other)),
+        }
+    }
+
+    /// Runs an operation whose reply is only that it was done.
+    pub async fn perform(&self, operation: Operation) -> std::result::Result<(), HelperError> {
+        self.done(operation).await
+    }
+}
+
+fn unexpected(name: &str, reply: &Reply) -> HelperError {
+    let kind = match reply {
+        Reply::Done => "done",
+        Reply::Units { .. } => "a list of units",
+        Reply::Unit { .. } => "a unit",
+        Reply::Path { .. } => "a path",
+    };
+    HelperError::Protocol(format!("`{name}` was answered with {kind}"))
+}
+
+#[cfg(test)]
+pub(crate) mod fake_helper {
+    //! A helper for tests: a real Unix socket that speaks the protocol and
+    //! answers from a function.
+
+    use super::super::protocol::{
+        Outcome, Request, Response, decode_body, decode_len, encode_frame,
+    };
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    pub type Answer = Arc<dyn Fn(&Request) -> Outcome + Send + Sync>;
+
+    pub struct FakeHelper {
+        pub socket: PathBuf,
+        pub requests: Arc<Mutex<Vec<Request>>>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl FakeHelper {
+        pub fn start(answer: Answer) -> Self {
+            let dir = tempfile::Builder::new()
+                .prefix("osh")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let socket = dir.path().join("helper.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&requests);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut conn, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let (answer, seen) = (Arc::clone(&answer), Arc::clone(&seen));
+                    tokio::spawn(async move {
+                        let mut prefix = [0u8; 4];
+                        if conn.read_exact(&mut prefix).await.is_err() {
+                            return;
+                        }
+                        let mut body = vec![0u8; decode_len(prefix).unwrap()];
+                        conn.read_exact(&mut body).await.unwrap();
+                        let request: Request = decode_body(&body).unwrap();
+                        let outcome = answer(&request);
+                        let response = Response {
+                            version: request.version,
+                            id: request.id,
+                            outcome,
+                        };
+                        seen.lock().unwrap().push(request);
+                        let _ = conn.write_all(&encode_frame(&response).unwrap()).await;
+                    });
+                }
+            });
+            Self {
+                socket,
+                requests,
+                _dir: dir,
+            }
+        }
+
+        pub fn operations(&self) -> Vec<&'static str> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.operation.name())
+                .collect()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake_helper::FakeHelper;
+    use super::*;
+    use crate::systemd::protocol::UnitState;
+    use std::sync::Arc;
+    use tokio::net::UnixListener;
+
+    const UNIT: &str = "openseat-i-abcdefghijkl.service";
+
+    fn info(unit: &str) -> UnitInfo {
+        UnitInfo {
+            unit: unit.to_owned(),
+            state: UnitState::Active,
+            exit_code: None,
+            signal: None,
+            oom_killed: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_are_sent_versioned_and_answers_are_returned() {
+        let helper = FakeHelper::start(Arc::new(|request| match &request.operation {
+            Operation::List => Outcome::Ok {
+                reply: Reply::Units {
+                    units: vec![info(UNIT)],
+                },
+            },
+            Operation::UnitStatus { unit } => Outcome::Ok {
+                reply: Reply::Unit { unit: info(unit) },
+            },
+            _ => Outcome::Ok { reply: Reply::Done },
+        }));
+        let client = HelperClient::new(&helper.socket);
+        assert_eq!(client.list().await.unwrap(), vec![info(UNIT)]);
+        assert_eq!(
+            client.unit_status(UNIT).await.unwrap().state,
+            UnitState::Active
+        );
+        client.stop(UNIT, Duration::from_secs(3)).await.unwrap();
+        let requests = helper.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|r| r.version == PROTOCOL_VERSION));
+        let ids: Vec<u64> = requests.iter().map(|r| r.id).collect();
+        assert_eq!(ids, [1, 2, 3], "every request has its own id");
+        assert_eq!(
+            requests[2].operation,
+            Operation::Stop {
+                unit: UNIT.into(),
+                grace_ms: 3000
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_carries_the_helpers_code_and_message() {
+        let helper = FakeHelper::start(Arc::new(|_| Outcome::Error {
+            code: HelperErrorCode::NotFound,
+            message: "no such unit".into(),
+        }));
+        let client = HelperClient::new(&helper.socket);
+        let err = client.unit_status(UNIT).await.unwrap_err();
+        assert!(err.is_not_found());
+        assert!(err.to_string().contains("no such unit"));
+        let as_error: Error = err.into();
+        assert_eq!(as_error.code, ErrorCode::InstanceLost);
+    }
+
+    #[tokio::test]
+    async fn an_answer_of_the_wrong_kind_or_about_another_unit_is_not_believed() {
+        let helper = FakeHelper::start(Arc::new(|request| match &request.operation {
+            Operation::UnitStatus { .. } => Outcome::Ok {
+                reply: Reply::Unit {
+                    unit: info("openseat-i-zzzzzzzzzzzz.service"),
+                },
+            },
+            _ => Outcome::Ok {
+                reply: Reply::Path { path: "/x".into() },
+            },
+        }));
+        let client = HelperClient::new(&helper.socket);
+        assert!(matches!(
+            client.unit_status(UNIT).await,
+            Err(HelperError::Protocol(_))
+        ));
+        assert!(matches!(client.list().await, Err(HelperError::Protocol(_))));
+        assert!(matches!(
+            client.stop(UNIT, Duration::ZERO).await,
+            Err(HelperError::Protocol(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_missing_helper_is_an_operator_error_that_says_what_to_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = HelperClient::new(dir.path().join("none.sock"));
+        let err = client.list().await.unwrap_err();
+        assert!(matches!(err, HelperError::Unavailable(_)));
+        let as_error: Error = err.into();
+        assert_eq!(as_error.code, ErrorCode::IsolationProtectionMissing);
+        assert!(as_error.message.contains("openseat-helper.service"));
+    }
+
+    /// A socket that answers every connection with fixed bytes.
+    fn raw_helper(dir: &std::path::Path, answer: Vec<u8>) -> PathBuf {
+        let socket = dir.join("raw.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut conn, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf).await;
+                let _ = conn.write_all(&answer).await;
+            }
+        });
+        socket
+    }
+
+    #[tokio::test]
+    async fn hostile_answers_are_errors_not_panics() {
+        let dir = tempfile::tempdir().unwrap();
+        let response = |version: u32, id: u64| {
+            encode_frame(&Response {
+                version,
+                id,
+                outcome: Outcome::Ok { reply: Reply::Done },
+            })
+            .unwrap()
+        };
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("garbage", b"\x00\x00\x00\x05hello".to_vec()),
+            ("an enormous length", vec![0xff, 0xff, 0xff, 0xff]),
+            ("a zero length", vec![0, 0, 0, 0]),
+            ("another version", response(PROTOCOL_VERSION + 1, 1)),
+            ("another request's id", response(PROTOCOL_VERSION, 99)),
+        ];
+        for (n, (what, bytes)) in cases.into_iter().enumerate() {
+            let sub = dir.path().join(n.to_string());
+            std::fs::create_dir(&sub).unwrap();
+            let client = HelperClient::new(raw_helper(&sub, bytes));
+            let err = client.perform(Operation::List).await.unwrap_err();
+            assert!(matches!(err, HelperError::Protocol(_)), "{what}: {err}");
+        }
+        // An answer that stops in the middle.
+        let sub = dir.path().join("cut");
+        std::fs::create_dir(&sub).unwrap();
+        let client = HelperClient::new(raw_helper(&sub, vec![0, 0, 0, 50, b'{']));
+        let err = client.list().await.unwrap_err();
+        assert!(matches!(err, HelperError::Unavailable(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_never_answers_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("silent.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((conn, _)) = listener.accept().await {
+                held.push(conn);
+            }
+        });
+        let client = HelperClient::new(socket).with_timeout(Duration::from_millis(100));
+        let err = client.list().await.unwrap_err();
+        assert!(
+            matches!(&err, HelperError::Unavailable(why) if why.contains("no answer")),
+            "{err}"
+        );
+    }
+}

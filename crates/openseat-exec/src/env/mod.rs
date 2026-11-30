@@ -13,9 +13,7 @@ pub mod lock_hosts;
 pub mod python_uv;
 pub mod r_renv;
 
-use crate::backend::{
-    EnvKind, EnvironmentRef, EnvironmentSpec, Interpreter, LogSink, io_error,
-};
+use crate::backend::{EnvKind, EnvironmentRef, EnvironmentSpec, Interpreter, LogSink, io_error};
 use crate::build_proxy::{BuildProxy, ProxyReport};
 use crate::logs;
 use crate::proc::KillGroupOnDrop;
@@ -246,6 +244,13 @@ pub struct BuildStep {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildJob {
     pub build_id: BuildId,
+    /// What is being built, for a backend whose sandbox is set up from
+    /// values and not from commands.
+    pub kind: EnvKind,
+    pub environment_key: String,
+    pub interpreter: PathBuf,
+    /// The loopback port of this build's proxy.
+    pub proxy_port: u16,
     pub steps: Vec<BuildStep>,
     /// The whole environment of every step. Nothing is inherited.
     pub env: BTreeMap<String, String>,
@@ -261,7 +266,10 @@ pub struct BuildJob {
 pub enum BuildOutcome {
     Succeeded,
     /// A step ended with a failure. `step` counts from 0.
-    Failed { step: usize, code: Option<i32> },
+    Failed {
+        step: usize,
+        code: Option<i32>,
+    },
     TimedOut,
 }
 
@@ -457,7 +465,12 @@ impl EnvBuilder {
                     ),
                 )
             })?;
-            if !self.settings.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&r_host)) {
+            if !self
+                .settings
+                .allowed_hosts
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(&r_host))
+            {
                 return Err(Error::new(
                     ErrorCode::RestoreRepositoryDenied,
                     format!(
@@ -587,9 +600,10 @@ impl EnvBuilder {
         if self.record(&spec.key).is_some() {
             return Ok(reused(&env_dir));
         }
-        let _slot = self.slots.acquire().await.map_err(|_| {
-            Error::new(ErrorCode::DeployInterrupted, "the Hub is shutting down")
-        })?;
+        let _slot =
+            self.slots.acquire().await.map_err(|_| {
+                Error::new(ErrorCode::DeployInterrupted, "the Hub is shutting down")
+            })?;
 
         let build_dir = self.layout.build(spec.build_id);
         let log_path = logs::build_log(&self.layout, spec.build_id);
@@ -751,7 +765,13 @@ impl BuildInputs<'_> {
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
         );
         env.insert("LANG".to_owned(), "C.UTF-8".to_owned());
-        for name in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY"] {
+        for name in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+        ] {
             env.insert(name.to_owned(), proxy.clone());
         }
         // Nothing bypasses the proxy.
@@ -815,7 +835,8 @@ fn read_lockfile(path: &Path) -> Result<String> {
             format!("the lockfile `{}` {why}", path.display()),
         )
     };
-    let meta = std::fs::symlink_metadata(path).map_err(|e| missing(format!("cannot be read: {e}")))?;
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| missing(format!("cannot be read: {e}")))?;
     if !meta.is_file() {
         return Err(missing("is not a regular file".to_owned()));
     }
@@ -974,6 +995,8 @@ mod tests {
         }
     }
 
+    type Change = Box<dyn Fn(&mut Parts)>;
+
     struct Parts {
         kind: EnvKind,
         procedure: u32,
@@ -1038,7 +1061,7 @@ mod tests {
     #[test]
     fn every_part_changes_the_key() {
         let base = Parts::new().key();
-        let changes: Vec<Box<dyn Fn(&mut Parts)>> = vec![
+        let changes: Vec<Change> = vec![
             Box::new(|p| p.kind = EnvKind::PythonPylock),
             Box::new(|p| p.procedure = 2),
             Box::new(|p| p.lockfile = "bb".repeat(32)),
@@ -1189,10 +1212,20 @@ mod tests {
         assert_eq!(err.code, ErrorCode::RestoreRepositoryUnreachable);
         assert!(err.message.contains("pypi.org"));
 
-        let err = classify_failure(1, Some(2), "error: Failed to fetch `https://x`\n  dns error", &quiet);
+        let err = classify_failure(
+            1,
+            Some(2),
+            "error: Failed to fetch `https://x`\n  dns error",
+            &quiet,
+        );
         assert_eq!(err.code, ErrorCode::RestoreRepositoryUnreachable);
 
-        let err = classify_failure(1, Some(1), "x Failed to build `pkg==1.0`\nerror: command 'gcc' failed", &quiet);
+        let err = classify_failure(
+            1,
+            Some(1),
+            "x Failed to build `pkg==1.0`\nerror: command 'gcc' failed",
+            &quiet,
+        );
         assert_eq!(err.code, ErrorCode::RestorePackageBuildFailed);
         assert!(err.message.contains("gcc"));
         assert!(err.message.contains("step 2"));
@@ -1207,10 +1240,19 @@ mod tests {
             BuildSettings::default(),
             platform(),
         );
-        for key in ["", "../../etc", &"A".repeat(64), &"g".repeat(64), &"a".repeat(63)] {
+        for key in [
+            "",
+            "../../etc",
+            &"A".repeat(64),
+            &"g".repeat(64),
+            &"a".repeat(63),
+        ] {
             assert!(builder.record(key).is_none());
             assert_eq!(builder.platform_changed(key), None);
-            assert_eq!(builder.remove(key).unwrap_err().code, ErrorCode::RequestInvalid);
+            assert_eq!(
+                builder.remove(key).unwrap_err().code,
+                ErrorCode::RequestInvalid
+            );
         }
         assert!(builder.remove(&"a".repeat(64)).is_ok());
     }

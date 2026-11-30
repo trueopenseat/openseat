@@ -1,0 +1,486 @@
+//! Sign-in sessions, content sessions, the code and `state` of the
+//! content-session flow, and the cookies.
+
+use crate::access::{self, SpaceAccess, Subject, Who};
+use crate::{Auth, DAY, HOUR, MINUTE, SECOND, db, random_value};
+use openseat_store::model::{
+    AuthCode as CodeRow, AuthCodeId, ContentSession, ContentSessionId, Millis, Session, User,
+};
+use openseat_store::repo::Store;
+use openseat_types::event::Event;
+use openseat_types::id::{SessionId, SpaceId};
+use openseat_types::ports::{
+    AuthCode, ContentSessionGrant, ContentSessionStart, ContentSessionValue, RedirectUrl,
+    ReturnPath, SignPurpose, StateValue,
+};
+use openseat_types::{Error, ErrorCode, Result};
+use std::net::IpAddr;
+
+/// A sign-in session ends after this long without a request.
+pub const SESSION_IDLE: Millis = 12 * HOUR;
+/// A sign-in session ends this long after sign-in at the latest.
+pub const SESSION_MAX: Millis = 7 * DAY;
+/// How long the code of the content-session flow can be exchanged.
+pub const CODE_LIFE: Millis = 60 * SECOND;
+/// How long a `state` and its cookie are good for.
+pub const STATE_LIFE: Millis = 10 * MINUTE;
+/// A use is written to the database at most this often.
+pub const TOUCH_INTERVAL: Millis = MINUTE;
+
+/// The path under every space host that belongs to the Hub.
+pub const RESERVED_PATH: &str = "/.openseat";
+/// Where a space's host receives the code.
+pub const CALLBACK_PATH: &str = "/.openseat/callback";
+/// Where the Hub host decides whether to hand out a code.
+pub const AUTHORIZE_PATH: &str = "/auth/authorize";
+
+/// The first line of a state's payload. Routing values are signed with the
+/// same purpose and never start with it, so one cannot pass for the other.
+const STATE_TAG: &str = "openseat.state.v1";
+
+/// When a session that was used at `now` ends if it is not used again.
+pub(crate) fn session_expiry(created_at: Millis, now: Millis) -> Millis {
+    (now + SESSION_IDLE).min(created_at + SESSION_MAX)
+}
+
+/// The cookies of §8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CookieKind {
+    /// The sign-in session, on the Hub host.
+    Session,
+    /// The content session, on a space's host.
+    Content,
+    /// The signed routing value, on a space's host.
+    Route,
+    /// The `state` of a flow in progress, on a space's host.
+    State,
+}
+
+impl CookieKind {
+    const fn base_name(self) -> &'static str {
+        match self {
+            CookieKind::Session => "openseat_session",
+            CookieKind::Content => "openseat_content",
+            CookieKind::Route => "openseat_route",
+            CookieKind::State => "openseat_state",
+        }
+    }
+}
+
+/// Builds and reads the cookies. Each method takes whether the request
+/// arrived over HTTPS, as the hub worked out from the listener and the
+/// trusted proxies.
+///
+/// Over HTTPS a cookie has the `__Host-` prefix and `Secure`. Over plain
+/// HTTP no cookie is set, unless `server.allow_insecure_cookies` is true;
+/// then the cookie has neither, because a browser refuses a `__Host-`
+/// cookie that is not `Secure`.
+#[derive(Clone, Copy, Debug)]
+pub struct Cookies {
+    allow_insecure: bool,
+}
+
+impl Cookies {
+    pub fn new(allow_insecure_cookies: bool) -> Self {
+        Self {
+            allow_insecure: allow_insecure_cookies,
+        }
+    }
+
+    /// The name of the cookie for such a request, or `None` when no cookie
+    /// may be used on it.
+    pub fn name(&self, kind: CookieKind, https: bool) -> Option<String> {
+        if https {
+            Some(format!("__Host-{}", kind.base_name()))
+        } else if self.allow_insecure {
+            Some(kind.base_name().to_owned())
+        } else {
+            None
+        }
+    }
+
+    fn attributes(https: bool) -> &'static str {
+        if https {
+            "HttpOnly; Secure; SameSite=Lax; Path=/"
+        } else {
+            "HttpOnly; SameSite=Lax; Path=/"
+        }
+    }
+
+    /// The `Set-Cookie` value that sets the cookie. `None` when no cookie
+    /// may be set on this request, or when the value could not be a cookie
+    /// value.
+    pub fn set(&self, kind: CookieKind, value: &str, https: bool) -> Option<String> {
+        let name = self.name(kind, https)?;
+        let plain = !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b';' | b',' | b'"' | b'\\'));
+        if !plain {
+            return None;
+        }
+        let attributes = Self::attributes(https);
+        Some(match kind {
+            CookieKind::State => format!(
+                "{name}={value}; {attributes}; Max-Age={}",
+                STATE_LIFE / SECOND
+            ),
+            _ => format!("{name}={value}; {attributes}"),
+        })
+    }
+
+    /// The `Set-Cookie` value that removes the cookie.
+    pub fn clear(&self, kind: CookieKind, https: bool) -> Option<String> {
+        let name = self.name(kind, https)?;
+        Some(format!("{name}=; {}; Max-Age=0", Self::attributes(https)))
+    }
+
+    /// The value of the cookie in a `Cookie` header. `None` when it is
+    /// absent, empty, or sent twice: of two values neither can be trusted.
+    pub fn read<'a>(&self, cookie_header: &'a str, kind: CookieKind, https: bool) -> Option<&'a str> {
+        let name = self.name(kind, https)?;
+        let mut found = None;
+        for pair in cookie_header.split(';') {
+            let Some((n, v)) = pair.trim().split_once('=') else {
+                continue;
+            };
+            if n == name {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(v);
+            }
+        }
+        found.filter(|v| !v.is_empty())
+    }
+}
+
+/// A new sign-in session.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SignIn {
+    /// The value for the session cookie. It is not stored.
+    pub value: String,
+    pub session: Session,
+    pub user: User,
+}
+
+// The value is a credential and must not reach a log.
+impl std::fmt::Debug for SignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignIn")
+            .field("session", &self.session.id)
+            .field("user", &self.user.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the Hub host's authorize step decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Authorized {
+    /// Send the browser back to the space's callback with a code.
+    Redirect(RedirectUrl),
+    /// Nobody is signed in: show the sign-in page, then authorize again.
+    SignInRequired,
+    /// The user may not open the space: show the "access denied" page.
+    Denied,
+}
+
+/// What a verified `state` says.
+struct State {
+    space_id: SpaceId,
+    issued_at: Millis,
+    return_path: String,
+}
+
+fn flow_refused() -> Error {
+    Error::new(
+        ErrorCode::AuthForbidden,
+        "The sign-in for this space has expired or is not valid. Open the space again.",
+    )
+}
+
+impl<S: Store + Clone + 'static> Auth<S> {
+    /// The cookie builder for this server.
+    pub fn cookies(&self) -> Cookies {
+        Cookies::new(self.inner.config.allow_insecure_cookies)
+    }
+
+    /// Signs a user in with a user name and password and starts a session
+    /// with a new value. Fails with `auth.invalid_credentials`,
+    /// `auth.throttled`, or `auth.password_change_required` (whose detail
+    /// carries the change token) for an account with a one-time password.
+    pub async fn sign_in(
+        &self,
+        username: &str,
+        password: &str,
+        client_addr: IpAddr,
+    ) -> Result<SignIn> {
+        let user = self.verified_user(username, password, client_addr).await?;
+        let signed_in = self.create_session(user).await?;
+        let mut event = Event::new("sign_in.succeeded", self.now())
+            .actor(signed_in.user.id, Some(client_addr));
+        event.detail = serde_json::json!({ "user": signed_in.user.name, "by": "password" });
+        self.record(event);
+        Ok(signed_in)
+    }
+
+    /// Starts a sign-in session for an account that has proved who it is.
+    pub(crate) async fn create_session(&self, user: User) -> Result<SignIn> {
+        let now = self.now();
+        let value = random_value()?;
+        let session = Session {
+            id: SessionId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            user_id: user.id,
+            value_hash: openseat_secrets::token_hash(&value),
+            expires_at: session_expiry(now, now),
+            last_seen_at: now,
+        };
+        self.inner
+            .store
+            .insert_session(&session)
+            .await
+            .map_err(db)?;
+        Ok(SignIn {
+            value,
+            session,
+            user,
+        })
+    }
+
+    /// The session with this cookie value and its user, if the session is
+    /// not over and the account is enabled. Counts as a use of the session.
+    pub(crate) async fn live_session(&self, value: &str) -> Result<Option<(Session, User)>> {
+        // Anything else cannot be a session value; do not hash a megabyte.
+        if value.len() != 43 {
+            return Ok(None);
+        }
+        let store = &self.inner.store;
+        let now = self.now();
+        let hash = openseat_secrets::token_hash(value);
+        let Some(mut session) = store.session_by_hash(&hash).await.map_err(db)? else {
+            return Ok(None);
+        };
+        if session.expires_at <= now {
+            return Ok(None);
+        }
+        let user = store.user(session.user_id).await.map_err(db)?;
+        let Some(user) = user.filter(|u| !u.disabled) else {
+            return Ok(None);
+        };
+        if now - session.last_seen_at >= TOUCH_INTERVAL {
+            let expires_at = session_expiry(session.created_at, now);
+            store
+                .touch_session(session.id, now, expires_at)
+                .await
+                .map_err(db)?;
+            session.last_seen_at = now;
+            session.expires_at = expires_at;
+        }
+        Ok(Some((session, user)))
+    }
+
+    /// Ends a sign-in session and its content sessions.
+    pub async fn sign_out(&self, session: SessionId) -> Result<()> {
+        let store = &self.inner.store;
+        let user = store
+            .session(session)
+            .await
+            .map_err(db)?
+            .map(|s| s.user_id);
+        store.delete_session(session).await.map_err(db)?;
+        if let Some(user) = user {
+            // The user's content sessions leave the cache with it; those of
+            // other sign-in sessions are loaded again at their next use.
+            self.inner.cache.invalidate_user(user);
+            self.record(Event::new("session.ended", self.now()).actor(user, None));
+        }
+        Ok(())
+    }
+
+    /// Step 1, on the space's host: the `state` for the state cookie and
+    /// the address on the Hub host to send the browser to.
+    pub fn begin_content_session(
+        &self,
+        space_id: SpaceId,
+        return_path: &ReturnPath,
+    ) -> ContentSessionStart {
+        let mut path = return_path.as_str();
+        // Returning to the Hub's own paths on the space host would loop.
+        if path == RESERVED_PATH || path.starts_with("/.openseat/") {
+            path = "/";
+        }
+        // The nonce only makes states differ; if the system gives no random
+        // bytes, a fresh id still does that.
+        let nonce = random_value().unwrap_or_else(|_| SessionId::new().to_string());
+        let payload = format!("{STATE_TAG}\n{nonce}\n{space_id}\n{}\n{path}", self.now());
+        let state = self
+            .inner
+            .signer
+            .sign(SignPurpose::Routing, payload.as_bytes());
+        let redirect = format!(
+            "{}{AUTHORIZE_PATH}?space={space_id}&state={state}",
+            self.inner.config.hub_origin
+        );
+        ContentSessionStart {
+            state: StateValue::new(state),
+            redirect: RedirectUrl::new(redirect),
+        }
+    }
+
+    /// Verifies a `state`: the Hub signed it, for this space, not long ago,
+    /// and its return path stays on the space's host.
+    fn verify_state(&self, space_id: SpaceId, state: &StateValue) -> Option<State> {
+        let payload = self
+            .inner
+            .signer
+            .verify(SignPurpose::Routing, state.expose())?;
+        let text = String::from_utf8(payload).ok()?;
+        let mut parts = text.splitn(5, '\n');
+        if parts.next()? != STATE_TAG {
+            return None;
+        }
+        let _nonce = parts.next()?;
+        let for_space: SpaceId = parts.next()?.parse().ok()?;
+        let issued_at: Millis = parts.next()?.parse().ok()?;
+        let return_path = ReturnPath::new(parts.next()?)?.as_str().to_owned();
+        let now = self.now();
+        let current = issued_at <= now && now - issued_at < STATE_LIFE;
+        (for_space == space_id && current).then_some(State {
+            space_id: for_space,
+            issued_at,
+            return_path,
+        })
+    }
+
+    /// Step 2, on the Hub host: decides whether the signed-in user may open
+    /// the space, and if so issues a one-time code bound to the sign-in
+    /// session, the space and the `state`. The redirect goes to the space's
+    /// own primary address, which is computed here; nothing in the request
+    /// can name another.
+    ///
+    /// `session_value` is the value of the sign-in session cookie, if the
+    /// request had one. Fails with `request.invalid` for a `state` the Hub
+    /// did not issue for this space, and `request.not_found` for an unknown
+    /// space.
+    pub async fn authorize(
+        &self,
+        session_value: Option<&str>,
+        space_id: SpaceId,
+        state: &StateValue,
+    ) -> Result<Authorized> {
+        if self.verify_state(space_id, state).is_none() {
+            return Err(Error::new(
+                ErrorCode::RequestInvalid,
+                "The link is not valid or has expired. Open the space again.",
+            ));
+        }
+        let store = &self.inner.store;
+        let Some(space) = store.space(space_id).await.map_err(db)? else {
+            return Err(Error::new(
+                ErrorCode::RequestNotFound,
+                "The space does not exist.",
+            ));
+        };
+        let live = match session_value {
+            Some(value) => self.live_session(value).await?,
+            None => None,
+        };
+        let Some((session, user)) = live else {
+            return Ok(Authorized::SignInRequired);
+        };
+        let groups = store.list_groups_of_user(user.id).await.map_err(db)?;
+        let rules = store.list_access_rules(space_id).await.map_err(db)?;
+        let subject = Subject {
+            user_id: user.id,
+            role: user.role,
+            groups: groups.iter().map(|g| g.id).collect(),
+        };
+        if !access::may_open(Who::User(&subject), &SpaceAccess::of(&space, &rules)) {
+            return Ok(Authorized::Denied);
+        }
+
+        let now = self.now();
+        let code = random_value()?;
+        let row = CodeRow {
+            id: AuthCodeId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            code_hash: openseat_secrets::token_hash(&code),
+            state_hash: openseat_secrets::token_hash(state.expose()),
+            session_id: session.id,
+            space_id,
+            expires_at: now + CODE_LIFE,
+            used_at: None,
+        };
+        store.insert_auth_code(&row).await.map_err(db)?;
+        // The code and the state are base64url with a dot: safe in a query.
+        Ok(Authorized::Redirect(RedirectUrl::new(format!(
+            "{}{CALLBACK_PATH}?code={code}&state={}",
+            self.inner.config.space_origins.origin(&space.name),
+            state.expose()
+        ))))
+    }
+
+    /// Step 3, on the space's host: exchanges the code for a content
+    /// session. `state` is the value of the state cookie. The code is used
+    /// up by the first call, whatever that call's outcome. Fails with
+    /// `auth.forbidden` when the code is unknown, used, expired, or was
+    /// issued for another space or another `state`.
+    pub async fn finish_content_session(
+        &self,
+        space_id: SpaceId,
+        code: &AuthCode,
+        state: &StateValue,
+    ) -> Result<ContentSessionGrant> {
+        let store = &self.inner.store;
+        let now = self.now();
+        let verified = self.verify_state(space_id, state);
+        let used = if code.expose().len() == 43 {
+            let hash = openseat_secrets::token_hash(code.expose());
+            store.use_auth_code(&hash, now).await.map_err(db)?
+        } else {
+            None
+        };
+        let (Some(verified), Some(used)) = (verified, used) else {
+            return Err(flow_refused());
+        };
+        let bound = used.space_id == space_id
+            && verified.space_id == used.space_id
+            && verified.issued_at <= used.created_at
+            && openseat_secrets::token_hash_matches(state.expose(), &used.state_hash);
+        let Some(return_path) = ReturnPath::new(&verified.return_path).filter(|_| bound) else {
+            return Err(flow_refused());
+        };
+        // The sign-in session must still be there: signing out in the
+        // minute between the two steps ends the flow.
+        let session = store.session(used.session_id).await.map_err(db)?;
+        let Some(session) = session.filter(|s| s.expires_at > now) else {
+            return Err(flow_refused());
+        };
+
+        let value = random_value()?;
+        let content_session = ContentSession {
+            id: ContentSessionId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            session_id: session.id,
+            space_id,
+            value_hash: openseat_secrets::token_hash(&value),
+            // It cannot outlive its sign-in session, and ends with it.
+            expires_at: session.created_at + SESSION_MAX,
+        };
+        store
+            .insert_content_session(&content_session)
+            .await
+            .map_err(db)?;
+        Ok(ContentSessionGrant {
+            session: ContentSessionValue::new(value),
+            return_path,
+        })
+    }
+}

@@ -264,9 +264,23 @@ mod tests {
 
     #[test]
     fn what_cannot_be_understood_is_refused_not_guessed() {
-        for wanted in ["", "latest", ">=3.11 || <3", "3.12rc1", "=>3.1", "~=3", ">=", "3..1", "==*"] {
+        for wanted in [
+            "",
+            "latest",
+            ">=3.11 || <3",
+            "3.12rc1",
+            "=>3.1",
+            "~=3",
+            ">=",
+            "3..1",
+            "==*",
+        ] {
             let err = pick(wanted, &["3.12.1"]).unwrap_err();
-            assert_eq!(err.code, ErrorCode::RestoreInterpreterUnavailable, "{wanted}");
+            assert_eq!(
+                err.code,
+                ErrorCode::RestoreInterpreterUnavailable,
+                "{wanted}"
+            );
         }
     }
 

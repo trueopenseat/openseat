@@ -1,1 +1,353 @@
 //! Sign-in, sessions, tokens and access decisions.
+//!
+//! The hub builds one [`Auth`] at start and hands clones of it to the API
+//! handlers. The proxy gets [`Auth::decider`], the cached view that keeps
+//! working for a while when the database does not.
+
+pub mod access;
+pub mod admin;
+pub mod cache;
+pub mod local;
+pub mod provider;
+pub mod session;
+pub mod token;
+
+#[cfg(test)]
+mod testing;
+
+use crate::access::Subject;
+use crate::cache::{AccessCache, Decider, StoreSource, TokenLookup};
+use crate::local::{HashParams, Hasher};
+use openseat_store::model::{Group, Millis, ServerRole, User};
+use openseat_store::repo::{Store, StoreError};
+use openseat_types::api::tokens::{Needed, TokenScope};
+use openseat_types::event::{Event, EventSink};
+use openseat_types::id::{SessionId, SpaceName, TokenId};
+use openseat_types::ports::{AccessDecider, Signer};
+use openseat_types::{Error, ErrorCode, Result};
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Where the time comes from. Tests supply their own.
+pub trait Clock: Send + Sync {
+    /// Milliseconds since the Unix epoch, UTC.
+    fn now(&self) -> Millis;
+}
+
+/// The clock of the host.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Millis {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+    }
+}
+
+/// How the addresses of spaces are formed in `subdomain` mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceOrigins {
+    /// `https`, or `http` on a development machine.
+    pub scheme: String,
+    /// The content domain: a space is served at `<space>.<domain>`.
+    pub domain: String,
+    /// The port, when it is not the default of the scheme.
+    pub port: Option<u16>,
+}
+
+impl SpaceOrigins {
+    /// The origin of a space's primary address, without a trailing `/`.
+    pub fn origin(&self, space: &SpaceName) -> String {
+        match self.port {
+            Some(port) => format!("{}://{space}.{}:{port}", self.scheme, self.domain),
+            None => format!("{}://{space}.{}", self.scheme, self.domain),
+        }
+    }
+}
+
+/// What the hub tells this crate about the server.
+#[derive(Clone, Debug)]
+pub struct AuthConfig {
+    /// The Hub's own origin, for example `https://hub.example.com`.
+    pub hub_origin: String,
+    pub space_origins: SpaceOrigins,
+    /// `server.allow_insecure_cookies`.
+    pub allow_insecure_cookies: bool,
+    /// `access.cache_ttl`.
+    pub cache_ttl: Duration,
+    /// `access.max_stale`.
+    pub max_stale: Duration,
+    /// The most entries each part of the access cache holds.
+    pub cache_capacity: usize,
+    /// The cost of a password hash.
+    pub hash: HashParams,
+}
+
+impl AuthConfig {
+    /// The defaults of the specification for the given addresses.
+    pub fn new(hub_origin: impl Into<String>, space_origins: SpaceOrigins) -> Self {
+        Self {
+            hub_origin: hub_origin.into(),
+            space_origins,
+            allow_insecure_cookies: false,
+            cache_ttl: Duration::from_secs(30),
+            max_stale: Duration::from_secs(300),
+            cache_capacity: 10_000,
+            hash: HashParams::default(),
+        }
+    }
+}
+
+/// Who makes a request, once the request is authenticated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Principal {
+    pub user: User,
+    /// The server role of the user.
+    pub role: ServerRole,
+    /// The groups the user is a member of.
+    pub groups: Vec<Group>,
+    /// The scopes of the token. `None` for a sign-in session, which may do
+    /// whatever its user may.
+    pub scopes: Option<Vec<TokenScope>>,
+    /// The sign-in session, when the request came with its cookie.
+    pub session: Option<SessionId>,
+    /// The token, when the request came with one.
+    pub token: Option<TokenId>,
+    /// The address the request came from, for the event log.
+    pub source_addr: Option<IpAddr>,
+}
+
+impl Principal {
+    /// The user as the access rules see it.
+    pub fn subject(&self) -> Subject {
+        Subject {
+            user_id: self.user.id,
+            role: self.role,
+            groups: self.groups.iter().map(|g| g.id).collect(),
+        }
+    }
+
+    /// Whether the credential's scopes cover a request that needs `needed`
+    /// on `space`. This is only the scope: the role is checked with the
+    /// functions of [`access`].
+    pub fn allows(&self, needed: Needed, space: Option<&SpaceName>) -> bool {
+        match &self.scopes {
+            None => true,
+            Some(held) => TokenScope::allows(held, needed, space),
+        }
+    }
+
+    /// As [`Principal::allows`], with `auth.forbidden` for a refusal.
+    pub fn require(&self, needed: Needed, space: Option<&SpaceName>) -> Result<()> {
+        if self.allows(needed, space) {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorCode::AuthForbidden,
+                "This token's scopes do not cover the request. Create a token with the scope it \
+                 needs, or sign in again with `openseat login`.",
+            ))
+        }
+    }
+}
+
+pub(crate) struct Inner<S> {
+    pub(crate) store: S,
+    pub(crate) signer: Arc<dyn Signer>,
+    pub(crate) events: Arc<dyn EventSink>,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) config: AuthConfig,
+    pub(crate) hasher: Hasher,
+    /// Verified against when the account does not exist, so that an unknown
+    /// name takes as long as a wrong password.
+    pub(crate) dummy_hash: String,
+    pub(crate) cache: AccessCache<StoreSource<S>>,
+}
+
+/// Everything about sign-in and access, over one store.
+pub struct Auth<S> {
+    pub(crate) inner: Arc<Inner<S>>,
+}
+
+impl<S> Clone for Auth<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<S: Store + Clone + 'static> Auth<S> {
+    /// Fails only if the operating system gives no random bytes.
+    pub fn new(
+        store: S,
+        signer: Arc<dyn Signer>,
+        events: Arc<dyn EventSink>,
+        clock: Arc<dyn Clock>,
+        config: AuthConfig,
+    ) -> Result<Self> {
+        let hasher = Hasher::new(config.hash);
+        let dummy_hash = hasher.hash(&random_value()?)?;
+        let cache = AccessCache::new(
+            StoreSource(store.clone()),
+            Arc::clone(&clock),
+            config.cache_ttl,
+            config.max_stale,
+            config.cache_capacity,
+        );
+        Ok(Self {
+            inner: Arc::new(Inner {
+                store,
+                signer,
+                events,
+                clock,
+                config,
+                hasher,
+                dummy_hash,
+                cache,
+            }),
+        })
+    }
+
+    /// The view of access the proxy uses.
+    pub fn decider(&self) -> Arc<dyn AccessDecider> {
+        Arc::new(Decider::new(self.clone()))
+    }
+
+    /// The access cache, for the API to invalidate after a change it made
+    /// by other means than this crate.
+    pub fn cache(&self) -> &AccessCache<StoreSource<S>> {
+        &self.inner.cache
+    }
+
+    /// The principal of a sign-in session, from the value of its cookie.
+    /// Fails with `auth.invalid_credentials` when the session is unknown or
+    /// over: the caller sends the browser to the sign-in page.
+    pub async fn authenticate_session(
+        &self,
+        value: &str,
+        source_addr: Option<IpAddr>,
+    ) -> Result<Principal> {
+        let Some((session, user)) = self.live_session(value).await? else {
+            return Err(Error::new(
+                ErrorCode::AuthInvalidCredentials,
+                "You are not signed in, or the session has ended. Sign in again.",
+            ));
+        };
+        let groups = self
+            .inner
+            .store
+            .list_groups_of_user(user.id)
+            .await
+            .map_err(db)?;
+        Ok(Principal {
+            role: user.role,
+            user,
+            groups,
+            scopes: None,
+            session: Some(session.id),
+            token: None,
+            source_addr,
+        })
+    }
+
+    /// The principal of a token from the `Authorization` header. Fails with
+    /// `auth.invalid_credentials`, `auth.token_expired`, or
+    /// `storage.database_unavailable` when the token cannot be vouched for.
+    pub async fn authenticate_bearer(
+        &self,
+        value: &str,
+        source_addr: Option<IpAddr>,
+    ) -> Result<Principal> {
+        match self.inner.cache.token_lookup(value).await {
+            TokenLookup::Found {
+                token,
+                scopes,
+                user,
+                groups,
+            } => Ok(Principal {
+                role: user.role,
+                user,
+                groups,
+                scopes: Some(scopes),
+                session: None,
+                token: Some(token.id),
+                source_addr,
+            }),
+            TokenLookup::Unknown => Err(Error::new(
+                ErrorCode::AuthInvalidCredentials,
+                "The token is not valid. Sign in again with `openseat login`.",
+            )),
+            TokenLookup::Expired => Err(Error::new(
+                ErrorCode::AuthTokenExpired,
+                "The token has expired. Sign in again with `openseat login`.",
+            )),
+            TokenLookup::Unavailable => Err(Error::new(
+                ErrorCode::StorageDatabaseUnavailable,
+                "The database is unavailable, so the token cannot be checked. Try again shortly.",
+            )),
+        }
+    }
+
+    /// Removes what has expired: sessions, content sessions, codes, tokens
+    /// and counts of failed sign-ins. The hub calls it now and then.
+    pub async fn sweep(&self) -> Result<()> {
+        let now = self.now();
+        let store = &self.inner.store;
+        store.delete_expired_auth_codes(now).await.map_err(db)?;
+        store
+            .delete_expired_content_sessions(now)
+            .await
+            .map_err(db)?;
+        store.delete_expired_sessions(now).await.map_err(db)?;
+        store.delete_expired_tokens(now).await.map_err(db)?;
+        // A count is remembered for a while after its delay has passed, so
+        // that the delay keeps growing for someone who keeps guessing.
+        store
+            .delete_passed_login_attempts(now - local::ATTEMPT_MEMORY)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    pub(crate) fn now(&self) -> Millis {
+        self.inner.clock.now()
+    }
+
+    pub(crate) fn record(&self, event: Event) {
+        self.inner.events.record(event);
+    }
+
+    /// An event caused by `actor`.
+    pub(crate) fn event_by(&self, kind: &str, actor: &Principal) -> Event {
+        Event::new(kind, self.now()).actor(actor.user.id, actor.source_addr)
+    }
+}
+
+/// A storage failure as the API reports it.
+pub(crate) fn db(e: StoreError) -> Error {
+    e.into()
+}
+
+/// A failure inside the Hub that the caller can only retry. The error
+/// codes have none for it, so it is reported as a service that is
+/// unavailable for the moment.
+pub(crate) fn internal(what: impl std::fmt::Display) -> Error {
+    Error::new(
+        ErrorCode::StorageDatabaseUnavailable,
+        format!("The Hub could not complete the request ({what}). Try again."),
+    )
+}
+
+/// 32 random bytes as text.
+pub(crate) fn random_value() -> Result<String> {
+    openseat_secrets::random_token().map_err(internal)
+}
+
+pub(crate) const SECOND: Millis = 1000;
+pub(crate) const MINUTE: Millis = 60 * SECOND;
+pub(crate) const HOUR: Millis = 60 * MINUTE;
+pub(crate) const DAY: Millis = 24 * HOUR;

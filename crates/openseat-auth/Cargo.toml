@@ -12,6 +12,13 @@ publish.workspace = true
 openseat-types.workspace = true
 openseat-store.workspace = true
 openseat-secrets.workspace = true
+argon2.workspace = true
+getrandom.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

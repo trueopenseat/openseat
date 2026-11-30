@@ -148,11 +148,7 @@ impl Capabilities {
 
     /// The required protections that are not in effect for instances.
     pub fn missing(&self, required: &[Protection]) -> Vec<Protection> {
-        required
-            .iter()
-            .copied()
-            .filter(|p| !self.has(*p))
-            .collect()
+        required.iter().copied().filter(|p| !self.has(*p)).collect()
     }
 
     /// Fails with `isolation.protection_missing`, naming what is missing.
@@ -442,14 +438,17 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// `Backend` is one.
 pub trait DynBackend: Send + Sync + 'static {
     fn capabilities(&self) -> Capabilities;
-    fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> BoxFuture<'_, Result<EnvironmentRef>>;
+    fn prepare(&self, spec: EnvironmentSpec, log: LogSink)
+    -> BoxFuture<'_, Result<EnvironmentRef>>;
     fn start(&self, spec: InstanceSpec) -> BoxFuture<'_, Result<InstanceRef>>;
-    fn stop<'a>(&'a self, instance: &'a InstanceRef, grace: Duration)
-    -> BoxFuture<'a, Result<()>>;
+    fn stop<'a>(&'a self, instance: &'a InstanceRef, grace: Duration) -> BoxFuture<'a, Result<()>>;
     fn list(&self) -> BoxFuture<'_, Result<Vec<ListedInstance>>>;
     fn status<'a>(&'a self, instance: &'a InstanceRef) -> BoxFuture<'a, Result<Status>>;
-    fn probe<'a>(&'a self, instance: &'a InstanceRef, check: &'a Check)
-    -> BoxFuture<'a, ProbeResult>;
+    fn probe<'a>(
+        &'a self,
+        instance: &'a InstanceRef,
+        check: &'a Check,
+    ) -> BoxFuture<'a, ProbeResult>;
     fn connect<'a>(&'a self, instance: &'a InstanceRef) -> BoxFuture<'a, Result<UnixStream>>;
     fn logs<'a>(
         &'a self,
@@ -465,17 +464,17 @@ impl<T: Backend> DynBackend for T {
     fn capabilities(&self) -> Capabilities {
         Backend::capabilities(self)
     }
-    fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> BoxFuture<'_, Result<EnvironmentRef>> {
+    fn prepare(
+        &self,
+        spec: EnvironmentSpec,
+        log: LogSink,
+    ) -> BoxFuture<'_, Result<EnvironmentRef>> {
         Box::pin(Backend::prepare(self, spec, log))
     }
     fn start(&self, spec: InstanceSpec) -> BoxFuture<'_, Result<InstanceRef>> {
         Box::pin(Backend::start(self, spec))
     }
-    fn stop<'a>(
-        &'a self,
-        instance: &'a InstanceRef,
-        grace: Duration,
-    ) -> BoxFuture<'a, Result<()>> {
+    fn stop<'a>(&'a self, instance: &'a InstanceRef, grace: Duration) -> BoxFuture<'a, Result<()>> {
         Box::pin(Backend::stop(self, instance, grace))
     }
     fn list(&self) -> BoxFuture<'_, Result<Vec<ListedInstance>>> {

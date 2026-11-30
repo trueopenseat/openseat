@@ -174,7 +174,9 @@ impl Backend for ProcessBackend {
     fn capabilities(&self) -> Capabilities {
         let mut caps = Capabilities::uniform(
             "process",
-            &Established::missing("content runs as the Hub's own user with the Hub's view of the host"),
+            &Established::missing(
+                "content runs as the Hub's own user with the Hub's view of the host",
+            ),
         );
         let reasons = [
             "an instance can read and write every file the Hub's user can, including the \
@@ -538,9 +540,16 @@ mod tests {
             assert!(!caps.has(protection), "{protection}");
             assert!(!caps.has_for_builds(protection), "{protection}");
             let report = caps.report(protection).unwrap();
-            assert!(matches!(&report.instances, Established::Missing { reason } if !reason.is_empty()));
+            assert!(
+                matches!(&report.instances, Established::Missing { reason } if !reason.is_empty())
+            );
         }
-        assert!(caps.warning.as_deref().unwrap().starts_with(TESTING_ONLY_WARNING));
+        assert!(
+            caps.warning
+                .as_deref()
+                .unwrap()
+                .starts_with(TESTING_ONLY_WARNING)
+        );
         assert!(caps.require(&[]).is_ok(), "it requires nothing by default");
         let err = caps_err(dir.path());
         assert_eq!(err.code, ErrorCode::IsolationProtectionMissing);
@@ -558,7 +567,14 @@ mod tests {
     fn a_state_file_that_is_a_link_is_not_read() {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real.json");
-        write_json(&real, &ExitFile { code: Some(0), signal: None }).unwrap();
+        write_json(
+            &real,
+            &ExitFile {
+                code: Some(0),
+                signal: None,
+            },
+        )
+        .unwrap();
         assert!(read_json::<ExitFile>(&real).is_some());
         let link = dir.path().join("link.json");
         std::os::unix::fs::symlink(&real, &link).unwrap();

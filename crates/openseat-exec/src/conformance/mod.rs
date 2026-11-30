@@ -100,7 +100,10 @@ impl Harness {
         let socket = self.layout.instance_socket(&spec.instance_id);
         let mut command = vec![
             self.python.to_string_lossy().into_owned(),
-            self.bundle.join("test_server.py").to_string_lossy().into_owned(),
+            self.bundle
+                .join("test_server.py")
+                .to_string_lossy()
+                .into_owned(),
             socket.to_string_lossy().into_owned(),
         ];
         command.extend(flags.iter().map(|f| (*f).to_owned()));

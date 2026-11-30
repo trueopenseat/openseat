@@ -33,10 +33,7 @@ where
 async fn with_timeout(check: &Check, attempt: impl Future<Output = ProbeResult>) -> ProbeResult {
     match tokio::time::timeout(check.timeout, attempt).await {
         Ok(result) => result,
-        Err(_) => ProbeResult::Failed(format!(
-            "no answer within {} ms",
-            check.timeout.as_millis()
-        )),
+        Err(_) => ProbeResult::Failed(format!("no answer within {} ms", check.timeout.as_millis())),
     }
 }
 
@@ -85,9 +82,7 @@ where
 
 /// A request path that cannot smuggle a second request or header.
 fn is_safe_path(path: &str) -> bool {
-    path.starts_with('/')
-        && path.len() <= 2048
-        && path.bytes().all(|b| b.is_ascii_graphic())
+    path.starts_with('/') && path.len() <= 2048 && path.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// The status of `HTTP/1.x <status> <reason>`.

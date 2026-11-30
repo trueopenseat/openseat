@@ -65,7 +65,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let dir = tempfile::Builder::new().prefix("ose").tempdir_in("/tmp").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("ose")
+            .tempdir_in("/tmp")
+            .unwrap();
         let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
         let bundle = dir.path().join("bundle");
         std::fs::create_dir_all(&bundle).unwrap();
@@ -116,7 +119,12 @@ fn site_packages(env: &Path) -> PathBuf {
     let python = std::fs::read_dir(&lib)
         .unwrap()
         .map(|e| e.unwrap().path())
-        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("python"))
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("python")
+        })
         .expect("lib/pythonX.Y");
     python.join("site-packages")
 }
@@ -126,7 +134,10 @@ async fn an_environment_is_built_from_uv_lock_reused_and_imported_by_an_instance
     let fixture = Fixture::new();
     let backend = fixture.backend(settings());
     let space = SpaceId::new();
-    let spec = backend.env_builder().plan(&uv_plan(), &fixture.bundle, space).unwrap();
+    let spec = backend
+        .env_builder()
+        .plan(&uv_plan(), &fixture.bundle, space)
+        .unwrap();
     assert_eq!(spec.kind, EnvKind::PythonUvLock);
     assert_eq!(spec.private_space_id, None);
     assert_eq!(spec.interpreter.path, Path::new(PYTHON));
@@ -142,19 +153,34 @@ async fn an_environment_is_built_from_uv_lock_reused_and_imported_by_an_instance
     // The build's output reached the sink, the warning first.
     let lines = lines.lock().unwrap().clone();
     assert_eq!(lines[0], TESTING_ONLY_WARNING);
-    assert!(lines.iter().any(|l| l.contains("uv") && l.contains("sync --frozen")), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("uv") && l.contains("sync --frozen")),
+        "{lines:?}"
+    );
 
     // What was built: the locked package and nothing else of the bundle.
     let site = site_packages(&built.path);
     assert!(site.join("idna").is_dir());
-    assert!(!site.join("six.py").exists(), "the bundle's project file was used");
+    assert!(
+        !site.join("six.py").exists(),
+        "the bundle's project file was used"
+    );
     let installed: Vec<String> = std::fs::read_dir(&site)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|n| n.ends_with(".dist-info"))
         .collect();
-    assert_eq!(installed, ["idna-3.10.dist-info"], "the project itself is not installed");
-    assert!(site.join("idna/__pycache__").is_dir(), "bytecode was compiled");
+    assert_eq!(
+        installed,
+        ["idna-3.10.dist-info"],
+        "the project itself is not installed"
+    );
+    assert!(
+        site.join("idna/__pycache__").is_dir(),
+        "bytecode was compiled"
+    );
 
     // No link into the cache: the only links are to the interpreter.
     let mut found = Vec::new();
@@ -171,11 +197,23 @@ async fn an_environment_is_built_from_uv_lock_reused_and_imported_by_an_instance
 
     // Finished: recorded, read-only, the scratch directory gone.
     assert!(built.path.join(RECORD_FILE).is_file());
-    assert_eq!(backend.env_builder().platform_changed(&spec.key), Some(false));
-    let mode = std::fs::metadata(site.join("idna/__init__.py")).unwrap().permissions().mode();
+    assert_eq!(
+        backend.env_builder().platform_changed(&spec.key),
+        Some(false)
+    );
+    let mode = std::fs::metadata(site.join("idna/__init__.py"))
+        .unwrap()
+        .permissions()
+        .mode();
     assert_eq!(mode & 0o222, 0, "files are read-only");
-    assert_eq!(std::fs::metadata(&built.path).unwrap().permissions().mode() & 0o222, 0);
-    assert!(!build_dir.exists(), "the build directory and its cache are removed");
+    assert_eq!(
+        std::fs::metadata(&built.path).unwrap().permissions().mode() & 0o222,
+        0
+    );
+    assert!(
+        !build_dir.exists(),
+        "the build directory and its cache are removed"
+    );
 
     // The same lockfile again, for another space: the same key, no build.
     let again = backend
@@ -187,11 +225,24 @@ async fn an_environment_is_built_from_uv_lock_reused_and_imported_by_an_instance
     let reused = backend.prepare(again, LogSink::discard()).await.unwrap();
     assert!(reused.reused);
     assert_eq!(reused.path, built.path);
-    assert_eq!(backend.env_builder().builds_run(), 1, "nothing was built the second time");
+    assert_eq!(
+        backend.env_builder().builds_run(),
+        1,
+        "nothing was built the second time"
+    );
     // A new backend object, as after a restart, reuses it too.
     let restarted = fixture.backend(settings());
-    let respec = restarted.env_builder().plan(&uv_plan(), &fixture.bundle, space).unwrap();
-    assert!(restarted.prepare(respec, LogSink::discard()).await.unwrap().reused);
+    let respec = restarted
+        .env_builder()
+        .plan(&uv_plan(), &fixture.bundle, space)
+        .unwrap();
+    assert!(
+        restarted
+            .prepare(respec, LogSink::discard())
+            .await
+            .unwrap()
+            .reused
+    );
     assert_eq!(restarted.env_builder().builds_run(), 0);
 
     // An instance runs with the environment's interpreter and imports the
@@ -201,12 +252,19 @@ async fn an_environment_is_built_from_uv_lock_reused_and_imported_by_an_instance
     instance_spec.env_path = built.path.clone();
     let instance = backend.start(instance_spec).await.unwrap();
     wait_ready(&backend, &instance, Duration::from_secs(20)).await;
-    let (status, body) = http_get(&backend, &instance, "/import?module=idna").await.unwrap();
+    let (status, body) = http_get(&backend, &instance, "/import?module=idna")
+        .await
+        .unwrap();
     assert_eq!((status, body.as_str()), (200, "3.10"));
-    let (status, body) = http_get(&backend, &instance, "/import?module=six").await.unwrap();
+    let (status, body) = http_get(&backend, &instance, "/import?module=six")
+        .await
+        .unwrap();
     assert_eq!(status, 500, "{body}");
     assert!(body.contains("ModuleNotFoundError"), "{body}");
-    backend.stop(&instance, Duration::from_secs(5)).await.unwrap();
+    backend
+        .stop(&instance, Duration::from_secs(5))
+        .await
+        .unwrap();
 
     backend.env_builder().remove(&spec.key).unwrap();
     assert!(!built.path.exists());
@@ -220,10 +278,19 @@ async fn an_environment_is_built_from_pylock() {
         lockfile: "pylock.toml".into(),
         python: None,
     };
-    let spec = backend.env_builder().plan(&plan, &fixture.bundle, SpaceId::new()).unwrap();
+    let spec = backend
+        .env_builder()
+        .plan(&plan, &fixture.bundle, SpaceId::new())
+        .unwrap();
     assert_eq!(spec.kind, EnvKind::PythonPylock);
-    let uv_spec = backend.env_builder().plan(&uv_plan(), &fixture.bundle, SpaceId::new()).unwrap();
-    assert_ne!(spec.key, uv_spec.key, "another lockfile is another environment");
+    let uv_spec = backend
+        .env_builder()
+        .plan(&uv_plan(), &fixture.bundle, SpaceId::new())
+        .unwrap();
+    assert_ne!(
+        spec.key, uv_spec.key,
+        "another lockfile is another environment"
+    );
     let built = backend.prepare(spec, LogSink::discard()).await.unwrap();
     assert!(site_packages(&built.path).join("idna").is_dir());
     let output = std::process::Command::new(built.path.join("bin/python"))
@@ -245,7 +312,11 @@ async fn a_lockfile_that_names_a_host_outside_the_allow_list_is_denied_before_an
         .plan(&uv_plan(), &fixture.bundle, SpaceId::new())
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::RestoreRepositoryDenied);
-    assert!(err.message.contains("`files.pythonhosted.org`"), "{}", err.message);
+    assert!(
+        err.message.contains("`files.pythonhosted.org`"),
+        "{}",
+        err.message
+    );
 
     // A spec made while the host was still allowed is checked again when
     // it is built.
@@ -266,17 +337,29 @@ async fn a_build_that_runs_out_of_time_fails_cleanly_and_can_be_repeated() {
     let mut hasty = settings();
     hasty.timeout = Duration::from_millis(1);
     let backend = fixture.backend(hasty);
-    let spec = backend.env_builder().plan(&uv_plan(), &fixture.bundle, SpaceId::new()).unwrap();
+    let spec = backend
+        .env_builder()
+        .plan(&uv_plan(), &fixture.bundle, SpaceId::new())
+        .unwrap();
     let env_dir = fixture.layout.environment(&spec.key);
     let build_dir = fixture.layout.build(spec.build_id);
-    let err = backend.prepare(spec.clone(), LogSink::discard()).await.unwrap_err();
+    let err = backend
+        .prepare(spec.clone(), LogSink::discard())
+        .await
+        .unwrap_err();
     assert_eq!(err.code, ErrorCode::RestoreTimeout);
     assert!(!env_dir.exists(), "a failed build leaves no environment");
-    assert!(!build_dir.exists(), "a failed build leaves no scratch directory");
+    assert!(
+        !build_dir.exists(),
+        "a failed build leaves no scratch directory"
+    );
 
     // The time limit is not part of the key: the same key now builds.
     let patient = fixture.backend(settings());
-    let again = patient.env_builder().plan(&uv_plan(), &fixture.bundle, SpaceId::new()).unwrap();
+    let again = patient
+        .env_builder()
+        .plan(&uv_plan(), &fixture.bundle, SpaceId::new())
+        .unwrap();
     assert_eq!(again.key, spec.key);
     let built = patient.prepare(again, LogSink::discard()).await.unwrap();
     assert!(!built.reused);
@@ -287,7 +370,10 @@ async fn a_build_that_runs_out_of_time_fails_cleanly_and_can_be_repeated() {
 async fn an_unfinished_environment_left_by_a_crash_is_replaced() {
     let fixture = Fixture::new();
     let backend = fixture.backend(settings());
-    let spec = backend.env_builder().plan(&uv_plan(), &fixture.bundle, SpaceId::new()).unwrap();
+    let spec = backend
+        .env_builder()
+        .plan(&uv_plan(), &fixture.bundle, SpaceId::new())
+        .unwrap();
     // What a Hub that died in the middle of a build leaves: a directory
     // without its record, and a scratch directory.
     let env_dir = fixture.layout.environment(&spec.key);
@@ -295,7 +381,11 @@ async fn an_unfinished_environment_left_by_a_crash_is_replaced() {
     std::fs::write(env_dir.join("lib/half-written"), "junk").unwrap();
     std::fs::write(env_dir.join(format!("{RECORD_FILE}.tmp")), "{").unwrap();
     std::fs::create_dir_all(fixture.layout.build(spec.build_id).join("cache/old")).unwrap();
-    assert_eq!(backend.env_builder().platform_changed(&spec.key), None, "it is not finished");
+    assert_eq!(
+        backend.env_builder().platform_changed(&spec.key),
+        None,
+        "it is not finished"
+    );
 
     let built = backend.prepare(spec, LogSink::discard()).await.unwrap();
     assert!(!built.reused, "an unfinished directory is never reused");
@@ -308,8 +398,14 @@ async fn an_unfinished_environment_left_by_a_crash_is_replaced() {
 async fn two_deployments_of_one_lockfile_at_once_build_once() {
     let fixture = Fixture::new();
     let backend = fixture.backend(settings());
-    let plan_one = backend.env_builder().plan(&uv_plan(), &fixture.bundle, SpaceId::new()).unwrap();
-    let plan_two = backend.env_builder().plan(&uv_plan(), &fixture.bundle, SpaceId::new()).unwrap();
+    let plan_one = backend
+        .env_builder()
+        .plan(&uv_plan(), &fixture.bundle, SpaceId::new())
+        .unwrap();
+    let plan_two = backend
+        .env_builder()
+        .plan(&uv_plan(), &fixture.bundle, SpaceId::new())
+        .unwrap();
     let (one, two) = tokio::join!(
         backend.prepare(plan_one, LogSink::discard()),
         backend.prepare(plan_two, LogSink::discard())
@@ -330,14 +426,20 @@ async fn a_download_that_does_not_match_its_hash_fails_as_a_package_failure() {
     assert_ne!(tampered, UV_LOCK);
     std::fs::write(fixture.bundle.join("uv.lock"), tampered).unwrap();
     let backend = fixture.backend(settings());
-    let spec = backend.env_builder().plan(&uv_plan(), &fixture.bundle, SpaceId::new()).unwrap();
+    let spec = backend
+        .env_builder()
+        .plan(&uv_plan(), &fixture.bundle, SpaceId::new())
+        .unwrap();
     let env_dir = fixture.layout.environment(&spec.key);
     let (sink, lines) = LogSink::collect();
     let err = backend.prepare(spec, sink).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::RestorePackageBuildFailed, "{err}");
     assert!(!env_dir.exists());
     let lines = lines.lock().unwrap().join("\n");
-    assert!(lines.to_lowercase().contains("hash"), "the log says why: {lines}");
+    assert!(
+        lines.to_lowercase().contains("hash"),
+        "the log says why: {lines}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -349,13 +451,26 @@ async fn an_allowed_host_that_cannot_be_reached_fails_as_unreachable() {
     let mut wide = settings();
     wide.allowed_hosts.push("files.pythonhosted.invalid".into());
     let backend = fixture.backend(wide);
-    let spec = backend.env_builder().plan(&uv_plan(), &fixture.bundle, SpaceId::new()).unwrap();
-    let build_log = fixture.layout.build_logs().join(format!("{}.log", spec.build_id));
+    let spec = backend
+        .env_builder()
+        .plan(&uv_plan(), &fixture.bundle, SpaceId::new())
+        .unwrap();
+    let build_log = fixture
+        .layout
+        .build_logs()
+        .join(format!("{}.log", spec.build_id));
     let err = backend.prepare(spec, LogSink::discard()).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::RestoreRepositoryUnreachable, "{err}");
-    assert!(err.message.contains("files.pythonhosted.invalid"), "{}", err.message);
+    assert!(
+        err.message.contains("files.pythonhosted.invalid"),
+        "{}",
+        err.message
+    );
     let log = std::fs::read_to_string(build_log).unwrap();
-    assert!(log.contains("[proxy] cannot connect to files.pythonhosted.invalid:443"), "{log}");
+    assert!(
+        log.contains("[proxy] cannot connect to files.pythonhosted.invalid:443"),
+        "{log}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -370,7 +485,10 @@ async fn planning_fails_for_what_cannot_be_restored() {
         python: None,
     };
     assert_eq!(
-        builder.plan(&missing, &fixture.bundle, space).unwrap_err().code,
+        builder
+            .plan(&missing, &fixture.bundle, space)
+            .unwrap_err()
+            .code,
         ErrorCode::PlanLockfileMissing
     );
     let wrong_kind = EnvironmentPlan::RRenv {
@@ -378,7 +496,10 @@ async fn planning_fails_for_what_cannot_be_restored() {
         r: None,
     };
     assert_eq!(
-        builder.plan(&wrong_kind, &fixture.bundle, space).unwrap_err().code,
+        builder
+            .plan(&wrong_kind, &fixture.bundle, space)
+            .unwrap_err()
+            .code,
         ErrorCode::PlanLockfileMissing
     );
     let too_new = EnvironmentPlan::PythonUv {
@@ -387,7 +508,11 @@ async fn planning_fails_for_what_cannot_be_restored() {
     };
     let err = builder.plan(&too_new, &fixture.bundle, space).unwrap_err();
     assert_eq!(err.code, ErrorCode::RestoreInterpreterUnavailable);
-    assert!(err.message.contains(&python_version()), "it lists what is installed: {}", err.message);
+    assert!(
+        err.message.contains(&python_version()),
+        "it lists what is installed: {}",
+        err.message
+    );
 
     std::fs::write(
         fixture.bundle.join("uv.lock"),
@@ -397,7 +522,9 @@ async fn planning_fails_for_what_cannot_be_restored() {
         ),
     )
     .unwrap();
-    let err = builder.plan(&uv_plan(), &fixture.bundle, space).unwrap_err();
+    let err = builder
+        .plan(&uv_plan(), &fixture.bundle, space)
+        .unwrap_err();
     assert_eq!(err.code, ErrorCode::RestoreUnsupportedSource);
 
     // A uv that is not there is said plainly.
@@ -417,7 +544,11 @@ async fn the_key_follows_the_interpreter_and_the_allowed_hosts() {
     let fixture = Fixture::new();
     let base = fixture.backend(settings());
     let key = |backend: &ProcessBackend| {
-        backend.env_builder().plan(&uv_plan(), &fixture.bundle, SpaceId::new()).unwrap().key
+        backend
+            .env_builder()
+            .plan(&uv_plan(), &fixture.bundle, SpaceId::new())
+            .unwrap()
+            .key
     };
     let mut other_path = settings();
     // The same interpreter under another path is another identity.

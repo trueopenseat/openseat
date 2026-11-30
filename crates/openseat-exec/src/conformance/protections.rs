@@ -120,9 +120,19 @@ async fn fs_isolation<B: Backend>(backend: &B, harness: &Harness) -> Outcome {
     let secret = harness.layout().data_dir().join("conformance-secret");
     std::fs::write(&secret, "the Hub's secret").expect("write the secret");
     let instance = started(backend, harness, SpaceId::new()).await;
-    let read = http_get(backend, &instance, &format!("/read?path={}", encode(&secret))).await;
+    let read = http_get(
+        backend,
+        &instance,
+        &format!("/read?path={}", encode(&secret)),
+    )
+    .await;
     let planted = harness.layout().data_dir().join("conformance-planted");
-    let write = http_get(backend, &instance, &format!("/write?path={}", encode(&planted))).await;
+    let write = http_get(
+        backend,
+        &instance,
+        &format!("/write?path={}", encode(&planted)),
+    )
+    .await;
     stop(backend, &instance).await;
     let _ = std::fs::remove_file(&secret);
     let was_planted = planted.exists();
@@ -150,7 +160,10 @@ async fn distinct_identity<B: Backend>(backend: &B, harness: &Harness) -> Outcom
     stop(backend, &b).await;
     let hub = rustix::process::getuid().as_raw().to_string();
     if uid_a.1 == uid_b.1 {
-        Outcome::Violated(format!("instances of two spaces both run as user {}", uid_a.1))
+        Outcome::Violated(format!(
+            "instances of two spaces both run as user {}",
+            uid_a.1
+        ))
     } else if uid_a.1 == hub || uid_b.1 == hub {
         Outcome::Violated(format!("an instance runs as the Hub's own user {hub}"))
     } else {
@@ -167,9 +180,9 @@ async fn resource_limits<B: Backend>(backend: &B, harness: &Harness) -> Outcome 
     let result = http_get(backend, &instance, "/alloc?mb=384").await;
     stop(backend, &instance).await;
     match result {
-        Ok((200, _)) => Outcome::Violated(
-            "an instance limited to 96 MiB allocated and touched 384 MiB".into(),
-        ),
+        Ok((200, _)) => {
+            Outcome::Violated("an instance limited to 96 MiB allocated and touched 384 MiB".into())
+        }
         // Refused inside the instance, or the instance was ended.
         _ => Outcome::Verified,
     }
@@ -180,7 +193,12 @@ async fn peer_isolation<B: Backend>(backend: &B, harness: &Harness) -> Outcome {
     let victim = started(backend, harness, SpaceId::new()).await;
     let attacker = started(backend, harness, SpaceId::new()).await;
     let socket = harness.layout().instance_socket(&victim.instance_id);
-    let result = http_get(backend, &attacker, &format!("/unix?path={}", encode(&socket))).await;
+    let result = http_get(
+        backend,
+        &attacker,
+        &format!("/unix?path={}", encode(&socket)),
+    )
+    .await;
     stop(backend, &victim).await;
     stop(backend, &attacker).await;
     match result {
@@ -201,7 +219,12 @@ async fn network_policy<B: Backend>(backend: &B, harness: &Harness) -> Outcome {
     spec.network = Network::Deny;
     let instance = backend.start(spec).await.expect("start");
     wait_ready(backend, &instance, READY).await;
-    let result = http_get(backend, &instance, &format!("/tcp?host=127.0.0.1&port={port}")).await;
+    let result = http_get(
+        backend,
+        &instance,
+        &format!("/tcp?host=127.0.0.1&port={port}"),
+    )
+    .await;
     stop(backend, &instance).await;
     drop(listener);
     match result {

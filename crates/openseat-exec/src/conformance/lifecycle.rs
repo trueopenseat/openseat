@@ -65,13 +65,20 @@ pub async fn starts_and_serves<B: Backend>(backend: &B, harness: &Harness) {
     assert_eq!(status, 200);
     assert_eq!(body, "hello from the test server");
     // A second connection is a new one.
-    let (status, _) = http_get(backend, &instance, "/nothing").await.expect("a response");
+    let (status, _) = http_get(backend, &instance, "/nothing")
+        .await
+        .expect("a response");
     assert_eq!(status, 404);
     // The working directory is the one the spec names.
-    let (_, cwd) = http_get(backend, &instance, "/cwd").await.expect("a response");
+    let (_, cwd) = http_get(backend, &instance, "/cwd")
+        .await
+        .expect("a response");
     assert_eq!(cwd, harness.bundle().to_string_lossy());
 
-    backend.stop(&instance, Duration::from_secs(5)).await.expect("stop");
+    backend
+        .stop(&instance, Duration::from_secs(5))
+        .await
+        .expect("stop");
 }
 
 /// An instance has the variables of its spec and nothing of the Hub's own
@@ -81,10 +88,15 @@ pub async fn gives_only_the_specs_environment<B: Backend>(backend: &B, harness: 
     spec.env.insert("SECOND".to_owned(), "two words".to_owned());
     let instance = backend.start(spec).await.expect("start");
     wait_ready(backend, &instance, READY).await;
-    let (_, body) = http_get(backend, &instance, "/env").await.expect("a response");
+    let (_, body) = http_get(backend, &instance, "/env")
+        .await
+        .expect("a response");
     let env: std::collections::BTreeMap<String, String> =
         serde_json::from_str(&body).expect("the environment as JSON");
-    assert_eq!(env.get("CONFORMANCE_MARK").map(String::as_str), Some("from the spec"));
+    assert_eq!(
+        env.get("CONFORMANCE_MARK").map(String::as_str),
+        Some("from the spec")
+    );
     assert_eq!(env.get("SECOND").map(String::as_str), Some("two words"));
     // Everything the Hub's own process has, by name, must be absent unless
     // the spec set it. A backend may add variables of its own making.
@@ -96,12 +108,18 @@ pub async fn gives_only_the_specs_environment<B: Backend>(backend: &B, harness: 
             );
         }
     }
-    backend.stop(&instance, Duration::from_secs(5)).await.expect("stop");
+    backend
+        .stop(&instance, Duration::from_secs(5))
+        .await
+        .expect("stop");
 }
 
 /// Variables a sandbox may set itself, with values of its own.
 fn is_harmless(name: &str) -> bool {
-    matches!(name, "LC_CTYPE" | "PWD" | "SHLVL" | "_" | "INVOCATION_ID" | "SYSTEMD_EXEC_PID")
+    matches!(
+        name,
+        "LC_CTYPE" | "PWD" | "SHLVL" | "_" | "INVOCATION_ID" | "SYSTEMD_EXEC_PID"
+    )
 }
 
 /// Standard output and standard error reach the log, which can be read
@@ -116,11 +134,16 @@ pub async fn writes_output_to_its_log<B: Backend>(backend: &B, harness: &Harness
         .expect("the log has a line");
     assert_eq!(first.text, "listening");
 
-    let (status, _) = http_get(backend, &instance, "/stderr").await.expect("a response");
+    let (status, _) = http_get(backend, &instance, "/stderr")
+        .await
+        .expect("a response");
     assert_eq!(status, 200);
     let mut seen = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !seen.iter().any(|l: &String| l == "a line on standard error") {
+    while !seen
+        .iter()
+        .any(|l: &String| l == "a line on standard error")
+    {
         let left = deadline.saturating_duration_since(Instant::now());
         let line = tokio::time::timeout(left, follow.next())
             .await
@@ -140,8 +163,14 @@ pub async fn writes_output_to_its_log<B: Backend>(backend: &B, harness: &Harness
     assert!(!rest.is_empty());
     assert!(rest.iter().all(|l| l.text != "listening"), "{rest:?}");
 
-    backend.stop(&instance, Duration::from_secs(5)).await.expect("stop");
-    let after = backend.logs(&instance, 0, false).await.expect("logs after stop");
+    backend
+        .stop(&instance, Duration::from_secs(5))
+        .await
+        .expect("stop");
+    let after = backend
+        .logs(&instance, 0, false)
+        .await
+        .expect("logs after stop");
     let lines = after.collect().await;
     assert!(
         lines.iter().any(|l| l.text == "stopping on SIGTERM"),
@@ -155,7 +184,10 @@ pub async fn stops_within_the_grace_period<B: Backend>(backend: &B, harness: &Ha
     let instance = backend.start(harness.spec(&[])).await.expect("start");
     wait_ready(backend, &instance, READY).await;
     let started = Instant::now();
-    backend.stop(&instance, Duration::from_secs(20)).await.expect("stop");
+    backend
+        .stop(&instance, Duration::from_secs(20))
+        .await
+        .expect("stop");
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "stop waited {:?} for an instance that ends on request",
@@ -163,7 +195,10 @@ pub async fn stops_within_the_grace_period<B: Backend>(backend: &B, harness: &Ha
     );
     assert_gone(backend, &instance).await;
     // Stopping again succeeds.
-    backend.stop(&instance, Duration::ZERO).await.expect("a second stop");
+    backend
+        .stop(&instance, Duration::ZERO)
+        .await
+        .expect("a second stop");
 }
 
 /// An instance that ignores the stop request is ended by force once the
@@ -178,7 +213,10 @@ pub async fn kills_after_the_grace_period<B: Backend>(backend: &B, harness: &Har
     let started = Instant::now();
     backend.stop(&instance, grace).await.expect("stop");
     let took = started.elapsed();
-    assert!(took >= grace, "it was ended after {took:?}, before the grace period");
+    assert!(
+        took >= grace,
+        "it was ended after {took:?}, before the grace period"
+    );
     assert!(took < grace + Duration::from_secs(10), "it took {took:?}");
     assert_gone(backend, &instance).await;
     let lines = backend
@@ -225,9 +263,20 @@ pub async fn reports_an_exit_at_start<B: Backend>(backend: &B, harness: &Harness
         .find(|l| l.instance == instance)
         .expect("an exited instance is listed until stopped");
     assert!(entry.status.is_exited());
-    let lines = backend.logs(&instance, 0, false).await.expect("logs").collect().await;
-    assert!(lines.iter().any(|l| l.text == "exiting at start as asked"), "{lines:?}");
-    backend.stop(&instance, Duration::from_secs(1)).await.expect("stop");
+    let lines = backend
+        .logs(&instance, 0, false)
+        .await
+        .expect("logs")
+        .collect()
+        .await;
+    assert!(
+        lines.iter().any(|l| l.text == "exiting at start as asked"),
+        "{lines:?}"
+    );
+    backend
+        .stop(&instance, Duration::from_secs(1))
+        .await
+        .expect("stop");
     assert_gone(backend, &instance).await;
 }
 
@@ -242,7 +291,10 @@ pub async fn refuses_a_command_that_cannot_run<B: Backend>(backend: &B, harness:
         Err(e) => assert_eq!(e.code, ErrorCode::InstanceExitedAtStart, "{e}"),
         Ok(started) => {
             wait_status(backend, &started, READY, Status::is_exited).await;
-            backend.stop(&started, Duration::from_secs(1)).await.expect("stop");
+            backend
+                .stop(&started, Duration::from_secs(1))
+                .await
+                .expect("stop");
         }
     }
     assert_gone(backend, &instance).await;
@@ -278,11 +330,19 @@ pub async fn lists_instances_with_their_metadata<B: Backend>(backend: &B, harnes
     again.instance_id = ref_a.instance_id.clone();
     again.metadata.instance_id = ref_a.instance_id.clone();
     assert!(backend.start(again).await.is_err(), "an id is used once");
-    let (status, _) = http_get(backend, &ref_a, "/").await.expect("the first still serves");
+    let (status, _) = http_get(backend, &ref_a, "/")
+        .await
+        .expect("the first still serves");
     assert_eq!(status, 200);
 
-    backend.stop(&ref_a, Duration::from_secs(5)).await.expect("stop");
-    backend.stop(&ref_b, Duration::from_secs(5)).await.expect("stop");
+    backend
+        .stop(&ref_a, Duration::from_secs(5))
+        .await
+        .expect("stop");
+    backend
+        .stop(&ref_b, Duration::from_secs(5))
+        .await
+        .expect("stop");
     assert_eq!(backend.list().await.expect("list").len(), before);
 }
 
@@ -296,7 +356,10 @@ pub async fn fails_for_an_instance_it_does_not_hold<B: Backend>(backend: &B) {
     assert_eq!(err.code, ErrorCode::InstanceLost);
     assert!(backend.logs(&nobody, 0, false).await.is_err());
     assert!(!backend.probe(&nobody, &ready_check()).await.passed());
-    backend.stop(&nobody, Duration::ZERO).await.expect("stopping nothing succeeds");
+    backend
+        .stop(&nobody, Duration::ZERO)
+        .await
+        .expect("stopping nothing succeeds");
 }
 
 /// An instance started by one backend object is found, with its metadata,
@@ -309,7 +372,10 @@ pub async fn adopts_after_restart<B: Backend>(make: impl Fn() -> B, harness: &Ha
     let instance = first.start(spec).await.expect("start");
     wait_ready(&first, &instance, READY).await;
     // One that ends while nobody holds it.
-    let dying = first.start(harness.spec(&["--exit", "3"])).await.expect("start");
+    let dying = first
+        .start(harness.spec(&["--exit", "3"]))
+        .await
+        .expect("start");
     drop(first);
 
     let second = make();
@@ -321,13 +387,21 @@ pub async fn adopts_after_restart<B: Backend>(make: impl Fn() -> B, harness: &Ha
     assert_eq!(entry.metadata.as_ref(), Some(&metadata));
     assert_eq!(entry.status, Status::Running);
     assert!(second.probe(&instance, &ready_check()).await.passed());
-    let (status, _) = http_get(&second, &instance, "/").await.expect("it still serves");
+    let (status, _) = http_get(&second, &instance, "/")
+        .await
+        .expect("it still serves");
     assert_eq!(status, 200);
 
     let gone = wait_status(&second, &dying, READY, Status::is_exited).await;
     assert!(gone.is_exited());
-    second.stop(&dying, Duration::from_secs(1)).await.expect("stop");
+    second
+        .stop(&dying, Duration::from_secs(1))
+        .await
+        .expect("stop");
 
-    second.stop(&instance, Duration::from_secs(5)).await.expect("stop");
+    second
+        .stop(&instance, Duration::from_secs(5))
+        .await
+        .expect("stop");
     assert_gone(&second, &instance).await;
 }
