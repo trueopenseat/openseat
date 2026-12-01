@@ -269,7 +269,15 @@ impl<S: Store + 'static> Deployer<S> {
             }
         };
 
-        let log = inner.logs.open(row.id)?;
+        let log = match inner.logs.open(row.id) {
+            Ok(log) => log,
+            Err(error) => {
+                // Without its log the deployment does not run; the lock
+                // it took is given back.
+                let _ = self.mark_interrupted(row).await;
+                return Err(error);
+            }
+        };
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);
         locked(&inner.running).insert(
@@ -298,7 +306,19 @@ impl<S: Store + 'static> Deployer<S> {
         let deployer = self.clone();
         tokio::spawn(async move {
             let id = run.row.id;
-            deployer.run_deployment(run).await;
+            let worker = {
+                let deployer = deployer.clone();
+                tokio::spawn(async move { deployer.run_deployment(run).await })
+            };
+            if worker.await.is_err() {
+                // The task broke off. The deployment must still end, or
+                // its space could never be deployed again.
+                if let Ok(Some(row)) = deployer.inner.store.deployment(id).await
+                    && !row.state.is_terminal()
+                {
+                    let _ = deployer.mark_interrupted(row).await;
+                }
+            }
             locked(&deployer.inner.running).remove(&id);
             deployer.inner.logs.close(id);
             let _ = done_tx.send(true);
@@ -412,6 +432,8 @@ impl<S: Store + 'static> Deployer<S> {
             })?;
         run.phase = api_state(to).phase();
         run.phase_started = now_ms;
+        // An error carries the output of the phase it happened in.
+        run.log.take_tail();
         if let Some(phase) = run.phase {
             run.log.phase(phase, PhaseStatus::Started, None);
         }
@@ -1012,7 +1034,8 @@ impl<S: Store + 'static> Deployer<S> {
         let inner = &self.inner;
         let error = Error::new(
             ErrorCode::DeployInterrupted,
-            "the Hub stopped while the deployment ran. Nothing was activated; deploy again",
+            "the Hub stopped or failed while the deployment ran. Nothing was activated; deploy \
+             again",
         );
         let expected = row.state;
         let mut last = row.clone();

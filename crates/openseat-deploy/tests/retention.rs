@@ -1,0 +1,459 @@
+//! The clean-up, deleting a space, and what a starting Hub is told to run.
+
+mod common;
+
+use common::*;
+use openseat_deploy::SettingsOutcome;
+use openseat_dispatch::InstanceState;
+use openseat_exec::EnvKind;
+use openseat_exec::env::{EnvRecord, Platform, RECORD_FILE};
+use openseat_store::model::{ChangeState, Session};
+use openseat_store::repo::{
+    AccessRepo, DeploymentRepo, EnvironmentRepo, EventRepo, SessionRepo, SpaceRepo,
+};
+use openseat_types::event::Event;
+use openseat_types::id::SessionId;
+use std::time::{Duration, SystemTime};
+
+const DAY: i64 = 86_400_000;
+
+fn lock(n: u32) -> String {
+    format!("{UV_LOCK}\n# lockfile {n}\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn versions_bundles_and_environments_beyond_what_is_kept_are_removed() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let project = project("sales", "[retention]\nversions_kept = 2\n");
+    let mut versions = Vec::new();
+    for n in 1..=4 {
+        let lock = lock(n);
+        let main = format!("# version {n}\n");
+        hub.deploy(
+            space.id,
+            &[
+                ("openseat.toml", &project),
+                ("main.py", &main),
+                ("uv.lock", &lock),
+            ],
+        )
+        .await;
+        versions.push(hub.active_version(space.id).await);
+    }
+    // A successful deployment prunes at once: the two newest are kept.
+    let kept: Vec<i64> = hub
+        .store
+        .list_versions(space.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|v| v.number)
+        .collect();
+    assert_eq!(kept, vec![4, 3]);
+    assert_eq!(hub.events.kinds("version.deleted").len(), 2);
+
+    // An upload that was never deployed.
+    let stray = hub
+        .upload(space.id, &fastapi_files(&project, "# never deployed\n"))
+        .await;
+    // The first version's environment, as a build would have left it.
+    let old_env = hub
+        .store
+        .environment(versions[0].environment_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let old_env_dir = hub.layout.environment(&old_env.key);
+    std::fs::create_dir_all(old_env_dir.join("lib")).unwrap();
+    std::fs::write(old_env_dir.join("lib/module.py"), "x").unwrap();
+    let old_bundle = hub.layout.bundle(space.id, versions[0].bundle_id);
+    assert!(old_bundle.is_dir());
+
+    // Too early for anything: what is not used was used a moment ago.
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        (report.versions, report.bundles, report.environments),
+        (0, 0, 0)
+    );
+    assert!(old_bundle.is_dir() && old_env_dir.is_dir());
+
+    // Two days later the bundles no version uses are gone.
+    let report = hub.deployer.run_once(hub.now() + 2 * DAY).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.bundles, 3);
+    assert_eq!(report.environments, 0);
+    assert!(!old_bundle.exists());
+    assert!(!hub.layout.bundle(space.id, versions[1].bundle_id).exists());
+    assert!(!hub.layout.bundle(space.id, stray).exists());
+    assert!(hub.store.bundle(stray).await.unwrap().is_none());
+    for kept in &versions[2..] {
+        assert!(hub.layout.bundle(space.id, kept.bundle_id).is_dir());
+    }
+
+    // A month later the environments no version uses are gone too, and
+    // those of the kept versions are not.
+    let report = hub.deployer.run_once(hub.now() + 31 * DAY).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.environments, 2);
+    assert!(!old_env_dir.exists());
+    assert!(hub.store.environment(old_env.id).await.unwrap().is_none());
+    for kept in &versions[2..] {
+        assert!(
+            hub.store
+                .environment(kept.environment_id.unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    // Nothing more to do the second time.
+    let again = hub.deployer.run_once(hub.now() + 31 * DAY).await;
+    assert_eq!(
+        (again.versions, again.bundles, again.environments),
+        (0, 0, 0)
+    );
+
+    // The same files uploaded again are the same bundle, with its files
+    // back in place, and can be deployed.
+    let lock_one = lock(1);
+    let files = [
+        ("openseat.toml", project.as_str()),
+        ("main.py", "# version 1\n"),
+        ("uv.lock", lock_one.as_str()),
+    ];
+    let stored = hub
+        .deployer
+        .bundles()
+        .store_archive(space.id, &archive(&files), hub.now())
+        .await
+        .unwrap();
+    assert!(stored.existing);
+    assert_eq!(stored.bundle.id, versions[0].bundle_id);
+    assert!(old_bundle.join("main.py").is_file());
+    hub.deploy(space.id, &files).await;
+    assert_eq!(hub.active_version(space.id).await.number, 5);
+    hub.assert_serving(space.id, &hub.active_version(space.id).await)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_active_version_is_never_removed() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let project = project("sales", "[retention]\nversions_kept = 3\n");
+    for n in 1..=3 {
+        let main = format!("# version {n}\n");
+        hub.deploy(space.id, &fastapi_files(&project, &main)).await;
+    }
+    // Back to the oldest, then keep fewer versions than lie before it.
+    let change = hub
+        .deployer
+        .activate_version(space.id, hub.user, 1, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        hub.finish_change(&change).await.state,
+        ChangeState::Succeeded
+    );
+    let mut settings = hub.reload(space.id).await.settings;
+    settings.retention.versions_kept = Some(1);
+    let outcome = hub
+        .deployer
+        .change_settings(space.id, hub.user, settings, None, false)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SettingsOutcome::Applied(_)));
+
+    let report = hub.deployer.run_once(hub.now() + 40 * DAY).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.versions, 1);
+    let kept: Vec<i64> = hub
+        .store
+        .list_versions(space.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|v| v.number)
+        .collect();
+    // The newest, and the active one.
+    assert_eq!(kept, vec![3, 1]);
+    let active = hub.active_version(space.id).await;
+    assert_eq!(active.number, 1);
+    // Its bundle and its environment are still there.
+    assert!(hub.layout.bundle(space.id, active.bundle_id).is_dir());
+    assert!(
+        hub.store
+            .environment(active.environment_id.unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    hub.assert_serving(space.id, &active).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_rows_old_events_and_old_logs_are_removed() {
+    let hub = Hub::new().await;
+    let now = hub.now();
+    for (hash, expires_at) in [("expired", now - 1), ("valid", now + DAY)] {
+        hub.store
+            .insert_session(&Session {
+                id: SessionId::new(),
+                created_at: now - DAY,
+                updated_at: now - DAY,
+                revision: 1,
+                user_id: hub.user,
+                value_hash: hash.into(),
+                expires_at,
+                last_seen_at: now - DAY,
+            })
+            .await
+            .unwrap();
+    }
+    hub.store
+        .insert_events(&[
+            Event::new("test.old", now - 91 * DAY),
+            Event::new("test.recent", now - 89 * DAY),
+        ])
+        .await
+        .unwrap();
+
+    let old = SystemTime::now() - Duration::from_secs(15 * 86_400);
+    let mut old_files = Vec::new();
+    let mut new_files = Vec::new();
+    for dir in [
+        hub.layout.deployment_logs(),
+        hub.layout.build_logs(),
+        hub.layout.instance_logs(),
+    ] {
+        std::fs::create_dir_all(&dir).unwrap();
+        let aged = dir.join("old.log");
+        std::fs::write(&aged, "x").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&aged)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        old_files.push(aged);
+        let fresh = dir.join("new.log");
+        std::fs::write(&fresh, "x").unwrap();
+        new_files.push(fresh);
+    }
+
+    let report = hub.deployer.run_once(now).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.sessions, 1);
+    assert_eq!(report.events, 1);
+    assert_eq!(report.log_files, 3);
+    assert!(
+        hub.store
+            .session_by_hash("expired")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(hub.store.session_by_hash("valid").await.unwrap().is_some());
+    let left = hub.store.list_events(None, None, 10).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].kind, "test.recent");
+    assert!(old_files.iter().all(|f| !f.exists()));
+    assert!(new_files.iter().all(|f| f.exists()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_space_stops_its_instances_and_removes_what_it_owned() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let other = hub.space("other").await;
+    let project = project("sales", "");
+    let other_project = common::project("other", "");
+    let deployment = hub
+        .deploy(space.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    hub.deploy(other.id, &fastapi_files(&other_project, MAIN_PY))
+        .await;
+    let set = hub
+        .deployer
+        .set_secret(space.id, hub.user, "TOKEN", "t", false)
+        .await
+        .unwrap();
+    hub.finish_change(&set).await;
+    hub.until("one ready instance", || async {
+        hub.instances(space.id, InstanceState::Ready).len() == 1
+    })
+    .await;
+    let instance = hub.instances(space.id, InstanceState::Ready)[0].clone();
+    let version = hub.active_version(space.id).await;
+    let other_version = hub.active_version(other.id).await;
+    let bundle_dir = hub.layout.bundle(space.id, version.bundle_id);
+    let log = hub.deployer.logs().path(deployment.id);
+    assert!(bundle_dir.is_dir() && log.is_file());
+    assert!(hub.fake.spaces().contains(&space.id));
+
+    hub.deployer
+        .delete_space(space.id, Some(hub.user))
+        .await
+        .unwrap();
+
+    assert!(hub.stops().contains(&instance));
+    assert!(hub.dispatcher.status(space.id).is_none());
+    assert!(!hub.fake.spaces().contains(&space.id));
+    assert!(hub.store.space(space.id).await.unwrap().is_none());
+    assert!(hub.store.version(version.id).await.unwrap().is_none());
+    assert!(hub.store.deployment(deployment.id).await.unwrap().is_none());
+    assert!(hub.store.list_secrets(space.id).await.unwrap().is_empty());
+    assert!(!bundle_dir.exists());
+    assert!(!bundle_dir.parent().unwrap().exists());
+    assert!(!log.exists());
+    assert_eq!(hub.events.kinds("space.deleted").len(), 1);
+    // The environment was shared with the other space and stays.
+    assert!(
+        hub.store
+            .environment(version.environment_id.unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    hub.assert_serving(other.id, &other_version).await;
+    // Deleting again is not an error, and the name is free.
+    hub.deployer
+        .delete_space(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    let reborn = hub.space("sales").await;
+    assert_ne!(reborn.id, space.id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_space_cancels_its_deployment_in_progress() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let project = project("sales", "");
+    hub.backend.hold_prepare(true);
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_PY)).await;
+    hub.until_state(begun.id, openseat_store::model::DeploymentState::Restoring)
+        .await;
+    hub.deployer.delete_space(space.id, None).await.unwrap();
+    assert!(hub.store.space(space.id).await.unwrap().is_none());
+    assert!(hub.store.deployment(begun.id).await.unwrap().is_none());
+    hub.backend.hold_prepare(false);
+    assert_eq!(hub.starts(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_starting_hub_is_told_what_every_deployed_space_runs() {
+    let hub = Hub::new().await;
+    let sales = hub.space("sales").await;
+    let moved = hub.space("moved").await;
+    let never = hub.space("never").await;
+    let sales_project = project(
+        "sales",
+        "[capacity]\nmax_instances = 2\n\n[launch]\nenv = { GREETING = \"hi\" }\n",
+    );
+    let moved_project = project("moved", "");
+    hub.deploy(sales.id, &fastapi_files(&sales_project, MAIN_PY))
+        .await;
+    let moved_lock = lock(9);
+    hub.deploy(
+        moved.id,
+        &[
+            ("openseat.toml", &moved_project),
+            ("main.py", MAIN_PY),
+            ("uv.lock", &moved_lock),
+        ],
+    )
+    .await;
+    let set = hub
+        .deployer
+        .set_secret(sales.id, hub.user, "TOKEN", "t0", false)
+        .await
+        .unwrap();
+    hub.finish_change(&set).await;
+    hub.until("one ready instance", || async {
+        hub.instances(sales.id, InstanceState::Ready).len() == 1
+    })
+    .await;
+    let instance = hub.instances(sales.id, InstanceState::Ready)[0].clone();
+    let running_hash = hub.spec_of(&instance).metadata.spec_hash;
+
+    // The records a build leaves in an environment: one for this host's
+    // platform, one for the release the host ran before its upgrade.
+    let record = |space_version: &openseat_store::model::Version, platform: Platform| {
+        let hub = &hub;
+        let environment_id = space_version.environment_id.unwrap();
+        async move {
+            let environment = hub
+                .store
+                .environment(environment_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let dir = hub.layout.environment(&environment.key);
+            std::fs::create_dir_all(&dir).unwrap();
+            let record = EnvRecord {
+                key: environment.key.clone(),
+                kind: EnvKind::PythonUvLock,
+                platform,
+                interpreter: openseat_exec::Interpreter {
+                    version: python_version(),
+                    path: PYTHON.into(),
+                },
+                private_space_id: None,
+                built_at: 0,
+            };
+            std::fs::write(dir.join(RECORD_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
+        }
+    };
+    record(&hub.active_version(sales.id).await, platform()).await;
+    let mut before_upgrade = platform();
+    before_upgrade.os_version = "0".into();
+    record(&hub.active_version(moved.id).await, before_upgrade).await;
+
+    let next = Hub::on(hub.host.clone(), config());
+    assert_eq!(next.deployer.recover().await.unwrap().deployments, vec![]);
+    let specs = next.deployer.wanted_specs().await.unwrap();
+    assert!(specs.failed.is_empty(), "{:?}", specs.failed);
+    // The space built for another platform is reported and not run; the
+    // space that was never deployed is not mentioned.
+    assert_eq!(specs.platform_changed, vec![moved.id]);
+    assert!(next.deployer.platform_changed(moved.id).await.unwrap());
+    assert!(!next.deployer.platform_changed(sales.id).await.unwrap());
+    assert!(!next.deployer.platform_changed(never.id).await.unwrap());
+    assert_eq!(specs.wanted.len(), 1);
+    let (space_id, spec) = &specs.wanted[0];
+    assert_eq!(*space_id, sales.id);
+    // The same spec as the instance that is running: it is adopted, not
+    // replaced.
+    assert_eq!(spec.spec_hash, running_hash);
+    assert_eq!(spec.version, 1);
+    assert_eq!(spec.settings.max_instances, 2);
+    let made = spec
+        .template
+        .instance_spec(&openseat_types::id::InstanceId::new())
+        .unwrap();
+    assert_eq!(made.env["GREETING"], "hi");
+    assert_eq!(made.env["TOKEN"], "t0");
+
+    let adopted = next.dispatcher.adopt(specs.wanted).await.unwrap();
+    assert_eq!(adopted.ready, vec![instance]);
+    // The instance of the space whose platform changed is not kept.
+    assert_eq!(adopted.stopped.len(), 1);
+    next.assert_serving(sales.id, &next.active_version(sales.id).await)
+        .await;
+
+    // Deploying the space again brings it back.
+    next.deploy(
+        moved.id,
+        &[
+            ("openseat.toml", &moved_project),
+            ("main.py", "# again\n"),
+            ("uv.lock", UV_LOCK),
+        ],
+    )
+    .await;
+    assert!(!next.deployer.platform_changed(moved.id).await.unwrap());
+    assert_eq!(next.deployer.wanted_specs().await.unwrap().wanted.len(), 2);
+}

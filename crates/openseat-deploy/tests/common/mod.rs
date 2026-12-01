@@ -1,0 +1,637 @@
+//! What the tests share: a Hub over the real SQLite store, the real
+//! content registry and the real environment planner, with the fake
+//! backend and a clock the tests move by hand.
+
+#![allow(dead_code)]
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use openseat_content::Registry;
+use openseat_deploy::{
+    AddressRule, BundleLimits, DeployConfig, Deployer, Parts, RetentionPeriods, StepTimeouts,
+};
+use openseat_dispatch::{
+    Acquired, Clock, DispatchOptions, Dispatcher, FakeClock, InstanceState, Request,
+};
+use openseat_exec::env::{BuildSettings, EnvBuilder, Platform};
+use openseat_exec::fake::{Call, FakeBackend};
+use openseat_exec::{
+    Backend, Capabilities, Check, EnvironmentRef, EnvironmentSpec, InstanceRef, Interpreter,
+    ListedInstance, LogSink, LogStream, ProbeResult, Status,
+};
+use openseat_secrets::Keys;
+use openseat_store::model::{
+    Change, ChangeState, Deployment, DeploymentState, ServerRole, Space, User, Version,
+};
+use openseat_store::repo::{DeploymentRepo, SpaceRepo, UserRepo};
+use openseat_store::sqlite::SqliteStore;
+use openseat_types::api::deployments::DeploymentLogEvent;
+use openseat_types::error::{ErrorCode, Result};
+use openseat_types::event::{Event, EventSink};
+use openseat_types::id::{BundleId, DeploymentId, InstanceId, SpaceId, UserId, VersionId};
+use openseat_types::paths::Layout;
+use openseat_types::settings::{OperatorLimits, ServerDefaults};
+use openseat_types::spec::InstanceSpec;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::sync::watch;
+
+pub const PYTHON: &str = "/usr/local/bin/python3";
+/// A real lockfile for `fastapi` and `uvicorn`, made with uv.
+pub const UV_LOCK: &str = include_str!("../fixtures/fastapi/uv.lock");
+pub const MAIN_PY: &str = include_str!("../fixtures/fastapi/main.py");
+
+pub fn find_uv() -> PathBuf {
+    let path = std::env::var_os("PATH").expect("PATH is set");
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("uv"))
+        .find(|candidate| candidate.is_file())
+        .expect("uv is on the PATH")
+}
+
+pub fn python_version() -> String {
+    let output = std::process::Command::new(PYTHON)
+        .args(["-c", "import platform; print(platform.python_version())"])
+        .output()
+        .expect("python runs");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+pub fn build_settings() -> BuildSettings {
+    let mut settings = BuildSettings {
+        uv: find_uv(),
+        python: vec![Interpreter {
+            version: python_version(),
+            path: PYTHON.into(),
+        }],
+        timeout: Duration::from_secs(300),
+        ..BuildSettings::default()
+    };
+    // What an operator behind a TLS-inspecting network would configure.
+    for name in ["SSL_CERT_FILE", "UV_NATIVE_TLS", "UV_SYSTEM_CERTS"] {
+        if let Ok(value) = std::env::var(name) {
+            settings.extra_env.insert(name.to_owned(), value);
+        }
+    }
+    settings
+}
+
+/// A `tar.gz` archive of the files, as the CLI would make it.
+pub fn archive(files: &[(&str, &str)]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    for (path, text) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(text.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, path, text.as_bytes())
+            .unwrap();
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+/// A project file for a `fastapi` space, with more lines appended.
+pub fn project(name: &str, more: &str) -> String {
+    format!("schema_version = 1\n\n[space]\nname = \"{name}\"\ntype = \"fastapi\"\n\n{more}")
+}
+
+/// The files of a small `fastapi` bundle.
+pub fn fastapi_files<'a>(project: &'a str, main: &'a str) -> Vec<(&'a str, &'a str)> {
+    vec![
+        ("openseat.toml", project),
+        ("main.py", main),
+        ("uv.lock", UV_LOCK),
+    ]
+}
+
+/// The fake backend with what these tests script in addition: a build
+/// that waits until the test lets it go on, and output that an instance
+/// writes as it starts.
+#[derive(Clone)]
+pub struct Scripted {
+    pub fake: FakeBackend,
+    hold_prepare: Arc<watch::Sender<bool>>,
+    waiting: Arc<AtomicUsize>,
+    start_output: Arc<Mutex<Vec<String>>>,
+}
+
+impl Scripted {
+    pub fn new(fake: FakeBackend) -> Self {
+        Self {
+            fake,
+            hold_prepare: Arc::new(watch::channel(false).0),
+            waiting: Arc::new(AtomicUsize::new(0)),
+            start_output: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// While held, every `prepare` waits.
+    pub fn hold_prepare(&self, hold: bool) {
+        self.hold_prepare.send_replace(hold);
+    }
+
+    /// How many builds have been asked for, held ones included.
+    pub fn prepares_begun(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
+
+    /// The lines every instance started from now on has written by the
+    /// time anyone looks.
+    pub fn set_start_output(&self, lines: &[&str]) {
+        *self.start_output.lock().unwrap() = lines.iter().map(|l| (*l).to_owned()).collect();
+    }
+}
+
+impl Backend for Scripted {
+    fn capabilities(&self) -> Capabilities {
+        Backend::capabilities(&self.fake)
+    }
+    async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let mut held = self.hold_prepare.subscribe();
+        let _ = held.wait_for(|held| !*held).await;
+        Backend::prepare(&self.fake, spec, log).await
+    }
+    async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
+        let instance = Backend::start(&self.fake, spec).await?;
+        for line in self.start_output.lock().unwrap().iter() {
+            self.fake.log(&instance, line);
+        }
+        Ok(instance)
+    }
+    async fn stop(&self, instance: &InstanceRef, grace: Duration) -> Result<()> {
+        Backend::stop(&self.fake, instance, grace).await
+    }
+    async fn list(&self) -> Result<Vec<ListedInstance>> {
+        Backend::list(&self.fake).await
+    }
+    async fn status(&self, instance: &InstanceRef) -> Result<Status> {
+        Backend::status(&self.fake, instance).await
+    }
+    async fn probe(&self, instance: &InstanceRef, check: &Check) -> ProbeResult {
+        Backend::probe(&self.fake, instance, check).await
+    }
+    async fn connect(&self, instance: &InstanceRef) -> Result<UnixStream> {
+        Backend::connect(&self.fake, instance).await
+    }
+    async fn logs(
+        &self,
+        instance: &InstanceRef,
+        from_offset: u64,
+        follow: bool,
+    ) -> Result<LogStream> {
+        Backend::logs(&self.fake, instance, from_offset, follow).await
+    }
+    async fn prepare_space(&self, space: SpaceId) -> Result<PathBuf> {
+        Backend::prepare_space(&self.fake, space).await
+    }
+    async fn remove_space(&self, space: SpaceId) -> Result<()> {
+        Backend::remove_space(&self.fake, space).await
+    }
+}
+
+/// Keeps every event.
+#[derive(Default)]
+pub struct EventLog {
+    events: Mutex<Vec<Event>>,
+}
+
+impl EventSink for EventLog {
+    fn record(&self, event: Event) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+impl EventLog {
+    pub fn all(&self) -> Vec<Event> {
+        self.events.lock().unwrap().clone()
+    }
+
+    pub fn kinds(&self, prefix: &str) -> Vec<String> {
+        self.all()
+            .into_iter()
+            .filter(|e| e.kind.starts_with(prefix))
+            .map(|e| e.kind)
+            .collect()
+    }
+
+    pub fn last(&self, kind: &str) -> Option<Event> {
+        self.all().into_iter().rev().find(|e| e.kind == kind)
+    }
+}
+
+pub fn config() -> DeployConfig {
+    DeployConfig {
+        node_id: "node-1".into(),
+        bundle_limits: BundleLimits {
+            archive_bytes: 4 << 20,
+            expanded_bytes: 16 << 20,
+            files: 1000,
+        },
+        operator_limits: OperatorLimits::default(),
+        server_defaults: ServerDefaults::default(),
+        default_env: BTreeMap::new(),
+        address: AddressRule::Subdomain {
+            scheme: "https".into(),
+            domain: "apps.example.com".into(),
+        },
+        platform: openseat_content::Platform::default(),
+        required_protections: Vec::new(),
+        // Long enough that only a test that moves the clock on purpose
+        // reaches one.
+        timeouts: StepTimeouts {
+            queue: Duration::from_secs(86_400),
+            plan: Duration::from_secs(86_400),
+            restore: Duration::from_secs(86_400),
+            start_margin: Duration::from_secs(86_400),
+            activate: Duration::from_secs(86_400),
+            change_margin: Duration::from_secs(86_400),
+        },
+        retention: RetentionPeriods {
+            env_unused: Duration::from_secs(30 * 86_400),
+            logs: Duration::from_secs(14 * 86_400),
+            events: Duration::from_secs(90 * 86_400),
+            unused_bundle: Duration::from_secs(86_400),
+        },
+    }
+}
+
+/// The platform environments of these tests are planned for.
+pub fn platform() -> Platform {
+    Platform {
+        os: "testos".into(),
+        os_version: "1".into(),
+        arch: "x86_64".into(),
+    }
+}
+
+/// What survives a Hub restart: the data directory, the database, the
+/// backend with its instances, the clock and the keys.
+#[derive(Clone)]
+pub struct Host {
+    pub dir: Arc<tempfile::TempDir>,
+    pub layout: Layout,
+    pub store: Arc<SqliteStore>,
+    pub fake: FakeBackend,
+    pub backend: Scripted,
+    pub clock: FakeClock,
+    pub keys: Arc<Keys>,
+    pub user: UserId,
+}
+
+/// One Hub process as far as deploying goes.
+pub struct Hub {
+    pub host: Host,
+    pub layout: Layout,
+    pub store: Arc<SqliteStore>,
+    pub fake: FakeBackend,
+    pub backend: Scripted,
+    pub clock: FakeClock,
+    pub events: Arc<EventLog>,
+    pub dispatcher: Dispatcher,
+    pub envs: Arc<EnvBuilder>,
+    pub deployer: Deployer<SqliteStore>,
+    pub user: UserId,
+}
+
+impl Hub {
+    pub async fn new() -> Self {
+        Self::with(config()).await
+    }
+
+    pub async fn with(config: DeployConfig) -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("osd")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        std::fs::create_dir_all(layout.data_dir()).unwrap();
+        let clock = FakeClock::new();
+        let store = Arc::new(
+            SqliteStore::open(&layout.database(), clock.wall_ms())
+                .await
+                .unwrap(),
+        );
+        let user = User {
+            id: UserId::new(),
+            created_at: clock.wall_ms(),
+            updated_at: clock.wall_ms(),
+            revision: 1,
+            name: "alice".into(),
+            email: None,
+            role: ServerRole::Publisher,
+            password_hash: "x".into(),
+            must_change_password: false,
+            otp_expires_at: None,
+            disabled: false,
+        };
+        store.insert_user(&user).await.unwrap();
+        let keys = Arc::new(Keys::load_or_create(&dir.path().join("keys")).unwrap());
+        let fake = FakeBackend::new();
+        let host = Host {
+            dir: Arc::new(dir),
+            layout,
+            store,
+            backend: Scripted::new(fake.clone()),
+            fake,
+            clock,
+            keys,
+            user: user.id,
+        };
+        Self::on(host, config)
+    }
+
+    /// A Hub process on a host: the first one, or one started after
+    /// another stopped.
+    pub fn on(host: Host, config: DeployConfig) -> Self {
+        let events = Arc::new(EventLog::default());
+        let dispatcher = Dispatcher::new(
+            Arc::new(host.backend.clone()),
+            Arc::new(host.clock.clone()),
+            events.clone(),
+            Arc::new(host.keys.signer()),
+            None,
+            DispatchOptions::default(),
+        );
+        let envs = Arc::new(EnvBuilder::with_platform(
+            host.layout.clone(),
+            build_settings(),
+            platform(),
+        ));
+        let deployer = Deployer::new(Parts {
+            store: host.store.clone(),
+            backend: Arc::new(host.backend.clone()),
+            environments: envs.clone(),
+            dispatcher: dispatcher.clone(),
+            registry: Arc::new(Registry::builtin().unwrap()),
+            sealer: host.keys.sealer(),
+            events: events.clone(),
+            clock: Arc::new(host.clock.clone()),
+            metrics: None,
+            layout: host.layout.clone(),
+            config,
+        });
+        Self {
+            layout: host.layout.clone(),
+            store: host.store.clone(),
+            fake: host.fake.clone(),
+            backend: host.backend.clone(),
+            clock: host.clock.clone(),
+            user: host.user,
+            host,
+            events,
+            dispatcher,
+            envs,
+            deployer,
+        }
+    }
+
+    pub fn now(&self) -> i64 {
+        self.clock.wall_ms()
+    }
+
+    /// A new `fastapi` space owned by the test's user.
+    pub async fn space(&self, name: &str) -> Space {
+        self.deployer
+            .ensure_space(&name.parse().unwrap(), "fastapi", None, None, self.user)
+            .await
+            .unwrap()
+            .0
+    }
+
+    pub async fn reload(&self, space: SpaceId) -> Space {
+        self.store.space(space).await.unwrap().unwrap()
+    }
+
+    pub async fn upload(&self, space: SpaceId, files: &[(&str, &str)]) -> BundleId {
+        self.deployer
+            .bundles()
+            .store_archive(space, &archive(files), self.now())
+            .await
+            .unwrap()
+            .bundle
+            .id
+    }
+
+    /// Uploads the files and starts a deployment of them.
+    pub async fn begin(&self, space: SpaceId, files: &[(&str, &str)]) -> Deployment {
+        let bundle = self.upload(space, files).await;
+        self.deployer
+            .create_deployment(space, bundle, self.user, false)
+            .await
+            .unwrap()
+    }
+
+    /// Lets the tasks of the Hub run for a moment of real time.
+    pub async fn breathe(&self) {
+        self.dispatcher.poke_all();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    /// Waits, in real time and without moving the clock, until `done`.
+    pub async fn until<F, Fut>(&self, what: &str, mut done: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        for _ in 0..4000 {
+            if done().await {
+                return;
+            }
+            self.breathe().await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    pub async fn deployment(&self, id: DeploymentId) -> Deployment {
+        self.store.deployment(id).await.unwrap().unwrap()
+    }
+
+    /// Waits for the deployment to end, without moving the clock.
+    pub async fn finish(&self, id: DeploymentId) -> Deployment {
+        self.until("the deployment to end", || async {
+            self.deployment(id).await.state.is_terminal()
+        })
+        .await;
+        self.deployer.wait_deployment(id).await.unwrap()
+    }
+
+    /// Waits for the deployment to end while time passes, a second of
+    /// the clock at a time.
+    pub async fn finish_as_time_passes(&self, id: DeploymentId) -> Deployment {
+        for _ in 0..4000 {
+            if self.deployment(id).await.state.is_terminal() {
+                return self.deployer.wait_deployment(id).await.unwrap();
+            }
+            self.clock.advance(Duration::from_secs(1));
+            self.breathe().await;
+        }
+        panic!("the deployment did not end");
+    }
+
+    pub async fn until_state(&self, id: DeploymentId, state: DeploymentState) {
+        self.until("the deployment's state", || async {
+            self.deployment(id).await.state == state
+        })
+        .await;
+    }
+
+    /// Uploads, deploys and waits; the deployment must succeed.
+    pub async fn deploy(&self, space: SpaceId, files: &[(&str, &str)]) -> Deployment {
+        let begun = self.begin(space, files).await;
+        let ended = self.finish(begun.id).await;
+        assert_eq!(
+            ended.state,
+            DeploymentState::Succeeded,
+            "{:?}",
+            self.deployer.deployment_error(&ended)
+        );
+        ended
+    }
+
+    pub async fn finish_change(&self, change: &Change) -> Change {
+        self.until("the change to end", || async {
+            self.store
+                .change(change.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+                .is_terminal()
+        })
+        .await;
+        self.deployer.wait_change(change.id).await.unwrap()
+    }
+
+    pub async fn succeeded(&self, change: &Change) -> Change {
+        let ended = self.finish_change(change).await;
+        assert_eq!(
+            ended.state,
+            ChangeState::Succeeded,
+            "{:?}",
+            self.deployer.change_error(&ended)
+        );
+        ended
+    }
+
+    pub async fn active_version(&self, space: SpaceId) -> Version {
+        let id = self.reload(space).await.active_version_id.unwrap();
+        self.store.version(id).await.unwrap().unwrap()
+    }
+
+    /// The ids of the instances in a state.
+    pub fn instances(&self, space: SpaceId, state: InstanceState) -> Vec<InstanceId> {
+        self.dispatcher
+            .status(space)
+            .map(|status| status.instances)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|i| i.state == state)
+            .map(|i| i.id)
+            .collect()
+    }
+
+    /// The spec the backend was given for a running instance.
+    pub fn spec_of(&self, instance: &InstanceId) -> InstanceSpec {
+        self.fake
+            .specs()
+            .into_iter()
+            .find(|spec| &spec.instance_id == instance)
+            .expect("the instance was started and not stopped")
+    }
+
+    /// Sends one request to the space as the proxy would and returns the
+    /// version that answered `200`.
+    pub async fn served_by(&self, space: SpaceId) -> VersionId {
+        let Acquired::Granted(lease) = self.dispatcher.acquire(space, Request::held()).await else {
+            panic!("the space did not grant a slot");
+        };
+        let mut stream = Backend::connect(&self.backend, lease.instance())
+            .await
+            .unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        lease.version_id()
+    }
+
+    /// Asserts that `version` is the space's active version and that an
+    /// instance of it answers requests.
+    pub async fn assert_serving(&self, space: SpaceId, version: &Version) {
+        assert_eq!(
+            self.reload(space).await.active_version_id,
+            Some(version.id),
+            "the active version"
+        );
+        assert_eq!(
+            self.served_by(space).await,
+            version.id,
+            "the serving version"
+        );
+    }
+
+    pub fn starts(&self) -> usize {
+        self.fake
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, Call::Start { .. }))
+            .count()
+    }
+
+    pub fn stops(&self) -> Vec<InstanceId> {
+        self.fake
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::Stop { instance, .. } => Some(instance),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The lines of a deployment's log.
+    pub fn log_lines(&self, id: DeploymentId) -> Vec<String> {
+        self.deployer
+            .logs()
+            .read(id, 0)
+            .into_iter()
+            .filter_map(|record| match record.event {
+                DeploymentLogEvent::Line(line) => Some(line.text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What a failed deployment must look like to its publisher: the
+    /// state, the code, the phase, and at least the given line of output.
+    pub async fn assert_failed(
+        &self,
+        ended: &Deployment,
+        code: ErrorCode,
+        phase: openseat_types::api::Phase,
+    ) -> openseat_types::api::ErrorBody {
+        assert_eq!(ended.state, DeploymentState::Failed);
+        assert_eq!(ended.error_code, Some(code));
+        assert_eq!(ended.fault, Some(code.fault()));
+        assert!(ended.finished_at.is_some());
+        assert_eq!(ended.version_id, None);
+        let error = self.deployer.deployment_error(ended).unwrap();
+        assert_eq!(error.code, code);
+        assert_eq!(error.phase, Some(phase));
+        // The event log lists the failure with the same code.
+        let event = self.events.last("deployment.failed").unwrap();
+        assert_eq!(event.reason, Some(code));
+        assert_eq!(event.detail["deployment"], ended.id.to_string());
+        error
+    }
+}

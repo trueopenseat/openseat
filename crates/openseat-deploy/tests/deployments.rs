@@ -1,0 +1,820 @@
+//! Deployments from upload to activation, and what is left when one fails:
+//! the previous version active and its instances serving.
+
+mod common;
+
+use common::*;
+use openseat_deploy::Counters;
+use openseat_dispatch::InstanceState;
+use openseat_exec::fake::{Behaviour, Call};
+use openseat_exec::{Capabilities, Established};
+use openseat_store::model::{DeploymentState, EnvironmentState};
+use openseat_store::repo::{DeploymentRepo, EnvironmentRepo, SpaceRepo};
+use openseat_types::api::Phase;
+use openseat_types::api::deployments::{DeploymentLogEvent, PhaseStatus};
+use openseat_types::error::{Error, ErrorCode, Fault};
+use openseat_types::project::Visibility;
+use std::time::Duration;
+
+const MAIN_V2: &str = "# second version\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_deployment_goes_through_every_state_and_serves() {
+    let hub = Hub::new().await;
+    let name = "sales".parse().unwrap();
+    let (space, created) = hub
+        .deployer
+        .ensure_space(&name, "fastapi", None, None, hub.user)
+        .await
+        .unwrap();
+    assert!(created);
+    assert_eq!(space.owner_id, hub.user);
+    assert_eq!(space.visibility, Visibility::Private);
+    // Asking again finds the same space and creates nothing.
+    let (again, created) = hub
+        .deployer
+        .ensure_space(&name, "fastapi", None, None, hub.user)
+        .await
+        .unwrap();
+    assert!(!created);
+    assert_eq!(again.id, space.id);
+
+    let project = project(
+        "sales",
+        "title = \"Sales\"\n\n[capacity]\nmax_instances = 2\n\n[launch]\nenv = { GREETING = \"hi\" }\n\n\
+         [access]\nvisibility = \"all_users\"\n",
+    )
+    // `title` belongs to `[space]`, which is the table it follows.
+    .replace("type = \"fastapi\"\n\ntitle", "type = \"fastapi\"\ntitle");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_PY)).await;
+    assert_eq!(begun.state, DeploymentState::Queued);
+    assert_eq!(begun.user_id, hub.user);
+    assert_eq!(begun.node_id, "node-1");
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Succeeded);
+    assert_eq!(ended.error_code, None);
+    assert!(ended.finished_at.is_some());
+
+    // Every transition is in the event log, in order.
+    assert_eq!(
+        hub.events.kinds("deployment."),
+        vec![
+            "deployment.queued",
+            "deployment.planning",
+            "deployment.restoring",
+            "deployment.starting",
+            "deployment.activating",
+            "deployment.succeeded",
+        ]
+    );
+    assert_eq!(hub.events.kinds("space."), vec!["space.created"]);
+
+    // The version holds the plan, the settings, the environment and the
+    // interpreter it was activated with.
+    let version = hub.active_version(space.id).await;
+    assert_eq!(ended.version_id, Some(version.id));
+    assert_eq!(version.number, 1);
+    assert_eq!(version.bundle_id, begun.bundle_id);
+    assert_eq!(version.plan.launch.command[0], "{env}/bin/uvicorn");
+    assert_eq!(version.settings.capacity.max_instances, Some(2));
+    assert_eq!(version.interpreter_version, Some(python_version()));
+    assert_eq!(version.interpreter_path.as_deref(), Some(PYTHON));
+    assert!(!version.definition_version.is_empty());
+    let environment = hub
+        .store
+        .environment(version.environment_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(environment.state, EnvironmentState::Ready);
+    assert_eq!(environment.private_space_id, None);
+    assert_eq!(hub.fake.prepared()[0].key, environment.key);
+
+    // The space took its settings and title from the project file, and
+    // its access too, because it had never served.
+    let stored = hub.reload(space.id).await;
+    assert_eq!(stored.settings, version.settings);
+    assert_eq!(stored.title.as_deref(), Some("Sales"));
+    assert_eq!(stored.visibility, Visibility::AllUsers);
+
+    // One instance of the new version is ready and answers.
+    hub.assert_serving(space.id, &version).await;
+    let ready = hub.instances(space.id, InstanceState::Ready);
+    assert_eq!(ready.len(), 1);
+    let spec = hub.spec_of(&ready[0]);
+    assert_eq!(spec.env["OPENSEAT_VERSION"], "1");
+    assert_eq!(spec.env["OPENSEAT_SPACE"], "sales");
+    assert_eq!(spec.env["OPENSEAT_URL"], "https://sales.apps.example.com/");
+    assert_eq!(spec.env["GREETING"], "hi");
+    assert_eq!(spec.version_id, version.id);
+    assert_eq!(
+        spec.bundle_path,
+        hub.layout.bundle(space.id, version.bundle_id)
+    );
+    assert_eq!(spec.workdir, spec.bundle_path);
+    assert_eq!(spec.interpreter_path, std::path::Path::new(PYTHON));
+    assert!(hub.fake.spaces().contains(&space.id));
+
+    // The log tells the phases and ends with the result.
+    let log = hub.deployer.logs().read(begun.id, 0);
+    let phases: Vec<(Phase, PhaseStatus)> = log
+        .iter()
+        .filter_map(|record| match &record.event {
+            DeploymentLogEvent::Phase(phase) => Some((phase.name, phase.status)),
+            _ => None,
+        })
+        .collect();
+    let expected: Vec<(Phase, PhaseStatus)> =
+        [Phase::Plan, Phase::Restore, Phase::Start, Phase::Activate]
+            .into_iter()
+            .flat_map(|phase| {
+                [
+                    (phase, PhaseStatus::Started),
+                    (phase, PhaseStatus::Succeeded),
+                ]
+            })
+            .collect();
+    assert_eq!(phases, expected);
+    let DeploymentLogEvent::Result(result) = &log.last().unwrap().event else {
+        panic!("the log ends with the result");
+    };
+    assert_eq!(
+        result.state,
+        openseat_types::api::deployments::DeploymentState::Succeeded
+    );
+    assert!(
+        hub.log_lines(begun.id)
+            .contains(&"fake build finished".to_owned())
+    );
+    assert_eq!(hub.deployer.deployment_error(&ended), None);
+    assert_eq!(
+        Counters::get(&hub.deployer.counters().deployments_succeeded),
+        1
+    );
+}
+
+/// A space with version 1 deployed and serving.
+async fn deployed(
+    hub: &Hub,
+    name: &str,
+) -> (openseat_store::model::Space, openseat_store::model::Version) {
+    let space = hub.space(name).await;
+    let project = project(name, "");
+    hub.deploy(space.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    let version = hub.active_version(space.id).await;
+    hub.assert_serving(space.id, &version).await;
+    (space, version)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_deployment_with_an_unchanged_lockfile_builds_nothing() {
+    let hub = Hub::new().await;
+    let (space, first) = deployed(&hub, "sales").await;
+    let counters = hub.deployer.counters();
+    assert_eq!(Counters::get(&counters.environments_built), 1);
+    assert_eq!(Counters::get(&counters.environments_reused), 0);
+    let old_instance = hub.instances(space.id, InstanceState::Ready)[0].clone();
+
+    // New code, the same lockfile; and an `[access]` table, which a
+    // later deployment ignores.
+    let project = project("sales", "[access]\nvisibility = \"public\"\n");
+    let ended = hub
+        .deploy(space.id, &fastapi_files(&project, MAIN_V2))
+        .await;
+
+    assert_eq!(Counters::get(&counters.environments_built), 1);
+    assert_eq!(Counters::get(&counters.environments_reused), 1);
+    let second = hub.active_version(space.id).await;
+    assert_eq!(second.number, 2);
+    assert_eq!(second.environment_id, first.environment_id);
+    assert_ne!(second.bundle_id, first.bundle_id);
+    let prepared = hub.fake.prepared();
+    assert_eq!(prepared.len(), 2);
+    assert_eq!(prepared[0].key, prepared[1].key);
+    assert!(
+        hub.log_lines(ended.id)
+            .iter()
+            .any(|line| line.contains("nothing is built"))
+    );
+
+    // Access is not a deploy-time setting.
+    assert_eq!(hub.reload(space.id).await.visibility, Visibility::Private);
+    assert!(
+        hub.log_lines(ended.id)
+            .iter()
+            .any(|line| line.starts_with("notice: `[access]`"))
+    );
+
+    // The new version serves; the instance of the first one drains and,
+    // having no sessions, is stopped.
+    hub.assert_serving(space.id, &second).await;
+    hub.until("the old instance to stop", || async {
+        hub.stops().contains(&old_instance)
+    })
+    .await;
+    let ready = hub.instances(space.id, InstanceState::Ready);
+    assert_eq!(ready.len(), 1);
+    assert_eq!(hub.spec_of(&ready[0]).env["OPENSEAT_VERSION"], "2");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_broken_build_fails_the_restore_and_the_previous_version_keeps_serving() {
+    let hub = Hub::new().await;
+    let (space, first) = deployed(&hub, "sales").await;
+    let starts = hub.starts();
+
+    hub.fake.set_prepare_error(Some(Error::new(
+        ErrorCode::RestorePackageBuildFailed,
+        "Building package 'xyz' failed.",
+    )));
+    let lock = format!("{UV_LOCK}\n# another lockfile\n");
+    let project = project("sales", "");
+    let begun = hub
+        .begin(
+            space.id,
+            &[
+                ("openseat.toml", &project),
+                ("main.py", MAIN_V2),
+                ("uv.lock", &lock),
+            ],
+        )
+        .await;
+    let ended = hub.finish(begun.id).await;
+
+    let error = hub
+        .assert_failed(&ended, ErrorCode::RestorePackageBuildFailed, Phase::Restore)
+        .await;
+    assert_eq!(error.fault, Fault::Bundle);
+    assert_eq!(error.message, "Building package 'xyz' failed.");
+    // The last lines of the build are part of the error and of the log.
+    assert!(
+        error
+            .log_tail
+            .iter()
+            .any(|line| line.contains("fake build failed")),
+        "{:?}",
+        error.log_tail
+    );
+    let log = hub.deployer.logs().read(begun.id, 0);
+    assert!(log.iter().any(|record| matches!(
+        &record.event,
+        DeploymentLogEvent::Phase(phase)
+            if phase.name == Phase::Restore && phase.status == PhaseStatus::Failed
+    )));
+    let DeploymentLogEvent::Result(result) = &log.last().unwrap().event else {
+        panic!("the log ends with the result");
+    };
+    assert_eq!(
+        result.error.as_ref().unwrap().code,
+        ErrorCode::RestorePackageBuildFailed
+    );
+
+    // Nothing was started, no version was made, and the environment
+    // that failed is marked so.
+    assert_eq!(hub.starts(), starts);
+    assert_eq!(hub.store.list_versions(space.id).await.unwrap().len(), 1);
+    let failed_key = &hub.fake.prepared().last().unwrap().key.clone();
+    let environment = hub
+        .store
+        .environment_by_key(failed_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(environment.state, EnvironmentState::Failed);
+    hub.assert_serving(space.id, &first).await;
+    assert_eq!(
+        Counters::get(&hub.deployer.counters().deployments_failed),
+        1
+    );
+
+    // The space is free again: the next deployment succeeds.
+    hub.fake.set_prepare_error(None);
+    hub.deploy(space.id, &fastapi_files(&project, MAIN_V2))
+        .await;
+    assert_eq!(hub.active_version(space.id).await.number, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_application_that_exits_at_start_fails_the_start_and_the_previous_version_keeps_serving()
+{
+    let hub = Hub::new().await;
+    let (space, first) = deployed(&hub, "sales").await;
+    let first_instance = hub.instances(space.id, InstanceState::Ready)[0].clone();
+
+    hub.fake.push_behaviour(Behaviour::ExitsAtStart { code: 3 });
+    hub.backend
+        .set_start_output(&["Traceback (most recent call last):", "KeyError: 'DB_URL'"]);
+    let project = project("sales", "");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_V2)).await;
+    let ended = hub.finish(begun.id).await;
+
+    let error = hub
+        .assert_failed(&ended, ErrorCode::InstanceExitedAtStart, Phase::Start)
+        .await;
+    assert_eq!(error.fault, Fault::Bundle);
+    // The instance's last output is in the error and in the log.
+    assert_eq!(
+        error.log_tail,
+        vec!["Traceback (most recent call last):", "KeyError: 'DB_URL'"]
+    );
+    assert!(
+        hub.log_lines(begun.id)
+            .contains(&"KeyError: 'DB_URL'".to_owned())
+    );
+
+    assert_eq!(hub.store.list_versions(space.id).await.unwrap().len(), 1);
+    hub.assert_serving(space.id, &first).await;
+    assert_eq!(
+        hub.instances(space.id, InstanceState::Ready),
+        vec![first_instance.clone()]
+    );
+    assert!(!hub.stops().contains(&first_instance));
+    // The dispatcher still wants what the database names.
+    let wanted = hub.deployer.wanted_spec(space.id).await.unwrap().unwrap();
+    assert_eq!(
+        hub.dispatcher.status(space.id).unwrap().spec_hash,
+        Some(wanted.spec_hash)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_start_fails_with_a_readiness_timeout_and_the_previous_version_keeps_serving() {
+    let hub = Hub::new().await;
+    let (space, first) = deployed(&hub, "sales").await;
+
+    hub.fake.push_behaviour(Behaviour::NeverReady);
+    let project = project("sales", "[capacity]\nstartup_timeout = \"3s\"\n");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_V2)).await;
+    hub.until_state(begun.id, DeploymentState::Starting).await;
+    // Nothing happens while no time passes.
+    for _ in 0..20 {
+        hub.breathe().await;
+    }
+    assert_eq!(
+        hub.deployment(begun.id).await.state,
+        DeploymentState::Starting
+    );
+    let ended = hub.finish_as_time_passes(begun.id).await;
+
+    hub.assert_failed(&ended, ErrorCode::InstanceReadinessTimeout, Phase::Start)
+        .await;
+    // The instance that never became ready was stopped; the old one was not.
+    let candidate = hub
+        .fake
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::Start { instance } => Some(instance),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    hub.until("the slow instance to be stopped", || async {
+        hub.stops().contains(&candidate)
+    })
+    .await;
+    assert_eq!(hub.stops(), vec![candidate]);
+    hub.assert_serving(space.id, &first).await;
+    // The space's settings are still those of the version that serves.
+    assert_eq!(hub.reload(space.id).await.settings, first.settings);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_cut_off_by_a_hub_stop_is_marked_interrupted_at_the_next_start() {
+    let hub = Hub::new().await;
+    let (space, first) = deployed(&hub, "sales").await;
+    let instance = hub.instances(space.id, InstanceState::Ready)[0].clone();
+
+    // The Hub "dies" while the environment is built: the build never
+    // returns to the process that started it.
+    hub.backend.hold_prepare(true);
+    let project = project("sales", "");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_V2)).await;
+    hub.until_state(begun.id, DeploymentState::Restoring).await;
+    // What a crash leaves in the data directory.
+    let stray_upload = hub
+        .layout
+        .bundle(space.id, begun.bundle_id)
+        .with_file_name(".tmp-0193-stray");
+    std::fs::create_dir_all(stray_upload.join("half")).unwrap();
+    let stray_build = hub.layout.data_dir().join("builds").join("0193-stray");
+    std::fs::create_dir_all(stray_build.join("cache")).unwrap();
+
+    // The next Hub process, on the same host.
+    let next = Hub::on(hub.host.clone(), config());
+    let report = next.deployer.recover().await.unwrap();
+    assert_eq!(report.deployments, vec![begun.id]);
+    assert_eq!(report.temp_dirs, 2);
+    assert!(!stray_upload.exists());
+    assert!(!stray_build.exists());
+
+    let ended = next.deployment(begun.id).await;
+    let error = next
+        .assert_failed(&ended, ErrorCode::DeployInterrupted, Phase::Restore)
+        .await;
+    assert_eq!(error.fault, Fault::Hub);
+    // Recovering twice changes nothing.
+    assert_eq!(next.deployer.recover().await.unwrap().deployments, vec![]);
+
+    // Nothing is active that was not active before, and the instance
+    // that kept running is adopted and serves.
+    assert_eq!(
+        next.reload(space.id).await.active_version_id,
+        Some(first.id)
+    );
+    let specs = next.deployer.wanted_specs().await.unwrap();
+    assert!(specs.failed.is_empty(), "{:?}", specs.failed);
+    assert!(specs.platform_changed.is_empty());
+    assert_eq!(specs.wanted.len(), 1);
+    let adopted = next.dispatcher.adopt(specs.wanted).await.unwrap();
+    assert_eq!(adopted.ready, vec![instance]);
+    assert!(adopted.stopped.is_empty());
+    next.assert_serving(space.id, &first).await;
+
+    // If the old process were still there and its build ended now, it
+    // could not continue the deployment.
+    hub.backend.hold_prepare(false);
+    hub.deployer.wait_deployment(begun.id).await.unwrap();
+    assert_eq!(
+        next.deployment(begun.id).await.state,
+        DeploymentState::Failed
+    );
+    assert_eq!(
+        next.reload(space.id).await.active_version_id,
+        Some(first.id)
+    );
+
+    // The space's lock was given up: it can be deployed again.
+    next.deploy(space.id, &fastapi_files(&project, MAIN_V2))
+        .await;
+    assert_eq!(next.active_version(space.id).await.number, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_deployment_is_refused_while_one_is_in_progress_unless_it_waits() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let project = project("sales", "");
+    hub.backend.hold_prepare(true);
+    let first = hub.begin(space.id, &fastapi_files(&project, MAIN_PY)).await;
+    let bundle = hub
+        .upload(space.id, &fastapi_files(&project, MAIN_V2))
+        .await;
+
+    let refused = hub
+        .deployer
+        .create_deployment(space.id, bundle, hub.user, false)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::DeployInProgress);
+    assert_eq!(refused.code.http_status(), Some(409));
+    // Another space is not held up.
+    let other = hub.space("other").await;
+    let other_project = common::project("other", "");
+    let other_begun = hub
+        .begin(other.id, &fastapi_files(&other_project, MAIN_PY))
+        .await;
+
+    // With `wait` the request queues behind the one in progress.
+    let waiting = {
+        let deployer = hub.deployer.clone();
+        let user = hub.user;
+        tokio::spawn(async move {
+            deployer
+                .create_deployment(space.id, bundle, user, true)
+                .await
+        })
+    };
+    for _ in 0..20 {
+        hub.breathe().await;
+    }
+    assert!(!waiting.is_finished());
+    assert_eq!(
+        hub.store
+            .list_deployments(space.id, None, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    hub.backend.hold_prepare(false);
+    let second = waiting.await.unwrap().unwrap();
+    assert_eq!(hub.finish(first.id).await.state, DeploymentState::Succeeded);
+    assert_eq!(
+        hub.finish(second.id).await.state,
+        DeploymentState::Succeeded
+    );
+    assert_eq!(
+        hub.finish(other_begun.id).await.state,
+        DeploymentState::Succeeded
+    );
+    assert!(second.created_at >= first.created_at);
+    assert_eq!(hub.active_version(space.id).await.number, 2);
+    assert_eq!(hub.active_version(space.id).await.bundle_id, bundle);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_keeps_its_content_type() {
+    let hub = Hub::new().await;
+    let (space, first) = deployed(&hub, "sales").await;
+
+    // The name is not given to another type.
+    let error = hub
+        .deployer
+        .ensure_space(&"sales".parse().unwrap(), "streamlit", None, None, hub.user)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::DeployTypeMismatch);
+    assert_eq!(error.code.http_status(), Some(409));
+    assert!(error.message.contains("fastapi") && error.message.contains("streamlit"));
+
+    // A bundle of another type is refused before a deployment exists.
+    let streamlit = "schema_version = 1\n[space]\nname = \"sales\"\ntype = \"streamlit\"\n";
+    let bundle = hub
+        .upload(
+            space.id,
+            &[
+                ("openseat.toml", streamlit),
+                ("app.py", ""),
+                ("uv.lock", UV_LOCK),
+            ],
+        )
+        .await;
+    let error = hub
+        .deployer
+        .create_deployment(space.id, bundle, hub.user, false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::DeployTypeMismatch);
+    // So is a bundle made for another space.
+    let elsewhere = project("elsewhere", "");
+    let bundle = hub
+        .upload(space.id, &fastapi_files(&elsewhere, MAIN_PY))
+        .await;
+    let error = hub
+        .deployer
+        .create_deployment(space.id, bundle, hub.user, false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RequestInvalid);
+    assert_eq!(
+        hub.store
+            .list_deployments(space.id, None, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    hub.assert_serving(space.id, &first).await;
+
+    // A type the server does not have creates no space.
+    let error = hub
+        .deployer
+        .ensure_space(&"fresh".parse().unwrap(), "cobol", None, None, hub.user)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::PlanUnknownType);
+    assert!(hub.store.space_by_name("fresh").await.unwrap().is_none());
+
+    // A bundle of another space, or one that does not exist.
+    let other = hub.space("other").await;
+    let error = hub
+        .deployer
+        .create_deployment(other.id, first.bundle_id, hub.user, false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RequestNotFound);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn faults_of_the_bundle_fail_the_plan_phase_with_their_code() {
+    let hub = Hub::new().await;
+    let (space, first) = deployed(&hub, "sales").await;
+    let fine = project("sales", "");
+    let too_many = project("sales", "[capacity]\nmax_instances = 500\n");
+    let zero = project("sales", "[capacity]\nmax_instances = 0\n");
+    let reserved = project("sales", "[launch]\nenv = { OPENSEAT_URL = \"x\" }\n");
+    let unknown_key = project("sales", "[capacity]\nmax_instance = 2\n");
+    let bad_command = project("sales", "[launch]\ncommand = [\"run\", \"{port}\"]\n");
+    let no_uvicorn = "version = 1\nrequires-python = \">=3.11\"\n\n[[package]]\nname = \"fastapi\"\nversion = \"1.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n";
+    let cases: Vec<(Vec<(&str, &str)>, ErrorCode)> = vec![
+        (
+            vec![("openseat.toml", &fine), ("main.py", MAIN_PY)],
+            ErrorCode::PlanLockfileMissing,
+        ),
+        (
+            vec![
+                ("openseat.toml", &fine),
+                ("main.py", MAIN_PY),
+                ("uv.lock", no_uvicorn),
+            ],
+            ErrorCode::PlanMissingPackage,
+        ),
+        (
+            vec![
+                ("openseat.toml", "schema_version = 1\n[space"),
+                ("uv.lock", UV_LOCK),
+            ],
+            ErrorCode::PlanInvalidProjectFile,
+        ),
+        (
+            fastapi_files(&unknown_key, MAIN_PY),
+            ErrorCode::PlanInvalidProjectFile,
+        ),
+        (
+            fastapi_files(&zero, MAIN_PY),
+            ErrorCode::PlanInvalidProjectFile,
+        ),
+        (
+            fastapi_files(&bad_command, MAIN_PY),
+            ErrorCode::PlanInvalidProjectFile,
+        ),
+        (
+            fastapi_files(&too_many, MAIN_PY),
+            ErrorCode::PlanLimitExceeded,
+        ),
+        (
+            fastapi_files(&reserved, MAIN_PY),
+            ErrorCode::SettingsReservedName,
+        ),
+    ];
+    for (files, code) in cases {
+        let begun = hub.begin(space.id, &files).await;
+        let ended = hub.finish(begun.id).await;
+        let error = hub.assert_failed(&ended, code, Phase::Plan).await;
+        assert!(!error.message.is_empty());
+    }
+    // None of them built or started anything.
+    assert_eq!(hub.fake.prepared().len(), 1);
+    assert_eq!(hub.starts(), 1);
+    hub.assert_serving(space.id, &first).await;
+    assert_eq!(hub.reload(space.id).await.settings, first.settings);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_deployment_stops_and_the_previous_version_keeps_serving() {
+    let hub = Hub::new().await;
+    let (space, first) = deployed(&hub, "sales").await;
+    let project = project("sales", "");
+
+    // Cancelled while the environment is built.
+    hub.backend.hold_prepare(true);
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_V2)).await;
+    hub.until_state(begun.id, DeploymentState::Restoring).await;
+    hub.deployer.cancel_deployment(begun.id).await.unwrap();
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Cancelled);
+    assert_eq!(ended.error_code, Some(ErrorCode::DeployCancelled));
+    let error = hub.deployer.deployment_error(&ended).unwrap();
+    assert_eq!(error.phase, Some(Phase::Restore));
+    assert_eq!(
+        hub.events.last("deployment.cancelled").unwrap().reason,
+        Some(ErrorCode::DeployCancelled)
+    );
+    hub.backend.hold_prepare(false);
+    hub.assert_serving(space.id, &first).await;
+
+    // Cancelled while its instance starts: the instance is stopped.
+    hub.fake.push_behaviour(Behaviour::NeverReady);
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_V2)).await;
+    hub.until_state(begun.id, DeploymentState::Starting).await;
+    hub.until("the new instance to be started", || async {
+        hub.starts() == 2
+    })
+    .await;
+    hub.deployer.cancel_deployment(begun.id).await.unwrap();
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Cancelled);
+    assert_eq!(
+        hub.deployer.deployment_error(&ended).unwrap().phase,
+        Some(Phase::Start)
+    );
+    hub.until("the cancelled instance to be stopped", || async {
+        hub.stops().len() == 1
+    })
+    .await;
+    hub.assert_serving(space.id, &first).await;
+    assert_eq!(hub.instances(space.id, InstanceState::Ready).len(), 1);
+    assert_eq!(hub.store.list_versions(space.id).await.unwrap().len(), 1);
+    assert_eq!(
+        Counters::get(&hub.deployer.counters().deployments_cancelled),
+        2
+    );
+
+    // Cancelling what has ended changes nothing.
+    let again = hub.deployer.cancel_deployment(begun.id).await.unwrap();
+    assert_eq!(again.state, DeploymentState::Cancelled);
+    // And the space deploys again afterwards.
+    hub.deploy(space.id, &fastapi_files(&project, MAIN_V2))
+        .await;
+    assert_eq!(hub.active_version(space.id).await.number, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_deployment_that_fails_leaves_the_space_not_deployed() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    hub.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
+    let project = project("sales", "[access]\nvisibility = \"public\"\n");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_PY)).await;
+    let ended = hub.finish(begun.id).await;
+    hub.assert_failed(&ended, ErrorCode::InstanceExitedAtStart, Phase::Start)
+        .await;
+    let stored = hub.reload(space.id).await;
+    assert_eq!(stored.active_version_id, None);
+    assert_eq!(stored.visibility, Visibility::Private);
+    assert!(hub.deployer.wanted_spec(space.id).await.unwrap().is_none());
+    assert!(hub.instances(space.id, InstanceState::Ready).is_empty());
+    // The next attempt is version 1 and applies `[access]`.
+    hub.deploy(space.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    assert_eq!(hub.active_version(space.id).await.number, 1);
+    assert_eq!(hub.reload(space.id).await.visibility, Visibility::Public);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backend_without_a_required_protection_fails_the_start_phase() {
+    let mut config = config();
+    config.required_protections = vec![openseat_exec::Protection::FsIsolation];
+    let hub = Hub::with(config).await;
+    let space = hub.space("sales").await;
+    hub.fake.set_capabilities(Capabilities::uniform(
+        "fake",
+        &Established::missing("the helper is not running"),
+    ));
+    let project = project("sales", "");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_PY)).await;
+    let ended = hub.finish(begun.id).await;
+    let error = hub
+        .assert_failed(&ended, ErrorCode::IsolationProtectionMissing, Phase::Start)
+        .await;
+    assert!(error.message.contains("fs_isolation"), "{}", error.message);
+    assert_eq!(hub.starts(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_that_takes_too_long_is_given_up() {
+    let mut config = config();
+    config.timeouts.restore = Duration::from_secs(30);
+    let hub = Hub::with(config).await;
+    let (space, first) = deployed(&hub, "sales").await;
+    hub.backend.hold_prepare(true);
+    let project = project("sales", "");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_V2)).await;
+    // The time limit runs from the moment the build is asked for.
+    hub.until("the build to begin", || async {
+        hub.backend.prepares_begun() == 2
+    })
+    .await;
+    hub.clock.advance(Duration::from_secs(29));
+    for _ in 0..20 {
+        hub.breathe().await;
+    }
+    assert_eq!(
+        hub.deployment(begun.id).await.state,
+        DeploymentState::Restoring
+    );
+    hub.clock.advance(Duration::from_secs(2));
+    let ended = hub.finish(begun.id).await;
+    hub.assert_failed(&ended, ErrorCode::RestoreTimeout, Phase::Restore)
+        .await;
+    hub.assert_serving(space.id, &first).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streamlit_deployment_finds_its_launch_script_in_the_environment() {
+    let hub = Hub::new().await;
+    let (space, _) = hub
+        .deployer
+        .ensure_space(&"board".parse().unwrap(), "streamlit", None, None, hub.user)
+        .await
+        .unwrap();
+    let project = "schema_version = 1\n[space]\nname = \"board\"\ntype = \"streamlit\"\n";
+    let lock = "version = 1\nrequires-python = \">=3.11\"\n\n[[package]]\nname = \"streamlit\"\nversion = \"1.67.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n";
+    hub.deploy(
+        space.id,
+        &[
+            ("openseat.toml", project),
+            ("app.py", "import streamlit\n"),
+            ("uv.lock", lock),
+        ],
+    )
+    .await;
+    let ready = hub.instances(space.id, InstanceState::Ready);
+    let spec = hub.spec_of(&ready[0]);
+    // The command is `<env>/bin/python <env>/openseat/run-streamlit.py
+    // app.py <socket>`, and the script it names exists.
+    assert_eq!(spec.command[2], "app.py");
+    assert_eq!(
+        spec.command[3],
+        hub.layout.instance_socket(&ready[0]).to_string_lossy()
+    );
+    let script = std::path::Path::new(&spec.command[1]);
+    assert!(script.starts_with(&spec.env_path), "{script:?}");
+    assert_eq!(
+        std::fs::read_to_string(script).unwrap(),
+        openseat_content::RUN_STREAMLIT.text
+    );
+}

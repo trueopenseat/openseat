@@ -171,7 +171,24 @@ impl<S: Store + 'static> Deployer<S> {
         let deployer = self.clone();
         let row = change.clone();
         tokio::spawn(async move {
-            deployer.run_change(row, work).await;
+            let id = row.id;
+            let worker = {
+                let deployer = deployer.clone();
+                tokio::spawn(async move { deployer.run_change(row, work).await })
+            };
+            if worker.await.is_err() {
+                // The task broke off; the change must still end.
+                if let Ok(Some(mut left)) = deployer.inner.store.change(id).await
+                    && !left.state.is_terminal()
+                {
+                    let expected = left.state;
+                    left.state = ChangeState::Failed;
+                    left.error_code = Some(ErrorCode::DeployInterrupted);
+                    left.updated_at = deployer.now();
+                    left.finished_at = Some(left.updated_at);
+                    let _ = deployer.inner.store.update_change(&left, expected).await;
+                }
+            }
             let _ = done_tx.send(true);
         });
         Ok(change)

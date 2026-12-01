@@ -1,0 +1,566 @@
+//! Settings, secrets, rollbacks and restarts: what runs, what is stored,
+//! and that the two agree after a change that failed.
+
+mod common;
+
+use common::*;
+use openseat_deploy::SettingsOutcome;
+use openseat_dispatch::InstanceState;
+use openseat_exec::fake::Behaviour;
+use openseat_store::model::{ChangeKind, ChangeState, Space, Version};
+use openseat_store::repo::{AccessRepo, DeploymentRepo};
+use openseat_types::error::ErrorCode;
+use openseat_types::id::InstanceId;
+use openseat_types::settings::SpaceSettings;
+use openseat_types::units::Duration as SettingDuration;
+
+async fn deployed(hub: &Hub, more: &str) -> (Space, Version) {
+    let space = hub.space("sales").await;
+    let project = project("sales", more);
+    hub.deploy(space.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    let version = hub.active_version(space.id).await;
+    (space, version)
+}
+
+fn only_ready(hub: &Hub, space: &Space) -> InstanceId {
+    let ready = hub.instances(space.id, InstanceState::Ready);
+    assert_eq!(ready.len(), 1, "{ready:?}");
+    ready[0].clone()
+}
+
+/// Waits until the space has one ready instance and it is not `old`.
+async fn replaced(hub: &Hub, space: &Space, old: &InstanceId) -> InstanceId {
+    hub.until("the old instance to be replaced", || async {
+        let ready = hub.instances(space.id, InstanceState::Ready);
+        ready.len() == 1 && &ready[0] != old && hub.stops().contains(old)
+    })
+    .await;
+    only_ready(hub, space)
+}
+
+/// What the database says the space runs is what the dispatcher wants.
+async fn assert_in_step(hub: &Hub, space: &Space) {
+    let wanted = hub.deployer.wanted_spec(space.id).await.unwrap().unwrap();
+    assert_eq!(
+        hub.dispatcher.status(space.id).unwrap().spec_hash,
+        Some(wanted.spec_hash)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_that_stops_the_application_from_starting_changes_nothing() {
+    let hub = Hub::new().await;
+    let (space, version) = deployed(&hub, "").await;
+    let instance = only_ready(&hub, &space);
+    let good = hub
+        .deployer
+        .set_secret(space.id, hub.user, "DB_URL", "postgres://good", false)
+        .await
+        .unwrap();
+    assert_eq!(good.kind, ChangeKind::Secrets);
+    assert_eq!(good.state, ChangeState::Pending);
+    hub.succeeded(&good).await;
+    let instance = replaced(&hub, &space, &instance).await;
+    assert_eq!(hub.spec_of(&instance).env["DB_URL"], "postgres://good");
+    let before = hub.reload(space.id).await;
+    assert_eq!(before.secrets_revision, 1);
+    let stored = hub.store.secret(space.id, "DB_URL").await.unwrap().unwrap();
+    // The value is not stored as it was given.
+    assert!(!stored.ciphertext.windows(4).any(|w| w == b"good"));
+
+    // The new value makes the application exit at start.
+    hub.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
+    hub.backend
+        .set_start_output(&["could not connect to postgres://bad"]);
+    let bad = hub
+        .deployer
+        .set_secret(space.id, hub.user, "DB_URL", "postgres://bad", false)
+        .await
+        .unwrap();
+    let ended = hub.finish_change(&bad).await;
+    assert_eq!(ended.state, ChangeState::Failed);
+    assert_eq!(ended.error_code, Some(ErrorCode::SettingsNewSpecNotReady));
+    assert!(ended.finished_at.is_some());
+    let error = hub.deployer.change_error(&ended).unwrap();
+    assert_eq!(error.code, ErrorCode::SettingsNewSpecNotReady);
+    assert_eq!(error.log_tail, vec!["could not connect to postgres://bad"]);
+    assert_eq!(
+        error.detail.as_ref().unwrap()["reason"],
+        "instance.exited_at_start"
+    );
+    let event = hub.events.last("change.failed").unwrap();
+    assert_eq!(event.reason, Some(ErrorCode::SettingsNewSpecNotReady));
+    assert_eq!(
+        event.detail["log_tail"][0],
+        "could not connect to postgres://bad"
+    );
+
+    // The existing instance keeps serving with the old value, and the
+    // stored secret is the one that instance runs with.
+    hub.assert_serving(space.id, &version).await;
+    assert_eq!(only_ready(&hub, &space), instance);
+    assert!(!hub.stops().contains(&instance));
+    assert_eq!(hub.spec_of(&instance).env["DB_URL"], "postgres://good");
+    let after = hub.reload(space.id).await;
+    assert_eq!(after.secrets_revision, before.secrets_revision);
+    assert_eq!(
+        hub.store.secret(space.id, "DB_URL").await.unwrap().unwrap(),
+        stored
+    );
+    assert_in_step(&hub, &space).await;
+
+    // The same for a secret that would be deleted.
+    hub.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
+    let gone = hub
+        .deployer
+        .delete_secret(space.id, hub.user, "DB_URL", false)
+        .await
+        .unwrap();
+    assert_eq!(hub.finish_change(&gone).await.state, ChangeState::Failed);
+    assert!(
+        hub.store
+            .secret(space.id, "DB_URL")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_in_step(&hub, &space).await;
+    hub.assert_serving(space.id, &version).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secrets_are_set_deleted_and_forced() {
+    let hub = Hub::new().await;
+    let (space, version) = deployed(&hub, "[launch]\nenv = { DB_URL = \"plain\" }\n").await;
+    let first = only_ready(&hub, &space);
+    assert_eq!(hub.spec_of(&first).env["DB_URL"], "plain");
+
+    // A secret wins over a plain variable of the same name.
+    let set = hub
+        .deployer
+        .set_secret(space.id, hub.user, "DB_URL", "secret", false)
+        .await
+        .unwrap();
+    hub.succeeded(&set).await;
+    let second = replaced(&hub, &space, &first).await;
+    assert_eq!(hub.spec_of(&second).env["DB_URL"], "secret");
+    assert_in_step(&hub, &space).await;
+
+    // Deleting it brings the plain variable back.
+    let deleted = hub
+        .deployer
+        .delete_secret(space.id, hub.user, "DB_URL", false)
+        .await
+        .unwrap();
+    hub.succeeded(&deleted).await;
+    let third = replaced(&hub, &space, &second).await;
+    assert_eq!(hub.spec_of(&third).env["DB_URL"], "plain");
+    assert!(hub.store.list_secrets(space.id).await.unwrap().is_empty());
+    assert_eq!(hub.reload(space.id).await.secrets_revision, 2);
+
+    // Reserved and malformed names, and a secret that is not there.
+    for (name, code) in [
+        ("OPENSEAT_URL", ErrorCode::SettingsReservedName),
+        ("CONNECT_SERVER", ErrorCode::SettingsReservedName),
+        ("PATH", ErrorCode::SettingsReservedName),
+        ("1ST", ErrorCode::SettingsInvalid),
+        ("A-B", ErrorCode::SettingsInvalid),
+    ] {
+        let error = hub
+            .deployer
+            .set_secret(space.id, hub.user, name, "x", false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, code, "{name}");
+    }
+    let error = hub
+        .deployer
+        .delete_secret(space.id, hub.user, "NOT_SET", false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RequestNotFound);
+
+    // Forced: the stored value changes and the instances are replaced at
+    // once, even though the replacement does not become ready.
+    hub.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
+    let forced = hub
+        .deployer
+        .set_secret(space.id, hub.user, "API_KEY", "rotated", true)
+        .await
+        .unwrap();
+    let ended = hub.finish_change(&forced).await;
+    assert_eq!(ended.state, ChangeState::Failed);
+    assert_eq!(ended.error_code, Some(ErrorCode::SettingsNewSpecNotReady));
+    assert!(hub.stops().contains(&third));
+    assert!(
+        hub.store
+            .secret(space.id, "API_KEY")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_in_step(&hub, &space).await;
+    // Nothing runs now. The next request starts an instance, with the
+    // stored value.
+    assert!(hub.instances(space.id, InstanceState::Ready).is_empty());
+    assert_eq!(hub.served_by(space.id).await, version.id);
+    let fourth = only_ready(&hub, &space);
+    assert_eq!(hub.spec_of(&fourth).env["API_KEY"], "rotated");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_of_a_space_that_was_never_deployed_is_stored_and_used_by_its_first_version() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let set = hub
+        .deployer
+        .set_secret(space.id, hub.user, "TOKEN", "t0", false)
+        .await
+        .unwrap();
+    hub.succeeded(&set).await;
+    assert_eq!(hub.starts(), 0);
+    let error = hub.deployer.restart(space.id, hub.user).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::SpaceNotDeployed);
+
+    let project = project("sales", "");
+    hub.deploy(space.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    let instance = only_ready(&hub, &space);
+    assert_eq!(hub.spec_of(&instance).env["TOKEN"], "t0");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatch_settings_apply_at_once_and_restart_nothing() {
+    let hub = Hub::new().await;
+    let (space, version) = deployed(&hub, "[capacity]\nmax_instances = 2\n").await;
+    let instance = only_ready(&hub, &space);
+    let starts = hub.starts();
+
+    let mut settings = hub.reload(space.id).await.settings;
+    settings.capacity.max_instances = Some(3);
+    settings.capacity.idle_timeout = Some(SettingDuration::from_secs(60));
+    settings.capacity.assignment = Some(openseat_types::settings::Assignment::Spread);
+    settings.session.max_sessions_per_user = Some(4);
+    settings.retention.versions_kept = Some(9);
+    let revision = hub.reload(space.id).await.revision;
+    let outcome = hub
+        .deployer
+        .change_settings(space.id, hub.user, settings.clone(), Some(revision), false)
+        .await
+        .unwrap();
+    let SettingsOutcome::Applied(stored) = outcome else {
+        panic!("a dispatch-only change is applied at once: {outcome:?}");
+    };
+    assert_eq!(stored.settings, settings);
+    assert_eq!(stored.revision, revision + 1);
+    assert_eq!(hub.reload(space.id).await.settings, settings);
+    for _ in 0..20 {
+        hub.breathe().await;
+    }
+    assert_eq!(hub.starts(), starts);
+    assert!(hub.stops().is_empty());
+    assert_eq!(only_ready(&hub, &space), instance);
+    assert!(
+        hub.store
+            .list_changes(space.id, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_in_step(&hub, &space).await;
+    hub.assert_serving(space.id, &version).await;
+
+    // A stale revision is refused, as `If-Match` requires.
+    let error = hub
+        .deployer
+        .change_settings(space.id, hub.user, settings.clone(), Some(revision), false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ConflictRevision);
+
+    // Values that break a rule, a limit or a reserved name are refused
+    // and nothing is stored.
+    let refused = |change: fn(&mut SpaceSettings)| {
+        let mut bad = settings.clone();
+        change(&mut bad);
+        bad
+    };
+    for (bad, code) in [
+        (
+            refused(|s| s.capacity.max_instances = Some(0)),
+            ErrorCode::SettingsInvalid,
+        ),
+        (
+            refused(|s| s.capacity.max_instances = Some(500)),
+            ErrorCode::PlanLimitExceeded,
+        ),
+        (
+            refused(|s| {
+                s.launch.env.insert("OPENSEAT_SPACE".into(), "x".into());
+            }),
+            ErrorCode::SettingsReservedName,
+        ),
+        (
+            refused(|s| s.launch.command = Some(vec!["run".into(), "{port}".into()])),
+            ErrorCode::SettingsInvalid,
+        ),
+    ] {
+        let error = hub
+            .deployer
+            .change_settings(space.id, hub.user, bad, None, false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, code);
+    }
+    assert_eq!(hub.reload(space.id).await.settings, settings);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launch_settings_replace_instances_ready_first_and_are_kept_only_if_that_works() {
+    let hub = Hub::new().await;
+    let (space, version) = deployed(&hub, "").await;
+    let first = only_ready(&hub, &space);
+    let original = hub.reload(space.id).await.settings;
+
+    let mut settings = original.clone();
+    settings
+        .launch
+        .env
+        .insert("LOG_LEVEL".into(), "debug".into());
+    settings.resources.cpu = Some(2.0);
+    let outcome = hub
+        .deployer
+        .change_settings(space.id, hub.user, settings.clone(), None, false)
+        .await
+        .unwrap();
+    let SettingsOutcome::Change(change) = outcome else {
+        panic!("a launch setting is a change to follow: {outcome:?}");
+    };
+    assert_eq!(change.kind, ChangeKind::Settings);
+    // Until the new instance is ready the stored settings are the old.
+    hub.succeeded(&change).await;
+    assert_eq!(hub.reload(space.id).await.settings, settings);
+    let second = replaced(&hub, &space, &first).await;
+    let spec = hub.spec_of(&second);
+    assert_eq!(spec.env["LOG_LEVEL"], "debug");
+    assert_eq!(spec.limits.cpu, 2.0);
+    assert_in_step(&hub, &space).await;
+
+    // A change whose instance never becomes ready is not kept.
+    hub.fake.push_behaviour(Behaviour::ExitsAtStart { code: 2 });
+    let mut broken = settings.clone();
+    broken.launch.command = Some(vec!["{env}/bin/python".into(), "missing.py".into()]);
+    let SettingsOutcome::Change(change) = hub
+        .deployer
+        .change_settings(space.id, hub.user, broken, None, false)
+        .await
+        .unwrap()
+    else {
+        panic!("a launch setting is a change to follow");
+    };
+    let ended = hub.finish_change(&change).await;
+    assert_eq!(ended.state, ChangeState::Failed);
+    assert_eq!(ended.error_code, Some(ErrorCode::SettingsNewSpecNotReady));
+    assert_eq!(hub.reload(space.id).await.settings, settings);
+    assert_eq!(only_ready(&hub, &space), second);
+    assert!(!hub.stops().contains(&second));
+    assert_in_step(&hub, &space).await;
+    hub.assert_serving(space.id, &version).await;
+
+    // Settings of a space that was never deployed are stored as they are.
+    let empty = hub.space("empty").await;
+    let outcome = hub
+        .deployer
+        .change_settings(empty.id, hub.user, settings.clone(), None, false)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SettingsOutcome::Applied(_)));
+    assert_eq!(hub.reload(empty.id).await.settings, settings);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_restores_the_versions_settings_unless_they_are_kept() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let one = project(
+        "sales",
+        "[capacity]\nmax_instances = 2\n\n[launch]\nenv = { GREETING = \"one\" }\n",
+    );
+    let two = project(
+        "sales",
+        "[capacity]\nmax_instances = 4\n\n[launch]\nenv = { GREETING = \"two\" }\n",
+    );
+    hub.deploy(space.id, &fastapi_files(&one, MAIN_PY)).await;
+    let v1 = hub.active_version(space.id).await;
+    hub.deploy(space.id, &fastapi_files(&two, "# two\n")).await;
+    let v2 = hub.active_version(space.id).await;
+    assert_eq!((v1.number, v2.number), (1, 2));
+    hub.until("one ready instance", || async {
+        hub.instances(space.id, InstanceState::Ready).len() == 1
+    })
+    .await;
+    let on_two = only_ready(&hub, &space);
+    assert_eq!(hub.spec_of(&on_two).env["GREETING"], "two");
+
+    // Back to version 1, with the settings it was activated with.
+    let change = hub
+        .deployer
+        .activate_version(space.id, hub.user, 1, false)
+        .await
+        .unwrap();
+    assert_eq!(change.kind, ChangeKind::Rollback);
+    hub.succeeded(&change).await;
+    let stored = hub.reload(space.id).await;
+    assert_eq!(stored.active_version_id, Some(v1.id));
+    assert_eq!(stored.settings, v1.settings);
+    assert_eq!(stored.settings.capacity.max_instances, Some(2));
+    let on_one = replaced(&hub, &space, &on_two).await;
+    let spec = hub.spec_of(&on_one);
+    assert_eq!(spec.env["GREETING"], "one");
+    assert_eq!(spec.env["OPENSEAT_VERSION"], "1");
+    assert_eq!(spec.bundle_path, hub.layout.bundle(space.id, v1.bundle_id));
+    hub.assert_serving(space.id, &v1).await;
+    assert_in_step(&hub, &space).await;
+    // No version was made or lost.
+    assert_eq!(hub.store.list_versions(space.id).await.unwrap().len(), 2);
+
+    // Forward to version 2, keeping the settings in effect now.
+    let change = hub
+        .deployer
+        .activate_version(space.id, hub.user, 2, true)
+        .await
+        .unwrap();
+    hub.succeeded(&change).await;
+    let stored = hub.reload(space.id).await;
+    assert_eq!(stored.active_version_id, Some(v2.id));
+    assert_eq!(stored.settings, v1.settings);
+    let back_on_two = replaced(&hub, &space, &on_one).await;
+    let spec = hub.spec_of(&back_on_two);
+    assert_eq!(spec.env["GREETING"], "one");
+    assert_eq!(spec.env["OPENSEAT_VERSION"], "2");
+    hub.assert_serving(space.id, &v2).await;
+
+    // A rollback whose instance does not start leaves version 2 active.
+    hub.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
+    let change = hub
+        .deployer
+        .activate_version(space.id, hub.user, 1, false)
+        .await
+        .unwrap();
+    let ended = hub.finish_change(&change).await;
+    assert_eq!(ended.state, ChangeState::Failed);
+    let stored = hub.reload(space.id).await;
+    assert_eq!(stored.active_version_id, Some(v2.id));
+    assert_eq!(stored.settings, v1.settings);
+    hub.assert_serving(space.id, &v2).await;
+    assert_in_step(&hub, &space).await;
+
+    let error = hub
+        .deployer
+        .activate_version(space.id, hub.user, 7, false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RequestNotFound);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_replaces_the_instances_with_fresh_ones_of_the_same_spec() {
+    let hub = Hub::new().await;
+    let (space, version) = deployed(&hub, "").await;
+    let first = only_ready(&hub, &space);
+    let change = hub.deployer.restart(space.id, hub.user).await.unwrap();
+    assert_eq!(change.kind, ChangeKind::Restart);
+    hub.succeeded(&change).await;
+    let second = replaced(&hub, &space, &first).await;
+    assert_eq!(hub.spec_of(&second).metadata.spec_hash, {
+        let wanted = hub.deployer.wanted_spec(space.id).await.unwrap().unwrap();
+        wanted.spec_hash
+    });
+    hub.assert_serving(space.id, &version).await;
+    assert_eq!(
+        hub.events.kinds("change."),
+        vec!["change.started", "change.succeeded"]
+    );
+    // The change is found again by its id, with nothing to report.
+    let again = hub.deployer.wait_change(change.id).await.unwrap();
+    assert_eq!(again.state, ChangeState::Succeeded);
+    assert_eq!(hub.deployer.change_error(&again), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_waits_for_a_deployment_of_the_same_space() {
+    let hub = Hub::new().await;
+    let (space, _) = deployed(&hub, "").await;
+    // A deployment whose instance is slow holds the space.
+    hub.fake
+        .push_behaviour(Behaviour::ReadyAfterProbes(1_000_000));
+    let project = project("sales", "");
+    let begun = hub
+        .begin(space.id, &fastapi_files(&project, "# two\n"))
+        .await;
+    hub.until_state(begun.id, openseat_store::model::DeploymentState::Starting)
+        .await;
+    hub.until("the new instance to be started", || async {
+        hub.starts() == 2
+    })
+    .await;
+    let change = hub
+        .deployer
+        .set_secret(space.id, hub.user, "TOKEN", "t", false)
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        hub.breathe().await;
+    }
+    // It has not begun: the deployment is not disturbed.
+    assert_eq!(
+        hub.store.change(change.id).await.unwrap().unwrap().state,
+        ChangeState::Pending
+    );
+    assert_eq!(hub.starts(), 2);
+    hub.deployer.cancel_deployment(begun.id).await.unwrap();
+    hub.finish(begun.id).await;
+    hub.succeeded(&change).await;
+    assert!(hub.store.secret(space.id, "TOKEN").await.unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_cut_off_by_a_hub_stop_is_marked_failed_at_the_next_start() {
+    let hub = Hub::new().await;
+    let (space, version) = deployed(&hub, "").await;
+    hub.fake.push_behaviour(Behaviour::NeverReady);
+    let change = hub
+        .deployer
+        .set_secret(space.id, hub.user, "TOKEN", "t", false)
+        .await
+        .unwrap();
+    hub.until("the change to begin", || async {
+        hub.store.change(change.id).await.unwrap().unwrap().state == ChangeState::Applying
+    })
+    .await;
+
+    let next = Hub::on(hub.host.clone(), config());
+    let report = next.deployer.recover().await.unwrap();
+    assert_eq!(report.changes, 1);
+    let ended = next.store.change(change.id).await.unwrap().unwrap();
+    assert_eq!(ended.state, ChangeState::Failed);
+    assert_eq!(ended.error_code, Some(ErrorCode::DeployInterrupted));
+    // Only the code is left of a change another process ran.
+    assert_eq!(
+        next.deployer.change_error(&ended).unwrap().code,
+        ErrorCode::DeployInterrupted
+    );
+    // The secret was never stored, so the next Hub wants what ran before.
+    assert!(
+        next.store
+            .secret(space.id, "TOKEN")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        next.reload(space.id).await.active_version_id,
+        Some(version.id)
+    );
+}
