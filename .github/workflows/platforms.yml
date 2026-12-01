@@ -80,6 +80,10 @@ jobs:
     container:
       image: ${{ matrix.image }}
       options: --privileged --cgroupns=host --tmpfs /run:exec --tmpfs /tmp:exec
+    env:
+      # Set whole: an image without a PATH of its own loses its system
+      # directories when a step adds to the path.
+      PATH: /github/home/.cargo/bin:/github/home/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     steps:
       - name: Install what the build and the tests need
         run: ${{ matrix.setup }}
@@ -88,10 +92,8 @@ jobs:
         run: |
           curl -LsSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
           curl -LsSf https://astral.sh/uv/install.sh | sh
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Install Python 3.13
-        run: UV_PYTHON_INSTALL_DIR=/opt/openseat-python "$HOME/.local/bin/uv" python install 3.13
+        run: UV_PYTHON_INSTALL_DIR=/opt/openseat-python uv python install 3.13
       - name: Versions
         run: |
           cat /etc/os-release | head -2
