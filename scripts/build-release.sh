@@ -182,6 +182,7 @@ awk -v size="$installed_kib" '
 ' packaging/deb/control >"$pkg/DEBIAN/control"
 install -m 0755 packaging/deb/postinst "$pkg/DEBIAN/postinst"
 install -m 0755 packaging/deb/prerm "$pkg/DEBIAN/prerm"
+install -m 0755 packaging/deb/postrm "$pkg/DEBIAN/postrm"
 find "$pkg" -exec touch -h -d "@$epoch" {} +
 
 deb="$out/openseat-hub_${version}_${DEB_ARCH}.deb"

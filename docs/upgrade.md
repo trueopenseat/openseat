@@ -25,9 +25,14 @@ and token is invalid. Keep a backup's `keys/` as secret as the originals.
 ## Backup
 
 ```bash
-openseat-hub backup --config /etc/openseat/hub.toml /var/backups/openseat/2026-12-01
+sudo install -d -o openseat -g openseat -m 0700 /var/backups/openseat
 ```
 
+```bash
+sudo -u openseat openseat-hub backup --config /etc/openseat/hub.toml /var/backups/openseat/2026-12-01
+```
+
+Run it as the Hub's user, `openseat`, into a directory that user may write.
 The directory must be empty or absent. The command works while the Hub runs.
 It writes:
 

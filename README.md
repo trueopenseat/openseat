@@ -108,7 +108,10 @@ Isolation and the host:
     (systemd properties only) and awaits its author's confirmation; see
     `docs/research/experiments-systemd.md` there.
 *   The unit files of `openseat-helper` and of the Hub, with their
-    hardening directives, have not been started anywhere.
+    hardening directives, were started by the installation test
+    (`tests/e2e/install.sh`) in the namespaced systemd of a virtual machine,
+    with the package unpacked there. On a normally booted host with
+    `apt-get` it is the CI run's; see `docs/install.md`, "The tested path".
 *   Known limits of the sandbox: the Hub's user could swap a directory
     for a link between the helper's check and the mount; there is no size
     limit on data directories or logs; the helper sees accounts in

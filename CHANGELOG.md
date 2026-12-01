@@ -41,8 +41,15 @@ See the status and the known limitations in the [README](./README.md).
 - The `systemd` execution backend and the root helper `openseat-helper`,
   with unit files and package metadata in `packaging/`. Its protections
   are established by a probe on each host and kept as host tests
-  (`scripts/host-tests.sh`), which run against a real systemd. The packaged
-  unit files have not been started.
+  (`scripts/host-tests.sh`), which run against a real systemd.
+- The installation test `tests/e2e/install.sh` (target T-1): the steps of
+  `docs/install.md` as a script, from `apt-get install` to
+  `apt-get remove`. Rehearsed in a systemd in private namespaces with the
+  package unpacked there; not yet run with `apt-get` on a normally booted
+  host. It found three packaging faults, now corrected: the directory of the
+  helper's socket was `root:root`, so the Hub could not reach the helper;
+  removal left the network units of instances and the accounts of unit
+  users; `init-admin` from a shell made a database readable by others.
 - A network namespace for every unit of the `systemd` backend. An instance
   with `network = "allow"` reaches the outside through `pasta` (package
   `passt`, a new dependency), outbound only; a build has no network and
@@ -76,6 +83,6 @@ See the status and the known limitations in the [README](./README.md).
 - R Shiny and Plumber. Their definitions are in the source tree and are not
   loaded.
 - HTTP/2.
-- A published or signed release. The package has not been installed on a
-  host.
+- A published or signed release. The package has not been installed with
+  `apt-get` on a normally booted host.
 - The client for macOS, Windows and aarch64.

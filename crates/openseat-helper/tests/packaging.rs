@@ -40,6 +40,33 @@ fn the_helpers_socket_is_where_the_hub_looks_and_only_the_hubs_user_can_open_it(
     assert_eq!(values(&socket, "ListenStream"), [HELPER_SOCKET]);
     assert_eq!(values(&socket, "SocketUser"), ["openseat"]);
     assert_eq!(values(&socket, "SocketMode"), ["0600"]);
+    // The socket's directory comes from tmpfiles, for root and the group
+    // `openseat`. Left to the socket unit it is root:root, and the Hub's
+    // user cannot enter it: found by tests/e2e/install.sh.
+    let directory = std::path::Path::new(HELPER_SOCKET)
+        .parent()
+        .and_then(|p| p.to_str())
+        .expect("the socket has a directory");
+    let tmpfiles = packaged("openseat.tmpfiles");
+    let line: Vec<&str> = tmpfiles
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .find(|parts| parts.get(1) == Some(&directory))
+        .unwrap_or_else(|| panic!("{directory} is not in openseat.tmpfiles"));
+    assert_eq!(line[2..5], ["0750", "root", "openseat"]);
+}
+
+#[test]
+fn removing_the_package_stops_every_kind_of_unit_the_helper_starts() {
+    // Instances, builds, probes, and the network units of instances,
+    // which nothing else stops once the helper is gone.
+    let prerm = packaged("deb/prerm");
+    for kind in ["i", "b", "p", "n"] {
+        assert!(
+            prerm.contains(&format!("'openseat-{kind}-*.service'")),
+            "prerm does not stop openseat-{kind}-* units"
+        );
+    }
 }
 
 #[test]
@@ -184,8 +211,8 @@ fn the_notes_say_what_was_run_where_and_what_was_not_verified() {
     for needed in [
         "What a host provides is established on that host, by test",
         "NOT FIT FOR\nUNTRUSTED CODE ON THIS HOST",
-        "have not been installed, and none of them has\n    been started",
-        "its own hardening directives have never been in\n    effect",
+        "The package installed with `apt-get` on a normally booted host",
+        "rehearsed in the namespaced systemd only",
         "on a normally booted\n    host",
         "AppArmor",
         "IPv6",

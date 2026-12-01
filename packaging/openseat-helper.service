@@ -5,8 +5,10 @@
 #
 # The sandbox this helper builds is tested by the host tests
 # (scripts/host-tests.sh) against systemd 255 of Ubuntu 24.04, with the
-# helper started as a plain root unit. THIS UNIT FILE, with its hardening,
-# has not been started anywhere. See packaging/README.md.
+# helper started as a plain root unit. This unit file, with its hardening,
+# was started by tests/e2e/install.sh, so far only in a rehearsal: the
+# package unpacked into a systemd in private namespaces, not installed by
+# apt on a normally booted host. See packaging/README.md.
 #
 # It needs `pasta` (package passt) for instances with network access: the
 # helper starts one small unit per such instance, openseat-n-<id>.service,

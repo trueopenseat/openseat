@@ -1,0 +1,21 @@
+#!/bin/sh
+# After removal: systemd forgets the unit files that are gone. Nothing
+# else is removed, on purge neither: the data in /var/lib/openseat, the
+# keys and the configuration in /etc/openseat, and the user `openseat`
+# stay, because they cannot be made again. Remove them by hand.
+set -e
+
+case "$1" in
+remove | purge)
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+    fi
+    ;;
+upgrade | failed-upgrade | abort-install | abort-upgrade | disappear) ;;
+*)
+    echo "postrm called with unknown argument '$1'" >&2
+    exit 1
+    ;;
+esac
+
+exit 0

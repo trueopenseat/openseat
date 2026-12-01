@@ -3,7 +3,8 @@
 # and the helper's socket. The Hub is not started: the operator edits
 # /etc/openseat/hub.toml and runs `openseat-hub check` first.
 #
-# NOT RUN ANYWHERE YET. See packaging/README.md.
+# Run by tests/e2e/install.sh, so far only in a rehearsal in a systemd in
+# private namespaces, not by dpkg. See packaging/README.md.
 set -e
 
 case "$1" in

@@ -19,17 +19,18 @@ development on a machine where every publisher is trusted.
     resource limits were shown on a normally booted host in CI. The
     network namespaces every unit now has (through `pasta`, package
     `passt`) were shown on systemd in private namespaces of a virtual
-    machine only, so far. Not verified anywhere: the packaged unit files,
-    AppArmor profiles for instances, IPv6, other distributions, a second
+    machine only, so far. The packaged unit files were started in such
+    namespaces too, not yet on a normally booted host. Not verified
+    anywhere: AppArmor profiles for instances, IPv6, other distributions, a second
     person's reading of the helper and the build proxy, a 24-hour run.
 *   **R Shiny and Plumber were run with Ubuntu 24.04's R packages only.**
     See [content-types.md](./content-types.md#r-types) for the versions.
     R content needs R on the host and `repositories.r` set; see
     [R content](#r-content).
 *   **No release has been published.** `scripts/build-release.sh` builds a
-    `.deb` for Ubuntu 24.04 and an archive of the client. The package was
-    unpacked into a scratch directory and its files and modes checked. It
-    has not been installed on a host, and its units have not been started.
+    `.deb` for Ubuntu 24.04 and an archive of the client. The installation
+    is a script, `tests/e2e/install.sh`; see
+    [The tested path](#the-tested-path) for where it has run and where not.
     You build from source.
 *   `content.mode = "same-origin"` serves spaces under `/s/<space>/` on the
     Hub's own host. It is for a development machine only: every space then
@@ -386,65 +387,239 @@ Without any second name, a development machine can use
 
 ## Installing on a server
 
-This is not possible today in the way the specification describes it.
+The supported platform is Ubuntu 24.04 on x86_64, normally booted, with
+systemd 255. These are the steps of `tests/e2e/install.sh`, which is the
+test of this section: read it beside the guide as a worked example. Where
+it has run so far is said in [The tested path](#the-tested-path).
 
-The specification's installation is: install a package on Ubuntu 24.04,
-edit `/etc/openseat/hub.toml`, run `openseat-hub check`, and start
-`openseat-hub.service` and `openseat-helper.socket`. The parts exist as
-source:
+Do not put publishers' code on a host where `openseat-hub check` does not
+report all six protections as present, and read what it lists as not
+verified anywhere.
 
-*   `packaging/` holds the systemd units, the `sysusers` and `tmpfiles`
-    entries, the example configuration, and the package control files.
-*   `openseat-helper` is the root helper that starts instance units.
+### 1. Install the package
 
-`scripts/build-release.sh` builds the package from them, with a pinned uv
-binary. The package has been unpacked into a scratch root, where the user,
-the directories and the configuration file came out with the owners and modes
-of the specification. It has not been installed on a host: its
-post-installation script and its units have not been run.
-`packaging/README.md` lists what was tried and what was not.
+No release is published. Build the package first, see
+[Building the release artefacts](#building-the-release-artefacts). Then, in
+the directory that holds it:
 
-The host experiments have been done, not with the installed units: on a
-normally booted Ubuntu 24.04 in CI (resource limits included), and, with
-the network namespaces added since, on systemd 255 in the namespaces of a
-virtual machine. `openseat-hub check` asks the helper to attempt each
-forbidden action in probe units and lists what this host really provides;
-a deployment that requires a protection the probe did not see hold is
-refused with `isolation.protection_missing`.
+```bash
+sudo apt-get update
+```
 
-The helper needs two packages on the host besides systemd 255:
+```bash
+sudo apt-get install -y ./openseat-hub_0.1.0_amd64.deb
+```
 
-*   `libnss-systemd`, for the accounts of unit users;
-*   `passt`, for `/usr/bin/pasta`: every instance with
+Use `apt-get`, not `dpkg -i`: the package depends on `passt` and
+`libnss-systemd`, and `apt-get` installs them.
+
+*   `libnss-systemd` gives the accounts of unit users.
+*   `passt` holds `/usr/bin/pasta`. Every instance with
     `network = "allow"` gets a network namespace of its own, which one
     `pasta` process connects to the outside (about 28 MiB of memory for
-    each such instance). Without it such an instance does not start, the
-    helper names the package, and `check` reports `network_policy` and
-    `peer_isolation` as not established. The host needs a default IPv4
-    route; instances have no IPv6.
+    each such instance). The host needs a default IPv4 route; instances
+    have no IPv6.
 
-Do not put publishers' code behind the `systemd` backend on a host where
-`openseat-hub check` does not report all six protections as present, and
-read what it lists as not verified anywhere. Do not use the `process`
-backend with anyone you do not fully trust.
+The package installs `openseat-hub` and the client `openseat` in
+`/usr/bin`, the helper and a pinned uv in `/usr/lib/openseat`, and three
+units. It creates the system user `openseat` and these paths:
 
-What can be said today for an evaluation that several people reach:
+| Path | Owner; mode |
+| --- | --- |
+| `/etc/openseat/hub.toml` | `root:openseat`; 0640. A copy of `/usr/share/openseat/hub.toml.example`; an existing file is kept. |
+| `/etc/openseat/keys/` | `openseat`; 0700 |
+| `/var/lib/openseat/` and its directories | `openseat`; 0700 |
+| `/run/openseat/` | `openseat`; 0711 |
+| `/run/openseat-helper/` | `root:openseat`; 0750. Holds the helper's socket, `openseat`; 0600. |
 
-*   Run the Hub as an ordinary user that owns nothing else of value.
-*   The Hub can terminate TLS itself: set `server.tls_cert` and
-    `server.tls_key`, and `content.tls_cert` and `content.tls_key` for a
-    wildcard certificate of the content domain. This path has unit tests but
-    was not run for this guide.
-*   Or leave the certificates out and put a reverse proxy that terminates TLS
-    in front. List the proxy's address in `server.trusted_proxies` so that
-    its forwarded headers are believed. Leave `allow_insecure_cookies` at
-    `false`; the Hub then assumes `https` on the default port in every
-    address it prints.
-*   The DNS needs one record for `server.hub_host` and a wildcard record for
-    `*.<content.domain>`.
+It enables `openseat-helper.socket` and `openseat-hub.service` and starts
+the socket. It does not start the Hub: the configuration comes first.
 
-`openseat-hub detect-interpreters` prints the Python and R installations it
-finds, as `[[interpreters.*]]` entries to paste into the configuration.
+### 2. Write the configuration
+
+Edit `/etc/openseat/hub.toml` as root. Every key is there with its
+default. Set at least:
+
+*   `server.hub_host` and `content.domain`, the two names. The DNS needs
+    one record for the first and a wildcard record for `*.<content.domain>`.
+*   The certificates, or none. The Hub can terminate TLS itself: set
+    `server.tls_cert` and `server.tls_key`, and `content.tls_cert` and
+    `content.tls_key` for a wildcard certificate of the content domain.
+    This path has unit tests but was not run for this guide. Or leave the
+    certificates out, set `server.listen` to a local address, and put a
+    reverse proxy that terminates TLS in front. List the proxy's address in
+    `server.trusted_proxies` so that its forwarded headers are believed.
+    Leave `allow_insecure_cookies` at `false`; the Hub then assumes `https`
+    on the default port in every address it prints.
+*   The interpreters. This prints the Python and R installations of the
+    host as `[[interpreters.*]]` entries to paste:
+
+    ```bash
+    openseat-hub detect-interpreters
+    ```
+
+    List only interpreters under `/usr`: that is what an instance's unit
+    can see.
+
+Leave `[isolation]`, `[tools]` and `[repositories]` as they are: all six
+protections required, the package's own uv, builds that reach `pypi.org`.
+With no `[[backends]]` entry the Hub uses the `systemd` backend.
+
+The test changes six lines of the example: `hub_host`, `listen`
+(`127.0.0.1:8080`), `allow_insecure_cookies` (`true`, because it uses plain
+HTTP without a proxy; not for a server), `domain`, and the `version` and
+`path` of the Python interpreter.
+
+At a site whose network inspects TLS, builds need the site's certificate.
+Give it to the helper, which passes it to every build:
+
+```bash
+sudo systemctl edit openseat-helper.service
+```
+
+```ini
+[Service]
+Environment=SSL_CERT_FILE=/etc/ssl/site-ca.crt UV_SYSTEM_CERTS=true
+```
+
+### 3. Check the host
+
+Run the Hub's own commands as the user `openseat`. The helper answers
+nobody else, and what the commands write must belong to that user.
+
+```bash
+sudo -u openseat openseat-hub check
+```
+
+It lists the interpreters and uv as found, then has the helper attempt
+every forbidden action in probe units and reports each of the six
+protections. On a host fit for use every line says `instances present`
+and `builds present`, nothing says `MISSING` or `PARTIAL`, and the last
+line is `result: ready`. Otherwise it names what is missing and what
+provides it, and exits 1. A deployment that requires a protection the probe
+did not see hold is refused with `isolation.protection_missing`.
+
+Run as root, `check` reports `NOT PROBED`: the helper refuses every caller
+but `openseat`.
+
+### 4. Create the administrator
+
+While the Hub is stopped, because one process holds the database at a time:
+
+```bash
+sudo -u openseat openseat-hub init-admin
+```
+
+It prints a one-time password on standard output, shown only once and valid
+for 24 hours.
+
+### 5. Start the services
+
+```bash
+sudo systemctl enable --now openseat-helper.socket openseat-hub.service
+```
+
+The helper starts when the Hub first asks it for something. Look at both
+with:
+
+```bash
+systemctl status openseat-hub.service openseat-helper.service
+```
+
+```bash
+sudo journalctl -u openseat-hub.service -u openseat-helper.service
+```
+
+The Hub answers on `server.listen`; `GET /api/v1/meta` needs no sign-in.
+
+### 6. Sign in and deploy
+
+On any machine with the client, as an ordinary user:
+
+```bash
+openseat login --server https://hub.example.com --username admin
+```
+
+Give the one-time password, then a new one. From here the steps are those of
+the quick start, from [8. Write a small application](#8-write-a-small-application)
+on. Each instance is a unit `openseat-i-<instance id>.service` of an
+unprivileged user from `isolation.uid_range`, and keeps serving while
+`openseat-hub.service` restarts.
+
+### 7. Back up
+
+```bash
+sudo install -d -o openseat -g openseat -m 0700 /var/backups/openseat
+```
+
+```bash
+sudo -u openseat openseat-hub backup /var/backups/openseat/2026-12-01
+```
+
+This works while the Hub runs. See [upgrade.md](./upgrade.md) for what is
+in it and how to restore.
+
+### Removing the package
+
+```bash
+sudo apt-get remove -y openseat-hub
+```
+
+This stops and disables the Hub and the helper, and stops every instance,
+build and network unit: nothing is left to supervise them. It keeps
+`/var/lib/openseat`, `/etc/openseat` with the keys and the configuration,
+and the user `openseat`, because they cannot be made again. Remove them by
+hand when they are no longer needed. `apt-get purge` keeps them too.
+
+### The tested path
+
+`tests/e2e/install.sh` does all of the above on a machine that may be
+thrown away, and fails at the first step that does not work:
+
+```bash
+scripts/build-release.sh
+```
+
+```bash
+tests/e2e/install.sh
+```
+
+Run it as an ordinary user who may use `sudo` without a password. It
+installs the package with `apt-get` and checks the files, owners and modes,
+the user, and that `systemd-analyze verify` accepts the units. It writes the
+configuration, requires `check` to report every protection present, creates
+the administrator and starts the services. Then, without `sudo`, it signs in
+with the packaged client, deploys the FastAPI fixture, fetches its answer
+through the Hub with a token and compares it, and checks `openseat status`,
+`openseat logs`, and that the instance is a unit of an unprivileged user in
+a network namespace of its own. It restarts the Hub and requires the same
+instance to answer, takes a backup, deletes one space, removes the package
+while a second space still runs, and requires that nothing of the Hub is
+left running. It prints the time of each step; the specification asks for
+an installation in under 30 minutes (target T-1).
+
+Where it has run (2026-12-01):
+
+*   **In a systemd 255 in private namespaces of a virtual machine**, with
+    two differences from the script as it is. The package was unpacked and
+    its maintainer scripts were run by hand in dpkg's order, in place of
+    `apt-get`, so its `Depends` were not exercised; `passt` and
+    `libnss-systemd` were already there. And `resource_limits` was taken out
+    of `isolation.require`, because that machine's control groups have no
+    memory, pids or cpu controller. Everything else ran as written: the
+    packaged units with their hardening, the helper started through its
+    socket, a build through the build proxy, the instance in its network
+    namespace, the restart, the backup, the removal. It took 35 seconds.
+*   **Not yet on a normally booted host with `apt-get`.** That is the run
+    in CI, on a hosted Ubuntu 24.04 machine. Until it has passed there, the
+    real `apt-get install`, the package's dependencies, and `check` with all
+    six protections on the packaged installation are not shown.
+
+Writing the test found and corrected: the directory of the helper's socket
+was made `root:root`, so the Hub could not reach the helper; removing the
+package left the network units of instances (`pasta`) and the accounts of
+unit users behind; and a database created by `init-admin` from a shell was
+readable by others inside the Hub's private directory.
 
 ### Building the release artefacts
 

@@ -158,3 +158,28 @@ jobs:
         run: cargo run --locked -p openseat-cli -- --version
       - name: Unit tests
         run: cargo test --locked -p openseat-cli --bins
+
+  # The installation, as an operator does it: build the package, install it
+  # with apt on this fresh machine, start the packaged services, deploy
+  # through them, restart, back up and remove. tests/e2e/install.sh is the
+  # worked example the installation guide points to.
+  package:
+    runs-on: ubuntu-24.04
+    env:
+      # The release build keeps its own settings.
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Build the package
+        run: scripts/build-release.sh
+      - name: Install, deploy, remove
+        run: tests/e2e/install.sh

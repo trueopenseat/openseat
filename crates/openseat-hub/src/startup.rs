@@ -78,10 +78,33 @@ pub fn ensure_layout(layout: &Layout) -> Result<(), String> {
             )),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::write(&file, format!("{LAYOUT_VERSION}\n"))
-                .map_err(|e| format!("cannot write {}: {e}", file.display()))
+            // A new data directory. The database is made here, empty, so
+            // that it is the Hub's alone whatever umask the operator's
+            // shell has: SQLite would create it readable by others, and
+            // gives its side files the mode of the database.
+            private_file(&layout.database(), b"")?;
+            private_file(&file, format!("{LAYOUT_VERSION}\n").as_bytes())
         }
         Err(e) => Err(format!("cannot read {}: {e}", file.display())),
+    }
+}
+
+/// Creates a file with mode 0600 where none exists, and writes `content`
+/// to it. An existing file is left as it is.
+fn private_file(path: &Path, content: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let made = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path);
+    match made {
+        Ok(mut file) => file
+            .write_all(content)
+            .map_err(|e| format!("cannot write {}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(format!("cannot create {}: {e}", path.display())),
     }
 }
 
@@ -505,6 +528,22 @@ mod tests {
             "1\n"
         );
         ensure_layout(&layout).unwrap();
+    }
+
+    #[test]
+    fn the_database_and_the_layout_version_are_created_for_the_hubs_user_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        ensure_layout(&layout).unwrap();
+        for file in [layout.database(), layout.layout_version_file()] {
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", file.display());
+        }
+        // A database that exists is not emptied by a second start.
+        std::fs::write(layout.database(), b"kept").unwrap();
+        ensure_layout(&layout).unwrap();
+        assert_eq!(std::fs::read(layout.database()).unwrap(), b"kept");
     }
 
     #[test]

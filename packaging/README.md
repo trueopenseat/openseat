@@ -36,13 +36,20 @@ start and in `admin status`. Where all six hold, it says no such thing.
     `passt`. Until that job has passed, the statement "all six
     protections on a normal Ubuntu 24.04" rests on the two runs above
     together, not on one run.
-*   **The unit files here have not been installed, and none of them has
-    been started.** The helper ran as a plain root process started with
-    `systemd-run`, so **its own hardening directives have never been in
-    effect**; one of them may stop it from working (it must write
-    `/run/userdb`, `/run/openseat-netns` and the data directory, talk to
-    systemd over the system bus, and open TCP sockets on the loopback
-    address for its probe).
+*   **The package installed with `apt-get` on a normally booted host.**
+    `tests/e2e/install.sh` does that: install, `check` with all six
+    protections, start the units, deploy, restart, back up, remove. It was
+    rehearsed in the namespaced systemd only (2026-12-01), with the package
+    unpacked there and its `postinst`, `prerm` and `postrm` run by hand in
+    dpkg's order, and without `resource_limits`. There the three units
+    started **with their hardening directives in effect**, the helper
+    through its socket: the probe gave the same 34 of 39 as with the plain
+    helper, a build and an instance with network access ran, and the
+    instance outlived a restart of the Hub. The run on a normal host is
+    CI's. The rehearsal found: the socket's directory must come from
+    tmpfiles (`root:openseat`; the socket unit makes it `root:root`), and
+    `prerm` must stop the `openseat-n-*` and `openseat-p-*` units and
+    remove the accounts in `/run/userdb`.
 *   Hosts with AppArmor profiles for instances. (Ubuntu 24.04 ships a
     profile for `passt` but none that applies to `/usr/bin/pasta`; that
     was read from the package, not tested with AppArmor active.)
@@ -50,7 +57,6 @@ start and in `admin status`. Where all six hold, it says no such thing.
 *   Other distributions.
 *   A reading of the helper and the build proxy by a second person.
 *   A 24-hour run.
-*   Installing the package; the `ExecStart` of `openseat-hub.service`.
 
 The record of the experiments, with the exact properties and what was
 observed, is `docs/research/experiments-systemd.md` in the specification
@@ -195,9 +201,9 @@ Checked on the files here without starting anything:
 | `openseat-helper.socket` | `/usr/lib/systemd/system/` | `/run/openseat-helper/helper.sock`, owner `openseat`, mode 0600. |
 | `openseat-helper.service` | `/usr/lib/systemd/system/` | Root; no network but TCP on the loopback address, for the probe. The binary is `/usr/lib/openseat/openseat-helper` and must stay under `/usr`: it is also the first program of every instance unit and of every probe unit, and the relay of every build unit. May write the data directory, `/run/openseat`, `/run/userdb` and `/run/openseat-netns`. |
 | `openseat.sysusers` | `/usr/lib/sysusers.d/openseat.conf` | The user `openseat`. |
-| `openseat.tmpfiles` | `/usr/lib/tmpfiles.d/openseat.conf` | Directories and modes of stage 1, section 1, and `/run/userdb`, `/run/openseat/b`, `/run/openseat-netns`. |
+| `openseat.tmpfiles` | `/usr/lib/tmpfiles.d/openseat.conf` | Directories and modes of stage 1, section 1, and `/run/openseat-helper` (`root:openseat`, 0750), `/run/userdb`, `/run/openseat/b`, `/run/openseat-netns`. |
 | `hub.toml.example` | `/usr/share/openseat/` | Copied to `/etc/openseat/hub.toml` (`root:openseat`, 0640) at first installation. Not under `/usr/share/doc`, which an installation may leave out (container images do). |
-| `deb/control`, `deb/postinst`, `deb/prerm` | package metadata | See above. |
+| `deb/control`, `deb/postinst`, `deb/prerm`, `deb/postrm` | package metadata | `postinst` enables both units and starts the socket, not the Hub. `prerm` stops the Hub, the helper and every unit they started. `postrm` reloads systemd. Data, keys, configuration and the user are kept, on purge too. |
 
 `hub.toml.example` is a copy. The source of truth is
 `crates/openseat-types/hub.example.toml`, which that crate's tests parse. A

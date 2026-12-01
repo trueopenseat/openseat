@@ -3,7 +3,8 @@
 # their own; on removal they are stopped too, on upgrade they keep
 # running. Data in /var/lib/openseat and keys in /etc/openseat are kept.
 #
-# NOT RUN ANYWHERE YET. See packaging/README.md.
+# Run by tests/e2e/install.sh, so far only in a rehearsal in a systemd in
+# private namespaces, not by dpkg. See packaging/README.md.
 set -e
 
 case "$1" in
@@ -11,9 +12,19 @@ remove | deconfigure)
     if [ -d /run/systemd/system ]; then
         systemctl disable --now openseat-hub.service openseat-helper.socket || true
         systemctl stop openseat-helper.service || true
-        # Nothing is left to supervise them.
-        systemctl stop 'openseat-i-*.service' 'openseat-b-*.service' || true
-        systemctl reset-failed 'openseat-i-*.service' 'openseat-b-*.service' || true
+        # Nothing is left to supervise them: instances, builds and probes.
+        systemctl stop 'openseat-i-*.service' 'openseat-b-*.service' 'openseat-p-*.service' || true
+        # Then the units that hold the network namespaces of instances, one
+        # `pasta` process each. Stopping an instance does not stop its
+        # network unit; that is the helper's work, and the helper is gone.
+        systemctl stop 'openseat-n-*.service' || true
+        systemctl reset-failed 'openseat-*' 2>/dev/null || true
+        # The accounts of unit users, which the helper would have removed.
+        for record in /run/userdb/openseat-u*; do
+            [ -e "$record" ] || [ -L "$record" ] || continue
+            id="${record##*/openseat-u}"
+            rm -f "$record" "/run/userdb/$id"
+        done
     fi
     ;;
 upgrade | failed-upgrade) ;;

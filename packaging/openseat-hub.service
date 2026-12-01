@@ -2,7 +2,9 @@
 # the unprivileged user `openseat`. It never runs as root; what needs root
 # is done by openseat-helper.service on request.
 #
-# NOT INSTALLED OR STARTED ANYWHERE YET. See packaging/README.md.
+# Started from the installed package by tests/e2e/install.sh, so far only in
+# a rehearsal: unpacked into a systemd in private namespaces, not installed
+# by apt on a normally booted host. See packaging/README.md.
 
 [Unit]
 Description=True Open Seat Hub
@@ -16,8 +18,6 @@ Requires=openseat-helper.socket
 Type=exec
 User=openseat
 Group=openseat
-# ASSUMED: the command that serves. The Hub's binary was not written when
-# this file was; correct it if the command differs.
 ExecStart=/usr/bin/openseat-hub serve --config /etc/openseat/hub.toml
 Restart=on-failure
 RestartSec=2s

@@ -3,8 +3,13 @@
 # root and the group `openseat` only. The helper checks the caller's user
 # id again for every connection.
 #
-# THIS UNIT FILE HAS NOT BEEN INSTALLED OR STARTED ANYWHERE YET. The helper
-# itself was run with a socket it bound itself. See packaging/README.md.
+# The directory is made by tmpfiles (openseat.tmpfiles) as root:openseat
+# 0750 before this unit starts. Made by this unit it would be root:root,
+# and the Hub could not reach the socket.
+#
+# Started from the installed package by tests/e2e/install.sh, so far only in
+# a rehearsal: unpacked into a systemd in private namespaces, not installed
+# by apt on a normally booted host. See packaging/README.md.
 
 [Unit]
 Description=True Open Seat helper socket

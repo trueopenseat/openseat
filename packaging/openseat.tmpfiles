@@ -15,6 +15,11 @@ d     /var/lib/openseat/logs             0700 openseat openseat -
 d     /var/lib/openseat/logs/instances   0700 openseat openseat -
 d     /var/lib/openseat/logs/builds      0700 openseat openseat -
 d     /var/lib/openseat/logs/deployments 0700 openseat openseat -
+# The directory of the helper's socket. openseat-helper.socket would make it
+# itself, but as root:root (SocketUser= and SocketGroup= are for the socket,
+# not for its directory), and the Hub's user could not enter it. Made here
+# first, it is kept as it is: entered by root and the group `openseat` only.
+d     /run/openseat-helper               0750 root     openseat -
 # Runtime directories of instances. Entered by instance users on the way
 # to their own directory, read by nobody but the Hub.
 d     /run/openseat                      0711 openseat openseat -
