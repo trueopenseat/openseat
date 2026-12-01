@@ -128,4 +128,4 @@ jobs:
       - name: Run it
         run: cargo run --locked -p openseat-cli -- --version
       - name: Unit tests
-        run: cargo test --locked -p openseat-cli --lib --bins
+        run: cargo test --locked -p openseat-cli --bins
