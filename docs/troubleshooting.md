@@ -450,6 +450,21 @@ missing protection and what provides it. With the `systemd` backend this
 also appears when the helper cannot be reached. See the status of that
 backend in [install.md](./install.md#read-this-first).
 
+What `check` most often names on the `systemd` backend:
+
+*   `network_policy` and `peer_isolation`, with "`/usr/bin/pasta` is not
+    installed": install the package `passt` (`apt install passt`) and run
+    `check` again. Nothing needs a restart.
+*   `resource_limits`, with `memory`, `pids` or `cpu` "succeeded": the
+    host's control groups lack that controller, as in a container or under
+    cgroup v1. The limits cannot be enforced there. Use a normally booted
+    host, or take `resource_limits` out of `isolation.require` on a machine
+    where every publisher is trusted.
+*   A check that "could not be judged" because the helper could not open a
+    TCP listener on the loopback address: the helper's unit must allow
+    `AF_INET` and `IPAddressAllow=localhost`, as the packaged
+    `openseat-helper.service` does.
+
 A Hub that uses the testing-only `process` backend gives this code, with
 status 503, when a space is made `public`. That backend does not isolate
 content, so the Hub does not show its spaces to the world. Use `private` or
@@ -488,6 +503,19 @@ of `hub.toml` or the file that is wrong and says what to change. Run
     stopped.
 *   A message about `layout_version`: the data directory was written by a
     newer release. See [upgrade.md](./upgrade.md).
+
+### An instance with network access does not start, or reaches nothing
+
+This is about `network = "allow"` on the `systemd` backend. Each such
+instance has a unit of its own for its network, `openseat-n-i-<instance>.service`, which runs `pasta`.
+`journalctl -u 'openseat-n-i-*'` shows why one did not start. `pasta`
+needs a default IPv4 route on the host and `/dev/net/tun`. An instance
+resolves names through `169.254.1.1`, which `pasta` forwards to the first
+`nameserver` of the host's `/etc/resolv.conf`; if the host itself cannot
+resolve a name, neither can an instance. An instance cannot reach the
+host's own addresses, link-local addresses or anything over IPv6; that is
+intended. If `pasta` ends, systemd stops the instance, and the Hub starts
+a new one.
 
 ### The client cannot reach the server
 

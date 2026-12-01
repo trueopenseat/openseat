@@ -39,8 +39,17 @@ See the status and the known limitations in the [README](./README.md).
 - The `process` execution backend, for testing only. It does not isolate
   content.
 - The `systemd` execution backend and the root helper `openseat-helper`,
-  with unit files and package metadata in `packaging/`. Written and tested
-  against stand-ins. Never run under systemd.
+  with unit files and package metadata in `packaging/`. Its protections
+  are established by a probe on each host and kept as host tests
+  (`scripts/host-tests.sh`), which run against a real systemd. The packaged
+  unit files have not been started.
+- A network namespace for every unit of the `systemd` backend. An instance
+  with `network = "allow"` reaches the outside through `pasta` (package
+  `passt`, a new dependency), outbound only; a build has no network and
+  reaches the Hub's build proxy through a relay to a Unix socket. A port a
+  unit binds and its abstract Unix sockets are reachable by nothing
+  outside it. The warning about the backend now follows the probe's result
+  on the host at hand.
 - The documentation in `docs/`, and a test that fails when an error code
   has no entry in `docs/troubleshooting.md`.
 - `content.mode = "same-origin"`, the development mode: every space under

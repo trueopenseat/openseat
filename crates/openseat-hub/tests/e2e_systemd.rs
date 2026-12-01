@@ -199,83 +199,131 @@ fn a_fastapi_space_is_deployed_and_served_from_a_unit_of_the_systemd_backend() {
             "{report}"
         );
     }
-    // The gaps of experiment E4 are named, not hidden.
-    let network = line_of(report, "network_policy");
-    assert!(network.contains("PARTIAL"), "{network}");
-    assert!(report.contains("listen-tcp"), "{report}");
-    // So with all six required, the host is not ready and says why.
-    assert_eq!(check.code, 1, "{}", check.all());
-    assert!(report.contains("REQUIRED by isolation.require"), "{report}");
-    assert!(report.trim_end().ends_with("problem(s) to fix"), "{report}");
-
-    // --- with all six required, every deployment is refused ---
-    let otp = hub.operator(&["init-admin"]).ok().stdout.trim().to_owned();
-    hub.start();
-    assert!(
-        hub.log().contains("isolation.protection_missing"),
-        "the Hub says at start what it will refuse:\n{}",
-        hub.log()
-    );
-    hub.login("admin", "admin", &otp, Some(ADMIN_PASSWORD), true)
-        .ok();
-    let made = hub
-        .cli(
-            "admin",
-            None,
-            &[
-                "--json",
-                "admin",
-                "users",
-                "create",
-                "alice",
-                "--role",
-                "publisher",
-            ],
-            None,
-        )
-        .ok();
-    let user: serde_json::Value = serde_json::from_str(&made.stdout).unwrap();
-    let alice_otp = user["one_time_password"].as_str().expect("shown once");
-    hub.login("alice", "alice", alice_otp, Some(ALICE_PASSWORD), false)
-        .ok();
-    let alice = hub.token("alice");
-    let dir = project(&hub, "fastapi", SPACE);
-    hub.cli("alice", Some(&dir), &["init"], None).ok();
-    let refused = hub.cli("alice", Some(&dir), &["deploy"], None);
-    assert_ne!(refused.code, 0, "{}", refused.all());
-    assert!(
-        refused.all().contains("isolation.protection_missing"),
-        "{}",
-        refused.all()
-    );
-    assert!(
-        refused.all().contains("network_policy"),
-        "{}",
-        refused.all()
-    );
-    assert!(
-        systemctl(&["list-units", "--no-legend", "openseat-i-*"])
-            .trim()
-            .is_empty(),
-        "a refused deployment started a unit"
-    );
-    hub.stop();
-
-    // --- an operator who requires only what this host provides ---
-    let mut require = vec!["fs_isolation", "distinct_identity", "survives_hub_restart"];
-    if limits_possible {
-        require.push("resource_limits");
+    // Network policy and peer isolation are established by test: every
+    // unit has a network namespace of its own (pasta for `network =
+    // allow`, an empty one for `deny` and for builds).
+    for protection in ["network_policy", "peer_isolation"] {
+        let line = line_of(report, protection);
+        assert!(line.contains("instances present (tested)"), "{line}");
+        assert!(line.contains("builds present (tested)"), "{line}");
     }
-    let port = hub.port;
-    std::fs::write(hub.config_path(), hub_config(&host, port, Some(&require))).unwrap();
-    let check = hub.operator(&["check"]);
-    assert_eq!(check.code, 0, "{}", check.all());
-    assert!(
-        check.stdout.trim_end().ends_with("result: ready"),
-        "{}",
-        check.stdout
-    );
-    hub.start();
+    assert!(!report.contains("PARTIAL"), "{report}");
+
+    let otp = hub.operator(&["init-admin"]).ok().stdout.trim().to_owned();
+    let dir;
+    let alice;
+    let users = |hub: &mut Hub| -> (String, PathBuf) {
+        hub.login("admin", "admin", &otp, Some(ADMIN_PASSWORD), true)
+            .ok();
+        let made = hub
+            .cli(
+                "admin",
+                None,
+                &[
+                    "--json",
+                    "admin",
+                    "users",
+                    "create",
+                    "alice",
+                    "--role",
+                    "publisher",
+                ],
+                None,
+            )
+            .ok();
+        let user: serde_json::Value = serde_json::from_str(&made.stdout).unwrap();
+        let alice_otp = user["one_time_password"].as_str().expect("shown once");
+        hub.login("alice", "alice", alice_otp, Some(ALICE_PASSWORD), false)
+            .ok();
+        let dir = project(hub, "fastapi", SPACE);
+        hub.cli("alice", Some(&dir), &["init"], None).ok();
+        (hub.token("alice"), dir)
+    };
+    if limits_possible {
+        // --- a normally booted host: the DEFAULT `isolation.require`, all
+        // six protections, and the host is ready. No "unfit" warning. ---
+        assert_eq!(check.code, 0, "{}", check.all());
+        assert!(
+            report.trim_end().ends_with("result: ready"),
+            "with the default `isolation.require` this host must be ready:\n{report}"
+        );
+        assert!(!report.contains("MISSING"), "{report}");
+        assert!(!report.contains("NOT FIT FOR UNTRUSTED CODE"), "{report}");
+        // What was verified nowhere is still said.
+        assert!(report.contains("Not verified anywhere"), "{report}");
+        hub.start();
+        assert!(
+            !hub.log().contains("isolation.protection_missing"),
+            "{}",
+            hub.log()
+        );
+        (alice, dir) = users(&mut hub);
+    } else {
+        // --- this machine cannot enforce limits: with all six required
+        // the host is not ready and says why, and nothing deploys ---
+        assert_eq!(check.code, 1, "{}", check.all());
+        assert!(report.contains("REQUIRED by isolation.require"), "{report}");
+        assert!(report.trim_end().ends_with("problem(s) to fix"), "{report}");
+        assert!(
+            report.contains("NOT FIT FOR UNTRUSTED CODE ON THIS HOST"),
+            "{report}"
+        );
+        hub.start();
+        assert!(
+            hub.log().contains("isolation.protection_missing"),
+            "the Hub says at start what it will refuse:\n{}",
+            hub.log()
+        );
+        (alice, dir) = users(&mut hub);
+        let refused = hub.cli("alice", Some(&dir), &["deploy"], None);
+        assert_ne!(refused.code, 0, "{}", refused.all());
+        assert!(
+            refused.all().contains("isolation.protection_missing"),
+            "{}",
+            refused.all()
+        );
+        assert!(
+            refused.all().contains("resource_limits"),
+            "{}",
+            refused.all()
+        );
+        // The only thing missing is the limits.
+        assert!(
+            !refused.all().contains("network_policy") && !refused.all().contains("peer_isolation"),
+            "{}",
+            refused.all()
+        );
+        assert!(
+            systemctl(&["list-units", "--no-legend", "openseat-i-*"])
+                .trim()
+                .is_empty(),
+            "a refused deployment started a unit"
+        );
+        hub.stop();
+
+        // --- an operator who requires everything but the limits ---
+        eprintln!(
+            "NOT VERIFIED HERE: a deployment with the default `isolation.require`: it needs \
+             resource limits, which this host cannot enforce. Deploying with the other five."
+        );
+        let require = [
+            "fs_isolation",
+            "distinct_identity",
+            "survives_hub_restart",
+            "network_policy",
+            "peer_isolation",
+        ];
+        let port = hub.port;
+        std::fs::write(hub.config_path(), hub_config(&host, port, Some(&require))).unwrap();
+        let check = hub.operator(&["check"]);
+        assert_eq!(check.code, 0, "{}", check.all());
+        assert!(
+            check.stdout.trim_end().ends_with("result: ready"),
+            "{}",
+            check.stdout
+        );
+        hub.start();
+    }
 
     // --- G-1 on the systemd backend: deploy, and the fixture answers ---
     let deployed = hub.cli("alice", Some(&dir), &["deploy"], None);
@@ -321,6 +369,21 @@ fn a_fastapi_space_is_deployed_and_served_from_a_unit_of_the_systemd_backend() {
     let [first, last] = host.isolation.uid_range;
     assert!((first..=last).contains(&user), "{shown}");
     assert_ne!(user, me);
+    // The space's network setting is the default, `allow`: the instance
+    // has a network namespace of its own, held by its network unit.
+    let network = systemctl(&["show", &unit, "-p", "NetworkNamespacePath", "-p", "BindsTo"]);
+    assert!(
+        network.contains(&format!(
+            "NetworkNamespacePath=/run/openseat-netns/i-{instance}"
+        )),
+        "{network}"
+    );
+    let network_unit = format!("openseat-n-i-{instance}.service");
+    assert!(network.contains(&network_unit), "{network}");
+    assert!(
+        systemctl(&["show", &network_unit, "-p", "ActiveState"]).contains("ActiveState=active"),
+        "the instance's network unit is not running"
+    );
     // Nothing the unit shows holds the instance's environment.
     let all = systemctl(&["show", &unit]);
     assert!(

@@ -1697,7 +1697,10 @@ fn an_instance_with_network_access_gets_its_own_namespace_before_it_starts() {
     // namespace that unit made and ends with it.
     let started = world.started();
     assert_eq!(
-        started.iter().map(|s| s.unit.name.clone()).collect::<Vec<_>>(),
+        started
+            .iter()
+            .map(|s| s.unit.name.clone())
+            .collect::<Vec<_>>(),
         [network.clone(), unit.clone()]
     );
     let netns = world.helper.policy().host.netns_dir.clone();
@@ -1718,7 +1721,10 @@ fn an_instance_with_network_access_gets_its_own_namespace_before_it_starts() {
     // Nothing of the request is in the network unit: not the command,
     // not the secret.
     let text = format!("{:?}", started[0].unit);
-    assert!(!text.contains(SECRET) && !text.contains("main.py"), "{text}");
+    assert!(
+        !text.contains(SECRET) && !text.contains("main.py"),
+        "{text}"
+    );
     // The directory of the namespaces is root's, with the resolver file
     // instances are shown.
     let meta = std::fs::metadata(&netns).unwrap();
@@ -1730,8 +1736,8 @@ fn an_instance_with_network_access_gets_its_own_namespace_before_it_starts() {
         panic!()
     };
     assert_eq!(
-        units.iter().map(|u| u.unit.clone()).collect::<Vec<_>>(),
-        [unit.clone()]
+        units.iter().map(|u| u.unit.as_str()).collect::<Vec<_>>(),
+        [unit.as_str()]
     );
     for operation in [
         Operation::Stop {
@@ -1755,7 +1761,11 @@ fn an_instance_with_network_access_gets_its_own_namespace_before_it_starts() {
         unit: unit.clone(),
         grace_ms: 0,
     });
-    assert!(world.systemd.units().is_empty(), "{:?}", world.systemd.units());
+    assert!(
+        world.systemd.units().is_empty(),
+        "{:?}",
+        world.systemd.units()
+    );
     let calls = world.systemd.calls();
     let at = |call: &Call| calls.iter().position(|c| c == call).unwrap();
     assert!(at(&Call::Stop(unit)) < at(&Call::Stop(network)));
@@ -1814,7 +1824,11 @@ fn a_network_is_not_left_behind_when_its_instance_does_not_start() {
         .position(|c| *c == Call::Stop(network.clone()))
         .expect("the network was stopped again");
     assert!(started < stopped);
-    assert!(world.systemd.units().is_empty(), "{:?}", world.systemd.units());
+    assert!(
+        world.systemd.units().is_empty(),
+        "{:?}",
+        world.systemd.units()
+    );
 
     // A request that is refused before any unit starts makes no network.
     let fourth = Instance::in_space(&world, instance.space, instance.data_dir.clone());
@@ -1860,7 +1874,10 @@ fn a_starting_helper_stops_the_networks_whose_instances_are_gone_and_no_others()
     world.done(allow(&kept));
     world.done(allow(&gone));
     // The instance's unit vanishes behind the helper's back.
-    world.systemd.reset_failed(&instance_unit(&gone.id)).unwrap();
+    world
+        .systemd
+        .reset_failed(&instance_unit(&gone.id))
+        .unwrap();
     // A network unit of another helper (another directory), and a unit
     // that only looks like one.
     let foreign = "openseat-n-i-zzzzzzzzzzzz.service";

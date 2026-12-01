@@ -294,6 +294,14 @@ pub enum BuildOutcome {
 /// Runs the commands of a build somewhere.
 pub trait BuildRunner: Send + Sync {
     fn run(&self, job: &BuildJob) -> impl Future<Output = Result<BuildOutcome>> + Send;
+
+    /// Where the build's proxy must listen for this runner: `None` for a
+    /// loopback TCP port, which is all a runner without a sandbox can
+    /// use; a path for a Unix socket, for a runner whose builds have no
+    /// network and reach the proxy through that socket alone.
+    fn proxy_socket(&self, _build: BuildId) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Runs a build as plain child processes of the Hub: no sandbox, the Hub's
@@ -687,9 +695,12 @@ impl EnvBuilder {
         )
         .map_err(|e| fs_error("cannot write the build log", e))?;
 
-        let proxy = BuildProxy::start(self.settings.allowed_hosts.clone(), log_path.to_path_buf())
-            .await
-            .map_err(|e| fs_error("cannot start the build's proxy", e))?;
+        let allowed = self.settings.allowed_hosts.clone();
+        let proxy = match runner.proxy_socket(spec.build_id) {
+            Some(socket) => BuildProxy::start_unix(allowed, log_path.to_path_buf(), socket).await,
+            None => BuildProxy::start(allowed, log_path.to_path_buf()).await,
+        }
+        .map_err(|e| fs_error("cannot start the build's proxy", e))?;
         let inputs = BuildInputs {
             spec,
             info: &info,

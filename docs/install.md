@@ -10,14 +10,18 @@ development on a machine where every publisher is trusted.
     isolation between applications, and none between an application and the
     Hub. An application can read the Hub's database, its keys, and the files
     and secrets of every space. It is the only backend that has been run.
-*   **The `systemd` backend is verified in part and is not yet fit for
-    untrusted code.** The backend and its root helper, `openseat-helper`,
-    were run against systemd 255 of Ubuntu 24.04 in private namespaces of
-    a virtual machine, not on a normally booted host. The filesystem view,
-    separate users, the hand-over of secrets, the socket and the denied
-    network were shown there. Resource limits were shown nowhere, and with
-    `network = "allow"` an instance can still listen on a TCP port. Not
-    all six protections were shown: do not use it to run untrusted code.
+*   **The `systemd` backend establishes its protections by test on each
+    host, and has been run on Ubuntu 24.04 with systemd 255 only.**
+    `openseat-hub check` has the root helper, `openseat-helper`, attempt
+    every forbidden action in probe units, and says "NOT FIT FOR
+    UNTRUSTED CODE ON THIS HOST" where one succeeded. The filesystem
+    view, separate users, the hand-over of secrets, the socket and
+    resource limits were shown on a normally booted host in CI. The
+    network namespaces every unit now has (through `pasta`, package
+    `passt`) were shown on systemd in private namespaces of a virtual
+    machine only, so far. Not verified anywhere: the packaged unit files,
+    AppArmor profiles for instances, IPv6, other distributions, a second
+    person's reading of the helper and the build proxy, a 24-hour run.
 *   **R Shiny and Plumber were run with Ubuntu 24.04's R packages only.**
     See [content-types.md](./content-types.md#r-types) for the versions.
     R content needs R on the host and `repositories.r` set; see
@@ -400,17 +404,29 @@ of the specification. It has not been installed on a host: its
 post-installation script and its units have not been run.
 `packaging/README.md` lists what was tried and what was not.
 
-The host experiments have been done in part: on systemd 255 in the
-namespaces of a virtual machine, without resource limits, and not with the
-installed units. `openseat-hub check` now asks the helper to attempt each
+The host experiments have been done, not with the installed units: on a
+normally booted Ubuntu 24.04 in CI (resource limits included), and, with
+the network namespaces added since, on systemd 255 in the namespaces of a
+virtual machine. `openseat-hub check` asks the helper to attempt each
 forbidden action in probe units and lists what this host really provides;
 a deployment that requires a protection the probe did not see hold is
-refused with `isolation.protection_missing`. The helper needs
-`libnss-systemd` on the host.
+refused with `isolation.protection_missing`.
 
-Until all six protections have been shown on a normally booted host, do not
-put publishers' code behind the `systemd` backend, and do not use the
-`process` backend with anyone you do not fully trust.
+The helper needs two packages on the host besides systemd 255:
+
+*   `libnss-systemd`, for the accounts of unit users;
+*   `passt`, for `/usr/bin/pasta`: every instance with
+    `network = "allow"` gets a network namespace of its own, which one
+    `pasta` process connects to the outside (about 28 MiB of memory for
+    each such instance). Without it such an instance does not start, the
+    helper names the package, and `check` reports `network_policy` and
+    `peer_isolation` as not established. The host needs a default IPv4
+    route; instances have no IPv6.
+
+Do not put publishers' code behind the `systemd` backend on a host where
+`openseat-hub check` does not report all six protections as present, and
+read what it lists as not verified anywhere. Do not use the `process`
+backend with anyone you do not fully trust.
 
 What can be said today for an evaluation that several people reach:
 

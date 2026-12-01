@@ -144,6 +144,25 @@ matching key of `[limits]`.
 The `process` backend enforces none of these four. It reports
 `resource_limits` and `network_policy` as missing.
 
+What `network` means on the `systemd` backend. Either way an instance has
+a network namespace of its own: nothing outside it, not the host and not
+another instance, can connect to a TCP port it binds or to an abstract
+Unix socket it opens. The Hub reaches it through its Unix socket file
+only.
+
+| Value | The instance can | The instance cannot |
+| --- | --- | --- |
+| `"deny"` | Use Unix sockets and nothing else. | Open any network socket, resolve a name, reach anything. |
+| `"allow"` | Open outbound connections, TCP and UDP, over IPv4; resolve names through the host's resolver; use its own loopback address, and bind ports there for its own processes. | Reach the host: its loopback address, its other addresses, its abstract Unix sockets. Reach link-local addresses (`169.254.0.0/16`, which holds the metadata service of a cloud). Use IPv6. Accept a connection from outside. |
+
+With `"allow"` an instance can reach other machines the host can reach,
+the site's private network included; restrict that at the site's
+firewall. Each such instance has one `pasta` process (package `passt`),
+about 28 MiB of memory, which is not counted against the instance's
+memory limit. The instance sees `nameserver 169.254.1.1` in
+`/etc/resolv.conf`, with the host's search list; `pasta` forwards the
+queries to the host's first resolver.
+
 ## `[defaults.env]`
 
 A table of variables given to every instance, with the lowest precedence: a
@@ -179,6 +198,12 @@ The `process` backend does not enforce `cpu` and `memory`.
 
 With the `process` backend a build is asked to use the Hub's build proxy, but
 nothing forces it to: the build uses the host's network.
+
+With the `systemd` backend a build has no network at all. Its unit has an
+empty network namespace; its programs are pointed at `127.0.0.1:3128`
+inside it, where a relay carries each connection to the Unix socket of
+the build's proxy. So `allowed_hosts` is everything a build can reach,
+on port 443 only.
 
 ## `[[interpreters.python]]` and `[[interpreters.r]]`
 

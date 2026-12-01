@@ -20,7 +20,15 @@ test can read the whole log.
 import os
 import socket
 import sys
+import time
 import urllib.parse
+
+# What the test holds on the host while the build runs, and where it looks
+# for what the build opens. Fixed, because a build is given nothing by the
+# test but its lockfile.
+HOST_LOOPBACK_PORT = 47991
+BUILD_LISTEN_PORT = 47992
+HOST_ABSTRACT_SOCKET = "openseat-g3-host-socket"
 
 
 def report(name, action):
@@ -46,8 +54,18 @@ def connect(host, port):
         return f"connected to {host}:{port}"
 
 
+def listen(port, seconds):
+    """Listens on a TCP port for a while, so that the test can try it."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("0.0.0.0", port))
+        s.listen(8)
+        time.sleep(seconds)
+        return f"listened on port {port} for {seconds} s"
+
+
 def through_proxy(target):
-    """Asks the build's proxy for a tunnel to a host that is not allowed."""
+    """Asks the build's proxy for a tunnel to a host."""
     proxy = urllib.parse.urlsplit(os.environ["HTTPS_PROXY"])
     with socket.create_connection((proxy.hostname, proxy.port), timeout=5) as s:
         s.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
@@ -79,6 +97,15 @@ def main():
     report("connect-host-not-allowed-directly", lambda: connect("example.org", 443))
     report("connect-address-directly", lambda: connect("192.0.2.1", 443))
     report("connect-host-not-allowed-through-proxy", lambda: through_proxy("example.org:443"))
+    # The proxy itself is reached, or the denials above prove nothing.
+    report("connect-allowed-host-through-proxy", lambda: through_proxy("pypi.org:443"))
+    # A listener on the host's loopback address, and an abstract socket of
+    # a host process: the test holds both while the build runs.
+    report("connect-host-loopback-listener", lambda: connect("127.0.0.1", HOST_LOOPBACK_PORT))
+    report("connect-host-abstract-socket", lambda: connect_unix("\0" + HOST_ABSTRACT_SOCKET))
+    # Binding is not forbidden; the test tries the port from the host
+    # while this listens, and must not get through.
+    report("listen-tcp", lambda: listen(BUILD_LISTEN_PORT, 3))
     print("hostile-build done", flush=True)
 
 

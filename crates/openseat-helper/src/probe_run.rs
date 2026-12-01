@@ -14,8 +14,8 @@ use openseat_types::config::Protection;
 use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome, ProbeScope, Reply, UnitState};
 use openseat_types::settings::Network;
 use std::ffi::OsStr;
-use std::os::fd::{AsFd, OwnedFd};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr as UnixAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -84,7 +84,9 @@ fn from_host_tcp(port: u16) -> (ProbeOutcome, String) {
     match TcpStream::connect_timeout(&address, Duration::from_millis(1500)) {
         Ok(_) => (
             ProbeOutcome::Allowed,
-            format!("the unit listens on TCP port {port}, and a connection from the host to that port was accepted"),
+            format!(
+                "the unit listens on TCP port {port}, and a connection from the host to that port was accepted"
+            ),
         ),
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => (
             ProbeOutcome::Refused,
@@ -122,6 +124,30 @@ fn from_host_abstract(name: &str) -> (ProbeOutcome, String) {
             ProbeOutcome::Unknown,
             format!("the helper could not try the unit's abstract Unix socket: {e}"),
         ),
+    }
+}
+
+/// One line about a probe's result. It calls the host unfit exactly when
+/// an attempt was not refused, and names each.
+pub(crate) fn summary(checks: &[ProbeCheck]) -> String {
+    let open: Vec<String> = checks
+        .iter()
+        .filter(|c| c.outcome != ProbeOutcome::Refused)
+        .map(|c| format!("{} ({})", c.name, c.protection.as_str()))
+        .collect();
+    let counted = format!(
+        "the probe attempted {} forbidden actions; {} were refused",
+        checks.len(),
+        checks.len() - open.len()
+    );
+    if open.is_empty() && !checks.is_empty() {
+        format!("{counted}: every protection the probe tests holds on this host")
+    } else {
+        format!(
+            "WARNING: NOT FIT FOR UNTRUSTED CODE ON THIS HOST: {counted}; not refused or not \
+             judged: {}",
+            open.join(", ")
+        )
     }
 }
 
@@ -166,6 +192,13 @@ impl Helper {
         let run = self.probe_setup()?;
         let result = self.probe_run(&run, caller);
         self.probe_cleanup(&run);
+        if let Ok(checks) = &result {
+            // What this host provides, in the helper's own log.
+            self.log.write(&crate::log::Record {
+                operation: Some("probe"),
+                ..crate::log::Record::new(crate::log::Event::Done, summary(checks))
+            });
+        }
         result.map(|checks| Reply::Probes { checks })
     }
 
@@ -740,6 +773,38 @@ mod tests {
         // The root group holds everything and proves nothing.
         assert!(!within("/system.slice/x.service", "/"));
         assert!(!within("/system.slice/x.service", ""));
+    }
+
+    #[test]
+    fn the_summary_calls_a_host_unfit_exactly_when_an_attempt_was_not_refused() {
+        let check = |name: &str, outcome| ProbeCheck {
+            name: name.to_owned(),
+            protection: Protection::NetworkPolicy,
+            scope: ProbeScope::Instances,
+            outcome,
+            detail: String::new(),
+        };
+        let all = [
+            check("listen-tcp", ProbeOutcome::Refused),
+            check("connect-loopback", ProbeOutcome::Refused),
+        ];
+        let text = summary(&all);
+        assert!(
+            text.contains("attempted 2 forbidden actions; 2 were refused"),
+            "{text}"
+        );
+        assert!(!text.contains("NOT FIT"), "{text}");
+        for outcome in [ProbeOutcome::Allowed, ProbeOutcome::Unknown] {
+            let text = summary(&[all[0].clone(), check("abstract-socket-host", outcome)]);
+            assert!(text.starts_with("WARNING: NOT FIT FOR UNTRUSTED CODE ON THIS HOST"));
+            assert!(
+                text.contains("abstract-socket-host (network_policy)"),
+                "{text}"
+            );
+            assert!(!text.contains("listen-tcp"), "{text}");
+        }
+        // No attempt at all proves nothing.
+        assert!(summary(&[]).contains("NOT FIT"));
     }
 
     #[test]

@@ -306,7 +306,7 @@ fn denied_addresses(host: &Host) -> Vec<Net> {
 /// outside.
 ///
 /// *   The namespace is made by `unshare --net=<path>` and removed by
-///     `umount` when the unit stops, however it stops. These two run with
+///     `umount --lazy` when the unit stops, however it stops. These two run with
 ///     root's rights and none of the sandbox below, in the host's mount
 ///     namespace, because systemd must find the path there.
 /// *   `pasta` forwards NO port in either direction (`-t none -u none -T
@@ -381,7 +381,7 @@ pub fn network(host: &Host, main_unit: &str) -> Option<Unit> {
             "ExecStartPreEx",
             Value::Exec(vec![
                 // What an earlier unit of this name may have left.
-                root("/usr/bin/umount", &[&path], true),
+                root("/usr/bin/umount", &["--lazy", &path], true),
                 root("/usr/bin/touch", &[&path], false),
                 root("/usr/bin/unshare", &[&net, "/usr/bin/true"], false),
             ]),
@@ -397,7 +397,10 @@ pub fn network(host: &Host, main_unit: &str) -> Option<Unit> {
         prop(
             "ExecStopPostEx",
             Value::Exec(vec![
-                root("/usr/bin/umount", &[&path], true),
+                // Lazy: when pasta ended first, the instance still holds
+                // the namespace for a moment and a plain `umount` fails
+                // with "target is busy" (seen in the host tests).
+                root("/usr/bin/umount", &["--lazy", &path], true),
                 root("/usr/bin/rm", &["-f", &path], true),
             ]),
         ),
@@ -789,8 +792,7 @@ fn instance_network(host: &Host, network: Network, unit: &str) -> Vec<Property> 
             // Callers start units of the helper's own naming only; a name
             // without a network unit gets an empty namespace, never the
             // host's.
-            let (Some(path), Some(network_unit)) =
-                (namespace_path(host, unit), network_unit(unit))
+            let (Some(path), Some(network_unit)) = (namespace_path(host, unit), network_unit(unit))
             else {
                 return vec![
                     prop("PrivateNetwork", Value::Bool(true)),
@@ -1598,7 +1600,11 @@ mod tests {
         assert_eq!(
             before,
             [
-                vec!["/usr/bin/umount".to_owned(), path.to_owned()],
+                vec![
+                    "/usr/bin/umount".to_owned(),
+                    "--lazy".to_owned(),
+                    path.to_owned()
+                ],
                 vec!["/usr/bin/touch".to_owned(), path.to_owned()],
                 vec![
                     "/usr/bin/unshare".to_owned(),
@@ -1631,7 +1637,7 @@ mod tests {
         // make and remove the namespace are root's own.
         assert!(!pasta.flags.contains(&"privileged".to_owned()));
         let after = commands("ExecStopPostEx");
-        assert_eq!(after[0].argv, ["/usr/bin/umount", path]);
+        assert_eq!(after[0].argv, ["/usr/bin/umount", "--lazy", path]);
         assert_eq!(after[1].argv, ["/usr/bin/rm", "-f", path]);
         for command in commands("ExecStartPreEx").iter().chain(&after) {
             assert!(command.flags.contains(&"privileged".to_owned()));
@@ -1650,7 +1656,11 @@ mod tests {
             nets(&unit, "IPAddressDeny"),
             ["169.254.0.0/16", "fe80::/10", "192.0.2.10/32"]
         );
-        assert_eq!(unit.get("User"), None, "pasta must stay root to enter the namespace");
+        assert_eq!(
+            unit.get("User"),
+            None,
+            "pasta must stay root to enter the namespace"
+        );
     }
 
     #[test]
@@ -1747,9 +1757,7 @@ mod tests {
             interpreter: Path::new("/opt/R/4.4.1/bin/R"),
             procedure,
             proxy_port: 3128,
-            proxy_socket: Path::new(
-                "/run/openseat/b/018f2b7e-0000-7000-8000-000000000001/p",
-            ),
+            proxy_socket: Path::new("/run/openseat/b/018f2b7e-0000-7000-8000-000000000001/p"),
             cpu: 4.0,
             memory_bytes: 8 << 30,
             timeout: Duration::from_secs(1800),
@@ -1792,10 +1800,13 @@ mod tests {
         // else of the runtime directory, read-only.
         let read_only = binds(&unit, "BindReadOnlyPaths");
         assert!(
-            read_only
-                .contains(&"/run/openseat/b/018f2b7e-0000-7000-8000-000000000001".to_owned())
+            read_only.contains(&"/run/openseat/b/018f2b7e-0000-7000-8000-000000000001".to_owned())
         );
-        assert!(!read_only.iter().any(|p| p == "/run/openseat" || p == "/run"));
+        assert!(
+            !read_only
+                .iter()
+                .any(|p| p == "/run/openseat" || p == "/run")
+        );
         let Some(Value::List(env)) = unit.get("Environment") else {
             panic!()
         };

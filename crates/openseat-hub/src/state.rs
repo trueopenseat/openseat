@@ -154,6 +154,9 @@ pub fn warnings(config: &HubConfig, caps: &Capabilities) -> Vec<String> {
     if let Some(warning) = &caps.warning {
         all.push(warning.clone());
     }
+    if let Some(note) = &caps.note {
+        all.push(note.clone());
+    }
     all.extend(config.warnings());
     all
 }

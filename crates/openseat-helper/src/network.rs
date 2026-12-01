@@ -76,9 +76,8 @@ impl Helper {
         if let Some(why) = pasta_missing(&host.pasta) {
             return Err(Refusal::failed(why));
         }
-        let network = unit::network(host, main_unit).ok_or_else(|| {
-            Refusal::failed(format!("`{main_unit}` cannot have a network unit"))
-        })?;
+        let network = unit::network(host, main_unit)
+            .ok_or_else(|| Refusal::failed(format!("`{main_unit}` cannot have a network unit")))?;
         prepare_dir(&host.netns_dir).map_err(Refusal::failed)?;
         // Left by a unit of this name that ended without being stopped.
         if self.systemd.status(&network.name)?.is_some() {
@@ -181,7 +180,11 @@ mod tests {
         let foreign = parent.path().join("foreign");
         std::fs::create_dir(&foreign).unwrap();
         std::os::unix::fs::chown(&foreign, Some(12345), Some(12345)).unwrap();
-        assert!(prepare_dir(&foreign).unwrap_err().contains("not a directory of root"));
+        assert!(
+            prepare_dir(&foreign)
+                .unwrap_err()
+                .contains("not a directory of root")
+        );
         // So is a link, wherever it points.
         let link = parent.path().join("link");
         std::os::unix::fs::symlink(&dir, &link).unwrap();

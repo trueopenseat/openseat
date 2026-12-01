@@ -8,10 +8,12 @@
 #   scripts/host-tests.sh --on-host    on this machine's own systemd: a normally
 #                                      booted TEST host (see below)
 #   scripts/host-tests.sh ... NAME     only the test programs whose name
-#                                      contains NAME (helper, conformance, g3,
+#                                      contains NAME (host_systemd, conformance, g3,
 #                                      e2e)
 #
-# Needs root, cargo, uv and a Python 3 under /usr.
+# Needs root, cargo, uv, a Python 3 under /usr, and `pasta` (package
+# `passt`): every instance with network access gets a network namespace
+# of its own through it. The tests reach pypi.org.
 #
 # What it does:
 #   1. builds the helper, the Hub, the CLI and the test programs;
@@ -73,6 +75,7 @@ if [ -n "$inner" ]; then
     say "creating the system user openseat (useradd --system)"
     useradd --system --home-dir /var/lib/openseat --shell /usr/sbin/nologin openseat
   fi
+  [ -x /usr/bin/pasta ] || die "/usr/bin/pasta is missing: install the package passt (apt install passt)"
   if ! grep -Eq '^passwd:.*systemd' /etc/nsswitch.conf; then
     say "WARNING: /etc/nsswitch.conf does not list systemd for passwd; units will fail with"
     say "         status 217 until libnss-systemd is installed (apt install libnss-systemd)"
@@ -149,6 +152,8 @@ TOML
   stop_all() {
     systemctl stop openseat-test-helper.service openseat-test-hostile-helper.service 2>/dev/null || true
     systemctl stop 'openseat-i-*.service' 'openseat-b-*.service' 'openseat-p-*.service' 2>/dev/null || true
+    # The network units of instances; each removes its namespace as it stops.
+    systemctl stop 'openseat-n-*.service' 2>/dev/null || true
     systemctl reset-failed 'openseat-*' 2>/dev/null || true
   }
   stop_all

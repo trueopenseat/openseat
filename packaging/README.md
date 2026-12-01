@@ -3,57 +3,126 @@
 Files for installing the Hub on the first supported platform, Ubuntu 24.04,
 x86_64.
 
-## Status: verified in part; not yet fit for untrusted code
+## Status
 
-**The unit files here have not been installed, and none of them has been
-started.** That has not changed.
+**What a host provides is established on that host, by test.**
+`openseat-hub check` has the helper attempt every forbidden action in
+probe units (39 attempts). The Hub refuses every deployment that requires
+a protection the probe did not see hold there, and says "NOT FIT FOR
+UNTRUSTED CODE ON THIS HOST" with the protections named, in `check`, at
+start and in `admin status`. Where all six hold, it says no such thing.
 
-**`openseat-helper` and the sandbox it builds have now been run against a
-real systemd**, but not on a normal host and not completely:
+**What has been run where** (2026-12-01):
 
-*   **Where:** systemd 255 of Ubuntu 24.04, as PID 1 of private PID and
-    mount namespaces inside a virtual machine. Its control groups have no
-    memory, pids or cpu controller, and its network namespace is the
-    machine's own. Not a normally booted host.
-*   **Not shown anywhere: resource limits.** A unit's memory, CPU and
-    process limits are set and were never seen enforced. Nothing may be
-    said about them, or about what happens when an instance runs out of
-    memory, until the host tests have run on a normally booted host.
-*   **Not solved:** with `network = "allow"` an instance can listen on a
-    TCP port and reach abstract Unix sockets; a build can reach every
-    loopback port of the host.
+*   **A normally booted Ubuntu 24.04 with systemd 255** (a hosted CI
+    machine, `scripts/host-tests.sh --on-host`): the helper's host tests,
+    the backend conformance suite, the hostile fixture of acceptance test
+    G-3 and the end-to-end deployment. There the limits were seen
+    enforced: a unit over its memory limit is killed and the cause is
+    read, a unit starts no more processes than its limit, and CPU time is
+    held to the quota. R content was built against Posit Package Manager
+    in CI. **This run was before the network change below.**
+*   **systemd 255 as PID 1 of private PID and mount namespaces inside a
+    virtual machine** (no memory, pids or cpu controller; the machine's
+    own network namespace): everything again, **with the network
+    namespaces of instances and builds** described below: 11 host tests
+    in 4 test programs, all passing. Limits cannot be seen there; the
+    tests say so and do not count them.
 
-So the sandbox is still **not fit for untrusted code**: not all six
-protections have been shown. The helper says so at every start, and the
-Hub says so in `openseat-hub check`, at start and in `admin status`. Do
-not put publishers' code behind it.
+**Not run anywhere yet:**
+
+*   **The network namespaces (pasta, the relay) on a normally booted
+    host.** The same host tests run them in CI once the host job installs
+    `passt`. Until that job has passed, the statement "all six
+    protections on a normal Ubuntu 24.04" rests on the two runs above
+    together, not on one run.
+*   **The unit files here have not been installed, and none of them has
+    been started.** The helper ran as a plain root process started with
+    `systemd-run`, so **its own hardening directives have never been in
+    effect**; one of them may stop it from working (it must write
+    `/run/userdb`, `/run/openseat-netns` and the data directory, talk to
+    systemd over the system bus, and open TCP sockets on the loopback
+    address for its probe).
+*   Hosts with AppArmor profiles for instances. (Ubuntu 24.04 ships a
+    profile for `passt` but none that applies to `/usr/bin/pasta`; that
+    was read from the package, not tested with AppArmor active.)
+*   IPv6. Instances with `network = "allow"` have IPv4 only.
+*   Other distributions.
+*   A reading of the helper and the build proxy by a second person.
+*   A 24-hour run.
+*   Installing the package; the `ExecStart` of `openseat-hub.service`.
 
 The record of the experiments, with the exact properties and what was
 observed, is `docs/research/experiments-systemd.md` in the specification
-repository. Its section "Decisions for the author" lists what the
-specified mechanism cannot give.
+repository.
+
+## The network of a unit
+
+Every unit has a network namespace of its own. So a TCP port it binds
+can be reached from inside that namespace only, and it shares abstract
+Unix sockets with nobody.
+
+| Unit | Network |
+| --- | --- |
+| instance, `network = "deny"` | An empty namespace (`PrivateNetwork=yes`), Unix sockets only. |
+| instance, `network = "allow"` | A named namespace, `/run/openseat-netns/i-<instance>`, connected to the outside by `pasta` (package `passt`): outbound only, IPv4 only, no port forwarded in either direction, the gateway not mapped to the host. DNS goes to `169.254.1.1`, which `pasta` forwards to the host's resolver. Link-local addresses and the host's own addresses are denied by address rules on the instance and on `pasta`. |
+| build | An empty namespace. Each command runs under `openseat-helper relay`, which listens on `127.0.0.1:3128` inside the namespace and carries every connection to the Unix socket of the build's proxy, `/run/openseat/b/<build>/p`. The proxy's list of allowed hosts is the whole policy. |
+
+For each instance with network access the helper starts a unit
+`openseat-n-i-<instance>.service` first. It makes the namespace
+(`unshare --net=<path>`), runs `pasta`, and removes the namespace when it
+stops (`umount --lazy`, `rm`). The instance's unit is bound to it
+(`BindsTo=`): an instance never runs without its namespace, and stops
+when `pasta` ends. Stopping an instance stops its network unit. A network
+unit whose instance is gone is stopped when the helper starts.
+
+Cost: one `pasta` process per instance with network access, about
+**28 MiB** of memory each (measured: 28.7 MB proportional set size idle,
+29.0 MB after use), limited to 128 MiB. Added latency, measured on the
+virtual machine with 15 HTTPS requests to pypi.org each way: 0.3 ms on
+connecting, 0.1 ms on the TLS handshake, about 7 ms on a whole request of
+111 kB (median 90 ms through `pasta`, 83 ms from the host). Starting
+the network unit took 59 to 86 ms (5 starts), which is added to the
+start of such an instance.
+
+`pasta` must be root to enter the namespace (`--runas 0:0`). It keeps
+`CAP_SYS_ADMIN`, moves itself into an empty mount namespace and installs
+its own system-call filter; the unit bounds its capabilities to
+`CAP_SYS_ADMIN` and `CAP_NET_ADMIN`, forbids new privileges, limits
+devices to `/dev/net/tun` and restricts system calls and address
+families. Properties that give the unit a mount namespace
+(`ProtectSystem`, `PrivateTmp`, ...) cannot be used: `pasta` then cannot
+enter the network namespace. `pasta` reads frames an instance sends; a
+fault in it would be a fault in a root process with those two
+capabilities.
+
+Without `pasta` the helper refuses to start an instance with
+`network = "allow"`, names the package, and the probe reports
+`network_policy` and `peer_isolation` as not established.
 
 ## What was verified, and how to repeat it
 
-Run against systemd 255 through the real helper, and kept as tests
-(`scripts/host-tests.sh`; 10 host tests in 4 test programs, all passing
-there):
+Kept as tests (`scripts/host-tests.sh`; 11 host tests in 4 test programs):
 
 | What | Result |
 | --- | --- |
-| Every unit property and D-Bus call of the helper | Accepted by systemd. One property is accepted and has no effect on Ubuntu 24.04 (`SocketBindDeny`); two that were tried were changed (see the experiments). |
+| Every unit property and D-Bus call of the helper | Accepted by systemd. `SocketBindDeny` has no effect on Ubuntu 24.04 and is no longer set; two properties that were tried were changed (see the experiments). |
 | An instance's environment (experiment E1) | Arrives from the Hub's file on standard input. No unit property, unit file or status output holds a value. |
 | The filesystem view (E2) | Only the listed paths; no bus socket, no data directory, no `/etc/passwd`, only the unit's own processes. `/tmp` and `/dev/shm` are private and size-limited. |
 | The socket (E3) | The Hub connects; another user and another unit cannot. Needs umask 007 in the unit, which the helper sets. |
 | `network = "deny"` (E4) | Nothing can be connected to or bound. |
-| `network = "allow"` (E4) | Loopback and the host's own addresses are refused. **Binding a TCP port and abstract Unix sockets are not.** |
+| `network = "allow"` | A public HTTPS host is reached. A listener on the host's loopback address, listeners on the host's other addresses, the link-local range and abstract Unix sockets of the host and of another instance are not. The instance listens on a TCP port and on an abstract socket; connections to both from the host and from another instance are refused. |
+| Builds | A real build with uv through the relay and the proxy. A listener on the host's loopback address, an outside address and the host's abstract sockets are not reached; a host that is not allowed is refused by the proxy; the port a build binds is refused from the host. |
+| An instance ends with its network | `pasta` is killed: the instance stops. A network unit left without its instance is swept; a running one is left alone. |
+| Limits (E5) | On the normally booted host: memory kill with the cause read, process limit, CPU quota. Where the controllers are missing the tests say "not verified here". |
 | Space directories, unit users, hand-over, removal (E6) | Work, against planted links, set-user-id attempts and odd modes. A unit user needs an account: see below. |
 | FastAPI with numpy and pandas, Shiny for Python (E7) | Serve under the system-call filter. |
 | Hostile requests over the real socket (E12) | All refused and logged. |
-| The probe (`probe` operation) | 37 attempts in probe units; on that machine 27 refused, the rest reported by name. |
-| The Hub end to end | The FastAPI fixture is deployed through the Hub and served from a unit; the Hub is killed and finds the instance again. |
+| The probe (`probe` operation) | 39 attempts in probe units. In the namespaced systemd 34 are refused; the 5 that are not are the limits. |
+| The Hub end to end | The FastAPI fixture is deployed through the Hub and served from a unit with a network namespace of its own; the Hub is killed and finds the instance again. With every protection present the default `isolation.require` deploys. |
 
-To repeat, as root, with cargo, uv and a Python 3 under `/usr`:
+To repeat, as root, with cargo, uv, a Python 3 under `/usr` and `passt`
+installed:
 
 ```bash
 scripts/host-tests.sh              # boots systemd in namespaces if needed
@@ -61,34 +130,22 @@ scripts/host-tests.sh --on-host    # on a normally booted TEST host
 ```
 
 On a normally booted host the same tests then **require** the limits to
-hold: the "not verified here" paths are taken only when the kernel's own
-list (`/sys/fs/cgroup/.../cgroup.controllers`) lacks the controller. Stop
-the packaged `openseat-helper.socket` and `openseat-hub.service` first;
-the script uses the real `/run/openseat` and refuses to run beside them.
-No machine has run `--on-host` yet.
+hold, and the end-to-end test deploys with the default
+`isolation.require`: the "not verified here" paths are taken only when
+the kernel's own list (`/sys/fs/cgroup/.../cgroup.controllers`) lacks
+the controller. Stop the packaged `openseat-helper.socket` and
+`openseat-hub.service` first; the script uses the real `/run/openseat`
+and refuses to run beside them.
 
 Checked on the files here without starting anything:
 
 | What | Result |
 | --- | --- |
-| `systemd-analyze verify` on the three unit files | No complaint except that the two binaries are not installed. (Run before `/run/userdb` was added to the helper's unit.) |
+| `systemd-analyze verify` on the three unit files | No complaint except that the two binaries are not installed. (Run before `/run/userdb`, `/run/openseat-netns` and the loopback rule were added to the helper's unit.) |
 | `systemd-sysusers --dry-run openseat.sysusers` | Would create user and group `openseat`. |
-| `systemd-tmpfiles --create --root=<scratch>` on `openseat.tmpfiles` | The file parsed, before the `/run/userdb` line was added. |
+| `systemd-tmpfiles --create --root=<scratch>` on `openseat.tmpfiles` | The file parsed, before the `/run/userdb`, `/run/openseat/b` and `/run/openseat-netns` lines were added. |
 | `sh -n` on `deb/postinst` and `deb/prerm` | Both parse. |
-| `tests/packaging.rs` of the helper crate | The files agree with the code: socket path, users, modes, the writable paths of the helper, the dependency on `libnss-systemd`. |
-
-Still not tried:
-
-*   Installing the package, or starting `openseat-hub.service`,
-    `openseat-helper.socket` or `openseat-helper.service` as written here.
-    The helper ran as a plain root process started with `systemd-run`, so
-    **its own hardening directives have never been in effect**; one of
-    them may stop it from working (it must write `/run/userdb` and the
-    data directory, and talk to systemd over the system bus).
-*   Anything with AppArmor active, as on a default Ubuntu installation.
-*   IPv6 address rules.
-*   The R content types under the sandbox.
-*   The `ExecStart` of `openseat-hub.service`.
+| `tests/packaging.rs` of the helper crate | The files agree with the code: socket path, users, modes, the writable paths of the helper, the dependencies on `libnss-systemd` and `passt`. |
 
 ## What the helper needs from the host
 
@@ -98,6 +155,11 @@ Still not tried:
     writes a record for each unit user to `/run/userdb`; this module makes
     them visible. Without it every instance fails at start with status
     217, and the helper's error says so. The package depends on it.
+*   **`passt`**, for `/usr/bin/pasta`: the network of every instance
+    with `network = "allow"` (see "The network of a unit"). The host
+    needs a default IPv4 route and `/dev/net/tun`. The package depends on
+    it. `unshare`, `umount`, `touch` and `rm` under `/usr/bin`
+    (`util-linux`, `coreutils`) make and remove the namespaces.
 *   POSIX access-control lists on the filesystem of `/run` (tmpfs has
     them): the helper sets one on each instance's runtime directory.
 *   cgroup v2 with the memory, pids and cpu controllers, for limits.
@@ -106,17 +168,15 @@ Still not tried:
     `openseat-helper.service`; builds get these three and nothing else of
     the helper's environment.
 
-## Known gaps
+## Known limits
 
-*   With `network = "allow"` an instance can listen on a TCP port, which
-    the outside can then reach without the Hub's sign-in, and can reach
-    the abstract Unix sockets of the host and of other such instances.
-    The probe reports `network_policy` and `peer_isolation` as partial,
-    and with the default `isolation.require` the Hub refuses every
-    deployment.
-*   A build must reach its proxy on the loopback address, and systemd's
-    address rules carry no port: a build can connect to every loopback
-    port of the host.
+*   Instances with `network = "allow"` have IPv4 only, and can reach every
+    public address and every private address that is not the host's own
+    or link-local: other machines of the site's network are reachable, as
+    they were before. Restricting that is the site's firewall's business.
+*   The host's addresses are read when the helper starts. An address the
+    host gains later is not denied to instances until the helper is
+    restarted.
 *   systemd mounts a unit's paths by name. The Hub's user owns the
     directories above them and could swap one for a link after the
     helper's check. The unit would see another path with the rights of the
@@ -133,9 +193,9 @@ Still not tried:
 | --- | --- | --- |
 | `openseat-hub.service` | `/usr/lib/systemd/system/` | User `openseat`; the only capability is `CAP_NET_BIND_SERVICE`, for port 443. |
 | `openseat-helper.socket` | `/usr/lib/systemd/system/` | `/run/openseat-helper/helper.sock`, owner `openseat`, mode 0600. |
-| `openseat-helper.service` | `/usr/lib/systemd/system/` | Root; no network. The binary is `/usr/lib/openseat/openseat-helper` and must stay under `/usr`: it is also the first program of every instance unit and of every probe unit. May write the data directory, `/run/openseat` and `/run/userdb`. |
+| `openseat-helper.service` | `/usr/lib/systemd/system/` | Root; no network but TCP on the loopback address, for the probe. The binary is `/usr/lib/openseat/openseat-helper` and must stay under `/usr`: it is also the first program of every instance unit and of every probe unit, and the relay of every build unit. May write the data directory, `/run/openseat`, `/run/userdb` and `/run/openseat-netns`. |
 | `openseat.sysusers` | `/usr/lib/sysusers.d/openseat.conf` | The user `openseat`. |
-| `openseat.tmpfiles` | `/usr/lib/tmpfiles.d/openseat.conf` | Directories and modes of stage 1, section 1, and `/run/userdb`. |
+| `openseat.tmpfiles` | `/usr/lib/tmpfiles.d/openseat.conf` | Directories and modes of stage 1, section 1, and `/run/userdb`, `/run/openseat/b`, `/run/openseat-netns`. |
 | `hub.toml.example` | `/usr/share/openseat/` | Copied to `/etc/openseat/hub.toml` (`root:openseat`, 0640) at first installation. Not under `/usr/share/doc`, which an installation may leave out (container images do). |
 | `deb/control`, `deb/postinst`, `deb/prerm` | package metadata | See above. |
 

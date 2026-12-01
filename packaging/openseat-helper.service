@@ -3,10 +3,15 @@
 # and stopping the Hub's units, and creating, handing over and removing
 # directories owned by instance users.
 #
-# NOT YET FIT FOR UNTRUSTED CODE. The sandbox this helper builds was run
-# against systemd 255 in namespaces of a virtual machine, without resource
-# limits; THIS UNIT FILE, with its hardening, has not been started anywhere.
-# See packaging/README.md.
+# The sandbox this helper builds is tested by the host tests
+# (scripts/host-tests.sh) against systemd 255 of Ubuntu 24.04, with the
+# helper started as a plain root unit. THIS UNIT FILE, with its hardening,
+# has not been started anywhere. See packaging/README.md.
+#
+# It needs `pasta` (package passt) for instances with network access: the
+# helper starts one small unit per such instance, openseat-n-<id>.service,
+# which holds the instance's network namespace. Those units are systemd's,
+# like the instances, and keep running when the helper stops.
 
 [Unit]
 Description=True Open Seat helper (root)
@@ -29,18 +34,25 @@ UMask=0077
 LimitNOFILE=65536
 
 # The helper needs root's rights over files of other users, and nothing of
-# the network. It talks to systemd over the system bus socket.
+# the network but the loopback address. It talks to systemd over the system
+# bus socket.
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
 # Not PrivateNetwork: the helper reads the host's addresses from /proc/net
-# to deny them to instances. It can open no network socket all the same.
-RestrictAddressFamilies=AF_UNIX
+# to deny them to instances, and its probe must stand in the host's network
+# namespace: it holds a listener on the loopback address that no unit may
+# reach, and connects to the ports probe units bind, which must be refused.
+# So TCP is allowed, to and from the loopback address only.
+RestrictAddressFamilies=AF_UNIX AF_INET
 IPAddressDeny=any
+IPAddressAllow=localhost
 ProtectSystem=strict
 # /run/userdb: the accounts of unit users. systemd starts a unit only as a
 # user that has an account; the helper writes one record per unit user
 # there, which libnss-systemd makes visible.
-ReadWritePaths=/var/lib/openseat /run/openseat /run/userdb
+# /run/openseat-netns: where the network namespaces of instances are bound,
+# and the resolver file instances see. Root's, not the Hub's.
+ReadWritePaths=/var/lib/openseat /run/openseat /run/userdb /run/openseat-netns
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

@@ -35,12 +35,35 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
 
-/// Shown wherever the backend's state is shown, until every protection
-/// has been seen to hold on a normally booted host.
-pub const NOT_YET_FIT: &str = "NOT YET FIT FOR UNTRUSTED CODE: the systemd sandbox is verified \
-     in part only. Resource limits have never been seen enforced, and with `network = allow` \
-     an instance can listen on a TCP port and reach abstract Unix sockets. \
-     `openseat-hub check` shows what this host provides.";
+/// How the standing warning starts while this host has not been seen to
+/// provide every protection.
+pub const NOT_FIT_HERE: &str = "NOT FIT FOR UNTRUSTED CODE ON THIS HOST";
+
+/// What was verified nowhere, however a host's probe ends. Said wherever
+/// the backend's state is shown.
+pub const UNVERIFIED: &str = "The systemd backend was verified on Ubuntu 24.04 with systemd \
+     255 only. Not verified anywhere: hosts with AppArmor profiles for instances, IPv6 \
+     (instances with `network = allow` have IPv4 only), other distributions, a reading of \
+     the helper and the build proxy by a second person, and a 24-hour run.";
+
+/// The standing warning, from what the probe established on this host.
+/// `None` when every protection was established by test here: then the
+/// backend is not called unfit, and only `UNVERIFIED` is said.
+pub fn standing_warning(protections: &[ProtectionReport]) -> Option<String> {
+    let open: Vec<&str> = protections
+        .iter()
+        .filter(|r| !r.instances.is_present() || !r.builds.is_present())
+        .map(|r| r.protection.as_str())
+        .collect();
+    if open.is_empty() && protections.len() == Protection::ALL.len() {
+        return None;
+    }
+    Some(format!(
+        "{NOT_FIT_HERE}: the helper's probe has not established {} here. `openseat-hub check` \
+         attempts each forbidden action and says which succeeded and why.",
+        open.join(", ")
+    ))
+}
 
 /// The backend over the helper.
 #[derive(Debug)]
@@ -187,7 +210,8 @@ impl Backend for SystemdBackend {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        caps.warning = Some(NOT_YET_FIT.to_owned());
+        caps.warning = standing_warning(&caps.protections);
+        caps.note = Some(UNVERIFIED.to_owned());
         caps
     }
 
@@ -365,6 +389,12 @@ struct HelperRunner {
 }
 
 impl BuildRunner for HelperRunner {
+    /// A build unit has no network. Its proxy listens on a Unix socket in
+    /// the build's runtime directory, which the helper shows to the unit.
+    fn proxy_socket(&self, build: openseat_types::id::BuildId) -> Option<PathBuf> {
+        Some(self.layout.build_proxy_socket(build))
+    }
+
     async fn run(&self, job: &BuildJob) -> Result<BuildOutcome> {
         let (procedure, lockfile) = match job.kind {
             EnvKind::PythonUvLock => (Procedure::PythonUvLock, "uv.lock"),
@@ -765,12 +795,13 @@ mod tests {
         let caps = f.backend.capabilities();
         assert_eq!(caps.kind, "systemd");
         assert_eq!(caps.missing(&Protection::ALL).len(), 6);
-        // The standing warning does not go away with a probe.
+        // Until a probe has run, the host is called unfit, with every
+        // protection named.
         let warning = caps.warning.clone().expect("a standing warning");
-        assert!(
-            warning.starts_with("NOT YET FIT FOR UNTRUSTED CODE"),
-            "{warning}"
-        );
+        assert!(warning.starts_with(NOT_FIT_HERE), "{warning}");
+        for protection in Protection::ALL {
+            assert!(warning.contains(protection.as_str()), "{warning}");
+        }
         let err = caps.require(&[Protection::FsIsolation]).unwrap_err();
         assert_eq!(err.code, ErrorCode::IsolationProtectionMissing);
 
@@ -780,6 +811,54 @@ mod tests {
         let caps = f.backend.capabilities();
         assert!(caps.has(Protection::FsIsolation));
         assert!(!caps.has(Protection::DistinctIdentity));
+    }
+
+    #[tokio::test]
+    async fn the_standing_warning_says_what_the_probe_found_on_this_host() {
+        let f = fixture(UnitState::Exited);
+        // The stand-in helper's probe: some protections hold, some do not.
+        f.backend.establish().await.unwrap();
+        let caps = f.backend.capabilities();
+        let warning = caps
+            .warning
+            .clone()
+            .expect("a host with gaps is called unfit");
+        assert!(warning.starts_with(NOT_FIT_HERE), "{warning}");
+        for open in [
+            "distinct_identity",
+            "resource_limits",
+            "peer_isolation",
+            "network_policy",
+        ] {
+            assert!(warning.contains(open), "{warning}");
+        }
+        // What the probe established is not called missing.
+        assert!(!warning.contains("fs_isolation"), "{warning}");
+        assert!(!warning.contains("survives_hub_restart"), "{warning}");
+
+        // One protection for builds only is still a gap.
+        let mut all = Capabilities::uniform("systemd", &Established::Tested).protections;
+        all[4].builds = Established::Partial {
+            limit: "a build can reach a loopback port".into(),
+        };
+        f.backend.set_protections(all);
+        let warning = f.backend.capabilities().warning.expect("a gap for builds");
+        assert!(warning.contains(Protection::ALL[4].as_str()), "{warning}");
+
+        // Every protection established by test here: no "unfit" warning.
+        // What was verified nowhere is still said, as a note.
+        f.backend
+            .set_protections(Capabilities::uniform("systemd", &Established::Tested).protections);
+        let caps = f.backend.capabilities();
+        assert_eq!(caps.warning, None);
+        let note = caps.note.clone().expect("what remains unverified");
+        for unverified in ["AppArmor", "IPv6", "other distributions", "24-hour"] {
+            assert!(note.contains(unverified), "{note}");
+        }
+        assert!(caps.require(&Protection::ALL).is_ok());
+
+        // A report that lacks a protection is not "everything".
+        assert!(standing_warning(&[]).is_some());
     }
 
     #[tokio::test]
@@ -1024,6 +1103,12 @@ mod tests {
                 );
                 assert_eq!(*procedure, Procedure::PythonUvLock);
                 assert_eq!(*proxy_port, 40000);
+                // The proxy of a build unit listens on a Unix socket in
+                // the build's runtime directory, never on a host port.
+                assert_eq!(
+                    runner.proxy_socket(job.build_id),
+                    Some(f.layout.build_proxy_socket(job.build_id))
+                );
                 assert_eq!(*environment_key, job.environment_key);
             }
             other => panic!("unexpected {other:?}"),

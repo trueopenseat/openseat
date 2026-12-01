@@ -61,8 +61,53 @@ fn the_hub_runs_unprivileged_with_one_capability_and_the_helper_under_usr() {
     // An instance unit sees `/usr` and runs the helper's `launch` command.
     let command = values(&helper, "ExecStart")[0];
     assert!(command.starts_with("/usr/lib/openseat/openseat-helper "));
-    // The helper opens no network socket.
-    assert_eq!(values(&helper, "RestrictAddressFamilies"), ["AF_UNIX"]);
+    // The helper's only network is TCP on the loopback address: its
+    // probe holds a listener there that no unit may reach, and connects
+    // to the ports probe units bind.
+    assert_eq!(
+        values(&helper, "RestrictAddressFamilies"),
+        ["AF_UNIX AF_INET"]
+    );
+    assert_eq!(values(&helper, "IPAddressDeny"), ["any"]);
+    assert_eq!(values(&helper, "IPAddressAllow"), ["localhost"]);
+}
+
+#[test]
+fn the_package_brings_pasta_and_the_helper_can_write_the_namespace_directory() {
+    // Every instance with network access gets a network namespace of its
+    // own through pasta; without the package none can start.
+    assert_eq!(openseat_helper::unit::PASTA, "/usr/bin/pasta");
+    let control = packaged("deb/control");
+    let depends = values_colon(&control, "Depends");
+    for package in [openseat_helper::unit::PASTA_PACKAGE, "util-linux"] {
+        assert!(
+            depends.split(',').any(|d| d.trim() == package),
+            "the package does not depend on {package}: {depends}"
+        );
+    }
+    // Where the namespaces are bound: root's, made before the helper
+    // starts with a read-only view of everything else, and not inside
+    // the runtime directory, which is the Hub's.
+    let netns = "/run/openseat-netns";
+    let helper = packaged("openseat-helper.service");
+    let writable = values(&helper, "ReadWritePaths").join(" ");
+    assert!(
+        writable.split_whitespace().any(|p| p == netns),
+        "{writable}"
+    );
+    let tmpfiles = packaged("openseat.tmpfiles");
+    let line: Vec<&str> = tmpfiles
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .find(|parts| parts.get(1) == Some(&netns))
+        .unwrap_or_else(|| panic!("{netns} is not in openseat.tmpfiles"));
+    assert_eq!(line[2..5], ["0755", "root", "root"]);
+    // The Hub makes a directory per build there for its proxy's socket.
+    assert!(
+        tmpfiles
+            .lines()
+            .any(|l| l.split_whitespace().nth(1) == Some("/run/openseat/b"))
+    );
 }
 
 #[test]
@@ -132,17 +177,26 @@ fn the_directories_have_the_owners_and_modes_of_the_specification() {
 }
 
 #[test]
-fn the_notes_say_what_was_not_shown_and_that_it_is_not_fit_for_untrusted_code() {
+fn the_notes_say_what_was_run_where_and_what_was_not_verified() {
     let readme = packaged("README.md");
-    // Whatever is verified later, these stay until all of it is.
+    // What is true of the files and of the verification today. Each line
+    // goes only when the thing it says was not done has been done.
     for needed in [
-        "not yet fit for untrusted code",
-        "have not been installed, and none of them has been",
-        "Not shown anywhere: resource limits",
-        "Not a normally booted host",
-        "its own hardening directives have never been in effect",
-        "can listen on a",
+        "What a host provides is established on that host, by test",
+        "NOT FIT FOR\nUNTRUSTED CODE ON THIS HOST",
+        "have not been installed, and none of them has\n    been started",
+        "its own hardening directives have never been in\n    effect",
+        "on a normally booted\n    host",
+        "AppArmor",
+        "IPv6",
+        "Other distributions",
+        "by a second person",
+        "A 24-hour run",
+        "one `pasta` process per instance",
     ] {
         assert!(readme.contains(needed), "the notes no longer say: {needed}");
     }
+    // A blanket statement that nothing may run behind it is gone: the
+    // statement is the probe's, per host.
+    assert!(!readme.contains("Do\nnot put publishers' code behind it"));
 }

@@ -484,21 +484,7 @@ fn a_build_runs_in_its_unit_with_the_operators_certificates_and_is_handed_over()
     let fake_uv = "#!/bin/sh\n\
         echo \"step=$1 uid=$(id -u) cert=$SSL_CERT_FILE proxy=$HTTPS_PROXY\"\n\
         cat \"$SSL_CERT_FILE\"\n\
-        if [ \"$1\" = venv ]; then python3 -c '\n\
-import socket, sys\n\
-def tcp(host, port, send=None):\n\
-    try:\n\
-        with socket.create_connection((host, port), timeout=3) as s:\n\
-            if send:\n\
-                s.sendall(send)\n\
-                return s.recv(100).decode()\n\
-            return \"connected\"\n\
-    except OSError as e:\n\
-        return \"failed: %s\" % e\n\
-print(\"via-relay=\" + tcp(\"127.0.0.1\", 3128, b\"hello proxy\"))\n\
-print(\"host-loopback=\" + tcp(\"127.0.0.1\", int(sys.argv[1])))\n\
-print(\"outside=\" + tcp(\"192.0.2.1\", 443))\n\
-' \"$(cat \"$HOME/host-port\")\"; fi\n\
+        if [ \"$1\" = venv ]; then python3 \"$HOME/try.py\" \"$(cat \"$HOME/host-port\")\"; fi\n\
         if [ \"$1\" = venv ]; then mkdir -p \"$4/bin\" && echo built > \"$4/bin/tool\"; fi\n\
         touch /usr/planted-by-build 2>/dev/null && echo wrote-usr\n\
         ls \"$HOME/../../..\" 2>/dev/null | grep -v '^builds$\\|^envs$' && echo saw-data-dir\n\
@@ -520,6 +506,25 @@ print(\"outside=\" + tcp(\"192.0.2.1\", 443))\n\
     let on_host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let host_port = on_host.local_addr().unwrap().port();
     std::fs::write(build_dir.join("home/host-port"), host_port.to_string()).unwrap();
+    std::fs::write(
+        build_dir.join("home/try.py"),
+        r#"
+import socket, sys
+def tcp(host, port, send=None):
+    try:
+        with socket.create_connection((host, port), timeout=3) as s:
+            if send:
+                s.sendall(send)
+                return s.recv(100).decode()
+            return "connected"
+    except OSError as e:
+        return "failed: %s" % e
+print("via-relay=" + tcp("127.0.0.1", 3128, b"hello proxy"), flush=True)
+print("host-loopback=" + tcp("127.0.0.1", int(sys.argv[1])), flush=True)
+print("outside=" + tcp("192.0.2.1", 443), flush=True)
+"#,
+    )
+    .unwrap();
     chown_tree(&build_dir, HUB);
     let unit = build_unit(build);
     world.units.borrow_mut().push(unit.clone());
@@ -540,8 +545,7 @@ print(\"outside=\" + tcp(\"192.0.2.1\", 443))\n\
     std::fs::create_dir_all(&proxy_dir).unwrap();
     std::fs::set_permissions(&proxy_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let proxy = std::os::unix::net::UnixListener::bind(proxy_dir.join("p")).unwrap();
-    std::fs::set_permissions(proxy_dir.join("p"), std::fs::Permissions::from_mode(0o666))
-        .unwrap();
+    std::fs::set_permissions(proxy_dir.join("p"), std::fs::Permissions::from_mode(0o666)).unwrap();
     chown_tree(&world.run.join("b"), HUB);
     std::thread::spawn(move || {
         use std::io::{Read, Write};
@@ -856,7 +860,11 @@ PY
 
 /// Starts an instance with `network = allow` that tries `wanted` and then
 /// listens. Returns its id, the TCP port it listens on and its log.
-fn network_instance(world: &World, wanted: &[String], abstract_name: &str) -> (InstanceId, u16, String) {
+fn network_instance(
+    world: &World,
+    wanted: &[String],
+    abstract_name: &str,
+) -> (InstanceId, u16, String) {
     let script = NETWORK_PROGRAM
         .replace("WANTED", "wanted.txt")
         .replace("ABSTRACT", abstract_name);
@@ -1071,13 +1079,23 @@ fn an_instance_ends_with_its_network_and_a_network_left_behind_is_swept() {
     world.done(operation.clone());
     world.wait_for_log(&twice, "up");
     let twice_network = format!("openseat-n-i-{twice}.service");
-    let since = systemctl(&["show", &twice_network, "-p", "ActiveEnterTimestampMonotonic"]);
+    let since = systemctl(&[
+        "show",
+        &twice_network,
+        "-p",
+        "ActiveEnterTimestampMonotonic",
+    ]);
     let (code, message) = world.error(operation);
     assert_eq!(code, HelperErrorCode::Refused, "{message}");
     assert!(message.contains("exists already"), "{message}");
     assert_eq!(systemctl(&["is-active", &twice_network]).trim(), "active");
     assert_eq!(
-        systemctl(&["show", &twice_network, "-p", "ActiveEnterTimestampMonotonic"]),
+        systemctl(&[
+            "show",
+            &twice_network,
+            "-p",
+            "ActiveEnterTimestampMonotonic"
+        ]),
         since,
         "the network of a running instance was restarted"
     );

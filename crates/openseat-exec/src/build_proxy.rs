@@ -1,24 +1,35 @@
 //! The forward proxy that limits a build's network to the allowed package
 //! hosts.
 //!
-//! One proxy per build, on a loopback port used by that build alone. It
-//! serves `CONNECT` to the allowed hosts on port 443 and nothing else.
-//! Everything it refuses is written to the build's log, so that a publisher
-//! can see which host a package wanted.
+//! One proxy per build. It serves `CONNECT` to the allowed hosts on port
+//! 443 and nothing else. Everything it refuses is written to the build's
+//! log, so that a publisher can see which host a package wanted.
+//!
+//! It listens in one of two places:
+//!
+//! *   on a loopback TCP port used by that build alone (`start`): the
+//!     `process` backend, whose builds share the Hub's network;
+//! *   on a Unix socket in the build's runtime directory (`start_unix`):
+//!     the systemd backend. A build unit there has a network namespace
+//!     with nothing in it; a relay inside the unit carries the build's
+//!     proxy connections to this socket, and nothing else leaves the
+//!     unit. So there the proxy's list of hosts is the whole policy.
 //!
 //! The proxy limits a build only where the build cannot reach the network
 //! any other way. That is the build sandbox's `network_policy` protection;
 //! on a backend without it, the proxy is a request, not a barrier.
 
 use crate::logs;
+use openseat_types::paths::BUILD_RELAY_PORT;
 use std::collections::BTreeSet;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::task::{JoinHandle, JoinSet};
 
 /// The longest request head accepted.
@@ -80,6 +91,15 @@ pub struct BuildProxy {
     port: u16,
     shared: Arc<Shared>,
     accept: JoinHandle<()>,
+    /// The Unix socket's directory, made for this proxy and removed with
+    /// it.
+    socket_dir: Option<PathBuf>,
+}
+
+/// Where a proxy accepts connections.
+enum Listener {
+    Tcp(TcpListener),
+    Unix(UnixListener),
 }
 
 impl BuildProxy {
@@ -94,10 +114,71 @@ impl BuildProxy {
         .await
     }
 
+    /// Starts a proxy for the allowed hosts on port 443 that listens on a
+    /// Unix socket, for a build that has no network of its own. The
+    /// socket's directory is made here, for this build alone, and removed
+    /// when the proxy stops.
+    pub async fn start_unix(
+        allowed_hosts: Vec<String>,
+        log: PathBuf,
+        socket: PathBuf,
+    ) -> io::Result<Self> {
+        Self::start_unix_with(
+            BuildProxyConfig {
+                allowed_hosts,
+                allowed_ports: vec![443],
+                log,
+                connect_timeout: Duration::from_secs(30),
+            },
+            socket,
+        )
+        .await
+    }
+
+    pub async fn start_unix_with(config: BuildProxyConfig, socket: PathBuf) -> io::Result<Self> {
+        let dir = socket
+            .parent()
+            .filter(|dir| dir.parent().is_some())
+            .ok_or_else(|| io::Error::other("the proxy's socket has no directory of its own"))?
+            .to_path_buf();
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+            // Entered by a build's user on the way to its own directory;
+            // listed by nobody but the Hub.
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o711))?;
+        }
+        // New, and the Hub's alone until the helper lets the build's user
+        // in. A directory left by a build of the same id is not reused.
+        remove_socket_dir(&dir);
+        std::fs::create_dir(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        let bound = UnixListener::bind(&socket).and_then(|listener| {
+            // The directory decides who can connect: the helper gives it
+            // to the build's group. The socket itself is open, because
+            // the Hub cannot give a file to another user's group.
+            std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666))?;
+            Ok(listener)
+        });
+        let listener = match bound {
+            Ok(listener) => listener,
+            Err(e) => {
+                remove_socket_dir(&dir);
+                return Err(e);
+            }
+        };
+        let mut proxy = Self::serve_on(config, Listener::Unix(listener), BUILD_RELAY_PORT);
+        proxy.socket_dir = Some(dir);
+        Ok(proxy)
+    }
+
     pub async fn start_with(config: BuildProxyConfig) -> io::Result<Self> {
         // Loopback only, and a port the system chooses for this build.
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
         let port = listener.local_addr()?.port();
+        Ok(Self::serve_on(config, Listener::Tcp(listener), port))
+    }
+
+    fn serve_on(config: BuildProxyConfig, listener: Listener, port: u16) -> Self {
         let shared = Arc::new(Shared {
             allowed_hosts: config
                 .allowed_hosts
@@ -111,14 +192,17 @@ impl BuildProxy {
             report: Mutex::new(ProxyReport::default()),
         });
         let accept = tokio::spawn(accept_loop(listener, Arc::clone(&shared)));
-        Ok(Self {
+        Self {
             port,
             shared,
             accept,
-        })
+            socket_dir: None,
+        }
     }
 
-    /// The loopback port the build is pointed at.
+    /// The loopback port the build is pointed at: the proxy's own, or, for
+    /// a proxy on a Unix socket, the port of the relay inside the build's
+    /// unit.
     pub fn port(&self) -> u16 {
         self.port
     }
@@ -146,19 +230,45 @@ impl BuildProxy {
     }
 }
 
+/// Removes a proxy's socket and its directory. The directory holds the
+/// socket and nothing else; whatever else is there is left, and with it
+/// the directory.
+fn remove_socket_dir(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
 impl Drop for BuildProxy {
     fn drop(&mut self) {
         self.accept.abort();
+        if let Some(dir) = &self.socket_dir {
+            remove_socket_dir(dir);
+        }
     }
 }
 
-async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
+async fn accept_loop(listener: Listener, shared: Arc<Shared>) {
     // The connections live in this set, so that they end with the loop.
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
+            accepted = async {
+                match &listener {
+                    Listener::Tcp(tcp) => tcp.accept().await.map(|(stream, _)| {
+                        let stream: Box<dyn Stream> = Box::new(stream);
+                        stream
+                    }),
+                    Listener::Unix(unix) => unix.accept().await.map(|(stream, _)| {
+                        let stream: Box<dyn Stream> = Box::new(stream);
+                        stream
+                    }),
+                }
+            } => match accepted {
+                Ok(stream) => {
                     connections.spawn(serve(stream, Arc::clone(&shared)));
                 }
                 // Out of descriptors or the like: wait and go on.
@@ -168,6 +278,10 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
         }
     }
 }
+
+/// A client's connection: from a TCP port or from a Unix socket.
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 /// What a request head asks for.
 #[derive(Debug, PartialEq, Eq)]
@@ -211,7 +325,7 @@ fn parse_request(head: &[u8]) -> Option<Request> {
     })
 }
 
-async fn refuse(stream: &mut TcpStream, status: &str, why: &str) {
+async fn refuse(stream: &mut Box<dyn Stream>, status: &str, why: &str) {
     let answer = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
          Connection: close\r\n\r\n{why}",
@@ -221,7 +335,7 @@ async fn refuse(stream: &mut TcpStream, status: &str, why: &str) {
     let _ = stream.shutdown().await;
 }
 
-async fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
+async fn serve(mut stream: Box<dyn Stream>, shared: Arc<Shared>) {
     let mut head = Vec::new();
     let mut buf = [0u8; 1024];
     let read_head = async {
@@ -575,6 +689,103 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(n, 0);
         assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_proxy_on_a_unix_socket_serves_the_same_rules_and_has_no_tcp_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = shouting_server().await;
+        let socket = dir.path().join("run/b/build-1/p");
+        let proxy = BuildProxy::start_unix_with(
+            BuildProxyConfig {
+                allowed_hosts: vec!["localhost".into()],
+                allowed_ports: vec![target],
+                log: dir.path().join("build.log"),
+                connect_timeout: Duration::from_secs(5),
+            },
+            socket.clone(),
+        )
+        .await
+        .unwrap();
+        // The build is pointed at the relay's port inside its own unit,
+        // not at a port of the host: the proxy has none.
+        assert_eq!(proxy.port(), BUILD_RELAY_PORT);
+        assert_eq!(proxy.url(), "http://127.0.0.1:3128");
+        // The directory is the Hub's alone until the helper opens it to
+        // the build's group; its parent can be passed through, not listed.
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(socket.parent().unwrap()), 0o700);
+        assert_eq!(mode(&dir.path().join("run/b")), 0o711);
+
+        let request = |head: String| {
+            let socket = socket.clone();
+            async move {
+                let mut client = tokio::net::UnixStream::connect(&socket).await.unwrap();
+                client.write_all(head.as_bytes()).await.unwrap();
+                let mut answer = Vec::new();
+                let mut byte = [0u8; 1];
+                while !answer.ends_with(b"\r\n\r\n") {
+                    if client.read(&mut byte).await.unwrap() == 0 {
+                        break;
+                    }
+                    answer.push(byte[0]);
+                }
+                (client, String::from_utf8(answer).unwrap())
+            }
+        };
+        let (mut client, answer) =
+            request(format!("CONNECT localhost:{target} HTTP/1.1\r\n\r\n")).await;
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        client.write_all(b"through the socket").await.unwrap();
+        let mut buf = [0u8; 18];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"THROUGH THE SOCKET");
+        // A host that is not allowed is refused here as on a TCP port.
+        let (_c, answer) = request("CONNECT evil.example:443 HTTP/1.1\r\n\r\n".into()).await;
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        let (_c, answer) = request("GET http://localhost/ HTTP/1.1\r\n\r\n".into()).await;
+        assert!(answer.starts_with("HTTP/1.1 405 "), "{answer}");
+
+        let report = proxy.stop().await;
+        assert_eq!(report.denied, ["evil.example", "localhost"]);
+        // The socket and its directory go with the proxy.
+        assert!(!socket.exists());
+        assert!(!socket.parent().unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn a_socket_directory_left_by_an_earlier_build_is_not_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("b/build-2/p");
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        // What an earlier proxy of this id left: a dead socket file, and a
+        // directory open to a group.
+        std::fs::write(&socket, b"").unwrap();
+        std::fs::set_permissions(
+            socket.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o770),
+        )
+        .unwrap();
+        let proxy = BuildProxy::start_unix(vec![], dir.path().join("log"), socket.clone())
+            .await
+            .unwrap();
+        let mode = std::fs::metadata(socket.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o700);
+        assert!(tokio::net::UnixStream::connect(&socket).await.is_ok());
+        drop(proxy);
+        assert!(!socket.parent().unwrap().exists());
+
+        // A socket with no directory of its own would put the whole
+        // parent in front of a build.
+        assert!(
+            BuildProxy::start_unix(vec![], dir.path().join("log"), PathBuf::from("/p"))
+                .await
+                .is_err()
+        );
     }
 
     #[test]

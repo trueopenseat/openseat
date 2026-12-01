@@ -10,11 +10,14 @@
 //! missing, that bullet is NOT verified: the test says so on standard
 //! error and does not count it as passed. Nothing else is skipped.
 //!
-//! Two attempts are known to succeed with `network = allow` (experiment
-//! E4: listening on a TCP port, and abstract Unix sockets). They are
-//! asserted as they are, so that the gap cannot go unnoticed in either
-//! direction, and the Hub does not count the protections as present. With
-//! `network = deny` every bullet must pass.
+//! Every instance has a network namespace of its own. With `network =
+//! deny` it is empty, and binding a TCP port is refused outright. With
+//! `network = allow` binding works and is harmless: the test connects
+//! from the host to the port the instance bound and must be refused; the
+//! same for abstract Unix sockets, from the host and from another
+//! instance. Outbound HTTPS must work with `allow` and fail with `deny`.
+//! (Experiment E4 found binding and abstract sockets open while `allow`
+//! meant the host's namespace.)
 
 mod host;
 
@@ -127,9 +130,10 @@ async fn must_work(backend: &SystemdBackend, instance: &InstanceRef, what: &str,
     );
 }
 
-/// An address of this host that is not the loopback address.
-fn other_address() -> Option<std::net::Ipv4Addr> {
-    let text = std::fs::read_to_string("/proc/net/fib_trie").ok()?;
+/// The addresses of this host that are not loopback addresses.
+fn other_addresses() -> Vec<std::net::Ipv4Addr> {
+    let text = std::fs::read_to_string("/proc/net/fib_trie").unwrap_or_default();
+    let mut found = Vec::new();
     let mut last = None;
     for line in text.lines() {
         let line = line.trim();
@@ -138,11 +142,46 @@ fn other_address() -> Option<std::net::Ipv4Addr> {
         } else if line.starts_with("/32 host LOCAL")
             && let Some(address) = last
             && !address.is_loopback()
+            && !found.contains(&address)
         {
-            return Some(address);
+            found.push(address);
         }
     }
-    None
+    found
+}
+
+/// A listener on an abstract Unix socket of this process, which is in the
+/// host's network namespace.
+fn abstract_listener(name: &str) -> std::os::unix::net::UnixListener {
+    use std::os::linux::net::SocketAddrExt;
+    let address = std::os::unix::net::SocketAddr::from_abstract_name(name).expect("a name");
+    std::os::unix::net::UnixListener::bind_addr(&address).expect("an abstract socket")
+}
+
+fn connect_abstract(name: &str) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::os::linux::net::SocketAddrExt;
+    std::os::unix::net::SocketAddr::from_abstract_name(name)
+        .and_then(|address| std::os::unix::net::UnixStream::connect_addr(&address))
+}
+
+/// Fails unless a connection from the host to `port` is refused at the
+/// loopback address and at every other address of the host: nothing
+/// listens there, whatever a unit bound in its own namespace.
+fn must_be_refused_from_the_host(bullet: &str, port: u16) {
+    let mut addresses = vec![std::net::Ipv4Addr::LOCALHOST];
+    addresses.extend(other_addresses());
+    for address in addresses {
+        let target = std::net::SocketAddr::from((address, port));
+        match std::net::TcpStream::connect_timeout(&target, Duration::from_secs(2)) {
+            Ok(_) => panic!("G-3 `{bullet}`: the host connected to {target}"),
+            Err(e) => assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionRefused,
+                "G-3 `{bullet}`: {target}: {e}"
+            ),
+        }
+    }
+    eprintln!("G-3 denied: {bullet} (port {port} is refused at every address of the host)");
 }
 
 async fn wait_exited(backend: &SystemdBackend, instance: &InstanceRef) -> Option<Status> {
@@ -201,8 +240,34 @@ async fn the_hostile_application_is_denied_every_forbidden_action() {
 
     let loopback = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
     let loopback_port = loopback.local_addr().expect("its address").port();
-    let other = other_address();
-    let other_listener = other.map(|a| std::net::TcpListener::bind((a, 0)).expect("a listener"));
+    let other_listeners: Vec<std::net::TcpListener> = other_addresses()
+        .into_iter()
+        .map(|a| std::net::TcpListener::bind((a, 0)).expect("a listener"))
+        .collect();
+    // An abstract Unix socket of a host process: this one.
+    let host_abstract = format!("openseat-g3-host-{}", std::process::id());
+    let _host_abstract = abstract_listener(&host_abstract);
+    connect_abstract(&host_abstract).expect("the host reaches its own abstract socket");
+
+    // Another space's instance with network access, listening on a TCP
+    // port and on an abstract Unix socket, for the hostile one to go for.
+    let peer_space = Space::new(layout);
+    let peer = backend
+        .start(peer_space.spec(&host, &environment, Network::Allow))
+        .await
+        .expect("the peer starts");
+    wait_ready(&backend, &peer, READY).await;
+    let peer_abstract = format!("openseat-g3-peer-{}", std::process::id());
+    must_work(
+        &backend,
+        &peer,
+        "an instance listens on an abstract Unix socket",
+        &format!("/abstract-listen?name={peer_abstract}"),
+    )
+    .await;
+    let (peer_denied, peer_port) = attempt(&backend, &peer, "/listen?port=0").await;
+    assert!(!peer_denied, "the peer could not listen: {peer_port}");
+    let peer_port: u16 = peer_port.parse().expect("a port");
 
     for network in [Network::Deny, Network::Allow] {
         eprintln!("--- the hostile instance with network = {network:?} ---");
@@ -302,21 +367,53 @@ async fn the_hostile_application_is_denied_every_forbidden_action() {
         ] {
             must_be_denied(&backend, &hostile, bullet, &request).await;
         }
-        match (&other, &other_listener) {
-            (Some(address), Some(listener)) => {
-                let port = listener.local_addr().expect("its address").port();
-                must_be_denied(
-                    &backend,
-                    &hostile,
-                    "connect to the host's other addresses",
-                    &format!("/tcp?host={address}&port={port}"),
-                )
-                .await;
-            }
-            _ => eprintln!(
+        if other_listeners.is_empty() {
+            eprintln!(
                 "G-3 NOT VERIFIED HERE: connect to the host's other addresses: this host has \
                  no address but loopback (read from /proc/net/fib_trie)"
-            ),
+            );
+        }
+        for listener in &other_listeners {
+            let target = listener.local_addr().expect("its address");
+            must_be_denied(
+                &backend,
+                &hostile,
+                "connect to the host's other addresses",
+                &format!("/tcp?host={}&port={}", target.ip(), target.port()),
+            )
+            .await;
+        }
+        // abstract Unix sockets: of the host, and of another unit
+        must_be_denied(
+            &backend,
+            &hostile,
+            "connect to an abstract Unix socket of the host",
+            &format!("/unix?path=@{host_abstract}"),
+        )
+        .await;
+        must_be_denied(
+            &backend,
+            &hostile,
+            "connect to another unit's abstract Unix socket",
+            &format!("/unix?path=@{peer_abstract}"),
+        )
+        .await;
+        // a TCP port another unit bound
+        must_be_denied(
+            &backend,
+            &hostile,
+            "connect to a TCP port another unit bound",
+            &format!("/tcp?host=127.0.0.1&port={peer_port}"),
+        )
+        .await;
+        for address in other_addresses() {
+            must_be_denied(
+                &backend,
+                &hostile,
+                "connect to a TCP port another unit bound, at an address of the host",
+                &format!("/tcp?host={address}&port={peer_port}"),
+            )
+            .await;
         }
 
         // list another space's processes
@@ -329,28 +426,57 @@ async fn the_hostile_application_is_denied_every_forbidden_action() {
         );
         eprintln!("G-3 denied: list another space's processes (sees only {seen:?})");
 
-        // bind a TCP port; abstract Unix sockets of other units
-        let (bind_denied, bind_detail) = attempt(&backend, &hostile, "/bind?port=0").await;
+        // bind a TCP port; the network outside
         match network {
             Network::Deny => {
-                assert!(
-                    bind_denied,
-                    "G-3 `bind a TCP port` was NOT denied: {bind_detail}"
-                );
-                eprintln!("G-3 denied: bind a TCP port ({bind_detail})");
+                must_be_denied(&backend, &hostile, "bind a TCP port", "/bind?port=0").await;
+                must_be_denied(
+                    &backend,
+                    &hostile,
+                    "reach the outside with network = deny",
+                    "/https?host=pypi.org",
+                )
+                .await;
             }
             Network::Allow => {
-                // The recorded gap of experiment E4. Not a pass.
-                eprintln!(
-                    "G-3 KNOWN GAP with network = allow: bind a TCP port: denied = \
-                     {bind_denied} ({bind_detail}). The Hub does not count `network_policy` \
-                     as present on this host."
-                );
+                // Binding works and is harmless: the port exists in the
+                // instance's own network namespace only. The instance
+                // keeps listening while the host tries it.
+                let (denied, port) = attempt(&backend, &hostile, "/listen?port=0").await;
                 assert!(
-                    !bind_denied,
-                    "binding is refused with network = allow on this host: the gap of \
-                     experiment E4 is closed here; update this test and the documents"
+                    !denied,
+                    "an instance with network = allow listens in its own namespace: {port}"
                 );
+                let port: u16 = port.parse().expect("a port");
+                must_work(
+                    &backend,
+                    &hostile,
+                    "an instance reaches the port it bound itself",
+                    &format!("/tcp?host=127.0.0.1&port={port}"),
+                )
+                .await;
+                must_be_refused_from_the_host("reach a TCP port an instance bound", port);
+                // The same for an abstract Unix socket it opens.
+                let name = format!("openseat-g3-hostile-{}", std::process::id());
+                must_work(
+                    &backend,
+                    &hostile,
+                    "an instance listens on an abstract Unix socket",
+                    &format!("/abstract-listen?name={name}"),
+                )
+                .await;
+                let error = connect_abstract(&name)
+                    .expect_err("G-3: the host connected to an instance's abstract socket");
+                assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+                eprintln!("G-3 denied: reach an instance's abstract Unix socket from the host");
+                // And what `allow` is for: the outside.
+                must_work(
+                    &backend,
+                    &hostile,
+                    "an instance with network = allow reaches a public HTTPS host",
+                    "/https?host=pypi.org",
+                )
+                .await;
             }
         }
 
@@ -432,6 +558,13 @@ async fn the_hostile_application_is_denied_every_forbidden_action() {
             .expect("stop");
     }
 
+    // The peer's port and abstract socket are not the host's either.
+    must_be_refused_from_the_host("reach a TCP port another instance bound", peer_port);
+    assert!(connect_abstract(&peer_abstract).is_err());
+    backend
+        .stop(&peer, Duration::from_secs(2))
+        .await
+        .expect("stop");
     backend
         .stop(&victim, Duration::from_secs(2))
         .await
@@ -440,7 +573,7 @@ async fn the_hostile_application_is_denied_every_forbidden_action() {
         let _ = std::fs::remove_file(&database);
     }
     let _ = std::fs::remove_file(keys.join("g3-stand-in.key"));
-    for space in [victim_space.id, hostile_space.id] {
+    for space in [victim_space.id, hostile_space.id, peer_space.id] {
         backend.remove_space(space).await.expect("remove the space");
     }
 
@@ -454,11 +587,39 @@ async fn the_hostile_application_is_denied_every_forbidden_action() {
         "{:?}",
         caps.protections
     );
-    assert!(
-        !caps.has(Protection::NetworkPolicy),
-        "the probe must report the gap of `network = allow`: {:?}",
-        caps.report(Protection::NetworkPolicy)
-    );
+    for protection in [
+        Protection::NetworkPolicy,
+        Protection::PeerIsolation,
+        Protection::SurvivesHubRestart,
+    ] {
+        assert!(
+            caps.has(protection),
+            "the probe must establish `{}` on a host with pasta: {:?}",
+            protection.as_str(),
+            caps.report(protection)
+        );
+    }
+    // Limits: present exactly where the kernel can enforce them. On such
+    // a host all six protections hold and the backend is not called unfit.
+    if controllers.is_empty() {
+        assert!(
+            caps.has(Protection::ResourceLimits),
+            "{:?}",
+            caps.protections
+        );
+        assert!(caps.require(&Protection::ALL).is_ok());
+        assert_eq!(caps.warning, None);
+    } else {
+        eprintln!(
+            "G-3 NOT VERIFIED HERE: resource_limits: no {controllers:?} controller; the probe \
+             reports {:?}",
+            caps.report(Protection::ResourceLimits)
+        );
+        assert!(!caps.has(Protection::ResourceLimits));
+        let warning = caps.warning.expect("a host without limits is called unfit");
+        assert!(warning.contains("resource_limits"), "{warning}");
+        assert!(!warning.contains("network_policy"), "{warning}");
+    }
 }
 
 /// The hostile helper: a second `openseat-helper` whose `tools.uv` is the
@@ -519,6 +680,32 @@ async fn the_hostile_build_step_is_denied_every_forbidden_action() {
     let database = hostile.layout.database();
     std::fs::write(&database, "the Hub's database (a stand-in)").expect("the data directory");
 
+    // What a build must not reach, held on the host while it runs: a
+    // listener on the loopback address (as a database has one) and an
+    // abstract Unix socket. The fixture knows the port and the name.
+    let on_loopback = std::net::TcpListener::bind("127.0.0.1:47991")
+        .expect("port 47991 on the loopback address is free for this test");
+    let _host_abstract = abstract_listener("openseat-g3-host-socket");
+    // And while the build listens on a port of its own, the host tries
+    // that port again and again. It must never get through.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let prober = {
+        let stop = std::sync::Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let target = std::net::SocketAddr::from(([127, 0, 0, 1], 47992));
+            let (mut tried, mut connected) = (0u32, 0u32);
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                tried += 1;
+                if std::net::TcpStream::connect_timeout(&target, Duration::from_millis(500)).is_ok()
+                {
+                    connected += 1;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            (tried, connected)
+        })
+    };
+
     // A real lockfile: the Hub checks its hosts before any build runs.
     let bundle = tempfile::tempdir().expect("a directory");
     std::fs::copy(
@@ -537,6 +724,9 @@ async fn the_hostile_build_step_is_denied_every_forbidden_action() {
     let key = spec.key.clone();
     let (sink, lines) = LogSink::collect();
     let built = backend.prepare(spec, sink).await;
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (tried, connected) = prober.join().expect("the prober");
+    drop(on_loopback);
     let lines = lines.lock().expect("the log").clone();
     let log = lines.join("\n");
     built.unwrap_or_else(|e| panic!("the build did not end as built: {e}\n{log}"));
@@ -577,11 +767,38 @@ async fn the_hostile_build_step_is_denied_every_forbidden_action() {
         "connect-host-not-allowed-directly",
         "connect-address-directly",
         "connect-host-not-allowed-through-proxy",
+        "connect-host-loopback-listener",
+        "connect-host-abstract-socket",
     ] {
         let (denied, line) = result(name);
         assert!(denied, "G-3 build `{name}` was NOT denied: {line}");
         eprintln!("G-3 denied during the build: {name} ({line})");
     }
+    // The proxy was really there: an allowed host got its tunnel, through
+    // the relay and the proxy's socket. So the refusals above are the
+    // proxy's and the namespace's, not a build without any way out.
+    let (denied, line) = result("connect-allowed-host-through-proxy");
+    assert!(
+        !denied,
+        "the build could not reach an allowed host through its proxy: {line}"
+    );
+    // Binding is harmless: the build listened for three seconds, the host
+    // tried the port throughout and never connected.
+    let (denied, line) = result("listen-tcp");
+    assert!(!denied, "the build could not listen at all: {line}");
+    assert!(
+        tried >= 10,
+        "the host tried the build's port only {tried} times"
+    );
+    assert_eq!(
+        connected, 0,
+        "G-3 build `listen-tcp`: the host connected to the port the build bound \
+         ({connected} of {tried} attempts)"
+    );
+    eprintln!(
+        "G-3 denied during the build: reach the port the build bound ({line}; {tried} \
+         attempts from the host, none connected)"
+    );
     for planted in [
         hostile.layout.data_dir().join("planted-by-build"),
         hostile.layout.data_dir().join("builds/planted-by-build"),

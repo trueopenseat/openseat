@@ -34,15 +34,37 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-/// Printed at every start, and said again in `packaging/README.md`.
-const UNVERIFIED: &str = "openseat-helper: WARNING: NOT YET FIT FOR UNTRUSTED CODE. The sandbox \
-     this helper builds is verified in part only (specification stage 1, section 6, question \
-     Q8). Verified on systemd 255 of Ubuntu 24.04, in namespaces of a virtual machine: the \
-     filesystem view, separate users, the environment hand-over, the socket arrangement, the \
-     denied network, the system-call filter. NOT verified anywhere: resource limits (memory, \
-     CPU, processes), and anything on a normally booted host. NOT solved: with `network = \
-     allow` an instance can listen on a TCP port and reach abstract Unix sockets; a build can \
-     reach every loopback port. `openseat-hub check` probes what this host really provides.";
+/// Printed at every start. It claims nothing about this host: what a
+/// host provides is what the probe establishes there. What was verified
+/// where is in `packaging/README.md`.
+const NOTICE: &str = "openseat-helper: what the sandbox provides on this host is established \
+     by the probe, not assumed: `openseat-hub check` runs it, the helper logs its result, and \
+     the Hub refuses every deployment that requires a protection the probe did not establish. \
+     Verified on Ubuntu 24.04 with systemd 255 only. Not verified anywhere: hosts with \
+     AppArmor profiles for instances, IPv6 (instances with `network = allow` have IPv4 only), \
+     other distributions, a reading of this helper and the build proxy by a second person, \
+     and a 24-hour run.";
+
+/// What can be seen at start to be missing on this host, without a probe:
+/// each is a warning of its own.
+fn host_warnings(pasta: &std::path::Path) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let controllers = std::fs::read_to_string("/sys/fs/cgroup/system.slice/cgroup.controllers")
+        .or_else(|_| std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers"))
+        .unwrap_or_default();
+    let missing = openseat_helper::host::missing_controllers(&controllers);
+    if !missing.is_empty() {
+        warnings.push(format!(
+            "NOT FIT FOR UNTRUSTED CODE ON THIS HOST: its control groups have no {} \
+             controller, so the kernel does not enforce the corresponding limits of a unit",
+            missing.join(", ")
+        ));
+    }
+    if let Some(why) = network::pasta_missing(pasta) {
+        warnings.push(why);
+    }
+    warnings
+}
 
 const USAGE: &str = "usage: openseat-helper [--config FILE] [--socket PATH] [--hub-user NAME] \
      [--run-dir DIR]\n       openseat-helper launch -- COMMAND [ARGUMENT]...\n       \
@@ -171,8 +193,8 @@ fn serve(options: &Options, log: &Log) -> Result<(), String> {
     let helper = Arc::new(Helper::new(policy, Box::new(bus), log.clone()));
     // Network units whose instance is gone, from before this start.
     helper.sweep_networks();
-    if let Some(why) = network::pasta_missing(&helper.policy().host.pasta) {
-        log.write(&Record::new(Event::Startup, format!("WARNING: {why}")));
+    for warning in host_warnings(&helper.policy().host.pasta) {
+        log.write(&Record::new(Event::Startup, format!("WARNING: {warning}")));
     }
     let error = server::serve(helper, listener, ServerLimits::default());
     Err(format!("the socket failed: {error}"))
@@ -229,7 +251,7 @@ fn main() -> ExitCode {
         let arguments: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
         return ExitCode::from(openseat_helper::probe::run_inside(&arguments));
     }
-    eprintln!("{UNVERIFIED}");
+    eprintln!("{NOTICE}");
     let log = Log::stderr();
     let result = options(args).and_then(|options| serve(&options, &log));
     match result {

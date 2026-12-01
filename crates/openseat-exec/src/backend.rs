@@ -110,6 +110,11 @@ pub struct Capabilities {
     /// A standing warning to show wherever the backend's state is shown.
     /// Set by a backend that must not be used for real work.
     pub warning: Option<String>,
+    /// What an operator should know about the backend although it may be
+    /// used: what was not verified anywhere. Shown with the warnings at
+    /// start, in `check` and in `admin status`, not on every page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 impl Capabilities {
@@ -127,6 +132,7 @@ impl Capabilities {
                 .collect(),
             listen_modes: vec![ListenMode::Unix],
             warning: None,
+            note: None,
         }
     }
 

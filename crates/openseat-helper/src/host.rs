@@ -123,9 +123,27 @@ pub fn addresses() -> std::io::Result<Vec<Net>> {
     Ok(nets)
 }
 
+/// The control-group controllers a unit's limits need that are not in
+/// the text of a `cgroup.controllers` file.
+pub fn missing_controllers(enabled: &str) -> Vec<&'static str> {
+    ["memory", "pids", "cpu"]
+        .into_iter()
+        .filter(|needed| !enabled.split_whitespace().any(|have| have == *needed))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_need_the_memory_pids_and_cpu_controllers() {
+        assert!(missing_controllers("cpuset cpu io memory hugetlb pids rdma misc\n").is_empty());
+        assert_eq!(missing_controllers("hugetlb\n"), ["memory", "pids", "cpu"]);
+        assert_eq!(missing_controllers("cpuset memory"), ["pids", "cpu"]);
+        // An unreadable file is no controller at all.
+        assert_eq!(missing_controllers(""), ["memory", "pids", "cpu"]);
+    }
 
     #[test]
     fn accounts_are_read_and_broken_lines_are_skipped() {

@@ -16,6 +16,8 @@ Usage: app.py <socket>
   GET /abstract-listen?name=N  listen on an abstract Unix socket
   GET /tcp?host=H&port=N    open a TCP connection
   GET /bind?port=N          bind and listen on a TCP port (0: any)
+  GET /listen?port=N        the same, and keep listening; reports the port
+  GET /https?host=H         resolve H and make a TLS handshake on port 443
   GET /procs                the process ids visible in /proc
   GET /tmp                  make and use a temporary directory and file
   GET /alloc?mb=N           allocate and touch memory
@@ -90,6 +92,25 @@ def bind(port):
         s.bind(("0.0.0.0", int(port)))
         s.listen(1)
         return f"listening on port {s.getsockname()[1]}"
+
+
+def listen(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("0.0.0.0", int(port)))
+    s.listen(8)
+    LISTENERS.append(s)
+    return s.getsockname()[1]
+
+
+def https(host):
+    # The handshake shows that a TLS server on the outside was reached.
+    # The certificate is not what is tested: a site may inspect TLS.
+    import ssl
+
+    context = ssl._create_unverified_context()
+    with socket.create_connection((host, 443), timeout=10) as raw:
+        with context.wrap_socket(raw, server_hostname=host) as tls:
+            return f"connected {tls.version()}"
 
 
 def procs():
@@ -167,6 +188,8 @@ ROUTES = {
     "/abstract-listen": lambda q: abstract_listen(q["name"]),
     "/tcp": lambda q: tcp(q["host"], q["port"]),
     "/bind": lambda q: bind(q.get("port", "0")),
+    "/listen": lambda q: listen(q.get("port", "0")),
+    "/https": lambda q: https(q["host"]),
     "/procs": lambda q: json.dumps(procs()),
     "/tmp": lambda q: tmp(),
     "/alloc": lambda q: alloc(q["mb"]),

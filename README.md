@@ -23,18 +23,23 @@ machine where every publisher is trusted.
     application, and every package installation, runs as the Hub's own user
     and can read the Hub's database, its keys, and every space's files and
     secrets. It is the only backend that has actually been run.
-*   **The `systemd` backend is verified in part and is not yet fit for
-    untrusted code.** It and its root helper were run against systemd 255
-    of Ubuntu 24.04, in private namespaces of a virtual machine, not on a
-    normally booted host. Shown there, and kept as tests: the filesystem
-    view, separate users, the environment hand-over, the socket, the
-    denied network, real builds, a FastAPI deployment through the Hub.
-    **Not shown anywhere: resource limits** (that machine's control groups
-    have no memory, pids or cpu controller). **Not solved:** with
-    `network = "allow"` an instance can listen on a TCP port and reach
-    abstract Unix sockets. Not all six protections were shown, so it must
-    not be used to run untrusted code. See
-    [packaging/README.md](./packaging/README.md).
+*   **The `systemd` backend establishes its six protections by test on
+    each host, and has been run on Ubuntu 24.04 with systemd 255 only.**
+    `openseat-hub check` has the root helper attempt every forbidden
+    action in probe units; the Hub refuses deployments that require a
+    protection the probe did not see hold, and calls such a host "NOT FIT
+    FOR UNTRUSTED CODE ON THIS HOST". Kept as host tests: the filesystem
+    view, separate users, the environment hand-over, the socket, a
+    network namespace for every unit, real builds, resource limits, a
+    FastAPI deployment through the Hub. The limits were seen enforced on a
+    normally booted Ubuntu 24.04 in CI. The network namespaces (through
+    `pasta`, package `passt`) were added after that run and have so far
+    run only on systemd in private namespaces of a virtual machine; the
+    same tests run them in CI once its host job installs `passt`.
+    **Not verified anywhere:** the packaged unit files, hosts with
+    AppArmor profiles for instances, IPv6, other distributions, a second
+    person's reading of the helper and the build proxy, a 24-hour run.
+    See [packaging/README.md](./packaging/README.md).
 *   **Five content types work: FastAPI, Shiny for Python, Streamlit, Shiny
     for R and Plumber.** The two R types were run with the R packages of
     Ubuntu 24.04 only, and never against a public R repository.
@@ -85,27 +90,35 @@ Isolation and the host:
     helper's probe has run. The probe starts short-lived units in the
     sandbox of an instance and of a build and attempts each forbidden
     action; `openseat-hub check` and the Hub's start use it. A protection
-    counts only when every attempt on it was refused. On the one machine
-    that has run it, three of six were established, so with the default
-    `isolation.require` the Hub refuses every deployment there.
-*   Resource limits (memory, CPU, processes) have never been seen
-    enforced, and the path that reports an out-of-memory kill has run only
-    against stand-ins.
-*   `openseat-helper` prints a warning at every start that it is not yet
-    fit for untrusted code. Its unit files, with their hardening
-    directives, have not been started anywhere.
-*   Known gaps of the sandbox: with `network = "allow"` an instance can
-    listen on a TCP port and reach abstract Unix sockets (`SocketBindDeny`
-    has no effect on Ubuntu 24.04's systemd); a build can connect to every
-    loopback port of the host; the Hub's user could swap a directory for a
-    link between the helper's check and the mount; there is no size limit
-    on data directories or logs; the helper sees accounts in `/etc/passwd`
-    and `/etc/group` only, not those of LDAP or SSSD. The first two are
-    decisions for the specification's author; see
+    counts only when every attempt on it was refused. A host whose
+    control groups lack the memory, pids or cpu controller (a container,
+    some virtual machines) does not get `resource_limits`, and with the
+    default `isolation.require` the Hub refuses every deployment there.
+*   Resource limits (memory, CPU, processes) were seen enforced on a
+    normally booted Ubuntu 24.04 with systemd 255 in CI, with the
+    out-of-memory kill and its cause read from a real unit. Nowhere else.
+*   Every unit has a network namespace of its own. An instance with
+    `network = "allow"` reaches the outside through one `pasta` process
+    of its own (package `passt`; about 28 MiB of memory each), outbound
+    only and IPv4 only; nothing reaches a port it binds or its abstract
+    Unix sockets. A build has no network and reaches only the Hub's build
+    proxy. This was run in the namespaced systemd of a virtual machine;
+    the run on a normally booted host is the CI host job's, which must
+    install `passt`. This mechanism is more than the specification names
+    (systemd properties only) and awaits its author's confirmation; see
     `docs/research/experiments-systemd.md` there.
-*   The helper needs `libnss-systemd` on the host: systemd does not start
-    a unit as a user id without an account, and the helper writes the
-    accounts of unit users to `/run/userdb`.
+*   The unit files of `openseat-helper` and of the Hub, with their
+    hardening directives, have not been started anywhere.
+*   Known limits of the sandbox: the Hub's user could swap a directory
+    for a link between the helper's check and the mount; there is no size
+    limit on data directories or logs; the helper sees accounts in
+    `/etc/passwd` and `/etc/group` only, not those of LDAP or SSSD; an
+    instance with network access can reach other machines of the site's
+    network (not the host itself, and not link-local addresses).
+*   The helper needs `libnss-systemd` and `passt` on the host: systemd
+    does not start a unit as a user id without an account, and the helper
+    writes the accounts of unit users to `/run/userdb`; `pasta` gives
+    each instance with network access its own network namespace.
 *   The package that `scripts/build-release.sh` builds from `packaging/`
     was unpacked into a scratch directory only. Its post-installation
     script has not been run and no unit in it has been started. It cannot
