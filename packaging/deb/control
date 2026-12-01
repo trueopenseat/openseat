@@ -1,0 +1,18 @@
+Package: openseat-hub
+Version: 0.1.0
+Section: net
+Priority: optional
+Architecture: amd64
+Maintainer: trueseat <packages@trueopenseat.invalid>
+Homepage: https://github.com/trueopenseat/openseat
+Depends: systemd (>= 255), libc6 (>= 2.39), ca-certificates, adduser
+Recommends: acl
+Description: True Open Seat Hub: a server for data applications
+ Runs R Shiny, Python Shiny, FastAPI and Streamlit applications on one
+ host, each instance in a systemd unit of its own.
+ .
+ The package holds the server (openseat-hub), its privileged helper
+ (openseat-helper), the command-line client (openseat) and a pinned uv
+ binary in /usr/lib/openseat/uv, used to build Python environments.
+ .
+ Supported platform: Ubuntu 24.04, x86_64.

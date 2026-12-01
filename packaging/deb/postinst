@@ -1,0 +1,41 @@
+#!/bin/sh
+# After installation: the user, the directories, the configuration file,
+# and the helper's socket. The Hub is not started: the operator edits
+# /etc/openseat/hub.toml and runs `openseat-hub check` first.
+#
+# NOT RUN ANYWHERE YET. See packaging/README.md.
+set -e
+
+case "$1" in
+configure)
+    systemd-sysusers /usr/lib/sysusers.d/openseat.conf
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/openseat.conf
+
+    # The configuration is root's, readable by the Hub. An existing file
+    # is the operator's and is left alone.
+    if [ ! -e /etc/openseat/hub.toml ]; then
+        install -o root -g openseat -m 0640 \
+            /usr/share/doc/openseat-hub/hub.toml.example /etc/openseat/hub.toml
+    fi
+
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        systemctl enable openseat-helper.socket openseat-hub.service
+        systemctl start openseat-helper.socket
+        if [ -n "$2" ]; then
+            # An upgrade. Instances are units of their own and keep running.
+            systemctl try-restart openseat-helper.service openseat-hub.service
+        else
+            echo "openseat-hub: edit /etc/openseat/hub.toml, run 'openseat-hub check'," >&2
+            echo "openseat-hub: then 'systemctl start openseat-hub'." >&2
+        fi
+    fi
+    ;;
+abort-upgrade | abort-remove | abort-deconfigure) ;;
+*)
+    echo "postinst called with unknown argument '$1'" >&2
+    exit 1
+    ;;
+esac
+
+exit 0

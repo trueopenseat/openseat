@@ -1,0 +1,68 @@
+# True Open Seat Hub: the server. It handles all network input and runs as
+# the unprivileged user `openseat`. It never runs as root; what needs root
+# is done by openseat-helper.service on request.
+#
+# NOT INSTALLED OR STARTED ANYWHERE YET. See packaging/README.md.
+
+[Unit]
+Description=True Open Seat Hub
+Documentation=https://github.com/trueopenseat/openseat
+After=network-online.target openseat-helper.socket
+Wants=network-online.target
+# Without the helper nothing can be started in a sandbox.
+Requires=openseat-helper.socket
+
+[Service]
+Type=exec
+User=openseat
+Group=openseat
+# ASSUMED: the command that serves. The Hub's binary was not written when
+# this file was; correct it if the command differs.
+ExecStart=/usr/bin/openseat-hub serve --config /etc/openseat/hub.toml
+Restart=on-failure
+RestartSec=2s
+# Instances are units of their own. They are not in this unit's control
+# group, so stopping or restarting the Hub does not touch them.
+KillMode=control-group
+TimeoutStopSec=30s
+UMask=0077
+LimitNOFILE=65536
+
+# /run/openseat, for the instances' runtime directories. Kept when the Hub
+# stops: running instances have their sockets there.
+RuntimeDirectory=openseat
+RuntimeDirectoryMode=0711
+RuntimeDirectoryPreserve=yes
+
+# The only privilege: binding port 443.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+
+# The Hub writes to its data directory, its keys and /run/openseat only.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/openseat /etc/openseat/keys
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+# AF_UNIX for the helper and the instances' sockets.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

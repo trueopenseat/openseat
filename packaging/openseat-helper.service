@@ -1,0 +1,53 @@
+# The privileged helper of True Open Seat Hub. It runs as root, has no
+# network listener, and does a fixed list of things for the Hub: starting
+# and stopping the Hub's units, and creating, handing over and removing
+# directories owned by instance users.
+#
+# UNVERIFIED: the sandbox this helper builds has not been validated by the
+# experiments the specification requires. See packaging/README.md.
+
+[Unit]
+Description=True Open Seat helper (root)
+Documentation=https://github.com/trueopenseat/openseat
+Requires=openseat-helper.socket
+After=openseat-helper.socket dbus.socket
+
+[Service]
+Type=exec
+User=root
+# Under /usr, because the same program is the first program of every
+# instance unit, and /usr is what a unit can see.
+ExecStart=/usr/lib/openseat/openseat-helper --config /etc/openseat/hub.toml
+Restart=on-failure
+RestartSec=1s
+# Only the helper's own processes. The units it started are systemd's and
+# keep running when the helper stops.
+KillMode=control-group
+UMask=0077
+LimitNOFILE=65536
+
+# The helper needs root's rights over files of other users, and nothing of
+# the network. It talks to systemd over the system bus socket.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
+# Not PrivateNetwork: the helper reads the host's addresses from /proc/net
+# to deny them to instances. It can open no network socket all the same.
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+ProtectSystem=strict
+ReadWritePaths=/var/lib/openseat /run/openseat
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

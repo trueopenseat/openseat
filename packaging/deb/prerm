@@ -1,0 +1,26 @@
+#!/bin/sh
+# Before removal: stop the Hub and the helper. Instances are units of
+# their own; on removal they are stopped too, on upgrade they keep
+# running. Data in /var/lib/openseat and keys in /etc/openseat are kept.
+#
+# NOT RUN ANYWHERE YET. See packaging/README.md.
+set -e
+
+case "$1" in
+remove | deconfigure)
+    if [ -d /run/systemd/system ]; then
+        systemctl disable --now openseat-hub.service openseat-helper.socket || true
+        systemctl stop openseat-helper.service || true
+        # Nothing is left to supervise them.
+        systemctl stop 'openseat-i-*.service' 'openseat-b-*.service' || true
+        systemctl reset-failed 'openseat-i-*.service' 'openseat-b-*.service' || true
+    fi
+    ;;
+upgrade | failed-upgrade) ;;
+*)
+    echo "prerm called with unknown argument '$1'" >&2
+    exit 1
+    ;;
+esac
+
+exit 0

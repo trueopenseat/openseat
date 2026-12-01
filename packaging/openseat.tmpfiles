@@ -1,0 +1,21 @@
+# Directories of True Open Seat Hub. Install as
+# /usr/lib/tmpfiles.d/openseat.conf. Owners and modes are those of the
+# table in stage 1, section 1 "The host".
+#
+# hub.toml is root:openseat 0640; the package installs it (deb/postinst).
+#Type Path                               Mode User     Group    Age
+d     /etc/openseat                      0755 root     root     -
+d     /etc/openseat/keys                 0700 openseat openseat -
+d     /var/lib/openseat                  0700 openseat openseat -
+d     /var/lib/openseat/bundles          0700 openseat openseat -
+d     /var/lib/openseat/envs             0700 openseat openseat -
+d     /var/lib/openseat/builds           0700 openseat openseat -
+d     /var/lib/openseat/spaces           0700 openseat openseat -
+d     /var/lib/openseat/logs             0700 openseat openseat -
+d     /var/lib/openseat/logs/instances   0700 openseat openseat -
+d     /var/lib/openseat/logs/builds      0700 openseat openseat -
+d     /var/lib/openseat/logs/deployments 0700 openseat openseat -
+# Runtime directories of instances. Entered by instance users on the way
+# to their own directory, read by nobody but the Hub.
+d     /run/openseat                      0711 openseat openseat -
+d     /run/openseat/i                    0711 openseat openseat -

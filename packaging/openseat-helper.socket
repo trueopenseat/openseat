@@ -1,0 +1,22 @@
+# The socket of openseat-helper. Only the user `openseat` can connect: the
+# socket belongs to it with mode 0600, and its directory can be entered by
+# root and the group `openseat` only. The helper checks the caller's user
+# id again for every connection.
+#
+# NOT INSTALLED OR STARTED ANYWHERE YET. See packaging/README.md.
+
+[Unit]
+Description=True Open Seat helper socket
+
+[Socket]
+ListenStream=/run/openseat-helper/helper.sock
+SocketUser=openseat
+SocketGroup=openseat
+SocketMode=0600
+DirectoryMode=0750
+# The helper serves every connection itself.
+Accept=no
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
