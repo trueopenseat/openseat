@@ -1,0 +1,14 @@
+schema_version = 1
+
+[space]
+name = "fixture-api"
+type = "fastapi"
+title = "Deploy fixture"
+
+[runtime]
+entrypoint = "main:app"
+
+[capacity]
+min_instances = 1
+max_instances = 2
+startup_timeout = "1m"

@@ -58,6 +58,12 @@ ignore = "0.4"
 rpassword = "7.5"
 ctrlc = "3.5"
 axum = "0.8"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+http = "1"
+bytes = "1"
+httparse = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

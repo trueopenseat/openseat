@@ -1,0 +1,748 @@
+//! Handling a request for a space host: the entry point of the proxy.
+//!
+//! The order is that of the core specification, section 10: refuse what
+//! is malformed, resolve the space, serve the reserved path, apply the
+//! origin rule, authenticate, authorise, ask for a slot, rewrite and
+//! forward, and stream the answer.
+
+use crate::content_session::{self, CALLBACK_PATH, CookieKind, Cookies};
+use crate::forward::{self, BoxError, Finish, ProxyBody, Tracked};
+use crate::framing::FramingWatch;
+use crate::pages::{self, Page, PageText};
+use crate::resolve::{self, HostError, Resolved, SpaceResolver, SpaceRoute};
+use crate::slots::{Connector, DispatcherSlots, Grant, Slot, Slots};
+use crate::upgrade::{self, WebSocketOptions};
+use crate::{framing, origin, rewrite};
+use bytes::Bytes;
+use http::header::{AUTHORIZATION, CONNECTION, HOST, HeaderValue, WWW_AUTHENTICATE};
+use http::{Method, Request, Response, StatusCode, Version};
+use http_body_util::BodyExt;
+use hyper::body::Body;
+use hyper_util::rt::TokioIo;
+use openseat_dispatch::Dispatcher;
+use openseat_telemetry::metrics::spans;
+use openseat_telemetry::{Metrics, request_id};
+use openseat_types::config::HubConfig;
+use openseat_types::error::{Error, ErrorCode};
+use openseat_types::ports::{
+    AccessDecider, AccessDecision, ContentSessionValue, Signer, TokenValue, Viewer, Visitor,
+};
+use openseat_types::settings::Identity;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::time::Instant;
+use tracing::Instrument;
+
+/// What the listener knows about the connection a request came on.
+#[derive(Clone, Debug)]
+pub struct ConnInfo {
+    /// The address of the peer of the connection.
+    pub peer: SocketAddr,
+    /// Whether the connection itself is TLS.
+    pub tls: bool,
+    /// The watch of the connection's [`framing::Guarded`] wrapper. Without
+    /// it only the framing checks on parsed headers are made.
+    pub framing: Option<FramingWatch>,
+}
+
+impl ConnInfo {
+    pub fn new(peer: SocketAddr, tls: bool) -> Self {
+        Self {
+            peer,
+            tls,
+            framing: None,
+        }
+    }
+
+    #[must_use]
+    pub fn framing(mut self, watch: FramingWatch) -> Self {
+        self.framing = Some(watch);
+        self
+    }
+}
+
+/// The server settings the proxy needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyConfig {
+    /// `content.domain`: spaces are served at `<space>.<domain>`.
+    pub content_domain: String,
+    /// `server.trusted_proxies`.
+    pub trusted_proxies: Vec<IpAddr>,
+    /// `server.allow_insecure_cookies`.
+    pub allow_insecure_cookies: bool,
+    pub websocket: WebSocketOptions,
+    /// The `Retry-After` of a `503` that is not the dispatcher's.
+    pub retry_after: Duration,
+}
+
+impl ProxyConfig {
+    pub fn new(content_domain: impl Into<String>) -> Self {
+        Self {
+            content_domain: content_domain.into(),
+            trusted_proxies: Vec::new(),
+            allow_insecure_cookies: false,
+            websocket: WebSocketOptions::default(),
+            retry_after: Duration::from_secs(10),
+        }
+    }
+
+    /// From the server configuration. Without a content domain no host is
+    /// a space host.
+    pub fn from_config(config: &HubConfig) -> Self {
+        Self {
+            trusted_proxies: config.server.trusted_proxies.clone(),
+            allow_insecure_cookies: config.server.allow_insecure_cookies,
+            ..Self::new(config.content.domain.clone().unwrap_or_default())
+        }
+    }
+}
+
+struct Inner {
+    slots: Arc<dyn Slots>,
+    access: Arc<dyn AccessDecider>,
+    signer: Arc<dyn Signer>,
+    resolver: Arc<dyn SpaceResolver>,
+    config: ProxyConfig,
+    cookies: Cookies,
+    metrics: Option<Metrics>,
+}
+
+/// The proxy. Cheap to clone; one serves every connection.
+#[derive(Clone)]
+pub struct ProxyService {
+    inner: Arc<Inner>,
+}
+
+/// What is known about a request while it is handled.
+struct Rq {
+    id: String,
+    method: Method,
+    /// The client is a browser asking for a page: errors are pages.
+    html: bool,
+    /// The space's name once it is known; before that, nothing.
+    space: Option<String>,
+    started: Instant,
+}
+
+/// A response, and whether its request is counted later, when its body
+/// has ended.
+struct Answer {
+    response: Response<ProxyBody>,
+    counted_later: bool,
+}
+
+impl From<Response<ProxyBody>> for Answer {
+    fn from(response: Response<ProxyBody>) -> Self {
+        Self {
+            response,
+            counted_later: false,
+        }
+    }
+}
+
+impl ProxyService {
+    /// The proxy over the dispatcher. `connector` opens the connection to
+    /// the instance of a lease; the hub implements it with the backend.
+    pub fn new(
+        dispatcher: Arc<Dispatcher>,
+        connector: Arc<dyn Connector>,
+        access: Arc<dyn AccessDecider>,
+        signer: Arc<dyn Signer>,
+        resolver: Arc<dyn SpaceResolver>,
+        config: ProxyConfig,
+        metrics: Option<Metrics>,
+    ) -> Self {
+        Self::with_slots(
+            Arc::new(DispatcherSlots::new(dispatcher, connector)),
+            access,
+            signer,
+            resolver,
+            config,
+            metrics,
+        )
+    }
+
+    /// The proxy over any source of slots.
+    pub fn with_slots(
+        slots: Arc<dyn Slots>,
+        access: Arc<dyn AccessDecider>,
+        signer: Arc<dyn Signer>,
+        resolver: Arc<dyn SpaceResolver>,
+        config: ProxyConfig,
+        metrics: Option<Metrics>,
+    ) -> Self {
+        let cookies = Cookies::new(config.allow_insecure_cookies);
+        Self {
+            inner: Arc::new(Inner {
+                slots,
+                access,
+                signer,
+                resolver,
+                config,
+                cookies,
+                metrics,
+            }),
+        }
+    }
+
+    /// Whether a host is a space host: one label under the content
+    /// domain. The listener sends such requests here.
+    pub fn is_space_host(&self, host: &str) -> bool {
+        !matches!(
+            resolve::space_of_host(host, &self.inner.config.content_domain),
+            Err(HostError::NotContentHost)
+        )
+    }
+
+    /// Answers one request for a space host. It never fails: every
+    /// failure is a response.
+    ///
+    /// The connection must be served with upgrades enabled, or WebSockets
+    /// cannot pass.
+    pub async fn handle<B>(&self, request: Request<B>, conn: ConnInfo) -> Response<ProxyBody>
+    where
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<BoxError>,
+    {
+        let incoming = request
+            .headers()
+            .get(request_id::HEADER)
+            .and_then(|value| value.to_str().ok());
+        let mut rq = Rq {
+            id: request_id::accept_or_generate(incoming),
+            method: request.method().clone(),
+            html: pages::prefers_html(request.headers()),
+            space: None,
+            started: Instant::now(),
+        };
+        let span = tracing::info_span!(
+            "proxy.request",
+            otel.name = spans::PROXY_REQUEST,
+            request_id = %rq.id,
+            openseat.space = tracing::field::Empty,
+            openseat.instance = tracing::field::Empty,
+            openseat.slot_wait_ms = tracing::field::Empty,
+        );
+        let Answer {
+            mut response,
+            counted_later,
+        } = self.route(request, conn, &mut rq).instrument(span).await;
+        if let Ok(value) = HeaderValue::from_str(&rq.id) {
+            response.headers_mut().insert(rewrite::REQUEST_ID, value);
+        }
+        if !counted_later && let Some(metrics) = &self.inner.metrics {
+            metrics.request(
+                rq.started.elapsed(),
+                rq.method.as_str(),
+                response.status().as_u16(),
+                rq.space.as_deref(),
+            );
+        }
+        response
+    }
+
+    /// An error as the client can read it: a page for a browser, JSON for
+    /// anything else.
+    fn fail(
+        &self,
+        rq: &Rq,
+        page: Page,
+        status: StatusCode,
+        error: Error,
+        retry: Option<Duration>,
+    ) -> Response<ProxyBody> {
+        if rq.html {
+            let text = PageText {
+                space: rq.space.as_deref().unwrap_or(""),
+                message: &error.message,
+                request_id: &rq.id,
+                retry_s: retry.map_or(2, |r| r.as_secs()),
+            };
+            pages::html(page, status, &text, retry)
+        } else {
+            pages::json(status, error, &rq.id, retry)
+        }
+    }
+
+    fn fail_code(
+        &self,
+        rq: &Rq,
+        page: Page,
+        code: ErrorCode,
+        message: &str,
+    ) -> Response<ProxyBody> {
+        let status = code
+            .http_status()
+            .and_then(|s| StatusCode::from_u16(s).ok())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let retry =
+            (status == StatusCode::SERVICE_UNAVAILABLE).then_some(self.inner.config.retry_after);
+        self.fail(rq, page, status, Error::new(code, message), retry)
+    }
+
+    async fn route<B>(&self, mut request: Request<B>, conn: ConnInfo, rq: &mut Rq) -> Answer
+    where
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<BoxError>,
+    {
+        let inner = &*self.inner;
+
+        // 1. Framing. After a violation the connection is closed: nothing
+        // that follows on it can be trusted.
+        let violation = conn
+            .framing
+            .as_ref()
+            .and_then(FramingWatch::violation)
+            .or_else(|| framing::check_headers(request.headers()).err());
+        if let Some(violation) = violation {
+            let mut response = self.fail_code(
+                rq,
+                Page::Error,
+                ErrorCode::RequestInvalid,
+                violation.message(),
+            );
+            response
+                .headers_mut()
+                .insert(CONNECTION, HeaderValue::from_static("close"));
+            return response.into();
+        }
+        if request.method() == Method::CONNECT {
+            return self
+                .fail_code(
+                    rq,
+                    Page::Error,
+                    ErrorCode::RequestInvalid,
+                    "CONNECT is not supported on a space's address.",
+                )
+                .into();
+        }
+
+        // 2. The host, and who the client is.
+        let host = match request_host(&request) {
+            Some(host) => host,
+            None => {
+                return self
+                    .fail_code(
+                        rq,
+                        Page::Error,
+                        ErrorCode::RequestInvalid,
+                        "The request must name exactly one host.",
+                    )
+                    .into();
+            }
+        };
+        let forwarded = forward::forwarded(
+            request.headers(),
+            conn.peer.ip(),
+            conn.tls,
+            &host,
+            &inner.config.trusted_proxies,
+        );
+        let https = forwarded.https;
+
+        // 3. The space.
+        let label = match resolve::space_of_host(&forwarded.host, &inner.config.content_domain) {
+            Ok(label) => label,
+            Err(HostError::NotContentHost) => {
+                let error = Error::new(
+                    ErrorCode::RequestNotFound,
+                    "This server does not serve the host that was asked for.",
+                );
+                return self
+                    .fail(
+                        rq,
+                        Page::Error,
+                        StatusCode::MISDIRECTED_REQUEST,
+                        error,
+                        None,
+                    )
+                    .into();
+            }
+            Err(HostError::NoSuchSpace) => return self.no_space(rq).into(),
+        };
+        let route = match inner.resolver.resolve(&label).await {
+            Resolved::Found(route) => route,
+            Resolved::NotFound => return self.no_space(rq).into(),
+            Resolved::Unavailable => {
+                return self
+                    .fail_code(
+                        rq,
+                        Page::Error,
+                        ErrorCode::StorageDatabaseUnavailable,
+                        "The Hub cannot look up this space at the moment. Try again shortly.",
+                    )
+                    .into();
+            }
+        };
+        rq.space = Some(route.name.as_str().to_owned());
+        tracing::Span::current().record("openseat.space", route.name.as_str());
+
+        // 4. The reserved path is the Hub's and is never forwarded.
+        let path = request.uri().path().to_owned();
+        if content_session::is_reserved(&path) {
+            return self.reserved(&request, rq, &route, https).await.into();
+        }
+
+        // 5. The origin rule.
+        let websocket = upgrade::is_websocket(request.method(), request.headers());
+        if origin::is_checked(request.method(), websocket) {
+            let own = origin::own(https, &forwarded.host);
+            if !origin::is_allowed(request.headers(), own.as_deref(), &route.allowed_origins) {
+                return self
+                    .fail_code(
+                        rq,
+                        Page::Denied,
+                        ErrorCode::AuthOriginRefused,
+                        "The request comes from a page of another site, and this space does not accept requests from it.",
+                    )
+                    .into();
+            }
+        }
+
+        // 6. Who is asking.
+        let viewer = self.viewer(&request, https).await;
+
+        // 7. Whether they may.
+        let visitor = viewer.as_ref().map_or(Visitor::Anonymous, Visitor::Viewer);
+        let page_request = request.method() == Method::GET && rq.html && !websocket;
+        match inner.access.may_open(visitor, route.space_id).await {
+            AccessDecision::Allow => {}
+            AccessDecision::Unavailable => {
+                return self
+                    .fail_code(
+                        rq,
+                        Page::Error,
+                        ErrorCode::StorageDatabaseUnavailable,
+                        "The Hub cannot check access at the moment, because its database has been unreachable for too long. Try again shortly.",
+                    )
+                    .into();
+            }
+            AccessDecision::Deny if viewer.is_some() => {
+                return self
+                    .fail_code(
+                        rq,
+                        Page::Denied,
+                        ErrorCode::AuthForbidden,
+                        "You are signed in, but you do not have access to this space. Ask its owner to grant it.",
+                    )
+                    .into();
+            }
+            AccessDecision::Deny if page_request => {
+                let target = request
+                    .uri()
+                    .path_and_query()
+                    .map_or("/", |target| target.as_str());
+                let begun = content_session::begin(
+                    inner.access.as_ref(),
+                    inner.cookies,
+                    route.space_id,
+                    target,
+                    https,
+                )
+                .await;
+                return match begun {
+                    Ok(response) => response,
+                    Err(error) => self.fail_code(rq, Page::Error, error.code, &error.message),
+                }
+                .into();
+            }
+            AccessDecision::Deny => {
+                let mut response = self.fail_code(
+                    rq,
+                    Page::Denied,
+                    ErrorCode::AuthInvalidCredentials,
+                    "This space needs sign-in. Send a Hub token in the Authorization header, or open the space in a browser.",
+                );
+                response
+                    .headers_mut()
+                    .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+                return response.into();
+            }
+        }
+
+        // 8. A slot on an instance.
+        let mut wanted = openseat_dispatch::Request {
+            routing: inner
+                .cookies
+                .read(request.headers(), CookieKind::Route, https),
+            page: page_request,
+            websocket,
+            client: Some(forwarded.client.to_string()),
+            ..Default::default()
+        };
+        if let Some(viewer) = &viewer {
+            wanted = wanted.viewer(viewer);
+        }
+        let asked = Instant::now();
+        let grant = inner.slots.acquire(route.space_id, wanted).await;
+        tracing::Span::current()
+            .record("openseat.slot_wait_ms", asked.elapsed().as_millis() as u64);
+        let slot = match grant {
+            Grant::Granted(slot) => slot,
+            Grant::Wait(wait) => {
+                let error = Error::new(
+                    ErrorCode::SpaceAtCapacity,
+                    "The application is starting. This usually takes a few seconds.",
+                );
+                return self
+                    .fail(
+                        rq,
+                        Page::Starting,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        error,
+                        Some(wait.retry_after),
+                    )
+                    .into();
+            }
+            Grant::Refused(refusal) => {
+                let page = match refusal.code {
+                    ErrorCode::SpaceAtCapacity | ErrorCode::NodeAtCapacity => Page::Capacity,
+                    _ => Page::Error,
+                };
+                let status = refusal
+                    .code
+                    .http_status()
+                    .and_then(|s| StatusCode::from_u16(s).ok())
+                    .unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+                let retry =
+                    (status == StatusCode::SERVICE_UNAVAILABLE).then_some(refusal.retry_after);
+                let error = Error::new(refusal.code, refusal.message);
+                return self.fail(rq, page, status, error, retry).into();
+            }
+        };
+        tracing::Span::current().record("openseat.instance", slot.instance_id().as_str());
+
+        // 9. Rewrite and forward.
+        let client_upgrade = websocket.then(|| hyper::upgrade::on(&mut request));
+        let (mut parts, body) = request.into_parts();
+        rewrite::request_headers(
+            &mut parts.headers,
+            &rewrite::Outgoing {
+                viewer: viewer.as_ref(),
+                identity_headers: route.identity == Identity::Header,
+                space_id: route.space_id,
+                signer: inner.signer.as_ref(),
+                forwarded: &forwarded,
+                request_id: &rq.id,
+                websocket,
+                now_s: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+            },
+        );
+        if let Ok(value) = HeaderValue::from_str(&forwarded.host) {
+            parts.headers.insert(HOST, value);
+        }
+        let target = parts
+            .uri
+            .path_and_query()
+            .map_or("/", |target| target.as_str())
+            .to_owned();
+        let mut upstream = Request::new(body.map_err(Into::into).boxed_unsync());
+        *upstream.method_mut() = parts.method;
+        *upstream.version_mut() = Version::HTTP_11;
+        *upstream.headers_mut() = parts.headers;
+        *upstream.uri_mut() = match target.parse() {
+            Ok(uri) => uri,
+            Err(_) => {
+                return self
+                    .fail_code(
+                        rq,
+                        Page::Error,
+                        ErrorCode::RequestInvalid,
+                        "The request's path is not valid.",
+                    )
+                    .into();
+            }
+        };
+
+        let deadline = Instant::now() + route.request_timeout;
+        let (response, connection) = match forward::send(slot.as_ref(), upstream, deadline).await {
+            Ok(sent) => sent,
+            Err(error) => return self.gateway(rq, &route, slot.as_ref(), &error).into(),
+        };
+
+        // 10. The answer.
+        let mut set_cookies = Vec::new();
+        if let Some(cookie) = slot
+            .routing_value()
+            .and_then(|value| inner.cookies.set(CookieKind::Route, value, https))
+        {
+            set_cookies.push(cookie);
+        }
+        let status = response.status();
+        let switching = status == StatusCode::SWITCHING_PROTOCOLS;
+        let Some(client_upgrade) = client_upgrade.filter(|_| switching) else {
+            if switching {
+                // The request did not ask for another protocol.
+                let error = forward::ForwardError::Failed("unexpected 101".to_owned());
+                return self.gateway(rq, &route, slot.as_ref(), &error).into();
+            }
+            let (mut parts, body) = response.into_parts();
+            rewrite::response_headers(&mut parts.headers, &rq.id, &set_cookies, false);
+            let finish = Finish {
+                slot: Some(slot),
+                connection: Some(connection),
+                done: self.count_later(rq, status),
+            };
+            let body = Tracked::new(body, deadline, finish).boxed_unsync();
+            return Answer {
+                response: Response::from_parts(parts, body),
+                counted_later: true,
+            };
+        };
+
+        // A WebSocket. The instance has agreed; once the client has its
+        // `101`, the two connections are joined until one of them closes.
+        let mut response = response;
+        let upstream_upgrade = hyper::upgrade::on(&mut response);
+        if let Some(watch) = &conn.framing {
+            watch.set_opaque();
+        }
+        let options = inner.config.websocket;
+        tokio::spawn(
+            async move {
+                let joined = tokio::try_join!(client_upgrade, upstream_upgrade);
+                drop(connection);
+                match joined {
+                    Ok((client, upstream)) => {
+                        upgrade::pump(
+                            TokioIo::new(client),
+                            TokioIo::new(upstream),
+                            slot.as_ref(),
+                            options,
+                        )
+                        .await;
+                    }
+                    Err(error) => tracing::debug!(%error, "a WebSocket upgrade did not complete"),
+                }
+                // The slot is given back only now.
+                drop(slot);
+            }
+            .in_current_span(),
+        );
+        let (mut parts, _) = response.into_parts();
+        rewrite::response_headers(&mut parts.headers, &rq.id, &set_cookies, true);
+        Response::from_parts(parts, pages::empty_body()).into()
+    }
+
+    fn no_space(&self, rq: &Rq) -> Response<ProxyBody> {
+        self.fail_code(
+            rq,
+            Page::Error,
+            ErrorCode::RequestNotFound,
+            "No space is served at this address. Check the address.",
+        )
+    }
+
+    /// The answer when the instance did not: the error page, or JSON.
+    fn gateway(
+        &self,
+        rq: &Rq,
+        route: &SpaceRoute,
+        slot: &dyn Slot,
+        error: &forward::ForwardError,
+    ) -> Response<ProxyBody> {
+        tracing::warn!(
+            space = %route.name,
+            instance = %slot.instance_id(),
+            cause = error.cause(),
+            status = error.status().as_u16(),
+            "a proxied request got no answer from its instance",
+        );
+        self.fail(
+            rq,
+            Page::Error,
+            error.status(),
+            Error::new(error.code(), error.message()),
+            None,
+        )
+    }
+
+    /// What counts the request when its body has ended.
+    fn count_later(&self, rq: &Rq, status: StatusCode) -> Option<Box<dyn FnOnce() + Send>> {
+        let metrics = self.inner.metrics.clone()?;
+        let (method, space, started) = (rq.method.clone(), rq.space.clone(), rq.started);
+        Some(Box::new(move || {
+            metrics.request(
+                started.elapsed(),
+                method.as_str(),
+                status.as_u16(),
+                space.as_deref(),
+            );
+        }))
+    }
+
+    /// The viewer the request's credentials name: the content-session
+    /// cookie first, then a Hub token.
+    async fn viewer<B>(&self, request: &Request<B>, https: bool) -> Option<Viewer> {
+        let inner = &*self.inner;
+        if let Some(value) = inner
+            .cookies
+            .read(request.headers(), CookieKind::Content, https)
+        {
+            let value = ContentSessionValue::new(value);
+            if let Some(viewer) = inner.access.session(&value).await {
+                return Some(viewer);
+            }
+        }
+        let mut tokens = request.headers().get_all(AUTHORIZATION).iter();
+        let token = rewrite::bearer(tokens.next()?.as_bytes())?;
+        if tokens.next().is_some() {
+            return None;
+        }
+        inner.access.token(&TokenValue::new(token)).await
+    }
+
+    /// A request under `/.openseat/`.
+    async fn reserved<B>(
+        &self,
+        request: &Request<B>,
+        rq: &Rq,
+        route: &SpaceRoute,
+        https: bool,
+    ) -> Response<ProxyBody> {
+        let inner = &*self.inner;
+        if request.uri().path() != CALLBACK_PATH || request.method() != Method::GET {
+            return self.fail_code(
+                rq,
+                Page::Error,
+                ErrorCode::RequestNotFound,
+                "There is nothing at this address.",
+            );
+        }
+        let finished = content_session::finish(
+            inner.access.as_ref(),
+            inner.cookies,
+            route.space_id,
+            request.headers(),
+            request.uri().query().unwrap_or(""),
+            https,
+        )
+        .await;
+        match finished {
+            Ok(response) => response,
+            Err(error) => {
+                let mut response = self.fail_code(rq, Page::Denied, error.code, &error.message);
+                content_session::clear_state(&mut response, inner.cookies, https);
+                response
+            }
+        }
+    }
+}
+
+/// The host a request names: the authority of an absolute request target,
+/// else the one `Host` header.
+fn request_host<B>(request: &Request<B>) -> Option<String> {
+    let mut hosts = request.headers().get_all(HOST).iter();
+    let header = hosts.next();
+    if hosts.next().is_some() {
+        return None;
+    }
+    if let Some(authority) = request.uri().authority() {
+        return Some(authority.as_str().to_owned());
+    }
+    let host = header?.to_str().ok()?.trim();
+    (!host.is_empty()).then(|| host.to_owned())
+}

@@ -1,0 +1,407 @@
+//! Bounded disk use: the hourly clean-up of the database and the data
+//! directory, and the deletion of a space.
+
+use crate::util::remove_tree;
+use crate::{Deployer, locked};
+use openseat_store::model::{EnvironmentState, Millis, Space};
+use openseat_store::repo::{Store, StoreError};
+use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::id::{SpaceId, UserId};
+use serde_json::json;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// What one clean-up removed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetentionReport {
+    pub sessions: u64,
+    pub content_sessions: u64,
+    pub auth_codes: u64,
+    pub tokens: u64,
+    pub login_attempts: u64,
+    pub events: u64,
+    pub versions: u64,
+    /// Bundles whose files were removed.
+    pub bundles: u64,
+    pub environments: u64,
+    pub log_files: u64,
+    /// What could not be done, as text for the Hub's log. The rest of the
+    /// clean-up went on.
+    pub errors: Vec<String>,
+}
+
+fn millis(duration: Duration) -> Millis {
+    Millis::try_from(duration.as_millis()).unwrap_or(Millis::MAX)
+}
+
+/// Removes the files of a directory tree that were last written before
+/// `cutoff`. Returns how many.
+fn remove_old_files(dir: &Path, cutoff: SystemTime) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            removed += remove_old_files(&path, cutoff);
+        } else if meta.modified().is_ok_and(|at| at < cutoff) && std::fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+impl<S: Store + 'static> Deployer<S> {
+    /// How many versions the space keeps.
+    async fn versions_kept(&self, space: &Space) -> Result<usize> {
+        let defaults = match space.active_version_id {
+            Some(id) => self
+                .inner
+                .store
+                .version(id)
+                .await?
+                .map(|version| version.plan.defaults),
+            None => None,
+        };
+        let kept = space
+            .settings
+            .retention
+            .versions_kept
+            .or(defaults.and_then(|d| d.retention.versions_kept))
+            .unwrap_or(5);
+        Ok(usize::try_from(kept).unwrap_or(usize::MAX).max(1))
+    }
+
+    /// Deletes the versions of a space beyond its `versions_kept` newest.
+    /// The active version is never deleted, however old. Returns how many
+    /// were deleted.
+    pub(crate) async fn prune_versions(&self, space: SpaceId) -> Result<u64> {
+        let inner = &self.inner;
+        let space = self.space(space).await?;
+        let kept = self.versions_kept(&space).await?;
+        let versions = inner.store.list_versions(space.id).await?;
+        let mut deleted = 0;
+        for version in versions.into_iter().skip(kept) {
+            if space.active_version_id == Some(version.id) {
+                continue;
+            }
+            match inner.store.delete_version(version.id, self.now()).await {
+                Ok(()) => {
+                    deleted += 1;
+                    self.event(
+                        "version.deleted",
+                        space.id,
+                        None,
+                        None,
+                        json!({ "version": version.number }),
+                    );
+                }
+                // It became the active version meanwhile.
+                Err(StoreError::InUse) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// Removes the bundles of a space that no kept version uses and no
+    /// deployment in progress needs. The record of a bundle that a past
+    /// deployment names stays; its files go, and an upload of the same
+    /// content brings them back.
+    async fn prune_bundles(&self, space: SpaceId, now: Millis) -> Result<u64> {
+        let inner = &self.inner;
+        let mut needed: HashSet<_> = inner
+            .store
+            .list_versions(space)
+            .await?
+            .into_iter()
+            .map(|version| version.bundle_id)
+            .collect();
+        for deployment in inner.store.list_unfinished_deployments().await? {
+            needed.insert(deployment.bundle_id);
+        }
+        let grace = millis(inner.config.retention.unused_bundle);
+        let mut removed = 0;
+        for bundle in inner.store.list_bundles(space).await? {
+            let last_upload = inner
+                .bundles
+                .uploaded_at(bundle.id)
+                .unwrap_or(bundle.created_at)
+                .max(bundle.created_at);
+            if needed.contains(&bundle.id) || last_upload > now.saturating_sub(grace) {
+                continue;
+            }
+            match inner.store.delete_bundle(bundle.id).await {
+                Ok(()) | Err(StoreError::InUse) => {}
+                Err(e) => return Err(e.into()),
+            }
+            let dir = inner.layout.bundle(space, bundle.id);
+            if dir.exists() {
+                tokio::task::spawn_blocking(move || remove_tree(&dir))
+                    .await
+                    .map_err(|e| crate::util::internal(e.to_string()))?
+                    .map_err(|e| crate::util::io_error("cannot remove a bundle", &e))?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Deletes the environments that no version refers to and that have
+    /// not been used for `retention.env_unused`.
+    async fn prune_environments(&self, now: Millis) -> Result<u64> {
+        let inner = &self.inner;
+        let cutoff = now.saturating_sub(millis(inner.config.retention.env_unused));
+        let mut removed = 0;
+        for environment in inner.store.list_environments_unused_since(cutoff).await? {
+            let marked = match inner
+                .store
+                .set_environment_state(
+                    environment.id,
+                    environment.revision,
+                    EnvironmentState::Deleting,
+                    environment.size,
+                    self.now(),
+                )
+                .await
+            {
+                Ok(marked) => marked,
+                // A deployment took it up just now.
+                Err(StoreError::Conflict | StoreError::NotFound) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let environments = inner.environments.clone();
+            let key = environment.key.clone();
+            tokio::task::spawn_blocking(move || environments.remove(&key))
+                .await
+                .map_err(|e| crate::util::internal(e.to_string()))??;
+            match inner
+                .store
+                .delete_environment(marked.id, marked.revision)
+                .await
+            {
+                Ok(()) => removed += 1,
+                // A version refers to it again; its next deployment
+                // builds it anew.
+                Err(StoreError::InUse | StoreError::Conflict) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(removed)
+    }
+
+    /// One clean-up. The Hub calls it every hour with the present time.
+    ///
+    /// Deletes expired sessions, content sessions, codes and tokens,
+    /// login-attempt counts whose delay has passed, events older than
+    /// `retention.events` and log files older than `retention.logs`; and
+    /// applies version, bundle and environment retention. A part that
+    /// fails is reported and does not stop the others.
+    pub async fn run_once(&self, now: Millis) -> RetentionReport {
+        let inner = &self.inner;
+        let store = &inner.store;
+        let mut report = RetentionReport::default();
+        macro_rules! part {
+            ($field:ident, $what:literal, $work:expr) => {
+                match $work {
+                    Ok(n) => report.$field += n,
+                    Err(e) => report.errors.push(format!("{}: {}", $what, Error::from(e))),
+                }
+            };
+        }
+        part!(
+            sessions,
+            "expired sessions",
+            store.delete_expired_sessions(now).await
+        );
+        part!(
+            content_sessions,
+            "expired content sessions",
+            store.delete_expired_content_sessions(now).await
+        );
+        part!(
+            auth_codes,
+            "expired codes",
+            store.delete_expired_auth_codes(now).await
+        );
+        part!(
+            tokens,
+            "expired tokens",
+            store.delete_expired_tokens(now).await
+        );
+        part!(
+            login_attempts,
+            "login attempts",
+            store.delete_passed_login_attempts(now).await
+        );
+        let events_cutoff = now.saturating_sub(millis(inner.config.retention.events));
+        part!(
+            events,
+            "old events",
+            store.delete_events_before(events_cutoff).await
+        );
+
+        match store.list_spaces().await {
+            Ok(spaces) => {
+                for space in spaces {
+                    part!(versions, "versions", self.prune_versions(space.id).await);
+                    part!(bundles, "bundles", self.prune_bundles(space.id, now).await);
+                }
+            }
+            Err(e) => report.errors.push(format!("spaces: {e}")),
+        }
+        part!(
+            environments,
+            "environments",
+            self.prune_environments(now).await
+        );
+
+        let layout = inner.layout.clone();
+        let keep = inner.config.retention.logs;
+        report.log_files = tokio::task::spawn_blocking(move || {
+            let Some(cutoff) = SystemTime::now().checked_sub(keep) else {
+                return 0;
+            };
+            [
+                layout.deployment_logs(),
+                layout.build_logs(),
+                layout.instance_logs(),
+            ]
+            .iter()
+            .map(|dir| remove_old_files(dir, cutoff))
+            .sum()
+        })
+        .await
+        .unwrap_or(0);
+        inner.bundles.forget_uploads_before(
+            now.saturating_sub(millis(inner.config.retention.unused_bundle)),
+        );
+        report
+    }
+
+    /// Deletes a space: its deployment in progress is cancelled, its
+    /// instances are stopped, its records are deleted, and its data
+    /// directory, bundles, private environments and deployment logs are
+    /// removed. Events are kept. Safe to repeat.
+    pub async fn delete_space(&self, space_id: SpaceId, actor: Option<UserId>) -> Result<()> {
+        let inner = &self.inner;
+        let Some(space) = inner.store.space(space_id).await? else {
+            return Ok(());
+        };
+        // A deployment in progress would start instances of a space that
+        // is going away.
+        let running: Vec<_> = locked(&inner.running)
+            .values()
+            .filter(|running| running.space == space_id)
+            .map(|running| {
+                let _ = running.cancel.send(true);
+                running.done.clone()
+            })
+            .collect();
+        for mut done in running {
+            let ended = done.wait_for(|done| *done);
+            if tokio::time::timeout(Duration::from_secs(60), ended)
+                .await
+                .is_err()
+            {
+                return Err(Error::new(
+                    ErrorCode::DeployInProgress,
+                    format!(
+                        "a deployment of space `{}` did not stop; cancel it, then delete the \
+                         space again",
+                        space.name
+                    ),
+                ));
+            }
+        }
+        let gate = self.gate(space_id);
+        let held = gate.lock().await;
+        inner.dispatcher.remove_space(space_id).await;
+
+        // What the records name is collected before they go.
+        let mut private_keys = Vec::new();
+        for state in [
+            EnvironmentState::Building,
+            EnvironmentState::Ready,
+            EnvironmentState::Failed,
+            EnvironmentState::Deleting,
+        ] {
+            for environment in inner.store.list_environments_in_state(state).await? {
+                if environment.private_space_id == Some(space_id) {
+                    private_keys.push(environment.key);
+                }
+            }
+        }
+        let mut logs = Vec::new();
+        let mut before = None;
+        loop {
+            let page = inner.store.list_deployments(space_id, before, 200).await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            before = Some(last.id);
+            logs.extend(page.iter().map(|d| inner.logs.path(d.id)));
+        }
+
+        let mut revision = space.revision;
+        let mut deleted = false;
+        for _ in 0..8 {
+            match inner.store.delete_space_cascade(space_id, revision).await {
+                Ok(()) => {
+                    deleted = true;
+                    break;
+                }
+                Err(StoreError::Conflict) => match inner.store.space(space_id).await? {
+                    Some(current) => revision = current.revision,
+                    None => {
+                        deleted = true;
+                        break;
+                    }
+                },
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !deleted {
+            return Err(StoreError::Conflict.into());
+        }
+        drop(held);
+        self.forget_gate(space_id);
+
+        inner.backend.remove_space(space_id).await?;
+        let bundles: Option<PathBuf> = inner
+            .layout
+            .bundle(space_id, openseat_types::id::BundleId::new())
+            .parent()
+            .map(Path::to_path_buf);
+        let environments = inner.environments.clone();
+        tokio::task::spawn_blocking(move || {
+            for log in logs {
+                let _ = std::fs::remove_file(log);
+            }
+            for key in private_keys {
+                environments.remove(&key)?;
+            }
+            match bundles {
+                Some(dir) => remove_tree(&dir)
+                    .map_err(|e| crate::util::io_error("cannot remove the space's bundles", &e)),
+                None => Ok(()),
+            }
+        })
+        .await
+        .map_err(|e| crate::util::internal(e.to_string()))??;
+        self.event(
+            "space.deleted",
+            space_id,
+            actor,
+            None,
+            json!({ "name": space.name.as_str() }),
+        );
+        Ok(())
+    }
+}

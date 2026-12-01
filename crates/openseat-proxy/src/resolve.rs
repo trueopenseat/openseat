@@ -1,0 +1,193 @@
+//! Which space a host name means, and how the hub looks a space up.
+
+use openseat_types::id::{SpaceId, SpaceName};
+use openseat_types::plan::SlotUnit;
+use openseat_types::ports::PortFuture;
+use openseat_types::settings::Identity;
+use std::time::Duration;
+
+/// What the proxy needs to know about a space to serve a request for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceRoute {
+    pub space_id: SpaceId,
+    /// The space's own name, for the `openseat.space` attribute and the
+    /// pages. A request may have arrived under another name of the space.
+    pub name: SpaceName,
+    pub slot_unit: SlotUnit,
+    /// With `Header`, the identity headers are added to each request.
+    pub identity: Identity,
+    /// The limit on one proxied request. It does not apply to WebSockets.
+    pub request_timeout: Duration,
+    /// Further origins the space accepts state-changing requests and
+    /// WebSocket upgrades from, such as `https://tools.example.com`.
+    pub allowed_origins: Vec<String>,
+}
+
+/// The answer of [`SpaceResolver::resolve`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Resolved {
+    Found(SpaceRoute),
+    /// No space has this name.
+    NotFound,
+    /// The answer is not known: the database cannot be reached and the
+    /// name is not in the cache.
+    Unavailable,
+}
+
+/// Finds a space by the label of its host name. The hub implements it over
+/// the store, with a cache so that proxying survives a database outage.
+pub trait SpaceResolver: Send + Sync {
+    fn resolve<'a>(&'a self, name: &'a SpaceName) -> PortFuture<'a, Resolved>;
+}
+
+/// Why a host name does not name a space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostError {
+    /// The host is not one label under the content domain. Answer `421`.
+    NotContentHost,
+    /// The host is under the content domain, but its label cannot be the
+    /// name of a space. Answer `404`.
+    NoSuchSpace,
+}
+
+/// A host as it is compared: lower case, without its port and without the
+/// dot that may end a full name. `None` for a host that is empty or has
+/// characters no host name has.
+pub fn normalize_host(host: &str) -> Option<String> {
+    let host = host.trim();
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        // An IPv6 literal: `[::1]` or `[::1]:8443`.
+        let (addr, after) = rest.split_once(']')?;
+        if !(after.is_empty() || is_port(after.strip_prefix(':')?)) {
+            return None;
+        }
+        return Some(format!("[{}]", addr.to_ascii_lowercase()));
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) if is_port(port) => name,
+            Some(_) => return None,
+            None => host,
+        }
+    };
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let fine = !name.is_empty()
+        && name.len() <= 253
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'));
+    fine.then(|| name.to_ascii_lowercase())
+}
+
+fn is_port(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 5 && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The port of a `Host` value, if it names one.
+pub fn host_port(host: &str) -> Option<u16> {
+    let host = host.trim();
+    let after = match host.strip_prefix('[') {
+        Some(rest) => rest.split_once(']')?.1.strip_prefix(':')?,
+        None => host.rsplit_once(':')?.1,
+    };
+    after.parse().ok()
+}
+
+/// The space name in a host name: the single label in front of the content
+/// domain. The port is ignored, letters are compared without case, and a
+/// trailing dot is accepted.
+pub fn space_of_host(host: &str, content_domain: &str) -> Result<SpaceName, HostError> {
+    let domain = normalize_host(content_domain).ok_or(HostError::NotContentHost)?;
+    let host = normalize_host(host).ok_or(HostError::NotContentHost)?;
+    let label = host
+        .strip_suffix(&domain)
+        .and_then(|rest| rest.strip_suffix('.'))
+        .ok_or(HostError::NotContentHost)?;
+    if label.is_empty() || label.contains('.') {
+        // The domain itself, or a name two levels below it. A wildcard
+        // certificate covers neither, and no space lives there.
+        return Err(HostError::NotContentHost);
+    }
+    label.parse().map_err(|_| HostError::NoSuchSpace)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DOMAIN: &str = "apps.example.com";
+
+    fn name(host: &str) -> Result<String, HostError> {
+        space_of_host(host, DOMAIN).map(|n| n.as_str().to_owned())
+    }
+
+    #[test]
+    fn the_label_in_front_of_the_content_domain_is_the_space() {
+        assert_eq!(name("sales.apps.example.com").unwrap(), "sales");
+        assert_eq!(name("a-1.apps.example.com").unwrap(), "a-1");
+    }
+
+    #[test]
+    fn case_a_port_and_a_trailing_dot_do_not_matter() {
+        assert_eq!(name("Sales.Apps.Example.COM").unwrap(), "sales");
+        assert_eq!(name("sales.apps.example.com:8443").unwrap(), "sales");
+        assert_eq!(name("sales.apps.example.com.").unwrap(), "sales");
+        assert_eq!(name("sales.apps.example.com.:443").unwrap(), "sales");
+        assert_eq!(
+            space_of_host("sales.apps.example.com", "Apps.Example.com.")
+                .unwrap()
+                .as_str(),
+            "sales"
+        );
+    }
+
+    #[test]
+    fn a_host_outside_the_content_domain_is_not_a_space_host() {
+        for host in [
+            "apps.example.com",
+            ".apps.example.com",
+            "hub.example.com",
+            "sales.apps.example.com.evil.net",
+            "salesapps.example.com",
+            "evilapps.example.com",
+            "a.b.apps.example.com",
+            "sales.apps.example.org",
+            "",
+            "localhost",
+            "127.0.0.1",
+            "[::1]:443",
+            "sales.apps.example.com:port",
+            "sales.apps.example.com:",
+            "sales.apps.example.com:123456",
+            "sales.apps.example.com/x",
+            "sales.apps.example.com@evil.net",
+            "sales.apps.example.com..",
+            "sales .apps.example.com",
+            "s\u{e4}les.apps.example.com",
+        ] {
+            assert_eq!(name(host), Err(HostError::NotContentHost), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn a_label_that_cannot_be_a_space_name_is_no_space() {
+        for host in [
+            "1abc.apps.example.com",
+            "-a.apps.example.com",
+            "a_b.apps.example.com",
+            &format!("{}.apps.example.com", "a".repeat(64)),
+        ] {
+            assert_eq!(name(host), Err(HostError::NoSuchSpace), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn ports_are_read_from_names_and_address_literals() {
+        assert_eq!(host_port("a.example.com:8443"), Some(8443));
+        assert_eq!(host_port("a.example.com"), None);
+        assert_eq!(host_port("[::1]:8080"), Some(8080));
+        assert_eq!(host_port("[::1]"), None);
+        assert_eq!(host_port("a.example.com:99999"), None);
+        assert_eq!(normalize_host("[::1]:8080").unwrap(), "[::1]");
+        assert_eq!(normalize_host("[::1]x"), None);
+    }
+}

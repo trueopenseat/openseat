@@ -2176,12 +2176,21 @@ dependencies = [
 name = "openseat-deploy"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "openseat-content",
  "openseat-dispatch",
  "openseat-exec",
  "openseat-secrets",
  "openseat-store",
+ "openseat-telemetry",
  "openseat-types",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -2244,8 +2253,21 @@ dependencies = [
 name = "openseat-proxy"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "http-body-util",
+ "httparse",
+ "hyper",
+ "hyper-util",
  "openseat-dispatch",
+ "openseat-telemetry",
  "openseat-types",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

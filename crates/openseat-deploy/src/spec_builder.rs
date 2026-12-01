@@ -1,0 +1,722 @@
+//! From a version to what the dispatcher runs: the plan, the effective
+//! settings, the secrets and the variables the Hub provides become a
+//! `WantedSpec`, whose template makes the spec of each instance.
+
+use crate::config::{DeployConfig, SpaceAddress};
+use crate::util::{internal, io_error};
+use openseat_content::{ENV_SCRIPT_DIR, RUNTIME_SCRIPTS};
+use openseat_dispatch::{SpecTemplate, WantedSpec};
+use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::id::{InstanceId, SpaceId, VersionId};
+use openseat_types::paths::Layout;
+use openseat_types::plan::{EnvironmentPlan, Placeholders, Plan};
+use openseat_types::settings::{EffectiveSettings, SpaceSettings, resolve};
+use openseat_types::spec::{InstanceMetadata, InstanceSpec, Limits, SpecHashInput, spec_hash};
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+type Env = BTreeMap<String, String>;
+
+/// The directories every instance finds its programs in, after those of
+/// its environment.
+const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+
+/// The five sources of an instance's environment, in the order of the
+/// core specification, section 9: where two set one name, the earlier
+/// field wins.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EnvSources {
+    /// 1. What the Hub provides, and what the environment kind needs.
+    pub provided: Env,
+    /// 2. The space's secrets.
+    pub secrets: Env,
+    /// 3. The space's plain variables, from `[launch] env`.
+    pub plain: Env,
+    /// 4. The plan's variables, set by the content type.
+    pub plan: Env,
+    /// 5. The operator's defaults for every instance.
+    pub server_defaults: Env,
+}
+
+impl EnvSources {
+    /// The environment of an instance. Nothing else reaches it: nothing of
+    /// the Hub's own environment is passed on.
+    pub fn merge(&self) -> Env {
+        let mut env = Env::new();
+        for source in [
+            &self.server_defaults,
+            &self.plan,
+            &self.plain,
+            &self.secrets,
+            &self.provided,
+        ] {
+            for (name, value) in source {
+                env.insert(name.clone(), value.clone());
+            }
+        }
+        env
+    }
+}
+
+/// Everything about a space and one of its versions that a spec is made
+/// from.
+#[derive(Clone, Debug)]
+pub struct SpecInputs {
+    pub space_id: SpaceId,
+    pub space_name: String,
+    pub content_type: String,
+    /// The space's own settings, before defaults.
+    pub settings: SpaceSettings,
+    pub version_id: VersionId,
+    pub version_number: u32,
+    pub plan: Plan,
+    pub bundle_path: PathBuf,
+    pub environment_key: String,
+    pub env_path: PathBuf,
+    pub interpreter_path: PathBuf,
+    pub space_data_path: PathBuf,
+    /// The secrets, opened.
+    pub secrets: Env,
+    pub secrets_revision: u64,
+}
+
+/// The variables an environment kind needs to work. The first map is part
+/// of source 1 and cannot be overridden; the second holds conveniences
+/// that every other source overrides.
+fn kind_env(plan: &EnvironmentPlan, env_path: &Path, interpreter: &Path) -> (Env, Env) {
+    let env = env_path.to_string_lossy();
+    let mut fixed = Env::new();
+    let mut soft = Env::new();
+    match plan {
+        EnvironmentPlan::PythonUv { .. } => {
+            fixed.insert("VIRTUAL_ENV".into(), env.to_string());
+            fixed.insert("PATH".into(), format!("{env}/bin:{SYSTEM_PATH}"));
+            // Output reaches the log as it is written, so that the last
+            // lines of an instance that fails are not lost in a buffer.
+            soft.insert("PYTHONUNBUFFERED".into(), "1".into());
+        }
+        EnvironmentPlan::RRenv { .. } => {
+            fixed.insert("R_LIBS".into(), format!("{env}/library"));
+            fixed.insert(
+                "PATH".into(),
+                match r_bin(interpreter) {
+                    Some(bin) => format!("{bin}:{SYSTEM_PATH}"),
+                    None => SYSTEM_PATH.to_owned(),
+                },
+            );
+            fixed.insert("RENV_CONFIG_AUTOLOADER_ENABLED".into(), "FALSE".into());
+        }
+    }
+    (fixed, soft)
+}
+
+/// The `bin` directory of an R installation: `{r}`.
+fn r_bin(interpreter: &Path) -> Option<String> {
+    interpreter
+        .parent()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .filter(|dir| !dir.is_empty())
+}
+
+/// The variables the Hub provides that are the same for every instance of
+/// the space.
+fn provided_env(inputs: &SpecInputs, address: &SpaceAddress) -> Env {
+    let data = inputs.space_data_path.to_string_lossy().into_owned();
+    let mut env = Env::new();
+    env.insert("OPENSEAT_SPACE".into(), inputs.space_name.clone());
+    env.insert("OPENSEAT_SPACE_ID".into(), inputs.space_id.to_string());
+    env.insert("OPENSEAT_CONTENT_TYPE".into(), inputs.content_type.clone());
+    env.insert("OPENSEAT_VERSION".into(), inputs.version_number.to_string());
+    env.insert("OPENSEAT_URL".into(), address.url.clone());
+    env.insert("OPENSEAT_BASE_PATH".into(), address.base_path.clone());
+    env.insert("OPENSEAT_DATA_DIR".into(), data.clone());
+    env.insert("HOME".into(), data);
+    env
+}
+
+/// The settings of a space with every value decided, checked against the
+/// rules and the operator's limits, and with a launch command that names
+/// only known placeholders.
+pub fn effective_settings(
+    settings: &SpaceSettings,
+    plan: &Plan,
+    config: &DeployConfig,
+) -> Result<EffectiveSettings> {
+    let effective = resolve(
+        settings,
+        &plan.defaults,
+        &config.server_defaults,
+        &config.operator_limits,
+    )?;
+    if let Some(command) = &effective.command {
+        let probe = Placeholders {
+            socket: String::new(),
+            base_path: String::new(),
+            env: String::new(),
+            bundle: String::new(),
+            space_data: String::new(),
+            r: Some(String::new()),
+        };
+        for part in command {
+            probe.substitute(part).map_err(|e| {
+                Error::new(
+                    ErrorCode::SettingsInvalid,
+                    format!("`[launch] command`: {}", e.message),
+                )
+            })?;
+        }
+    }
+    Ok(effective)
+}
+
+/// Makes the spec of each instance of one version.
+struct Template {
+    space_id: SpaceId,
+    version_id: VersionId,
+    layout: Layout,
+    base_path: String,
+    /// The plan's command, or the space's own.
+    command: Vec<String>,
+    workdir: String,
+    plan_env: Env,
+    /// Sources 1, 2, 3 and 5; the plan's variables are added per instance,
+    /// because they may name the socket.
+    sources: EnvSources,
+    bundle_path: PathBuf,
+    env_path: PathBuf,
+    interpreter_path: PathBuf,
+    space_data_path: PathBuf,
+    r: Option<String>,
+    limits: Limits,
+    network: openseat_types::settings::Network,
+}
+
+impl SpecTemplate for Template {
+    fn instance_spec(&self, instance: &InstanceId) -> Result<InstanceSpec> {
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let values = Placeholders {
+            socket: text(&self.layout.instance_socket(instance)),
+            base_path: self.base_path.clone(),
+            env: text(&self.env_path),
+            bundle: text(&self.bundle_path),
+            space_data: text(&self.space_data_path),
+            r: self.r.clone(),
+        };
+        let command = self
+            .command
+            .iter()
+            .map(|part| values.substitute(part))
+            .collect::<Result<Vec<_>>>()?;
+        let mut sources = self.sources.clone();
+        for (name, value) in &self.plan_env {
+            sources.plan.insert(name.clone(), values.substitute(value)?);
+        }
+        sources
+            .provided
+            .insert("OPENSEAT_INSTANCE".into(), instance.to_string());
+        Ok(InstanceSpec {
+            instance_id: instance.clone(),
+            space_id: self.space_id,
+            version_id: self.version_id,
+            command,
+            env: sources.merge(),
+            workdir: PathBuf::from(values.substitute(&self.workdir)?),
+            bundle_path: self.bundle_path.clone(),
+            env_path: self.env_path.clone(),
+            interpreter_path: self.interpreter_path.clone(),
+            space_data_path: self.space_data_path.clone(),
+            limits: self.limits.clone(),
+            network: self.network,
+            // The dispatcher writes the metadata itself.
+            metadata: InstanceMetadata {
+                instance_id: instance.clone(),
+                space_id: self.space_id,
+                version_id: self.version_id,
+                spec_hash: String::new(),
+                started_at: 0,
+            },
+        })
+    }
+}
+
+/// What a space should run for one version.
+///
+/// Errors: those of [`effective_settings`].
+pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Result<WantedSpec> {
+    let effective = effective_settings(&inputs.settings, &inputs.plan, config)?;
+    let address = config.address.address(&inputs.space_name);
+    let (kind_fixed, kind_soft) = kind_env(
+        &inputs.plan.environment,
+        &inputs.env_path,
+        &inputs.interpreter_path,
+    );
+    let mut provided = provided_env(&inputs, &address);
+    provided.extend(kind_fixed);
+    let mut server_defaults = kind_soft;
+    server_defaults.extend(config.default_env.clone());
+
+    let limits = Limits {
+        cpu: effective.cpu,
+        memory: effective.memory,
+        pids: effective.pids,
+    };
+    let interpreter_text = inputs.interpreter_path.to_string_lossy().into_owned();
+    // The hash covers the operator's defaults too, so that instances are
+    // replaced after the operator changes one.
+    let mut hashed_env = server_defaults.clone();
+    hashed_env.extend(provided.clone());
+    let hash = spec_hash(&SpecHashInput {
+        plan: &inputs.plan,
+        launch_command: effective.command.as_deref(),
+        launch_env: &effective.env,
+        limits: &limits,
+        network: effective.network,
+        identity: effective.identity,
+        secrets_revision: inputs.secrets_revision,
+        environment_key: &inputs.environment_key,
+        interpreter_path: &interpreter_text,
+        provided_env: &hashed_env,
+    });
+
+    let r = match inputs.plan.environment {
+        EnvironmentPlan::RRenv { .. } => r_bin(&inputs.interpreter_path),
+        EnvironmentPlan::PythonUv { .. } => None,
+    };
+    let template = Template {
+        space_id: inputs.space_id,
+        version_id: inputs.version_id,
+        layout: layout.clone(),
+        base_path: address.base_path,
+        command: effective
+            .command
+            .clone()
+            .unwrap_or_else(|| inputs.plan.launch.command.clone()),
+        workdir: inputs.plan.launch.workdir.clone(),
+        plan_env: inputs.plan.launch.env.clone(),
+        sources: EnvSources {
+            provided,
+            secrets: inputs.secrets,
+            plain: effective.env.clone(),
+            plan: Env::new(),
+            server_defaults,
+        },
+        bundle_path: inputs.bundle_path,
+        env_path: inputs.env_path,
+        interpreter_path: inputs.interpreter_path,
+        space_data_path: inputs.space_data_path,
+        r,
+        limits,
+        network: effective.network,
+    };
+    Ok(WantedSpec {
+        space_name: inputs.space_name,
+        content_type: inputs.content_type,
+        spec_hash: hash,
+        version_id: inputs.version_id,
+        version: inputs.version_number,
+        slot_unit: inputs.plan.slot_unit,
+        readiness: inputs.plan.readiness.clone(),
+        settings: effective,
+        template: Arc::new(template),
+    })
+}
+
+/// Writes the launch scripts a content type's plans name into an
+/// environment, under `<env>/openseat/`. Safe to repeat. The environment
+/// is read-only after its build; its directory is opened for the write and
+/// closed again.
+pub fn install_runtime_scripts(content_type: &str, env_dir: &Path) -> Result<()> {
+    let scripts: Vec<_> = RUNTIME_SCRIPTS
+        .iter()
+        .filter(|script| script.content_type == content_type)
+        .collect();
+    if scripts.is_empty() {
+        return Ok(());
+    }
+    let failed =
+        |e: std::io::Error| io_error("cannot write a launch script into the environment", &e);
+    let dir = env_dir.join(ENV_SCRIPT_DIR);
+    let up_to_date = |script: &&openseat_content::RuntimeScript| {
+        fs::read(dir.join(script.file_name)).is_ok_and(|have| have == script.text.as_bytes())
+    };
+    if scripts.iter().all(up_to_date) {
+        return Ok(());
+    }
+    fs::create_dir_all(env_dir).map_err(failed)?;
+    let env_mode = mode_of(env_dir).map_err(failed)?;
+    fs::set_permissions(env_dir, fs::Permissions::from_mode(env_mode | 0o200)).map_err(failed)?;
+    let written = (|| {
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+        for script in &scripts {
+            // Written beside and renamed, so that an instance never reads
+            // half a script.
+            let tmp = dir.join(format!(".{}.tmp", script.file_name));
+            fs::write(&tmp, script.text)?;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o444))?;
+            fs::rename(&tmp, dir.join(script.file_name))?;
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555))
+    })();
+    let restored = fs::set_permissions(env_dir, fs::Permissions::from_mode(env_mode));
+    written.map_err(failed)?;
+    restored.map_err(failed)?;
+    if scripts.iter().all(up_to_date) {
+        Ok(())
+    } else {
+        Err(internal(
+            "a launch script was not written into the environment",
+        ))
+    }
+}
+
+fn mode_of(path: &Path) -> std::io::Result<u32> {
+    Ok(fs::symlink_metadata(path)?.permissions().mode() & 0o7777)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AddressRule, RetentionPeriods, StepTimeouts};
+    use openseat_content::{MemoryBundle, Platform, Registry, SpaceInfo};
+    use openseat_types::settings::{OperatorLimits, ServerDefaults};
+    use std::time::Duration;
+
+    pub(crate) fn config() -> DeployConfig {
+        DeployConfig {
+            node_id: "node-1".into(),
+            bundle_limits: crate::bundle::BundleLimits {
+                archive_bytes: 1 << 20,
+                expanded_bytes: 1 << 22,
+                files: 1000,
+            },
+            operator_limits: OperatorLimits::default(),
+            server_defaults: ServerDefaults::default(),
+            default_env: Env::new(),
+            address: AddressRule::Subdomain {
+                scheme: "https".into(),
+                domain: "apps.example.com".into(),
+            },
+            platform: Platform::default(),
+            required_protections: Vec::new(),
+            timeouts: StepTimeouts::default(),
+            retention: RetentionPeriods {
+                env_unused: Duration::from_secs(30 * 86_400),
+                logs: Duration::from_secs(14 * 86_400),
+                events: Duration::from_secs(90 * 86_400),
+                unused_bundle: Duration::from_secs(86_400),
+            },
+        }
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> Env {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    fn plan_of(content_type: &str, files: &[(&str, &str)]) -> Plan {
+        let mut bundle = MemoryBundle::new();
+        for (name, text) in files {
+            bundle = bundle.with_file(*name, *text);
+        }
+        Registry::builtin()
+            .unwrap()
+            .plan(
+                content_type,
+                &bundle,
+                &Default::default(),
+                &SpaceInfo {
+                    name: "api".into(),
+                    base_path: String::new(),
+                },
+                &Platform::default(),
+            )
+            .unwrap()
+    }
+
+    fn fastapi_plan() -> Plan {
+        plan_of(
+            "fastapi",
+            &[
+                ("main.py", "app = None\n"),
+                (
+                    "uv.lock",
+                    "version = 1\n[[package]]\nname = \"fastapi\"\n[[package]]\nname = \"uvicorn\"\n",
+                ),
+            ],
+        )
+    }
+
+    fn inputs(plan: Plan) -> SpecInputs {
+        SpecInputs {
+            space_id: SpaceId::new(),
+            space_name: "api".into(),
+            content_type: "fastapi".into(),
+            settings: SpaceSettings::default(),
+            version_id: VersionId::new(),
+            version_number: 3,
+            plan,
+            bundle_path: "/data/bundles/s/b".into(),
+            environment_key: "ab".repeat(32),
+            env_path: "/data/envs/abab".into(),
+            interpreter_path: "/usr/bin/python3.13".into(),
+            space_data_path: "/data/spaces/s/data".into(),
+            secrets: Env::new(),
+            secrets_revision: 0,
+        }
+    }
+
+    fn layout() -> Layout {
+        Layout::new("/data", "/run/openseat")
+    }
+
+    #[test]
+    fn each_source_overrides_the_ones_below_it() {
+        // One name per row of the table: the highest source that sets it
+        // wins, whatever the others say.
+        let sources = EnvSources {
+            provided: env(&[("A", "provided")]),
+            secrets: env(&[("A", "secret"), ("B", "secret")]),
+            plain: env(&[("A", "plain"), ("B", "plain"), ("C", "plain")]),
+            plan: env(&[("A", "plan"), ("B", "plan"), ("C", "plan"), ("D", "plan")]),
+            server_defaults: env(&[
+                ("A", "server"),
+                ("B", "server"),
+                ("C", "server"),
+                ("D", "server"),
+                ("E", "server"),
+            ]),
+        };
+        assert_eq!(
+            sources.merge(),
+            env(&[
+                ("A", "provided"),
+                ("B", "secret"),
+                ("C", "plain"),
+                ("D", "plan"),
+                ("E", "server"),
+            ])
+        );
+    }
+
+    #[test]
+    fn an_instance_gets_the_five_sources_in_their_order_and_nothing_else() {
+        let mut plan = fastapi_plan();
+        plan.launch.env = env(&[
+            ("FROM_PLAN", "plan"),
+            ("SHARED_PLAIN", "plan"),
+            ("SOCKET_COPY", "{socket}"),
+            ("LEVEL", "plan"),
+        ]);
+        let mut inputs = inputs(plan);
+        inputs.settings.launch.env = env(&[
+            ("SHARED_PLAIN", "plain"),
+            ("DB_URL", "plain"),
+            ("LEVEL", "plain"),
+        ]);
+        inputs.secrets = env(&[("DB_URL", "secret"), ("PATH", "/evil"), ("LEVEL", "secret")]);
+        let mut config = config();
+        config.default_env = env(&[
+            ("HTTPS_PROXY", "http://proxy:3128"),
+            ("FROM_PLAN", "server"),
+            ("LEVEL", "server"),
+            ("OPENSEAT_SPACE", "forged"),
+        ]);
+        let space_id = inputs.space_id;
+        let spec = build(inputs, &config, &layout()).unwrap();
+        let instance = InstanceId::new();
+        let made = spec.template.instance_spec(&instance).unwrap();
+        let e = &made.env;
+
+        // 5 < 4 < 3 < 2 < 1.
+        assert_eq!(e["HTTPS_PROXY"], "http://proxy:3128");
+        assert_eq!(e["FROM_PLAN"], "plan");
+        assert_eq!(e["SHARED_PLAIN"], "plain");
+        assert_eq!(e["DB_URL"], "secret");
+        assert_eq!(e["LEVEL"], "secret");
+        assert_eq!(e["PATH"], format!("/data/envs/abab/bin:{SYSTEM_PATH}"));
+        assert_eq!(e["OPENSEAT_SPACE"], "api");
+
+        // What the Hub provides.
+        assert_eq!(e["OPENSEAT_SPACE_ID"], space_id.to_string());
+        assert_eq!(e["OPENSEAT_CONTENT_TYPE"], "fastapi");
+        assert_eq!(e["OPENSEAT_VERSION"], "3");
+        assert_eq!(e["OPENSEAT_INSTANCE"], instance.to_string());
+        assert_eq!(e["OPENSEAT_URL"], "https://api.apps.example.com/");
+        assert_eq!(e["OPENSEAT_BASE_PATH"], "");
+        assert_eq!(e["OPENSEAT_DATA_DIR"], "/data/spaces/s/data");
+        assert_eq!(e["VIRTUAL_ENV"], "/data/envs/abab");
+        assert_eq!(e["SOCKET_COPY"], format!("/run/openseat/i/{instance}/s"));
+
+        // Nothing of the Hub's own environment.
+        let expected: std::collections::BTreeSet<&str> = [
+            "HTTPS_PROXY",
+            "FROM_PLAN",
+            "SHARED_PLAIN",
+            "DB_URL",
+            "LEVEL",
+            "PATH",
+            "HOME",
+            "PYTHONUNBUFFERED",
+            "SOCKET_COPY",
+            "VIRTUAL_ENV",
+            "OPENSEAT_SPACE",
+            "OPENSEAT_SPACE_ID",
+            "OPENSEAT_CONTENT_TYPE",
+            "OPENSEAT_VERSION",
+            "OPENSEAT_INSTANCE",
+            "OPENSEAT_URL",
+            "OPENSEAT_BASE_PATH",
+            "OPENSEAT_DATA_DIR",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            e.keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn placeholders_are_replaced_for_each_instance() {
+        let spec = build(inputs(fastapi_plan()), &config(), &layout()).unwrap();
+        let one = InstanceId::new();
+        let two = InstanceId::new();
+        let first = spec.template.instance_spec(&one).unwrap();
+        let second = spec.template.instance_spec(&two).unwrap();
+        assert_eq!(first.command[0], "/data/envs/abab/bin/uvicorn");
+        assert!(first.command.contains(&format!("/run/openseat/i/{one}/s")));
+        assert!(second.command.contains(&format!("/run/openseat/i/{two}/s")));
+        assert_eq!(first.workdir, PathBuf::from("/data/bundles/s/b"));
+        assert_eq!(first.limits.pids, 256);
+        assert_eq!(spec.version, 3);
+        assert_eq!(spec.settings.slots_per_instance, 50);
+    }
+
+    #[test]
+    fn the_hash_changes_with_what_is_launched_and_not_with_dispatch_settings() {
+        let base = inputs(fastapi_plan());
+        let hash = |change: &dyn Fn(&mut SpecInputs, &mut DeployConfig)| {
+            let mut inputs = base.clone();
+            let mut config = config();
+            change(&mut inputs, &mut config);
+            build(inputs, &config, &layout()).unwrap().spec_hash
+        };
+        let unchanged = hash(&|_, _| {});
+        assert_eq!(unchanged, hash(&|_, _| {}));
+        // Dispatch only.
+        assert_eq!(
+            unchanged,
+            hash(&|i, _| {
+                i.settings.capacity.max_instances = Some(7);
+                i.settings.capacity.idle_timeout =
+                    Some(openseat_types::units::Duration::from_secs(9));
+                i.settings.retention.versions_kept = Some(2);
+            })
+        );
+        // Everything that reaches the launch.
+        let changed: Vec<String> = vec![
+            hash(&|i, _| i.secrets_revision = 1),
+            hash(&|i, _| {
+                i.settings.launch.env.insert("X".into(), "1".into());
+            }),
+            hash(&|i, _| i.settings.launch.command = Some(vec!["python".into()])),
+            hash(&|i, _| i.settings.resources.cpu = Some(2.0)),
+            hash(&|i, _| i.environment_key = "cd".repeat(32)),
+            hash(&|i, _| i.interpreter_path = "/opt/python".into()),
+            hash(&|i, _| i.version_number = 4),
+            hash(&|i, _| i.space_name = "other".into()),
+            hash(&|_, c| {
+                c.default_env.insert("PROXY".into(), "p".into());
+            }),
+        ];
+        for other in &changed {
+            assert_ne!(&unchanged, other);
+        }
+    }
+
+    #[test]
+    fn a_launch_override_replaces_the_command_and_must_name_known_placeholders() {
+        let mut with = inputs(fastapi_plan());
+        with.settings.launch.command = Some(vec![
+            "{env}/bin/python".into(),
+            "serve.py".into(),
+            "{socket}".into(),
+        ]);
+        let spec = build(with, &config(), &layout()).unwrap();
+        let made = spec.template.instance_spec(&InstanceId::new()).unwrap();
+        assert_eq!(made.command[0], "/data/envs/abab/bin/python");
+        assert_eq!(made.command[1], "serve.py");
+
+        let mut bad = inputs(fastapi_plan());
+        bad.settings.launch.command = Some(vec!["run".into(), "{port}".into()]);
+        let error = build(bad, &config(), &layout()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::SettingsInvalid);
+        assert!(error.message.contains("{port}"), "{}", error.message);
+    }
+
+    #[test]
+    fn settings_over_an_operator_limit_and_reserved_names_are_refused() {
+        let mut over = inputs(fastapi_plan());
+        over.settings.capacity.max_instances = Some(500);
+        assert_eq!(
+            build(over, &config(), &layout()).unwrap_err().code,
+            ErrorCode::PlanLimitExceeded
+        );
+        let mut reserved = inputs(fastapi_plan());
+        reserved
+            .settings
+            .launch
+            .env
+            .insert("OPENSEAT_URL".into(), "x".into());
+        assert_eq!(
+            build(reserved, &config(), &layout()).unwrap_err().code,
+            ErrorCode::SettingsReservedName
+        );
+    }
+
+    #[test]
+    fn the_streamlit_launch_script_is_where_its_plan_looks_for_it() {
+        let plan = plan_of(
+            "streamlit",
+            &[
+                ("app.py", "import streamlit\n"),
+                (
+                    "uv.lock",
+                    "version = 1\n[[package]]\nname = \"streamlit\"\n",
+                ),
+            ],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let env_dir = dir.path().join("envs").join("k");
+        fs::create_dir_all(env_dir.join("bin")).unwrap();
+        // As a finished environment is: nothing writable.
+        fs::set_permissions(&env_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        install_runtime_scripts("streamlit", &env_dir).unwrap();
+        install_runtime_scripts("streamlit", &env_dir).unwrap();
+        install_runtime_scripts("fastapi", &env_dir).unwrap();
+
+        let mut inputs = inputs(plan);
+        inputs.content_type = "streamlit".into();
+        inputs.env_path = env_dir.clone();
+        let spec = build(inputs, &config(), &layout()).unwrap();
+        let made = spec.template.instance_spec(&InstanceId::new()).unwrap();
+        // The second word of the command is the script.
+        let script = Path::new(&made.command[1]);
+        assert!(script.starts_with(&env_dir), "{script:?}");
+        let text = fs::read_to_string(script).unwrap();
+        assert_eq!(text, openseat_content::RUN_STREAMLIT.text);
+        assert_eq!(mode_of(script).unwrap(), 0o444);
+        assert_eq!(mode_of(&env_dir).unwrap(), 0o555);
+        fs::set_permissions(&env_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(env_dir.join("openseat"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}

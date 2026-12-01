@@ -1,0 +1,1231 @@
+//! Deployments: `queued → planning → restoring → starting → activating →
+//! succeeded | failed | cancelled`, one task per deployment.
+//!
+//! Every transition is a compare-and-set on the stored state, written to
+//! the event log and to the deployment's own log. The previous version
+//! stays active, and its instances keep serving, until `activating` has
+//! switched the space's active version.
+
+use crate::bundle::{TEMP_PREFIX, UnpackedBundle};
+use crate::deploy_log::DeployLog;
+use crate::spec_builder::{effective_settings, install_runtime_scripts};
+use crate::util::{internal, remove_tree, tree_size};
+use crate::{Counters, Deployer, Running, locked};
+use openseat_content::SpaceInfo;
+use openseat_dispatch::{Gate, WantedSpec};
+use openseat_exec::{EnvKind, EnvironmentSpec, LogSink};
+use openseat_store::model::{
+    ChangeState, Deployment, DeploymentState, Environment, EnvironmentKind, EnvironmentState,
+    Space, SpaceKind, Version,
+};
+use openseat_store::repo::{Store, StoreError};
+use openseat_types::api::deployments::{DeploymentState as ApiState, PhaseStatus};
+use openseat_types::api::{ErrorBody, LogStream, Phase};
+use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::id::{
+    BundleId, DeploymentId, EnvironmentId, SpaceId, SpaceName, UserId, VersionId,
+};
+use openseat_types::plan::{PLAN_VERSION, Plan};
+use openseat_types::project::{self, ProjectFile, Visibility};
+use openseat_types::settings::EffectiveSettings;
+use serde_json::json;
+use std::future::Future;
+use std::time::Duration;
+use tokio::sync::watch;
+
+/// How often a compare-and-set that lost to another writer is tried again.
+const CAS_ATTEMPTS: usize = 8;
+
+/// What [`Deployer::recover`] found and put right.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// Deployments marked `failed` with `deploy.interrupted`.
+    pub deployments: Vec<DeploymentId>,
+    /// Changes marked `failed` with `deploy.interrupted`.
+    pub changes: usize,
+    /// Environments whose build was interrupted.
+    pub environments: usize,
+    /// Temporary directories removed.
+    pub temp_dirs: usize,
+}
+
+/// What every deployed space should run, for the dispatcher's `adopt`.
+#[derive(Debug, Default)]
+pub struct StartupSpecs {
+    pub wanted: Vec<(SpaceId, WantedSpec)>,
+    /// Spaces whose environment was built for another platform than this
+    /// host's. They are not in `wanted`: nothing of theirs is run until
+    /// they are deployed again, and their state is `platform_changed`.
+    pub platform_changed: Vec<SpaceId>,
+    /// Spaces whose spec could not be made, each with the reason.
+    pub failed: Vec<(SpaceId, Error)>,
+}
+
+fn api_state(state: DeploymentState) -> ApiState {
+    match state {
+        DeploymentState::Queued => ApiState::Queued,
+        DeploymentState::Planning => ApiState::Planning,
+        DeploymentState::Restoring => ApiState::Restoring,
+        DeploymentState::Starting => ApiState::Starting,
+        DeploymentState::Activating => ApiState::Activating,
+        DeploymentState::Succeeded => ApiState::Succeeded,
+        DeploymentState::Failed => ApiState::Failed,
+        DeploymentState::Cancelled => ApiState::Cancelled,
+    }
+}
+
+fn cancelled() -> Error {
+    Error::new(
+        ErrorCode::DeployCancelled,
+        "the deployment was cancelled; the previous version is still active",
+    )
+}
+
+/// Runs one step of a deployment under its time limit, and gives it up
+/// when the deployment is cancelled.
+async fn step<T>(
+    clock: &dyn openseat_dispatch::Clock,
+    cancel: &watch::Receiver<bool>,
+    limit: Duration,
+    on_timeout: impl FnOnce() -> Error,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let mut cancel = cancel.clone();
+    tokio::select! {
+        biased;
+        _ = cancel.wait_for(|cancelled| *cancelled) => Err(cancelled()),
+        done = work => done,
+        () = clock.sleep(limit) => Err(on_timeout()),
+    }
+}
+
+/// The state of one running deployment, as its task sees it.
+struct Run {
+    row: Deployment,
+    log: DeployLog,
+    cancel: watch::Receiver<bool>,
+    content_type: String,
+    phase: Option<Phase>,
+    phase_started: u64,
+}
+
+struct Planned {
+    project: ProjectFile,
+    plan: Plan,
+    settings: EffectiveSettings,
+}
+
+struct Restored {
+    environment_id: EnvironmentId,
+    spec: EnvironmentSpec,
+}
+
+struct Started {
+    version_id: VersionId,
+    number: i64,
+}
+
+impl<S: Store + 'static> Deployer<S> {
+    /// The space with this name, created if the name is free. The caller
+    /// becomes the owner of a space that is created. A space that exists
+    /// with another content type is refused with `deploy.type_mismatch`:
+    /// a name is never reused for a different type.
+    ///
+    /// The caller's right to create or deploy is checked by the API.
+    pub async fn ensure_space(
+        &self,
+        name: &SpaceName,
+        content_type: &str,
+        title: Option<String>,
+        visibility: Option<Visibility>,
+        owner: UserId,
+    ) -> Result<(Space, bool)> {
+        let store = &self.inner.store;
+        for _ in 0..2 {
+            if let Some(space) = store.space_by_name(name.as_str()).await? {
+                if space.content_type != content_type {
+                    return Err(type_mismatch(&space, content_type));
+                }
+                return Ok((space, false));
+            }
+            if self.inner.registry.get(content_type).is_none() {
+                return Err(Error::new(
+                    ErrorCode::PlanUnknownType,
+                    format!(
+                        "this server has no content type `{}`; `openseat types` lists those \
+                         it has",
+                        content_type.escape_default()
+                    ),
+                ));
+            }
+            let now = self.now();
+            let space = Space {
+                id: SpaceId::new(),
+                created_at: now,
+                updated_at: now,
+                revision: 1,
+                name: name.clone(),
+                content_type: content_type.to_owned(),
+                kind: SpaceKind::Service,
+                title: title.clone(),
+                owner_id: owner,
+                // Private unless the creator says otherwise.
+                visibility: visibility.unwrap_or(Visibility::Private),
+                settings: Default::default(),
+                active_version_id: None,
+                secrets_revision: 0,
+                node_id: self.inner.config.node_id.clone(),
+            };
+            match store.insert_space(&space).await {
+                Ok(()) => {
+                    self.event(
+                        "space.created",
+                        space.id,
+                        Some(owner),
+                        None,
+                        json!({ "name": name.as_str(), "type": content_type }),
+                    );
+                    // The row as stored, with the revision the store gave.
+                    let stored = store.space(space.id).await?.unwrap_or(space);
+                    return Ok((stored, true));
+                }
+                // Someone else took the name just now: look again.
+                Err(StoreError::NameTaken) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(StoreError::NameTaken.into())
+    }
+
+    /// Starts a deployment of a bundle to its space and returns it in the
+    /// state `queued`. A task carries it out; follow it with
+    /// [`Deployer::wait_deployment`] or its log.
+    ///
+    /// Errors: `request.not_found` for a space or bundle that does not
+    /// exist; `deploy.type_mismatch` when the bundle's project file names
+    /// another content type than the space's; `deploy.in_progress` when
+    /// the space has a deployment that is not over, unless `wait` is set,
+    /// in which case the call waits for that one to end.
+    pub async fn create_deployment(
+        &self,
+        space_id: SpaceId,
+        bundle_id: BundleId,
+        user: UserId,
+        wait: bool,
+    ) -> Result<Deployment> {
+        let inner = &self.inner;
+        let space = self.space(space_id).await?;
+        let bundle = inner
+            .store
+            .bundle(bundle_id)
+            .await?
+            .filter(|b| b.space_id == space_id);
+        let bundle_dir = inner.layout.bundle(space_id, bundle_id);
+        if bundle.is_none() || !bundle_dir.is_dir() {
+            return Err(Error::new(
+                ErrorCode::RequestNotFound,
+                format!(
+                    "space `{}` has no bundle `{bundle_id}`; upload the bundle again",
+                    space.name
+                ),
+            ));
+        }
+        // What can be refused at once is refused before anything is
+        // stored. A project file that cannot be read fails the plan phase.
+        if let Some(project) = std::fs::read_to_string(bundle_dir.join(project::FILE_NAME))
+            .ok()
+            .and_then(|text| ProjectFile::parse(&text).ok())
+        {
+            check_project(&space, &project)?;
+        }
+
+        let deadline = inner
+            .clock
+            .now()
+            .saturating_add(inner.config.timeouts.queue.as_millis() as u64);
+        let row = loop {
+            let now = self.now();
+            let row = Deployment {
+                id: DeploymentId::new(),
+                created_at: now,
+                updated_at: now,
+                revision: 1,
+                space_id,
+                bundle_id,
+                user_id: user,
+                state: DeploymentState::Queued,
+                error_code: None,
+                fault: None,
+                version_id: None,
+                finished_at: None,
+                node_id: inner.config.node_id.clone(),
+            };
+            match inner.store.lock_space(&row).await {
+                Ok(()) => break inner.store.deployment(row.id).await?.unwrap_or(row),
+                Err(StoreError::InProgress) if wait && inner.clock.now() < deadline => {
+                    self.wait_for_space(space_id).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+
+        let log = inner.logs.open(row.id)?;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (done_tx, done_rx) = watch::channel(false);
+        locked(&inner.running).insert(
+            row.id,
+            Running {
+                space: space_id,
+                cancel: cancel_tx,
+                done: done_rx,
+            },
+        );
+        self.event(
+            "deployment.queued",
+            space_id,
+            Some(user),
+            None,
+            json!({ "deployment": row.id.to_string(), "bundle": bundle_id.to_string() }),
+        );
+        let run = Run {
+            row: row.clone(),
+            log,
+            cancel: cancel_rx,
+            content_type: space.content_type.clone(),
+            phase: None,
+            phase_started: inner.clock.now(),
+        };
+        let deployer = self.clone();
+        tokio::spawn(async move {
+            let id = run.row.id;
+            deployer.run_deployment(run).await;
+            locked(&deployer.inner.running).remove(&id);
+            deployer.inner.logs.close(id);
+            let _ = done_tx.send(true);
+        });
+        Ok(row)
+    }
+
+    /// Waits until the deployment of the space that this process runs has
+    /// ended, or a moment if another process holds the lock.
+    async fn wait_for_space(&self, space: SpaceId) {
+        let done = locked(&self.inner.running)
+            .values()
+            .find(|running| running.space == space)
+            .map(|running| running.done.clone());
+        match done {
+            Some(mut done) => {
+                let _ = done.wait_for(|done| *done).await;
+            }
+            None => self.inner.clock.sleep(Duration::from_secs(1)).await,
+        }
+    }
+
+    /// Asks a deployment to stop. It stops if it has not reached
+    /// `activating`; the previous version stays active. Returns the
+    /// deployment as it is now; it becomes `cancelled` shortly after.
+    pub async fn cancel_deployment(&self, id: DeploymentId) -> Result<Deployment> {
+        let row = self.deployment(id).await?;
+        if row.state.is_terminal() {
+            return Ok(row);
+        }
+        let known = match locked(&self.inner.running).get(&id) {
+            Some(running) => {
+                let _ = running.cancel.send(true);
+                true
+            }
+            None => false,
+        };
+        if !known {
+            // No task of this process drives it: an earlier process did.
+            self.mark_interrupted(row).await?;
+        }
+        self.deployment(id).await
+    }
+
+    async fn deployment(&self, id: DeploymentId) -> Result<Deployment> {
+        self.inner.store.deployment(id).await?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::RequestNotFound,
+                format!("there is no deployment `{id}`"),
+            )
+        })
+    }
+
+    /// Waits until the deployment has ended and returns it.
+    pub async fn wait_deployment(&self, id: DeploymentId) -> Result<Deployment> {
+        let done = locked(&self.inner.running)
+            .get(&id)
+            .map(|running| running.done.clone());
+        if let Some(mut done) = done {
+            let _ = done.wait_for(|done| *done).await;
+        }
+        self.deployment(id).await
+    }
+
+    /// The error of a deployment that failed or was cancelled, with its
+    /// phase and the last lines of output. The deployment's log holds it;
+    /// if the log is gone, the code stored with the deployment is all
+    /// there is.
+    pub fn deployment_error(&self, deployment: &Deployment) -> Option<ErrorBody> {
+        let code = deployment.error_code?;
+        let stored = self
+            .inner
+            .logs
+            .result(deployment.id)
+            .and_then(|result| result.error);
+        Some(stored.unwrap_or_else(|| {
+            ErrorBody::from(Error::new(
+                code,
+                "the deployment failed; its log is no longer kept",
+            ))
+        }))
+    }
+
+    /// Moves the deployment to its next state: stored, logged and written
+    /// to the event log.
+    async fn enter(&self, run: &mut Run, to: DeploymentState) -> Result<()> {
+        let now_ms = self.inner.clock.now();
+        if let Some(phase) = run.phase.take() {
+            run.log.phase(
+                phase,
+                PhaseStatus::Succeeded,
+                Some(now_ms.saturating_sub(run.phase_started)),
+            );
+        }
+        let expected = run.row.state;
+        let mut next = run.row.clone();
+        next.state = to;
+        next.updated_at = self.now();
+        run.row = self
+            .inner
+            .store
+            .update_deployment(&next, expected)
+            .await
+            .map_err(|e| match e {
+                // Someone else ended the deployment; this task must not
+                // carry on with it.
+                StoreError::Conflict => {
+                    internal("the deployment was changed by another process and cannot continue")
+                }
+                other => other.into(),
+            })?;
+        run.phase = api_state(to).phase();
+        run.phase_started = now_ms;
+        if let Some(phase) = run.phase {
+            run.log.phase(phase, PhaseStatus::Started, None);
+        }
+        self.event(
+            &format!("deployment.{}", to.as_str()),
+            run.row.space_id,
+            Some(run.row.user_id),
+            None,
+            json!({ "deployment": run.row.id.to_string() }),
+        );
+        Ok(())
+    }
+
+    async fn run_deployment(&self, mut run: Run) {
+        let outcome = self.drive(&mut run).await;
+        let inner = &self.inner;
+        let now_ms = inner.clock.now();
+        let took = Some(now_ms.saturating_sub(run.phase_started));
+        let (state, error) = match outcome {
+            Ok(version) => {
+                run.row.version_id = Some(version.id);
+                if let Some(phase) = run.phase.take() {
+                    run.log.phase(phase, PhaseStatus::Succeeded, took);
+                }
+                run.log
+                    .hub(&format!("version {} is active", version.number));
+                (DeploymentState::Succeeded, None)
+            }
+            Err(error) => {
+                let mut body = ErrorBody::from(error).log_tail(run.log.take_tail());
+                if let Some(phase) = run.phase.take() {
+                    run.log.phase(phase, PhaseStatus::Failed, took);
+                    body = body.phase(phase);
+                }
+                let state = if body.code == ErrorCode::DeployCancelled {
+                    DeploymentState::Cancelled
+                } else {
+                    DeploymentState::Failed
+                };
+                (state, Some(body))
+            }
+        };
+
+        let expected = run.row.state;
+        let mut last = run.row.clone();
+        last.state = state;
+        last.error_code = error.as_ref().map(|e| e.code);
+        last.fault = error.as_ref().map(|e| e.fault);
+        last.updated_at = self.now();
+        last.finished_at = Some(last.updated_at);
+        // The lock of the space is given up by this write, so it is tried
+        // for as long as the database refuses it for a passing reason.
+        for attempt in 0..CAS_ATTEMPTS {
+            match inner.store.update_deployment(&last, expected).await {
+                Ok(_) | Err(StoreError::Conflict | StoreError::NotFound) => break,
+                Err(_) if attempt + 1 < CAS_ATTEMPTS => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(_) => {}
+            }
+        }
+
+        let result = match state {
+            DeploymentState::Succeeded => {
+                Counters::add(&inner.counters.deployments_succeeded);
+                "succeeded"
+            }
+            DeploymentState::Cancelled => {
+                Counters::add(&inner.counters.deployments_cancelled);
+                "cancelled"
+            }
+            _ => {
+                Counters::add(&inner.counters.deployments_failed);
+                "failed"
+            }
+        };
+        if let Some(metrics) = &inner.metrics {
+            metrics.deployment(
+                &run.content_type,
+                result,
+                error.as_ref().map(|e| e.code.as_str()),
+            );
+        }
+        self.event(
+            &format!("deployment.{}", state.as_str()),
+            run.row.space_id,
+            Some(run.row.user_id),
+            error.as_ref().map(|e| e.code),
+            json!({
+                "deployment": run.row.id.to_string(),
+                "phase": error.as_ref().and_then(|e| e.phase).map(Phase::as_str),
+                "message": error.as_ref().map(|e| e.message.clone()),
+                "log_tail": error.as_ref().map(|e| e.log_tail.clone()),
+            }),
+        );
+        run.log.result(api_state(state), error);
+        if state == DeploymentState::Succeeded {
+            // Versions beyond `versions_kept` go now, not an hour later.
+            let _ = self.prune_versions(run.row.space_id).await;
+        }
+    }
+
+    async fn drive(&self, run: &mut Run) -> Result<Version> {
+        let inner = &self.inner;
+        let timeouts = inner.config.timeouts;
+        let clock = inner.clock.as_ref();
+        let space = self.space(run.row.space_id).await?;
+        let bundle_dir = inner.layout.bundle(space.id, run.row.bundle_id);
+
+        self.enter(run, DeploymentState::Planning).await?;
+        let planned = step(
+            clock,
+            &run.cancel,
+            timeouts.plan,
+            || {
+                Error::new(
+                    ErrorCode::PlanScriptLimit,
+                    "planning took too long and was given up; deploy again, and tell the \
+                     operator if it happens every time",
+                )
+            },
+            self.plan(&space, &bundle_dir, &run.log),
+        )
+        .await?;
+
+        self.enter(run, DeploymentState::Restoring).await?;
+        let restored = step(
+            clock,
+            &run.cancel,
+            timeouts.restore,
+            || {
+                Error::new(
+                    ErrorCode::RestoreTimeout,
+                    "restoring the environment took too long and was given up. The operator \
+                     can raise `builds.timeout`",
+                )
+            },
+            self.restore(&space, &planned, &bundle_dir, &run.log),
+        )
+        .await?;
+
+        self.enter(run, DeploymentState::Starting).await?;
+        // From here to the end nothing else changes what the space runs.
+        let gate = self.gate(space.id);
+        let _held = step(
+            clock,
+            &run.cancel,
+            timeouts.queue,
+            || {
+                Error::new(
+                    ErrorCode::DeployInProgress,
+                    "a change to the space did not end in time; deploy again",
+                )
+            },
+            async { Ok(gate.lock().await) },
+        )
+        .await?;
+        let started = self.start(run, &planned, &restored).await?;
+
+        self.enter(run, DeploymentState::Activating).await?;
+        let activated = tokio::select! {
+            done = self.activate(run, &planned, &restored, &started) => done,
+            () = clock.sleep(timeouts.activate) => Err(internal(
+                "switching the active version took too long and was given up",
+            )),
+        };
+        if activated.is_err() {
+            // The dispatcher already runs the new version; the database
+            // does not name it. The database is what counts.
+            self.resync(space.id).await;
+        }
+        activated
+    }
+
+    /// The plan phase: the project file, the content type's plan, and the
+    /// settings checked against the operator's limits.
+    async fn plan(
+        &self,
+        space: &Space,
+        bundle_dir: &std::path::Path,
+        log: &DeployLog,
+    ) -> Result<Planned> {
+        let inner = &self.inner;
+        let text = std::fs::read_to_string(bundle_dir.join(project::FILE_NAME)).map_err(|e| {
+            Error::new(
+                ErrorCode::PlanInvalidProjectFile,
+                format!("{} cannot be read as text: {e}", project::FILE_NAME),
+            )
+        })?;
+        let project = ProjectFile::parse(&text)?;
+        check_project(space, &project)?;
+
+        let registry = inner.registry.clone();
+        let info = SpaceInfo {
+            name: space.name.to_string(),
+            base_path: inner.config.address.address(space.name.as_str()).base_path,
+        };
+        let platform = inner.config.platform.clone();
+        let content_type = space.content_type.clone();
+        let runtime = project.runtime.clone();
+        let dir = bundle_dir.to_path_buf();
+        // A script is evaluated on a thread of its own: it computes and
+        // must not hold up the Hub.
+        let plan = tokio::task::spawn_blocking(move || {
+            let facts = UnpackedBundle::open(&dir)?;
+            registry.plan(&content_type, &facts, &runtime, &info, &platform)
+        })
+        .await
+        .map_err(|e| Error::new(ErrorCode::PlanScriptError, format!("planning failed: {e}")))??;
+
+        let definition = inner
+            .registry
+            .get(&space.content_type)
+            .map(|t| t.definition_version)
+            .unwrap_or_default();
+        log.hub(&format!("content type {} {definition}", space.content_type));
+        // A setting of the project file that breaks a rule is a fault of
+        // the project file.
+        let settings =
+            effective_settings(&project.settings(), &plan, &inner.config).map_err(|mut e| {
+                if e.code == ErrorCode::SettingsInvalid {
+                    e = Error::new(
+                        ErrorCode::PlanInvalidProjectFile,
+                        format!("{}: {}", project::FILE_NAME, e.message),
+                    );
+                }
+                e
+            })?;
+        if let Some(asked) = project.access.visibility {
+            let first = space.active_version_id.is_none();
+            if !first && asked != space.visibility {
+                log.hub(
+                    "notice: `[access]` in the project file differs from the space's access \
+                     and is ignored; it applies only when a space is created. Use \
+                     `openseat access` to change who may open the space",
+                );
+            }
+        }
+        Ok(Planned {
+            project,
+            plan,
+            settings,
+        })
+    }
+
+    /// Stores a new state of an environment, whoever else writes to it.
+    async fn set_environment_state(
+        &self,
+        id: EnvironmentId,
+        state: EnvironmentState,
+        size: Option<i64>,
+    ) -> Result<Environment> {
+        let store = &self.inner.store;
+        for _ in 0..CAS_ATTEMPTS {
+            let Some(current) = store.environment(id).await? else {
+                return Err(StoreError::NotFound.into());
+            };
+            let size = size.or(current.size);
+            match store
+                .set_environment_state(id, current.revision, state, size, self.now())
+                .await
+            {
+                Ok(stored) => return Ok(stored),
+                Err(StoreError::Conflict) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(StoreError::Conflict.into())
+    }
+
+    /// The restore phase: the environment is found or built.
+    async fn restore(
+        &self,
+        space: &Space,
+        planned: &Planned,
+        bundle_dir: &std::path::Path,
+        log: &DeployLog,
+    ) -> Result<Restored> {
+        let inner = &self.inner;
+        let environments = inner.environments.clone();
+        let env_plan = planned.plan.environment.clone();
+        let dir = bundle_dir.to_path_buf();
+        let space_id = space.id;
+        // Reading the lockfile and asking the tool for its version block.
+        let spec =
+            tokio::task::spawn_blocking(move || environments.plan(&env_plan, &dir, space_id))
+                .await
+                .map_err(|e| internal(format!("planning the environment failed: {e}")))??;
+        let (kind, kind_name) = match spec.kind {
+            EnvKind::PythonUvLock | EnvKind::PythonPylock => {
+                (EnvironmentKind::PythonUv, "python_uv")
+            }
+            EnvKind::RRenv => (EnvironmentKind::RRenv, "r_renv"),
+        };
+        log.hub(&format!(
+            "environment {} with {} {}",
+            &spec.key[..spec.key.len().min(12)],
+            spec.interpreter.path.display(),
+            spec.interpreter.version
+        ));
+
+        let now = self.now();
+        let row = match inner.store.environment_by_key(&spec.key).await? {
+            Some(row) => row,
+            None => {
+                let row = Environment {
+                    id: EnvironmentId::new(),
+                    created_at: now,
+                    updated_at: now,
+                    revision: 1,
+                    key: spec.key.clone(),
+                    kind,
+                    private_space_id: spec.private_space_id,
+                    state: EnvironmentState::Building,
+                    size: None,
+                    last_used_at: now,
+                };
+                match inner.store.insert_environment(&row).await {
+                    Ok(()) => row,
+                    // Another deployment stored the same key just now.
+                    Err(StoreError::NameTaken) => inner
+                        .store
+                        .environment_by_key(&spec.key)
+                        .await?
+                        .ok_or_else(|| Error::from(StoreError::Conflict))?,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
+        // Used from now on, so that the clean-up leaves it alone.
+        inner.store.touch_environment(row.id, now).await?;
+        if row.state != EnvironmentState::Ready && row.state != EnvironmentState::Building {
+            self.set_environment_state(row.id, EnvironmentState::Building, None)
+                .await?;
+        }
+
+        let sink = {
+            let log = log.clone();
+            LogSink::new(move |line| log.line(LogStream::Stdout, line))
+        };
+        let began = inner.clock.now();
+        let built = inner.backend.prepare(spec.clone(), sink).await;
+        let took = Duration::from_millis(inner.clock.now().saturating_sub(began));
+        let environment = match built {
+            Ok(environment) => environment,
+            Err(error) => {
+                // Only a build that this deployment waited for failed; an
+                // environment that was ready before stays ready.
+                if row.state != EnvironmentState::Ready {
+                    let _ = self
+                        .set_environment_state(row.id, EnvironmentState::Failed, None)
+                        .await;
+                }
+                if let Some(metrics) = &inner.metrics {
+                    metrics.build(kind_name, "failed", took);
+                }
+                return Err(error);
+            }
+        };
+        if environment.reused {
+            Counters::add(&inner.counters.environments_reused);
+            if let Some(metrics) = &inner.metrics {
+                metrics.environment_reuse(kind_name);
+            }
+            log.hub("the environment exists already; nothing is built");
+        } else {
+            Counters::add(&inner.counters.environments_built);
+            if let Some(metrics) = &inner.metrics {
+                metrics.build(kind_name, "succeeded", took);
+            }
+            log.hub("the environment is built");
+        }
+
+        // The launch scripts of the content type, where its plans name
+        // them. The path is the layout's: the same at build and at run.
+        let env_dir = inner.layout.environment(&spec.key);
+        let content_type = space.content_type.clone();
+        let size = tokio::task::spawn_blocking(move || {
+            install_runtime_scripts(&content_type, &env_dir)?;
+            Ok::<_, Error>(tree_size(&env_dir))
+        })
+        .await
+        .map_err(|e| internal(format!("finishing the environment failed: {e}")))??;
+        self.set_environment_state(
+            row.id,
+            EnvironmentState::Ready,
+            i64::try_from(size).ok().filter(|size| *size > 0),
+        )
+        .await?;
+        Ok(Restored {
+            environment_id: row.id,
+            spec,
+        })
+    }
+
+    /// The start phase: one instance of the new version must become
+    /// ready. What ran before keeps serving meanwhile, and afterwards if
+    /// it does not.
+    async fn start(
+        &self,
+        run: &mut Run,
+        planned: &Planned,
+        restored: &Restored,
+    ) -> Result<Started> {
+        let inner = &self.inner;
+        inner
+            .backend
+            .capabilities()
+            .require(&inner.config.required_protections)?;
+        // Read again: a change may have ended while this deployment built.
+        let space = self.space(run.row.space_id).await?;
+        inner.backend.prepare_space(space.id).await?;
+
+        // The version's number is known before the version is stored,
+        // because the instance is told it. Only a deployment stores
+        // versions, and this one holds the space's deploy lock.
+        let versions = inner.store.list_versions(space.id).await?;
+        let number = versions.iter().map(|v| v.number).max().unwrap_or(0) + 1;
+        let version = Version {
+            id: VersionId::new(),
+            created_at: self.now(),
+            space_id: space.id,
+            bundle_id: run.row.bundle_id,
+            number,
+            plan: planned.plan.clone(),
+            plan_version: PLAN_VERSION,
+            definition_version: String::new(),
+            environment_id: Some(restored.environment_id),
+            interpreter_version: Some(restored.spec.interpreter.version.clone()),
+            interpreter_path: Some(
+                restored
+                    .spec
+                    .interpreter
+                    .path
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            settings: planned.project.settings(),
+        };
+        let secrets = self.open_secrets(space.id).await?;
+        let spec = self
+            .spec_for(
+                &space,
+                &version,
+                &version.settings,
+                secrets,
+                space.secrets_revision,
+            )
+            .await?;
+        run.log.hub("starting one instance of the new version");
+
+        let limit = planned.settings.startup_timeout.as_std() + inner.config.timeouts.start_margin;
+        let change = inner.dispatcher.set_spec(space.id, spec, Gate::Deploy);
+        let mut cancel = run.cancel.clone();
+        let ended = tokio::select! {
+            biased;
+            _ = cancel.wait_for(|cancelled| *cancelled) => Err(cancelled()),
+            ended = change.wait() => match ended {
+                Ok(()) => Ok(()),
+                Err(failure) => {
+                    if !failure.output.is_empty() {
+                        run.log.hub("the last output of the instance that did not become ready:");
+                    }
+                    for line in &failure.output {
+                        run.log.line(LogStream::Stdout, line);
+                    }
+                    // A failed start is reported with the instance's own
+                    // reason, where there is one.
+                    let code = failure.reason.unwrap_or(match failure.code {
+                        ErrorCode::SettingsNewSpecNotReady => ErrorCode::InstanceReadinessTimeout,
+                        other => other,
+                    });
+                    let detail = json!({
+                        "instance": failure.instance.as_ref().map(|i| i.to_string()),
+                    });
+                    return Err(Error::new(
+                        code,
+                        format!(
+                            "the new version did not start: {} The previous version is \
+                             still active",
+                            failure.message
+                        ),
+                    )
+                    .with_detail(detail));
+                }
+            },
+            () = inner.clock.sleep(limit) => Err(Error::new(
+                ErrorCode::InstanceReadinessTimeout,
+                "the new version did not become ready in time; the previous version is \
+                 still active",
+            )),
+        };
+        if let Err(error) = ended {
+            // The dispatcher still waits for the instance: take the
+            // change back.
+            self.resync(space.id).await;
+            return Err(error);
+        }
+        Ok(Started {
+            version_id: version.id,
+            number,
+        })
+    }
+
+    /// The activate phase: the version is stored and becomes the space's
+    /// active version.
+    async fn activate(
+        &self,
+        run: &mut Run,
+        planned: &Planned,
+        restored: &Restored,
+        started: &Started,
+    ) -> Result<Version> {
+        let inner = &self.inner;
+        let space_id = run.row.space_id;
+        let first = inner.store.list_versions(space_id).await?.is_empty();
+        let definition = inner
+            .registry
+            .get(&run.content_type)
+            .map(|t| t.definition_version)
+            .unwrap_or_default();
+        let version = inner
+            .store
+            .insert_version(&Version {
+                id: started.version_id,
+                created_at: self.now(),
+                space_id,
+                bundle_id: run.row.bundle_id,
+                number: started.number,
+                plan: planned.plan.clone(),
+                plan_version: PLAN_VERSION,
+                definition_version: definition,
+                environment_id: Some(restored.environment_id),
+                interpreter_version: Some(restored.spec.interpreter.version.clone()),
+                interpreter_path: Some(
+                    restored
+                        .spec
+                        .interpreter
+                        .path
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                settings: planned.project.settings(),
+            })
+            .await?;
+        if version.number != started.number {
+            // The instances were told another number than was stored.
+            let _ = inner.store.delete_version(version.id, self.now()).await;
+            return Err(internal(
+                "the version's number changed while it was started; deploy again",
+            ));
+        }
+
+        let mut switched = false;
+        for _ in 0..CAS_ATTEMPTS {
+            let mut space = self.space(space_id).await?;
+            space.active_version_id = Some(version.id);
+            // A deployment takes the space's settings from the project file.
+            space.settings = planned.project.settings();
+            if let Some(title) = &planned.project.space.title {
+                space.title = Some(title.clone());
+            }
+            // `[access]` applies only to a space that has never served.
+            if first && let Some(visibility) = planned.project.access.visibility {
+                space.visibility = visibility;
+            }
+            space.updated_at = self.now();
+            match inner.store.update_space(&space).await {
+                Ok(_) => {
+                    switched = true;
+                    break;
+                }
+                Err(StoreError::Conflict) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !switched {
+            return Err(StoreError::Conflict.into());
+        }
+        inner
+            .store
+            .touch_environment(restored.environment_id, self.now())
+            .await?;
+        self.event(
+            "version.activated",
+            space_id,
+            Some(run.row.user_id),
+            None,
+            json!({
+                "version": version.number,
+                "deployment": run.row.id.to_string(),
+            }),
+        );
+        Ok(version)
+    }
+
+    async fn mark_interrupted(&self, row: Deployment) -> Result<bool> {
+        let inner = &self.inner;
+        let error = Error::new(
+            ErrorCode::DeployInterrupted,
+            "the Hub stopped while the deployment ran. Nothing was activated; deploy again",
+        );
+        let expected = row.state;
+        let mut last = row.clone();
+        last.state = DeploymentState::Failed;
+        last.error_code = Some(error.code);
+        last.fault = Some(error.fault);
+        last.updated_at = self.now();
+        last.finished_at = Some(last.updated_at);
+        match inner.store.update_deployment(&last, expected).await {
+            Ok(_) => {}
+            Err(StoreError::Conflict) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        let mut body = ErrorBody::from(error);
+        if let Some(phase) = api_state(expected).phase() {
+            body = body.phase(phase);
+        }
+        if let Ok(log) = inner.logs.open(row.id) {
+            if let Some(phase) = body.phase {
+                log.phase(phase, PhaseStatus::Failed, None);
+            }
+            log.result(ApiState::Failed, Some(body));
+        }
+        inner.logs.close(row.id);
+        self.event(
+            "deployment.failed",
+            row.space_id,
+            None,
+            Some(ErrorCode::DeployInterrupted),
+            json!({ "deployment": row.id.to_string() }),
+        );
+        Ok(true)
+    }
+
+    /// Puts right what a Hub that stopped half-way left behind. Call it
+    /// once at start, before anything is deployed: every deployment and
+    /// change that was not over is marked `failed` with
+    /// `deploy.interrupted`, environments whose build was interrupted are
+    /// marked failed and their files removed, and temporary directories
+    /// of uploads and builds are removed.
+    pub async fn recover(&self) -> Result<RecoveryReport> {
+        let inner = &self.inner;
+        let mut report = RecoveryReport::default();
+        for row in inner.store.list_unfinished_deployments().await? {
+            if locked(&inner.running).contains_key(&row.id) {
+                continue;
+            }
+            let id = row.id;
+            if self.mark_interrupted(row).await? {
+                report.deployments.push(id);
+            }
+        }
+        for change in inner.store.list_unfinished_changes().await? {
+            if locked(&inner.changes).contains_key(&change.id) {
+                continue;
+            }
+            let expected = change.state;
+            let mut last = change.clone();
+            last.state = ChangeState::Failed;
+            last.error_code = Some(ErrorCode::DeployInterrupted);
+            last.updated_at = self.now();
+            last.finished_at = Some(last.updated_at);
+            if inner.store.update_change(&last, expected).await.is_ok() {
+                report.changes += 1;
+                self.event(
+                    "change.failed",
+                    change.space_id,
+                    None,
+                    Some(ErrorCode::DeployInterrupted),
+                    json!({ "change": change.id.to_string() }),
+                );
+            }
+        }
+        for environment in inner
+            .store
+            .list_environments_in_state(EnvironmentState::Building)
+            .await?
+        {
+            // A finished environment has its record; one without was cut
+            // off and is discarded.
+            if inner
+                .environments
+                .platform_changed(&environment.key)
+                .is_some()
+            {
+                self.set_environment_state(environment.id, EnvironmentState::Ready, None)
+                    .await?;
+                continue;
+            }
+            let _ = inner.environments.remove(&environment.key);
+            self.set_environment_state(environment.id, EnvironmentState::Failed, None)
+                .await?;
+            report.environments += 1;
+        }
+
+        let data = inner.layout.data_dir().to_path_buf();
+        report.temp_dirs = tokio::task::spawn_blocking(move || {
+            let mut removed = 0;
+            // Build directories: no build survives the Hub.
+            for entry in read_dir(&data.join("builds")) {
+                if remove_tree(&entry).is_ok() {
+                    removed += 1;
+                }
+            }
+            // Uploads that were never finished.
+            for space in read_dir(&data.join("bundles")) {
+                for entry in read_dir(&space) {
+                    let temporary = entry
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with(TEMP_PREFIX));
+                    if temporary && remove_tree(&entry).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+            removed
+        })
+        .await
+        .unwrap_or(0);
+        Ok(report)
+    }
+
+    /// What every deployed space should run, made from its active version
+    /// and its stored settings and secrets. The Hub hands `wanted` to the
+    /// dispatcher's `adopt` at start; a space that has scaled to zero
+    /// starts from the same spec on its first request.
+    pub async fn wanted_specs(&self) -> Result<StartupSpecs> {
+        let inner = &self.inner;
+        let mut specs = StartupSpecs::default();
+        for space in inner.store.list_spaces().await? {
+            if space.active_version_id.is_none() {
+                continue;
+            }
+            match self.platform_changed(space.id).await {
+                Ok(true) => {
+                    specs.platform_changed.push(space.id);
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    specs.failed.push((space.id, error));
+                    continue;
+                }
+            }
+            match self.wanted_spec(space.id).await {
+                Ok(Some(spec)) => specs.wanted.push((space.id, spec)),
+                Ok(None) => {}
+                Err(error) => specs.failed.push((space.id, error)),
+            }
+        }
+        Ok(specs)
+    }
+
+    /// Whether the space's active version has an environment that was
+    /// built for another platform than this host's: the space's state is
+    /// then `platform_changed` until it is deployed again.
+    pub async fn platform_changed(&self, space: SpaceId) -> Result<bool> {
+        let inner = &self.inner;
+        let space = self.space(space).await?;
+        let Some(version_id) = space.active_version_id else {
+            return Ok(false);
+        };
+        let environment_id = inner
+            .store
+            .version(version_id)
+            .await?
+            .and_then(|version| version.environment_id);
+        let Some(environment_id) = environment_id else {
+            return Ok(false);
+        };
+        let Some(environment) = inner.store.environment(environment_id).await? else {
+            return Ok(false);
+        };
+        Ok(inner.environments.platform_changed(&environment.key) == Some(true))
+    }
+}
+
+fn read_dir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default()
+}
+
+fn type_mismatch(space: &Space, asked: &str) -> Error {
+    Error::new(
+        ErrorCode::DeployTypeMismatch,
+        format!(
+            "space `{}` has the content type `{}`, and the deployment is of type `{}`. A \
+             space keeps its type: deploy under another name, or delete the space first",
+            space.name,
+            space.content_type,
+            asked.escape_default()
+        ),
+    )
+}
+
+/// The project file must be for this space and its type.
+fn check_project(space: &Space, project: &ProjectFile) -> Result<()> {
+    if project.space.content_type != space.content_type {
+        return Err(type_mismatch(space, &project.space.content_type));
+    }
+    if project.space.name != space.name {
+        return Err(Error::new(
+            ErrorCode::RequestInvalid,
+            format!(
+                "the bundle's {} names the space `{}`, and it was uploaded to `{}`. Deploy \
+                 it to the space it names, or change `[space] name`",
+                project::FILE_NAME,
+                project.space.name,
+                space.name
+            ),
+        ));
+    }
+    Ok(())
+}

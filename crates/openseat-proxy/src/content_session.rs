@@ -1,0 +1,434 @@
+//! Content sessions: the cookies on a space's host, the reserved path, and
+//! the two ends of the flow that gives a browser its content session.
+//!
+//! A browser that arrives at a space without a content session is sent to
+//! the Hub host with a signed `state`, which is also kept in a short-lived
+//! cookie. The Hub host checks sign-in and access and sends the browser
+//! back to `/.openseat/callback` with a one-time code. The callback is
+//! honoured only if the `state` in its query equals the one in the cookie;
+//! then the code is exchanged for the content-session cookie and the
+//! browser goes to the path the verified state names.
+
+use crate::forward::ProxyBody;
+use crate::pages::empty_body;
+use http::header::{CACHE_CONTROL, COOKIE, HeaderValue, LOCATION, REFERRER_POLICY, SET_COOKIE};
+use http::{HeaderMap, Response, StatusCode};
+use openseat_types::error::{Error, ErrorCode};
+use openseat_types::id::SpaceId;
+use openseat_types::ports::{AccessDecider, AuthCode, ReturnPath, StateValue};
+
+/// Everything under this path on a space's host belongs to the Hub and is
+/// never forwarded to an instance.
+pub const RESERVED_PREFIX: &str = "/.openseat";
+
+/// Where the Hub host sends the browser back to.
+pub const CALLBACK_PATH: &str = "/.openseat/callback";
+
+/// Seconds a flow may take: the life of the state cookie.
+const STATE_LIFE_S: u64 = 600;
+
+/// Whether a path is reserved for the Hub.
+pub fn is_reserved(path: &str) -> bool {
+    path.strip_prefix(RESERVED_PREFIX)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The Hub's cookies on a space's host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CookieKind {
+    /// The content session.
+    Content,
+    /// The signed routing value.
+    Route,
+    /// The `state` of a flow in progress.
+    State,
+}
+
+impl CookieKind {
+    const fn base_name(self) -> &'static str {
+        match self {
+            CookieKind::Content => "openseat_content",
+            CookieKind::Route => "openseat_route",
+            CookieKind::State => "openseat_state",
+        }
+    }
+}
+
+/// Builds and reads the cookies, by the same rules as the Hub host's
+/// sign-in cookie: over HTTPS a cookie has the `__Host-` prefix and
+/// `Secure`. Over plain HTTP no cookie is used, unless
+/// `server.allow_insecure_cookies` is true; then it has neither, because a
+/// browser refuses a `__Host-` cookie that is not `Secure`.
+#[derive(Clone, Copy, Debug)]
+pub struct Cookies {
+    allow_insecure: bool,
+}
+
+impl Cookies {
+    pub fn new(allow_insecure_cookies: bool) -> Self {
+        Self {
+            allow_insecure: allow_insecure_cookies,
+        }
+    }
+
+    /// The cookie's name on such a request; `None` when no cookie may be
+    /// used on it.
+    pub fn name(&self, kind: CookieKind, https: bool) -> Option<String> {
+        if https {
+            Some(format!("__Host-{}", kind.base_name()))
+        } else if self.allow_insecure {
+            Some(kind.base_name().to_owned())
+        } else {
+            None
+        }
+    }
+
+    fn attributes(https: bool) -> &'static str {
+        if https {
+            "HttpOnly; Secure; SameSite=Lax; Path=/"
+        } else {
+            "HttpOnly; SameSite=Lax; Path=/"
+        }
+    }
+
+    /// The `Set-Cookie` value that sets the cookie. `None` when no cookie
+    /// may be set, or the value could not be a cookie value.
+    pub fn set(&self, kind: CookieKind, value: &str, https: bool) -> Option<String> {
+        let name = self.name(kind, https)?;
+        let plain = !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b';' | b',' | b'"' | b'\\'));
+        if !plain {
+            return None;
+        }
+        let attributes = Self::attributes(https);
+        Some(match kind {
+            CookieKind::State => format!("{name}={value}; {attributes}; Max-Age={STATE_LIFE_S}"),
+            _ => format!("{name}={value}; {attributes}"),
+        })
+    }
+
+    /// The `Set-Cookie` value that removes the cookie.
+    pub fn clear(&self, kind: CookieKind, https: bool) -> Option<String> {
+        let name = self.name(kind, https)?;
+        Some(format!("{name}=; {}; Max-Age=0", Self::attributes(https)))
+    }
+
+    /// The cookie's value in a request. `None` when it is absent, empty,
+    /// or sent twice: of two values neither can be trusted.
+    pub fn read(&self, headers: &HeaderMap, kind: CookieKind, https: bool) -> Option<String> {
+        let name = self.name(kind, https)?;
+        let mut found = None;
+        for header in headers.get_all(COOKIE) {
+            let Ok(text) = header.to_str() else {
+                continue;
+            };
+            for pair in text.split(';') {
+                let Some((n, v)) = pair.trim().split_once('=') else {
+                    continue;
+                };
+                if n == name {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(v);
+                }
+            }
+        }
+        found.filter(|v| !v.is_empty()).map(str::to_owned)
+    }
+}
+
+fn hex(byte: u8) -> Option<u8> {
+    (byte as char).to_digit(16).map(|d| d as u8)
+}
+
+/// The value of a query parameter, percent-decoded. `None` when it is
+/// absent, given twice, or not valid.
+pub fn query_param(query: &str, name: &str) -> Option<String> {
+    let mut found = None;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key != name {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        let bytes = value.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let high = hex(*bytes.get(i + 1)?)?;
+                let low = hex(*bytes.get(i + 2)?)?;
+                decoded.push(high << 4 | low);
+                i += 3;
+            } else {
+                decoded.push(bytes[i]);
+                i += 1;
+            }
+        }
+        found = Some(String::from_utf8(decoded).ok()?);
+    }
+    found
+}
+
+/// Compares two secrets without stopping at the first difference.
+pub fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn redirect(location: &str) -> Option<Response<ProxyBody>> {
+    let mut response = Response::new(empty_body());
+    *response.status_mut() = StatusCode::FOUND;
+    let headers = response.headers_mut();
+    headers.insert(LOCATION, HeaderValue::from_str(location).ok()?);
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    Some(response)
+}
+
+fn add_cookie(response: &mut Response<ProxyBody>, cookie: &str) {
+    if let Ok(value) = HeaderValue::from_str(cookie) {
+        response.headers_mut().append(SET_COOKIE, value);
+    }
+}
+
+fn no_cookies() -> Error {
+    Error::new(
+        ErrorCode::RequestInvalid,
+        "This space needs sign-in, and sign-in needs HTTPS. Open the space with https://, or ask the operator to put the Hub behind HTTPS.",
+    )
+}
+
+/// Begins the flow: the redirect to the Hub host, with the state cookie.
+/// `path_and_query` is where the browser was going.
+pub async fn begin(
+    access: &dyn AccessDecider,
+    cookies: Cookies,
+    space_id: SpaceId,
+    path_and_query: &str,
+    https: bool,
+) -> Result<Response<ProxyBody>, Error> {
+    if cookies.name(CookieKind::State, https).is_none() {
+        return Err(no_cookies());
+    }
+    let return_path = ReturnPath::or_root(path_and_query);
+    let start = access.begin_content_session(space_id, &return_path).await;
+    let broken = || {
+        Error::new(
+            ErrorCode::StorageDatabaseUnavailable,
+            "Sign-in could not be started. Try again in a moment.",
+        )
+    };
+    let cookie = cookies
+        .set(CookieKind::State, start.state.expose(), https)
+        .ok_or_else(broken)?;
+    let mut response = redirect(start.redirect.as_str()).ok_or_else(broken)?;
+    add_cookie(&mut response, &cookie);
+    Ok(response)
+}
+
+/// Ends the flow at the callback: checks the state against the cookie,
+/// exchanges the code, sets the content-session cookie and redirects to
+/// the path the verified state names. On failure the state cookie is
+/// cleared by the caller with [`clear_state`].
+pub async fn finish(
+    access: &dyn AccessDecider,
+    cookies: Cookies,
+    space_id: SpaceId,
+    headers: &HeaderMap,
+    query: &str,
+    https: bool,
+) -> Result<Response<ProxyBody>, Error> {
+    if cookies.name(CookieKind::State, https).is_none() {
+        return Err(no_cookies());
+    }
+    let refused = || {
+        Error::new(
+            ErrorCode::AuthForbidden,
+            "The sign-in for this space did not complete or has expired. Open the space again.",
+        )
+    };
+    let code = query_param(query, "code").ok_or_else(refused)?;
+    let state = query_param(query, "state").ok_or_else(refused)?;
+    let cookie = cookies
+        .read(headers, CookieKind::State, https)
+        .ok_or_else(refused)?;
+    // The state in the query must be the one this browser was given.
+    // Without this, a link made by someone else could sign the viewer in
+    // to a session of that person's choosing.
+    if code.is_empty() || !same(&state, &cookie) {
+        return Err(refused());
+    }
+    let grant = access
+        .finish_content_session(space_id, &AuthCode::new(code), &StateValue::new(cookie))
+        .await?;
+    let session = cookies
+        .set(CookieKind::Content, grant.session.expose(), https)
+        .ok_or_else(refused)?;
+    // `ReturnPath` is a path on this host by construction.
+    let mut response = redirect(grant.return_path.as_str()).ok_or_else(refused)?;
+    add_cookie(&mut response, &session);
+    clear_state(&mut response, cookies, https);
+    Ok(response)
+}
+
+/// Removes the state cookie with a response.
+pub fn clear_state(response: &mut Response<ProxyBody>, cookies: Cookies, https: bool) {
+    if let Some(clear) = cookies.clear(CookieKind::State, https) {
+        add_cookie(response, &clear);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cookie_header(value: &'static str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, HeaderValue::from_static(value));
+        headers
+    }
+
+    #[test]
+    fn only_the_reserved_path_and_what_is_under_it_is_reserved() {
+        for path in [
+            "/.openseat",
+            "/.openseat/",
+            "/.openseat/callback",
+            "/.openseat/x/y",
+        ] {
+            assert!(is_reserved(path), "{path}");
+        }
+        for path in [
+            "/",
+            "/.openseatx",
+            "/a/.openseat/callback",
+            "/.open",
+            "/openseat/",
+        ] {
+            assert!(!is_reserved(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn cookies_have_the_attributes_of_the_specification() {
+        let cookies = Cookies::new(false);
+        assert_eq!(
+            cookies.set(CookieKind::Content, "abc", true).unwrap(),
+            "__Host-openseat_content=abc; HttpOnly; Secure; SameSite=Lax; Path=/"
+        );
+        assert_eq!(
+            cookies.set(CookieKind::Route, "a.b", true).unwrap(),
+            "__Host-openseat_route=a.b; HttpOnly; Secure; SameSite=Lax; Path=/"
+        );
+        assert_eq!(
+            cookies.set(CookieKind::State, "a.b", true).unwrap(),
+            "__Host-openseat_state=a.b; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600"
+        );
+        assert_eq!(
+            cookies.clear(CookieKind::State, true).unwrap(),
+            "__Host-openseat_state=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0"
+        );
+    }
+
+    #[test]
+    fn no_cookie_is_used_over_plain_http_unless_the_operator_allows_it() {
+        let strict = Cookies::new(false);
+        assert_eq!(strict.set(CookieKind::Content, "abc", false), None);
+        assert_eq!(
+            strict.read(
+                &cookie_header("openseat_content=abc"),
+                CookieKind::Content,
+                false
+            ),
+            None
+        );
+        let lax = Cookies::new(true);
+        assert_eq!(
+            lax.set(CookieKind::Content, "abc", false).unwrap(),
+            "openseat_content=abc; HttpOnly; SameSite=Lax; Path=/"
+        );
+        // Over HTTPS only the prefixed name counts, whatever is allowed.
+        assert_eq!(
+            lax.read(
+                &cookie_header("openseat_content=abc"),
+                CookieKind::Content,
+                true
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_value_that_could_break_the_header_is_not_set() {
+        let cookies = Cookies::new(false);
+        for value in [
+            "",
+            "a;b",
+            "a b",
+            "a\r\nSet-Cookie: x=1",
+            "a,b",
+            "a\"b",
+            "\u{e4}",
+        ] {
+            assert_eq!(
+                cookies.set(CookieKind::Content, value, true),
+                None,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cookie_sent_twice_or_empty_is_not_read() {
+        let cookies = Cookies::new(false);
+        let read = |value| cookies.read(&cookie_header(value), CookieKind::Content, true);
+        assert_eq!(
+            read("theme=dark; __Host-openseat_content=xyz; a=b").as_deref(),
+            Some("xyz")
+        );
+        assert_eq!(
+            read("__Host-openseat_content=a; __Host-openseat_content=b"),
+            None
+        );
+        assert_eq!(read("__Host-openseat_content="), None);
+        assert_eq!(read("x__Host-openseat_content=a"), None);
+        let mut two = cookie_header("__Host-openseat_content=a");
+        two.append(
+            COOKIE,
+            HeaderValue::from_static("__Host-openseat_content=b"),
+        );
+        assert_eq!(cookies.read(&two, CookieKind::Content, true), None);
+    }
+
+    #[test]
+    fn query_parameters_are_decoded_and_must_be_given_once() {
+        assert_eq!(
+            query_param("code=abc&state=x.y", "code").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            query_param("code=a%2Fb%3d", "code").as_deref(),
+            Some("a/b=")
+        );
+        assert_eq!(query_param("state=x", "code"), None);
+        assert_eq!(query_param("code=a&code=a", "code"), None);
+        assert_eq!(query_param("code=%zz", "code"), None);
+        assert_eq!(query_param("code=%4", "code"), None);
+        assert_eq!(query_param("code=%ff", "code"), None);
+        assert_eq!(query_param("code", "code").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn secrets_are_compared_in_full() {
+        assert!(same("abc", "abc"));
+        assert!(!same("abc", "abd"));
+        assert!(!same("abc", "abcd"));
+        assert!(!same("", "a"));
+    }
+}

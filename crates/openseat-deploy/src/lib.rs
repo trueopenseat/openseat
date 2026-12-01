@@ -1,1 +1,418 @@
 //! Bundles, deployments, changes and retention.
+//!
+//! The Hub constructs one [`Deployer`] and calls it from its API:
+//!
+//! * [`bundle`]: an uploaded archive is unpacked safely and stored once per
+//!   content ([`Deployer::bundles`]).
+//! * [`deployment`]: a deployment goes through plan, restore, start and
+//!   activate, driven by one task; the previous version serves until the
+//!   new one is active.
+//! * [`deploy_log`]: what a deployment prints, as events a client can
+//!   resume.
+//! * [`spec_builder`]: a version, its settings and secrets become what the
+//!   dispatcher runs.
+//! * [`change`]: settings, secrets, rollbacks and restarts.
+//! * [`retention`]: the hourly clean-up, and deleting a space.
+//!
+//! At start the Hub calls [`Deployer::recover`], then
+//! [`Deployer::wanted_specs`] and hands the result to the dispatcher's
+//! `adopt`.
+
+pub mod bundle;
+pub mod change;
+pub mod config;
+pub mod deploy_log;
+pub mod deployment;
+pub mod retention;
+pub mod spec_builder;
+mod util;
+
+pub use bundle::{BundleLimits, Bundles, StoredBundle, UnpackedBundle, Upload};
+pub use change::SettingsOutcome;
+pub use config::{AddressRule, DeployConfig, RetentionPeriods, SpaceAddress, StepTimeouts};
+pub use deploy_log::{DeployLog, DeployLogs, LogFollower, LogRecord};
+pub use deployment::{RecoveryReport, StartupSpecs};
+pub use retention::RetentionReport;
+
+use openseat_content::Registry;
+use openseat_dispatch::{Clock, Dispatcher, WantedSpec};
+use openseat_exec::env::EnvBuilder;
+use openseat_exec::process::ProcessBackend;
+use openseat_exec::systemd::SystemdBackend;
+use openseat_exec::{DynBackend, EnvironmentSpec};
+use openseat_secrets::{Sealer, secret_binding};
+use openseat_store::model::{Millis, Space, Version};
+use openseat_store::repo::Store;
+use openseat_telemetry::Metrics;
+use openseat_types::api::ErrorBody;
+use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::event::{Event, EventSink};
+use openseat_types::id::{ChangeId, DeploymentId, SpaceId, UserId};
+use openseat_types::paths::Layout;
+use openseat_types::plan::EnvironmentPlan;
+use openseat_types::settings::SpaceSettings;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::watch;
+
+/// Planning and removing environments. `DynBackend::prepare` builds one;
+/// what comes before a build and after an environment's last use is not
+/// part of that interface, so the Hub passes it in beside the backend.
+/// Implemented for the environment builder and for the backends that own
+/// one.
+pub trait Environments: Send + Sync + 'static {
+    /// Reads the lockfile a plan names, chooses the interpreter and
+    /// computes the environment's key. Nothing is built.
+    fn plan(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+    ) -> Result<EnvironmentSpec>;
+
+    /// Whether the finished environment was built for another platform
+    /// than this host's. `None` when there is no finished environment.
+    fn platform_changed(&self, key: &str) -> Option<bool>;
+
+    /// Removes an environment's files. Succeeds when there are none.
+    fn remove(&self, key: &str) -> Result<()>;
+}
+
+impl Environments for EnvBuilder {
+    fn plan(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+    ) -> Result<EnvironmentSpec> {
+        EnvBuilder::plan(self, plan, bundle_dir, space)
+    }
+
+    fn platform_changed(&self, key: &str) -> Option<bool> {
+        EnvBuilder::platform_changed(self, key)
+    }
+
+    fn remove(&self, key: &str) -> Result<()> {
+        EnvBuilder::remove(self, key)
+    }
+}
+
+macro_rules! environments_of_backend {
+    ($backend:ty) => {
+        impl Environments for $backend {
+            fn plan(
+                &self,
+                plan: &EnvironmentPlan,
+                bundle_dir: &Path,
+                space: SpaceId,
+            ) -> Result<EnvironmentSpec> {
+                self.env_builder().plan(plan, bundle_dir, space)
+            }
+
+            fn platform_changed(&self, key: &str) -> Option<bool> {
+                self.env_builder().platform_changed(key)
+            }
+
+            fn remove(&self, key: &str) -> Result<()> {
+                self.env_builder().remove(key)
+            }
+        }
+    };
+}
+
+environments_of_backend!(ProcessBackend);
+environments_of_backend!(SystemdBackend);
+
+/// Counts kept beside the metrics, readable without a collector.
+#[derive(Debug, Default)]
+pub struct Counters {
+    pub deployments_succeeded: AtomicU64,
+    pub deployments_failed: AtomicU64,
+    pub deployments_cancelled: AtomicU64,
+    /// Deployments that found their environment already built.
+    pub environments_reused: AtomicU64,
+    /// Deployments whose environment was built.
+    pub environments_built: AtomicU64,
+}
+
+impl Counters {
+    pub(crate) fn add(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn get(counter: &AtomicU64) -> u64 {
+        counter.load(Ordering::Relaxed)
+    }
+}
+
+/// What the deployer is made of. The Hub fills this in once.
+pub struct Parts<S> {
+    pub store: Arc<S>,
+    pub backend: Arc<dyn DynBackend>,
+    pub environments: Arc<dyn Environments>,
+    pub dispatcher: Dispatcher,
+    pub registry: Arc<Registry>,
+    pub sealer: Sealer,
+    pub events: Arc<dyn EventSink>,
+    pub clock: Arc<dyn Clock>,
+    pub metrics: Option<Metrics>,
+    pub layout: Layout,
+    pub config: DeployConfig,
+}
+
+/// A deployment that a task of this process drives.
+pub(crate) struct Running {
+    pub space: SpaceId,
+    pub cancel: watch::Sender<bool>,
+    pub done: watch::Receiver<bool>,
+}
+
+/// A change this process knows: whether it has ended, and its error.
+pub(crate) struct KnownChange {
+    pub done: watch::Receiver<bool>,
+    pub error: Option<ErrorBody>,
+}
+
+pub(crate) struct Inner<S> {
+    pub store: Arc<S>,
+    pub backend: Arc<dyn DynBackend>,
+    pub environments: Arc<dyn Environments>,
+    pub dispatcher: Dispatcher,
+    pub registry: Arc<Registry>,
+    pub sealer: Sealer,
+    pub events: Arc<dyn EventSink>,
+    pub clock: Arc<dyn Clock>,
+    pub metrics: Option<Metrics>,
+    pub layout: Layout,
+    pub config: DeployConfig,
+    pub bundles: Bundles<S>,
+    pub logs: DeployLogs,
+    pub counters: Counters,
+    /// One per space: held by whatever is changing what the space runs.
+    gates: Mutex<HashMap<SpaceId, Arc<tokio::sync::Mutex<()>>>>,
+    pub running: Mutex<HashMap<DeploymentId, Running>>,
+    pub changes: Mutex<BTreeMap<ChangeId, KnownChange>>,
+}
+
+/// Deployments, changes and retention for one Hub. Cheap to clone.
+pub struct Deployer<S> {
+    pub(crate) inner: Arc<Inner<S>>,
+}
+
+impl<S> Clone for Deployer<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl<S: Store + 'static> Deployer<S> {
+    pub fn new(parts: Parts<S>) -> Self {
+        let bundles = Bundles::new(
+            Arc::clone(&parts.store),
+            parts.layout.clone(),
+            parts.config.bundle_limits,
+        );
+        let logs = DeployLogs::new(&parts.layout);
+        Self {
+            inner: Arc::new(Inner {
+                store: parts.store,
+                backend: parts.backend,
+                environments: parts.environments,
+                dispatcher: parts.dispatcher,
+                registry: parts.registry,
+                sealer: parts.sealer,
+                events: parts.events,
+                clock: parts.clock,
+                metrics: parts.metrics,
+                layout: parts.layout,
+                config: parts.config,
+                bundles,
+                logs,
+                counters: Counters::default(),
+                gates: Mutex::new(HashMap::new()),
+                running: Mutex::new(HashMap::new()),
+                changes: Mutex::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    /// Uploads and where bundles are on disk.
+    pub fn bundles(&self) -> &Bundles<S> {
+        &self.inner.bundles
+    }
+
+    /// The deployment logs, for the log endpoint.
+    pub fn logs(&self) -> &DeployLogs {
+        &self.inner.logs
+    }
+
+    pub fn counters(&self) -> &Counters {
+        &self.inner.counters
+    }
+
+    pub fn config(&self) -> &DeployConfig {
+        &self.inner.config
+    }
+
+    pub(crate) fn now(&self) -> Millis {
+        self.inner.clock.wall_ms()
+    }
+
+    /// The gate of a space. Whoever changes what the space runs holds it,
+    /// so that a deployment's start and a change never overlap.
+    pub(crate) fn gate(&self, space: SpaceId) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(locked(&self.inner.gates).entry(space).or_default())
+    }
+
+    pub(crate) fn forget_gate(&self, space: SpaceId) {
+        locked(&self.inner.gates).remove(&space);
+    }
+
+    pub(crate) fn event(
+        &self,
+        kind: &str,
+        space: SpaceId,
+        actor: Option<UserId>,
+        reason: Option<ErrorCode>,
+        detail: serde_json::Value,
+    ) {
+        let mut event = Event::new(kind, self.now()).space(space).detail(detail);
+        if let Some(actor) = actor {
+            event = event.actor(actor, None);
+        }
+        if let Some(reason) = reason {
+            event = event.reason(reason);
+        }
+        self.inner.events.record(event);
+    }
+
+    pub(crate) async fn space(&self, id: SpaceId) -> Result<Space> {
+        self.inner.store.space(id).await?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::RequestNotFound,
+                format!("there is no space `{id}`; it may have been deleted"),
+            )
+        })
+    }
+
+    /// The space's secrets, opened.
+    pub(crate) async fn open_secrets(&self, space: SpaceId) -> Result<BTreeMap<String, String>> {
+        let mut opened = BTreeMap::new();
+        for secret in self.inner.store.list_secrets(space).await? {
+            let binding = secret_binding(&space.to_string(), &secret.name);
+            let value = self
+                .inner
+                .sealer
+                .open(&secret.key_id, &secret.ciphertext, &binding)
+                .map_err(|e| {
+                    // The stored value cannot be used; only the operator
+                    // can bring the key back.
+                    Error::new(
+                        ErrorCode::StorageDatabaseUnavailable,
+                        format!(
+                            "the secret `{}` cannot be opened ({e}). Restore the key file with \
+                             id `{}` in the keys directory, or set the secret again",
+                            secret.name, secret.key_id
+                        ),
+                    )
+                })?;
+            opened.insert(secret.name, String::from_utf8_lossy(&value).into_owned());
+        }
+        Ok(opened)
+    }
+
+    /// What the space should run for `version` with the given settings
+    /// and secrets.
+    pub(crate) async fn spec_for(
+        &self,
+        space: &Space,
+        version: &Version,
+        settings: &SpaceSettings,
+        secrets: BTreeMap<String, String>,
+        secrets_revision: i64,
+    ) -> Result<WantedSpec> {
+        let inner = &self.inner;
+        let gone = || {
+            Error::new(
+                ErrorCode::SettingsNewSpecNotReady,
+                format!(
+                    "version {} has no environment any more; deploy the bundle again",
+                    version.number
+                ),
+            )
+        };
+        let environment_id = version.environment_id.ok_or_else(gone)?;
+        let environment = inner
+            .store
+            .environment(environment_id)
+            .await?
+            .ok_or_else(gone)?;
+        let inputs = spec_builder::SpecInputs {
+            space_id: space.id,
+            space_name: space.name.to_string(),
+            content_type: space.content_type.clone(),
+            settings: settings.clone(),
+            version_id: version.id,
+            version_number: u32::try_from(version.number).unwrap_or(u32::MAX),
+            plan: version.plan.clone(),
+            bundle_path: inner.layout.bundle(space.id, version.bundle_id),
+            env_path: inner.layout.environment(&environment.key),
+            environment_key: environment.key,
+            interpreter_path: version.interpreter_path.clone().unwrap_or_default().into(),
+            space_data_path: inner.layout.space_data(space.id),
+            secrets,
+            secrets_revision: u64::try_from(secrets_revision).unwrap_or(0),
+        };
+        spec_builder::build(inputs, &inner.config, &inner.layout)
+    }
+
+    /// What the database says the space should run: its active version
+    /// with its stored settings and secrets. `None` for a space that was
+    /// never deployed.
+    pub async fn wanted_spec(&self, space: SpaceId) -> Result<Option<WantedSpec>> {
+        let space = self.space(space).await?;
+        let Some(version_id) = space.active_version_id else {
+            return Ok(None);
+        };
+        let Some(version) = self.inner.store.version(version_id).await? else {
+            return Ok(None);
+        };
+        let secrets = self.open_secrets(space.id).await?;
+        self.spec_for(
+            &space,
+            &version,
+            &space.settings,
+            secrets,
+            space.secrets_revision,
+        )
+        .await
+        .map(Some)
+    }
+
+    /// Makes the dispatcher want what the database says, after something
+    /// went wrong half-way. An instance that was started for the
+    /// abandoned change is stopped.
+    pub(crate) async fn resync(&self, space: SpaceId) {
+        match self.wanted_spec(space).await {
+            Ok(Some(spec)) => {
+                let _ = self
+                    .inner
+                    .dispatcher
+                    .set_spec(space, spec, openseat_dispatch::Gate::ReadyFirst)
+                    .wait()
+                    .await;
+            }
+            Ok(None) => self.inner.dispatcher.remove_space(space).await,
+            // The space keeps running what it runs.
+            Err(_) => {}
+        }
+    }
+}

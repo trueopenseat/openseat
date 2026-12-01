@@ -11,6 +11,22 @@ publish.workspace = true
 [dependencies]
 openseat-types.workspace = true
 openseat-dispatch.workspace = true
+openseat-telemetry.workspace = true
+base64.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+httparse.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "rt"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "rt", "rt-multi-thread", "macros"] }
 
 [lints]
 workspace = true
