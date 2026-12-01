@@ -99,11 +99,12 @@ jobs:
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      # A unit runs under an account that systemd's name service provides.
+      # A unit runs under an account that systemd's name service provides;
+      # an instance with network access reaches it through pasta.
       - name: Install libnss-systemd
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libnss-systemd
+          sudo apt-get install -y --no-install-recommends libnss-systemd passt
       # The tests run as the user openseat, which must be able to reach the
       # programs in the checkout.
       - name: Let other users into the checkout
