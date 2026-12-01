@@ -46,7 +46,7 @@ jobs:
           sudo --preserve-env=PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG
           env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup"
           OPENSEAT_SKIP_R_TESTS=1
-          "OPENSEAT_TEST_PYTHON=$(ls -d /opt/openseat-python/cpython-3.13*/bin/python3.13)"
+          "OPENSEAT_TEST_PYTHON=$(ls -d /opt/openseat-python/cpython-3.13*/bin/python3.13 | head -1)"
           scripts/host-tests.sh --on-host
       - name: Helper logs
         if: failure()
@@ -79,7 +79,7 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: ${{ matrix.image }}
-      options: --privileged --cgroupns=host --tmpfs /run --tmpfs /tmp
+      options: --privileged --cgroupns=host --tmpfs /run:exec --tmpfs /tmp:exec
     steps:
       - name: Install what the build and the tests need
         run: ${{ matrix.setup }}
@@ -100,7 +100,7 @@ jobs:
       - name: Host tests in a systemd booted in namespaces
         run: >
           env OPENSEAT_SKIP_R_TESTS=1
-          "OPENSEAT_TEST_PYTHON=$(ls -d /opt/openseat-python/cpython-3.13*/bin/python3.13)"
+          "OPENSEAT_TEST_PYTHON=$(ls -d /opt/openseat-python/cpython-3.13*/bin/python3.13 | head -1)"
           scripts/host-tests.sh
       - name: Logs
         if: failure()
