@@ -132,8 +132,17 @@ fn the_directories_have_the_owners_and_modes_of_the_specification() {
 }
 
 #[test]
-fn the_notes_say_that_nothing_was_installed_and_the_sandbox_is_unverified() {
+fn the_notes_say_what_was_not_shown_and_that_it_is_not_fit_for_untrusted_code() {
     let readme = packaged("README.md");
-    assert!(readme.contains("Nothing here has been installed"));
-    assert!(readme.contains("not a verified security"));
+    // Whatever is verified later, these stay until all of it is.
+    for needed in [
+        "not yet fit for untrusted code",
+        "have not been installed, and none of them has been",
+        "Not shown anywhere: resource limits",
+        "Not a normally booted host",
+        "its own hardening directives have never been in effect",
+        "can listen on a",
+    ] {
+        assert!(readme.contains(needed), "the notes no longer say: {needed}");
+    }
 }

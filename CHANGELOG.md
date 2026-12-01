@@ -43,6 +43,22 @@ See the status and the known limitations in the [README](./README.md).
   against stand-ins. Never run under systemd.
 - The documentation in `docs/`, and a test that fails when an error code
   has no entry in `docs/troubleshooting.md`.
+- `content.mode = "same-origin"`, the development mode: every space under
+  `/s/<space>/` on the Hub's own host, with a warning at start, in `check`
+  and in `admin status`. Not for production.
+- A test of the sign-in flow and of the separation of origins in a headless
+  Chromium (`crates/openseat-hub/tests/e2e_browser.rs`). It found two faults
+  that no other test had seen, both fixed: the Hub's pages sent
+  `Referrer-Policy: no-referrer`, so a browser posted the sign-in form with
+  `Origin: null` and the Hub refused its own form; and their
+  `form-action 'self'` made Chromium block the way from the sign-in form
+  back to a space on another host.
+- `scripts/build-release.sh`: the Debian package for Ubuntu 24.04 with a
+  pinned uv, and an archive of the client, each with a SHA-256 file.
+- `cargo deny check` passes and runs in CI. The client no longer carries a
+  list of root certificates (`webpki-roots`); it uses the system's, as
+  before. One advisory is accepted with its reason in `deny.toml`.
+- The performance targets, measured once: `docs/performance.md`.
 
 ### Not in this state
 
@@ -50,7 +66,7 @@ See the status and the known limitations in the [README](./README.md).
   specification (E1 to E12) are not done.
 - R Shiny and Plumber. Their definitions are in the source tree and are not
   loaded.
-- `content.mode = "same-origin"` is accepted by the configuration and not
-  served.
 - HTTP/2.
-- Release packages.
+- A published or signed release. The package has not been installed on a
+  host.
+- The client for macOS, Windows and aarch64.

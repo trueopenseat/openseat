@@ -428,7 +428,12 @@ mod tests {
             ),
             None
         );
-        assert_eq!(Cookies::new(false).under("/s/a").name(CookieKind::Content, false), None);
+        assert_eq!(
+            Cookies::new(false)
+                .under("/s/a")
+                .name(CookieKind::Content, false),
+            None
+        );
     }
 
     #[test]

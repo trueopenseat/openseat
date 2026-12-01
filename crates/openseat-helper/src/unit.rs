@@ -570,6 +570,8 @@ pub struct BuildParams<'a> {
     pub timeout: Duration,
     pub uv: &'a Path,
     pub r_repository: Option<&'a str>,
+    /// `repositories.r_platform`; empty when not set.
+    pub r_platform: &'a str,
     pub renv_version: &'a str,
 }
 
@@ -645,16 +647,27 @@ fn build_commands(p: &BuildParams<'_>) -> Result<Vec<Exec>, String> {
             let rscript = p.interpreter.with_file_name("Rscript");
             let bootstrap = r_string(&path_text(&p.build_dir.join("bootstrap-lib")));
             let library = r_string(&path_text(&p.environment.join("library")));
-            let repo = r_string(repository);
+            let repo = r_string(repository.trim_end_matches('/'));
             let wanted = r_string(p.renv_version);
             let agent = "options(HTTPUserAgent = sprintf(\"R/%s R (%s)\", getRversion(), \
                          paste(getRversion(), R.version[[\"platform\"]], R.version[[\"arch\"]], \
                          R.version[[\"os\"]])))";
+            // The exact renv version, wherever the repository keeps it: a
+            // plain `install.packages("renv")` gives whatever is newest
+            // that day. The same text as `env::r_renv` of `openseat-exec`.
             let install = format!(
-                "{agent}; options(repos = c(CRAN = {repo})); \
-                 install.packages(\"renv\", lib = {bootstrap}); \
-                 got <- as.character(utils::packageVersion(\"renv\", lib.loc = {bootstrap})); \
-                 if (got != {wanted}) stop(\"the repository gave renv \", got, \", the server wants \", {wanted})"
+                "{agent}; repo <- {repo}; wanted <- {wanted}; lib <- {bootstrap}; \
+                 name <- paste0(\"renv_\", wanted, \".tar.gz\"); \
+                 file <- file.path(tempdir(), name); got <- FALSE; why <- \"\"; \
+                 note <- function(c) {{ why <<- conditionMessage(c); FALSE }}; \
+                 for (url in paste0(repo, c(\"/src/contrib/\", \"/src/contrib/Archive/renv/\"), name)) {{ \
+                 got <- tryCatch(utils::download.file(url, file, quiet = TRUE, mode = \"wb\") == 0, \
+                 error = note, warning = note); if (got) break }}; \
+                 if (!got) stop(\"renv \", wanted, \" (tools.renv_version) could not be fetched from \", repo, \
+                 \" (repositories.r): \", why); \
+                 utils::install.packages(file, repos = NULL, type = \"source\", lib = lib); \
+                 if (as.character(utils::packageVersion(\"renv\", lib.loc = lib)) != wanted) \
+                 stop(\"the repository's renv_\", wanted, \".tar.gz holds another version\")"
             );
             let restore = format!(
                 "{agent}; library(renv, lib.loc = {bootstrap}); \
@@ -710,7 +723,18 @@ fn build_environment(p: &BuildParams<'_>) -> Vec<String> {
                 "RENV_CONFIG_REPOS_OVERRIDE={}",
                 p.r_repository.unwrap_or_default()
             ));
+            // renv turns the address of a Package Manager repository into
+            // the one that serves pre-built packages for this distribution.
+            if !p.r_platform.is_empty() {
+                env.push(format!("RENV_PPM_PLATFORM={}", p.r_platform));
+            }
+            // The bundle's renv files must not run.
             env.push("RENV_CONFIG_AUTOLOADER_ENABLED=FALSE".to_owned());
+            // Packages installed on the host are not seen, so a package
+            // the lockfile leaves out is missing here and not at the
+            // first request.
+            env.push(format!("R_LIBS_SITE={}", dir("bootstrap-lib")));
+            env.push(format!("R_LIBS_USER={}", dir("bootstrap-lib")));
         }
     }
     env
@@ -749,6 +773,13 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
             .iter()
             .map(|(name, value)| format!("{name}={value}")),
     );
+    // R's own downloads read the certificate file from this name, not
+    // from `SSL_CERT_FILE`, which is the one the operator sets.
+    if p.procedure == Procedure::RRenv
+        && let Some(file) = &certificates
+    {
+        environment.push(format!("CURL_CA_BUNDLE={}", file.display()));
+    }
     let writable = vec![Bind::same(p.build_dir), Bind::same(p.environment)];
     let timeout = u64::try_from(p.timeout.as_micros()).unwrap_or(u64::MAX);
     let mut properties = vec![
@@ -1240,6 +1271,7 @@ mod tests {
             timeout: Duration::from_secs(1800),
             uv: Path::new("/usr/lib/openseat/uv"),
             r_repository: repository,
+            r_platform: "noble",
             renv_version: "1.1.5",
         }
     }
@@ -1318,6 +1350,27 @@ mod tests {
             panic!()
         };
         assert_eq!(commands[0].path, "/opt/R/4.4.1/bin/Rscript");
+        // As the Hub's own procedure: R ignores the bundle's and the
+        // user's start-up files, renv comes by its exact version, and the
+        // host's site and user libraries are hidden.
+        for command in commands {
+            assert_eq!(command.argv[1..3], ["--vanilla", "-e"]);
+        }
+        assert!(commands[0].argv[3].contains("renv_\", wanted, \".tar.gz"));
+        assert!(commands[0].argv[3].contains("/src/contrib/Archive/renv/"));
+        assert!(!commands[0].argv[3].contains("install.packages(\"renv\""));
+        let Some(Value::List(env)) = unit.get("Environment") else {
+            panic!()
+        };
+        for wanted in [
+            "R_LIBS_SITE=/data/builds/b/bootstrap-lib",
+            "R_LIBS_USER=/data/builds/b/bootstrap-lib",
+            "RENV_PPM_PLATFORM=noble",
+            "RENV_CONFIG_AUTOLOADER_ENABLED=FALSE",
+            "RENV_CONFIG_CACHE_SYMLINKS=FALSE",
+        ] {
+            assert!(env.contains(&wanted.to_owned()), "{wanted}: {env:?}");
+        }
         // The repository is an R string, whatever it holds.
         assert!(commands[0].argv[3].contains(r#"\"); system(\"id"#));
         assert!(binds(&unit, "BindReadOnlyPaths").contains(&"/opt/R/4.4.1".to_owned()));

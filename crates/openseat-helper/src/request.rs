@@ -69,6 +69,7 @@ pub struct Policy {
     pub build_timeout: Duration,
     pub uv: PathBuf,
     pub r_repository: Option<String>,
+    pub r_platform: String,
     pub renv_version: String,
     pub host: Host,
     /// Where the accounts of unit users are written; see `users`.
@@ -148,6 +149,7 @@ impl Policy {
             build_timeout: config.builds.timeout.as_std(),
             uv: config.tools.uv.clone(),
             r_repository: config.repositories.r.clone(),
+            r_platform: config.repositories.r_platform.clone(),
             renv_version: config.tools.renv_version.clone(),
             host,
             userdb: users::default_dir(),
@@ -616,6 +618,7 @@ impl Helper {
                 timeout: policy.build_timeout,
                 uv: &policy.uv,
                 r_repository: policy.r_repository.as_deref(),
+                r_platform: &policy.r_platform,
                 renv_version: &policy.renv_version,
             },
         )

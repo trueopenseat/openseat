@@ -584,9 +584,8 @@ fn under_a_path_prefix_the_instance_is_told_the_prefix_and_a_client_cannot_say_i
 
 #[test]
 fn under_a_path_prefix_an_application_s_cookies_stay_inside_the_prefix() {
-    let confine = |value: &str| {
-        String::from_utf8(confine_set_cookie(value.as_bytes(), "/s/sales")).unwrap()
-    };
+    let confine =
+        |value: &str| String::from_utf8(confine_set_cookie(value.as_bytes(), "/s/sales")).unwrap();
     // The application names its own root, or a path below it.
     assert_eq!(confine("sid=1; Path=/"), "sid=1; Path=/s/sales/");
     assert_eq!(

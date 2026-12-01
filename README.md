@@ -120,7 +120,7 @@ Serving:
 *   `content.mode = "same-origin"` serves every space under `/s/<space>/`
     on the Hub's own host. It is for a development machine only: a space's
     page then shares a browser origin with the Hub and with every other
-    space. The R types and Streamlit have not been tried in it. Every real
+    space. The two R types have not been tried in it. Every real
     installation needs `"subdomain"`, with a wildcard DNS record and
     certificate for the content domain.
 *   HTTP/1.1 only, towards clients and towards instances. No HTTP/2.

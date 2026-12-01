@@ -181,7 +181,9 @@ async fn only_paths_under_the_prefix_on_the_hub_s_host_reach_a_space() {
     assert_eq!(front.status, 200);
     assert_eq!(upstream.last().request_line(), "GET / HTTP/1.1");
     // The host may carry a port, and its letters any case.
-    let cased = get("HUB.example.com:8443", "/s/sales/x").send(hub.addr).await;
+    let cased = get("HUB.example.com:8443", "/s/sales/x")
+        .send(hub.addr)
+        .await;
     assert_eq!(cased.status, 200);
     let forwarded = upstream.seen().len();
 
@@ -202,7 +204,11 @@ async fn only_paths_under_the_prefix_on_the_hub_s_host_reach_a_space() {
         assert_eq!(reply.json()["code"], "request.not_found", "{target}");
     }
     // In this mode no other host is served, least of all a space's name.
-    for host in ["sales.hub.example.com", "sales.apps.example.com", "evil.net"] {
+    for host in [
+        "sales.hub.example.com",
+        "sales.apps.example.com",
+        "evil.net",
+    ] {
         let reply = get(host, "/s/sales/").send(hub.addr).await;
         assert_eq!(reply.status, 421, "{host}");
     }
@@ -234,7 +240,9 @@ async fn the_reserved_path_is_under_each_space_s_prefix_and_never_forwarded() {
     }
     assert!(upstream.seen().is_empty());
     // Deeper, the name is the application's.
-    let reply = get(HUB, "/s/sales/a/.openseat/callback").send(hub.addr).await;
+    let reply = get(HUB, "/s/sales/a/.openseat/callback")
+        .send(hub.addr)
+        .await;
     assert_eq!(reply.status, 200);
 }
 

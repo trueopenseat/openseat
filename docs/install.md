@@ -430,6 +430,44 @@ What can be said today for an evaluation that several people reach:
 `openseat-hub detect-interpreters` prints the Python and R installations it
 finds, as `[[interpreters.*]]` entries to paste into the configuration.
 
+### Building the release artefacts
+
+```bash
+scripts/build-release.sh
+```
+
+builds the release binaries and writes to `target/dist/`:
+
+*   `openseat-hub_<version>_amd64.deb`, the package for Ubuntu 24.04 on
+    x86_64: `openseat-hub` and `openseat` in `/usr/bin`, `openseat-helper`
+    and uv in `/usr/lib/openseat`, the three units, the `sysusers` and
+    `tmpfiles` entries, and the example configuration in
+    `/usr/share/openseat`. uv is version 0.11.32, downloaded from its
+    release and refused unless it has the SHA-256 written in the script.
+*   `openseat-<version>-x86_64-unknown-linux-gnu.tar.gz`, the client alone.
+*   A `.sha256` file beside each.
+
+`--sign` adds a detached GnuPG signature to each, made with the key that
+`OPENSEAT_SIGNING_KEY` names, and fails at once when the variable is unset.
+No release key exists, so signing has not been run. The workflow
+`.github/workflows/release.yml` runs the script when a version tag is
+pushed; it has not been run either.
+
+### The client on other platforms
+
+The specification wants the client for Linux, macOS and Windows on x86_64
+and aarch64. Only Linux on x86_64 is built and packaged. From this Linux
+machine, with cross compilers installed:
+
+| Target | How far it got |
+| --- | --- |
+| `aarch64-unknown-linux-gnu` | Compiles and links (`aarch64-linux-gnu-gcc`). The program was not run: no such machine and no emulator. |
+| `x86_64-pc-windows-gnu` | Compiles and links to `openseat.exe` (`x86_64-w64-mingw32-gcc`). Not run. |
+| `x86_64-apple-darwin`, `aarch64-apple-darwin` | Stops in the build of the `ring` crate, whose C code needs the headers of the macOS SDK. The client's own code was not reached. |
+| Windows on aarch64 | Not tried. |
+
+So `openseat --version` has been run on one of the six platforms.
+
 ### R content
 
 R content is optional. A Hub without `[[interpreters.r]]` serves Python

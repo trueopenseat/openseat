@@ -1,5 +1,4 @@
-# Policy for `cargo deny check`. CI runs it; see docs/dependencies.md for
-# what was found the last time the lists were reviewed.
+# Policy for `cargo deny check`. CI runs it.
 
 [graph]
 # The platforms the project builds for: the Hub on Linux, the CLI on

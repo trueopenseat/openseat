@@ -48,6 +48,18 @@ In a launch command, `{env}` is the environment's directory, `{socket}` the
 instance's socket, and `{base_path}` the path prefix of the space, which is
 empty in `subdomain` mode.
 
+In [same-origin mode](./configuration.md#same-origin-mode) a space is served
+under `/s/<space>`. The Hub removes that prefix before it asks the
+application, and states it in `X-Forwarded-Prefix`, `OPENSEAT_BASE_PATH`
+and `{base_path}`. What was tried:
+
+| Type | Under a prefix |
+| --- | --- |
+| `fastapi` | Works. uvicorn gets the prefix as `--root-path`, so the generated `/docs` page and the `servers` entry of `/openapi.json` name it. Tested with the client and plain requests. |
+| `shiny-python` | Works without being told the prefix: the page uses relative addresses. Tested in Chromium, WebSocket included. |
+| `streamlit` | Works without being told the prefix: the page finds its scripts and `_stcore/stream` relative to its own address. Tested in Chromium with the fixture's one page; `server.baseUrlPath` is not set. |
+| `shiny-r`, `plumber` | Not tried. |
+
 Detection is used by `openseat init` only. A deployment always uses the type
 that `openseat.toml` states. When several types fit, the one with the higher
 priority is offered first.

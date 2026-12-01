@@ -106,9 +106,7 @@ impl ProxyConfig {
     /// a space host.
     pub fn from_config(config: &HubConfig) -> Self {
         let base = match config.content.mode {
-            ContentMode::Subdomain => {
-                Self::new(config.content.domain.clone().unwrap_or_default())
-            }
+            ContentMode::Subdomain => Self::new(config.content.domain.clone().unwrap_or_default()),
             ContentMode::SameOrigin => Self::same_origin(config.server.hub_host.clone()),
         };
         Self {
@@ -390,13 +388,11 @@ impl ProxyService {
         // host; `path` is the path inside the space, which the instance
         // is asked for.
         let (label, base, path) = match &inner.config.same_origin_host {
-            None => {
-                match resolve::space_of_host(&forwarded.host, &inner.config.content_domain) {
-                    Ok(label) => (label, String::new(), request.uri().path().to_owned()),
-                    Err(HostError::NotContentHost) => return misdirected(rq).into(),
-                    Err(HostError::NoSuchSpace) => return self.no_space(rq).into(),
-                }
-            }
+            None => match resolve::space_of_host(&forwarded.host, &inner.config.content_domain) {
+                Ok(label) => (label, String::new(), request.uri().path().to_owned()),
+                Err(HostError::NotContentHost) => return misdirected(rq).into(),
+                Err(HostError::NoSuchSpace) => return self.no_space(rq).into(),
+            },
             Some(hub_host) => {
                 let asked = resolve::normalize_host(&forwarded.host);
                 if asked.is_none() || asked != resolve::normalize_host(hub_host) {
