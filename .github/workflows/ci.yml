@@ -29,6 +29,13 @@ jobs:
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      # The tests expect Python 3.13 at /usr/local/bin/python3: the fixtures'
+      # lockfiles were made for it.
+      - name: Install Python 3.13
+        run: |
+          "$HOME/.local/bin/uv" python install 3.13
+          sudo ln -sf "$("$HOME/.local/bin/uv" python find 3.13)" /usr/local/bin/python3
+          /usr/local/bin/python3 --version
       # The R end-to-end tests fail on a machine without R, so that R
       # content is never silently untested. The libraries are what the
       # fixtures' packages need where the repository has no pre-built one.
