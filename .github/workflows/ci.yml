@@ -16,8 +16,15 @@ jobs:
       # is not one, so it says so here; the suite fails without this
       # variable, so that a skipped security test is always visible.
       OPENSEAT_SKIP_HOST_TESTS: "1"
+      # A hosted runner has little disk. Without debug information and
+      # incremental caches the build fits.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
       - name: Install uv
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -57,10 +64,11 @@ jobs:
           echo "${DENY_SHA256}  $RUNNER_TEMP/$name.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
           "$RUNNER_TEMP/$name/cargo-deny" check
-      - name: Build
-        run: cargo build --workspace --locked
+      # The lint's files are of no use to the test build.
+      - name: Remove the lint's build files
+        run: rm -rf target
       # The tests create files owned by other users and start processes in
       # their own groups, so they run as root. They build real Python and R
       # environments and need the network.
       - name: Test
-        run: sudo --preserve-env=OPENSEAT_SKIP_HOST_TESTS,NODE_PATH,PATH env "PATH=$PATH" "$(which cargo)" test --workspace --locked
+        run: sudo --preserve-env=OPENSEAT_SKIP_HOST_TESTS,NODE_PATH,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "$(which cargo)" test --workspace --locked
