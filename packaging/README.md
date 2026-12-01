@@ -122,7 +122,7 @@ Still not tried:
     helper's check. The unit would see another path with the rights of the
     space's unprivileged user only.
 *   No size limit on a space's data directory or on logs. Temporary
-    directories are limited (half the memory limit, memory-backed).
+    directories are limited (a sixth of the memory limit each, memory-backed).
 *   The helper reads accounts from `/etc/passwd` and `/etc/group` only
     when it checks that `isolation.uid_range` is unused. An account that
     exists only in a network directory (LDAP, SSSD) is not seen.

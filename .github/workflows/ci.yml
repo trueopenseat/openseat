@@ -79,3 +79,32 @@ jobs:
       # environments and need the network.
       - name: Test
         run: sudo --preserve-env=OPENSEAT_SKIP_HOST_TESTS,NODE_PATH,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "$(which cargo)" test --workspace --locked
+
+  # The host tests: the helper and the systemd backend against the runner's
+  # own systemd. A hosted runner is a normally booted Ubuntu 24.04 with the
+  # memory and process controllers, so this is where resource limits are
+  # shown to hold.
+  host:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      # A unit runs under an account that systemd's name service provides.
+      - name: Install libnss-systemd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libnss-systemd
+      - name: Host tests
+        run: sudo --preserve-env=PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" scripts/host-tests.sh --on-host
+      - name: Helper logs
+        if: failure()
+        run: sudo sh -c 'tail -n 200 target/host-tests/run-*/*.log' || true

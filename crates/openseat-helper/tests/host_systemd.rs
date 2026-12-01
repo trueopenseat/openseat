@@ -257,7 +257,7 @@ impl World {
             workdir: bundle,
             limits: Limits {
                 cpu: 1.0,
-                memory: ByteSize::from_mib(64),
+                memory: ByteSize::from_mib(192),
                 pids: 64,
             },
             network,
@@ -425,7 +425,8 @@ fn temporary_files_are_private_and_limited_and_the_hosts_shared_memory_is_not_us
     }
     let world = World::new(60300, None, Vec::new());
     let marker = format!("openseat-host-test-{}", std::process::id());
-    // The memory limit is 64 MiB, so /tmp and /dev/shm hold 32 MiB each.
+    // The memory limit is 192 MiB, so /tmp and /dev/shm hold 32 MiB each,
+    // and filling both stays within the limit where it is enforced.
     let script = format!(
         "echo x > /dev/shm/{marker} && echo shm-written\n\
          d=$(mktemp -d) && echo tmpdir-ok\n\

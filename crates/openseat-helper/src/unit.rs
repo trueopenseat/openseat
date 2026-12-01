@@ -292,12 +292,14 @@ const ANY_V6: Net = Net::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0);
 const TMP_MIN: u64 = 16 * 1024 * 1024;
 const TMP_MAX: u64 = 1024 * 1024 * 1024;
 
-/// The size of a unit's `/tmp` (shared with `/var/tmp`) and of its
-/// `/dev/shm`: half its memory limit, within fixed bounds. They are
-/// memory-backed, so what is written there counts against the memory limit
-/// where the kernel enforces one.
+/// The size of each of a unit's three memory-backed directories, `/tmp`,
+/// `/var/tmp` and `/dev/shm`: a sixth of its memory limit, within fixed
+/// bounds. What is written there counts against the memory limit. At half
+/// the limit each, a unit that filled two of them was killed for lack of
+/// memory on the first host that enforced the limit; at a sixth each,
+/// filling all three leaves half the limit to the application.
 pub fn tmp_size(memory_bytes: u64) -> u64 {
-    (memory_bytes / 2).clamp(TMP_MIN, TMP_MAX)
+    (memory_bytes / 6).clamp(TMP_MIN, TMP_MAX)
 }
 
 /// The filesystems made for every unit: an empty read-only root, and
@@ -1084,7 +1086,7 @@ mod tests {
         let Some(Value::TmpFs(mounts)) = unit.get("TemporaryFileSystem") else {
             panic!()
         };
-        let size = 1 << 30;
+        let size = (2_u64 << 30) / 6;
         assert_eq!(
             *mounts,
             [
@@ -1467,9 +1469,10 @@ mod tests {
     }
 
     #[test]
-    fn temporary_directories_are_half_the_memory_limit_within_bounds() {
-        assert_eq!(tmp_size(2 << 30), 1 << 30);
-        assert_eq!(tmp_size(256 << 20), 128 << 20);
+    fn temporary_directories_are_a_sixth_of_the_memory_limit_within_bounds() {
+        assert_eq!(tmp_size(6 << 30), 1 << 30);
+        assert_eq!(tmp_size(8 << 30), 1 << 30);
+        assert_eq!(tmp_size(192 << 20), 32 << 20);
         assert_eq!(tmp_size(1 << 20), 16 << 20);
         assert_eq!(tmp_size(u64::MAX), 1 << 30);
     }
