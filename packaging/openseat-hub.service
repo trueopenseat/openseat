@@ -9,7 +9,11 @@
 [Unit]
 Description=True Open Seat Hub
 Documentation=https://github.com/trueopenseat/openseat
-After=network-online.target openseat-helper.socket
+# After the helper's service too, where both are in one transaction: the
+# package's upgrade restarts both, and the new Hub must find the new
+# helper, not have the old one stopped under its start-up probe. This
+# orders only; the Hub starts the helper through its socket as before.
+After=network-online.target openseat-helper.socket openseat-helper.service
 Wants=network-online.target
 # Without the helper nothing can be started in a sandbox.
 Requires=openseat-helper.socket

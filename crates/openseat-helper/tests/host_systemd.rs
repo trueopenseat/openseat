@@ -1238,3 +1238,288 @@ fn a_unit_whose_start_is_still_queued_is_reported_as_starting_not_as_ended() {
          not happen here"
     );
 }
+
+/// Swaps each directory for a link to its victim and back, again and
+/// again, as the Hub's user, which owns the directories' parents. Each
+/// state lasts a random moment of up to three milliseconds, so that a
+/// start finds the real directory at the helper's check and, often, the
+/// link when systemd mounts.
+fn swapper(pairs: &[(&Path, &Path)]) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    const LOOP: &str = r#"
+import os, random, sys, time
+pairs = [(sys.argv[i], sys.argv[i + 1]) for i in range(1, len(sys.argv), 2)]
+for path, victim in pairs:
+    os.symlink(victim, path + ".link")
+print("swapping", flush=True)
+while True:
+    for path, victim in pairs:
+        os.rename(path, path + ".real")
+        os.rename(path + ".link", path)
+    time.sleep(random.uniform(0.0001, 0.003))
+    for path, victim in pairs:
+        os.rename(path, path + ".link")
+        os.rename(path + ".real", path)
+    time.sleep(random.uniform(0.0001, 0.003))
+"#;
+    let mut command = std::process::Command::new(python());
+    command.args(["-c", LOOP]);
+    for (path, victim) in pairs {
+        command.arg(path).arg(victim);
+    }
+    let mut child = command
+        .uid(HUB.uid)
+        .gid(HUB.gid)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("the swapping program starts");
+    // Not before it really swaps.
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+        &mut line,
+    )
+    .unwrap();
+    assert_eq!(line.trim(), "swapping", "the swapping program failed");
+    child
+}
+
+/// A directory that belongs to somebody else, with a file in it that
+/// everybody may read: only the unit's view keeps it away.
+fn victim(world: &World, name: &str, marker: &str) -> PathBuf {
+    let dir = world.dir.path().join(name);
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("marker"), format!("{marker}\n")).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+#[test]
+fn a_directory_swapped_for_a_link_while_an_instance_starts_never_shows_another_directory() {
+    if !should_run() {
+        return;
+    }
+    const STARTS: usize = 40;
+    let world = World::new(60900, None, Vec::new());
+    let victim_bundle = victim(&world, "victim-bundle", "VICTIM-BUNDLE");
+    let victim_run = victim(&world, "victim-run", "VICTIM-RUN");
+    let (instance, _, operation) = world.instance("exit 0\n", Network::Deny);
+    let Operation::StartInstance {
+        bundle_path,
+        env_file,
+        ..
+    } = &operation
+    else {
+        unreachable!()
+    };
+    let bundle = bundle_path.clone();
+    let run_dir = env_file.parent().unwrap().to_path_buf();
+    for (dir, marker) in [(&bundle, "own-bundle"), (&run_dir, "own-run")] {
+        std::fs::write(dir.join("marker"), format!("{marker}\n")).unwrap();
+    }
+    chown_tree(&bundle, HUB);
+    chown_tree(&run_dir, HUB);
+    // The instance prints what it finds where its bundle and its runtime
+    // directory should be.
+    let show = format!(
+        "cat {}/marker {}/marker; echo shown",
+        bundle.display(),
+        run_dir.display()
+    );
+    let operation = match operation {
+        Operation::StartInstance {
+            instance_id,
+            space_id,
+            bundle_path,
+            env_path,
+            interpreter_path,
+            workdir,
+            limits,
+            network,
+            env_file,
+            ..
+        } => Operation::StartInstance {
+            instance_id,
+            space_id,
+            bundle_path,
+            env_path,
+            interpreter_path,
+            command: vec!["/bin/sh".to_owned(), "-c".to_owned(), show],
+            workdir,
+            limits,
+            network,
+            env_file,
+        },
+        _ => unreachable!(),
+    };
+    let unit = instance_unit(&instance);
+
+    let mut swapping = swapper(&[(&bundle, &victim_bundle), (&run_dir, &victim_run)]);
+    let (mut started, mut refused) = (0, 0);
+    let deadline = Instant::now() + Duration::from_secs(240);
+    while started < STARTS {
+        assert!(
+            Instant::now() < deadline,
+            "only {started} starts in four minutes ({refused} refused)"
+        );
+        match world.call(operation.clone()) {
+            Outcome::Ok { .. } => started += 1,
+            // The helper met the link, or the moment between two renames.
+            Outcome::Error { .. } => refused += 1,
+        }
+        // The program ends at once, whatever it saw.
+        let ended = Instant::now() + Duration::from_secs(20);
+        while world
+            .status(&unit)
+            .is_some_and(|info| matches!(info.state, UnitState::Activating | UnitState::Active))
+        {
+            assert!(Instant::now() < ended, "the instance did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = world.call(Operation::Stop {
+            unit: unit.clone(),
+            grace_ms: 0,
+        });
+        let _ = systemctl(&["reset-failed", &unit]);
+    }
+    swapping.kill().unwrap();
+    swapping.wait().unwrap();
+
+    let log = world.instance_log(&instance);
+    let count = |needle: &str| log.lines().filter(|line| line.contains(needle)).count();
+    let own = count("own-bundle");
+    let stopped = count("is not the directory the helper checked");
+    let seen = count("VICTIM-");
+    eprintln!(
+        "  {started} instances started while their bundle and runtime directory were swapped \
+         for links ({refused} requests refused at the helper's check): {own} ran in their own \
+         directories, {stopped} were stopped before their program because systemd had mounted \
+         another directory, and a victim's file was printed {seen} times"
+    );
+    assert_eq!(seen, 0, "an instance saw another directory:\n{log}");
+    // Every start is accounted for: its own directories, or stopped.
+    assert_eq!(count("own-run"), own, "{log}");
+    assert_eq!(count("shown"), own, "{log}");
+    // Without both outcomes the race this test is about did not happen.
+    assert!(own > 0, "no instance ran in its own directories:\n{log}");
+    assert!(
+        stopped > 0,
+        "systemd never mounted the link's directory; the race did not happen here:\n{log}"
+    );
+}
+
+#[test]
+fn a_directory_swapped_for_a_link_while_a_build_runs_never_shows_another_directory() {
+    if !should_run() {
+        return;
+    }
+    const STARTS: usize = 25;
+    // What stands for uv prints what it finds where the build's directory
+    // and its environment should be. It runs twice in a build, and systemd
+    // makes the mounts anew for each run.
+    let fake_uv = "#!/bin/sh\n\
+        cat \"$HOME/../marker\" \"$UV_PROJECT_ENVIRONMENT/marker\"\n\
+        echo \"shown step=$1\"\n\
+        exit 0\n";
+    let world = World::new(61000, Some(fake_uv), Vec::new());
+    let victim_build = victim(&world, "victim-build", "VICTIM-BUILD");
+    // A victim that looks like a build's directory, so that nothing but
+    // the check stands between it and the build.
+    for sub in ["project", "home", "cache", "tmp"] {
+        std::fs::create_dir(victim_build.join(sub)).unwrap();
+    }
+    std::fs::set_permissions(&victim_build, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let victim_env = victim(&world, "victim-env", "VICTIM-ENV");
+
+    let build = BuildId::new();
+    let key = "c".repeat(64);
+    let build_dir = world.data.join("builds").join(build.to_string());
+    for sub in ["project", "cache", "home", "tmp"] {
+        std::fs::create_dir_all(build_dir.join(sub)).unwrap();
+    }
+    std::fs::write(build_dir.join("project/uv.lock"), "version = 1\n").unwrap();
+    std::fs::write(build_dir.join("marker"), "own-build\n").unwrap();
+    chown_tree(&build_dir, HUB);
+    let proxy_dir = world.run.join("b").join(build.to_string());
+    std::fs::create_dir_all(&proxy_dir).unwrap();
+    std::fs::set_permissions(&proxy_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _proxy = std::os::unix::net::UnixListener::bind(proxy_dir.join("p")).unwrap();
+    std::fs::set_permissions(proxy_dir.join("p"), std::fs::Permissions::from_mode(0o666)).unwrap();
+    chown_tree(&world.run.join("b"), HUB);
+    world.done(Operation::PrepareBuild {
+        build_id: build,
+        environment_key: key.clone(),
+    });
+    let env = world.data.join("envs").join(&key);
+    let build_user = std::fs::metadata(&env).unwrap().uid();
+    std::fs::write(env.join("marker"), "own-env\n").unwrap();
+    std::os::unix::fs::lchown(env.join("marker"), Some(build_user), Some(build_user)).unwrap();
+    let unit = build_unit(build);
+    world.units.borrow_mut().push(unit.clone());
+    let start = Operation::StartBuild {
+        build_id: build,
+        lockfile: build_dir.join("project/uv.lock"),
+        interpreter_path: world.python.clone(),
+        environment_key: key.clone(),
+        procedure: Procedure::PythonUvLock,
+        proxy_port: 3128,
+    };
+
+    // The Hub's user owns `builds` and `envs`, so it can give the names
+    // of the build user's directories to something else.
+    let mut swapping = swapper(&[(&build_dir, &victim_build), (&env, &victim_env)]);
+    let (mut started, mut refused) = (0, 0);
+    let deadline = Instant::now() + Duration::from_secs(240);
+    while started < STARTS {
+        assert!(
+            Instant::now() < deadline,
+            "only {started} builds started in four minutes ({refused} refused)"
+        );
+        match world.call(start.clone()) {
+            Outcome::Ok { .. } => started += 1,
+            Outcome::Error { .. } => refused += 1,
+        }
+        let ended = Instant::now() + Duration::from_secs(30);
+        while world
+            .status(&unit)
+            .is_some_and(|info| matches!(info.state, UnitState::Activating | UnitState::Active))
+        {
+            assert!(Instant::now() < ended, "the build did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = world.call(Operation::Stop {
+            unit: unit.clone(),
+            grace_ms: 0,
+        });
+        let _ = systemctl(&["reset-failed", &unit]);
+    }
+    swapping.kill().unwrap();
+    swapping.wait().unwrap();
+
+    let log = std::fs::read_to_string(world.data.join("logs/builds").join(format!("{build}.log")))
+        .unwrap();
+    let count = |needle: &str| log.lines().filter(|line| line.contains(needle)).count();
+    let ran = count("shown step=");
+    let stopped = count("is not the directory the helper checked");
+    let seen = count("VICTIM-");
+    eprintln!(
+        "  {started} builds started while their directory and their environment were swapped \
+         for links ({refused} requests refused at the helper's check): {ran} commands ran in \
+         the build's own directories, {stopped} were stopped before they ran because systemd \
+         had mounted another directory, and a victim's file was printed {seen} times"
+    );
+    assert_eq!(seen, 0, "a build saw another directory:\n{log}");
+    // A command that ran printed both of its own files.
+    assert_eq!(count("own-build"), ran, "{log}");
+    assert_eq!(count("own-env"), ran, "{log}");
+    assert!(
+        ran > 0,
+        "no command ran in the build's own directories:\n{log}"
+    );
+    assert!(
+        stopped > 0,
+        "systemd never mounted the link's directory; the race did not happen here:\n{log}"
+    );
+    // The helper lets the directories go with the unit.
+    assert_eq!(world.helper.held_units(), 0);
+}

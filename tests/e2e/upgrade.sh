@@ -1,0 +1,346 @@
+#!/usr/bin/env bash
+# An upgrade of True Open Seat Hub from one package version to the next,
+# and the way back, as docs/upgrade.md tells an operator to do them. It is
+# the test of the operator's journey CUJ-O5 of stage 1 and of "Rollout and
+# upgrade" of the core, and a worked example to read beside the guide.
+#
+#   tests/e2e/upgrade.sh [OLD_DIR [NEW_DIR]]
+#
+# OLD_DIR holds the package to upgrade from, NEW_DIR the one to upgrade
+# to; each holds one openseat-hub_<version>_amd64.deb. Defaults:
+# target/dist and target/dist-next. To build two versions of one source:
+#
+#   scripts/build-release.sh
+#   OPENSEAT_RELEASE_VERSION=0.1.1 scripts/build-release.sh --out target/dist-next
+#
+# Both packages come from the same source, so the database migration of
+# this upgrade is the empty one: the new Hub finds every migration applied.
+# What a release with a new migration does to a database is tested where
+# migrations are written, not here.
+#
+# Run it as tests/e2e/install.sh is run: on a fresh, normally booted
+# Ubuntu 24.04 machine that may be thrown away, as an ordinary user who
+# may use `sudo` without a password. It installs the old package with
+# `tests/e2e/install.sh --keep` (see there for the environment variables,
+# which apply here too), and ends with the package removed.
+#
+# It stops at the first step that does not work and exits 1.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+old_dist=${1:-$repo/target/dist}
+new_dist=${2:-$repo/target/dist-next}
+units=(openseat-hub.service openseat-helper.service openseat-helper.socket)
+backup=/var/backups/openseat/before-upgrade
+
+say() { echo "upgrade-e2e: $*"; }
+
+step_name="before the first step"
+fail() {
+    echo "upgrade-e2e: FAILED in step \"$step_name\": $*" >&2
+    exit 1
+}
+step() {
+    step_name=$1
+    printf '\n=== %s\n' "$step_name"
+}
+
+# wait_for SECONDS WHAT COMMAND...: runs the command twice a second until it
+# succeeds. No wait in this script is without a limit.
+wait_for() {
+    local limit=$1 what=$2 deadline
+    shift 2
+    deadline=$(($(date +%s) + limit))
+    until "$@"; do
+        [ "$(date +%s)" -lt "$deadline" ] || fail "$what: not within $limit seconds"
+        sleep 0.5
+    done
+}
+
+client=
+report() {
+    local status=$?
+    if [ -n "$client" ]; then kill "$client" 2>/dev/null || true; fi
+    if [ "$status" -ne 0 ]; then
+        {
+            echo
+            echo "=== FAILED in step \"$step_name\" (exit status $status). What the host says:"
+            sudo systemctl list-units --all --no-pager 'openseat-*' || true
+            echo "--- journal of the Hub and the helper (the last 150 lines)"
+            sudo journalctl --no-pager --boot --lines=150 "${units[@]/#/--unit=}" || true
+            echo "--- the work directory is kept: ${work:-none yet}"
+        } >&2
+        echo "upgrade-e2e: FAILED in step \"$step_name\""
+    else
+        rm -rf "${work:?}"
+        echo "upgrade-e2e: PASSED"
+    fi
+}
+trap report EXIT
+
+# ---------------------------------------------------------------------------
+step "0. The two packages"
+
+# one_package DIR: the one package in a directory.
+one_package() {
+    local found
+    mapfile -t found < <(find "$1" -maxdepth 1 -name 'openseat-hub_*.deb')
+    [ "${#found[@]}" = 1 ] || fail "expected one openseat-hub_*.deb in $1, found ${#found[@]}; see the top of this script"
+    echo "${found[0]}"
+}
+old_package=$(one_package "$old_dist")
+new_package=$(one_package "$new_dist")
+old_version=$(dpkg-deb --field "$old_package" Version)
+new_version=$(dpkg-deb --field "$new_package" Version)
+dpkg --compare-versions "$new_version" gt "$old_version" ||
+    fail "$new_package has version $new_version, which is not above $old_version"
+say "from $old_version to $new_version"
+work=$(mktemp -d)
+
+# ---------------------------------------------------------------------------
+step "1. Install $old_version, start it, deploy (tests/e2e/install.sh --keep)"
+
+OPENSEAT_E2E_WORK=$work/install "$repo/tests/e2e/install.sh" --keep "$old_dist"
+# Assigned here, so that every name used below is known to be set.
+port='' hub_url='' content_domain='' space='' project='' instance='' token='' python_path='' client_dir=''
+# shellcheck disable=SC1091
+. "$work/install/kept.env"
+export OPENSEAT_CONFIG_DIR=$client_dir
+[ "$(openseat-hub --version | awk '{print $NF}')" = "$old_version" ] || fail "the installed Hub is not version $old_version"
+
+# What an instance is to systemd: its unit, its first process, when the
+# unit became active, and how often systemd restarted it.
+unit_facts() {
+    systemctl show --property=MainPID,ActiveEnterTimestampMonotonic,NRestarts,ActiveState "$1" | sort | tr '\n' ' '
+}
+main_pid() { systemctl show --property=MainPID --value "$1"; }
+# sudo python: the database and the keys are the Hub's, mode 0600.
+migrations() {
+    sudo "$python_path" -c '
+import sqlite3, sys
+db = sqlite3.connect("file:/var/lib/openseat/hub.db?mode=ro", uri=True)
+print(db.execute("SELECT * FROM schema_migrations ORDER BY 1").fetchall())'
+}
+# The configuration and the keys: content, owner, mode, time of change.
+operator_files() {
+    sudo find /etc/openseat -type f -exec sha256sum {} + | sort -k 2
+    sudo find /etc/openseat -exec stat -c '%n %U:%G %a %Y' {} + | sort
+}
+answer=
+ask() {
+    answer=$(curl --silent --fail --max-time 10 -H "Host: $space.$content_domain:$port" \
+        -H "Authorization: Bearer $token" "http://127.0.0.1:$port/")
+}
+field() { # field ANSWER NAME
+    "$python_path" -c 'import json, sys; print(json.loads(sys.argv[1])[sys.argv[2]])' "$1" "$2"
+}
+hub_answers() {
+    if sudo systemctl is-failed --quiet openseat-hub.service; then fail "openseat-hub.service failed"; fi
+    curl --silent --fail --max-time 5 --output /dev/null "$hub_url/api/v1/meta"
+}
+served_version() {
+    curl --silent --fail --max-time 5 "$hub_url/api/v1/meta" |
+        "$python_path" -c 'import json, sys; print(json.load(sys.stdin)["server_version"])'
+}
+
+instance_unit=openseat-i-$instance.service
+network_unit=openseat-n-i-$instance.service
+instance_before=$(unit_facts "$instance_unit")
+network_before=$(unit_facts "$network_unit")
+instance_pid=$(main_pid "$instance_unit")
+hub_pid_before=$(main_pid openseat-hub.service)
+helper_pid_before=$(main_pid openseat-helper.service)
+[ "$helper_pid_before" != 0 ] || fail "the helper does not run before the upgrade"
+migrations_before=$(migrations)
+layout_before=$(sudo cat /var/lib/openseat/layout_version)
+operator_files >"$work/operator-files.before"
+say "instance $instance: $instance_before"
+say "migrations applied: $migrations_before; layout_version $layout_before"
+
+# ---------------------------------------------------------------------------
+step "2. A client that keeps asking, and the backup the guide prescribes"
+
+# One request every 200 ms through the whole upgrade, each on a new
+# connection: the time, the status, and which instance answered.
+(
+    while :; do
+        if body=$(curl --silent --fail --max-time 5 -H "Host: $space.$content_domain:$port" \
+            -H "Authorization: Bearer $token" "http://127.0.0.1:$port/" 2>/dev/null); then
+            echo "$(date +%s.%N) ok $(field "$body" instance)"
+        else
+            echo "$(date +%s.%N) failed -"
+        fi
+        sleep 0.2
+    done
+) >"$work/client.log" 2>/dev/null &
+client=$!
+
+# docs/upgrade.md, "Backup": the command, then the bundles and the
+# spaces' data with ordinary file tools.
+sudo install -d -o openseat -g openseat -m 0700 /var/backups/openseat
+sudo -u openseat openseat-hub backup --config /etc/openseat/hub.toml "$backup"
+sudo cp -a /var/lib/openseat/bundles /var/lib/openseat/spaces "$backup/"
+for item in hub.db layout_version keys bundles spaces; do
+    sudo test -e "$backup/$item" || fail "the backup has no $item"
+done
+
+# ---------------------------------------------------------------------------
+step "3. Install $new_version over it"
+
+upgrade_began=$(date +%s.%N)
+(cd "$new_dist" && sudo apt-get install -y "./$(basename "$new_package")")
+wait_for 60 "the Hub answers after the upgrade" hub_answers
+wait_for 60 "the application answers after the upgrade" ask
+upgrade_ended=$(date +%s.%N)
+
+say "the new programs are installed and are the ones running"
+[ "$(openseat-hub --version | awk '{print $NF}')" = "$new_version" ] || fail "openseat-hub --version is not $new_version"
+[ "$(openseat --version | awk '{print $NF}')" = "$new_version" ] || fail "openseat --version is not $new_version"
+[ "$(served_version)" = "$new_version" ] || fail "the running Hub reports version $(served_version), not $new_version"
+for unit in "${units[@]}"; do
+    systemctl is-active --quiet "$unit" || fail "$unit is not active after the upgrade"
+done
+[ "$(systemctl is-enabled openseat-hub.service)" = enabled ] || fail "openseat-hub.service is no longer enabled"
+hub_pid=$(main_pid openseat-hub.service)
+helper_pid=$(main_pid openseat-helper.service)
+[ "$hub_pid" != "$hub_pid_before" ] || fail "the Hub was not restarted: it is still process $hub_pid"
+# The helper is the first program of every unit; a helper process from
+# before the upgrade would be the old program.
+[ "$helper_pid" != "$helper_pid_before" ] || fail "the helper was not restarted: it is still process $helper_pid"
+for pid in "$hub_pid" "$helper_pid"; do
+    program=$(sudo readlink "/proc/$pid/exe")
+    case "$program" in
+    *"(deleted)") fail "process $pid still runs a replaced program: $program" ;;
+    esac
+done
+
+say "the instance kept running: the same unit, the same process, never restarted"
+[ "$(unit_facts "$instance_unit")" = "$instance_before" ] ||
+    fail "the instance's unit changed: before \"$instance_before\", after \"$(unit_facts "$instance_unit")\""
+[ "$(unit_facts "$network_unit")" = "$network_before" ] ||
+    fail "the instance's network unit changed: before \"$network_before\", after \"$(unit_facts "$network_unit")\""
+sudo test -d "/proc/$instance_pid" || fail "the instance's process $instance_pid is gone"
+[ "$(field "$answer" instance)" = "$instance" ] || fail "after the upgrade another instance answers: $answer"
+[ "$(field "$answer" version)" = 1 ] || fail "after the upgrade another version answers: $answer"
+sudo journalctl --no-pager --boot --unit=openseat-hub.service | grep "instances adopted" | tail -n 1
+
+say "the database: the same migrations, the same layout version, accepted by the new Hub"
+[ "$(migrations)" = "$migrations_before" ] || fail "the migrations changed: before $migrations_before, after $(migrations)"
+[ "$(sudo cat /var/lib/openseat/layout_version)" = "$layout_before" ] || fail "layout_version changed"
+
+say "the configuration and the keys are untouched"
+operator_files >"$work/operator-files.after"
+diff "$work/operator-files.before" "$work/operator-files.after" ||
+    fail "the upgrade changed the configuration or the keys"
+
+say "what the client saw"
+kill "$client"
+wait "$client" 2>/dev/null || true
+client=
+"$python_path" - "$work/client.log" "$upgrade_began" "$upgrade_ended" "$instance" <<'PYTHON'
+import sys
+path, began, ended, instance = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), sys.argv[4]
+rows = [line.split() for line in open(path) if len(line.split()) == 3]
+rows = [(float(at), state, who) for at, state, who in rows]
+during = [r for r in rows if began <= r[0] <= ended]
+failed = [r for r in during if r[1] != "ok"]
+others = sorted({r[2] for r in rows if r[1] == "ok" and r[2] != instance})
+before_failed = [r for r in rows if r[0] < began and r[1] != "ok"]
+gap = (max(r[0] for r in failed) - min(r[0] for r in failed)) if failed else 0.0
+print(f"  {len(rows)} requests in all; {len(during)} while the package was installed "
+      f"({ended - began:.1f} s), of which {len(failed)} failed, within {gap:.1f} s")
+problems = []
+if others:
+    problems.append(f"another instance answered: {others}")
+if before_failed:
+    problems.append(f"{len(before_failed)} requests failed before the upgrade began")
+if not [r for r in during if r[1] == "ok"]:
+    problems.append("no request succeeded while the package was installed")
+# Open connections drop and the listener is away while the Hub restarts
+# (core, CUJ 5). That is seconds, not the length of the installation.
+if gap > 30:
+    problems.append(f"the space did not answer for {gap:.1f} s")
+if rows and rows[-1][1] != "ok":
+    problems.append("the last request failed")
+if problems:
+    sys.exit("  " + "; ".join(problems))
+PYTHON
+
+say "the new Hub and the new helper start a new instance: a second version is deployed"
+echo "# changed after the upgrade" >>"$project/main.py"
+(cd "$project" && timeout 900 openseat deploy) || fail "the deployment after the upgrade failed"
+version_is() {
+    ask && [ "$(field "$answer" version)" = "$1" ]
+}
+wait_for 60 "version 2 answers" version_is 2
+new_instance=$(field "$answer" instance)
+[ "$new_instance" != "$instance" ] || fail "version 2 is served by the old instance"
+systemctl is-active --quiet "openseat-i-$new_instance.service" || fail "the new instance is not a running unit"
+
+# ---------------------------------------------------------------------------
+step "4. The way back: $old_version again, and the backup restored"
+
+# docs/upgrade.md, "If the upgrade fails".
+sudo systemctl stop openseat-hub.service
+(cd "$old_dist" && sudo apt-get install -y --allow-downgrades "./$(basename "$old_package")")
+if systemctl is-active --quiet openseat-hub.service; then
+    fail "installing the old package started the Hub, which the operator had stopped"
+fi
+[ "$(openseat-hub --version | awk '{print $NF}')" = "$old_version" ] || fail "openseat-hub --version is not $old_version"
+
+# docs/upgrade.md, "Restore".
+sudo rm -f /var/lib/openseat/hub.db-wal /var/lib/openseat/hub.db-shm
+sudo cp -a "$backup/hub.db" /var/lib/openseat/hub.db
+sudo cp -a "$backup/keys/." /etc/openseat/keys/
+sudo cp -a "$backup/layout_version" /var/lib/openseat/layout_version
+sudo rm -rf /var/lib/openseat/bundles /var/lib/openseat/spaces
+sudo cp -a "$backup/bundles" "$backup/spaces" /var/lib/openseat/
+sudo systemctl start openseat-hub.service
+
+wait_for 60 "the old Hub answers on the restored data" hub_answers
+[ "$(served_version)" = "$old_version" ] || fail "the running Hub reports version $(served_version), not $old_version"
+wait_for 120 "the space serves again" version_is 1
+say "after the way back the application answers: $answer"
+# The token is from before the backup, so the client is still signed in.
+status=$(openseat status --space "$space")
+echo "$status"
+restored_instance=$(field "$answer" instance)
+grep -q "$restored_instance" <<<"$status" || fail "\`openseat status\` does not list the instance that answers"
+operator_files | grep -v ' [0-9]*$' >"$work/operator-files.restored"
+grep -v ' [0-9]*$' "$work/operator-files.before" | diff - "$work/operator-files.restored" ||
+    fail "the restored configuration or keys differ from those before the upgrade"
+
+say "what was started after the backup is known to the old Hub and is not served from"
+# The instance of version 2 was started after the backup was taken: the
+# restored database has no record of it. The Hub finds its unit, lists
+# it, sends it no request (version 1 answered above), and drains it.
+instances() { # instances FILTER: ids of the listed instances whose state passes the filter
+    curl --silent --fail --max-time 10 -H "Authorization: Bearer $token" \
+        "$hub_url/api/v1/spaces/$space/instances" |
+        "$python_path" -c '
+import json, sys
+print(" ".join(i["id"] for i in json.load(sys.stdin)["items"] if eval(sys.argv[1], {"state": i["state"]})))' "$1"
+}
+unlisted_units() {
+    local unit id listed
+    listed=$(instances True)
+    for unit in $(systemctl list-units --plain --no-legend --state=active 'openseat-i-*.service' | awk '{print $1}'); do
+        id=${unit#openseat-i-}
+        id=${id%.service}
+        case " $listed " in *" $id "*) ;; *) echo "$unit" ;; esac
+    done
+}
+left=$(unlisted_units)
+[ -z "$left" ] || fail "units of instances run that the Hub does not list: $left"
+case " $(instances 'state == "ready"') " in
+*" $new_instance "*) fail "the instance of version 2, which the restored database does not know, is served from" ;;
+esac
+[ "$(instances 'state == "ready"')" = "$restored_instance" ] || fail "the ready instances are \"$(instances 'state == "ready"')\", not the one that answers"
+
+# ---------------------------------------------------------------------------
+step "5. Remove the package"
+
+sudo apt-get remove -y openseat-hub
+left=$(systemctl list-units --all --plain --no-legend 'openseat-*' | awk '$3 != "inactive" && $3 != "failed"')
+[ -z "$left" ] || fail "units of the Hub are left running: $left"
+[ ! -e /usr/bin/openseat-hub ] || fail "/usr/bin/openseat-hub is still there"

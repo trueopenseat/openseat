@@ -487,6 +487,17 @@ type LimitChange = Box<dyn Fn(&mut Limits)>;
 /// Puts something in an environment that a build must not leave there.
 type Plant = Box<dyn Fn(&World, &Path, Owner)>;
 
+/// The arguments that tell a unit's first program which directories it
+/// must find mounted.
+fn mounted_list(dirs: &[&Path]) -> Vec<String> {
+    dirs.iter()
+        .map(|dir| {
+            let meta = std::fs::metadata(dir).unwrap();
+            format!("{}:{}:{}", meta.dev(), meta.ino(), dir.display())
+        })
+        .collect()
+}
+
 #[test]
 fn a_well_formed_start_yields_a_unit_of_the_spaces_user_with_no_secret_in_it() {
     let world = World::new();
@@ -509,6 +520,23 @@ fn a_well_formed_start_yields_a_unit_of_the_spaces_user_with_no_secret_in_it() {
         started[0].environment.as_deref(),
         Some(format!("API_KEY={SECRET}\0PORT=1\0").as_bytes())
     );
+    // The unit's first program is told which directories it must find
+    // mounted: the four beneath directories of the Hub's user, by the
+    // numbers of what the helper opened.
+    let Some(Value::Exec(commands)) = unit.get("ExecStartEx") else {
+        panic!()
+    };
+    assert_eq!(commands[0].argv[1], "mounted");
+    assert_eq!(
+        commands[0].argv[2..6],
+        mounted_list(&[
+            &instance.bundle,
+            &instance.env,
+            &instance.data_dir,
+            &instance.run_dir
+        ])
+    );
+    assert_eq!(commands[0].argv[6..8], ["--", "launch"]);
     // Output goes to the instance's log file, which is the Hub's.
     let log = world
         .data
@@ -1493,10 +1521,17 @@ fn a_build_runs_as_its_own_user_and_its_environment_is_handed_over_read_only() {
     let Some(Value::Exec(commands)) = unit.get("ExecStartEx") else {
         panic!()
     };
+    // Every command is first told which directories it must find mounted:
+    // the three the helper opened, by their real numbers.
+    let must_find = mounted_list(&[&dir, &env, &proxy_dir]);
     for command in commands {
-        assert_eq!(command.argv[1..3], ["relay", "3128"]);
-        assert_eq!(command.argv[3], proxy_dir.join("p").to_string_lossy());
+        assert_eq!(command.argv[1], "mounted");
+        assert_eq!(command.argv[2..5], must_find);
+        assert_eq!(command.argv[5..8], ["--", "relay", "3128"]);
+        assert_eq!(command.argv[8], proxy_dir.join("p").to_string_lossy());
     }
+    // They stay open in the helper while the build may run.
+    assert_eq!(world.helper.held_units(), 1);
     let Some(Value::Binds(binds)) = unit.get("BindReadOnlyPaths") else {
         panic!()
     };
@@ -1531,6 +1566,11 @@ fn a_build_runs_as_its_own_user_and_its_environment_is_handed_over_read_only() {
         "still running",
     );
     assert_eq!(world.uid_of(&env), user);
+    assert_eq!(
+        world.helper.held_units(),
+        1,
+        "a running build's directories were let go"
+    );
 
     // The build wrote an environment, with a link as environments have.
     std::fs::create_dir(env.join("bin")).unwrap();
@@ -1551,6 +1591,11 @@ fn a_build_runs_as_its_own_user_and_its_environment_is_handed_over_read_only() {
         .set_state(&build_unit(build), UnitState::Exited, Some(0));
     world.done(finish());
     assert!(!dir.exists());
+    assert_eq!(
+        world.helper.held_units(),
+        0,
+        "an ended build's directories are kept open"
+    );
     for (path, mode) in [("", 0o555), ("bin", 0o555), ("bin/tool", 0o555)] {
         let meta = std::fs::metadata(env.join(path)).unwrap();
         assert_eq!((meta.uid(), meta.gid()), (HUB.uid, HUB.gid), "{path}");
@@ -2327,4 +2372,60 @@ fn stopping_an_instance_whose_unit_is_gone_still_clears_what_it_left_behind() {
         .collect();
     assert_eq!(left, ["env"]);
     world.victim.assert_untouched();
+}
+
+/// Runs the helper's binary as a unit would: as an unprivileged user,
+/// with the list of directories in front of `launch`.
+fn launch_checked(list: &[String]) -> std::process::Output {
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new(env!("CARGO_BIN_EXE_openseat-helper"))
+        .arg("mounted")
+        .args(list)
+        .args(["--", "launch", "--", "/bin/echo", "the-application-ran"])
+        .stdin(std::process::Stdio::null())
+        .uid(HUB.uid)
+        .gid(HUB.gid)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn the_first_program_of_a_unit_runs_nothing_where_a_directory_is_not_the_one_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    chmod(dir.path(), 0o755);
+    let (bundle, other) = (dir.path().join("bundle"), dir.path().join("other"));
+    std::fs::create_dir(&bundle).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let list = mounted_list(&[&bundle]);
+
+    let ran = launch_checked(&list);
+    assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+    assert_eq!(ran.stdout, b"the-application-ran\n");
+
+    // The name now belongs to another directory, as when systemd followed
+    // a link that took the place of the checked one.
+    std::fs::rename(&bundle, dir.path().join("moved")).unwrap();
+    std::fs::rename(&other, &bundle).unwrap();
+    let refused = launch_checked(&list);
+    assert_eq!(refused.status.code(), Some(126), "{refused:?}");
+    assert!(refused.stdout.is_empty(), "{refused:?}");
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        said.contains("is not the directory the helper checked"),
+        "{said}"
+    );
+    assert!(said.contains("Nothing was run"), "{said}");
+
+    // A list that cannot be read, and a list followed by anything but a
+    // unit's program: nothing runs either, and requests are not served.
+    for list in [vec!["1:2".to_owned()], vec!["1:2:relative".to_owned()]] {
+        let refused = launch_checked(&list);
+        assert_eq!(refused.status.code(), Some(126), "{refused:?}");
+        assert!(refused.stdout.is_empty(), "{refused:?}");
+    }
+    let other_program = std::process::Command::new(env!("CARGO_BIN_EXE_openseat-helper"))
+        .args(["mounted", "--", "--config", "/dev/null"])
+        .output()
+        .unwrap();
+    assert_eq!(other_program.status.code(), Some(2), "{other_program:?}");
 }

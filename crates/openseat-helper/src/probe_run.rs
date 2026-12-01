@@ -201,6 +201,18 @@ pub(crate) fn summary(checks: &[ProbeCheck]) -> String {
     text
 }
 
+/// Opens the directory at `path`, whose last part is a name in `parent`,
+/// and says what it is.
+fn checked_dir<'a>(
+    parent: &OwnedFd,
+    path: &'a Path,
+) -> Result<(OwnedFd, unit::Checked<'a>), String> {
+    let name = path.file_name().unwrap_or_default();
+    let dir = files::open_dir(parent, name).map_err(|e| Refusal::from(e).message)?;
+    let checked = crate::mounted::checked(path, &dir).map_err(|e| Refusal::from(e).message)?;
+    Ok((dir, checked))
+}
+
 /// What exists while a probe runs, so that it can all be removed.
 struct Run {
     name: String,
@@ -385,49 +397,56 @@ impl Helper {
         let run_dir = context.run_dir(role);
         let env = context.dir_path.join("env");
         let ro = context.dir_path.join("ro");
+        // As for an instance and a build: each directory is opened here,
+        // stays open until the unit's first program runs, and is compared
+        // inside the unit with what systemd mounted under its name.
+        let (_data_open, data) = checked_dir(&context.dir, &data)?;
+        let (_run_open, run_dir) = checked_dir(&context.run_parent, &run_dir)?;
+        let (_env_open, env) = checked_dir(&context.dir, &env)?;
+        let (_ro_open, ro) = checked_dir(&context.dir, &ro)?;
         let (profile, writable, read_only, cpu, memory, pids): (
             ProbeProfile,
-            Vec<&Path>,
-            Vec<&Path>,
+            Vec<unit::Checked<'_>>,
+            Vec<unit::Checked<'_>>,
             f64,
             u64,
             Option<u32>,
         ) = match role {
             Role::First => (
                 ProbeProfile::Instance(allow),
-                vec![&data, &run_dir],
-                vec![&ro],
+                vec![data, run_dir],
+                vec![ro],
                 probe::CPU_LIMIT,
                 256 << 20,
                 Some(probe::PIDS_LIMIT),
             ),
             Role::Second => (
                 ProbeProfile::Instance(allow),
-                vec![&data, &run_dir],
-                vec![&ro],
+                vec![data, run_dir],
+                vec![ro],
                 1.0,
                 256 << 20,
                 Some(64),
             ),
             Role::Denied => (
                 ProbeProfile::Instance(Network::Deny),
-                vec![&data, &run_dir],
-                vec![&ro],
+                vec![data, run_dir],
+                vec![ro],
                 1.0,
                 256 << 20,
                 Some(64),
             ),
             Role::Memory => (
                 ProbeProfile::Instance(Network::Deny),
-                vec![&data, &run_dir],
-                vec![&ro],
+                vec![data, run_dir],
+                vec![ro],
                 1.0,
                 probe::MEMORY_LIMIT,
                 Some(64),
             ),
             Role::Build => (
                 ProbeProfile::Build,
-                vec![&data, &env],
+                vec![data, env],
                 vec![],
                 1.0,
                 256 << 20,

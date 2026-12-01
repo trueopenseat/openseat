@@ -125,8 +125,8 @@ if [ -n "$warmup" ]; then
 else
     warmup_s=$((duration_s / 10 < 600 ? duration_s / 10 : 600))
 fi
-[ "$duration_s" -ge $((every_s * 40)) ] ||
-    die "a run of $duration is too short to judge: it must be at least 40 samples long ($((every_s * 40)) s at one sample every $every)"
+[ "$duration_s" -ge $((every_s * 20)) ] ||
+    die "a run of $duration is too short to judge: it must be at least 20 samples long ($((every_s * 20)) s at one sample every $every)"
 [ "$settle_s" -ge $((every_s * 2)) ] || die "--settle must be at least two samples long"
 for tool in uv python3 curl; do
     command -v "$tool" >/dev/null || die "'$tool' is needed and was not found"

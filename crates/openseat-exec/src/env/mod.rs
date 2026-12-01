@@ -991,17 +991,18 @@ pub(crate) fn write_in_env(
     name: &str,
     bytes: &[u8],
 ) -> std::io::Result<()> {
-    use rustix::fs::{AtFlags, CWD, Mode, OFlags, mkdirat, openat, renameat, unlinkat};
+    use rustix::fs::{AtFlags, CWD, Mode, OFlags, fchmod, mkdirat, openat, renameat, unlinkat};
     use rustix::io::Errno;
     use std::io::Write;
 
     let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut dir = openat(CWD, env_dir, directory, Mode::empty())?;
     if let Some(subdir) = subdir {
-        match mkdirat(&dir, subdir, Mode::from_raw_mode(0o777)) {
-            Ok(()) | Err(Errno::EXIST) => {}
+        let made = match mkdirat(&dir, subdir, Mode::from_raw_mode(0o755)) {
+            Ok(()) => true,
+            Err(Errno::EXIST) => false,
             Err(e) => return Err(e.into()),
-        }
+        };
         dir = openat(&dir, subdir, directory, Mode::empty()).map_err(|e| {
             std::io::Error::new(
                 std::io::Error::from(e).kind(),
@@ -1011,6 +1012,12 @@ pub(crate) fn write_in_env(
                 ),
             )
         })?;
+        // The mode is set, not left to the umask: an instance runs as
+        // another user and must read what is here, and the packaged Hub
+        // runs with `UMask=0077`.
+        if made {
+            fchmod(&dir, Mode::from_raw_mode(0o755))?;
+        }
     }
     let tmp = format!(".{name}.tmp");
     // Whatever has this name is not the Hub's. Removing does not follow a
@@ -1024,8 +1031,9 @@ pub(crate) fn write_in_env(
         &dir,
         &tmp,
         create | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o666),
+        Mode::from_raw_mode(0o644),
     )?;
+    fchmod(&fd, Mode::from_raw_mode(0o644))?;
     let mut file = std::fs::File::from(fd);
     file.write_all(bytes)?;
     file.sync_all()?;
@@ -1395,6 +1403,58 @@ mod tests {
             assert!(write_scripts(&env, &scripts).is_err(), "{hostile:?}");
         }
         assert!(!dir.path().join("escape.py").exists());
+    }
+
+    /// The packaged Hub runs with `UMask=0077`, and an instance is another
+    /// user. The umask belongs to the whole process, so the check runs
+    /// this test program once more, with that umask and this test alone.
+    #[test]
+    fn launch_scripts_can_be_read_by_other_users_whatever_the_umask_of_the_hub() {
+        const INNER: &str = "OPENSEAT_TEST_UNDER_UMASK_077";
+        if std::env::var_os(INNER).is_none() {
+            let ran = std::process::Command::new("sh")
+                .args(["-c", "umask 077 && exec \"$0\" \"$@\""])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "env::tests::launch_scripts_can_be_read_by_other_users_whatever_the_umask_of_the_hub",
+                    "--test-threads=1",
+                ])
+                .env(INNER, "1")
+                .output()
+                .unwrap();
+            let output = String::from_utf8_lossy(&ran.stdout);
+            assert!(ran.status.success(), "{output}");
+            assert!(output.contains("1 passed"), "the inner test ran: {output}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("env");
+        std::fs::create_dir(&env).unwrap();
+        std::fs::write(env.join("probe"), "x").unwrap();
+        assert_eq!(
+            std::fs::metadata(env.join("probe"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "this process has the umask 077"
+        );
+        let scripts = vec![("run-x.py".to_owned(), "print('x')\n".to_owned())];
+        write_scripts(&env, &scripts).unwrap();
+        // Written again over itself, as when an environment is finished twice.
+        write_scripts(&env, &scripts).unwrap();
+        make_read_only(&env).unwrap();
+        let mode = |path: &str| {
+            std::fs::metadata(env.join(path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        assert_eq!(mode("openseat"), 0o555);
+        assert_eq!(mode("openseat/run-x.py"), 0o444);
     }
 
     /// A directory outside the environment with a file a build wants

@@ -26,16 +26,19 @@ jobs:
             echo "The tag $GITHUB_REF_NAME does not match version $version of Cargo.toml." >&2
             exit 1
           }
-      # Signing needs a key that does not exist yet. When there is one:
-      # import it here from a secret, set OPENSEAT_SIGNING_KEY to its id,
-      # and add --sign below. The script refuses --sign without the key.
+      # Not signed: the project has no release key yet. docs/install.md,
+      # "Checking a download", says how the maintainer makes one and signs
+      # with it. To sign here instead: import the secret key from a secret,
+      # set OPENSEAT_SIGNING_KEY to its fingerprint, and add --sign below.
+      # The script refuses --sign without the key. tests/e2e/signing.sh
+      # tests the mechanism with a key of its own.
       - name: Build the package and the client archive
         run: scripts/build-release.sh --out dist
       - name: Check the package
         run: |
           dpkg-deb --info dist/openseat-hub_*_amd64.deb
           dpkg-deb --contents dist/openseat-hub_*_amd64.deb
-          (cd dist && sha256sum --check ./*.sha256)
+          (cd dist && sha256sum --check ./*.sha256 && sha256sum --check SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
           name: openseat-release

@@ -4,10 +4,18 @@
 # target T-1 and of the operator's journey CUJ-O1 of stage 1, and a worked
 # example to read beside the guide.
 #
-#   tests/e2e/install.sh [DIR]
+#   tests/e2e/install.sh [--keep] [DIR]
 #
 # DIR holds the package that scripts/build-release.sh built,
 # openseat-hub_<version>_amd64.deb. Default: target/dist.
+#
+# With --keep it stops after the backup and leaves everything in place:
+# the package installed, the Hub running, the space serving, the
+# administrator signed in with the packaged client. tests/e2e/upgrade.sh
+# and the long run (tests/soak/soak.sh --backend systemd) go on from
+# there. What they need to know is then in the file kept.env of the work
+# directory, as shell assignments; name the directory with
+# OPENSEAT_E2E_WORK so that you know where it is.
 #
 # Run it on a fresh, normally booted Ubuntu 24.04 machine that may be
 # thrown away afterwards: it installs the package, starts the services,
@@ -22,10 +30,32 @@
 # Environment:
 #   OPENSEAT_E2E_PORT   the port the Hub listens on, on 127.0.0.1
 #                       (default 8080)
+#   OPENSEAT_E2E_WORK   the work directory; it must not exist yet.
+#                       Default: a new temporary directory.
+#   OPENSEAT_E2E_PYTHON the Python interpreter the Hub is configured with,
+#                       in a place a unit can see (under /usr, or in a
+#                       directory of its own under /opt). Default: the
+#                       first that `openseat-hub detect-interpreters` finds
+#                       in /usr/bin. The long run names a Python 3.13,
+#                       which the Streamlit fixture needs.
+#   OPENSEAT_E2E_REHEARSAL=1
+#                       For a rehearsal in a systemd whose control groups
+#                       have no memory, pids or cpu controller (a systemd
+#                       in private namespaces, scripts/boot-systemd-ns.sh):
+#                       `resource_limits` is taken out of
+#                       `isolation.require` and is not required of `check`.
+#                       Never set it on a normally booted host or in CI:
+#                       there all six protections must hold.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
+keep=0
+if [ "${1:-}" = --keep ]; then
+    keep=1
+    shift
+fi
 dist=${1:-$repo/target/dist}
+rehearsal=${OPENSEAT_E2E_REHEARSAL:-0}
 port=${OPENSEAT_E2E_PORT:-8080}
 
 hub_host=localhost
@@ -110,14 +140,16 @@ report() {
             sudo journalctl --no-pager --boot --lines=100 --unit='openseat-i-*' --unit='openseat-b-*' || true
             echo "--- the work directory is kept: ${work:-none yet}"
         } >&2
-    else
+    elif [ "$keep" -eq 0 ]; then
         rm -rf "${work:?}"
     fi
     echo
     echo "=== Time taken (target T-1: an installation in under 30 minutes)"
     printf '%s\n' "${timings[@]}"
     printf '%5d s  in all\n' $((now - started))
-    if [ "$status" -eq 0 ]; then
+    if [ "$status" -eq 0 ] && [ "$keep" -eq 1 ]; then
+        echo "install-e2e: PASSED; the installation is kept, see $work/kept.env"
+    elif [ "$status" -eq 0 ]; then
         echo "install-e2e: PASSED"
     else
         echo "install-e2e: FAILED in step \"$step_name\""
@@ -140,7 +172,13 @@ package=$(basename "${packages[0]}")
 [ ! -e /usr/bin/openseat-hub ] || fail "/usr/bin/openseat-hub exists: this machine is not fresh"
 # shellcheck disable=SC1091
 say "$(. /etc/os-release && echo "$PRETTY_NAME"), $(systemctl --version | head -1), $package"
-work=$(mktemp -d)
+if [ -n "${OPENSEAT_E2E_WORK:-}" ]; then
+    [ ! -e "$OPENSEAT_E2E_WORK" ] || fail "the work directory $OPENSEAT_E2E_WORK (OPENSEAT_E2E_WORK) exists already"
+    mkdir -p "$OPENSEAT_E2E_WORK"
+    work=$(cd "$OPENSEAT_E2E_WORK" && pwd)
+else
+    work=$(mktemp -d)
+fi
 
 # ---------------------------------------------------------------------------
 step "1. Install the package"
@@ -207,11 +245,18 @@ step "2. Write /etc/openseat/hub.toml"
 
 # The interpreter: the first Python that `detect-interpreters` finds in
 # /usr/bin, the distribution's own. An operator pastes what it prints.
-detected=$(openseat-hub detect-interpreters)
-python_path=$(sed -n 's|^path = "\(/usr/bin/python[^"]*\)"$|\1|p' <<<"$detected" | head -n 1)
-[ -n "$python_path" ] || fail "detect-interpreters found no Python in /usr/bin: $detected"
-python_version=$(grep -B1 -F "path = \"$python_path\"" <<<"$detected" | sed -n 's|^version = "\(.*\)"$|\1|p')
-[ -n "$python_version" ] || fail "detect-interpreters printed no version for $python_path"
+# Or the one named by OPENSEAT_E2E_PYTHON, with the version it reports.
+if [ -n "${OPENSEAT_E2E_PYTHON:-}" ]; then
+    python_path=$OPENSEAT_E2E_PYTHON
+    python_version=$("$python_path" -c 'import platform; print(platform.python_version())') ||
+        fail "the interpreter $python_path (OPENSEAT_E2E_PYTHON) cannot be run"
+else
+    detected=$(openseat-hub detect-interpreters)
+    python_path=$(sed -n 's|^path = "\(/usr/bin/python[^"]*\)"$|\1|p' <<<"$detected" | head -n 1)
+    [ -n "$python_path" ] || fail "detect-interpreters found no Python in /usr/bin: $detected"
+    python_version=$(grep -B1 -F "path = \"$python_path\"" <<<"$detected" | sed -n 's|^version = "\(.*\)"$|\1|p')
+    [ -n "$python_version" ] || fail "detect-interpreters printed no version for $python_path"
+fi
 say "Python $python_version at $python_path"
 
 # The shipped example with the fewest changes: the Hub's name, plain HTTP
@@ -226,6 +271,11 @@ set_key "$work/hub.toml" allow_insecure_cookies true
 set_key "$work/hub.toml" domain "\"$content_domain\""
 set_key "$work/hub.toml" version "\"$python_version\""
 set_key "$work/hub.toml" path "\"$python_path\""
+if [ "$rehearsal" = 1 ]; then
+    say "REHEARSAL: resource_limits is not required; this machine cannot enforce it"
+    [ "$(grep -c '^    "resource_limits",$' "$work/hub.toml")" = 1 ] || fail "the example configuration does not require resource_limits on a line of its own"
+    sed -i '/^    "resource_limits",$/d' "$work/hub.toml"
+fi
 diff /usr/share/openseat/hub.toml.example "$work/hub.toml" || true
 sudo install -o root -g openseat -m 0640 "$work/hub.toml" /etc/openseat/hub.toml
 
@@ -242,18 +292,27 @@ echo "$check"
 grep -q ' (Systemd): the six protections$' <<<"$check" || fail "check did not test the systemd backend"
 grep -q 'probed now: the helper attempted' <<<"$check" || fail "check did not probe the host"
 for protection in fs_isolation distinct_identity resource_limits peer_isolation network_policy survives_hub_restart; do
+    if [ "$rehearsal" = 1 ] && [ "$protection" = resource_limits ]; then continue; fi
     line=$(grep "^  $protection: " <<<"$check") || fail "check does not report $protection"
     case "$line" in
     *"instances present"*"builds present"*) ;;
     *) fail "$protection is not present for instances and builds: $line" ;;
     esac
 done
-if grep -E 'MISSING|PARTIAL|NOT PROBED|NOT FOUND|WRONG VERSION|PROBLEM|NOT FIT FOR UNTRUSTED CODE' <<<"$check"; then
+if [ "$rehearsal" = 1 ]; then
+    # The one protection this machine lacks is reported; nothing else may be.
+    checked=$(grep -v -e '^  resource_limits: ' -e 'NOT FIT FOR UNTRUSTED CODE' <<<"$check")
+else
+    checked=$check
+fi
+if grep -E 'MISSING|PARTIAL|NOT PROBED|NOT FOUND|WRONG VERSION|PROBLEM|NOT FIT FOR UNTRUSTED CODE' <<<"$checked"; then
     fail "check reports something missing"
 fi
 grep -q "^  python $python_version: found at $python_path " <<<"$check" || fail "check did not find the interpreter"
 grep -q '^  uv: found at /usr/lib/openseat/uv ' <<<"$check" || fail "check did not find the package's uv"
-[ "$(tail -n 1 <<<"$check")" = "result: ready" ] || fail "check does not end with \"result: ready\""
+if [ "$rehearsal" != 1 ]; then
+    [ "$(tail -n 1 <<<"$check")" = "result: ready" ] || fail "check does not end with \"result: ready\""
+fi
 
 # While the Hub is stopped: one process holds the database at a time.
 one_time_password=$(sudo -u openseat openseat-hub init-admin)
@@ -378,6 +437,24 @@ sudo -u openseat openseat-hub backup /var/backups/openseat/install-e2e
 for file in hub.db layout_version keys; do
     sudo test -e "/var/backups/openseat/install-e2e/$file" || fail "the backup has no $file"
 done
+
+if [ "$keep" -eq 1 ]; then
+    # What the scripts that go on from here need, as shell assignments.
+    {
+        printf 'port=%q\n' "$port"
+        printf 'hub_url=%q\n' "$hub_url"
+        printf 'content_domain=%q\n' "$content_domain"
+        printf 'space=%q\n' "$space"
+        printf 'project=%q\n' "$work/$space"
+        printf 'instance=%q\n' "$instance"
+        printf 'token=%q\n' "$token"
+        printf 'python_path=%q\n' "$python_path"
+        printf 'client_dir=%q\n' "$OPENSEAT_CONFIG_DIR"
+    } >"$work/kept.env"
+    chmod 0600 "$work/kept.env"
+    cd "$repo"
+    exit 0
+fi
 
 # A second space, left running on purpose: removing the package must stop
 # its instance. The environment is the one already built.

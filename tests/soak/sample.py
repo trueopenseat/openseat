@@ -136,10 +136,12 @@ def processes(target):
             name = status.split("\n", 1)[0].split(":", 1)[1].strip()
             uid = int(next(line for line in status.splitlines()
                            if line.startswith("Uid:")).split()[1])
-            if name.startswith("pasta"):
-                pasta += 1
-                continue
             if target["backend"] == "systemd":
+                # Only the installed Hub has them, one for each instance
+                # with network access.
+                if name.startswith("pasta"):
+                    pasta += 1
+                    continue
                 instances += low <= uid <= high
             elif int(entry) != hub:
                 command = Path(f"/proc/{entry}/cmdline").read_bytes().decode(errors="replace")

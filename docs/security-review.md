@@ -1,0 +1,144 @@
+# Security review record
+
+The specification asks that, before a release, the helper and the proxy's
+request handling have been read by someone other than their author, and that
+the reading is recorded. This is that record.
+
+**Both readings below were made by an automated reviewer, not by a person.**
+The reviewer did not write the code it read and worked from the code and a
+running system, not from the authors' notes. That is less than a person's
+reading. A reading by a person who knows systemd sandboxing and HTTP proxies
+is still advised before a release, and nobody has done one.
+
+## Reading 1: the running code (2026-12-01)
+
+Read and exercised: the API, sign-in, the proxy, bundles and the CLI.
+
+No critical or high finding. Six medium or low findings. All six are fixed,
+each with a regression test:
+
+*   Sign-in throttling could be passed by sending requests in parallel,
+    and password hashing was not bounded.
+*   The API accepted the browser's session cookie.
+*   Tokens stayed valid after a password reset or change.
+*   Identity headers spelled with an underscore were not treated like the
+    hyphenated ones.
+*   A followed log stream outlived the revocation of what had authorised
+    it.
+*   The Hub's host was allowed under the content domain.
+
+This reading did not exercise the proxy against a deployed application, the
+environment build path, or the key handling in depth.
+
+## Reading 2: the helper and the proxy's request handling (2026-12-01 and 2026-12-02)
+
+Read: the root helper, its protocol and its client in the Hub, the network
+mechanism of a unit, the build proxy and the relay, and the proxy's request
+handling. Hostile requests were sent to a running helper under systemd 255.
+
+No critical or high finding. One low-to-medium finding, now fixed.
+
+### The finding: a directory could be swapped between the check and the mount
+
+systemd mounts a unit's directories by name. The helper checked each
+directory through a descriptor it had opened without following a link, but
+systemd resolved the name a second time when it made the mounts, and
+followed a link there. The Hub's own user owns directories above the
+checked ones (`bundles/<space>`, `builds`, `envs`, the runtime directory).
+A Hub that was taken over could swap a checked directory for a link after
+the check, and the unit then saw another directory of the host. The unit
+still ran as the unprivileged user of its space, so file permissions still
+applied; that is why the finding is not high.
+
+The fix. Naming the helper's open descriptor to systemd
+(`/proc/<helper pid>/fd/<n>`) was tried first and does not close it:
+systemd 255 accepts such a source, but reads the link's text and mounts by
+that name again. A trace shows `readlinkat` and then `mount` with the text;
+a directory removed after it was opened cannot be mounted at all; and a
+descriptor held by a process with the hardening of the helper's unit names a
+path that systemd, in the host's mount namespace, does not find.
+
+So the mount is checked after it was made, where nobody can change it any
+more: inside the unit.
+
+*   The first program of every instance, build command and probe unit is
+    the helper's own. The helper passes it the device and inode numbers of
+    each directory it checked, as arguments that only the helper sets.
+*   Before it does anything else, that program compares the numbers with
+    what is mounted in the unit. Where they differ, nothing runs: not the
+    application and not a build command. The unit's log says why.
+*   The helper keeps the checked directories open from its check until
+    systemd has made the mounts: for an instance and a probe until the
+    first program runs, for a build until its unit is stopped or its
+    directories are handed over or removed. So a checked directory cannot
+    be removed and its numbers given to another one in between.
+
+This covers every directory of instance, build and probe units that lies
+beneath a directory a user other than root can write to: the bundle, the
+environment, the space's data directory, the runtime directory, the build's
+directory, the directory of the build proxy's socket, and the probe's
+directories. Network units mount no directory. Paths from the operator's
+configuration (interpreters, uv, a certificate file) are not checked this
+way; their parents are root's.
+
+The two alternatives were larger. A staging directory into which the helper
+mounts the checked directories itself needs the right to mount, and mounts
+that systemd can see, which the helper's unit hardening forbids. Making
+every parent directory root's changes the layout the Hub writes to.
+
+Evidence: a host test swaps the directories for links to a victim's
+directory in a loop, as the Hub's user, while the helper starts units
+(`crates/openseat-helper/tests/host_systemd.rs`). Without the check, on the
+machine where it was written, 40 instance starts printed a victim's file 39
+to 44 times and 25 builds 66 times. With the check: never, and the units
+whose mounts were wrong ran nothing.
+
+One limit is left: when the helper is restarted while a build runs, the
+build's directories are no longer held open, and the later commands of that
+build are checked by the numbers alone.
+
+### Examined and found sound
+
+The helper:
+
+*   Request framing: the length is checked before memory is allocated, and
+    reading has a deadline.
+*   Callers: restricted by the ownership of the socket and by the peer's
+    credentials.
+*   Operations: validated against the layout and the configuration.
+*   Unit users: derived only from the ownership of directories the helper
+    created, inside the configured range. Account records are written only
+    for such users.
+*   Trees: handled without following links; set-id files, extra hard
+    links, devices and mount points are refused.
+*   Unit properties: values are passed typed over D-Bus, so text cannot
+    add a property.
+
+The sandboxes:
+
+*   Build: no network but the relay to the build proxy.
+*   Build proxy: an exact list of allowed hosts, port 443 only, a bounded
+    request head.
+*   Instance: no capabilities, no new privileges, a system-call filter, an
+    empty root, private temporary directories, and a network namespace for
+    each unit. `pasta` is started with fixed arguments and maps no inbound
+    port.
+
+The proxy's request handling:
+
+*   The framing guard.
+*   Rewriting of headers and cookies in both directions.
+*   The origin rules.
+*   Resolution of host and prefix.
+*   The state of content sessions and the attributes of their cookie.
+*   Release of a slot on every path.
+
+### Not reached
+
+*   The internals of the probe.
+*   Live attempts across spaces, and from `pasta` to the host, beyond what
+    the automated probe and the host tests do.
+*   The frame handling of the WebSocket pump.
+*   The pages.
+*   Resource limits on that machine, which has no memory, pids or cpu
+    controller for units. CI shows them separately.

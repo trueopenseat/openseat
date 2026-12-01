@@ -21,18 +21,19 @@
 //! code of its choosing inside a sandbox, as the user of any space. It
 //! owns the bundles and the data directory, so it could do that anyway.
 //!
-//! KNOWN LIMIT, to be settled by the experiments: systemd mounts a unit's
-//! paths by name. The helper checks each directory through an open
-//! descriptor, but the Hub's user owns the directories above them and
-//! could swap one for a link between the check and the mount. The unit
-//! would then see another path of the host, with the rights of the
-//! space's unprivileged user only. Log and environment files are not
-//! affected: they are passed as open descriptors.
+//! systemd mounts a unit's directories by name, and the Hub's user owns
+//! directories above them, so it could swap a checked directory for a
+//! link between the check and the mount. That is closed inside the unit:
+//! its first program, the helper's own, compares what was mounted with
+//! the directories checked here and runs nothing where they differ (see
+//! `mounted`). Log and environment files are passed as open descriptors
+//! and never had the problem.
 
 use crate::files::{self, FileError, Modes, Owner};
 use crate::host::Accounts;
 use crate::launch;
 use crate::log::{Event, Log, Record};
+use crate::mounted;
 use crate::systemd::{Systemd, SystemdError, stop_with_grace};
 use crate::unit::{self, BuildParams, Handles, Host, InstanceParams};
 use crate::users;
@@ -46,7 +47,7 @@ use openseat_types::paths::{
     BUILD_PROXY_SOCKET_NAME, Layout, SOCKET_NAME, build_unit, instance_unit,
 };
 use openseat_types::spec::Limits;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -239,6 +240,15 @@ pub struct Helper {
     files: Mutex<()>,
     /// How often a unit is looked at while it is being stopped.
     poll: Duration,
+    /// The checked directories of builds that may still run, by unit.
+    held: Mutex<HashMap<String, Held>>,
+}
+
+/// The directories of one unit, kept open. See `Helper::hold`.
+struct Held {
+    /// Whether systemd was asked for the unit and accepted.
+    started: bool,
+    _directories: Vec<OwnedFd>,
 }
 
 /// The form of a 64-character environment key.
@@ -288,6 +298,7 @@ impl Helper {
             log,
             files: Mutex::new(()),
             poll: Duration::from_millis(100),
+            held: Mutex::new(HashMap::new()),
         }
     }
 
@@ -534,11 +545,14 @@ impl Helper {
             &InstanceParams {
                 instance_id,
                 user,
-                bundle: bundle_path,
-                environment: env_path,
+                // The directories as they are now, open here until the
+                // unit's first program runs: what systemd mounts by these
+                // names is compared with them inside the unit.
+                bundle: mounted::checked(bundle_path, &bundle)?,
+                environment: mounted::checked(env_path, &environment)?,
                 interpreter: interpreter_path,
-                data: &data_dir,
-                run_dir: &run_dir,
+                data: mounted::checked(&data_dir, &space)?,
+                run_dir: mounted::checked(&run_dir, &run)?,
                 workdir,
                 command,
                 limits,
@@ -642,6 +656,10 @@ impl Helper {
             user.gid,
         )?;
         let proxy_socket = layout.build_proxy_socket(*build_id);
+        let proxy_socket_dir = proxy_socket
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| Refusal::failed("the proxy's socket has no directory"))?;
 
         self.account(user)?;
         let log = self.open_log(&data, "logs/builds", format!("{build_id}.log"))?;
@@ -651,12 +669,13 @@ impl Helper {
             &BuildParams {
                 build_id: *build_id,
                 user,
-                build_dir: &build_path,
-                environment: &environment_path,
+                build_dir: mounted::checked(&build_path, &build_dir)?,
+                environment: mounted::checked(&environment_path, &environment)?,
                 interpreter: interpreter_path,
                 procedure: *procedure,
                 proxy_port: *proxy_port,
                 proxy_socket: &proxy_socket,
+                proxy_dir: mounted::checked(&proxy_socket_dir, &proxy_dir)?,
                 cpu: policy.build_cpu,
                 memory_bytes: policy.build_memory,
                 timeout: policy.build_timeout,
@@ -668,15 +687,73 @@ impl Helper {
         )
         .map_err(Refusal::refused)?;
         let null = Self::null()?;
-        self.systemd.start(
+        // systemd makes the mounts anew for each command of the build, so
+        // the checked directories stay open for as long as it may run.
+        self.hold(&unit.name, vec![build_dir, environment, proxy_dir]);
+        let started = self.systemd.start(
             &unit,
             Handles {
                 environment: None,
                 log: log.as_fd(),
                 null: null.as_fd(),
             },
-        )?;
+        );
+        match started {
+            Ok(()) => self.started(&unit.name),
+            Err(_) => self.release(&unit.name),
+        }
+        started?;
         Ok(Reply::Done)
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<String, Held>> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keeps the checked directories of a unit open, so that none of them
+    /// can be removed and its numbers given to another directory while
+    /// systemd may still mount them by name. Directories kept for units
+    /// that no longer run are let go here.
+    fn hold(&self, unit: &str, directories: Vec<OwnedFd>) {
+        let ended: Vec<String> = {
+            let held = self.held();
+            held.iter()
+                .filter(|(name, entry)| entry.started && name.as_str() != unit)
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        let ended: Vec<String> = ended
+            .into_iter()
+            .filter(|name| !self.is_running(name))
+            .collect();
+        let mut held = self.held();
+        for name in ended {
+            held.remove(&name);
+        }
+        held.insert(
+            unit.to_owned(),
+            Held {
+                started: false,
+                _directories: directories,
+            },
+        );
+    }
+
+    /// From now on the unit's state says whether its directories are
+    /// still needed. Before, systemd may not know the unit yet.
+    fn started(&self, unit: &str) {
+        if let Some(entry) = self.held().get_mut(unit) {
+            entry.started = true;
+        }
+    }
+
+    fn release(&self, unit: &str) {
+        self.held().remove(unit);
+    }
+
+    /// How many units have directories kept open for them.
+    pub fn held_units(&self) -> usize {
+        self.held().len()
     }
 
     fn stop(&self, unit: &str, grace_ms: u64) -> Done<Reply> {
@@ -686,6 +763,10 @@ impl Helper {
             Duration::from_millis(grace_ms),
             self.poll,
         );
+        // A unit systemd no longer knows mounts nothing any more.
+        if !self.is_known(unit) {
+            self.release(unit);
+        }
         // An instance can write to its runtime directory. What it left
         // there is removed here, because the Hub's user could not remove
         // another user's directories.
@@ -946,6 +1027,7 @@ impl Helper {
                 "the build's unit is still running; stop it first",
             ));
         }
+        self.release(&build_unit(build));
         let data = self.data_root()?;
         let subject = build_unit(build);
         let mut found = self.remove_unfinished(&data, key, &subject)?;
@@ -986,6 +1068,7 @@ impl Helper {
                  after its build ended",
             ));
         }
+        self.release(&build_unit(build));
         let data = self.data_root()?;
         let builds = files::open_dir(&data, OsStr::new("builds"))?;
         let name = build.to_string();

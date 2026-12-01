@@ -1,0 +1,90 @@
+name: soak
+
+# The long run of the release checklist (stage 1, "Release": 24 hours under
+# light load without growth of the Hub's memory and without leaked units
+# or runtime directories), as far as a hosted machine allows: a hosted job
+# ends after 6 hours, so this runs 5 hours 20 minutes by default and is NOT
+# the 24-hour run. That one is for a real host: docs/performance.md, "The
+# long run".
+#
+# It builds the package, installs it with apt as tests/e2e/install.sh does
+# and leaves it installed (--keep), runs tests/soak/soak.sh against the
+# installed Hub on the `systemd` backend, and keeps the samples and the
+# verdict with the run. The job fails when the verdict does.
+#
+# NOT RUN YET: this workflow was written without a repository to run it
+# in. Read its first run with care.
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: "How long the load runs, like 5h20m, 90m or 600s. At most about 5h20m: the job is ended after 6 hours."
+        required: false
+        default: "5h20m"
+  schedule:
+    # Saturdays, 03:17 UTC.
+    - cron: "17 3 * * 6"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soak
+  cancel-in-progress: false
+
+jobs:
+  soak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      CARGO_INCREMENTAL: "0"
+      # A scheduled run has no inputs.
+      SOAK_DURATION: ${{ inputs.duration || '5h20m' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          save-if: false
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      # The Streamlit fixture needs Python 3.13, in a place a unit can see.
+      - name: Install Python 3.13
+        run: sudo env UV_PYTHON_INSTALL_DIR=/opt/openseat-python "$HOME/.local/bin/uv" python install 3.13
+      - name: Build the package
+        run: scripts/build-release.sh
+      # Everything of the installation test up to its backup; the package
+      # stays installed, the Hub running, the administrator signed in.
+      - name: Install and start the Hub
+        env:
+          OPENSEAT_E2E_WORK: ${{ runner.temp }}/openseat-install
+          OPENSEAT_E2E_PYTHON: /opt/openseat-python/cpython-3.13-linux-x86_64-gnu/bin/python3.13
+        run: tests/e2e/install.sh --keep
+      - name: The long run
+        run: |
+          tests/soak/soak.sh --backend systemd --duration "$SOAK_DURATION" \
+            --config-dir "$RUNNER_TEMP/openseat-install/client" --out soak-results
+      - name: Journal of the Hub and the helper
+        if: always()
+        run: |
+          mkdir -p soak-results
+          sudo journalctl --no-pager --boot --unit=openseat-hub.service --unit=openseat-helper.service \
+            | grep -v '"operation":"unit_status"' | tail -n 20000 > soak-results/journal.txt || true
+          sudo systemctl list-units --all --no-pager 'openseat-*' > soak-results/units.txt || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: soak-results
+          path: |
+            soak-results/samples.csv
+            soak-results/load.json
+            soak-results/verdict.txt
+            soak-results/target.json
+            soak-results/journal.txt
+            soak-results/units.txt
+          if-no-files-found: warn

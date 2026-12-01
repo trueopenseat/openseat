@@ -61,7 +61,7 @@ pub fn prepare_dir(dir: &Path) -> Result<(), String> {
 }
 
 impl Helper {
-    fn is_running(&self, unit: &str) -> bool {
+    pub(crate) fn is_running(&self, unit: &str) -> bool {
         self.systemd
             .status(unit)
             .ok()

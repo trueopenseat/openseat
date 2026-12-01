@@ -33,7 +33,9 @@ hours.
                   namespaces, pasta processes, userdb records, processes
                   of instances: the median of the last is at most 2 above
                   the median of the first. (2: a redeploy in progress
-                  holds an old and a new instance.)
+                  holds an old and a new instance.) With the `process`
+                  backend only runtime directories and processes of
+                  instances exist and are judged.
   back to baseline  after the spaces were deleted and the settle time
                   passed, each held resource is not above what it was
                   before the first deployment, and no unit is failed.
@@ -111,6 +113,13 @@ def main():
 
     with open(args.csv, newline="") as source:
         rows = list(csv.DictReader(source))
+    # soak.sh writes what it tested beside the samples. With the `process`
+    # backend there are no units, network namespaces, pasta processes or
+    # userdb records, and those columns are not judged.
+    held = list(HELD)
+    described = Path(args.csv).with_name("target.json")
+    if described.exists() and json.loads(described.read_text())["backend"] == "process":
+        held = ["run_dirs", "instance_procs"]
     load = json.loads(Path(args.load).read_text())
     results = []  # (passed, rule, detail)
 
@@ -150,7 +159,7 @@ def main():
           f"{len(first)} and {len(last)} samples.")
     print()
     print(f"{'':24}{'before':>10}{'first':>10}{'last':>10}{'min':>10}{'max':>10}{'after':>10}")
-    for column in ["hub_rss_kb", "hub_fds", "hub_threads", "helper_rss_kb"] + HELD + [
+    for column in ["hub_rss_kb", "hub_fds", "hub_threads", "helper_rss_kb"] + held + [
             "units_failed", "events", "log_files", "log_kb", "db_kb"]:
         values = [v for _, v in series(stretch, column)]
 
@@ -184,15 +193,15 @@ def main():
 
     # What the Hub holds on the host.
     grown = []
-    for column in HELD:
+    for column in held:
         a, b = median(first, column), median(last, column)
         if b > a + 2:
             grown.append(f"{HELD_NAMES[column]} {a:.0f} -> {b:.0f}")
     rule(not grown, "held resources",
          "grew under load: " + ", ".join(grown) if grown else
-         "none of " + ", ".join(HELD_NAMES.values()) + " grew by more than 2")
+         "none of " + ", ".join(HELD_NAMES[c] for c in held) + " grew by more than 2")
     left = []
-    for column in HELD:
+    for column in held:
         before, after = number(baseline[-1], column), number(settled[-1], column)
         if after > before:
             left.append(f"{HELD_NAMES[column]} {before:.0f} -> {after:.0f}")

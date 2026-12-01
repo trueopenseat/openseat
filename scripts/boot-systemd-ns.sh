@@ -12,6 +12,13 @@
 # Inside, /run and /tmp are private; the rest of the filesystem and the
 # network are the machine's own.
 #
+# With OPENSEAT_NS_OVERLAY=<directory>, /usr, /etc and /var are private too:
+# each is an overlay over the machine's own, and what is written inside
+# goes to <directory>. That is for rehearsing the installation of the
+# package (tests/e2e/install.sh, tests/e2e/upgrade.sh) without touching the
+# machine: unpack the package inside, and run its maintainer scripts. The
+# directory must be on a filesystem that is not itself an overlay.
+#
 # Limits: the cgroup v2 tree it mounts has only the controllers the machine
 # has not bound to cgroup v1. Where memory, pids or cpu are bound there,
 # resource limits of units are NOT enforced inside. scripts/host-tests.sh
@@ -30,6 +37,13 @@ if [ "$1" = inner ]; then
   # A private /tmp: systemd empties /tmp at boot, and the real one is in use.
   mount -t tmpfs -o mode=1777 tmpfs /tmp
   mkdir -p /run/lock
+  if [ -n "${OPENSEAT_NS_OVERLAY:-}" ]; then
+    for dir in usr etc var; do
+      mkdir -p "$OPENSEAT_NS_OVERLAY/$dir/upper" "$OPENSEAT_NS_OVERLAY/$dir/work"
+      mount -t overlay overlay \
+        -o "lowerdir=/$dir,upperdir=$OPENSEAT_NS_OVERLAY/$dir/upper,workdir=$OPENSEAT_NS_OVERLAY/$dir/work" "/$dir"
+    done
+  fi
   exec env container=openseat-test /lib/systemd/systemd --system --log-target=console --show-status=false
 fi
 if [ "$1" != start ]; then

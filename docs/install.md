@@ -643,13 +643,103 @@ builds the release binaries and writes to `target/dist/`:
     `/usr/share/openseat`. uv is version 0.11.32, downloaded from its
     release and refused unless it has the SHA-256 written in the script.
 *   `openseat-<version>-x86_64-unknown-linux-gnu.tar.gz`, the client alone.
-*   A `.sha256` file beside each.
+*   A `.sha256` file beside each, and `SHA256SUMS`, which lists both.
 
-`--sign` adds a detached GnuPG signature to each, made with the key that
-`OPENSEAT_SIGNING_KEY` names, and fails at once when the variable is unset.
-No release key exists, so signing has not been run. The workflow
-`.github/workflows/release.yml` runs the script when a version tag is
-pushed; it has not been run either.
+The workflow `.github/workflows/release.yml` runs the script when a version
+tag is pushed; it has not been run.
+
+### Checking a download
+
+**The project has no release key yet, and nothing has been signed with
+one.** Making the key and keeping its secret half is the maintainer's
+step; the commands are below. Until then a release can only be unsigned.
+What exists and is tested is the mechanism.
+
+A signed release has, beside the files above, three detached OpenPGP
+signatures: `<package>.asc`, `<client archive>.asc` and `SHA256SUMS.asc`.
+OpenPGP was chosen because every Debian and Ubuntu installation can check
+it as it is: `gpgv` is what apt itself uses for the distribution's
+archives, so a user installs nothing and needs no GnuPG keyring.
+
+With the release files and the project's public key in hand:
+
+```bash
+scripts/verify-release.sh --key openseat-release-key.asc <directory with the download>
+```
+
+It requires that `SHA256SUMS` and every release file in the directory are
+signed by that key, that each file has the checksum `SHA256SUMS` lists, and
+that a `.sha256` file says the same. It prints the key's fingerprint, to
+compare with the published one, and ends with `verify-release: OK` or with
+`verify-release: FAILED` and the reason. It needs `gpgv`, `sha256sum` and
+`base64`. The package alone, with its `.asc`, `SHA256SUMS` and
+`SHA256SUMS.asc`, is enough.
+
+The same by hand, for someone who has GnuPG and has imported the key:
+
+```bash
+gpg --verify SHA256SUMS.asc SHA256SUMS
+```
+
+```bash
+gpg --verify openseat-hub_0.1.0_amd64.deb.asc openseat-hub_0.1.0_amd64.deb
+```
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+A checksum without the signature shows only that the download is whole:
+whoever can change the file can change the checksum beside it.
+
+`tests/e2e/signing.sh` tests this with a key it makes and throws away: it
+runs `scripts/build-release.sh --sign`, then requires the verifier to
+accept the result, and to refuse a package or client archive with one byte
+changed, a changed `SHA256SUMS` or `.sha256`, a changed package whose
+checksum files were written anew, a missing signature, and files signed by
+another key. It ran on 2026-12-01 on the development machine and passed.
+
+#### For the maintainer: making the release key
+
+Once, on a machine you trust, with GnuPG 2.2 or newer. The key signs only,
+and expires, so that a lost key ends by itself:
+
+```bash
+gpg --quick-generate-key "True Open Seat Hub releases <releases@trueopenseat.invalid>" ed25519 sign 2y
+```
+
+Replace the address with one the project owns. `gpg` asks for a
+passphrase; give one. Then read the fingerprint, 40 characters:
+
+```bash
+gpg --list-secret-keys --with-colons "True Open Seat Hub releases" | awk -F: '$1 == "fpr" { print $10; exit }'
+```
+
+Publish the public half, with the fingerprint in place of `<FINGERPRINT>`:
+
+```bash
+gpg --armor --export <FINGERPRINT> > packaging/openseat-release-key.asc
+```
+
+Commit that file, write the fingerprint into this section and into the
+notes of every release, and attach the file to each release. A user should
+find the fingerprint in two places that one person cannot change together.
+
+Sign a release on the machine that holds the secret key:
+
+```bash
+OPENSEAT_SIGNING_KEY=<FINGERPRINT> scripts/build-release.sh --sign
+```
+
+`--sign` fails before anything is built when the variable is unset or the
+secret key is not there, and after signing it runs
+`scripts/verify-release.sh` on its own output. To sign in CI instead, the
+secret key must be given to the release workflow as a secret and imported
+there; that puts the key where the workflow's authors can reach it, and is
+the maintainer's decision. Keep a copy of the secret key and its revocation
+certificate (`~/.gnupg/openpgp-revocs.d/`) offline. Extend the key before
+it expires with `gpg --quick-set-expire <FINGERPRINT> 2y`, and publish the
+public half again.
 
 ### The client on other platforms
 

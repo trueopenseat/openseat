@@ -18,6 +18,11 @@
 //!     a link, and the unit's first program is this helper's `launch`
 //!     command, which reads it and then runs the application (E1).
 //!     Verified.
+//! *   Directories: systemd mounts them by name, and the Hub's user can
+//!     change the names. So the helper's own program, which is the first
+//!     of every unit, compares what was mounted with the directories the
+//!     helper checked, and runs nothing where they differ; see `mounted`.
+//!     Verified with a real race (`tests/host_systemd.rs`).
 //! *   Socket: the instance's runtime directory is the only writable path
 //!     outside its data and temporary directories; a default access list
 //!     there plus `UMask=0007` lets the Hub open the socket (E3). Verified.
@@ -75,6 +80,30 @@ impl Bind {
             optional: true,
         }
     }
+}
+
+/// A directory the helper opened without following a link, where the unit
+/// sees it, and the numbers that say which directory it is. systemd mounts
+/// it by name, so the unit's first program compares the numbers with what
+/// was mounted before it runs anything; see `mounted`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checked<'a> {
+    pub path: &'a Path,
+    pub device: u64,
+    pub inode: u64,
+}
+
+/// The command line of a unit's first program: the helper itself, told
+/// which directories the unit must find mounted, and then what to do.
+fn checked_program(host: &Host, checked: &[Checked<'_>], rest: Vec<String>) -> Vec<String> {
+    let mut argv = vec![
+        path_text(&host.launcher),
+        crate::mounted::COMMAND.to_owned(),
+    ];
+    argv.extend(checked.iter().map(crate::mounted::argument));
+    argv.push("--".to_owned());
+    argv.extend(rest);
+    argv
 }
 
 /// One command of a unit. `flags` are systemd's, as in `ExecStartEx`.
@@ -697,11 +726,11 @@ fn families(names: &[&str]) -> Property {
 pub struct InstanceParams<'a> {
     pub instance_id: &'a InstanceId,
     pub user: Owner,
-    pub bundle: &'a Path,
-    pub environment: &'a Path,
+    pub bundle: Checked<'a>,
+    pub environment: Checked<'a>,
     pub interpreter: &'a Path,
-    pub data: &'a Path,
-    pub run_dir: &'a Path,
+    pub data: Checked<'a>,
+    pub run_dir: Checked<'a>,
     pub workdir: &'a Path,
     pub command: &'a [String],
     pub limits: &'a Limits,
@@ -715,18 +744,17 @@ pub fn instance(host: &Host, p: &InstanceParams<'_>) -> Unit {
     if let Some(root) = &root {
         extra.push(root);
     }
-    extra.extend([p.bundle, p.environment]);
-    let writable = vec![Bind::same(p.data), Bind::same(p.run_dir)];
+    extra.extend([p.bundle.path, p.environment.path]);
+    let writable = vec![Bind::same(p.data.path), Bind::same(p.run_dir.path)];
 
     let name = instance_unit(p.instance_id);
     let resolv_conf = (p.network == Network::Allow).then(|| host.resolv_conf());
 
-    let mut argv = vec![
-        path_text(&host.launcher),
-        "launch".to_owned(),
-        "--".to_owned(),
-    ];
-    argv.extend(p.command.iter().cloned());
+    let mut launch = vec!["launch".to_owned(), "--".to_owned()];
+    launch.extend(p.command.iter().cloned());
+    // Every directory of the unit that lies beneath one the Hub's user
+    // can write to.
+    let argv = checked_program(host, &[p.bundle, p.environment, p.data, p.run_dir], launch);
 
     let mut properties = vec![
         prop(
@@ -834,9 +862,9 @@ pub struct BuildParams<'a> {
     pub build_id: BuildId,
     pub user: Owner,
     /// The scratch directory, with `project`, `cache`, `home` and `tmp`.
-    pub build_dir: &'a Path,
+    pub build_dir: Checked<'a>,
     /// The environment directory being built.
-    pub environment: &'a Path,
+    pub environment: Checked<'a>,
     pub interpreter: &'a Path,
     pub procedure: Procedure,
     /// The port the relay listens on inside the unit, on its loopback
@@ -845,6 +873,8 @@ pub struct BuildParams<'a> {
     /// The Unix socket of the build's proxy, in a directory of its own
     /// that the unit sees read-only.
     pub proxy_socket: &'a Path,
+    /// That directory.
+    pub proxy_dir: Checked<'a>,
     pub cpu: f64,
     pub memory_bytes: u64,
     pub timeout: Duration,
@@ -878,7 +908,7 @@ fn r_string(text: &str) -> String {
 /// copy because the Hub only names the procedure.
 fn build_commands(p: &BuildParams<'_>) -> Result<Vec<Exec>, String> {
     let interpreter = path_text(p.interpreter);
-    let environment = path_text(p.environment);
+    let environment = path_text(p.environment.path);
     let exec = |program: &Path, args: Vec<String>| {
         let path = path_text(program);
         let mut argv = vec![path.clone()];
@@ -925,8 +955,8 @@ fn build_commands(p: &BuildParams<'_>) -> Result<Vec<Exec>, String> {
             })?;
             // `interpreters.r` lists the `R` binary; `Rscript` is beside it.
             let rscript = p.interpreter.with_file_name("Rscript");
-            let bootstrap = r_string(&path_text(&p.build_dir.join("bootstrap-lib")));
-            let library = r_string(&path_text(&p.environment.join("library")));
+            let bootstrap = r_string(&path_text(&p.build_dir.path.join("bootstrap-lib")));
+            let library = r_string(&path_text(&p.environment.path.join("library")));
             let repo = r_string(repository.trim_end_matches('/'));
             let wanted = r_string(p.renv_version);
             let agent = "options(HTTPUserAgent = sprintf(\"R/%s R (%s)\", getRversion(), \
@@ -962,7 +992,7 @@ fn build_commands(p: &BuildParams<'_>) -> Result<Vec<Exec>, String> {
 /// The whole environment of a build's commands. It holds no secret, so it
 /// may be a unit property.
 fn build_environment(p: &BuildParams<'_>) -> Vec<String> {
-    let dir = |name: &str| path_text(&p.build_dir.join(name));
+    let dir = |name: &str| path_text(&p.build_dir.path.join(name));
     let proxy = format!("http://127.0.0.1:{}", p.proxy_port);
     let mut env = vec![
         format!("HOME={}", dir("home")),
@@ -982,7 +1012,7 @@ fn build_environment(p: &BuildParams<'_>) -> Vec<String> {
     // Nothing bypasses the proxy.
     env.push("NO_PROXY=".to_owned());
     env.push("no_proxy=".to_owned());
-    let environment = path_text(p.environment);
+    let environment = path_text(p.environment.path);
     match p.procedure {
         Procedure::PythonUvLock | Procedure::PythonPylock => {
             env.push(format!("UV_CACHE_DIR={}", dir("cache")));
@@ -1027,14 +1057,16 @@ fn build_environment(p: &BuildParams<'_>) -> Vec<String> {
 /// socket themselves.
 fn with_relay(host: &Host, p: &BuildParams<'_>, command: Exec) -> Exec {
     let launcher = path_text(&host.launcher);
-    let mut argv = vec![
-        launcher.clone(),
+    let mut relay = vec![
         "relay".to_owned(),
         p.proxy_port.to_string(),
         path_text(p.proxy_socket),
         "--".to_owned(),
     ];
-    argv.extend(command.argv);
+    relay.extend(command.argv);
+    // systemd makes the mounts anew for every command of a unit, so every
+    // command checks them.
+    let argv = checked_program(host, &[p.build_dir, p.environment, p.proxy_dir], relay);
     Exec {
         path: launcher,
         argv,
@@ -1059,10 +1091,7 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
     let mut extra: Vec<&Path> = vec![&host.launcher, p.uv];
     // The directory of the proxy's socket, and nothing else of the
     // runtime directory.
-    let proxy_dir = p.proxy_socket.parent().map(Path::to_path_buf);
-    if let Some(dir) = &proxy_dir {
-        extra.push(dir);
-    }
+    extra.push(p.proxy_dir.path);
     if let Some(root) = &root {
         extra.push(root);
     }
@@ -1091,7 +1120,7 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
     {
         environment.push(format!("CURL_CA_BUNDLE={}", file.display()));
     }
-    let writable = vec![Bind::same(p.build_dir), Bind::same(p.environment)];
+    let writable = vec![Bind::same(p.build_dir.path), Bind::same(p.environment.path)];
     let timeout = u64::try_from(p.timeout.as_micros()).unwrap_or(u64::MAX);
     let mut properties = vec![
         prop(
@@ -1103,7 +1132,7 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
         prop("ExecStartEx", Value::Exec(commands)),
         prop(
             "WorkingDirectory",
-            s(path_text(&p.build_dir.join("project"))),
+            s(path_text(&p.build_dir.path.join("project"))),
         ),
         prop("Environment", Value::List(environment)),
         prop("StandardInputFileDescriptor", Value::Fd(Handle::Null)),
@@ -1142,10 +1171,10 @@ pub struct ProbeParams<'a> {
     pub user: Owner,
     /// Paths the probe may write to, as an instance may write to its data
     /// and runtime directories and a build to its two directories.
-    pub writable: &'a [&'a Path],
+    pub writable: &'a [Checked<'a>],
     /// Further paths the probe sees read-only, as an instance sees its
     /// bundle and environment.
-    pub read_only: &'a [&'a Path],
+    pub read_only: &'a [Checked<'a>],
     /// The arguments of the helper's `probe-inside` command.
     pub arguments: &'a [String],
     pub cpu: f64,
@@ -1159,10 +1188,12 @@ pub struct ProbeParams<'a> {
 /// it.
 pub fn probe(host: &Host, p: &ProbeParams<'_>) -> Unit {
     let launcher = path_text(&host.launcher);
-    let mut argv = vec![launcher.clone(), "probe-inside".to_owned()];
-    argv.extend(p.arguments.iter().cloned());
+    let mut inside = vec!["probe-inside".to_owned()];
+    inside.extend(p.arguments.iter().cloned());
+    let checked: Vec<Checked<'_>> = p.writable.iter().chain(p.read_only).copied().collect();
+    let argv = checked_program(host, &checked, inside);
     let mut extra: Vec<&Path> = vec![&host.launcher];
-    extra.extend(p.read_only);
+    extra.extend(p.read_only.iter().map(|dir| dir.path));
     let mut properties = vec![
         prop("Description", s("True Open Seat isolation probe")),
         prop("Type", s("exec")),
@@ -1183,7 +1214,7 @@ pub fn probe(host: &Host, p: &ProbeParams<'_>) -> Unit {
     properties.extend(sandbox(
         p.user,
         read_only_binds(&extra, resolv_conf.as_deref()),
-        p.writable.iter().map(|path| Bind::same(path)).collect(),
+        p.writable.iter().map(|dir| Bind::same(dir.path)).collect(),
         tmp_size(p.memory_bytes),
     ));
     properties.extend(limits(p.cpu, p.memory_bytes, p.pids));
@@ -1311,17 +1342,26 @@ mod tests {
                         uid: 61200,
                         gid: 61200,
                     },
-                    bundle: Path::new("/var/lib/openseat/bundles/s/b"),
-                    environment: Path::new("/var/lib/openseat/envs/k"),
+                    bundle: dir("/var/lib/openseat/bundles/s/b", 2049, 11),
+                    environment: dir("/var/lib/openseat/envs/k", 2049, 12),
                     interpreter: Path::new(interpreter),
-                    data: Path::new("/var/lib/openseat/spaces/s/data"),
-                    run_dir: Path::new("/run/openseat/i/abcdefghijkl"),
+                    data: dir("/var/lib/openseat/spaces/s/data", 2049, 13),
+                    run_dir: dir("/run/openseat/i/abcdefghijkl", 25, 14),
                     workdir: Path::new("/var/lib/openseat/bundles/s/b/app"),
                     command: &self.command,
                     limits: &self.limits,
                     network,
                 },
             )
+        }
+    }
+
+    /// A checked directory, with numbers a test can recognise.
+    fn dir(path: &'static str, device: u64, inode: u64) -> Checked<'static> {
+        Checked {
+            path: Path::new(path),
+            device,
+            inode,
         }
     }
 
@@ -1497,6 +1537,14 @@ mod tests {
                 path: "/usr/lib/openseat/openseat-helper".into(),
                 argv: vec![
                     "/usr/lib/openseat/openseat-helper".into(),
+                    // First, the directories the unit must find mounted:
+                    // each one that lies beneath a directory of the Hub's.
+                    "mounted".into(),
+                    "2049:11:/var/lib/openseat/bundles/s/b".into(),
+                    "2049:12:/var/lib/openseat/envs/k".into(),
+                    "2049:13:/var/lib/openseat/spaces/s/data".into(),
+                    "25:14:/run/openseat/i/abcdefghijkl".into(),
+                    "--".into(),
                     "launch".into(),
                     "--".into(),
                     "python".into(),
@@ -1745,6 +1793,23 @@ mod tests {
         }
     }
 
+    /// A build's command as it was before the check of the unit's
+    /// directories was put in front: the helper, `relay`, and the rest.
+    fn after_relay(command: &Exec) -> Exec {
+        let at = command
+            .argv
+            .iter()
+            .position(|a| a == "--")
+            .expect("the list of directories ends");
+        assert_eq!(command.argv[1], "mounted");
+        let mut argv = vec![command.argv[0].clone()];
+        argv.extend_from_slice(&command.argv[at + 1..]);
+        Exec {
+            argv,
+            ..command.clone()
+        }
+    }
+
     fn build_params<'a>(procedure: Procedure, repository: Option<&'a str>) -> BuildParams<'a> {
         BuildParams {
             build_id: "018f2b7e-0000-7000-8000-000000000001".parse().unwrap(),
@@ -1752,12 +1817,17 @@ mod tests {
                 uid: 61300,
                 gid: 61300,
             },
-            build_dir: Path::new("/data/builds/b"),
-            environment: Path::new("/data/envs/k"),
+            build_dir: dir("/data/builds/b", 2049, 21),
+            environment: dir("/data/envs/k", 2049, 22),
             interpreter: Path::new("/opt/R/4.4.1/bin/R"),
             procedure,
             proxy_port: 3128,
             proxy_socket: Path::new("/run/openseat/b/018f2b7e-0000-7000-8000-000000000001/p"),
+            proxy_dir: dir(
+                "/run/openseat/b/018f2b7e-0000-7000-8000-000000000001",
+                25,
+                23,
+            ),
             cpu: 4.0,
             memory_bytes: 8 << 30,
             timeout: Duration::from_secs(1800),
@@ -1818,9 +1888,15 @@ mod tests {
             panic!()
         };
         assert_eq!(commands.len(), 2);
-        // Every command runs under the relay to the proxy's socket.
+        // Every command first checks the unit's three directories, and
+        // then runs under the relay to the proxy's socket.
         let relay = [
             "/usr/lib/openseat/openseat-helper",
+            "mounted",
+            "2049:21:/data/builds/b",
+            "2049:22:/data/envs/k",
+            "25:23:/run/openseat/b/018f2b7e-0000-7000-8000-000000000001",
+            "--",
             "relay",
             "3128",
             "/run/openseat/b/018f2b7e-0000-7000-8000-000000000001/p",
@@ -1828,8 +1904,9 @@ mod tests {
         ];
         for command in commands {
             assert_eq!(command.path, "/usr/lib/openseat/openseat-helper");
-            assert_eq!(command.argv[..5], relay);
+            assert_eq!(command.argv[..10], relay);
         }
+        let commands: Vec<Exec> = commands.iter().map(after_relay).collect();
         assert_eq!(
             commands[0].argv[5..],
             [
@@ -1851,6 +1928,7 @@ mod tests {
         let Some(Value::Exec(commands)) = unit.get("ExecStartEx") else {
             panic!()
         };
+        let commands: Vec<Exec> = commands.iter().map(after_relay).collect();
         assert_eq!(commands[1].argv[6..9], ["pip", "sync", "--require-hashes"]);
         let Some(Value::List(env)) = unit.get("Environment") else {
             panic!()
@@ -1865,11 +1943,12 @@ mod tests {
         let Some(Value::Exec(commands)) = unit.get("ExecStartEx") else {
             panic!()
         };
+        let commands: Vec<Exec> = commands.iter().map(after_relay).collect();
         assert_eq!(commands[0].argv[5], "/opt/R/4.4.1/bin/Rscript");
         // As the Hub's own procedure: R ignores the bundle's and the
         // user's start-up files, renv comes by its exact version, and the
         // host's site and user libraries are hidden.
-        for command in commands {
+        for command in &commands {
             assert_eq!(command.argv[6..8], ["--vanilla", "-e"]);
         }
         assert!(commands[0].argv[8].contains("renv_\", wanted, \".tar.gz"));
@@ -1903,8 +1982,8 @@ mod tests {
                     uid: 61400,
                     gid: 61400,
                 },
-                writable: &[Path::new("/var/lib/openseat/probes/abc/a")],
-                read_only: &[Path::new("/var/lib/openseat/probes/abc/ro")],
+                writable: &[dir("/var/lib/openseat/probes/abc/a", 2049, 31)],
+                read_only: &[dir("/var/lib/openseat/probes/abc/ro", 2049, 32)],
                 arguments: &arguments,
                 cpu: 0.2,
                 memory_bytes: 64 << 20,
@@ -1997,6 +2076,10 @@ mod tests {
                 path: "/usr/lib/openseat/openseat-helper".into(),
                 argv: vec![
                     "/usr/lib/openseat/openseat-helper".into(),
+                    "mounted".into(),
+                    "2049:31:/var/lib/openseat/probes/abc/a".into(),
+                    "2049:32:/var/lib/openseat/probes/abc/ro".into(),
+                    "--".into(),
                     "probe-inside".into(),
                     "first".into(),
                     "uid=61400".into(),

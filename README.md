@@ -45,11 +45,14 @@ from source, or build the package yourself.
     packages of Posit Package Manager.
 
 Before it is used for code you do not trust, know what has **not** been
-done: nobody but its authors has read the helper and the proxy; it has run
-on Ubuntu 24.04 x86_64 only, never on another distribution, on aarch64, or
-with AppArmor confining `pasta`; instances have IPv4 only; there has been
-no long run; nothing is signed. One independent security review of the
-running code found no critical or high defect; its findings are fixed.
+done: no person but its authors has read the helper and the proxy; it has
+run on Ubuntu 24.04 x86_64 only, never on another distribution, on aarch64,
+or with AppArmor confining `pasta`; instances have IPv4 only; there has
+been no long run; nothing is signed. Two independent readings by an
+automated reviewer, one of the running code and one of the helper and the
+proxy's request handling, found no critical or high defect; their findings
+are fixed. They are recorded, with what they did not reach, in
+[docs/security-review.md](./docs/security-review.md).
 
 More in [Known limitations](#known-limitations).
 
@@ -72,6 +75,7 @@ deploy a FastAPI application, on one Linux machine with Rust and uv.
 | [docs/troubleshooting.md](./docs/troubleshooting.md) | One entry for each error code. |
 | [docs/from-connect.md](./docs/from-connect.md) | For people who know Posit Connect. |
 | [docs/performance.md](./docs/performance.md) | The performance targets, as measured. |
+| [docs/security-review.md](./docs/security-review.md) | The record of the independent readings of the code: findings, fixes, and what was not reached. |
 
 The design is in the specification repository,
 [openseat-apps-server-spec](https://github.com/trueopenseat/openseat-apps-server-spec).
@@ -115,9 +119,11 @@ Isolation and the host:
     (`tests/e2e/install.sh`), which CI runs on a normally booted Ubuntu
     24.04 after installing the package with apt; see `docs/install.md`,
     "The tested path".
-*   Known limits of the sandbox: the Hub's user could swap a directory
-    for a link between the helper's check and the mount; there is no size
-    limit on data directories or logs; the helper sees accounts in
+*   Known limits of the sandbox: when the helper is restarted while a
+    build runs, the later commands of that build are protected against a
+    swapped directory by device and inode number alone (see
+    [docs/security-review.md](./docs/security-review.md)); there is no
+    size limit on data directories or logs; the helper sees accounts in
     `/etc/passwd` and `/etc/group` only, not those of LDAP or SSSD; an
     instance with network access can reach other machines of the site's
     network (not the host itself, and not link-local addresses).
@@ -257,10 +263,12 @@ machine has run them with `--on-host`.
 The CI workflow in `.github/workflows/ci.yml` sets the variable, installs uv
 and runs the tests as root. The workflow has not run yet, so it is untested.
 
-An independent security review of the code that runs today found no critical
-or high defect. Its six medium and low findings are fixed, each with a
-regression test. The review did not exercise the proxy against a deployed
-application, the environment build path, or the key handling in depth.
+Two independent readings by an automated reviewer are recorded in
+[docs/security-review.md](./docs/security-review.md). The first, of the code
+that runs today, found no critical or high defect; its six medium and low
+findings are fixed, each with a regression test. The second, of the helper
+and the proxy's request handling, found one low-to-medium defect, which is
+fixed and has a host test.
 
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
@@ -288,6 +296,12 @@ cargo xtask check-deps
 
 See [SECURITY.md](./SECURITY.md) for how to report a vulnerability. Read
 the [Status](#status) first: this code is not yet a security boundary.
+
+The helper and the proxy's request handling have been read by an automated
+reviewer that did not write them, not yet by a person other than their
+authors. [docs/security-review.md](./docs/security-review.md) records the
+readings: what was found and fixed, what was examined and found sound, and
+what was not reached.
 
 ## Licence
 

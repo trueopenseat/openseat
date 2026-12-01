@@ -2,10 +2,30 @@
 
 ## Status
 
-No release has been made, so no upgrade between releases has been done. This
-page describes what the code does. `openseat-hub backup` was run against a
-running Hub for this guide. A restore from that backup, and an upgrade, were
-not carried out.
+No release has been made, so no upgrade between two releases has been done.
+What this page says is what `tests/e2e/upgrade.sh` does and checks: it
+builds the package twice from one source, as versions 0.1.0 and 0.1.1,
+installs the first, deploys, takes the backup below, installs the second
+over it, and then goes back: the first package again and the backup
+restored.
+
+Where it has run (2026-12-01):
+
+*   **In a systemd 255 in private namespaces of a virtual machine**, with
+    `/usr`, `/etc` and `/var` private to it. `apt-get` was replaced there by
+    a stand-in that unpacks the package and runs its maintainer scripts in
+    dpkg's order for an upgrade (the old `prerm upgrade`, the new files
+    renamed into place, the old `postrm upgrade`, the new
+    `postinst configure <old version>`). So dpkg itself and the package's
+    dependencies were not exercised, and `resource_limits` was not required,
+    as in the rehearsal of the installation.
+*   **Not yet on a normally booted host with `apt-get`.** That is for CI to
+    run after `tests/e2e/install.sh`; until it has passed there, a real
+    `apt-get install` of one version over another is not shown.
+
+Both packages hold the same database migrations, so the migration step of
+this upgrade is the empty one. An upgrade that changes the schema has not
+happened yet, because there is only one schema.
 
 ## What the Hub keeps, and where
 
@@ -51,35 +71,81 @@ A bundle never changes once it is unpacked. A space's data directory does
 change, so copy it at a quiet time if the application writes to it.
 
 ```bash
-rsync -a /var/lib/openseat/bundles /var/lib/openseat/spaces /var/backups/openseat/2026-12-01/
+sudo cp -a /var/lib/openseat/bundles /var/lib/openseat/spaces /var/backups/openseat/2026-12-01/
 ```
 
 ## Restore
 
-1.  Stop the Hub.
-2.  Put `hub.db` back as `<data_dir>/hub.db`. Remove `hub.db-wal` and
-    `hub.db-shm` beside it if they exist: they belong to the old database.
+1.  Stop the Hub. Instances keep running.
+2.  Put `hub.db` back as `<data_dir>/hub.db`, after removing `hub.db-wal`
+    and `hub.db-shm` beside it if they exist: they belong to the database
+    that is being replaced.
 3.  Put the key files back into `<keys_dir>`.
 4.  Put `layout_version` back as `<data_dir>/layout_version`.
 5.  Put `bundles/` and `spaces/` back under `<data_dir>`.
 6.  Start the Hub.
 
+```bash
+sudo systemctl stop openseat-hub
+sudo rm -f /var/lib/openseat/hub.db-wal /var/lib/openseat/hub.db-shm
+sudo cp -a /var/backups/openseat/2026-12-01/hub.db /var/lib/openseat/hub.db
+sudo cp -a /var/backups/openseat/2026-12-01/keys/. /etc/openseat/keys/
+sudo cp -a /var/backups/openseat/2026-12-01/layout_version /var/lib/openseat/layout_version
+sudo rm -rf /var/lib/openseat/bundles /var/lib/openseat/spaces
+sudo cp -a /var/backups/openseat/2026-12-01/bundles /var/backups/openseat/2026-12-01/spaces /var/lib/openseat/
+sudo systemctl start openseat-hub
+```
+
+`cp -a` keeps owners and modes: the files of the backup are the Hub's, and
+a space's data directory belongs to the space's own user.
+
 Environments that are missing are built again when they are needed.
 
-Step 2's removal of the two side files is not printed by the backup command.
-It follows from how SQLite works and has not been exercised here.
+The Hub that starts on restored data adopts the instances that are still
+running and that the restored database knows. An instance that was started
+after the backup was taken is not in the database: the Hub lists it as
+`draining`, sends it no request, and stops it when its drain time is over.
+Tokens and sessions made after the backup are gone; those from before it
+work again.
 
 ## Upgrade
 
 1.  Take a backup, as above.
-2.  Install the new binaries.
-3.  Restart the Hub.
+2.  Install the new package.
 
-At start the new Hub applies its database migrations. It adopts the instances
-that are still running. With the `systemd` backend, instances are units of
-their own and are meant to keep serving across a restart of the Hub. With
-the testing-only `process` backend, instances are children of the Hub; a
-restarted Hub adopts those that outlived it, and nothing guarantees that
+```bash
+sudo apt-get install -y ./openseat-hub_0.1.1_amd64.deb
+```
+
+The package restarts the helper and the Hub if they were running, the
+helper first. A Hub that was stopped stays stopped: start it with
+`sudo systemctl start openseat-hub`.
+
+What happens, and what the test checks:
+
+*   **Instances keep running.** Each is a unit of its own. After the
+    upgrade the instance's unit and its network unit have the same main
+    process, the same start time and no restart, and the same instance
+    answers.
+*   **The helper is replaced without stopping a unit.** The helper process
+    and the Hub process are new and run the new programs.
+*   **The space does not answer while the Hub restarts.** Open connections
+    drop, and the Hub does not listen again before it has probed the host,
+    as at every start. In the rehearsal a client that asked every 200 ms
+    got no answer for 7 seconds, and the same instance answered after that.
+*   **The database.** The new Hub applies the migrations it has and the
+    database lacks; here there were none, and the list of applied
+    migrations and `layout_version` are the same before and after.
+*   **The configuration and the keys are untouched**: content, owner, mode
+    and time of change of every file under `/etc/openseat`.
+*   **The new Hub works with the new helper**: a second version of the
+    space is deployed after the upgrade and served by a new instance.
+
+The socket of the helper, `openseat-helper.socket`, is not restarted by an
+upgrade. A release that changes that unit will say so in its notes.
+
+With the testing-only `process` backend, instances are children of the Hub;
+a restarted Hub adopts those that outlived it, and nothing guarantees that
 they do.
 
 If a deployment was in progress when the Hub stopped, it is marked failed
@@ -88,13 +154,25 @@ with `deploy.interrupted`. Deploy again.
 ## If the upgrade fails
 
 The Hub refuses to start on a data directory written by a newer release: the
-message says that `layout_version` is higher than this release knows. To go
-back to the old release:
+message says that `layout_version` is higher than this release knows. It
+also refuses a database with a newer schema. To go back to the old release:
 
 1.  Stop the Hub.
-2.  Install the old binaries.
+2.  Install the old package. `apt-get` asks for `--allow-downgrades`.
 3.  Restore the backup taken before the upgrade, as above.
 4.  Start the Hub.
 
+```bash
+sudo systemctl stop openseat-hub
+sudo apt-get install -y --allow-downgrades ./openseat-hub_0.1.0_amd64.deb
+```
+
+Installing the old package does not start a Hub that was stopped. The test
+does these four steps and then requires that the old Hub serves the space
+with the version that was active when the backup was taken, that the client
+signed in before the backup is still signed in, and that no instance is
+served from that the restored database does not know.
+
 A database that a newer release migrated is not migrated back. That is why
-the backup comes first.
+the backup comes first. Going back without restoring is supported only to a
+release with the same schema number.

@@ -3,9 +3,9 @@
 //!
 //! ```text
 //! openseat-helper [--config FILE] [--socket PATH] [--hub-user NAME] [--run-dir DIR]
-//! openseat-helper launch -- COMMAND [ARGUMENT]...
-//! openseat-helper relay PORT SOCKET -- COMMAND [ARGUMENT]...
-//! openseat-helper probe-inside ROLE [KEY=VALUE]...
+//! openseat-helper [mounted DIRECTORY... --] launch -- COMMAND [ARGUMENT]...
+//! openseat-helper [mounted DIRECTORY... --] relay PORT SOCKET -- COMMAND [ARGUMENT]...
+//! openseat-helper [mounted DIRECTORY... --] probe-inside ROLE [KEY=VALUE]...
 //! ```
 //!
 //! The first form serves the Hub's requests. The socket comes from
@@ -13,11 +13,15 @@
 //! instead, for tests. The second form is the first program of an
 //! instance's unit; see `launch`. The third wraps each command of a build
 //! unit; see `relay`. The fourth is the program of a probe unit; see
-//! `probe`. The helper starts all three itself, never a user.
+//! `probe`. The helper starts all three itself, never a user, and puts
+//! `mounted` in front: the directories the unit must find mounted, each as
+//! `DEVICE:INODE:PATH`. They are compared with the unit's view before
+//! anything else is done; see `mounted`.
 
 use openseat_helper::host::{self, Accounts};
 use openseat_helper::launch;
 use openseat_helper::log::{Event, Log, Record};
+use openseat_helper::mounted;
 use openseat_helper::network;
 use openseat_helper::request::{Helper, Policy};
 use openseat_helper::server::{self, ServerLimits};
@@ -67,9 +71,10 @@ fn host_warnings(pasta: &std::path::Path) -> Vec<String> {
 }
 
 const USAGE: &str = "usage: openseat-helper [--config FILE] [--socket PATH] [--hub-user NAME] \
-     [--run-dir DIR]\n       openseat-helper launch -- COMMAND [ARGUMENT]...\n       \
-     openseat-helper relay PORT SOCKET -- COMMAND [ARGUMENT]...\n       \
-     openseat-helper probe-inside ROLE [KEY=VALUE]...";
+     [--run-dir DIR]\n       openseat-helper [mounted DIRECTORY... --] launch -- COMMAND \
+     [ARGUMENT]...\n       openseat-helper [mounted DIRECTORY... --] relay PORT SOCKET -- \
+     COMMAND [ARGUMENT]...\n       openseat-helper [mounted DIRECTORY... --] probe-inside ROLE \
+     [KEY=VALUE]...";
 
 struct Options {
     config: PathBuf,
@@ -230,6 +235,26 @@ fn launch_application(argv: &[OsString]) -> String {
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|a| a == mounted::COMMAND) {
+        args.next();
+        // Inside a unit, before anything else: is every directory here the
+        // one the helper checked? The message goes to the unit's log file.
+        if let Err(why) = mounted::take(&mut args).and_then(|expected| mounted::verify(&expected)) {
+            eprintln!("openseat-helper: {why}");
+            return ExitCode::from(126);
+        }
+        // Only a program of a unit follows, never the serving of requests.
+        if !args
+            .peek()
+            .is_some_and(|a| a == "launch" || a == "relay" || a == "probe-inside")
+        {
+            eprintln!(
+                "openseat-helper: `mounted` is followed by `launch`, `relay` or \
+                 `probe-inside`\n{USAGE}"
+            );
+            return ExitCode::from(2);
+        }
+    }
     if args.peek().is_some_and(|a| a == "launch") {
         args.next();
         if args.next().is_none_or(|a| a != "--") {

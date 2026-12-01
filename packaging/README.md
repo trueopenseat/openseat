@@ -225,10 +225,14 @@ Checked on the files here without starting anything:
 *   The host's addresses are read when the helper starts. An address the
     host gains later is not denied to instances until the helper is
     restarted.
-*   systemd mounts a unit's paths by name. The Hub's user owns the
-    directories above them and could swap one for a link after the
-    helper's check. The unit would see another path with the rights of the
-    space's unprivileged user only.
+*   systemd mounts a unit's paths by name, and the Hub's user owns the
+    directories above them. A directory swapped for a link after the
+    helper's check is caught inside the unit: its first program, the
+    helper's own, compares what was mounted with what the helper checked
+    and runs nothing where they differ. What is left: when the helper is
+    restarted while a build runs, the build's directories are no longer
+    held open, and its later commands are checked by device and inode
+    number alone.
 *   No size limit on a space's data directory or on logs. Temporary
     directories are limited (a sixth of the memory limit each, memory-backed).
 *   The helper reads accounts from `/etc/passwd` and `/etc/group` only

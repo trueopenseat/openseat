@@ -16,6 +16,10 @@
 //! *   the unit template, the D-Bus calls, unit users and their accounts,
 //!     the environment hand-over, the filesystem view, the socket
 //!     arrangement, build units, the probe;
+//! *   the directories of a unit: systemd mounts them by name, so the
+//!     unit's first program, which is this helper's, compares what was
+//!     mounted with what the helper checked and runs nothing where they
+//!     differ (`mounted`);
 //! *   the network: every unit has a network namespace of its own. An
 //!     instance with `network = allow` gets one that `pasta` (package
 //!     `passt`) connects to the outside, outbound only, held by a small
@@ -40,6 +44,7 @@ pub mod files;
 pub mod host;
 pub mod launch;
 pub mod log;
+pub mod mounted;
 pub mod network;
 pub mod probe;
 mod probe_run;
