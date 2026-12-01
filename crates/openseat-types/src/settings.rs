@@ -96,7 +96,11 @@ pub struct LaunchSettings {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceSettings {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::units::float::option::deserialize"
+    )]
     pub cpu: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<ByteSize>,
@@ -231,6 +235,7 @@ pub struct EffectiveSettings {
     pub identity: Identity,
     pub command: Option<Vec<String>>,
     pub env: BTreeMap<String, String>,
+    #[serde(deserialize_with = "crate::units::float::deserialize")]
     pub cpu: f64,
     pub memory: ByteSize,
     pub pids: u32,

@@ -13,6 +13,7 @@ use std::path::PathBuf;
 /// Limits of one instance.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Limits {
+    #[serde(deserialize_with = "crate::units::float::deserialize")]
     pub cpu: f64,
     pub memory: ByteSize,
     pub pids: u32,

@@ -183,6 +183,88 @@ macro_rules! serde_as_text {
 serde_as_text!(Duration);
 serde_as_text!(ByteSize);
 
+/// Reads a decimal number in a way that works whatever JSON features the
+/// build has. A dependency that switches on `serde_json`'s
+/// `arbitrary_precision` changes how numbers reach a type read through a
+/// tagged enum: they arrive as a map, and a plain `f64` field refuses them.
+/// Reading through `serde_json::Number` accepts both forms. Every `f64`
+/// field of a serialised type uses this.
+pub mod float {
+    use serde::de::{Deserializer, Error, MapAccess, Visitor};
+    use std::fmt;
+
+    /// The key under which `serde_json` passes a number as text when its
+    /// `arbitrary_precision` feature is on.
+    const NUMBER_TOKEN: &str = "$serde_json::private::Number";
+
+    struct Float;
+
+    impl<'de> Visitor<'de> for Float {
+        type Value = f64;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a number")
+        }
+
+        fn visit_f64<E: Error>(self, v: f64) -> Result<f64, E> {
+            Ok(v)
+        }
+
+        fn visit_i64<E: Error>(self, v: i64) -> Result<f64, E> {
+            Ok(v as f64)
+        }
+
+        fn visit_u64<E: Error>(self, v: u64) -> Result<f64, E> {
+            Ok(v as f64)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<f64, A::Error> {
+            match map.next_entry::<String, String>()? {
+                Some((key, text)) if key == NUMBER_TOKEN => text
+                    .parse()
+                    .map_err(|_| A::Error::custom(format!("`{text}` is not a number"))),
+                _ => Err(A::Error::custom("expected a number")),
+            }
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        d.deserialize_any(Float)
+    }
+
+    /// The same for an optional field. Use with `#[serde(default)]`.
+    pub mod option {
+        use serde::de::{Deserializer, Error, Visitor};
+        use std::fmt;
+
+        struct Maybe;
+
+        impl<'de> Visitor<'de> for Maybe {
+            type Value = Option<f64>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a number or nothing")
+            }
+
+            fn visit_none<E: Error>(self) -> Result<Option<f64>, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E: Error>(self) -> Result<Option<f64>, E> {
+                Ok(None)
+            }
+
+            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Option<f64>, D::Error> {
+                super::deserialize(d).map(Some)
+            }
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+            d.deserialize_option(Maybe)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -195,6 +195,7 @@ impl Default for IsolationConfig {
 pub struct LimitsConfig {
     pub max_instances: u32,
     pub slots_per_instance: u32,
+    #[serde(deserialize_with = "crate::units::float::deserialize")]
     pub cpu: f64,
     pub memory: ByteSize,
     pub pids: u32,
@@ -230,6 +231,7 @@ impl Default for LimitsConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DefaultResources {
+    #[serde(deserialize_with = "crate::units::float::deserialize")]
     pub cpu: f64,
     pub memory: ByteSize,
     pub pids: u32,
@@ -262,6 +264,7 @@ pub struct DefaultsConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct BuildsConfig {
     pub concurrent: u32,
+    #[serde(deserialize_with = "crate::units::float::deserialize")]
     pub cpu: f64,
     pub memory: ByteSize,
     pub timeout: Duration,
