@@ -269,10 +269,13 @@ fn worker<T>(shared: Arc<Shared<T>>, mut sink: impl BatchSink<T>) {
                 shared.progress.notify_all();
             }
             if state.closing {
-                state.stopped = true;
+                // The exporter is shut down before the close is reported
+                // done: a caller that exits right after `close` returns
+                // must not cut the exporter's own shutdown short.
                 drop(state);
-                shared.progress.notify_all();
                 sink.shutdown();
+                shared.lock().stopped = true;
+                shared.progress.notify_all();
                 return;
             }
         }

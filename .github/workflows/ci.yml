@@ -115,13 +115,10 @@ jobs:
         if: failure()
         run: sudo sh -c 'tail -n 200 target/host-tests/run-*/*.log' || true
 
-  # The CLI on the other platforms publishers use: it builds and starts.
+  # The CLI on Windows: it builds, starts and passes its unit tests. A macOS
+  # job was tried and never ran: no hosted macOS runner picked it up.
   cli:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-13, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - name: Build the CLI
