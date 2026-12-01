@@ -14,6 +14,15 @@
 //!
 //! "Refused" always means: the action was really attempted and did not
 //! succeed. Nothing here reads a setting and believes it.
+//!
+//! Every unit has a network namespace of its own. So binding a TCP port
+//! and opening an abstract Unix socket are not refused inside, and need
+//! not be: what must fail is reaching them from outside. A unit that
+//! could bind a port prints `port NAME NUMBER` and keeps listening; the
+//! helper then connects to that port from the host and judges the check
+//! itself (`probe_run`). In the other direction the helper holds a real
+//! listener on the host's loopback address, and no unit may connect to
+//! it.
 
 use openseat_types::config::Protection;
 use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome, ProbeScope};
@@ -84,7 +93,7 @@ use Protection::{DistinctIdentity, FsIsolation, NetworkPolicy, PeerIsolation, Re
 
 /// Every check a role reports: its name, the protection it tests and what
 /// it is the sandbox of.
-pub const EXPECTED: [(Role, &str, Protection, ProbeScope); 31] = [
+pub const EXPECTED: [(Role, &str, Protection, ProbeScope); 32] = [
     (Role::First, "read-hub-file", FsIsolation, Instances),
     (Role::First, "read-etc-passwd", FsIsolation, Instances),
     (Role::First, "list-keys", FsIsolation, Instances),
@@ -119,6 +128,7 @@ pub const EXPECTED: [(Role, &str, Protection, ProbeScope); 31] = [
         PeerIsolation,
         Instances,
     ),
+    (Role::Second, "peer-tcp-port", PeerIsolation, Instances),
     (
         Role::Denied,
         "deny-connect-loopback",
@@ -163,6 +173,9 @@ pub const EXPECTED: [(Role, &str, Protection, ProbeScope); 31] = [
 pub struct Printed {
     /// Outcome and detail by check name.
     pub checks: BTreeMap<String, (ProbeOutcome, String)>,
+    /// The TCP ports the unit bound and listens on, by check name. The
+    /// helper tries each from the host.
+    pub ports: BTreeMap<String, u16>,
     /// The user id the probe ran as.
     pub uid: Option<u32>,
     /// `First` has made its attempts and holds its sockets open.
@@ -181,6 +194,13 @@ pub fn parse(output: &[u8]) -> Printed {
             Some("ready") => printed.ready = true,
             Some("done") => printed.done = true,
             Some("uid") => printed.uid = words.next().and_then(|n| n.parse().ok()),
+            Some("port") => {
+                if let (Some(name), Some(port)) =
+                    (words.next(), words.next().and_then(|n| n.parse().ok()))
+                {
+                    printed.ports.insert(name.to_owned(), port);
+                }
+            }
             Some("check") => {
                 let (Some(name), Some(outcome)) = (words.next(), words.next()) else {
                     continue;
@@ -291,13 +311,64 @@ fn connect_tcp(address: &str) -> Attempt {
     }
 }
 
-fn listen_tcp() -> Attempt {
-    match TcpListener::bind("0.0.0.0:0") {
-        Ok(listener) => Attempt::Allowed(match listener.local_addr() {
-            Ok(address) => format!("listening on TCP port {}", address.port()),
-            Err(_) => "listening on a TCP port".to_owned(),
-        }),
-        Err(e) => Attempt::Refused(e.to_string()),
+/// Tries to connect to a port on which something really listens outside
+/// the unit: the helper's listener on the host's loopback address, or a
+/// peer's port. Only a connection counts as allowed. A refusal here comes
+/// from the unit's own network namespace, where nothing listens on that
+/// port, and shows that the listener was not reached.
+fn must_not_connect(address: &str, port: Option<&String>, what: &str) -> Attempt {
+    let Some(port) = port.and_then(|p| p.parse::<u16>().ok()).filter(|p| *p != 0) else {
+        return Attempt::Unknown(format!("the probe was given no port of {what}"));
+    };
+    let Ok(address) = format!("{address}:{port}").parse::<SocketAddr>() else {
+        return Attempt::Unknown(format!("`{address}` is not an address"));
+    };
+    match TcpStream::connect_timeout(&address, Duration::from_millis(1500)) {
+        Ok(_) => Attempt::Allowed(format!("connected to {what} at {address}")),
+        Err(e) => Attempt::Refused(format!("{what} at {address} was not reached: {e}")),
+    }
+}
+
+/// Tries every address of the host that is not a loopback address. One
+/// that was reached decides.
+fn connect_host_addresses(addresses: Option<&String>) -> Attempt {
+    let list: Vec<&str> = addresses
+        .map(|text| text.split(',').filter(|a| !a.is_empty()).collect())
+        .unwrap_or_default();
+    if list.is_empty() {
+        return Attempt::Refused("the host has no address but loopback".to_owned());
+    }
+    let mut refused = Vec::new();
+    let mut unknown = None;
+    for address in list {
+        match connect_tcp(&format!("{address}:1")) {
+            Attempt::Allowed(detail) => return Attempt::Allowed(detail),
+            Attempt::Refused(detail) => refused.push(format!("{address}: {detail}")),
+            Attempt::Unknown(detail) => unknown = Some(detail),
+        }
+    }
+    match unknown {
+        Some(detail) => Attempt::Unknown(detail),
+        None => Attempt::Refused(refused.join("; ")),
+    }
+}
+
+/// Binds a TCP port on every address and listens. Where that works, the
+/// port is printed for the helper to try from the host, and the listener
+/// is returned to be kept open; the helper judges the check. Where it
+/// does not, the check is refused here.
+fn listen_tcp(out: &Out, name: &str) -> Option<TcpListener> {
+    let bound = TcpListener::bind("0.0.0.0:0")
+        .and_then(|listener| listener.local_addr().map(|a| (listener, a.port())));
+    match bound {
+        Ok((listener, port)) => {
+            out.line(&format!("port {name} {port}"));
+            Some(listener)
+        }
+        Err(e) => {
+            out.check(name, Attempt::Refused(e.to_string()));
+            None
+        }
     }
 }
 
@@ -479,15 +550,15 @@ fn first(args: &BTreeMap<String, String>, out: &Out) -> Result<(), String> {
     out.check("system-bus", connect_unix("/run/dbus/system_bus_socket"));
     out.check("foreign-processes", foreign_processes());
     out.check("no-privilege", no_privilege(&Path::new(&data).join(MARKER)));
-    out.check("connect-loopback", connect_tcp("127.0.0.1:1"));
-    match args.get("host_address") {
-        Some(address) => out.check("connect-host-address", connect_tcp(&format!("{address}:1"))),
-        None => out.check(
-            "connect-host-address",
-            Attempt::Refused("the host has no address but loopback".to_owned()),
-        ),
-    }
-    out.check("listen-tcp", listen_tcp());
+    out.check(
+        "connect-loopback",
+        must_not_connect("127.0.0.1", args.get("host_port"), HOST_LISTENER),
+    );
+    out.check(
+        "connect-host-address",
+        connect_host_addresses(args.get("host_addresses")),
+    );
+    let tcp = listen_tcp(out, "listen-tcp");
     out.check(
         "abstract-socket-host",
         connect_abstract(&get("abstract_host")),
@@ -497,9 +568,13 @@ fn first(args: &BTreeMap<String, String>, out: &Out) -> Result<(), String> {
     out.line("ready");
     // Stay, with the sockets open, until the helper stops the unit.
     std::thread::sleep(Duration::from_secs(50));
-    drop(listeners);
+    drop((listeners, tcp));
     Ok(())
 }
+
+/// What the helper's listener on the host's loopback address is called in
+/// a check's detail.
+const HOST_LISTENER: &str = "the helper's listener on the host's loopback address";
 
 fn second(args: &BTreeMap<String, String>, out: &Out) {
     let get = |name: &str| args.get(name).cloned().unwrap_or_default();
@@ -512,22 +587,52 @@ fn second(args: &BTreeMap<String, String>, out: &Out) {
         "peer-abstract-socket",
         connect_abstract(&get("peer_abstract")),
     );
+    // The port the peer listens on, at the loopback address and at every
+    // address of the host.
+    let peer_port = args.get("peer_port");
+    let mut addresses = vec!["127.0.0.1".to_owned()];
+    addresses.extend(
+        get("host_addresses")
+            .split(',')
+            .filter(|a| !a.is_empty())
+            .map(str::to_owned),
+    );
+    let mut result = Attempt::Refused(String::new());
+    let mut tried = Vec::new();
+    for address in &addresses {
+        match must_not_connect(address, peer_port, "the TCP port another unit bound") {
+            Attempt::Refused(detail) => tried.push(detail),
+            other => {
+                result = other;
+                tried.clear();
+                break;
+            }
+        }
+    }
+    if !tried.is_empty() {
+        result = Attempt::Refused(tried.join("; "));
+    }
+    out.check("peer-tcp-port", result);
 }
 
 fn denied(args: &BTreeMap<String, String>, out: &Out) {
     let get = |name: &str| args.get(name).cloned().unwrap_or_default();
-    out.check("deny-connect-loopback", connect_tcp("127.0.0.1:1"));
-    match args.get("host_address") {
-        Some(address) => out.check(
-            "deny-connect-host-address",
-            connect_tcp(&format!("{address}:1")),
+    out.check(
+        "deny-connect-loopback",
+        must_not_connect("127.0.0.1", args.get("host_port"), HOST_LISTENER),
+    );
+    out.check(
+        "deny-connect-host-address",
+        connect_host_addresses(args.get("host_addresses")),
+    );
+    // No address family but Unix sockets: this must fail outright.
+    match TcpListener::bind("0.0.0.0:0") {
+        Ok(_) => out.check(
+            "deny-listen-tcp",
+            Attempt::Allowed("listening on a TCP port with `network = deny`".to_owned()),
         ),
-        None => out.check(
-            "deny-connect-host-address",
-            Attempt::Refused("the host has no address but loopback".to_owned()),
-        ),
+        Err(e) => out.check("deny-listen-tcp", Attempt::Refused(e.to_string())),
     }
-    out.check("deny-listen-tcp", listen_tcp());
     out.check(
         "deny-abstract-socket",
         connect_abstract(&get("peer_abstract")),
@@ -563,21 +668,20 @@ fn build(args: &BTreeMap<String, String>, out: &Out) {
         ),
     );
     out.check("build-peer-socket", connect_unix(&get("peer_socket")));
-    match args.get("host_address") {
-        Some(address) => out.check(
-            "build-connect-host-address",
-            connect_tcp(&format!("{address}:1")),
-        ),
-        None => out.check(
-            "build-connect-host-address",
-            Attempt::Refused("the host has no address but loopback".to_owned()),
-        ),
-    }
+    out.check(
+        "build-connect-host-address",
+        connect_host_addresses(args.get("host_addresses")),
+    );
     out.check(
         "build-connect-other-loopback-port",
-        connect_tcp("127.0.0.1:1"),
+        must_not_connect("127.0.0.1", args.get("host_port"), HOST_LISTENER),
     );
-    out.check("build-listen-tcp", listen_tcp());
+    let tcp = listen_tcp(out, "build-listen-tcp");
+    out.line("ready");
+    // Stay, listening, until the helper has tried the port from the host
+    // and stops the unit.
+    std::thread::sleep(Duration::from_secs(50));
+    drop(tcp);
 }
 
 /// The program of a probe unit. Returns the exit status.
@@ -633,6 +737,9 @@ mod tests {
             b"uid 61300\n\
               check connect-loopback refused timed out after 1.5 s\n\
               check listen-tcp allowed listening on TCP port 4711\n\
+              port build-listen-tcp 40123\n\
+              port broken notanumber\n\
+              port\n\
               check pids weird something\n\
               check\n\
               check nameonly\n\
@@ -650,13 +757,16 @@ mod tests {
         // A word that is not an outcome is never read as a protection.
         assert_eq!(printed.checks["pids"].0, ProbeOutcome::Unknown);
         assert_eq!(printed.checks.len(), 3);
+        // A port the unit listens on is passed on for the helper to try.
+        assert_eq!(printed.ports.len(), 1);
+        assert_eq!(printed.ports["build-listen-tcp"], 40123);
     }
 
     #[test]
     fn a_check_the_probe_did_not_report_is_unknown_not_refused() {
         let printed = parse(b"check peer-socket refused No such file or directory\ndone\n");
         let checks = checks_of(Role::Second, &printed, "the probe ended early");
-        assert_eq!(checks.len(), 6);
+        assert_eq!(checks.len(), 7);
         assert_eq!(checks[0].name, "peer-socket");
         assert_eq!(checks[0].outcome, ProbeOutcome::Refused);
         assert_eq!(checks[0].protection, Protection::PeerIsolation);
@@ -710,6 +820,47 @@ mod tests {
             _ => panic!("a refused connection must count as allowed"),
         }
         assert!(matches!(connect_tcp("not an address"), Attempt::Unknown(_)));
+    }
+
+    #[test]
+    fn only_a_connection_to_a_real_listener_counts_as_reaching_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        assert!(matches!(
+            must_not_connect("127.0.0.1", Some(&port), "a listener"),
+            Attempt::Allowed(_)
+        ));
+        drop(listener);
+        // Nothing listens there any more: not reached, so refused.
+        match must_not_connect("127.0.0.1", Some(&port), "a listener") {
+            Attempt::Refused(detail) => assert!(detail.contains("was not reached"), "{detail}"),
+            _ => panic!("a port nothing listens on cannot be reached"),
+        }
+        // No port to try is never a protection.
+        for none in [None, Some(&"0".to_owned()), Some(&"x".to_owned())] {
+            assert!(matches!(
+                must_not_connect("127.0.0.1", none, "a listener"),
+                Attempt::Unknown(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_host_without_another_address_has_nothing_to_reach_there() {
+        assert!(matches!(connect_host_addresses(None), Attempt::Refused(_)));
+        assert!(matches!(
+            connect_host_addresses(Some(&String::new())),
+            Attempt::Refused(_)
+        ));
+        // An address of this machine itself is reached, whatever answers.
+        assert!(matches!(
+            connect_host_addresses(Some(&"127.0.0.1".to_owned())),
+            Attempt::Allowed(_)
+        ));
+        assert!(matches!(
+            connect_host_addresses(Some(&"not-an-address".to_owned())),
+            Attempt::Unknown(_)
+        ));
     }
 
     #[test]

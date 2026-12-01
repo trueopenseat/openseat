@@ -77,6 +77,9 @@ impl Systemd for Shared {
     fn control_group(&self, unit: &str) -> SystemdResult<Option<String>> {
         self.0.control_group(unit)
     }
+    fn networks(&self) -> SystemdResult<Vec<(String, String)>> {
+        self.0.networks()
+    }
 }
 
 /// A file outside the Hub's directories that nothing may change.
@@ -164,11 +167,20 @@ fn host() -> Host {
         launcher: "/usr/lib/openseat/openseat-helper".into(),
         addresses: Vec::new(),
         build_env: Vec::new(),
+        // Replaced by a directory of the test in `World::new`.
+        netns_dir: "/nonexistent/netns".into(),
+        // Any program that exists: the fake systemd runs nothing.
+        pasta: "/proc/self/exe".into(),
     }
 }
 
 impl World {
     fn new() -> Self {
+        Self::with(|_| {})
+    }
+
+    /// A world whose helper has a changed policy.
+    fn with(change: impl FnOnce(&mut Policy)) -> Self {
         assert!(
             rustix::process::getuid().is_root(),
             "the helper's hostile tests must run as root: they change the owner of files"
@@ -197,6 +209,8 @@ impl World {
             Policy::from_config(&config, &run, &accounts(), "openseat", host()).unwrap();
         // Accounts of unit users go to the test's directory, not to `/run`.
         policy.userdb = dir.path().join("userdb");
+        policy.host.netns_dir = dir.path().join("netns");
+        change(&mut policy);
         let systemd = Arc::new(FakeSystemd::new());
         let (log, records) = Log::memory();
         let helper = Helper::new(policy, Box::new(Shared(Arc::clone(&systemd))), log);
@@ -1280,6 +1294,21 @@ fn hub_build(world: &World, lockfile: &str) -> (BuildId, String, PathBuf) {
     (build, key, dir)
 }
 
+/// The runtime directory of a build with the socket of its proxy, as the
+/// Hub makes them before it asks for the build. The listener is returned
+/// so that the socket stays one.
+fn hub_proxy(world: &World, build: BuildId) -> (PathBuf, std::os::unix::net::UnixListener) {
+    let dir = world.run.join("b").join(build.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    chmod(&dir, 0o700);
+    let listener = std::os::unix::net::UnixListener::bind(dir.join("p")).unwrap();
+    chmod(&dir.join("p"), 0o666);
+    for entry in walk(&world.run.join("b")) {
+        chown(&entry, HUB);
+    }
+    (dir, listener)
+}
+
 fn rand_bits() -> u128 {
     uuid_bits(&SpaceId::new().to_string())
 }
@@ -1296,7 +1325,7 @@ fn start_build(world: &World, build: BuildId, key: &str, dir: &Path, lockfile: &
         interpreter_path: INTERPRETER.into(),
         environment_key: key.to_owned(),
         procedure: Procedure::PythonUvLock,
-        proxy_port: 40123,
+        proxy_port: 3128,
     }
 }
 
@@ -1334,11 +1363,81 @@ fn a_build_runs_as_its_own_user_and_its_environment_is_handed_over_read_only() {
             "lockfile",
         );
     }
-    world.done(start_build(&world, build, &key, &dir, "uv.lock"));
+    // A build's only way out is the socket of its proxy. Without the
+    // directory the Hub makes for it, nothing starts.
+    let start = || start_build(&world, build, &key, &dir, "uv.lock");
+    world.refused(start(), Refused, "proxy's socket");
+    let proxy_dir = world.run.join("b").join(build.to_string());
+    std::fs::create_dir_all(world.run.join("b")).unwrap();
+    chown(&world.run.join("b"), HUB);
+    // A link where the directory should be: refused, and what it points
+    // at is not given to the build.
+    symlink(&world.victim.dir, &proxy_dir).unwrap();
+    assert!(matches!(world.call(start()), Outcome::Error { .. }));
+    world.victim.assert_untouched();
+    std::fs::remove_file(&proxy_dir).unwrap();
+    // A directory that is not the Hub's.
+    std::fs::create_dir(&proxy_dir).unwrap();
+    world.refused(start(), Refused, "does not belong to the Hub's user");
+    chown(&proxy_dir, HUB);
+    // No socket in it; then a file; then a link to a file outside.
+    world.refused(start(), NotFound, "no socket");
+    std::fs::write(proxy_dir.join("p"), b"").unwrap();
+    chown(&proxy_dir.join("p"), HUB);
+    world.refused(start(), Refused, "is not a socket");
+    std::fs::remove_file(proxy_dir.join("p")).unwrap();
+    symlink(&world.victim.file, proxy_dir.join("p")).unwrap();
+    world.refused(start(), Refused, "is not a socket");
+    world.victim.assert_untouched();
+    std::fs::remove_file(proxy_dir.join("p")).unwrap();
+    // A socket of someone else is not the Hub's proxy.
+    let foreign = std::os::unix::net::UnixListener::bind(proxy_dir.join("p")).unwrap();
+    world.refused(start(), Refused, "is not a socket of the Hub's user");
+    drop(foreign);
+    std::fs::remove_dir_all(&proxy_dir).unwrap();
+    assert!(world.started().is_empty(), "a refused build started");
+
+    let (proxy_dir, _proxy) = hub_proxy(&world, build);
+    world.done(start());
     let started = world.started();
     let unit = &started[0].unit;
     assert_eq!(unit.name, build_unit(build));
     assert_eq!(unit.get("User"), Some(&Value::Str(user.to_string())));
+    // The build's user may enter the directory and change nothing in it;
+    // the socket itself is left as the Hub made it.
+    let shared = std::fs::metadata(&proxy_dir).unwrap();
+    assert_eq!(
+        (shared.uid(), shared.gid(), shared.mode() & 0o7777),
+        (HUB.uid, user, 0o750)
+    );
+    let socket = std::fs::symlink_metadata(proxy_dir.join("p")).unwrap();
+    assert_eq!(
+        (socket.uid(), socket.gid(), socket.mode() & 0o7777),
+        (HUB.uid, HUB.gid, 0o666)
+    );
+    // No network but a namespace of its own, and every command under
+    // the relay to that socket.
+    assert_eq!(unit.get("PrivateNetwork"), Some(&Value::Bool(true)));
+    let Some(Value::Exec(commands)) = unit.get("ExecStartEx") else {
+        panic!()
+    };
+    for command in commands {
+        assert_eq!(command.argv[1..3], ["relay", "3128"]);
+        assert_eq!(command.argv[3], proxy_dir.join("p").to_string_lossy());
+    }
+    let Some(Value::Binds(binds)) = unit.get("BindReadOnlyPaths") else {
+        panic!()
+    };
+    assert!(
+        binds
+            .iter()
+            .any(|b| b.source == proxy_dir.to_string_lossy()),
+        "the build does not see its proxy's socket"
+    );
+    assert!(
+        !binds.iter().any(|b| Path::new(&b.source) == world.run),
+        "the build sees the whole runtime directory"
+    );
     // Limits are `[builds]`, which the request cannot name.
     assert_eq!(unit.get("CPUQuotaPerSecUSec"), Some(&Value::U64(2_000_000)));
     assert_eq!(unit.get("MemoryMax"), Some(&Value::U64(4 << 30)));
@@ -1571,4 +1670,223 @@ fn a_start_that_systemd_refuses_is_reported_and_logged_as_failed() {
             ..
         }
     ));
+}
+
+fn allow(instance: &Instance) -> Operation {
+    let mut operation = instance.start();
+    let Operation::StartInstance { network, .. } = &mut operation else {
+        unreachable!()
+    };
+    *network = Network::Allow;
+    operation
+}
+
+fn network_unit_of(instance: &Instance) -> String {
+    format!("openseat-n-i-{}.service", instance.id)
+}
+
+#[test]
+fn an_instance_with_network_access_gets_its_own_namespace_before_it_starts() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let unit = instance_unit(&instance.id);
+    let network = network_unit_of(&instance);
+    world.done(allow(&instance));
+
+    // The network unit first, then the instance, which joins exactly the
+    // namespace that unit made and ends with it.
+    let started = world.started();
+    assert_eq!(
+        started.iter().map(|s| s.unit.name.clone()).collect::<Vec<_>>(),
+        [network.clone(), unit.clone()]
+    );
+    let netns = world.helper.policy().host.netns_dir.clone();
+    let path = netns.join(format!("i-{}", instance.id));
+    assert_eq!(
+        started[1].unit.get("NetworkNamespacePath"),
+        Some(&Value::Str(path.to_string_lossy().into_owned()))
+    );
+    assert_eq!(
+        started[1].unit.get("BindsTo"),
+        Some(&Value::List(vec![network.clone()]))
+    );
+    assert_eq!(started[1].unit.get("PrivateNetwork"), None);
+    let Some(Value::Exec(before)) = started[0].unit.get("ExecStartPreEx") else {
+        panic!()
+    };
+    assert_eq!(before[2].argv[1], format!("--net={}", path.display()));
+    // Nothing of the request is in the network unit: not the command,
+    // not the secret.
+    let text = format!("{:?}", started[0].unit);
+    assert!(!text.contains(SECRET) && !text.contains("main.py"), "{text}");
+    // The directory of the namespaces is root's, with the resolver file
+    // instances are shown.
+    let meta = std::fs::metadata(&netns).unwrap();
+    assert_eq!((meta.uid(), meta.mode() & 0o7777), (0, 0o755));
+    assert!(netns.join("resolv.conf").is_file());
+
+    // The Hub lists and stops instances; network units are not its own.
+    let Reply::Units { units } = world.done(Operation::List) else {
+        panic!()
+    };
+    assert_eq!(
+        units.iter().map(|u| u.unit.clone()).collect::<Vec<_>>(),
+        [unit.clone()]
+    );
+    for operation in [
+        Operation::Stop {
+            unit: network.clone(),
+            grace_ms: 0,
+        },
+        Operation::UnitStatus {
+            unit: network.clone(),
+        },
+    ] {
+        world.refused(operation, Invalid, "not one of the Hub's");
+    }
+
+    // A second start of the same instance is refused and touches nothing.
+    let calls = world.systemd.calls().len();
+    world.refused(allow(&instance), Refused, "exists already");
+    assert_eq!(world.systemd.calls().len(), calls);
+
+    // Stopping the instance stops its network.
+    world.done(Operation::Stop {
+        unit: unit.clone(),
+        grace_ms: 0,
+    });
+    assert!(world.systemd.units().is_empty(), "{:?}", world.systemd.units());
+    let calls = world.systemd.calls();
+    let at = |call: &Call| calls.iter().position(|c| c == call).unwrap();
+    assert!(at(&Call::Stop(unit)) < at(&Call::Stop(network)));
+}
+
+#[test]
+fn a_network_is_not_left_behind_when_its_instance_does_not_start() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    // The network unit starts; the instance's unit does not.
+    world.done(allow(&instance));
+    world.done(Operation::Stop {
+        unit: instance_unit(&instance.id),
+        grace_ms: 0,
+    });
+    let again = Instance::in_space(&world, instance.space, instance.data_dir.clone());
+    let network = network_unit_of(&again);
+    // The fake fails the next start, which is the network unit's: then
+    // nothing of the instance is started at all.
+    world.systemd.fail_next_start("no default route");
+    let before = world.started().len();
+    match world.call(allow(&again)) {
+        Outcome::Error { code, message } => {
+            assert_eq!(code, HelperErrorCode::Failed);
+            assert!(message.contains("no default route"), "{message}");
+            assert!(message.contains("passt"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(world.started().len(), before);
+    assert!(world.systemd.units().is_empty());
+
+    let _ = network;
+
+    // The network unit starts and the instance's unit does not: the
+    // network is stopped again.
+    let third = Instance::in_space(&world, instance.space, instance.data_dir.clone());
+    world
+        .systemd
+        .fail_start_of(&instance_unit(&third.id), "the sandbox cannot be made");
+    match world.call(allow(&third)) {
+        Outcome::Error { code, message } => {
+            assert_eq!(code, HelperErrorCode::Failed);
+            assert!(message.contains("the sandbox cannot be made"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let calls = world.systemd.calls();
+    let network = network_unit_of(&third);
+    let started = calls
+        .iter()
+        .position(|c| *c == Call::Start(network.clone()))
+        .expect("the network was made first");
+    let stopped = calls
+        .iter()
+        .position(|c| *c == Call::Stop(network.clone()))
+        .expect("the network was stopped again");
+    assert!(started < stopped);
+    assert!(world.systemd.units().is_empty(), "{:?}", world.systemd.units());
+
+    // A request that is refused before any unit starts makes no network.
+    let fourth = Instance::in_space(&world, instance.space, instance.data_dir.clone());
+    std::fs::remove_file(fourth.run_dir.join("env")).unwrap();
+    assert!(matches!(world.call(allow(&fourth)), Outcome::Error { .. }));
+    assert!(
+        !world
+            .systemd
+            .calls()
+            .contains(&Call::Start(network_unit_of(&fourth))),
+        "a network was made for an instance that was refused"
+    );
+}
+
+#[test]
+fn without_pasta_an_instance_with_network_access_is_refused_and_one_without_starts() {
+    let world = World::with(|policy| policy.host.pasta = "/nonexistent/pasta".into());
+    let instance = Instance::new(&world);
+    match world.call(allow(&instance)) {
+        Outcome::Error { code, message } => {
+            assert_eq!(code, HelperErrorCode::Failed);
+            assert!(
+                message.contains("install the package `passt`"),
+                "the operator is not told what to install: {message}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    // Never the host's network instead.
+    assert!(world.started().is_empty());
+    world.done(instance.start());
+    assert_eq!(
+        world.started()[0].unit.get("PrivateNetwork"),
+        Some(&Value::Bool(true))
+    );
+}
+
+#[test]
+fn a_starting_helper_stops_the_networks_whose_instances_are_gone_and_no_others() {
+    let world = World::new();
+    let kept = Instance::new(&world);
+    let gone = Instance::in_space(&world, kept.space, kept.data_dir.clone());
+    world.done(allow(&kept));
+    world.done(allow(&gone));
+    // The instance's unit vanishes behind the helper's back.
+    world.systemd.reset_failed(&instance_unit(&gone.id)).unwrap();
+    // A network unit of another helper (another directory), and a unit
+    // that only looks like one.
+    let foreign = "openseat-n-i-zzzzzzzzzzzz.service";
+    for name in [foreign, "openseat-n-not a unit.service"] {
+        world.systemd.insert(
+            UnitInfo {
+                unit: name.to_owned(),
+                state: UnitState::Active,
+                exit_code: None,
+                signal: None,
+                oom_killed: false,
+            },
+            None,
+        );
+    }
+    assert_eq!(world.helper.sweep_networks(), 1);
+    let mut left = world.systemd.units();
+    left.sort();
+    let mut expected = vec![
+        instance_unit(&kept.id),
+        network_unit_of(&kept),
+        foreign.to_owned(),
+        "openseat-n-not a unit.service".to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(left, expected);
+    // Again: nothing more to do.
+    assert_eq!(world.helper.sweep_networks(), 0);
 }

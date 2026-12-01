@@ -42,7 +42,7 @@ use openseat_types::helper_protocol::{
     Request, Response, ValidationContext, is_hub_unit,
 };
 use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId};
-use openseat_types::paths::{Layout, build_unit, instance_unit};
+use openseat_types::paths::{BUILD_PROXY_SOCKET_NAME, Layout, build_unit, instance_unit};
 use openseat_types::spec::Limits;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -514,6 +514,19 @@ impl Helper {
 
         let run_dir = layout.instance_run_dir(instance_id);
         let data_dir = layout.space_data(*space_id);
+        // An instance with network access gets a network namespace of its
+        // own first. One that is still known to systemd keeps the network
+        // it has: it must be stopped before it is started again.
+        let name = instance_unit(instance_id);
+        let with_network = *network == openseat_types::settings::Network::Allow;
+        if with_network {
+            if self.systemd.status(&name)?.is_some() {
+                return Err(Refusal::refused(format!(
+                    "the unit `{name}` exists already; stop it first"
+                )));
+            }
+            self.network_up(&name)?;
+        }
         let unit = unit::instance(
             &policy.host,
             &InstanceParams {
@@ -530,15 +543,24 @@ impl Helper {
                 network: *network,
             },
         );
-        let null = Self::null()?;
-        self.systemd.start(
-            &unit,
-            Handles {
-                environment: Some(env_file.as_fd()),
-                log: log.as_fd(),
-                null: null.as_fd(),
-            },
-        )?;
+        let started = Self::null().and_then(|null| {
+            Ok(self.systemd.start(
+                &unit,
+                Handles {
+                    environment: Some(env_file.as_fd()),
+                    log: log.as_fd(),
+                    null: null.as_fd(),
+                },
+            )?)
+        });
+        if started.is_err() && with_network {
+            // The unit did not start: what systemd may still hold of it
+            // goes, and its network with it.
+            let _ = self.systemd.stop(&name);
+            let _ = self.systemd.reset_failed(&name);
+            self.network_down(&name);
+        }
+        started?;
         Ok(Reply::Done)
     }
 
@@ -600,6 +622,25 @@ impl Helper {
             }
         }
 
+        // The build's only way out: the socket of its proxy, in a
+        // directory the Hub made for this build.
+        let run_root = files::open_root(&policy.run_dir)?;
+        let proxy_relative = Path::new("b").join(build_id.to_string());
+        let proxy_dir = files::open_beneath(&run_root, &proxy_relative).map_err(|e| match e {
+            FileError::NotFound(_) => Refusal::refused(
+                "the build has no runtime directory with its proxy's socket; the Hub makes \
+                 it before it asks for the build",
+            ),
+            e => e.into(),
+        })?;
+        files::share_proxy_dir(
+            &proxy_dir,
+            OsStr::new(BUILD_PROXY_SOCKET_NAME),
+            policy.hub,
+            user.gid,
+        )?;
+        let proxy_socket = layout.build_proxy_socket(*build_id);
+
         self.account(user)?;
         let log = self.open_log(&data, "logs/builds", format!("{build_id}.log"))?;
         let environment_path = layout.environment(environment_key);
@@ -613,6 +654,7 @@ impl Helper {
                 interpreter: interpreter_path,
                 procedure: *procedure,
                 proxy_port: *proxy_port,
+                proxy_socket: &proxy_socket,
                 cpu: policy.build_cpu,
                 memory_bytes: policy.build_memory,
                 timeout: policy.build_timeout,
@@ -662,8 +704,17 @@ impl Helper {
                 )
             });
         }
+        // The network of an instance goes with it, also when the stop
+        // itself failed: a unit that is gone needs none.
+        if !self.is_known(unit) {
+            self.network_down(unit);
+        }
         stopped?;
         Ok(Reply::Done)
+    }
+
+    fn is_known(&self, unit: &str) -> bool {
+        !matches!(self.systemd.status(unit), Ok(None))
     }
 
     fn clean_run_dir(&self, instance: &InstanceId) -> Done<()> {

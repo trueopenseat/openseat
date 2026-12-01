@@ -733,6 +733,55 @@ pub fn share_socket_dir(dir: impl AsFd, hub: Owner, instance_gid: u32) -> Result
     })
 }
 
+/// Lets a build's user reach the socket of its proxy and nothing else.
+///
+/// The Hub made the directory, mode 0700, and bound the proxy's socket in
+/// it with a mode open to all. This gives the directory to the Hub's user
+/// and the build's group, mode 0750: the build can enter it and connect,
+/// cannot add or remove a name, and no third user can enter. Only the
+/// directory is changed, through its open descriptor; the socket's own
+/// mode is the Hub's business, because a name in a directory of the Hub's
+/// user could be swapped for a link at any moment.
+///
+/// The directory must belong to the Hub's user already and hold a socket
+/// of the Hub's user under `socket`.
+pub fn share_proxy_dir(dir: impl AsFd, socket: &OsStr, hub: Owner, build_gid: u32) -> Result<()> {
+    let dir = dir.as_fd();
+    let name = OsStr::new("the build's runtime directory");
+    let stat = stat_fd(dir)?;
+    if file_type(&stat) != FileType::Directory {
+        return Err(refused(name, "is not a directory"));
+    }
+    if stat.st_uid != hub.uid {
+        return Err(refused(name, "does not belong to the Hub's user"));
+    }
+    match stat_at(dir, socket)? {
+        Some(found) if found.st_mode & 0o170_000 == 0o140_000 && found.st_uid == hub.uid => {}
+        Some(_) => {
+            return Err(refused(
+                socket,
+                "in the build's runtime directory is not a socket of the Hub's user",
+            ));
+        }
+        None => {
+            return Err(FileError::NotFound(format!(
+                "the build's proxy has no socket `{}` in the build's runtime directory; the \
+                 Hub binds it before it asks for the build",
+                socket.to_string_lossy()
+            )));
+        }
+    }
+    set_owner(
+        dir,
+        name,
+        Owner {
+            uid: hub.uid,
+            gid: build_gid,
+        },
+    )?;
+    set_mode(dir, name, 0o750)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

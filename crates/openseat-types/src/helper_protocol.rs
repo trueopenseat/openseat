@@ -83,6 +83,11 @@ pub enum Operation {
         interpreter_path: PathBuf,
         environment_key: String,
         procedure: Procedure,
+        /// The loopback port the build's programs are pointed at. The
+        /// build unit has a network namespace of its own; the helper's
+        /// relay listens on this port inside it and carries every
+        /// connection to the Unix socket of the build's proxy
+        /// (`Layout::build_proxy_socket`), which the Hub must have bound.
         proxy_port: u16,
     },
     /// Stop a unit: ask, then end it by force after the grace period.

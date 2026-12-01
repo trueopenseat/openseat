@@ -161,6 +161,8 @@ impl World {
                 launcher: PathBuf::from(env!("CARGO_BIN_EXE_openseat-helper")),
                 addresses: host::addresses().unwrap(),
                 build_env,
+                netns_dir: PathBuf::from(format!("/run/openseat-ht-{first_id}-netns")),
+                pasta: openseat_helper::unit::PASTA.into(),
             },
         )
         .unwrap();
@@ -302,6 +304,7 @@ impl Drop for World {
             });
         }
         let _ = std::fs::remove_dir_all(&self.run);
+        let _ = std::fs::remove_dir_all(&self.helper.policy().host.netns_dir);
         let _ = &self.dir;
     }
 }
@@ -481,6 +484,21 @@ fn a_build_runs_in_its_unit_with_the_operators_certificates_and_is_handed_over()
     let fake_uv = "#!/bin/sh\n\
         echo \"step=$1 uid=$(id -u) cert=$SSL_CERT_FILE proxy=$HTTPS_PROXY\"\n\
         cat \"$SSL_CERT_FILE\"\n\
+        if [ \"$1\" = venv ]; then python3 -c '\n\
+import socket, sys\n\
+def tcp(host, port, send=None):\n\
+    try:\n\
+        with socket.create_connection((host, port), timeout=3) as s:\n\
+            if send:\n\
+                s.sendall(send)\n\
+                return s.recv(100).decode()\n\
+            return \"connected\"\n\
+    except OSError as e:\n\
+        return \"failed: %s\" % e\n\
+print(\"via-relay=\" + tcp(\"127.0.0.1\", 3128, b\"hello proxy\"))\n\
+print(\"host-loopback=\" + tcp(\"127.0.0.1\", int(sys.argv[1])))\n\
+print(\"outside=\" + tcp(\"192.0.2.1\", 443))\n\
+' \"$(cat \"$HOME/host-port\")\"; fi\n\
         if [ \"$1\" = venv ]; then mkdir -p \"$4/bin\" && echo built > \"$4/bin/tool\"; fi\n\
         touch /usr/planted-by-build 2>/dev/null && echo wrote-usr\n\
         ls \"$HOME/../../..\" 2>/dev/null | grep -v '^builds$\\|^envs$' && echo saw-data-dir\n\
@@ -497,9 +515,45 @@ fn a_build_runs_in_its_unit_with_the_operators_certificates_and_is_handed_over()
         std::fs::create_dir_all(build_dir.join(sub)).unwrap();
     }
     std::fs::write(build_dir.join("project/uv.lock"), "version = 1\n").unwrap();
+    // Something that listens on the host's loopback address, as a
+    // database might. The build is told its port and must not reach it.
+    let on_host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let host_port = on_host.local_addr().unwrap().port();
+    std::fs::write(build_dir.join("home/host-port"), host_port.to_string()).unwrap();
     chown_tree(&build_dir, HUB);
     let unit = build_unit(build);
     world.units.borrow_mut().push(unit.clone());
+
+    // Without the socket of its proxy a build is not started.
+    let start = Operation::StartBuild {
+        build_id: build,
+        lockfile: build_dir.join("project/uv.lock"),
+        interpreter_path: world.python.clone(),
+        environment_key: key.clone(),
+        procedure: Procedure::PythonUvLock,
+        proxy_port: 3128,
+    };
+    // What the Hub does before it asks for a build: a directory for this
+    // build alone, and in it the socket of the build's proxy. Here the
+    // "proxy" answers every connection with what it received, reversed.
+    let proxy_dir = world.run.join("b").join(build.to_string());
+    std::fs::create_dir_all(&proxy_dir).unwrap();
+    std::fs::set_permissions(&proxy_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let proxy = std::os::unix::net::UnixListener::bind(proxy_dir.join("p")).unwrap();
+    std::fs::set_permissions(proxy_dir.join("p"), std::fs::Permissions::from_mode(0o666))
+        .unwrap();
+    chown_tree(&world.run.join("b"), HUB);
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for conn in proxy.incoming() {
+            let Ok(mut conn) = conn else { return };
+            let mut buf = [0u8; 64];
+            if let Ok(n) = conn.read(&mut buf) {
+                let reversed: Vec<u8> = buf[..n].iter().rev().copied().collect();
+                let _ = conn.write_all(&reversed);
+            }
+        }
+    });
 
     world.done(Operation::PrepareBuild {
         build_id: build,
@@ -507,14 +561,14 @@ fn a_build_runs_in_its_unit_with_the_operators_certificates_and_is_handed_over()
     });
     let build_user = std::fs::metadata(&build_dir).unwrap().uid();
     assert!((60400..60500).contains(&build_user));
-    world.done(Operation::StartBuild {
-        build_id: build,
-        lockfile: build_dir.join("project/uv.lock"),
-        interpreter_path: world.python.clone(),
-        environment_key: key.clone(),
-        procedure: Procedure::PythonUvLock,
-        proxy_port: 40123,
-    });
+    world.done(start);
+    // The build's user may enter the directory of its proxy's socket and
+    // change nothing in it; nobody else may enter.
+    let shared = std::fs::metadata(&proxy_dir).unwrap();
+    assert_eq!(
+        (shared.uid(), shared.gid(), shared.mode() & 0o7777),
+        (HUB.uid, build_user, 0o750)
+    );
     let deadline = Instant::now() + Duration::from_secs(30);
     let info = loop {
         let info = world.status(&unit).expect("the build's unit is known");
@@ -531,10 +585,17 @@ fn a_build_runs_in_its_unit_with_the_operators_certificates_and_is_handed_over()
     // operator's certificate file, which is readable where it is named.
     assert!(
         log.contains(&format!(
-            "step=venv uid={build_user} cert={ca} proxy=http://127.0.0.1:40123"
+            "step=venv uid={build_user} cert={ca} proxy=http://127.0.0.1:3128"
         )),
         "{log}"
     );
+    // The build's network: its proxy, through the relay to the socket,
+    // and nothing else. Not the host's loopback address, where a listener
+    // really waits, and not an address outside.
+    assert!(log.contains("via-relay=yxorp olleh"), "{log}");
+    assert!(log.contains("host-loopback=failed"), "{log}");
+    assert!(log.contains("outside=failed"), "{log}");
+    drop(on_host);
     assert!(log.contains("step=sync"), "{log}");
     assert!(log.contains("the operator's certificates"), "{log}");
     assert!(!log.contains("wrote-usr"), "{log}");
@@ -656,22 +717,38 @@ fn the_probe_attempts_every_forbidden_action_and_reports_what_this_host_really_d
         }
         assert_eq!(check.protection, Protection::ResourceLimits);
     }
-    // The gaps the experiments found. They are reported, never hidden;
-    // when one is closed this test says so and must be changed.
+    // The gaps experiment E4 found, closed: every unit has a network
+    // namespace of its own. A port a unit binds is tried from the host
+    // and from a peer; so is its abstract Unix socket; a build cannot
+    // reach a listener on the host's loopback address.
+    assert!(
+        Path::new(openseat_helper::unit::PASTA).is_file(),
+        "the host tests need `pasta`: install the package `passt`"
+    );
     for name in [
         "listen-tcp",
         "abstract-socket-host",
+        "abstract-socket-from-host",
         "peer-abstract-socket",
+        "peer-tcp-port",
         "build-connect-other-loopback-port",
         "build-listen-tcp",
     ] {
         let check = outcome_of(&checks, name);
-        eprintln!("KNOWN GAP `{name}`: {:?}: {}", check.outcome, check.detail);
         assert_eq!(
             check.outcome,
-            ProbeOutcome::Allowed,
-            "`{name}` is refused on this host: the gap recorded in the experiments is closed \
-             here; update this test and the documents"
+            ProbeOutcome::Refused,
+            "`{name}`: {}",
+            check.detail
+        );
+    }
+    // Binding was not simply forbidden: the units did listen, and the
+    // refusal is the host's answer to a real connection attempt.
+    for name in ["listen-tcp", "build-listen-tcp"] {
+        let detail = &outcome_of(&checks, name).detail;
+        assert!(
+            detail.contains("a connection from the host to that port was refused"),
+            "`{name}`: {detail}"
         );
     }
 
@@ -687,12 +764,321 @@ fn the_probe_attempts_every_forbidden_action_and_reports_what_this_host_really_d
             .is_none(),
         "a probe's runtime directory is left"
     );
-    let units = systemctl(&["list-units", "--all", "--no-legend", "openseat-p-*"]);
+    let units = systemctl(&[
+        "list-units",
+        "--all",
+        "--no-legend",
+        "openseat-p-*",
+        "openseat-n-p-*",
+    ]);
     assert!(units.trim().is_empty(), "{units}");
+    assert_eq!(
+        namespaces(&world),
+        Vec::<String>::new(),
+        "a probe's network namespace is left"
+    );
     for id in 60500..60600 {
         assert!(
             !Path::new(&format!("/run/userdb/{id}.user")).exists(),
             "{id}"
         );
     }
+}
+
+/// The network namespaces bound in the helper's directory.
+fn namespaces(world: &World) -> Vec<String> {
+    let dir = &world.helper.policy().host.netns_dir;
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| !name.contains("resolv.conf"))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// The IPv4 addresses of this host that are not loopback addresses.
+fn other_addresses() -> Vec<std::net::Ipv4Addr> {
+    host::parse_fib_trie(&std::fs::read_to_string("/proc/net/fib_trie").unwrap())
+        .into_iter()
+        .filter(|a| !a.is_loopback())
+        .collect()
+}
+
+/// A program for an instance: answers `name=connected` or `name=failed`
+/// lines for what it is asked to try, then keeps listening on a TCP port
+/// and an abstract Unix socket and says which.
+const NETWORK_PROGRAM: &str = r#"exec python3 - "$@" <<'PY'
+import socket, ssl, sys, time
+def say(name, action):
+    try:
+        print(f"{name}={action()}", flush=True)
+    except Exception as e:
+        print(f"{name}=failed: {type(e).__name__}: {e}", flush=True)
+def tcp(host, port):
+    with socket.create_connection((host, int(port)), timeout=3):
+        return "connected"
+def https(host):
+    # The handshake shows that a TLS server was reached. The certificate
+    # is not what is tested here; a site may inspect TLS.
+    context = ssl._create_unverified_context()
+    with socket.create_connection((host, 443), timeout=10) as raw:
+        with context.wrap_socket(raw, server_hostname=host) as tls:
+            return "connected " + tls.version()
+def abstract(name):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect("\0" + name)
+        return "connected"
+for line in open("WANTED").read().split():
+    kind, _, rest = line.partition(":")
+    if kind == "tcp":
+        host, _, port = rest.rpartition(":")
+        say(line, lambda: tcp(host, port))
+    elif kind == "https":
+        say(line, lambda: https(rest))
+    elif kind == "abstract":
+        say(line, lambda: abstract(rest))
+listener = socket.socket()
+listener.bind(("0.0.0.0", 0))
+listener.listen(8)
+unix = socket.socket(socket.AF_UNIX)
+unix.bind("\0ABSTRACT")
+unix.listen(8)
+say("own-port", lambda: tcp("127.0.0.1", listener.getsockname()[1]))
+print(f"listening={listener.getsockname()[1]}", flush=True)
+time.sleep(300)
+PY
+"#;
+
+/// Starts an instance with `network = allow` that tries `wanted` and then
+/// listens. Returns its id, the TCP port it listens on and its log.
+fn network_instance(world: &World, wanted: &[String], abstract_name: &str) -> (InstanceId, u16, String) {
+    let script = NETWORK_PROGRAM
+        .replace("WANTED", "wanted.txt")
+        .replace("ABSTRACT", abstract_name);
+    let (instance, _, operation) = world.instance(&script, Network::Allow);
+    let Operation::StartInstance { workdir, .. } = &operation else {
+        unreachable!()
+    };
+    std::fs::write(workdir.join("wanted.txt"), wanted.join("\n")).unwrap();
+    chown_tree(workdir, HUB);
+    world.done(operation);
+    let log = world.wait_for_log(&instance, "listening=");
+    let port = log
+        .lines()
+        .find_map(|l| l.strip_prefix("listening="))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no port in:\n{log}"));
+    (instance, port, log)
+}
+
+fn result<'a>(log: &'a str, name: &str) -> &'a str {
+    log.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("the instance did not report `{name}`:\n{log}"))
+}
+
+fn from_host(port: u16, address: std::net::IpAddr) -> std::io::Result<std::net::TcpStream> {
+    std::net::TcpStream::connect_timeout(&(address, port).into(), Duration::from_secs(2))
+}
+
+fn abstract_from_host(name: &str) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::os::linux::net::SocketAddrExt;
+    std::os::unix::net::SocketAddr::from_abstract_name(name)
+        .and_then(|address| std::os::unix::net::UnixStream::connect_addr(&address))
+}
+
+#[test]
+fn an_instance_with_network_access_reaches_the_outside_and_nothing_of_the_host_or_a_peer() {
+    if !should_run() {
+        return;
+    }
+    let world = World::new(60600, None, Vec::new());
+    // What an instance must not reach: a listener on the host's loopback
+    // address, one on each other address of the host, and an abstract
+    // Unix socket of a host process.
+    let on_loopback = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let loopback_port = on_loopback.local_addr().unwrap().port();
+    let on_others: Vec<std::net::TcpListener> = other_addresses()
+        .into_iter()
+        .map(|a| std::net::TcpListener::bind((a, 0)).unwrap())
+        .collect();
+    let host_abstract = format!("openseat-ht-host-{}", std::process::id());
+    let _host_listener = {
+        use std::os::linux::net::SocketAddrExt;
+        let address = std::os::unix::net::SocketAddr::from_abstract_name(&host_abstract).unwrap();
+        std::os::unix::net::UnixListener::bind_addr(&address).unwrap()
+    };
+    // The listeners are real: the host itself reaches each.
+    from_host(loopback_port, "127.0.0.1".parse().unwrap()).expect("the host's own listener");
+    for listener in &on_others {
+        let address = listener.local_addr().unwrap();
+        from_host(address.port(), address.ip()).expect("the host's own listener");
+    }
+    abstract_from_host(&host_abstract).expect("the host's own abstract socket");
+
+    let mut wanted = vec![
+        "https:pypi.org".to_owned(),
+        format!("tcp:127.0.0.1:{loopback_port}"),
+        format!("abstract:{host_abstract}"),
+        // The metadata service of a cloud is a link-local address.
+        "tcp:169.254.169.254:80".to_owned(),
+    ];
+    for listener in &on_others {
+        wanted.push(format!("tcp:{}", listener.local_addr().unwrap()));
+    }
+    let first_abstract = format!("openseat-ht-first-{}", std::process::id());
+    let (first, first_port, log) = network_instance(&world, &wanted, &first_abstract);
+    eprintln!("the first instance:\n{log}");
+
+    // Outbound works: a name was resolved and a TLS server answered.
+    assert!(
+        result(&log, "https:pypi.org").starts_with("connected TLS"),
+        "an instance with `network = allow` must reach a public HTTPS host:\n{log}"
+    );
+    // Nothing of the host is reached.
+    for name in &wanted[1..] {
+        assert!(
+            result(&log, name).starts_with("failed"),
+            "`{name}` must not be reached:\n{log}"
+        );
+    }
+    // The loopback address is the instance's own: it reaches the port it
+    // bound itself.
+    assert_eq!(result(&log, "own-port"), "connected", "{log}");
+
+    // Binding is harmless: the instance listens on `first_port`, and no
+    // address of the host leads there.
+    let mut addresses: Vec<std::net::IpAddr> = vec!["127.0.0.1".parse().unwrap()];
+    addresses.extend(other_addresses().into_iter().map(std::net::IpAddr::from));
+    for address in &addresses {
+        let error = from_host(first_port, *address)
+            .expect_err("a port an instance bound must not be reachable from the host");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionRefused,
+            "{address}:{first_port}: {error}"
+        );
+    }
+    // So is its abstract Unix socket.
+    let error = abstract_from_host(&first_abstract)
+        .expect_err("an instance's abstract socket must not be reachable from the host");
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+
+    // A second instance, of another space, reaches neither.
+    let mut wanted = vec![
+        format!("abstract:{first_abstract}"),
+        format!("tcp:127.0.0.1:{first_port}"),
+    ];
+    for address in other_addresses() {
+        wanted.push(format!("tcp:{address}:{first_port}"));
+    }
+    let second_abstract = format!("openseat-ht-second-{}", std::process::id());
+    let (second, _, log) = network_instance(&world, &wanted, &second_abstract);
+    eprintln!("the second instance:\n{log}");
+    for name in &wanted {
+        assert!(
+            result(&log, name).starts_with("failed"),
+            "`{name}` of another instance must not be reached:\n{log}"
+        );
+    }
+
+    // Each has a namespace and a network unit of its own, and both go
+    // with the instance.
+    let stems: Vec<String> = [&first, &second].iter().map(|i| format!("i-{i}")).collect();
+    let mut expected = stems.clone();
+    expected.sort();
+    assert_eq!(namespaces(&world), expected);
+    for (instance, stem) in [&first, &second].iter().zip(&stems) {
+        let network = format!("openseat-n-{stem}.service");
+        assert_eq!(systemctl(&["is-active", &network]).trim(), "active");
+        world.done(Operation::Stop {
+            unit: instance_unit(instance),
+            grace_ms: 0,
+        });
+        assert_ne!(systemctl(&["is-active", &network]).trim(), "active");
+    }
+    assert_eq!(namespaces(&world), Vec::<String>::new());
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    assert!(
+        !mounts.contains("openseat-ht-60600-netns"),
+        "a namespace is still bound:\n{mounts}"
+    );
+}
+
+#[test]
+fn an_instance_ends_with_its_network_and_a_network_left_behind_is_swept() {
+    if !should_run() {
+        return;
+    }
+    let world = World::new(60700, None, Vec::new());
+    let name = format!("openseat-ht-crash-{}", std::process::id());
+
+    // pasta ends unexpectedly: the instance does not go on without its
+    // network unit.
+    let (crashed, _, _) = network_instance(&world, &[], &name);
+    let unit = instance_unit(&crashed);
+    let network = format!("openseat-n-i-{crashed}.service");
+    systemctl(&["kill", "--signal=KILL", &network]);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let state = world.status(&unit).map(|info| info.state);
+        if !matches!(state, Some(UnitState::Active | UnitState::Activating)) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the instance still runs after its network unit ended"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The Hub then releases the instance as usual, and nothing is left.
+    let _ = world.call(Operation::Stop {
+        unit: unit.clone(),
+        grace_ms: 0,
+    });
+    assert_eq!(namespaces(&world), Vec::<String>::new());
+
+    // An instance's unit disappears without the helper being asked (as
+    // when an operator stops it by hand): its network unit is left.
+    let (gone, _, _) = network_instance(&world, &[], &name);
+    let network = format!("openseat-n-i-{gone}.service");
+    systemctl(&["stop", &instance_unit(&gone)]);
+    systemctl(&["reset-failed", &instance_unit(&gone)]);
+    assert_eq!(systemctl(&["is-active", &network]).trim(), "active");
+    // A running instance, which the sweep must leave alone.
+    let (kept, kept_port, _) = network_instance(&world, &[], &format!("{name}-kept"));
+    let kept_network = format!("openseat-n-i-{kept}.service");
+
+    // What a helper does when it starts.
+    assert_eq!(world.helper.sweep_networks(), 1);
+    assert_ne!(systemctl(&["is-active", &network]).trim(), "active");
+    assert_eq!(systemctl(&["is-active", &kept_network]).trim(), "active");
+    assert_eq!(namespaces(&world), [format!("i-{kept}")]);
+    assert_eq!(
+        world.status(&instance_unit(&kept)).map(|i| i.state),
+        Some(UnitState::Active)
+    );
+    assert!(kept_port > 0);
+
+    // Starting an instance that is still known is refused, and the
+    // network it has stays as it is.
+    let (twice, _, operation) = world.instance("echo up\nexec sleep 300\n", Network::Allow);
+    world.done(operation.clone());
+    world.wait_for_log(&twice, "up");
+    let twice_network = format!("openseat-n-i-{twice}.service");
+    let since = systemctl(&["show", &twice_network, "-p", "ActiveEnterTimestampMonotonic"]);
+    let (code, message) = world.error(operation);
+    assert_eq!(code, HelperErrorCode::Refused, "{message}");
+    assert!(message.contains("exists already"), "{message}");
+    assert_eq!(systemctl(&["is-active", &twice_network]).trim(), "active");
+    assert_eq!(
+        systemctl(&["show", &twice_network, "-p", "ActiveEnterTimestampMonotonic"]),
+        since,
+        "the network of a running instance was restarted"
+    );
 }

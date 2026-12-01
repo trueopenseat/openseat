@@ -4,18 +4,21 @@
 //! ```text
 //! openseat-helper [--config FILE] [--socket PATH] [--hub-user NAME] [--run-dir DIR]
 //! openseat-helper launch -- COMMAND [ARGUMENT]...
+//! openseat-helper relay PORT SOCKET -- COMMAND [ARGUMENT]...
 //! openseat-helper probe-inside ROLE [KEY=VALUE]...
 //! ```
 //!
 //! The first form serves the Hub's requests. The socket comes from
 //! `openseat-helper.socket` (socket activation); `--socket` binds a path
 //! instead, for tests. The second form is the first program of an
-//! instance's unit; see `launch`. The third is the program of a probe
-//! unit; see `probe`. The helper starts both itself, never a user.
+//! instance's unit; see `launch`. The third wraps each command of a build
+//! unit; see `relay`. The fourth is the program of a probe unit; see
+//! `probe`. The helper starts all three itself, never a user.
 
 use openseat_helper::host::{self, Accounts};
 use openseat_helper::launch;
 use openseat_helper::log::{Event, Log, Record};
+use openseat_helper::network;
 use openseat_helper::request::{Helper, Policy};
 use openseat_helper::server::{self, ServerLimits};
 use openseat_helper::systemd::Bus;
@@ -43,6 +46,7 @@ const UNVERIFIED: &str = "openseat-helper: WARNING: NOT YET FIT FOR UNTRUSTED CO
 
 const USAGE: &str = "usage: openseat-helper [--config FILE] [--socket PATH] [--hub-user NAME] \
      [--run-dir DIR]\n       openseat-helper launch -- COMMAND [ARGUMENT]...\n       \
+     openseat-helper relay PORT SOCKET -- COMMAND [ARGUMENT]...\n       \
      openseat-helper probe-inside ROLE [KEY=VALUE]...";
 
 struct Options {
@@ -114,6 +118,18 @@ fn listener(options: &Options, hub: openseat_helper::files::Owner) -> Result<Uni
     Ok(listener)
 }
 
+/// Where the network namespaces of instances are bound: beside the
+/// runtime directory, `/run/openseat-netns` for `/run/openseat`, and not
+/// inside it, because the runtime directory belongs to the Hub's user.
+fn netns_dir(run_dir: &std::path::Path) -> PathBuf {
+    let mut name = run_dir
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "openseat".into());
+    name.push("-netns");
+    run_dir.with_file_name(name)
+}
+
 fn serve(options: &Options, log: &Log) -> Result<(), String> {
     if !rustix::process::getuid().is_root() {
         return Err("the helper must run as root; start it through its systemd unit".to_owned());
@@ -136,8 +152,13 @@ fn serve(options: &Options, log: &Log) -> Result<(), String> {
             launcher,
             addresses,
             build_env: openseat_helper::unit::build_variables(std::env::vars()),
+            netns_dir: netns_dir(&options.run_dir),
+            pasta: openseat_helper::unit::PASTA.into(),
         },
     )?;
+    // Before anything is served: instances with network access need the
+    // directory and the resolver file.
+    network::prepare_dir(&policy.host.netns_dir)?;
     let listener = listener(options, policy.hub)?;
     let bus = Bus::connect().map_err(|e| e.to_string())?;
     log.write(&Record::new(
@@ -148,6 +169,11 @@ fn serve(options: &Options, log: &Log) -> Result<(), String> {
         ),
     ));
     let helper = Arc::new(Helper::new(policy, Box::new(bus), log.clone()));
+    // Network units whose instance is gone, from before this start.
+    helper.sweep_networks();
+    if let Some(why) = network::pasta_missing(&helper.policy().host.pasta) {
+        log.write(&Record::new(Event::Startup, format!("WARNING: {why}")));
+    }
     let error = server::serve(helper, listener, ServerLimits::default());
     Err(format!("the socket failed: {error}"))
 }
@@ -192,6 +218,11 @@ fn main() -> ExitCode {
         // The message goes to the instance's log file.
         eprintln!("openseat-helper: {}", launch_application(&argv));
         return ExitCode::from(126);
+    }
+    if args.peek().is_some_and(|a| a == "relay") {
+        args.next();
+        let arguments: Vec<OsString> = args.collect();
+        return ExitCode::from(openseat_helper::relay::run(&arguments));
     }
     if args.peek().is_some_and(|a| a == "probe-inside") {
         args.next();

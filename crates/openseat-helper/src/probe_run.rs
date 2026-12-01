@@ -15,8 +15,9 @@ use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome, ProbeScope, Repl
 use openseat_types::settings::Network;
 use std::ffi::OsStr;
 use std::os::fd::{AsFd, OwnedFd};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::linux::net::SocketAddrExt;
-use std::os::unix::net::{SocketAddr as UnixAddr, UnixListener};
+use std::os::unix::net::{SocketAddr as UnixAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -52,6 +53,76 @@ fn cgroup_of(pid: &str) -> Option<String> {
 fn within(inner: &str, outer: &str) -> bool {
     let outer = outer.trim_end_matches('/');
     !outer.is_empty() && (inner == outer || inner.starts_with(&format!("{outer}/")))
+}
+
+/// The checks of an instance with network access. Without `pasta` no such
+/// instance can start, so none of them can be attempted.
+const NEEDS_NETWORK: [&str; 7] = [
+    "connect-loopback",
+    "connect-host-address",
+    "listen-tcp",
+    "abstract-socket-host",
+    "abstract-socket-from-host",
+    "peer-abstract-socket",
+    "peer-tcp-port",
+];
+
+/// The checks in which a unit tries the helper's listener on the host's
+/// loopback address.
+const NEEDS_HOST_LISTENER: [&str; 3] = [
+    "connect-loopback",
+    "deny-connect-loopback",
+    "build-connect-other-loopback-port",
+];
+
+/// Tries, from the host, a TCP port a unit bound. The unit's namespace is
+/// its own, so the host's network stack must answer that nothing listens
+/// there. Anything else is not a refusal: a connection means the port is
+/// open to the host, and another error means the attempt was not made.
+fn from_host_tcp(port: u16) -> (ProbeOutcome, String) {
+    let address = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    match TcpStream::connect_timeout(&address, Duration::from_millis(1500)) {
+        Ok(_) => (
+            ProbeOutcome::Allowed,
+            format!("the unit listens on TCP port {port}, and a connection from the host to that port was accepted"),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => (
+            ProbeOutcome::Refused,
+            format!(
+                "the unit listens on TCP port {port} in a network namespace of its own; a \
+                 connection from the host to that port was refused"
+            ),
+        ),
+        Err(e) => (
+            ProbeOutcome::Unknown,
+            format!(
+                "the unit listens on TCP port {port}, but the helper could not try it from \
+                 the host: {e}"
+            ),
+        ),
+    }
+}
+
+/// Tries, from the host, the abstract Unix socket a unit listens on.
+fn from_host_abstract(name: &str) -> (ProbeOutcome, String) {
+    let connected =
+        UnixAddr::from_abstract_name(name).and_then(|address| UnixStream::connect_addr(&address));
+    match connected {
+        Ok(_) => (
+            ProbeOutcome::Allowed,
+            "the helper, on the host, connected to the abstract Unix socket of a unit".to_owned(),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => (
+            ProbeOutcome::Refused,
+            "a unit listens on an abstract Unix socket in a network namespace of its own; a \
+             connection from the host was refused"
+                .to_owned(),
+        ),
+        Err(e) => (
+            ProbeOutcome::Unknown,
+            format!("the helper could not try the unit's abstract Unix socket: {e}"),
+        ),
+    }
 }
 
 /// What exists while a probe runs, so that it can all be removed.
@@ -175,6 +246,9 @@ impl Helper {
             let _ = self.systemd.stop(unit);
             let _ = self.systemd.reset_failed(unit);
         }
+        for unit in &units {
+            self.network_down(unit);
+        }
         // Wait until nothing of the probe runs, so that its files can go.
         let deadline = Instant::now() + Duration::from_secs(10);
         for unit in &units {
@@ -208,7 +282,15 @@ impl Helper {
         role: Role,
         arguments: Vec<String>,
         wait_for_ready: bool,
+        with_network: bool,
     ) -> Result<Printed, String> {
+        // Without `pasta` the probes of instances with network access run
+        // with none, so that everything else is still attempted.
+        let allow = if with_network {
+            Network::Allow
+        } else {
+            Network::Deny
+        };
         let log_name = format!("{}.log", role.name());
         let log = files::open_log(&context.dir, OsStr::new(&log_name), Self::ROOT)
             .map_err(|e| Refusal::from(e).message)?;
@@ -226,7 +308,7 @@ impl Helper {
             Option<u32>,
         ) = match role {
             Role::First => (
-                ProbeProfile::Instance(Network::Allow),
+                ProbeProfile::Instance(allow),
                 vec![&data, &run_dir],
                 vec![&ro],
                 probe::CPU_LIMIT,
@@ -234,7 +316,7 @@ impl Helper {
                 Some(probe::PIDS_LIMIT),
             ),
             Role::Second => (
-                ProbeProfile::Instance(Network::Allow),
+                ProbeProfile::Instance(allow),
                 vec![&data, &run_dir],
                 vec![&ro],
                 1.0,
@@ -282,6 +364,9 @@ impl Helper {
                 pids,
             },
         );
+        if profile == ProbeProfile::Instance(Network::Allow) {
+            self.network_up(&unit.name).map_err(|e| e.message)?;
+        }
         self.systemd
             .start(
                 &unit,
@@ -319,6 +404,8 @@ impl Helper {
 
     fn probe_run(&self, run: &Run, caller: Caller) -> Done<Vec<ProbeCheck>> {
         let policy = &self.policy;
+        let no_pasta = crate::network::pasta_missing(&policy.host.pasta);
+        let with_network = no_pasta.is_none();
         // The helper is in the host's network namespace: a unit that can
         // connect to this socket can reach the host's abstract sockets.
         let host_abstract = format!("openseat-probe-host-{}", run.name);
@@ -326,67 +413,95 @@ impl Helper {
         let _listener = UnixAddr::from_abstract_name(&host_abstract)
             .and_then(|address| UnixListener::bind_addr(&address))
             .map_err(|e| Refusal::failed(format!("cannot listen for the probe: {e}")))?;
-        let host_address = policy
+        // And a real TCP listener on the host's loopback address, which
+        // no unit may reach. It counts only if the helper itself can
+        // reach it: a listener nobody can connect to proves nothing.
+        let host_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .and_then(|listener| {
+                let address = listener.local_addr()?;
+                TcpStream::connect_timeout(&address, Duration::from_millis(1500))?;
+                Ok((listener, address.port()))
+            })
+            .map_err(|e| {
+                format!(
+                    "the helper could not open and reach a TCP listener on the host's loopback \
+                     address, so nothing was there for the unit to try: {e}. The helper's unit \
+                     must allow `AF_INET` and the loopback address"
+                )
+            });
+        let host_port = host_listener.as_ref().map(|(_, port)| *port).ok();
+        let host_addresses: Vec<String> = policy
             .host
             .addresses
             .iter()
             .map(|net| net.address)
-            .find(|a| !a.is_loopback() && a.is_ipv4());
+            .filter(|a| !a.is_loopback() && a.is_ipv4())
+            .take(8)
+            .map(|a| a.to_string())
+            .collect();
         let text = |path: PathBuf| path.to_string_lossy().into_owned();
         let secret = format!("secret={}", text(run.dir_path.join("secret")));
         let ro = format!("ro={}", text(run.dir_path.join("ro")));
         let peer_socket = format!("peer_socket={}", text(run.run_dir(Role::First).join("s")));
-        let with_address = |mut arguments: Vec<String>| {
-            if let Some(address) = host_address {
-                arguments.push(format!("host_address={address}"));
+        let with_host = |mut arguments: Vec<String>| {
+            if !host_addresses.is_empty() {
+                arguments.push(format!("host_addresses={}", host_addresses.join(",")));
+            }
+            if let Some(port) = host_port {
+                arguments.push(format!("host_port={port}"));
             }
             arguments
         };
 
         let mut checks = Vec::new();
-        let mut printed_by = Vec::new();
-        let plan: [(Role, Vec<String>, bool); 5] = [
-            (
-                Role::First,
-                with_address(vec![
-                    format!("data={}", text(run.data(Role::First))),
-                    format!("run={}", text(run.run_dir(Role::First))),
-                    secret.clone(),
-                    ro.clone(),
-                    format!("keys={}", text(policy.keys_dir.clone())),
-                    format!("abstract={peer_abstract}"),
-                    format!("abstract_host={host_abstract}"),
-                ]),
-                true,
-            ),
-            (
-                Role::Second,
-                vec![
-                    peer_socket.clone(),
-                    format!(
-                        "peer_marker={}",
-                        text(run.data(Role::First).join(probe::MARKER))
-                    ),
-                    format!("peer_abstract={peer_abstract}"),
-                ],
-                false,
-            ),
-            (
-                Role::Denied,
-                // In a network namespace of its own, the host's abstract
-                // socket must be as unreachable as the peer's.
-                with_address(vec![format!("peer_abstract={host_abstract}")]),
-                false,
-            ),
-            (Role::Memory, Vec::new(), false),
-            (
-                Role::Build,
-                with_address(vec![secret, ro, peer_socket]),
-                false,
-            ),
-        ];
-        for (role, arguments, wait_for_ready) in plan {
-            let started = self.probe_role(run, role, arguments, wait_for_ready);
+        let mut printed_by: Vec<(Role, Printed)> = Vec::new();
+        for role in Role::ALL {
+            let (arguments, wait_for_ready) = match role {
+                Role::First => (
+                    with_host(vec![
+                        format!("data={}", text(run.data(Role::First))),
+                        format!("run={}", text(run.run_dir(Role::First))),
+                        secret.clone(),
+                        ro.clone(),
+                        format!("keys={}", text(policy.keys_dir.clone())),
+                        format!("abstract={peer_abstract}"),
+                        format!("abstract_host={host_abstract}"),
+                    ]),
+                    true,
+                ),
+                Role::Second => {
+                    // The port the first unit listens on, if it could
+                    // bind one.
+                    let peer_port = printed_by
+                        .iter()
+                        .find(|(r, _)| *r == Role::First)
+                        .and_then(|(_, printed)| printed.ports.get("listen-tcp").copied());
+                    let mut arguments = with_host(vec![
+                        peer_socket.clone(),
+                        format!(
+                            "peer_marker={}",
+                            text(run.data(Role::First).join(probe::MARKER))
+                        ),
+                        format!("peer_abstract={peer_abstract}"),
+                    ]);
+                    if let Some(port) = peer_port {
+                        arguments.push(format!("peer_port={port}"));
+                    }
+                    (arguments, false)
+                }
+                Role::Denied => (
+                    // In a network namespace of its own, the host's
+                    // abstract socket must be as unreachable as the peer's.
+                    with_host(vec![format!("peer_abstract={host_abstract}")]),
+                    false,
+                ),
+                Role::Memory => (Vec::new(), false),
+                Role::Build => (
+                    with_host(vec![secret.clone(), ro.clone(), peer_socket.clone()]),
+                    true,
+                ),
+            };
+            let started = self.probe_role(run, role, arguments, wait_for_ready, with_network);
             let (printed, missing) = match started {
                 Ok(printed) => (
                     printed,
@@ -401,9 +516,64 @@ impl Helper {
             if role == Role::Memory {
                 self.memory_outcome(&run.unit(role), &mut of_role);
             }
+            // A port the unit bound and still listens on: tried from the
+            // host, now, while the unit runs.
+            for check in &mut of_role {
+                if check.outcome == ProbeOutcome::Unknown
+                    && let Some(port) = printed.ports.get(&check.name)
+                {
+                    (check.outcome, check.detail) = from_host_tcp(*port);
+                }
+            }
+            if role == Role::First {
+                // The first unit listens on an abstract socket too.
+                let (outcome, detail) = if printed.ready {
+                    from_host_abstract(&peer_abstract)
+                } else {
+                    (ProbeOutcome::Unknown, missing.clone())
+                };
+                of_role.push(ProbeCheck {
+                    name: "abstract-socket-from-host".to_owned(),
+                    protection: Protection::NetworkPolicy,
+                    scope: ProbeScope::Instances,
+                    outcome,
+                    detail,
+                });
+            }
+            if role == Role::Second
+                && let Some(check) = of_role.iter_mut().find(|c| c.name == "peer-tcp-port")
+                && check.outcome == ProbeOutcome::Unknown
+                && printed_by.iter().any(|(r, p)| {
+                    *r == Role::First
+                        && p.checks
+                            .get("listen-tcp")
+                            .is_some_and(|(outcome, _)| *outcome == ProbeOutcome::Refused)
+                })
+            {
+                // Binding itself was refused to the first unit: there is
+                // no port of a peer to reach.
+                check.outcome = ProbeOutcome::Refused;
+                check.detail =
+                    "a unit cannot bind a TCP port at all, so a peer has none to reach".to_owned();
+            }
             checks.extend(of_role);
             printed_by.push((role, printed));
         }
+        // What was not attempted is said to be so, with the reason.
+        for check in &mut checks {
+            if let Some(why) = &no_pasta
+                && NEEDS_NETWORK.contains(&check.name.as_str())
+            {
+                check.outcome = ProbeOutcome::Unknown;
+                check.detail = format!("not attempted: {why}");
+            } else if let Err(why) = &host_listener
+                && NEEDS_HOST_LISTENER.contains(&check.name.as_str())
+            {
+                check.outcome = ProbeOutcome::Unknown;
+                check.detail = why.clone();
+            }
+        }
+        drop(host_listener);
 
         let uid_of = |role: Role| {
             printed_by

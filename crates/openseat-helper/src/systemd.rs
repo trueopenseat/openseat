@@ -65,6 +65,9 @@ pub trait Systemd: Send + Sync {
     /// The control group of a unit, or `None` when systemd does not know
     /// the unit.
     fn control_group(&self, unit: &str) -> Result<Option<String>>;
+    /// The network units systemd knows (see `unit::network`): the name and
+    /// the description of each.
+    fn networks(&self) -> Result<Vec<(String, String)>>;
 }
 
 fn running(state: UnitState) -> bool {
@@ -306,6 +309,37 @@ impl Bus {
     }
 }
 
+impl Bus {
+    /// Waits until a `Type=forking` unit is active: its program went to
+    /// the background, which is how it says that it is ready. A unit that
+    /// failed or is gone did not become ready.
+    fn wait_until_ready(&self, unit: &str) -> Result<()> {
+        let deadline = Instant::now() + START_WAIT + Duration::from_secs(5);
+        loop {
+            let state = self.status(unit)?.map(|record| record.info.state);
+            match state {
+                Some(UnitState::Active) => return Ok(()),
+                Some(UnitState::Activating) => {}
+                Some(UnitState::Failed | UnitState::Exited) | None => {
+                    let _ = self.stop(unit);
+                    let _ = self.reset_failed(unit);
+                    return Err(SystemdError::Failed(format!(
+                        "`{unit}` did not start; `journalctl -u {unit}` says why"
+                    )));
+                }
+            }
+            if Instant::now() >= deadline {
+                let _ = self.stop(unit);
+                return Err(SystemdError::Failed(format!(
+                    "`{unit}` was still starting after {:?}",
+                    START_WAIT + Duration::from_secs(5)
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 struct Props(HashMap<String, OwnedValue>);
 
 impl Props {
@@ -364,8 +398,11 @@ impl Systemd for Bus {
             "StartTransientUnit",
             &(unit.name.as_str(), "fail", properties, aux),
         )?;
-        if unit.get("Type") == Some(&crate::unit::Value::Str("exec".to_owned())) {
+        let kind = |name: &str| unit.get("Type") == Some(&crate::unit::Value::Str(name.to_owned()));
+        if kind("exec") {
             self.wait_until_executed(&unit.name)?;
+        } else if kind("forking") {
+            self.wait_until_ready(&unit.name)?;
         }
         Ok(())
     }
@@ -414,6 +451,17 @@ impl Systemd for Bus {
             &service.text("ControlGroup"),
             &service.text("Slice"),
         )))
+    }
+
+    fn networks(&self) -> Result<Vec<(String, String)>> {
+        let states: Vec<&str> = Vec::new();
+        let patterns = vec!["openseat-n-*.service"];
+        let reply = self.call("ListUnitsByPatterns", &(states, patterns))?;
+        let rows: Vec<Listed> = reply
+            .body()
+            .deserialize()
+            .map_err(|e| SystemdError::Failed(format!("systemd's answer cannot be read: {e}")))?;
+        Ok(rows.into_iter().map(|row| (row.0, row.1)).collect())
     }
 
     fn list(&self) -> Result<Vec<UnitRecord>> {
@@ -471,6 +519,7 @@ pub mod fake {
         calls: Vec<Call>,
         ignore_sigterm: bool,
         fail_start: Option<String>,
+        fail_start_of: Option<(String, String)>,
     }
 
     #[derive(Default)]
@@ -522,6 +571,11 @@ pub mod fake {
         pub fn fail_next_start(&self, message: &str) {
             self.state().fail_start = Some(message.to_owned());
         }
+
+        /// The next start of the unit `unit` fails with this message.
+        pub fn fail_start_of(&self, unit: &str, message: &str) {
+            self.state().fail_start_of = Some((unit.to_owned(), message.to_owned()));
+        }
     }
 
     impl Systemd for FakeSystemd {
@@ -531,6 +585,14 @@ pub mod fake {
             let mut state = self.state();
             state.calls.push(Call::Start(unit.name.clone()));
             if let Some(message) = state.fail_start.take() {
+                return Err(SystemdError::Failed(message));
+            }
+            if state
+                .fail_start_of
+                .as_ref()
+                .is_some_and(|(name, _)| *name == unit.name)
+                && let Some((_, message)) = state.fail_start_of.take()
+            {
                 return Err(SystemdError::Failed(message));
             }
             if state.units.contains_key(&unit.name) {
@@ -616,7 +678,14 @@ pub mod fake {
         }
 
         fn list(&self) -> Result<Vec<UnitRecord>> {
-            Ok(self.state().units.values().cloned().collect())
+            // As the real one: instances and builds, never network units.
+            Ok(self
+                .state()
+                .units
+                .values()
+                .filter(|record| !record.info.unit.starts_with("openseat-n-"))
+                .cloned()
+                .collect())
         }
 
         fn control_group(&self, unit: &str) -> Result<Option<String>> {
@@ -625,6 +694,28 @@ pub mod fake {
                 .units
                 .contains_key(unit)
                 .then(|| format!("/system.slice/{unit}")))
+        }
+
+        fn networks(&self) -> Result<Vec<(String, String)>> {
+            let state = self.state();
+            Ok(state
+                .units
+                .keys()
+                .filter(|name| name.starts_with("openseat-n-"))
+                .map(|name| {
+                    let description = state
+                        .started
+                        .iter()
+                        .rev()
+                        .find(|started| started.unit.name == *name)
+                        .and_then(|started| match started.unit.get("Description") {
+                            Some(Value::Str(text)) => Some(text.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    (name.clone(), description)
+                })
+                .collect())
         }
     }
 }

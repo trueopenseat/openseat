@@ -16,6 +16,14 @@ pub const DEFAULT_RUN_DIR: &str = "/run/openseat";
 /// character, to keep socket paths short.
 pub const SOCKET_NAME: &str = "s";
 
+/// The name of a build proxy's socket inside the build's runtime directory.
+pub const BUILD_PROXY_SOCKET_NAME: &str = "p";
+
+/// The port a build's programs find their proxy on, on the loopback
+/// address of the build unit's own, otherwise empty, network namespace
+/// (systemd backend). Nothing outside the unit can reach it.
+pub const BUILD_RELAY_PORT: u16 = 3128;
+
 /// The directories of one Hub.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
@@ -100,6 +108,20 @@ impl Layout {
 
     pub fn instance_socket(&self, instance: &InstanceId) -> PathBuf {
         self.instance_run_dir(instance).join(SOCKET_NAME)
+    }
+
+    /// The runtime directory of a build on the systemd backend. It holds
+    /// the Unix socket of the build's proxy and is all a build unit sees
+    /// of the Hub.
+    pub fn build_run_dir(&self, build: BuildId) -> PathBuf {
+        self.run_dir.join("b").join(build.to_string())
+    }
+
+    /// The Unix socket of a build's proxy on the systemd backend. A build
+    /// unit has no network at all; a relay inside it carries its proxy
+    /// connections to this socket.
+    pub fn build_proxy_socket(&self, build: BuildId) -> PathBuf {
+        self.build_run_dir(build).join(BUILD_PROXY_SOCKET_NAME)
     }
 }
 

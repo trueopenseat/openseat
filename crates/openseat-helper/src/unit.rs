@@ -3,12 +3,10 @@
 //!
 //! Each group of properties was run against systemd 255 of Ubuntu 24.04
 //! (experiments E1 to E7, E11; `docs/research/experiments-systemd.md` in
-//! the specification repository). That systemd ran in private PID and
-//! mount namespaces of a virtual machine whose control groups have no
-//! memory, pids or cpu controller. So the limits below were accepted by
-//! systemd and were NOT seen to be enforced (E5), and nothing here has
-//! run on a normally booted host. `request::Helper::probe` measures on
-//! each host what really holds.
+//! the specification repository), in private PID and mount namespaces of
+//! a virtual machine and, by the host tests in CI, on a normally booted
+//! Ubuntu 24.04. `request::Helper::probe` measures on each host what
+//! really holds there.
 //!
 //! *   Identity: a numeric user and group chosen by the helper, with an
 //!     account written by `users` (E6). Verified.
@@ -23,12 +21,16 @@
 //! *   Socket: the instance's runtime directory is the only writable path
 //!     outside its data and temporary directories; a default access list
 //!     there plus `UMask=0007` lets the Hub open the socket (E3). Verified.
-//! *   Network: a private network namespace for `network = deny`
-//!     (verified); else address rules that deny loopback, link-local and
-//!     the host's own addresses (verified). With `network = allow` a unit
-//!     can still listen on a TCP port and reach abstract Unix sockets:
-//!     NOT solved, see `instance_network` (E4).
-//! *   Limits: cgroup CPU, memory and process limits (E5). NOT verified.
+//! *   Network: every unit has a network namespace of its own. For
+//!     `network = deny` and for builds it is empty. For `network = allow`
+//!     it is a named namespace that `pasta` (package `passt`) connects to
+//!     the outside, outbound only; see `network` and `instance_network`.
+//!     A port a unit binds and an abstract Unix socket it opens exist in
+//!     its own namespace only. A build reaches its proxy through a relay
+//!     to a Unix socket; see `build`.
+//! *   Limits: cgroup CPU, memory and process limits (E5). Enforced only
+//!     where the host's control groups have the controllers; seen
+//!     enforced on a normally booted Ubuntu 24.04 by the host tests.
 //! *   System calls: the `@system-service` allow-list (E7). Verified with
 //!     FastAPI, numpy, pandas and Shiny for Python.
 //! *   Output: appended to a log file the helper opened; the Hub can
@@ -134,11 +136,10 @@ pub enum Value {
     Binds(Vec<Bind>),
     /// `a(ss)`: path and mount options.
     TmpFs(Vec<(String, String)>),
+    /// `a(ss)`: a device path and the access allowed to it.
+    Devices(Vec<(String, String)>),
     /// `a(iayu)`.
     Nets(Vec<Net>),
-    /// `a(iiqq)`: address family, protocol, number of ports, first port.
-    /// All zero means any.
-    BindRules(Vec<(i32, i32, u16, u16)>),
     /// `h`.
     Fd(Handle),
 }
@@ -193,6 +194,256 @@ pub struct Host {
     /// what an operator sets on the helper's service at a site whose
     /// network inspects TLS. See `build_variables`.
     pub build_env: Vec<(String, String)>,
+    /// The directory the network namespaces of instances are bound in. It
+    /// is root's, outside everything the Hub's user can write to: a unit
+    /// joins whatever namespace is at the path it is given.
+    pub netns_dir: PathBuf,
+    /// The `pasta` program: `PASTA`, except in tests.
+    pub pasta: PathBuf,
+}
+
+/// The program that connects an instance's network namespace to the
+/// outside: `pasta`, of the Ubuntu package `passt`.
+pub const PASTA: &str = "/usr/bin/pasta";
+
+/// The package an operator installs to get `PASTA`.
+pub const PASTA_PACKAGE: &str = "passt";
+
+/// The address instances send their DNS queries to. `pasta` forwards them
+/// to the host's own resolver, wherever that listens; the resolver's
+/// address itself may be a loopback address (`127.0.0.53` on Ubuntu),
+/// which means something else inside an instance's namespace.
+pub const DNS_FORWARD: std::net::Ipv4Addr = std::net::Ipv4Addr::new(169, 254, 1, 1);
+
+/// The name of the resolver configuration inside `Host::netns_dir`.
+pub const RESOLV_CONF_NAME: &str = "resolv.conf";
+
+impl Host {
+    /// The file instances with network access see as `/etc/resolv.conf`.
+    pub fn resolv_conf(&self) -> PathBuf {
+        self.netns_dir.join(RESOLV_CONF_NAME)
+    }
+}
+
+/// The resolver configuration of instances with network access: the
+/// forwarding address, and the host's own search list and options.
+pub fn resolv_conf_text(host_resolv_conf: &str) -> String {
+    let mut text = format!(
+        "# Written by openseat-helper. Queries go to the host's resolver through pasta.\n\
+         nameserver {DNS_FORWARD}\n"
+    );
+    for line in host_resolv_conf.lines() {
+        let line = line.trim();
+        let keyword = line.split_whitespace().next().unwrap_or("");
+        if matches!(keyword, "search" | "domain" | "options") && line.len() <= 512 {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// The part of a unit's name that names its network: `i-<instance>` for
+/// `openseat-i-<instance>.service`. Only names of small letters, digits
+/// and `-` have one, so the result is always a single plain path part.
+fn network_stem(main_unit: &str) -> Option<&str> {
+    let stem = main_unit
+        .strip_prefix("openseat-")?
+        .strip_suffix(".service")?;
+    let plain = !stem.is_empty()
+        && stem.len() <= 100
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    (plain && !stem.starts_with("n-")).then_some(stem)
+}
+
+/// The unit that holds the network of `main_unit`:
+/// `openseat-n-i-<instance>.service` for an instance.
+pub fn network_unit(main_unit: &str) -> Option<String> {
+    network_stem(main_unit).map(|stem| format!("openseat-n-{stem}.service"))
+}
+
+/// The unit a network unit belongs to: the reverse of `network_unit`.
+pub fn main_unit_of(network_unit: &str) -> Option<String> {
+    let stem = network_unit
+        .strip_prefix("openseat-n-")?
+        .strip_suffix(".service")?;
+    let main = format!("openseat-{stem}.service");
+    network_stem(&main).is_some().then_some(main)
+}
+
+/// Where the network namespace of `main_unit` is bound.
+pub fn namespace_path(host: &Host, main_unit: &str) -> Option<PathBuf> {
+    network_stem(main_unit).map(|stem| host.netns_dir.join(stem))
+}
+
+/// How the description of a network unit starts. The rest is the path of
+/// its namespace, by which a helper knows the units it started itself.
+pub const NETWORK_DESCRIPTION: &str = "True Open Seat network namespace ";
+
+/// The memory limit of a network unit. `pasta` uses about 30 MiB.
+const NETWORK_MEMORY: u64 = 128 * 1024 * 1024;
+
+/// The addresses no instance may connect to: link-local ones (which
+/// include the metadata service of a cloud) and every address of the
+/// host. The host's first address needs no rule: inside the namespace it
+/// is the namespace's own. Its other addresses do; `pasta` would connect
+/// to them from the host.
+fn denied_addresses(host: &Host) -> Vec<Net> {
+    let mut denied = vec![LINK_LOCAL_V4, LINK_LOCAL_V6];
+    for net in &host.addresses {
+        if !net.address.is_loopback() && !denied.contains(net) {
+            denied.push(*net);
+        }
+    }
+    denied
+}
+
+/// The unit that makes and holds the network of an instance with
+/// `network = allow` (or of a probe that stands for one): a network
+/// namespace of its own, bound at a path, and `pasta` connecting it to the
+/// outside.
+///
+/// *   The namespace is made by `unshare --net=<path>` and removed by
+///     `umount` when the unit stops, however it stops. These two run with
+///     root's rights and none of the sandbox below, in the host's mount
+///     namespace, because systemd must find the path there.
+/// *   `pasta` forwards NO port in either direction (`-t none -u none -T
+///     none -U none`): nothing outside the namespace can connect to a
+///     port bound inside it, and the namespace cannot reach the host's
+///     loopback address. `--no-map-gw`: the gateway's address is the real
+///     gateway, not the host. IPv4 only: IPv6 rules were never verified.
+/// *   `pasta` must stay root to enter the namespace (`--runas 0:0`; as
+///     `nobody` it cannot open it). It keeps two capabilities, moves
+///     itself into an empty mount namespace and installs its own
+///     system-call filter. The properties below bound it further. No
+///     property that gives the unit a mount namespace can be used:
+///     `pasta` then fails to enter the network namespace (tried:
+///     `ProtectSystem`, `PrivateTmp`, `PrivateDevices`, `ProtectHome`,
+///     `ProtectKernelTunables` and others).
+/// *   The address rules apply to `pasta`'s own sockets, which are the
+///     instance's way out.
+///
+/// Returns `None` for a unit name that cannot have a network unit.
+pub fn network(host: &Host, main_unit: &str) -> Option<Unit> {
+    let name = network_unit(main_unit)?;
+    let path = path_text(&namespace_path(host, main_unit)?);
+    let root = |program: &str, args: &[&str], ignore: bool| {
+        let mut argv = vec![program.to_owned()];
+        argv.extend(args.iter().map(|a| (*a).to_owned()));
+        let mut flags = vec!["privileged".to_owned(), "no-env-expand".to_owned()];
+        if ignore {
+            flags.push("ignore-failure".to_owned());
+        }
+        Exec {
+            path: program.to_owned(),
+            argv,
+            flags,
+        }
+    };
+    let net = format!("--net={path}");
+    let program = path_text(&host.pasta);
+    let pasta: Vec<String> = [
+        &program,
+        "--config-net",
+        "--netns",
+        &path,
+        "--runas",
+        "0:0",
+        "--ipv4-only",
+        "-t",
+        "none",
+        "-u",
+        "none",
+        "-T",
+        "none",
+        "-U",
+        "none",
+        "--no-map-gw",
+        "--dns-forward",
+        &DNS_FORWARD.to_string(),
+        "--quiet",
+    ]
+    .iter()
+    .map(|a| (*a).to_string())
+    .collect();
+    use Value::{Bool, U64};
+    // CAP_NET_ADMIN (12) to set up the interface, CAP_SYS_ADMIN (21) to
+    // enter the namespace.
+    let capabilities = (1u64 << 12) | (1u64 << 21);
+    let properties = vec![
+        prop("Description", s(format!("{NETWORK_DESCRIPTION}{path}"))),
+        // pasta goes to the background once the namespace is connected,
+        // so "started" means "ready".
+        prop("Type", s("forking")),
+        prop(
+            "ExecStartPreEx",
+            Value::Exec(vec![
+                // What an earlier unit of this name may have left.
+                root("/usr/bin/umount", &[&path], true),
+                root("/usr/bin/touch", &[&path], false),
+                root("/usr/bin/unshare", &[&net, "/usr/bin/true"], false),
+            ]),
+        ),
+        prop(
+            "ExecStartEx",
+            Value::Exec(vec![Exec {
+                path: program.clone(),
+                argv: pasta,
+                flags: vec!["no-env-expand".to_owned()],
+            }]),
+        ),
+        prop(
+            "ExecStopPostEx",
+            Value::Exec(vec![
+                root("/usr/bin/umount", &[&path], true),
+                root("/usr/bin/rm", &["-f", &path], true),
+            ]),
+        ),
+        prop("StandardInputFileDescriptor", Value::Fd(Handle::Null)),
+        prop("NoNewPrivileges", Bool(true)),
+        prop("CapabilityBoundingSet", U64(capabilities)),
+        prop("AmbientCapabilities", U64(0)),
+        prop("UMask", Value::U32(0o077)),
+        prop("DevicePolicy", s("closed")),
+        prop(
+            "DeviceAllow",
+            Value::Devices(vec![("/dev/net/tun".to_owned(), "rw".to_owned())]),
+        ),
+        prop("ProtectClock", Bool(true)),
+        prop("ProtectHostname", Bool(true)),
+        prop("RestrictRealtime", Bool(true)),
+        prop("RestrictSUIDSGID", Bool(true)),
+        prop("LockPersonality", Bool(true)),
+        prop("MemoryDenyWriteExecute", Bool(true)),
+        prop(
+            "SystemCallFilter",
+            Value::Filter {
+                allow: true,
+                names: vec![
+                    "@system-service".to_owned(),
+                    "@mount".to_owned(),
+                    "setns".to_owned(),
+                ],
+            },
+        ),
+        prop(
+            "SystemCallArchitectures",
+            Value::List(vec!["native".into()]),
+        ),
+        prop("SystemCallErrorNumber", Value::I32(1)),
+        families(&["AF_UNIX", "AF_INET", "AF_INET6", "AF_NETLINK"]),
+        prop("IPAddressDeny", Value::Nets(denied_addresses(host))),
+        prop("MemoryMax", U64(NETWORK_MEMORY)),
+        prop("MemorySwapMax", U64(0)),
+        prop("TasksMax", U64(16)),
+        prop("KillMode", s("control-group")),
+        prop("SendSIGKILL", Bool(true)),
+        prop("TimeoutStartUSec", U64(20_000_000)),
+        prop("TimeoutStopUSec", U64(5_000_000)),
+    ];
+    Some(Unit { name, properties })
 }
 
 /// The variables a build takes from the helper's environment. The same
@@ -267,9 +518,18 @@ pub fn interpreter_root(interpreter: &Path) -> Option<PathBuf> {
     (root.components().count() > 2).then(|| root.to_path_buf())
 }
 
-fn read_only_binds(extra: &[&Path]) -> Vec<Bind> {
+/// `resolv_conf`: a file to show as `/etc/resolv.conf` in place of the
+/// host's.
+fn read_only_binds(extra: &[&Path], resolv_conf: Option<&Path>) -> Vec<Bind> {
     let mut binds = vec![Bind::same(Path::new("/usr"))];
-    binds.extend(SYSTEM_PATHS.iter().map(|p| Bind::optional(p)));
+    binds.extend(SYSTEM_PATHS.iter().map(|p| match resolv_conf {
+        Some(file) if *p == "/etc/resolv.conf" => Bind {
+            source: path_text(file),
+            destination: (*p).to_owned(),
+            optional: false,
+        },
+        _ => Bind::optional(p),
+    }));
     for path in extra {
         if !path.starts_with("/usr") && !binds.iter().any(|b| Path::new(&b.source) == *path) {
             binds.push(Bind::same(path));
@@ -279,7 +539,6 @@ fn read_only_binds(extra: &[&Path]) -> Vec<Bind> {
 }
 
 const LOOPBACK_V4: Net = Net::new(IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 0)), 8);
-const LOOPBACK_V6: Net = Net::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 128);
 const LINK_LOCAL_V4: Net = Net::new(IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 0, 0)), 16);
 const LINK_LOCAL_V6: Net = Net::new(
     IpAddr::V6(std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)),
@@ -386,11 +645,11 @@ fn sandbox(
         ),
         // EPERM, so that a refused call is an error and not a kill.
         prop("SystemCallErrorNumber", Value::I32(1)),
-        // Meant to stop a unit from binding a port. Found by experiment
-        // (E4): Ubuntu 24.04 builds systemd without the BPF framework, so
-        // this is accepted and has NO effect there. It stays for hosts
-        // where it works; the probe measures what really holds.
-        prop("SocketBindDeny", Value::BindRules(vec![(0, 0, 0, 0)])),
+        // No `SocketBindDeny`: it has no effect on Ubuntu 24.04, whose
+        // systemd is built without the BPF framework (E4), and nothing
+        // rests on it any more. Every unit has a network namespace of its
+        // own, so a port it binds can be reached from inside that
+        // namespace only.
         // Output goes to a file, never to a pipe someone must keep open.
         prop("StandardOutputFileDescriptor", Value::Fd(Handle::Log)),
         prop("StandardErrorFileDescriptor", Value::Fd(Handle::Log)),
@@ -456,6 +715,9 @@ pub fn instance(host: &Host, p: &InstanceParams<'_>) -> Unit {
     extra.extend([p.bundle, p.environment]);
     let writable = vec![Bind::same(p.data), Bind::same(p.run_dir)];
 
+    let name = instance_unit(p.instance_id);
+    let resolv_conf = (p.network == Network::Allow).then(|| host.resolv_conf());
+
     let mut argv = vec![
         path_text(&host.launcher),
         "launch".to_owned(),
@@ -489,7 +751,7 @@ pub fn instance(host: &Host, p: &InstanceParams<'_>) -> Unit {
     ];
     properties.extend(sandbox(
         p.user,
-        read_only_binds(&extra),
+        read_only_binds(&extra, resolv_conf.as_deref()),
         writable,
         tmp_size(p.limits.memory.as_bytes()),
     ));
@@ -498,59 +760,68 @@ pub fn instance(host: &Host, p: &InstanceParams<'_>) -> Unit {
         p.limits.memory.as_bytes(),
         Some(p.limits.pids),
     ));
-    properties.extend(instance_network(host, p.network));
-    Unit {
-        name: instance_unit(p.instance_id),
-        properties,
-    }
+    properties.extend(instance_network(host, p.network, &name));
+    Unit { name, properties }
 }
 
-/// The network properties of an instance.
+/// The network properties of an instance. `unit` is the instance's own
+/// unit name.
 ///
-/// KNOWN GAPS with `network = allow`, measured in experiment E4 on Ubuntu
-/// 24.04: the unit shares the host's network namespace, so it can listen
-/// on a TCP port (`SocketBindDeny` has no effect there) and can reach the
-/// abstract Unix sockets of the host and of other such units. The probe
-/// reports both, and the Hub then does not count `network_policy` and
-/// `peer_isolation` as present.
-fn instance_network(host: &Host, network: Network) -> Vec<Property> {
+/// Either way the unit has a network namespace of its own. So a TCP port
+/// it binds can be reached from inside that namespace only, and it shares
+/// abstract Unix sockets with no other unit and not with the host
+/// (experiment E4 found both open while `allow` meant the host's
+/// namespace).
+///
+/// *   `deny`: an empty namespace, and no address family but Unix sockets.
+/// *   `allow`: the namespace the unit's network unit made (see
+///     `network`), which `pasta` connects to the outside, outbound only.
+///     The instance stops when its network unit does. On top of that the
+///     address rules deny link-local addresses and the host's own; the
+///     loopback address is the namespace's own and is allowed.
+fn instance_network(host: &Host, network: Network, unit: &str) -> Vec<Property> {
     match network {
-        // A network namespace of its own: no route anywhere, and no
-        // other unit's abstract sockets.
         Network::Deny => vec![
             prop("PrivateNetwork", Value::Bool(true)),
             families(&["AF_UNIX"]),
         ],
         Network::Allow => {
-            let mut denied = vec![LOOPBACK_V4, LOOPBACK_V6, LINK_LOCAL_V4, LINK_LOCAL_V6];
-            for net in &host.addresses {
-                if !denied.contains(net) {
-                    denied.push(*net);
-                }
-            }
+            // Callers start units of the helper's own naming only; a name
+            // without a network unit gets an empty namespace, never the
+            // host's.
+            let (Some(path), Some(network_unit)) =
+                (namespace_path(host, unit), network_unit(unit))
+            else {
+                return vec![
+                    prop("PrivateNetwork", Value::Bool(true)),
+                    families(&["AF_UNIX"]),
+                ];
+            };
             vec![
-                prop("PrivateNetwork", Value::Bool(false)),
+                prop("NetworkNamespacePath", s(path_text(&path))),
+                prop("BindsTo", Value::List(vec![network_unit.clone()])),
+                prop("After", Value::List(vec![network_unit])),
                 families(&["AF_UNIX", "AF_INET", "AF_INET6"]),
-                prop("IPAddressDeny", Value::Nets(denied)),
+                prop(
+                    "IPAddressAllow",
+                    Value::Nets(vec![Net::host(IpAddr::V4(DNS_FORWARD))]),
+                ),
+                prop("IPAddressDeny", Value::Nets(denied_addresses(host))),
             ]
         }
     }
 }
 
-/// The network properties of a build: its proxy on the loopback address
-/// and nothing else.
-///
-/// KNOWN GAP: systemd's address rules have no port, so a build can connect
-/// to every loopback port of the host, not only to its proxy (E4).
+/// The network properties of a build: an empty network namespace of its
+/// own. The only way out is the Unix socket of the build's proxy, which
+/// the relay inside the unit connects to (see `build`). The address rules
+/// say the same once more: nothing but the namespace's own loopback.
 fn build_network() -> Vec<Property> {
     vec![
-        prop("PrivateNetwork", Value::Bool(false)),
+        prop("PrivateNetwork", Value::Bool(true)),
         families(&["AF_UNIX", "AF_INET", "AF_INET6"]),
         prop("IPAddressDeny", Value::Nets(vec![ANY_V4, ANY_V6])),
-        prop(
-            "IPAddressAllow",
-            Value::Nets(vec![Net::host(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))]),
-        ),
+        prop("IPAddressAllow", Value::Nets(vec![LOOPBACK_V4])),
     ]
 }
 
@@ -566,7 +837,12 @@ pub struct BuildParams<'a> {
     pub environment: &'a Path,
     pub interpreter: &'a Path,
     pub procedure: Procedure,
+    /// The port the relay listens on inside the unit, on its loopback
+    /// address; `HTTPS_PROXY` points there.
     pub proxy_port: u16,
+    /// The Unix socket of the build's proxy, in a directory of its own
+    /// that the unit sees read-only.
+    pub proxy_socket: &'a Path,
     pub cpu: f64,
     pub memory_bytes: u64,
     pub timeout: Duration,
@@ -742,18 +1018,49 @@ fn build_environment(p: &BuildParams<'_>) -> Vec<String> {
     env
 }
 
+/// Wraps a build command in the helper's relay: `openseat-helper relay
+/// PORT SOCKET -- COMMAND`. The relay listens on the loopback port inside
+/// the unit's own network namespace and carries each connection to the
+/// proxy's Unix socket, because uv and R cannot use a proxy on a Unix
+/// socket themselves.
+fn with_relay(host: &Host, p: &BuildParams<'_>, command: Exec) -> Exec {
+    let launcher = path_text(&host.launcher);
+    let mut argv = vec![
+        launcher.clone(),
+        "relay".to_owned(),
+        p.proxy_port.to_string(),
+        path_text(p.proxy_socket),
+        "--".to_owned(),
+    ];
+    argv.extend(command.argv);
+    Exec {
+        path: launcher,
+        argv,
+        flags: command.flags,
+    }
+}
+
 /// The unit of an environment build. Fails only when the configuration
 /// lacks what the procedure needs.
 ///
-/// KNOWN GAP: the build must reach its proxy on the host's loopback
-/// address, and systemd's address rules have no port. So this unit can
-/// connect to every loopback port of the host, not only to its proxy.
-/// Experiment E4 must find a way to narrow it (for example a network
-/// namespace with one forwarded port) before this is a boundary.
+/// A build has no network: its namespace is empty. Every command runs
+/// under the helper's relay, which is its only way out and ends at the
+/// build's proxy, so the proxy's list of allowed hosts is the whole
+/// policy. (Before, a build shared the host's namespace and could connect
+/// to every loopback port of the host: experiment E4.)
 pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
-    let commands = build_commands(p)?;
+    let commands: Vec<Exec> = build_commands(p)?
+        .into_iter()
+        .map(|command| with_relay(host, p, command))
+        .collect();
     let root = interpreter_root(p.interpreter);
-    let mut extra: Vec<&Path> = vec![p.uv];
+    let mut extra: Vec<&Path> = vec![&host.launcher, p.uv];
+    // The directory of the proxy's socket, and nothing else of the
+    // runtime directory.
+    let proxy_dir = p.proxy_socket.parent().map(Path::to_path_buf);
+    if let Some(dir) = &proxy_dir {
+        extra.push(dir);
+    }
     if let Some(root) = &root {
         extra.push(root);
     }
@@ -803,7 +1110,7 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
     ];
     properties.extend(sandbox(
         p.user,
-        read_only_binds(&extra),
+        read_only_binds(&extra, None),
         writable,
         tmp_size(p.memory_bytes),
     ));
@@ -869,15 +1176,17 @@ pub fn probe(host: &Host, p: &ProbeParams<'_>) -> Unit {
         // A probe that hangs is ended.
         prop("RuntimeMaxUSec", Value::U64(60_000_000)),
     ];
+    let resolv_conf =
+        (p.profile == ProbeProfile::Instance(Network::Allow)).then(|| host.resolv_conf());
     properties.extend(sandbox(
         p.user,
-        read_only_binds(&extra),
+        read_only_binds(&extra, resolv_conf.as_deref()),
         p.writable.iter().map(|path| Bind::same(path)).collect(),
         tmp_size(p.memory_bytes),
     ));
     properties.extend(limits(p.cpu, p.memory_bytes, p.pids));
     properties.extend(match p.profile {
-        ProbeProfile::Instance(network) => instance_network(host, network),
+        ProbeProfile::Instance(network) => instance_network(host, network, &p.name),
         ProbeProfile::Build => build_network(),
     });
     Unit {
@@ -927,7 +1236,7 @@ pub fn render<'a>(
                     .map(|b| (b.source.clone(), b.destination.clone(), b.optional, MS_REC))
                     .collect::<Vec<_>>(),
             ),
-            Value::TmpFs(mounts) => V::from(mounts.clone()),
+            Value::TmpFs(pairs) | Value::Devices(pairs) => V::from(pairs.clone()),
             Value::Nets(nets) => V::from(
                 nets.iter()
                     .map(|n| match n.address {
@@ -937,7 +1246,6 @@ pub fn render<'a>(
                     })
                     .collect::<Vec<_>>(),
             ),
-            Value::BindRules(rules) => V::from(rules.clone()),
             Value::Fd(handle) => {
                 let fd = match handle {
                     Handle::Environment => handles
@@ -963,8 +1271,13 @@ mod tests {
     fn host() -> Host {
         Host {
             launcher: "/usr/lib/openseat/openseat-helper".into(),
-            addresses: vec![Net::host("192.0.2.10".parse().unwrap())],
+            addresses: vec![
+                Net::host("127.0.0.1".parse().unwrap()),
+                Net::host("192.0.2.10".parse().unwrap()),
+            ],
             build_env: Vec::new(),
+            netns_dir: "/run/openseat-netns".into(),
+            pasta: PASTA.into(),
         }
     }
 
@@ -1060,7 +1373,6 @@ mod tests {
                 "SystemCallFilter",
                 "SystemCallArchitectures",
                 "SystemCallErrorNumber",
-                "SocketBindDeny",
                 "StandardOutputFileDescriptor",
                 "StandardErrorFileDescriptor",
                 "KillMode",
@@ -1195,11 +1507,22 @@ mod tests {
         );
     }
 
+    fn nets(unit: &Unit, name: &str) -> Vec<String> {
+        match unit.get(name) {
+            Some(Value::Nets(nets)) => nets
+                .iter()
+                .map(|n| format!("{}/{}", n.address, n.prefix))
+                .collect(),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+
     #[test]
-    fn network_deny_is_a_private_namespace_and_allow_denies_the_hosts_addresses() {
+    fn every_instance_has_a_network_namespace_of_its_own() {
         let fixture = Fixture::new();
         let deny = fixture.unit(Network::Deny, "/usr/bin/python3.12");
         assert_eq!(deny.get("PrivateNetwork"), Some(&Value::Bool(true)));
+        assert_eq!(deny.get("NetworkNamespacePath"), None);
         assert_eq!(deny.get("IPAddressDeny"), None);
         assert_eq!(
             deny.get("RestrictAddressFamilies"),
@@ -1208,33 +1531,189 @@ mod tests {
                 names: vec!["AF_UNIX".into()]
             })
         );
-
-        let allow = fixture.unit(Network::Allow, "/usr/bin/python3.12");
-        assert_eq!(allow.get("PrivateNetwork"), Some(&Value::Bool(false)));
-        let Some(Value::Nets(denied)) = allow.get("IPAddressDeny") else {
+        // The host's resolver file; it is of no use without a network.
+        let Some(Value::Binds(binds)) = deny.get("BindReadOnlyPaths") else {
             panic!()
         };
-        let text: Vec<String> = denied
+        assert!(
+            binds
+                .iter()
+                .any(|b| b.source == "/etc/resolv.conf" && b.optional)
+        );
+
+        let allow = fixture.unit(Network::Allow, "/usr/bin/python3.12");
+        // Never the host's namespace: the one its network unit made, and
+        // the instance ends when that unit does.
+        assert_eq!(allow.get("PrivateNetwork"), None);
+        assert_eq!(
+            allow.get("NetworkNamespacePath"),
+            Some(&Value::Str("/run/openseat-netns/i-abcdefghijkl".into()))
+        );
+        let network = vec!["openseat-n-i-abcdefghijkl.service".to_owned()];
+        assert_eq!(allow.get("BindsTo"), Some(&Value::List(network.clone())));
+        assert_eq!(allow.get("After"), Some(&Value::List(network)));
+        // Link-local addresses and the host's own are denied; loopback is
+        // the namespace's own and is not.
+        assert_eq!(
+            nets(&allow, "IPAddressDeny"),
+            ["169.254.0.0/16", "fe80::/10", "192.0.2.10/32"]
+        );
+        // The one link-local address that must work: DNS, through pasta.
+        assert_eq!(nets(&allow, "IPAddressAllow"), ["169.254.1.1/32"]);
+        let Some(Value::Binds(binds)) = allow.get("BindReadOnlyPaths") else {
+            panic!()
+        };
+        let resolv: Vec<&Bind> = binds
             .iter()
-            .map(|n| format!("{}/{}", n.address, n.prefix))
+            .filter(|b| b.destination == "/etc/resolv.conf")
+            .collect();
+        assert_eq!(resolv.len(), 1);
+        assert_eq!(resolv[0].source, "/run/openseat-netns/resolv.conf");
+        assert!(!resolv[0].optional);
+        // Binding is not forbidden by a property that has no effect on
+        // Ubuntu; it is harmless in a namespace of the unit's own.
+        for unit in [&deny, &allow] {
+            assert_eq!(unit.get("SocketBindDeny"), None);
+        }
+    }
+
+    #[test]
+    fn a_network_unit_makes_one_namespace_and_forwards_no_port() {
+        let unit = network(&host(), "openseat-i-abcdefghijkl.service").unwrap();
+        assert_eq!(unit.name, "openseat-n-i-abcdefghijkl.service");
+        let path = "/run/openseat-netns/i-abcdefghijkl";
+        assert_eq!(
+            unit.get("Description"),
+            Some(&Value::Str(format!("{NETWORK_DESCRIPTION}{path}")))
+        );
+        assert_eq!(unit.get("Type"), Some(&Value::Str("forking".into())));
+        let commands = |name: &str| match unit.get(name) {
+            Some(Value::Exec(commands)) => commands.clone(),
+            other => panic!("{name}: {other:?}"),
+        };
+        let before: Vec<Vec<String>> = commands("ExecStartPreEx")
+            .into_iter()
+            .map(|c| c.argv)
             .collect();
         assert_eq!(
-            text,
+            before,
             [
-                "127.0.0.0/8",
-                "::1/128",
-                "169.254.0.0/16",
-                "fe80::/10",
-                "192.0.2.10/32"
+                vec!["/usr/bin/umount".to_owned(), path.to_owned()],
+                vec!["/usr/bin/touch".to_owned(), path.to_owned()],
+                vec![
+                    "/usr/bin/unshare".to_owned(),
+                    format!("--net={path}"),
+                    "/usr/bin/true".to_owned()
+                ],
             ]
         );
-        // Neither may bind a port.
-        for unit in [&deny, &allow] {
-            assert_eq!(
-                unit.get("SocketBindDeny"),
-                Some(&Value::BindRules(vec![(0, 0, 0, 0)]))
-            );
+        let pasta = &commands("ExecStartEx")[0];
+        assert_eq!(pasta.path, "/usr/bin/pasta");
+        let text = pasta.argv.join(" ");
+        assert!(
+            text.contains(&format!("--netns {path} ")),
+            "the namespace is given by its path: {text}"
+        );
+        // No port in either direction, the gateway is not the host, and
+        // no IPv6.
+        for wanted in [
+            "-t none",
+            "-u none",
+            "-T none",
+            "-U none",
+            "--no-map-gw",
+            "--ipv4-only",
+            "--dns-forward 169.254.1.1",
+        ] {
+            assert!(text.contains(wanted), "`{wanted}` is missing: {text}");
         }
+        // pasta itself runs inside the sandbox; only the commands that
+        // make and remove the namespace are root's own.
+        assert!(!pasta.flags.contains(&"privileged".to_owned()));
+        let after = commands("ExecStopPostEx");
+        assert_eq!(after[0].argv, ["/usr/bin/umount", path]);
+        assert_eq!(after[1].argv, ["/usr/bin/rm", "-f", path]);
+        for command in commands("ExecStartPreEx").iter().chain(&after) {
+            assert!(command.flags.contains(&"privileged".to_owned()));
+        }
+        assert_eq!(unit.get("NoNewPrivileges"), Some(&Value::Bool(true)));
+        assert_eq!(
+            unit.get("CapabilityBoundingSet"),
+            Some(&Value::U64((1 << 12) | (1 << 21)))
+        );
+        assert_eq!(
+            unit.get("DeviceAllow"),
+            Some(&Value::Devices(vec![("/dev/net/tun".into(), "rw".into())]))
+        );
+        // pasta's own sockets are the instance's way out: the same rules.
+        assert_eq!(
+            nets(&unit, "IPAddressDeny"),
+            ["169.254.0.0/16", "fe80::/10", "192.0.2.10/32"]
+        );
+        assert_eq!(unit.get("User"), None, "pasta must stay root to enter the namespace");
+    }
+
+    #[test]
+    fn only_the_helpers_own_unit_names_have_a_network_unit() {
+        let host = host();
+        assert_eq!(
+            network_unit("openseat-p-0123456789ab-first.service").as_deref(),
+            Some("openseat-n-p-0123456789ab-first.service")
+        );
+        assert_eq!(
+            main_unit_of("openseat-n-p-0123456789ab-first.service").as_deref(),
+            Some("openseat-p-0123456789ab-first.service")
+        );
+        assert_eq!(
+            namespace_path(&host, "openseat-i-abcdefghijkl.service"),
+            Some(PathBuf::from("/run/openseat-netns/i-abcdefghijkl"))
+        );
+        for bad in [
+            "sshd.service",
+            "openseat-.service",
+            "openseat-i-abc",
+            "openseat-../../etc.service",
+            "openseat-i-a/b.service",
+            "openseat-i-a b.service",
+            "openseat-I-ABC.service",
+            "openseat-resolv.conf.service",
+            // A network unit has no network unit of its own.
+            "openseat-n-i-abcdefghijkl.service",
+        ] {
+            assert_eq!(network_unit(bad), None, "{bad}");
+            assert_eq!(namespace_path(&host, bad), None, "{bad}");
+            assert!(network(&host, bad).is_none(), "{bad}");
+        }
+        for bad in [
+            "openseat-i-abcdefghijkl.service",
+            "openseat-n-.service",
+            "openseat-n-n-x.service",
+            "openseat-n-../x.service",
+            "dbus.service",
+        ] {
+            assert_eq!(main_unit_of(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn instances_get_the_forwarding_resolver_and_the_hosts_search_list() {
+        let text = resolv_conf_text(
+            "# made by a resolver\nnameserver 127.0.0.53\nnameserver 10.0.0.2\n\
+             options edns0 trust-ad\nsearch example.org corp.example\nsortlist 1.2.3.4\n",
+        );
+        let lines: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(
+            lines,
+            [
+                "nameserver 169.254.1.1",
+                "options edns0 trust-ad",
+                "search example.org corp.example",
+            ]
+        );
+        assert_eq!(
+            resolv_conf_text("").lines().last(),
+            Some("nameserver 169.254.1.1")
+        );
     }
 
     #[test]
@@ -1267,7 +1746,10 @@ mod tests {
             environment: Path::new("/data/envs/k"),
             interpreter: Path::new("/opt/R/4.4.1/bin/R"),
             procedure,
-            proxy_port: 40123,
+            proxy_port: 3128,
+            proxy_socket: Path::new(
+                "/run/openseat/b/018f2b7e-0000-7000-8000-000000000001/p",
+            ),
             cpu: 4.0,
             memory_bytes: 8 << 30,
             timeout: Duration::from_secs(1800),
@@ -1279,7 +1761,7 @@ mod tests {
     }
 
     #[test]
-    fn a_build_writes_to_its_two_directories_and_reaches_only_loopback() {
+    fn a_build_writes_to_its_two_directories_and_reaches_only_its_proxys_socket() {
         let unit = build(&host(), &build_params(Procedure::PythonUvLock, None)).unwrap();
         assert_eq!(
             unit.name,
@@ -1298,18 +1780,26 @@ mod tests {
             unit.get("TimeoutStartUSec"),
             Some(&Value::U64(1_800_000_000))
         );
+        // An empty network namespace of its own: no way out by network.
+        assert_eq!(unit.get("PrivateNetwork"), Some(&Value::Bool(true)));
+        assert_eq!(unit.get("NetworkNamespacePath"), None);
         assert_eq!(
             unit.get("IPAddressDeny"),
             Some(&Value::Nets(vec![ANY_V4, ANY_V6]))
         );
-        assert_eq!(
-            unit.get("IPAddressAllow"),
-            Some(&Value::Nets(vec![Net::host("127.0.0.1".parse().unwrap())]))
+        assert_eq!(nets(&unit, "IPAddressAllow"), ["127.0.0.0/8"]);
+        // The way out is the proxy's socket: its directory and nothing
+        // else of the runtime directory, read-only.
+        let read_only = binds(&unit, "BindReadOnlyPaths");
+        assert!(
+            read_only
+                .contains(&"/run/openseat/b/018f2b7e-0000-7000-8000-000000000001".to_owned())
         );
+        assert!(!read_only.iter().any(|p| p == "/run/openseat" || p == "/run"));
         let Some(Value::List(env)) = unit.get("Environment") else {
             panic!()
         };
-        assert!(env.contains(&"HTTPS_PROXY=http://127.0.0.1:40123".to_owned()));
+        assert!(env.contains(&"HTTPS_PROXY=http://127.0.0.1:3128".to_owned()));
         assert!(env.contains(&"UV_CACHE_DIR=/data/builds/b/cache".to_owned()));
         assert!(env.contains(&"UV_PROJECT_ENVIRONMENT=/data/envs/k".to_owned()));
         assert!(env.contains(&"NO_PROXY=".to_owned()));
@@ -1317,8 +1807,20 @@ mod tests {
             panic!()
         };
         assert_eq!(commands.len(), 2);
+        // Every command runs under the relay to the proxy's socket.
+        let relay = [
+            "/usr/lib/openseat/openseat-helper",
+            "relay",
+            "3128",
+            "/run/openseat/b/018f2b7e-0000-7000-8000-000000000001/p",
+            "--",
+        ];
+        for command in commands {
+            assert_eq!(command.path, "/usr/lib/openseat/openseat-helper");
+            assert_eq!(command.argv[..5], relay);
+        }
         assert_eq!(
-            commands[0].argv,
+            commands[0].argv[5..],
             [
                 "/usr/lib/openseat/uv",
                 "venv",
@@ -1327,7 +1829,8 @@ mod tests {
                 "/data/envs/k"
             ]
         );
-        assert_eq!(commands[1].argv[1..3], ["sync", "--frozen"]);
+        assert_eq!(commands[1].argv[6..8], ["sync", "--frozen"]);
+        assert_eq!(commands[1].argv[5], "/usr/lib/openseat/uv");
         assert!(commands.iter().all(|c| c.flags == ["no-env-expand"]));
     }
 
@@ -1337,7 +1840,7 @@ mod tests {
         let Some(Value::Exec(commands)) = unit.get("ExecStartEx") else {
             panic!()
         };
-        assert_eq!(commands[1].argv[1..4], ["pip", "sync", "--require-hashes"]);
+        assert_eq!(commands[1].argv[6..9], ["pip", "sync", "--require-hashes"]);
         let Some(Value::List(env)) = unit.get("Environment") else {
             panic!()
         };
@@ -1351,16 +1854,16 @@ mod tests {
         let Some(Value::Exec(commands)) = unit.get("ExecStartEx") else {
             panic!()
         };
-        assert_eq!(commands[0].path, "/opt/R/4.4.1/bin/Rscript");
+        assert_eq!(commands[0].argv[5], "/opt/R/4.4.1/bin/Rscript");
         // As the Hub's own procedure: R ignores the bundle's and the
         // user's start-up files, renv comes by its exact version, and the
         // host's site and user libraries are hidden.
         for command in commands {
-            assert_eq!(command.argv[1..3], ["--vanilla", "-e"]);
+            assert_eq!(command.argv[6..8], ["--vanilla", "-e"]);
         }
-        assert!(commands[0].argv[3].contains("renv_\", wanted, \".tar.gz"));
-        assert!(commands[0].argv[3].contains("/src/contrib/Archive/renv/"));
-        assert!(!commands[0].argv[3].contains("install.packages(\"renv\""));
+        assert!(commands[0].argv[8].contains("renv_\", wanted, \".tar.gz"));
+        assert!(commands[0].argv[8].contains("/src/contrib/Archive/renv/"));
+        assert!(!commands[0].argv[8].contains("install.packages(\"renv\""));
         let Some(Value::List(env)) = unit.get("Environment") else {
             panic!()
         };
@@ -1374,7 +1877,7 @@ mod tests {
             assert!(env.contains(&wanted.to_owned()), "{wanted}: {env:?}");
         }
         // The repository is an R string, whatever it holds.
-        assert!(commands[0].argv[3].contains(r#"\"); system(\"id"#));
+        assert!(commands[0].argv[8].contains(r#"\"); system(\"id"#));
         assert!(binds(&unit, "BindReadOnlyPaths").contains(&"/opt/R/4.4.1".to_owned()));
     }
 
@@ -1422,6 +1925,11 @@ mod tests {
                     "CPUQuotaPerSecUSec",
                     "MemoryMax",
                     "TasksMax",
+                    // These name the unit's own network unit; compared
+                    // apart.
+                    "NetworkNamespacePath",
+                    "BindsTo",
+                    "After",
                 ]
                 .contains(&p.name)
             })
@@ -1439,6 +1947,33 @@ mod tests {
             assert_eq!(probe.get("User"), Some(&Value::Str("61400".into())));
             assert_eq!(probe.get("TasksMax"), Some(&Value::U64(24)));
             assert_eq!(probe.get("MemoryMax"), Some(&Value::U64(64 << 20)));
+            // The same kind of network, each its own.
+            let own = |unit: &Unit| {
+                ["NetworkNamespacePath", "BindsTo", "After"].map(|name| unit.get(name).cloned())
+            };
+            if network == Network::Allow {
+                assert_eq!(
+                    own(&probe),
+                    [
+                        Some(Value::Str("/run/openseat-netns/p-abc-first".into())),
+                        Some(Value::List(vec!["openseat-n-p-abc-first.service".into()])),
+                        Some(Value::List(vec!["openseat-n-p-abc-first.service".into()])),
+                    ]
+                );
+                assert!(own(&instance).iter().all(Option::is_some));
+                // And the same resolver file.
+                let resolv = |unit: &Unit| match unit.get("BindReadOnlyPaths") {
+                    Some(Value::Binds(binds)) => binds
+                        .iter()
+                        .find(|b| b.destination == "/etc/resolv.conf")
+                        .cloned(),
+                    _ => None,
+                };
+                assert_eq!(resolv(&probe), resolv(&instance));
+            } else {
+                assert_eq!(own(&probe), [None, None, None]);
+                assert_eq!(own(&instance), [None, None, None]);
+            }
         }
         let probe = probe_unit(ProbeProfile::Build, None);
         let build = build(&host(), &build_params(Procedure::PythonUvLock, None)).unwrap();
@@ -1533,6 +2068,7 @@ mod tests {
             fixture.unit(Network::Allow, "/usr/bin/python3.12"),
             fixture.unit(Network::Deny, "/usr/bin/python3.12"),
             build,
+            network(&host(), "openseat-i-abcdefghijkl.service").unwrap(),
         ] {
             for (name, value) in render(&unit, handles).unwrap() {
                 seen.insert(name, value.value_signature().to_string());
@@ -1561,7 +2097,13 @@ mod tests {
             ("TemporaryFileSystem", "a(ss)"),
             ("IPAddressDeny", "a(iayu)"),
             ("IPAddressAllow", "a(iayu)"),
-            ("SocketBindDeny", "a(iiqq)"),
+            ("NetworkNamespacePath", "s"),
+            ("BindsTo", "as"),
+            ("After", "as"),
+            ("ExecStartPreEx", "a(sasas)"),
+            ("ExecStopPostEx", "a(sasas)"),
+            ("DeviceAllow", "a(ss)"),
+            ("DevicePolicy", "s"),
             ("StandardInputFileDescriptor", "h"),
             ("StandardOutputFileDescriptor", "h"),
             ("StandardErrorFileDescriptor", "h"),
