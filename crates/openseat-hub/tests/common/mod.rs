@@ -1,0 +1,707 @@
+//! What the end-to-end tests share: a real `openseat-hub serve` process
+//! with the testing-only `process` backend in a temporary directory, the
+//! real `openseat` CLI, and a small HTTP client that names its `Host`
+//! itself, so that no test depends on DNS.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+pub const HUB_HOST: &str = "localhost";
+pub const CONTENT_DOMAIN: &str = "apps.test";
+pub const PYTHON: &str = "/usr/local/bin/python3";
+pub const ADMIN_PASSWORD: &str = "correct horse battery staple";
+
+/// The directory with the fixtures' files.
+pub fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+pub fn hub_binary() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_openseat-hub"))
+}
+
+/// The real CLI, built once from the workspace into the same target
+/// directory as the Hub's binary.
+pub fn cli_binary() -> PathBuf {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let hub = hub_binary();
+            let dir = hub.parent().expect("the binary is in a directory");
+            let release = dir.ends_with("release");
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+            let mut build = Command::new(cargo);
+            build
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .args(["build", "-p", "openseat-cli"]);
+            if release {
+                build.arg("--release");
+            }
+            let output = build.output().expect("cargo runs");
+            assert!(
+                output.status.success(),
+                "building the CLI failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let cli = dir.join("openseat");
+            assert!(cli.is_file(), "{} was not built", cli.display());
+            cli
+        })
+        .clone()
+}
+
+pub fn find_uv() -> PathBuf {
+    let path = std::env::var_os("PATH").expect("PATH is set");
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("uv"))
+        .find(|candidate| candidate.is_file())
+        .expect("uv is on the PATH")
+}
+
+pub fn python_version() -> String {
+    let output = Command::new(PYTHON)
+        .args(["-c", "import platform; print(platform.python_version())"])
+        .output()
+        .expect("python runs");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// One answer of the server.
+#[derive(Debug)]
+pub struct Reply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|e| panic!("not JSON ({e}): {}", self.text()))
+    }
+
+    /// The cookies this answer sets, as `name=value`.
+    pub fn set_cookies(&self) -> Vec<String> {
+        self.headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case("set-cookie"))
+            .filter_map(|(_, v)| v.split(';').next())
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// Cookies of one host, as a browser would keep them.
+#[derive(Clone, Debug, Default)]
+pub struct Jar(BTreeMap<String, String>);
+
+impl Jar {
+    pub fn take(&mut self, reply: &Reply) {
+        for cookie in reply.set_cookies() {
+            if let Some((name, value)) = cookie.split_once('=') {
+                if value.is_empty() {
+                    self.0.remove(name);
+                } else {
+                    self.0.insert(name.to_owned(), value.to_owned());
+                }
+            }
+        }
+    }
+
+    pub fn header(&self) -> String {
+        self.0
+            .iter()
+            .map(|(n, v)| format!("{n}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+}
+
+fn unchunk(mut body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let Some(line_end) = body.windows(2).position(|w| w == b"\r\n") else {
+            return out;
+        };
+        let size_text = std::str::from_utf8(&body[..line_end]).unwrap_or("0");
+        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("0").trim(), 16)
+            .unwrap_or(0);
+        body = &body[line_end + 2..];
+        if size == 0 || body.len() < size {
+            return out;
+        }
+        out.extend_from_slice(&body[..size]);
+        body = &body[(size + 2).min(body.len())..];
+    }
+}
+
+/// Sends one request to `127.0.0.1:port` with the given `Host` and reads
+/// the whole answer.
+pub fn http(
+    port: u16,
+    method: &str,
+    host: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> Reply {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the Hub listens");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if let Some(body) = body {
+        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    if let Some(body) = body {
+        stream.write_all(body).unwrap();
+    }
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let mut parsed_headers = [httparse::EMPTY_HEADER; 64];
+    let mut response = httparse::Response::new(&mut parsed_headers);
+    let head = match response.parse(&raw) {
+        Ok(httparse::Status::Complete(head)) => head,
+        other => panic!(
+            "no HTTP answer to {method} {host}{path} ({other:?}): {}",
+            String::from_utf8_lossy(&raw)
+        ),
+    };
+    let headers: Vec<(String, String)> = response
+        .headers
+        .iter()
+        .map(|h| {
+            (
+                h.name.to_owned(),
+                String::from_utf8_lossy(h.value).into_owned(),
+            )
+        })
+        .collect();
+    let chunked = headers
+        .iter()
+        .any(|(n, v)| n.eq_ignore_ascii_case("transfer-encoding") && v.contains("chunked"));
+    let body = if chunked {
+        unchunk(&raw[head..])
+    } else {
+        raw[head..].to_vec()
+    };
+    Reply {
+        status: response.code.unwrap_or(0),
+        headers,
+        body,
+    }
+}
+
+/// Opens a response that does not end by itself, such as a followed
+/// event stream, and returns what arrived until `needle` was seen or
+/// `limit` passed.
+pub fn http_until(
+    port: u16,
+    host: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    needle: &str,
+    limit: Duration,
+) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the Hub listens");
+    stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let mut request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n");
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    let deadline = Instant::now() + limit;
+    let mut received = Vec::new();
+    let mut buffer = [0u8; 4096];
+    while Instant::now() < deadline {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                received.extend_from_slice(&buffer[..n]);
+                if String::from_utf8_lossy(&received).contains(needle) {
+                    break;
+                }
+            }
+            // Nothing for a moment: the stream is open and idle.
+            Err(_) => {}
+        }
+    }
+    String::from_utf8_lossy(&received).into_owned()
+}
+
+/// What a CLI run printed and how it ended.
+#[derive(Debug)]
+pub struct Ran {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Ran {
+    pub fn ok(self) -> Self {
+        assert_eq!(
+            self.code, 0,
+            "the command failed:\n{}\n{}",
+            self.stdout, self.stderr
+        );
+        self
+    }
+
+    pub fn all(&self) -> String {
+        format!("{}\n{}", self.stdout, self.stderr)
+    }
+}
+
+fn ran(output: Output) -> Ran {
+    Ran {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+fn run_with_stdin(mut command: Command, stdin: Option<&str>) -> Ran {
+    command
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("the command starts");
+    if let Some(text) = stdin {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+    ran(child.wait_with_output().unwrap())
+}
+
+/// A Hub in a temporary directory.
+pub struct Hub {
+    pub dir: tempfile::TempDir,
+    pub port: u16,
+    child: Option<Child>,
+}
+
+impl Hub {
+    /// Writes the configuration. Nothing runs yet.
+    pub fn new() -> Hub {
+        // A short path: instance sockets live below it, and a socket's
+        // path has little room.
+        let dir = tempfile::Builder::new()
+            .prefix("osh")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let port = free_port();
+        let root = dir.path().display();
+        let config = format!(
+            "[server]\nhub_host = \"{HUB_HOST}\"\nlisten = \"127.0.0.1:{port}\"\n\
+             data_dir = \"{root}/data\"\nkeys_dir = \"{root}/keys\"\n\
+             allow_insecure_cookies = true\n\n\
+             [content]\nmode = \"subdomain\"\ndomain = \"{CONTENT_DOMAIN}\"\n\n\
+             [tools]\nuv = \"{}\"\n\n\
+             [[interpreters.python]]\nversion = \"{}\"\npath = \"{PYTHON}\"\n\n\
+             [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n",
+            find_uv().display(),
+            python_version(),
+        );
+        std::fs::write(dir.path().join("hub.toml"), config).unwrap();
+        Hub {
+            dir,
+            port,
+            child: None,
+        }
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.dir.path().join("hub.toml")
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.dir.path().join("data")
+    }
+
+    pub fn log_path(&self) -> PathBuf {
+        self.dir.path().join("hub.log")
+    }
+
+    pub fn log(&self) -> String {
+        std::fs::read_to_string(self.log_path()).unwrap_or_default()
+    }
+
+    pub fn hub_origin(&self) -> String {
+        format!("http://{HUB_HOST}:{}", self.port)
+    }
+
+    pub fn hub_host(&self) -> String {
+        format!("{HUB_HOST}:{}", self.port)
+    }
+
+    pub fn space_host(&self, space: &str) -> String {
+        format!("{space}.{CONTENT_DOMAIN}:{}", self.port)
+    }
+
+    /// Runs an operator command of the Hub binary with this configuration.
+    pub fn operator(&self, args: &[&str]) -> Ran {
+        let mut command = Command::new(hub_binary());
+        command.args(args).arg("--config").arg(self.config_path());
+        run_with_stdin(command, None)
+    }
+
+    /// Starts `openseat-hub serve` and waits until it answers.
+    pub fn start(&mut self) {
+        assert!(self.child.is_none(), "the Hub runs already");
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.log_path())
+            .unwrap();
+        let child = Command::new(hub_binary())
+            .arg("serve")
+            .arg("--config")
+            .arg(self.config_path())
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .expect("the Hub starts");
+        self.child = Some(child);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if TcpStream::connect(("127.0.0.1", self.port)).is_ok() {
+                let reply = self.api("GET", "/api/v1/meta", None, None);
+                if reply.status == 200 {
+                    return;
+                }
+            }
+            if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
+                panic!("the Hub ended at start ({status}):\n{}", self.log());
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the Hub did not answer within a minute:\n{}",
+                self.log()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Ends the Hub with `SIGKILL`: nothing is flushed, nothing is told.
+    pub fn kill(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+    }
+
+    /// Asks the Hub to stop with `SIGTERM` and waits for it.
+    pub fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while child.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < deadline, "the Hub did not stop on SIGTERM");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    /// Runs the real CLI. `profile` is its configuration directory: one
+    /// per user of the test.
+    pub fn cli(
+        &self,
+        profile: &str,
+        cwd: Option<&Path>,
+        args: &[&str],
+        stdin: Option<&str>,
+    ) -> Ran {
+        let mut command = Command::new(cli_binary());
+        command
+            .args(args)
+            .env(
+                "OPENSEAT_CONFIG_DIR",
+                self.dir.path().join("cli").join(profile),
+            )
+            .env_remove("OPENSEAT_SERVER")
+            .env_remove("OPENSEAT_TOKEN")
+            .env_remove("OPENSEAT_PROFILE");
+        // The CLI talks to this machine only.
+        for name in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            command.env_remove(name);
+        }
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        run_with_stdin(command, stdin)
+    }
+
+    /// Signs a user in with the CLI. With `new_password`, the account has
+    /// a one-time password that is replaced on the way.
+    pub fn login(
+        &self,
+        profile: &str,
+        user: &str,
+        password: &str,
+        new_password: Option<&str>,
+        admin: bool,
+    ) -> Ran {
+        let server = self.hub_origin();
+        let mut args = vec![
+            "login",
+            "--server",
+            &server,
+            "--username",
+            user,
+            "--password-stdin",
+        ];
+        if admin {
+            args.push("--admin");
+        }
+        let stdin = match new_password {
+            Some(new) => format!("{password}\n{new}\n"),
+            None => format!("{password}\n"),
+        };
+        self.cli(profile, None, &args, Some(&stdin))
+    }
+
+    /// The token the CLI stored for a profile.
+    pub fn token(&self, profile: &str) -> String {
+        let path = self
+            .dir
+            .path()
+            .join("cli")
+            .join(profile)
+            .join("config.toml");
+        let text = std::fs::read_to_string(&path).expect("the profile exists");
+        text.lines()
+            .find_map(|line| line.trim().strip_prefix("token = "))
+            .map(|value| value.trim_matches('"').to_owned())
+            .expect("the profile has a token")
+    }
+
+    /// A request to the Hub host, with a bearer token if given.
+    pub fn api(&self, method: &str, path: &str, token: Option<&str>, json: Option<&str>) -> Reply {
+        let bearer = token.map(|t| format!("Bearer {t}"));
+        let mut headers: Vec<(&str, &str)> = Vec::new();
+        if let Some(bearer) = &bearer {
+            headers.push(("Authorization", bearer));
+        }
+        if json.is_some() {
+            headers.push(("Content-Type", "application/json"));
+        }
+        http(
+            self.port,
+            method,
+            &self.hub_host(),
+            path,
+            &headers,
+            json.map(str::as_bytes),
+        )
+    }
+
+    /// A request to a space's host.
+    pub fn space(&self, space: &str, method: &str, path: &str, headers: &[(&str, &str)]) -> Reply {
+        http(
+            self.port,
+            method,
+            &self.space_host(space),
+            path,
+            headers,
+            None,
+        )
+    }
+
+    /// Signs in on the Hub's sign-in page, as a browser does, and returns
+    /// the Hub host's cookies.
+    pub fn browser_sign_in(&self, user: &str, password: &str) -> Jar {
+        let form = format!(
+            "username={user}&password={}&return=%2F",
+            password.replace(' ', "+")
+        );
+        let origin = self.hub_origin();
+        let reply = http(
+            self.port,
+            "POST",
+            &self.hub_host(),
+            "/auth/signin",
+            &[
+                ("Content-Type", "application/x-www-form-urlencoded"),
+                ("Origin", &origin),
+            ],
+            Some(form.as_bytes()),
+        );
+        assert_eq!(reply.status, 303, "sign-in failed: {}", reply.text());
+        let mut jar = Jar::default();
+        jar.take(&reply);
+        assert!(jar.has("openseat_session"), "{:?}", reply.headers);
+        jar
+    }
+
+    /// Walks the content-session flow for a space, as a browser with the
+    /// Hub cookies `hub_jar` would, starting at `path`. Returns the last
+    /// answer and the cookies of the space's host.
+    pub fn open_space(&self, space: &str, path: &str, hub_jar: &Jar) -> (Reply, Jar) {
+        let mut jar = Jar::default();
+        let html = [("Accept", "text/html")];
+        // 1. The space sends the browser to the Hub, with a state cookie.
+        let first = self.space(space, "GET", path, &html);
+        if first.status != 302 {
+            return (first, jar);
+        }
+        jar.take(&first);
+        let to_hub = first
+            .header("location")
+            .expect("a redirect names where")
+            .to_owned();
+        let hub_path = to_hub
+            .strip_prefix(&self.hub_origin())
+            .unwrap_or_else(|| panic!("the redirect leaves the Hub: {to_hub}"));
+        // 2. The Hub checks the sign-in session and hands out a code.
+        let hub_cookie = hub_jar.header();
+        let second = http(
+            self.port,
+            "GET",
+            &self.hub_host(),
+            hub_path,
+            &[("Accept", "text/html"), ("Cookie", &hub_cookie)],
+            None,
+        );
+        if second.status != 302 {
+            return (second, jar);
+        }
+        let back = second.header("location").unwrap().to_owned();
+        let space_origin = format!("http://{}", self.space_host(space));
+        let Some(callback) = back.strip_prefix(&space_origin) else {
+            // Not signed in: the Hub sends the browser to its own page.
+            return (second, jar);
+        };
+        assert!(callback.starts_with("/.openseat/callback?"), "{back}");
+        // 3. The space exchanges the code for a content session.
+        let cookie = jar.header();
+        let third = self.space(
+            space,
+            "GET",
+            callback,
+            &[("Accept", "text/html"), ("Cookie", &cookie)],
+        );
+        if third.status != 302 {
+            return (third, jar);
+        }
+        jar.take(&third);
+        let landing = third.header("location").unwrap().to_owned();
+        // 4. Back where the browser wanted to go.
+        let cookie = jar.header();
+        let last = self.space(
+            space,
+            "GET",
+            &landing,
+            &[("Accept", "text/html"), ("Cookie", &cookie)],
+        );
+        jar.take(&last);
+        (last, jar)
+    }
+
+    /// Polls until `check` returns a value or the time is up.
+    pub fn wait_for<T>(
+        &self,
+        what: &str,
+        limit: Duration,
+        mut check: impl FnMut() -> Option<T>,
+    ) -> T {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(value) = check() {
+                return value;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}\nHub log:\n{}",
+                self.log()
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) {
+        self.kill();
+        // Instances outlive the Hub by design. Theirs are the processes
+        // whose command line names this directory.
+        let pattern = format!("{}/", self.dir.path().display());
+        let _ = Command::new("pkill").args(["-9", "-f", &pattern]).status();
+        // Environments and bundles are read-only; open them so that the
+        // directory can be removed.
+        let _ = Command::new("chmod")
+            .args(["-R", "u+w"])
+            .arg(self.dir.path())
+            .status();
+    }
+}
+
+/// Copies a fixture's files into a new project directory named `name`.
+pub fn project(hub: &Hub, fixture_name: &str, name: &str) -> PathBuf {
+    let dir = hub.dir.path().join("projects").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    for entry in std::fs::read_dir(fixture(fixture_name)).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+        }
+    }
+    dir
+}

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{{title}} · Open Seat Hub</title>
+<style>
+:root { color-scheme: light dark; }
+body { font: 16px/1.5 system-ui, sans-serif; margin: 0; background: Canvas; color: CanvasText; }
+main { max-width: 22rem; margin: 12vh auto 0; padding: 0 1rem; }
+h1 { font-size: 1.3rem; margin: 0 0 1rem; }
+label { display: block; margin: 0.8rem 0 0.2rem; font-size: 0.9rem; }
+input { box-sizing: border-box; width: 100%; padding: 0.5rem; font: inherit; border: 1px solid GrayText; border-radius: 4px; background: Field; color: FieldText; }
+button { margin-top: 1.2rem; width: 100%; padding: 0.6rem; font: inherit; border: 0; border-radius: 4px; background: #1f5fbf; color: #fff; cursor: pointer; }
+button:focus-visible, input:focus-visible { outline: 2px solid #1f5fbf; outline-offset: 2px; }
+.note { margin: 0 0 1rem; padding: 0.6rem 0.8rem; border-left: 4px solid #b3261e; background: rgba(179, 38, 30, 0.08); }
+.info { border-left-color: #1f5fbf; background: rgba(31, 95, 191, 0.08); }
+.warn { margin: 0 0 1rem; padding: 0.6rem 0.8rem; border: 1px solid #b3261e; font-size: 0.85rem; }
+footer { margin-top: 2rem; font-size: 0.75rem; color: GrayText; }
+</style>
+</head>
+<body>
+<main>
+{{warning}}
+<h1>{{title}}</h1>
+{{note}}
+{{body}}
+<footer>Request {{request_id}}</footer>
+</main>
+</body>
+</html>

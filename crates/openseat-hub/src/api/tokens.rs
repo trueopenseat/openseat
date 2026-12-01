@@ -1,0 +1,115 @@
+//! Tokens: the caller's own, and others' for administrators.
+
+use super::{
+    ApiResult, Caller, Json, Query, created, invalid, no_content, not_found, ok, page, user_name,
+};
+use crate::state::App;
+use axum::extract::{Path, State};
+use axum::response::Response;
+use openseat_auth::token::NewToken;
+use openseat_store::model;
+use openseat_store::repo::UserRepo;
+use openseat_types::api::tokens::{CreateToken, Needed, Token, TokenListQuery, TokenScope};
+use openseat_types::api::{Page, Timestamp};
+use openseat_types::id::TokenId;
+use std::sync::Arc;
+
+fn token_out(token: model::Token, user: String, value: Option<String>) -> Token {
+    Token {
+        id: token.id,
+        user,
+        label: token.label,
+        // A scope of a later release is not one this release can show.
+        scopes: token
+            .scopes
+            .iter()
+            .filter_map(|s| s.parse::<TokenScope>().ok())
+            .collect(),
+        expires_at: Timestamp::from_millis(token.expires_at),
+        last_used_at: token.last_used_at.map(Timestamp::from_millis),
+        created_at: Timestamp::from_millis(token.created_at),
+        value,
+    }
+}
+
+pub async fn list(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Query(query): Query<TokenListQuery>,
+) -> ApiResult<Response> {
+    caller.p.require(Needed::Read, None)?;
+    let (user_id, name) = match &query.user {
+        Some(name) => {
+            let user = app
+                .store
+                .user_by_name(name)
+                .await?
+                .ok_or_else(|| not_found("user with this name"))?;
+            (Some(user.id), user.name)
+        }
+        None => (None, caller.p.user.name.clone()),
+    };
+    let tokens = app.auth.list_tokens(&caller.p, user_id).await?;
+    let page = page(
+        tokens,
+        |t| t.id.to_string(),
+        query.after.as_deref(),
+        query.limit,
+    )?;
+    Ok(ok(&Page {
+        items: page
+            .items
+            .into_iter()
+            .map(|t| token_out(t, name.clone(), None))
+            .collect(),
+        next: page.next,
+    }))
+}
+
+pub async fn create(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Json(body): Json<CreateToken>,
+) -> ApiResult<Response> {
+    caller.p.require(Needed::Read, None)?;
+    if body.scopes.is_empty() {
+        return Err(invalid(
+            "Give the token at least one scope: `read`, `deploy`, `deploy:<space>` or `admin`.",
+        ));
+    }
+    let user = match &body.user {
+        Some(name) => Some(
+            app.store
+                .user_by_name(name)
+                .await?
+                .ok_or_else(|| not_found("user with this name"))?
+                .id,
+        ),
+        None => None,
+    };
+    let issued = app
+        .auth
+        .create_token(
+            &caller.p,
+            NewToken {
+                label: body.label,
+                scopes: body.scopes,
+                expires_at: body.expires_at.map(Timestamp::as_millis),
+                user,
+            },
+        )
+        .await?;
+    let owner = user_name(&app, issued.token.user_id).await;
+    Ok(created(&token_out(issued.token, owner, Some(issued.value))))
+}
+
+pub async fn delete(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    caller.p.require(Needed::Read, None)?;
+    let id: TokenId = id.parse().map_err(|_| not_found("token with this id"))?;
+    app.auth.revoke_token(&caller.p, id).await?;
+    Ok(no_content())
+}

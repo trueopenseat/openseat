@@ -1,0 +1,65 @@
+//! Versions of a space, and rolling back to one.
+
+use super::changes::change_out;
+use super::{ApiResult, Caller, Json, Query, Role, accepted, not_found, ok, page, space_for};
+use crate::state::App;
+use axum::extract::{Path, State};
+use axum::response::Response;
+use openseat_store::repo::DeploymentRepo;
+use openseat_types::api::tokens::Needed;
+use openseat_types::api::versions::{ActivateVersion, Version};
+use openseat_types::api::{PageQuery, Timestamp};
+use std::sync::Arc;
+
+pub async fn list(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(name): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> ApiResult<Response> {
+    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let active = granted.space.active_version_id;
+    let mut versions = app.store.list_versions(granted.space.id).await?;
+    // Newest first.
+    versions.sort_by_key(|v| std::cmp::Reverse(v.number));
+    let items: Vec<Version> = versions
+        .into_iter()
+        .map(|v| Version {
+            id: v.id,
+            number: u32::try_from(v.number).unwrap_or(u32::MAX),
+            bundle_id: v.bundle_id,
+            active: Some(v.id) == active,
+            interpreter_version: v.interpreter_version,
+            created_at: Timestamp::from_millis(v.created_at),
+        })
+        .collect();
+    Ok(ok(&page(
+        items,
+        |v| v.number.to_string(),
+        query.after.as_deref(),
+        query.limit,
+    )?))
+}
+
+pub async fn activate(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path((name, number)): Path<(String, String)>,
+    Json(body): Json<ActivateVersion>,
+) -> ApiResult<Response> {
+    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    let number: u32 = number
+        .parse()
+        .map_err(|_| not_found("version with this number"))?;
+    let change = app
+        .deployer
+        .activate_version(
+            granted.space.id,
+            caller.user_id(),
+            number,
+            body.keep_settings,
+        )
+        .await?;
+    app.space_changed(&granted.space);
+    Ok(accepted(&change_out(&app, change, &granted.space.name)))
+}

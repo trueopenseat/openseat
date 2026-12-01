@@ -104,6 +104,7 @@ pub fn meta() -> Meta {
         content_mode: ContentMode::Subdomain,
         content_domain: Some("apps.example.com".into()),
         features: vec![],
+        limits: None,
     }
 }
 

@@ -1,0 +1,81 @@
+//! Content types: the list, and detection for `openseat init`.
+
+use super::{ApiResult, Caller, Json, invalid, ok};
+use crate::state::App;
+use axum::extract::State;
+use axum::response::Response;
+use openseat_content::{SettingType as DefinedType, TypeInfo};
+use openseat_types::api::content_types::{
+    ContentType, ContentTypeList, DetectMatch, DetectRequest, DetectResponse,
+    MAX_DETECT_CONTENT_BYTES, MAX_DETECT_FILES, SettingType, TypeSetting,
+};
+use openseat_types::api::spaces::SpaceKind;
+use openseat_types::api::tokens::Needed;
+use std::sync::Arc;
+
+fn type_out(info: TypeInfo) -> ContentType {
+    ContentType {
+        name: info.name,
+        kind: SpaceKind::Service,
+        slot_unit: info.slot_unit,
+        api_version: info.api_version,
+        definition_version: info.definition_version,
+        settings: info
+            .settings
+            .into_iter()
+            .map(|s| {
+                let setting = TypeSetting {
+                    setting_type: match s.kind {
+                        DefinedType::String => SettingType::String,
+                        DefinedType::Version => SettingType::Version,
+                        DefinedType::Path => SettingType::Path,
+                    },
+                    default: s.default,
+                    doc: s.doc,
+                };
+                (s.name, setting)
+            })
+            .collect(),
+    }
+}
+
+pub async fn list(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
+    caller.p.require(Needed::Read, None)?;
+    Ok(ok(&ContentTypeList {
+        items: app.registry.list().into_iter().map(type_out).collect(),
+    }))
+}
+
+pub async fn detect(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Json(request): Json<DetectRequest>,
+) -> ApiResult<Response> {
+    caller.p.require(Needed::Read, None)?;
+    if !request.within_limits() {
+        return Err(invalid(format!(
+            "A detect request lists at most {MAX_DETECT_FILES} files and carries at most \
+             {MAX_DETECT_CONTENT_BYTES} bytes of file contents; send the files nearest the \
+             project's root."
+        )));
+    }
+    let registry = Arc::clone(&app.registry);
+    // Definitions are evaluated on a thread of their own: an evaluation
+    // may take its whole time limit.
+    let matches = tokio::task::spawn_blocking(move || {
+        let facts = request.into_facts();
+        registry.detect(&facts)
+    })
+    .await
+    .map_err(|_| invalid("The project could not be examined; try again."))?;
+    Ok(ok(&DetectResponse::sorted(
+        matches
+            .into_iter()
+            .map(|m| DetectMatch {
+                content_type: m.content_type,
+                reason: m.reason,
+                priority: m.priority,
+            })
+            .collect(),
+    )))
+}

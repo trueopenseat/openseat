@@ -4,6 +4,7 @@
 
 use crate::output::{Failure, Result};
 use openseat_types::api::Timestamp;
+use openseat_types::id::TokenId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,9 @@ pub struct Profile {
     pub token_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_expires_at: Option<Timestamp>,
+    /// The token's id, when the server sent it at sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_id: Option<TokenId>,
 }
 
 // A token must not reach a log or a panic message through `{:?}`.
@@ -334,6 +338,7 @@ mod tests {
                 username: Some("alice".into()),
                 token_label: None,
                 token_expires_at: Some(Timestamp::from_millis(1000)),
+                token_id: None,
             },
         );
         file.save_to(&path).unwrap();

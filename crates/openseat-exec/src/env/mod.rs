@@ -38,6 +38,10 @@ pub const PROCEDURE_VERSION: u32 = 1;
 /// The file inside an environment that marks it as finished.
 pub const RECORD_FILE: &str = ".openseat-env.json";
 
+/// The directory inside an environment that holds the Hub's launch
+/// scripts. Launch commands name them as `{env}/openseat/<file>`.
+pub const SCRIPT_DIR: &str = "openseat";
+
 /// The platform an environment is built for. Compiled packages built for
 /// one do not run on another.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +216,11 @@ pub struct BuildSettings {
     /// as `SSL_CERT_FILE` at a site whose network inspects TLS. Never
     /// anything of a space.
     pub extra_env: BTreeMap<String, String>,
+    /// Launch scripts written into every Python environment as its build
+    /// ends, under `<env>/openseat/`: file name and text. They are part of
+    /// the build because the finished tree is read-only, and on a backend
+    /// with separate users is not the Hub's to change afterwards.
+    pub python_scripts: Vec<(String, String)>,
 }
 
 impl Default for BuildSettings {
@@ -227,6 +236,7 @@ impl Default for BuildSettings {
             max_concurrent: 2,
             backend: "process".to_owned(),
             extra_env: BTreeMap::new(),
+            python_scripts: Vec::new(),
         }
     }
 }
@@ -720,6 +730,9 @@ impl EnvBuilder {
         }
         if spec.kind == EnvKind::RRenv {
             r_renv::finish(env_dir).map_err(|e| fs_error("cannot write the launch script", e))?;
+        } else {
+            write_scripts(env_dir, &self.settings.python_scripts)
+                .map_err(|e| fs_error("cannot write the launch scripts", e))?;
         }
         let record = EnvRecord {
             key: spec.key.clone(),
@@ -932,6 +945,29 @@ fn now_millis() -> i64 {
         .ok()
         .and_then(|d| i64::try_from(d.as_millis()).ok())
         .unwrap_or(0)
+}
+
+/// Writes the Hub's launch scripts into an environment that is about to
+/// be finished. A name that is not a plain file name is refused: nothing
+/// is written outside `<env>/openseat/`.
+fn write_scripts(env_dir: &Path, scripts: &[(String, String)]) -> std::io::Result<()> {
+    if scripts.is_empty() {
+        return Ok(());
+    }
+    let dir = env_dir.join(SCRIPT_DIR);
+    std::fs::create_dir_all(&dir)?;
+    for (name, text) in scripts {
+        let plain =
+            !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0']);
+        if !plain {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("`{name}` is not a file name"),
+            ));
+        }
+        std::fs::write(dir.join(name), text)?;
+    }
+    Ok(())
 }
 
 /// Marks an environment as finished: writes its record under a temporary
@@ -1255,5 +1291,27 @@ mod tests {
             );
         }
         assert!(builder.remove(&"a".repeat(64)).is_ok());
+    }
+    #[test]
+    fn launch_scripts_are_written_into_the_environment_and_nowhere_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("env");
+        std::fs::create_dir(&env).unwrap();
+        write_scripts(&env, &[]).unwrap();
+        assert!(
+            !env.join(SCRIPT_DIR).exists(),
+            "nothing to write, nothing made"
+        );
+        let scripts = vec![("run-x.py".to_owned(), "print('x')\n".to_owned())];
+        write_scripts(&env, &scripts).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(env.join("openseat/run-x.py")).unwrap(),
+            "print('x')\n"
+        );
+        for hostile in ["../escape.py", "a/b.py", "", "..", "x\0y"] {
+            let scripts = vec![(hostile.to_owned(), "x".to_owned())];
+            assert!(write_scripts(&env, &scripts).is_err(), "{hostile:?}");
+        }
+        assert!(!dir.path().join("escape.py").exists());
     }
 }

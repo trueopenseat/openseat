@@ -44,6 +44,8 @@ pub enum SignPurpose {
     Routing,
     /// The identity token an instance receives with a request.
     Identity,
+    /// The `state` of a content-session flow.
+    State,
 }
 
 impl SignPurpose {
@@ -52,6 +54,7 @@ impl SignPurpose {
         match self {
             SignPurpose::Routing => "openseat.routing.v1",
             SignPurpose::Identity => "openseat.identity.v1",
+            SignPurpose::State => "openseat.state.v1",
         }
     }
 }

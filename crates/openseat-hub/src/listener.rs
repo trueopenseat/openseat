@@ -1,0 +1,530 @@
+//! The one listener: TLS by server name, and each request sent by its
+//! host to the API and pages, to the proxy, or refused with `421`.
+
+use crate::api::{Ctx, ErrorMark, error_response};
+use crate::origin;
+use crate::state::App;
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, header};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use openseat_proxy::resolve::normalize_host;
+use openseat_proxy::{ConnInfo, Guarded, ProxyService};
+use openseat_telemetry::request_id;
+use openseat_types::api::meta::ContentMode;
+use openseat_types::config::HubConfig;
+use openseat_types::{Error, ErrorCode};
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::crypto::ring;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert};
+use tokio_rustls::rustls::sign::CertifiedKey;
+use tokio_rustls::rustls::{self, ServerConfig};
+use tower::ServiceExt;
+use tracing::Instrument;
+
+/// The header the CLI reads the request id from.
+const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+/// The same id under the name the proxy uses on space hosts.
+const OPENSEAT_REQUEST_ID: HeaderName = HeaderName::from_static(request_id::HEADER);
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What serves every connection.
+pub struct Server {
+    pub app: Arc<App>,
+    pub router: Router,
+    pub proxy: ProxyService,
+}
+
+/// Chooses the certificate by the server name the client asks for: the
+/// content certificate for a name under the content domain, the Hub's for
+/// everything else.
+#[derive(Debug)]
+struct ByServerName {
+    hub: Arc<CertifiedKey>,
+    content: Option<(String, Arc<CertifiedKey>)>,
+}
+
+impl ResolvesServerCert for ByServerName {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if let (Some(name), Some((domain, content))) = (hello.server_name(), &self.content) {
+            let name = name.to_ascii_lowercase();
+            if name
+                .strip_suffix(domain.as_str())
+                .is_some_and(|rest| rest.ends_with('.'))
+            {
+                return Some(Arc::clone(content));
+            }
+        }
+        Some(Arc::clone(&self.hub))
+    }
+}
+
+fn certified(cert: &Path, key: &Path) -> Result<Arc<CertifiedKey>, String> {
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
+        .and_then(Iterator::collect)
+        .map_err(|e| format!("cannot read the certificate {}: {e}", cert.display()))?;
+    if chain.is_empty() {
+        return Err(format!(
+            "{} holds no certificate; it must be a PEM file with the certificate chain",
+            cert.display()
+        ));
+    }
+    let key_der = PrivateKeyDer::from_pem_file(key)
+        .map_err(|e| format!("cannot read the private key {}: {e}", key.display()))?;
+    let signing = ring::sign::any_supported_type(&key_der)
+        .map_err(|e| format!("the private key {} cannot be used: {e}", key.display()))?;
+    Ok(Arc::new(CertifiedKey::new(chain, signing)))
+}
+
+/// The TLS set-up of the configuration; `None` when the Hub serves plain
+/// HTTP. The provider is `ring`, so nothing needs a C toolchain.
+pub fn tls_config(config: &HubConfig) -> Result<Option<Arc<ServerConfig>>, String> {
+    let (Some(cert), Some(key)) = (&config.server.tls_cert, &config.server.tls_key) else {
+        return Ok(None);
+    };
+    let hub = certified(cert, key)?;
+    let content = match (
+        &config.content.tls_cert,
+        &config.content.tls_key,
+        &config.content.domain,
+    ) {
+        (Some(cert), Some(key), Some(domain)) => Some((domain.clone(), certified(cert, key)?)),
+        _ => None,
+    };
+    let mut tls = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS cannot be set up: {e}"))?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(ByServerName { hub, content }));
+    // HTTP/1.1 only: the framing guard of the proxy reads HTTP/1.
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Some(Arc::new(tls)))
+}
+
+/// The client's address and scheme, and the host it asked for. Forwarded
+/// headers count only from a peer in `server.trusted_proxies`.
+pub fn client_of(
+    headers: &HeaderMap,
+    peer: SocketAddr,
+    tls: bool,
+    trusted: &[IpAddr],
+) -> (IpAddr, bool, Option<String>) {
+    let peer_ip = peer.ip().to_canonical();
+    if !trusted.iter().any(|t| t.to_canonical() == peer_ip) {
+        return (peer_ip, tls, None);
+    }
+    let text = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    // The right-most address that is not itself a trusted proxy: what is
+    // left of it was written by whoever sent the request.
+    let client = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+        .rev()
+        .find(|ip| !trusted.iter().any(|t| t.to_canonical() == *ip))
+        .unwrap_or(peer_ip);
+    let https = match text("x-forwarded-proto") {
+        Some(proto) => proto
+            .split(',')
+            .next()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("https")),
+        None => tls,
+    };
+    let host = text("x-forwarded-host").map(|h| h.split(',').next().unwrap_or(h).trim().to_owned());
+    (client, https, host)
+}
+
+fn set(headers: &mut HeaderMap, name: HeaderName, value: &'static str) {
+    headers
+        .entry(name)
+        .or_insert(HeaderValue::from_static(value));
+}
+
+/// The headers every response of the Hub host carries.
+fn secure(headers: &mut HeaderMap, https: bool) {
+    set(headers, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    set(headers, header::X_FRAME_OPTIONS, "DENY");
+    set(headers, header::REFERRER_POLICY, "no-referrer");
+    set(headers, header::CACHE_CONTROL, "no-store");
+    set(
+        headers,
+        header::CONTENT_SECURITY_POLICY,
+        "default-src 'none'; frame-ancestors 'none'",
+    );
+    set(
+        headers,
+        HeaderName::from_static("cross-origin-resource-policy"),
+        "same-origin",
+    );
+    if https {
+        set(
+            headers,
+            header::STRICT_TRANSPORT_SECURITY,
+            "max-age=31536000",
+        );
+    }
+}
+
+impl Server {
+    fn hub_host(&self) -> &str {
+        &self.app.config.server.hub_host
+    }
+
+    /// Answers one request, whatever its host.
+    pub async fn handle(&self, request: Request<Incoming>, conn: ConnInfo) -> Response<Body> {
+        let trusted = &self.app.config.server.trusted_proxies;
+        let (client, https, forwarded_host) =
+            client_of(request.headers(), conn.peer, conn.tls, trusted);
+        let host_header = request
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+            .or_else(|| request.uri().authority().map(|a| a.as_str().to_owned()))
+            .unwrap_or_default();
+        let raw_host = forwarded_host.unwrap_or(host_header);
+        let host = normalize_host(&raw_host);
+        if host.as_deref() == Some(self.hub_host()) {
+            return self.hub(request, &conn, client, https, &raw_host).await;
+        }
+        if self.app.config.content.mode == ContentMode::Subdomain
+            && self.proxy.is_space_host(&raw_host)
+        {
+            return self.proxy.handle(request, conn).await.map(Body::new);
+        }
+        let id = request_id::generate();
+        let mut response = error_response(
+            Error::new(
+                ErrorCode::RequestInvalid,
+                "This server does not serve the host the request names. Use the Hub's own \
+                 host name, or a space's.",
+            )
+            .into(),
+            Some(StatusCode::MISDIRECTED_REQUEST),
+        );
+        finish(&mut response, &id);
+        response
+    }
+
+    /// A request for the Hub host: the API and the pages.
+    async fn hub(
+        &self,
+        mut request: Request<Incoming>,
+        conn: &ConnInfo,
+        client: IpAddr,
+        https: bool,
+        raw_host: &str,
+    ) -> Response<Body> {
+        let started = Instant::now();
+        let incoming = request
+            .headers()
+            .get(request_id::HEADER)
+            .and_then(|v| v.to_str().ok());
+        let id = request_id::accept_or_generate(incoming);
+        let method = request.method().clone();
+        let span = tracing::info_span!(
+            "http.server",
+            otel.name = "http.server",
+            request_id = %id,
+            http.request.method = %method,
+            url.path = %request.uri().path(),
+            http.response.status_code = tracing::field::Empty,
+        );
+        // The origin this request was addressed to, beside the configured
+        // one: the same Hub may be reached on another port.
+        let scheme = if https { "https" } else { "http" };
+        let own = [
+            self.app.hub_origin.clone(),
+            format!("{scheme}://{}", raw_host.trim().to_ascii_lowercase()),
+        ];
+        let refusal = if let Some(violation) = conn.framing.as_ref().and_then(|w| w.violation()) {
+            Some(Error::new(ErrorCode::RequestInvalid, violation.message()))
+        } else {
+            origin::check(&method, request.headers(), &own).err()
+        };
+        let mut response = match refusal {
+            Some(error) => error_response(error.into(), None),
+            None => {
+                request.extensions_mut().insert(Ctx {
+                    request_id: id.clone(),
+                    client,
+                    https,
+                });
+                let answered = self
+                    .router
+                    .clone()
+                    .oneshot(request.map(Body::new))
+                    .instrument(span.clone())
+                    .await;
+                match answered {
+                    Ok(response) => response,
+                    Err(never) => match never {},
+                }
+            }
+        };
+        plain_error_to_body(&mut response);
+        finish(&mut response, &id);
+        secure(response.headers_mut(), https);
+        let status = response.status().as_u16();
+        span.record("http.response.status_code", status);
+        if let Some(metrics) = &self.app.metrics {
+            metrics.request(started.elapsed(), method.as_str(), status, None);
+        }
+        response
+    }
+}
+
+/// Gives an error answer that is not in the API's shape that shape: the
+/// refusals of the router itself, such as a method a path does not take.
+fn plain_error_to_body(response: &mut Response<Body>) {
+    let status = response.status();
+    if !status.is_client_error() || response.extensions().get::<ErrorMark>().is_some() {
+        return;
+    }
+    let shaped = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t.starts_with("application/json") || t.starts_with("text/html"));
+    if shaped {
+        return;
+    }
+    let (code, message) = match status {
+        StatusCode::NOT_FOUND => (
+            ErrorCode::RequestNotFound,
+            "The Hub has nothing at this address.",
+        ),
+        StatusCode::METHOD_NOT_ALLOWED => (
+            ErrorCode::RequestInvalid,
+            "This address does not take this method.",
+        ),
+        _ => (
+            ErrorCode::RequestInvalid,
+            "The request is not one this address takes; check its body and headers.",
+        ),
+    };
+    *response = error_response(Error::new(code, message).into(), Some(status));
+}
+
+/// Puts the request id on a response: in its headers, and in the body of
+/// an error.
+fn finish(response: &mut Response<Body>, id: &str) {
+    if let Some(ErrorMark(mut body)) = response.extensions_mut().remove::<ErrorMark>() {
+        body.request_id = Some(id.to_owned());
+        let bytes = serde_json::to_vec(&*body).unwrap_or_default();
+        response.headers_mut().remove(header::CONTENT_LENGTH);
+        *response.body_mut() = Body::from(bytes);
+    }
+    if let Ok(value) = HeaderValue::from_str(id) {
+        response.headers_mut().insert(REQUEST_ID, value.clone());
+        response.headers_mut().insert(OPENSEAT_REQUEST_ID, value);
+    }
+}
+
+/// Completes when the Hub was asked to stop.
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    while !*stop.borrow() {
+        if stop.changed().await.is_err() {
+            // The sender is gone without a word: nothing will ask.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn connection<I>(
+    server: Arc<Server>,
+    io: I,
+    peer: SocketAddr,
+    tls: bool,
+    mut stop: watch::Receiver<bool>,
+) where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    // The guard sees the bytes before the HTTP library does.
+    let (guarded, watch) = Guarded::new(io);
+    let info = ConnInfo::new(peer, tls).framing(watch);
+    let service = service_fn(move |request: Request<Incoming>| {
+        let server = Arc::clone(&server);
+        let info = info.clone();
+        async move { Ok::<_, Infallible>(server.handle(request, info).await) }
+    });
+    let conn = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_TIMEOUT)
+        .serve_connection(TokioIo::new(guarded), service)
+        // WebSockets to instances pass through upgrades.
+        .with_upgrades();
+    tokio::pin!(conn);
+    tokio::select! {
+        _ = conn.as_mut() => {}
+        () = stopped(&mut stop) => {
+            conn.as_mut().graceful_shutdown();
+            let _ = conn.await;
+        }
+    }
+}
+
+/// Accepts connections until `stop` turns true, then waits up to `limit`
+/// for the open requests to finish.
+pub async fn serve(
+    server: Arc<Server>,
+    listener: TcpListener,
+    tls: Option<Arc<ServerConfig>>,
+    mut stop: watch::Receiver<bool>,
+    limit: Duration,
+) {
+    let acceptor = tls.map(TlsAcceptor::from);
+    // Every connection holds a sender; the receiver ends when all are gone.
+    let (open, mut all_closed) = mpsc::channel::<()>(1);
+    loop {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            () = stopped(&mut stop) => break,
+        };
+        let (stream, peer) = match accepted {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                // Out of file descriptors, most likely: wait, do not spin.
+                tracing::warn!("accepting a connection failed: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let server = Arc::clone(&server);
+        let acceptor = acceptor.clone();
+        let stop = stop.clone();
+        let open = open.clone();
+        tokio::spawn(async move {
+            let _open = open;
+            match acceptor {
+                Some(acceptor) => {
+                    let handshake =
+                        tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream));
+                    if let Ok(Ok(stream)) = handshake.await {
+                        connection(server, stream, peer, true, stop).await;
+                    }
+                }
+                None => connection(server, stream, peer, false, stop).await,
+            }
+        });
+    }
+    drop(listener);
+    drop(open);
+    if tokio::time::timeout(limit, all_closed.recv())
+        .await
+        .is_err()
+    {
+        tracing::info!("some connections were still open after {limit:?} and are cut");
+    }
+}
+
+/// Keeps `rustls` linked to the provider chosen here even if another
+/// crate of the program asks for the default one.
+pub fn install_crypto_provider() {
+    let _ = rustls::crypto::CryptoProvider::install_default(ring::default_provider());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        map
+    }
+
+    const PEER: &str = "10.0.0.1:5000";
+
+    #[test]
+    fn forwarded_headers_from_a_stranger_are_discarded() {
+        let h = headers(&[
+            ("x-forwarded-for", "203.0.113.9"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-host", "hub.example.com"),
+        ]);
+        let (client, https, host) = client_of(&h, PEER.parse().unwrap(), false, &[]);
+        assert_eq!(client, "10.0.0.1".parse::<IpAddr>().unwrap());
+        assert!(!https);
+        assert_eq!(host, None);
+    }
+
+    #[test]
+    fn a_trusted_proxy_reports_the_client_the_scheme_and_the_host() {
+        let trusted: Vec<IpAddr> = vec!["10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap()];
+        let h = headers(&[
+            // The left-most entry is whatever the client claimed.
+            ("x-forwarded-for", "198.51.100.7, 203.0.113.9, 10.0.0.2"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-host", "hub.example.com"),
+        ]);
+        let (client, https, host) = client_of(&h, PEER.parse().unwrap(), false, &trusted);
+        assert_eq!(client, "203.0.113.9".parse::<IpAddr>().unwrap());
+        assert!(https);
+        assert_eq!(host.as_deref(), Some("hub.example.com"));
+        // Without the headers, the proxy itself is the client.
+        let (client, https, host) =
+            client_of(&HeaderMap::new(), PEER.parse().unwrap(), false, &trusted);
+        assert_eq!(client, "10.0.0.1".parse::<IpAddr>().unwrap());
+        assert!(!https);
+        assert_eq!(host, None);
+    }
+
+    #[test]
+    fn hub_responses_carry_the_security_headers_and_keep_a_page_s_own_policy() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; style-src 'sha256-x'".parse().unwrap(),
+        );
+        secure(&mut h, true);
+        assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(h[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(h[header::CACHE_CONTROL], "no-store");
+        assert!(
+            h[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap()
+                .contains("sha256-x")
+        );
+        assert!(h.contains_key(header::STRICT_TRANSPORT_SECURITY));
+        let mut plain = HeaderMap::new();
+        secure(&mut plain, false);
+        assert!(!plain.contains_key(header::STRICT_TRANSPORT_SECURITY));
+        assert_eq!(
+            plain[header::CONTENT_SECURITY_POLICY],
+            "default-src 'none'; frame-ancestors 'none'"
+        );
+    }
+}

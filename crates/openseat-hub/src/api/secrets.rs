@@ -1,0 +1,77 @@
+//! Secrets of a space. Values go in and never come out.
+
+use super::changes::change_out;
+use super::{ApiResult, Caller, Json, Query, Role, accepted, ok, page, space_for};
+use crate::state::App;
+use axum::extract::{Path, State};
+use axum::response::Response;
+use openseat_store::repo::AccessRepo;
+use openseat_types::api::secrets::{DeleteSecretQuery, PutSecret, SecretSummary};
+use openseat_types::api::tokens::Needed;
+use openseat_types::api::{PageQuery, Timestamp};
+use std::sync::Arc;
+
+pub async fn list(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(name): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> ApiResult<Response> {
+    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let mut items: Vec<SecretSummary> = app
+        .store
+        .list_secrets(granted.space.id)
+        .await?
+        .into_iter()
+        .map(|s| SecretSummary {
+            name: s.name,
+            updated_at: Timestamp::from_millis(s.updated_at),
+        })
+        .collect();
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(ok(&page(
+        items,
+        |s| s.name.clone(),
+        query.after.as_deref(),
+        query.limit,
+    )?))
+}
+
+pub async fn put(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path((name, secret)): Path<(String, String)>,
+    Json(body): Json<PutSecret>,
+) -> ApiResult<Response> {
+    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    let change = app
+        .deployer
+        .set_secret(
+            granted.space.id,
+            caller.user_id(),
+            &secret,
+            &body.value,
+            body.force,
+        )
+        .await?;
+    Ok(accepted(&change_out(&app, change, &granted.space.name)))
+}
+
+pub async fn delete(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path((name, secret)): Path<(String, String)>,
+    Query(query): Query<DeleteSecretQuery>,
+) -> ApiResult<Response> {
+    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    let change = app
+        .deployer
+        .delete_secret(
+            granted.space.id,
+            caller.user_id(),
+            &secret,
+            query.force.unwrap_or(false),
+        )
+        .await?;
+    Ok(accepted(&change_out(&app, change, &granted.space.name)))
+}

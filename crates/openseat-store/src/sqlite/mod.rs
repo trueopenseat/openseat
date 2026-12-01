@@ -76,6 +76,73 @@ impl SqliteStore {
         MIGRATIONS[MIGRATIONS.len() - 1].0
     }
 
+    /// Writes a consistent copy of the whole database to `dest`, which
+    /// must not exist. The copy is one file with no write-ahead log beside
+    /// it, taken while the Hub keeps running.
+    pub async fn backup_into(&self, dest: &Path) -> StoreResult<()> {
+        let Some(dest) = dest.to_str() else {
+            return Err(StoreError::Unavailable(
+                "the backup path is not valid UTF-8".to_owned(),
+            ));
+        };
+        if Path::new(dest).exists() {
+            return Err(StoreError::Unavailable(format!(
+                "{dest} exists already; choose a path that does not"
+            )));
+        }
+        // On the writer's connection, so that the copy is taken between
+        // two writes and never in the middle of one.
+        sqlx::query("VACUUM INTO ?")
+            .bind(dest)
+            .execute(&self.writer)
+            .await
+            .map_err(map_error)?;
+        Ok(())
+    }
+
+    /// Writes a consistent copy of the database at `path` to `dest`, over
+    /// a connection of its own. For the operator's backup command: it only
+    /// reads the database, so it does not take the lock that keeps a
+    /// second Hub away, and works while the Hub runs.
+    pub async fn backup_file(path: &Path, dest: &Path) -> StoreResult<()> {
+        if !path.is_file() {
+            return Err(StoreError::Unavailable(format!(
+                "there is no database at {}",
+                path.display()
+            )));
+        }
+        let Some(dest_text) = dest.to_str() else {
+            return Err(StoreError::Unavailable(
+                "the backup path is not valid UTF-8".to_owned(),
+            ));
+        };
+        if dest.exists() {
+            return Err(StoreError::Unavailable(format!(
+                "{dest_text} exists already; choose a path that does not"
+            )));
+        }
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .busy_timeout(Duration::from_secs(30));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(map_error)?;
+        let done = sqlx::query("VACUUM INTO ?")
+            .bind(dest_text)
+            .execute(&pool)
+            .await
+            .map_err(map_error);
+        pool.close().await;
+        done.map(|_| ())
+    }
+
+    /// Whether the database answers a query now.
+    pub async fn ping(&self) -> bool {
+        sqlx::query("SELECT 1").execute(&self.readers).await.is_ok()
+    }
+
     /// Closes the connections. Outstanding clones stop working.
     pub async fn close(&self) {
         self.writer.close().await;

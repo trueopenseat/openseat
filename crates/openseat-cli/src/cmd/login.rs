@@ -191,6 +191,7 @@ pub fn login(ctx: &Ctx, args: LoginArgs) -> Result<()> {
             username: Some(request.username.clone()),
             token_label: Some(request.label.clone()),
             token_expires_at: Some(response.expires_at),
+            token_id: response.id,
         },
     );
     if file.current.is_none() {
@@ -259,11 +260,17 @@ pub fn logout(ctx: &Ctx) -> Result<()> {
                 server,
                 token: profile.token.clone(),
             })?;
-            match find_token(&client, &profile)? {
-                Some(token) => {
+            // The id the server gave at sign-in; a profile written before
+            // servers sent it is matched by label and expiry.
+            let id = match profile.token_id {
+                Some(id) => Some(id),
+                None => find_token(&client, &profile)?.map(|token| token.id),
+            };
+            match id {
+                Some(id) => {
                     client.send(
                         Method::Delete,
-                        &tokens::token_path(token.id),
+                        &tokens::token_path(id),
                         Payload::Empty,
                         None,
                         Auth::Token,
@@ -285,6 +292,7 @@ pub fn logout(ctx: &Ctx) -> Result<()> {
         stored.token = None;
         stored.token_label = None;
         stored.token_expires_at = None;
+        stored.token_id = None;
     }
     file.save()?;
     let summary = serde_json::json!({

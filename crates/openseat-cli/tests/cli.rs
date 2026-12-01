@@ -112,6 +112,7 @@ fn login_stores_a_token_only_its_owner_can_read() {
             return json(
                 200,
                 &TokenResponse {
+                    id: None,
                     token: TOKEN.into(),
                     expires_at: ts(),
                 },
@@ -174,6 +175,7 @@ fn login_replaces_a_one_time_password_with_the_change_token() {
                 return json(
                     200,
                     &TokenResponse {
+                        id: None,
                         token: TOKEN.into(),
                         expires_at: ts(),
                     },
@@ -1639,6 +1641,7 @@ fn logout_revokes_the_stored_token_and_forgets_it() {
             return json(
                 200,
                 &TokenResponse {
+                    id: None,
                     token: TOKEN.into(),
                     expires_at: ts(),
                 },
@@ -1684,6 +1687,56 @@ fn logout_revokes_the_stored_token_and_forgets_it() {
         "{stored}"
     );
     run(home.command().arg("whoami"), "").expect(3);
+}
+
+#[test]
+fn logout_revokes_by_the_id_the_server_gave_at_sign_in() {
+    use openseat_types::id::TokenId;
+    let mine = TokenId::new();
+    // No list of tokens is served: the id from the sign-in is enough,
+    // and two tokens with one label cannot be confused.
+    let mock = Mock::start(move |r| {
+        if r.is("POST", "/api/v1/auth/token") {
+            return json(
+                200,
+                &TokenResponse {
+                    id: Some(mine),
+                    token: TOKEN.into(),
+                    expires_at: ts(),
+                },
+            );
+        }
+        r.is("DELETE", &format!("/api/v1/tokens/{mine}"))
+            .then_some(Reply::Empty(204))
+    });
+    let home = Home::new();
+    run(
+        home.command().args([
+            "login",
+            "--server",
+            &mock.url,
+            "-u",
+            "alice",
+            "--password-stdin",
+        ]),
+        &format!("{PASSWORD}\n"),
+    )
+    .expect(0);
+    let stored = fs::read_to_string(home.config_path()).unwrap();
+    assert!(stored.contains(&mine.to_string()), "{stored}");
+    let ran = run(home.command().arg("logout"), "").expect(0);
+    assert!(ran.stdout.contains("revoked on the server"), "{ran:#?}");
+    assert_eq!(
+        mock.calls("DELETE", &format!("/api/v1/tokens/{mine}"))
+            .len(),
+        1
+    );
+    assert!(mock.calls("GET", "/api/v1/tokens").is_empty());
+    let stored = fs::read_to_string(home.config_path()).unwrap();
+    assert!(
+        !stored.contains(TOKEN) && !stored.contains(&mine.to_string()),
+        "{stored}"
+    );
 }
 
 #[test]

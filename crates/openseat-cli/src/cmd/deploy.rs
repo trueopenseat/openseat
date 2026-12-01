@@ -272,10 +272,6 @@ fn follow(ctx: &Ctx, client: &Client, deployment: &Deployment, had_version: bool
         eprintln!("\nStopped following. {hint}");
         std::process::exit(130);
     });
-    if deployment.state == DeploymentState::Queued {
-        ctx.out
-            .progress("Queued behind another deployment of this space.");
-    }
     let (result, state) = follow_log(client, &ctx.out, id).inspect_err(|_| {
         eprintln!("{}", follow_hint(id));
     })?;
@@ -383,6 +379,9 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
             "the server at {} does not accept schema_version = {} of openseat.toml; install the CLI release that matches the server",
             client.server, file.schema_version
         )));
+    }
+    if let Some(limits) = &client.meta.limits {
+        bundle::check_limits(&tree, archive.len() as u64, limits)?;
     }
     let space = ensure_space(&client, &ctx.out, &file)?;
     let had_version = space.active_version.is_some();

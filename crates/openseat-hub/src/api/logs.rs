@@ -1,0 +1,284 @@
+//! A space's instance logs and its events, read or followed.
+
+use super::sse::{self, Sender};
+use super::{ApiResult, Caller, Query, Role, invalid, not_found, ok, space_for, user_name};
+use crate::state::{App, now_ms};
+use axum::extract::{Path, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use openseat_exec::InstanceRef;
+use openseat_exec::logs::instance_log;
+use openseat_types::api::logs::{EventsQuery, LogLine, LogLines, LogsQuery, SpaceEvent};
+use openseat_types::api::tokens::Needed;
+use openseat_types::api::{LogStream, MAX_LIMIT, Page, Timestamp, page_limit};
+use openseat_types::event::Event;
+use openseat_types::id::{EventId, InstanceId, SpaceId, UserId};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+
+/// How often a followed space is looked at for new instances and events.
+const POLL: Duration = Duration::from_secs(1);
+
+/// The instances of a space the dispatcher knows, oldest first.
+fn instances_of(app: &App, space: SpaceId) -> Vec<InstanceId> {
+    let mut instances = app
+        .dispatcher
+        .status(space)
+        .map(|status| status.instances)
+        .unwrap_or_default();
+    instances.sort_by_key(|i| i.started_at);
+    instances.into_iter().map(|i| i.id).collect()
+}
+
+/// When an instance last wrote. Its log has no time for each line, so
+/// every line read from the file carries this one.
+fn last_written(app: &App, instance: &InstanceId) -> Option<i64> {
+    let modified = std::fs::metadata(instance_log(&app.layout, instance))
+        .and_then(|m| m.modified())
+        .ok()?;
+    let since_epoch = modified.duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(since_epoch.as_millis()).ok()
+}
+
+/// The lines an instance has written so far, and where its log ends.
+async fn read_all(app: &App, instance: &InstanceId) -> (Vec<String>, u64) {
+    let Ok(stream) = app
+        .backend
+        .logs(&InstanceRef::new(instance.clone()), 0, false)
+        .await
+    else {
+        return (Vec::new(), 0);
+    };
+    let lines = stream.collect().await;
+    let end = lines.last().map_or(0, |line| line.next_offset);
+    (lines.into_iter().map(|line| line.text).collect(), end)
+}
+
+fn line_out(instance: &InstanceId, at: i64, text: String) -> LogLine {
+    LogLine {
+        at: Timestamp::from_millis(at),
+        instance: instance.clone(),
+        // Both streams of an instance go to one file.
+        stream: LogStream::Stdout,
+        text,
+    }
+}
+
+/// The newest `limit` lines of an instance written at or after `since`.
+async fn tail(
+    app: &App,
+    instance: &InstanceId,
+    since: Option<Timestamp>,
+    limit: usize,
+) -> (Vec<LogLine>, u64) {
+    let (texts, end) = read_all(app, instance).await;
+    let at = last_written(app, instance).unwrap_or_else(now_ms);
+    if since.is_some_and(|since| at < since.as_millis()) {
+        return (Vec::new(), end);
+    }
+    let skip = texts.len().saturating_sub(limit);
+    let lines = texts
+        .into_iter()
+        .skip(skip)
+        .map(|text| line_out(instance, at, text))
+        .collect();
+    (lines, end)
+}
+
+async fn follow_instance(
+    app: Arc<App>,
+    sender: Sender,
+    instance: InstanceId,
+    first: Option<(Option<Timestamp>, usize)>,
+) {
+    let mut offset = 0;
+    // What exists when the client connects: its newest lines only.
+    if let Some((since, limit)) = first {
+        let (lines, end) = tail(&app, &instance, since, limit).await;
+        for line in lines {
+            if !sender.send(&line.to_frame()).await {
+                return;
+            }
+        }
+        offset = end;
+    }
+    let Ok(mut stream) = app
+        .backend
+        .logs(&InstanceRef::new(instance.clone()), offset, true)
+        .await
+    else {
+        return;
+    };
+    while let Some(Some(line)) = sender.until_closed(stream.next()).await {
+        let line = line_out(&instance, now_ms(), line.text);
+        if !sender.send(&line.to_frame()).await {
+            return;
+        }
+    }
+}
+
+pub async fn logs(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(name): Path<String>,
+    Query(query): Query<LogsQuery>,
+) -> ApiResult<Response> {
+    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let space = granted.space.id;
+    let known = instances_of(&app, space);
+    if let Some(wanted) = &query.instance
+        && !known.contains(wanted)
+    {
+        return Err(not_found(
+            "instance with this id in the space; `openseat status` lists its instances",
+        ));
+    }
+    let only = query.instance.clone();
+    let chosen = move |all: Vec<InstanceId>| -> Vec<InstanceId> {
+        match &only {
+            Some(one) => all.into_iter().filter(|i| i == one).collect(),
+            None => all,
+        }
+    };
+    let limit = query.limit.unwrap_or(50).clamp(1, MAX_LIMIT) as usize;
+    if !query.follow.unwrap_or(false) {
+        let mut items = Vec::new();
+        for instance in chosen(known) {
+            items.extend(tail(&app, &instance, query.since, limit).await.0);
+        }
+        let skip = items.len().saturating_sub(limit);
+        items.drain(..skip);
+        return Ok(ok(&LogLines { items }));
+    }
+    let since = query.since;
+    Ok(sse::stream(move |sender: Sender| async move {
+        let mut followed: HashSet<InstanceId> = HashSet::new();
+        let mut first = true;
+        loop {
+            for instance in chosen(instances_of(&app, space)) {
+                if followed.insert(instance.clone()) {
+                    // An instance that starts later is followed from its
+                    // first line.
+                    let begin = first.then_some((since, limit));
+                    tokio::spawn(follow_instance(
+                        Arc::clone(&app),
+                        sender.clone(),
+                        instance,
+                        begin,
+                    ));
+                }
+            }
+            first = false;
+            if sender
+                .until_closed(tokio::time::sleep(POLL))
+                .await
+                .is_none()
+            {
+                return;
+            }
+        }
+    }))
+}
+
+/// Turns stored events into what the API shows. The address a request
+/// came from stays in the database.
+struct EventView {
+    names: HashMap<UserId, String>,
+}
+
+impl EventView {
+    async fn out(&mut self, app: &App, event: Event) -> SpaceEvent {
+        let actor = match event.actor_id {
+            Some(id) => {
+                if let std::collections::hash_map::Entry::Vacant(entry) = self.names.entry(id) {
+                    entry.insert(user_name(app, id).await);
+                }
+                self.names.get(&id).filter(|n| !n.is_empty()).cloned()
+            }
+            None => None,
+        };
+        SpaceEvent {
+            id: event.id,
+            at: Timestamp::from_millis(event.created_at),
+            kind: event.kind,
+            reason: event.reason,
+            actor,
+            detail: event.detail,
+        }
+    }
+}
+
+pub async fn events(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(name): Path<String>,
+    Query(query): Query<EventsQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let space = granted.space.id;
+    let since = query.since.map(Timestamp::as_millis);
+    let parse = |id: &str| {
+        id.parse::<EventId>()
+            .map_err(|_| invalid("`after` is not the id of an event of this list."))
+    };
+    let mut view = EventView {
+        names: HashMap::new(),
+    };
+    if !query.follow.unwrap_or(false) {
+        let after = query.after.as_deref().map(parse).transpose()?;
+        let limit = page_limit(query.limit);
+        // Events on their way to the database are written first.
+        app.events.flush().await;
+        let mut rows = app
+            .store
+            .list_events_after(space, after, since, limit + 1)
+            .await?;
+        let more = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        let next = if more {
+            rows.last().map(|e| e.id.to_string())
+        } else {
+            None
+        };
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            items.push(view.out(&app, row).await);
+        }
+        return Ok(ok(&Page { items, next }));
+    }
+    // A client that reconnects goes on after the last event it has.
+    let mut after = match sse::last_event_id(&headers).or(query.after.as_deref()) {
+        Some(id) => Some(parse(id)?),
+        None => None,
+    };
+    Ok(sse::stream(move |sender: Sender| async move {
+        loop {
+            let Ok(rows) = app
+                .store
+                .list_events_after(space, after, since, MAX_LIMIT)
+                .await
+            else {
+                // The database is away; the client connects again.
+                return;
+            };
+            let full = rows.len() == MAX_LIMIT as usize;
+            for row in rows {
+                after = Some(row.id);
+                let event = view.out(&app, row).await;
+                if !sender.send(&event.to_frame()).await {
+                    return;
+                }
+            }
+            if !full
+                && sender
+                    .until_closed(tokio::time::sleep(POLL))
+                    .await
+                    .is_none()
+            {
+                return;
+            }
+        }
+    }))
+}

@@ -1,0 +1,220 @@
+//! Deployments and their log.
+
+use super::sse::{self, Sender};
+use super::{
+    ApiResult, Caller, Json, Query, Role, accepted, not_found, ok, space_by_id_for, space_for,
+    user_name,
+};
+use crate::state::App;
+use axum::extract::{Path, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use openseat_store::model;
+use openseat_store::repo::DeploymentRepo;
+use openseat_types::api::deployments::{
+    CreateDeployment, Deployment, DeploymentLogQuery, DeploymentState,
+};
+use openseat_types::api::tokens::Needed;
+use openseat_types::api::{Page, PageQuery, Timestamp, page_limit};
+use openseat_types::id::{DeploymentId, SpaceName};
+use openseat_types::{Error, ErrorCode};
+use std::sync::Arc;
+
+fn state_out(state: model::DeploymentState) -> DeploymentState {
+    match state {
+        model::DeploymentState::Queued => DeploymentState::Queued,
+        model::DeploymentState::Planning => DeploymentState::Planning,
+        model::DeploymentState::Restoring => DeploymentState::Restoring,
+        model::DeploymentState::Starting => DeploymentState::Starting,
+        model::DeploymentState::Activating => DeploymentState::Activating,
+        model::DeploymentState::Succeeded => DeploymentState::Succeeded,
+        model::DeploymentState::Failed => DeploymentState::Failed,
+        model::DeploymentState::Cancelled => DeploymentState::Cancelled,
+    }
+}
+
+pub async fn deployment_out(
+    app: &App,
+    deployment: model::Deployment,
+    space: &SpaceName,
+) -> ApiResult<Deployment> {
+    let state = state_out(deployment.state);
+    let error = app.deployer.deployment_error(&deployment);
+    let version = match deployment.version_id {
+        Some(id) => app
+            .store
+            .version(id)
+            .await?
+            .and_then(|v| u32::try_from(v.number).ok()),
+        None => None,
+    };
+    Ok(Deployment {
+        id: deployment.id,
+        space: space.clone(),
+        bundle_id: deployment.bundle_id,
+        state,
+        // While it runs, the phase it is in; afterwards, the one that failed.
+        phase: state.phase().or(error.as_ref().and_then(|e| e.phase)),
+        version,
+        error,
+        user: user_name(app, deployment.user_id).await,
+        created_at: Timestamp::from_millis(deployment.created_at),
+        finished_at: deployment.finished_at.map(Timestamp::from_millis),
+    })
+}
+
+pub async fn create(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(name): Path<String>,
+    Json(body): Json<CreateDeployment>,
+) -> ApiResult<Response> {
+    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    // Nothing is built or started on a backend that lacks a protection
+    // the operator requires.
+    let missing = app.missing_protections();
+    if !missing.is_empty() {
+        let names: Vec<&str> = missing.iter().map(|p| p.as_str()).collect();
+        return Err(Error::new(
+            ErrorCode::IsolationProtectionMissing,
+            format!(
+                "This Hub cannot isolate content: the required protection(s) {} are missing. \
+                 The operator runs `openseat-hub check` to see what provides them.",
+                names.join(", ")
+            ),
+        )
+        .with_detail(serde_json::json!({ "missing": names }))
+        .into());
+    }
+    // A bundle of another space is not one this caller may deploy here.
+    match app.store.bundle(body.bundle_id).await? {
+        Some(bundle) if bundle.space_id == granted.space.id => {}
+        _ => {
+            return Err(not_found(
+                "bundle with this id in the space; upload it first",
+            ));
+        }
+    }
+    let deployment = app
+        .deployer
+        .create_deployment(
+            granted.space.id,
+            body.bundle_id,
+            caller.user_id(),
+            body.wait,
+        )
+        .await?;
+    Ok(accepted(
+        &deployment_out(&app, deployment, &granted.space.name).await?,
+    ))
+}
+
+pub async fn list(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(name): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> ApiResult<Response> {
+    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let limit = page_limit(query.limit);
+    let before =
+        match &query.after {
+            Some(after) => Some(after.parse::<DeploymentId>().map_err(|_| {
+                super::invalid("`after` is not the `next` of a page of this list.")
+            })?),
+            None => None,
+        };
+    // One more than the page, to know whether another page follows.
+    let mut rows = app
+        .store
+        .list_deployments(granted.space.id, before, limit + 1)
+        .await?;
+    let more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let next = if more {
+        rows.last().map(|d| d.id.to_string())
+    } else {
+        None
+    };
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        items.push(deployment_out(&app, row, &granted.space.name).await?);
+    }
+    Ok(ok(&Page { items, next }))
+}
+
+/// The deployment with this id, if the caller may see its space.
+async fn find(
+    app: &App,
+    caller: &Caller,
+    id: &str,
+    scope: Needed,
+) -> ApiResult<(model::Deployment, SpaceName)> {
+    let what = "deployment with this id";
+    let id: DeploymentId = id.parse().map_err(|_| not_found(what))?;
+    let Some(deployment) = app.store.deployment(id).await? else {
+        return Err(not_found(what));
+    };
+    let granted = space_by_id_for(
+        app,
+        &caller.p,
+        deployment.space_id,
+        Role::Collaborator,
+        scope,
+        what,
+    )
+    .await?;
+    Ok((deployment, granted.space.name))
+}
+
+pub async fn get(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let (deployment, space) = find(&app, &caller, &id, Needed::Read).await?;
+    Ok(ok(&deployment_out(&app, deployment, &space).await?))
+}
+
+pub async fn cancel(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let (deployment, space) = find(&app, &caller, &id, Needed::Deploy).await?;
+    let deployment = app.deployer.cancel_deployment(deployment.id).await?;
+    Ok(accepted(&deployment_out(&app, deployment, &space).await?))
+}
+
+pub async fn log(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(id): Path<String>,
+    Query(query): Query<DeploymentLogQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let (deployment, _) = find(&app, &caller, &id, Needed::Read).await?;
+    // A client that reconnects says what it has; the stream goes on after it.
+    let after = sse::last_event_id(&headers)
+        .and_then(|id| id.parse::<u64>().ok())
+        .unwrap_or(0);
+    let id = deployment.id;
+    if !query.follow.unwrap_or(false) {
+        let frames = app
+            .deployer
+            .logs()
+            .read(id, after)
+            .iter()
+            .map(|record| record.to_frame())
+            .collect();
+        return Ok(sse::finished(frames));
+    }
+    let mut follower = app.deployer.logs().follow(id, after);
+    Ok(sse::stream(move |sender: Sender| async move {
+        while let Some(record) = sender.until_closed(follower.next()).await.flatten() {
+            if !sender.send(&record.to_frame()).await {
+                break;
+            }
+        }
+    }))
+}

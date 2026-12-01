@@ -1,6 +1,7 @@
 //! Signing in from the CLI, and changing a password.
 
 use super::{Method, Route, Timestamp};
+use crate::id::TokenId;
 use serde::{Deserialize, Serialize};
 
 /// `POST /auth/token`. Needs no token. Body [`TokenRequest`]; answers `200`
@@ -49,6 +50,10 @@ impl std::fmt::Debug for TokenRequest {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenResponse {
+    /// The token's id, by which `openseat logout` revokes it. A server
+    /// older than this field does not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<TokenId>,
     /// The token value. It is not shown again.
     pub token: String,
     pub expires_at: Timestamp,
@@ -126,8 +131,22 @@ mod tests {
 
     #[test]
     fn a_token_response_round_trips() {
+        let id: TokenId = "0193a5b0-7c1e-7000-8000-000000000001".parse().unwrap();
         round_trip(
             &TokenResponse {
+                id: Some(id),
+                token: "ost_abc".into(),
+                expires_at: ts("2026-12-30T00:00:00Z"),
+            },
+            json!({
+                "id": "0193a5b0-7c1e-7000-8000-000000000001",
+                "token": "ost_abc", "expires_at": "2026-12-30T00:00:00.000Z"
+            }),
+        );
+        // A server older than the id still answers a newer client.
+        round_trip(
+            &TokenResponse {
+                id: None,
                 token: "ost_abc".into(),
                 expires_at: ts("2026-12-30T00:00:00Z"),
             },
@@ -172,6 +191,7 @@ mod tests {
                 admin: false
             },
             TokenResponse {
+                id: None,
                 token: secret.into(),
                 expires_at: ts("2026-12-30T00:00:00Z")
             },

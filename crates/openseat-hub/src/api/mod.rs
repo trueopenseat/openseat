@@ -1,0 +1,593 @@
+//! The HTTP API of the Hub host: one module per group of routes, and what
+//! they share. Every route of `openseat_types::api::ROUTES` is mounted in
+//! [`router`].
+
+pub mod access;
+pub mod admin;
+pub mod auth;
+pub mod bundles;
+pub mod changes;
+pub mod content_types;
+pub mod deployments;
+pub mod groups;
+pub mod instances;
+pub mod logs;
+pub mod meta;
+pub mod secrets;
+pub mod spaces;
+pub mod sse;
+pub mod tokens;
+pub mod users;
+pub mod versions;
+
+use crate::state::App;
+use axum::Router;
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{MethodFilter, MethodRouter, on};
+use bytes::Bytes;
+use openseat_auth::Principal;
+use openseat_auth::access::{self as rules, SpaceAccess};
+use openseat_auth::session::CookieKind;
+use openseat_store::model::{AccessRule, Space};
+use openseat_store::repo::{AccessRepo, SpaceRepo, StoreError, UserRepo};
+use openseat_types::api::tokens::Needed;
+use openseat_types::api::{self as types, ErrorBody, Method, Page, Route};
+use openseat_types::id::{SpaceId, SpaceName, UserId};
+use openseat_types::{Error, ErrorCode};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+/// What the listener worked out about a request before it is handled.
+#[derive(Clone, Debug)]
+pub struct Ctx {
+    pub request_id: String,
+    /// The client's address: the peer, or what a trusted proxy reports.
+    pub client: IpAddr,
+    /// Whether the client reached the Hub over HTTPS.
+    pub https: bool,
+}
+
+/// An error of the API. It becomes the flat error body with the status of
+/// its code; the listener adds the request id.
+#[derive(Debug)]
+pub struct ApiError(pub Box<ErrorBody>);
+
+pub type ApiResult<T> = Result<T, ApiError>;
+
+/// Marks a response as an error whose body the listener completes.
+#[derive(Clone, Debug)]
+pub struct ErrorMark(pub Box<ErrorBody>);
+
+/// Marks the answer to a request no route matched.
+#[derive(Clone, Copy, Debug)]
+pub struct Unrouted;
+
+impl From<Error> for ApiError {
+    fn from(e: Error) -> Self {
+        Self(Box::new(e.into()))
+    }
+}
+
+impl From<ErrorBody> for ApiError {
+    fn from(e: ErrorBody) -> Self {
+        Self(Box::new(e))
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(e: StoreError) -> Self {
+        Error::from(e).into()
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        error_response(*self.0, None)
+    }
+}
+
+/// The response of an error. `status` replaces the status of the code,
+/// for the few answers that have a status of their own (`405`, `421`).
+pub fn error_response(body: ErrorBody, status: Option<StatusCode>) -> Response {
+    let status = status
+        .or_else(|| StatusCode::from_u16(body.http_status()).ok())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut response = json_response(status, &body);
+    if let Some(seconds) = body
+        .detail
+        .as_ref()
+        .and_then(|d| d.get("retry_after_s"))
+        .and_then(serde_json::Value::as_u64)
+        && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
+    {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response.extensions_mut().insert(ErrorMark(Box::new(body)));
+    response
+}
+
+pub fn json_response(status: StatusCode, value: &impl Serialize) -> Response {
+    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    let mut response = Response::new(axum::body::Body::from(body));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+pub fn ok(value: &impl Serialize) -> Response {
+    json_response(StatusCode::OK, value)
+}
+
+pub fn created(value: &impl Serialize) -> Response {
+    json_response(StatusCode::CREATED, value)
+}
+
+pub fn accepted(value: &impl Serialize) -> Response {
+    json_response(StatusCode::ACCEPTED, value)
+}
+
+pub fn no_content() -> Response {
+    StatusCode::NO_CONTENT.into_response()
+}
+
+pub fn invalid(message: impl Into<String>) -> ApiError {
+    Error::new(ErrorCode::RequestInvalid, message).into()
+}
+
+pub fn not_found(what: &str) -> ApiError {
+    Error::new(
+        ErrorCode::RequestNotFound,
+        format!("There is no {what}, or you may not see it."),
+    )
+    .into()
+}
+
+pub fn forbidden(message: impl Into<String>) -> ApiError {
+    Error::new(ErrorCode::AuthForbidden, message).into()
+}
+
+/// Who makes the request: the principal of its token or session cookie.
+pub struct Caller {
+    pub p: Principal,
+    pub ctx: Ctx,
+}
+
+impl Caller {
+    pub fn user_id(&self) -> UserId {
+        self.p.user.id
+    }
+
+    /// Only an administrator whose credential has the `admin` scope.
+    pub fn require_admin(&self) -> ApiResult<()> {
+        if rules::may_administer(&self.p.subject()) && self.p.allows(Needed::Admin, None) {
+            Ok(())
+        } else {
+            Err(forbidden(
+                "Only an administrator, with a token that has the `admin` scope, may do this. \
+                 Sign in with `openseat login --admin`.",
+            ))
+        }
+    }
+}
+
+pub fn ctx_of(parts: &Parts) -> Ctx {
+    parts.extensions.get::<Ctx>().cloned().unwrap_or(Ctx {
+        request_id: String::new(),
+        client: IpAddr::from([127, 0, 0, 1]),
+        https: false,
+    })
+}
+
+/// The token of an `Authorization: Bearer` header.
+pub fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty()).then(|| token.trim())
+}
+
+/// The value of the sign-in session cookie.
+pub fn session_cookie<'a>(app: &App, headers: &'a HeaderMap, https: bool) -> Option<&'a str> {
+    let cookies = app.auth.cookies();
+    // Cookies may come in several headers; a value sent twice is refused.
+    let mut found = None;
+    for value in headers.get_all(header::COOKIE) {
+        if let Some(value) = value
+            .to_str()
+            .ok()
+            .and_then(|text| cookies.read(text, CookieKind::Session, https))
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(value);
+        }
+    }
+    found
+}
+
+/// Authenticates a request: a bearer token first, then the session cookie.
+pub async fn authenticate(app: &App, headers: &HeaderMap, ctx: &Ctx) -> ApiResult<Principal> {
+    if let Some(token) = bearer(headers) {
+        return Ok(app
+            .auth
+            .authenticate_bearer(token, Some(ctx.client))
+            .await?);
+    }
+    if let Some(value) = session_cookie(app, headers, ctx.https) {
+        return Ok(app
+            .auth
+            .authenticate_session(value, Some(ctx.client))
+            .await?);
+    }
+    Err(Error::new(
+        ErrorCode::AuthInvalidCredentials,
+        "The request carries no token and no session. Sign in with `openseat login`.",
+    )
+    .into())
+}
+
+impl FromRequestParts<Arc<App>> for Caller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> ApiResult<Self> {
+        let ctx = ctx_of(parts);
+        let p = authenticate(app, &parts.headers, &ctx).await?;
+        Ok(Caller { p, ctx })
+    }
+}
+
+/// A JSON request body. An empty body reads as `{}`.
+pub struct Json<T>(pub T);
+
+/// The most bytes of a JSON body, except where a route allows more.
+const MAX_JSON_BYTES: usize = 1024 * 1024;
+
+impl<T: DeserializeOwned> FromRequest<Arc<App>> for Json<T> {
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, app: &Arc<App>) -> ApiResult<Self> {
+        let bytes = Bytes::from_request(request, app).await.map_err(|e| {
+            if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                invalid("The request body is larger than this request may be.")
+            } else {
+                invalid("The request body could not be read.")
+            }
+        })?;
+        parse_json(&bytes).map(Json)
+    }
+}
+
+pub fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> ApiResult<T> {
+    let bytes = if bytes.iter().all(u8::is_ascii_whitespace) {
+        b"{}"
+    } else {
+        bytes
+    };
+    serde_json::from_slice(bytes).map_err(|e| {
+        invalid(format!(
+            "The request body is not what this request takes: {e}."
+        ))
+    })
+}
+
+/// The query of a request.
+pub struct Query<T>(pub T);
+
+impl<T: DeserializeOwned + Send> FromRequestParts<Arc<App>> for Query<T> {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &Arc<App>) -> ApiResult<Self> {
+        axum::extract::Query::<T>::try_from_uri(&parts.uri)
+            .map(|q| Query(q.0))
+            .map_err(|e| invalid(format!("The query is not what this request takes: {e}.")))
+    }
+}
+
+/// The revision in `If-Match`. A route that takes it refuses a request
+/// without it: an update must say what it read.
+pub struct IfMatch(pub i64);
+
+impl FromRequestParts<Arc<App>> for IfMatch {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &Arc<App>) -> ApiResult<Self> {
+        let value = parts
+            .headers
+            .get(types::IF_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                invalid(
+                    "This update needs an `If-Match` header with the `revision` you read, so \
+                     that it cannot undo someone else's change.",
+                )
+            })?;
+        types::parse_if_match(value)
+            .map(IfMatch)
+            .ok_or_else(|| invalid("`If-Match` must be the `revision` of the resource, a number."))
+    }
+}
+
+/// One page of `items`, which are in the order of the list. `after` is the
+/// key of the last item of the page before.
+pub fn page<T>(
+    items: Vec<T>,
+    key: impl Fn(&T) -> String,
+    after: Option<&str>,
+    limit: Option<u32>,
+) -> ApiResult<Page<T>> {
+    let limit = types::page_limit(limit) as usize;
+    let start =
+        match after {
+            None => 0,
+            Some(after) => items
+                .iter()
+                .position(|item| key(item) == after)
+                .ok_or_else(|| {
+                    invalid(
+                        "`after` is not the `next` of a page of this list; start again without it.",
+                    )
+                })?
+                + 1,
+        };
+    let mut rest: Vec<T> = items.into_iter().skip(start).collect();
+    let more = rest.len() > limit;
+    rest.truncate(limit);
+    let next = if more { rest.last().map(&key) } else { None };
+    Ok(Page { items: rest, next })
+}
+
+/// The least role a request needs on a space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Viewer,
+    Collaborator,
+    Owner,
+}
+
+/// A space the caller may act on, with its rules.
+pub struct Granted {
+    pub space: Space,
+    pub rules: Vec<AccessRule>,
+}
+
+async fn grant(
+    app: &App,
+    p: &Principal,
+    space: Space,
+    role: Role,
+    scope: Needed,
+) -> ApiResult<Granted> {
+    let stored = app.store.list_access_rules(space.id).await?;
+    let subject = p.subject();
+    let access = SpaceAccess::of(&space, &stored);
+    // A space the caller may not even open does not exist for them.
+    if !rules::may_open(rules::Who::User(&subject), &access) {
+        return Err(not_found("space with this name"));
+    }
+    let allowed = match role {
+        Role::Viewer => true,
+        Role::Collaborator => rules::may_deploy(&subject, &access),
+        Role::Owner => rules::may_manage_access(&subject, &access),
+    };
+    if !allowed {
+        let needed = if role == Role::Owner {
+            "an owner"
+        } else {
+            "a collaborator"
+        };
+        return Err(forbidden(format!(
+            "You must be {needed} of space `{}` to do this. Ask an owner of the space.",
+            space.name
+        )));
+    }
+    p.require(scope, Some(&space.name))?;
+    Ok(Granted {
+        space,
+        rules: stored,
+    })
+}
+
+/// The space with this name, if the caller has the role and the scope.
+pub async fn space_for(
+    app: &App,
+    p: &Principal,
+    name: &str,
+    role: Role,
+    scope: Needed,
+) -> ApiResult<Granted> {
+    let Ok(name) = name.parse::<SpaceName>() else {
+        return Err(not_found("space with this name"));
+    };
+    let Some(space) = app.store.space_by_name(name.as_str()).await? else {
+        return Err(not_found("space with this name"));
+    };
+    grant(app, p, space, role, scope).await
+}
+
+/// The same for a space known by its id, as a deployment or change names it.
+pub async fn space_by_id_for(
+    app: &App,
+    p: &Principal,
+    id: SpaceId,
+    role: Role,
+    scope: Needed,
+    what: &str,
+) -> ApiResult<Granted> {
+    let Some(space) = app.store.space(id).await? else {
+        return Err(not_found(what));
+    };
+    grant(app, p, space, role, scope)
+        .await
+        .map_err(|e| match e.0.code {
+            ErrorCode::RequestNotFound => not_found(what),
+            _ => e,
+        })
+}
+
+/// A user's name for display; empty for an account that was deleted.
+pub async fn user_name(app: &App, id: UserId) -> String {
+    match app.store.user(id).await {
+        Ok(Some(user)) => user.name,
+        _ => String::new(),
+    }
+}
+
+fn filter(method: Method) -> MethodFilter {
+    match method {
+        Method::Get => MethodFilter::GET,
+        Method::Post => MethodFilter::POST,
+        Method::Put => MethodFilter::PUT,
+        Method::Patch => MethodFilter::PATCH,
+        Method::Delete => MethodFilter::DELETE,
+    }
+}
+
+trait Mount {
+    fn mount<H, T>(self, route: &Route, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static;
+}
+
+impl Mount for Router<Arc<App>> {
+    fn mount<H, T>(self, route: &Route, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        let method_router: MethodRouter<Arc<App>> = on(filter(route.method), handler);
+        self.route(route.path, method_router)
+    }
+}
+
+async fn unrouted() -> Response {
+    let mut response = error_response(
+        Error::new(
+            ErrorCode::RequestNotFound,
+            "The Hub has nothing at this address. The API is under /api/v1.",
+        )
+        .into(),
+        None,
+    );
+    response.extensions_mut().insert(Unrouted);
+    response
+}
+
+/// The API and the pages of the Hub host.
+pub fn router(app: Arc<App>) -> Router {
+    use types::{
+        access as t_access, admin as t_admin, auth as t_auth, bundles as t_bundles,
+        changes as t_changes, content_types as t_types, deployments as t_deployments,
+        groups as t_groups, instances as t_instances, logs as t_logs, meta as t_meta,
+        secrets as t_secrets, spaces as t_spaces, tokens as t_tokens, users as t_users,
+        versions as t_versions,
+    };
+    let detect_limit = t_types::MAX_DETECT_CONTENT_BYTES * 2 + t_types::MAX_DETECT_FILES * 512;
+    let api = Router::new()
+        .mount(&t_meta::GET, meta::get)
+        .mount(&t_auth::TOKEN, auth::token)
+        .mount(&t_auth::PASSWORD, auth::password)
+        .mount(&t_users::ME, users::me)
+        .mount(&t_spaces::LIST, spaces::list)
+        .mount(&t_spaces::CREATE, spaces::create)
+        .mount(&t_spaces::GET, spaces::get)
+        .mount(&t_spaces::UPDATE, spaces::update)
+        .mount(&t_spaces::DELETE, spaces::delete)
+        .mount(&t_bundles::UPLOAD, bundles::upload)
+        .mount(&t_deployments::CREATE, deployments::create)
+        .mount(&t_deployments::LIST, deployments::list)
+        .mount(&t_deployments::GET, deployments::get)
+        .mount(&t_deployments::CANCEL, deployments::cancel)
+        .mount(&t_deployments::LOG, deployments::log)
+        .mount(&t_versions::LIST, versions::list)
+        .mount(&t_versions::ACTIVATE, versions::activate)
+        .mount(&t_changes::GET, changes::get)
+        .mount(&t_instances::LIST, instances::list)
+        .mount(&t_instances::RESTART, instances::restart)
+        .mount(&t_logs::LOGS, logs::logs)
+        .mount(&t_logs::EVENTS, logs::events)
+        .mount(&t_access::GET, access::get)
+        .mount(&t_access::PUT, access::put)
+        .mount(&t_secrets::LIST, secrets::list)
+        .mount(&t_secrets::PUT, secrets::put)
+        .mount(&t_secrets::DELETE, secrets::delete)
+        .mount(&t_types::LIST, content_types::list)
+        .route(
+            t_types::DETECT.path,
+            on(filter(t_types::DETECT.method), content_types::detect)
+                .layer(DefaultBodyLimit::max(detect_limit)),
+        )
+        .mount(&t_users::LIST, users::list)
+        .mount(&t_users::CREATE, users::create)
+        .mount(&t_users::GET, users::get)
+        .mount(&t_users::UPDATE, users::update)
+        .mount(&t_users::DELETE, users::delete)
+        .mount(&t_groups::LIST, groups::list)
+        .mount(&t_groups::CREATE, groups::create)
+        .mount(&t_groups::GET, groups::get)
+        .mount(&t_groups::PUT, groups::put)
+        .mount(&t_groups::DELETE, groups::delete)
+        .mount(&t_tokens::LIST, tokens::list)
+        .mount(&t_tokens::CREATE, tokens::create)
+        .mount(&t_tokens::DELETE, tokens::delete)
+        .mount(&t_admin::STATUS, admin::status)
+        .layer(DefaultBodyLimit::max(MAX_JSON_BYTES));
+    api.merge(crate::web::routes())
+        .fallback(unrouted)
+        .with_state(app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_is_cut_into_pages_that_join_without_gaps() {
+        let items: Vec<u32> = (1..=5).collect();
+        let key = |n: &u32| n.to_string();
+        let first = page(items.clone(), key, None, Some(2)).unwrap();
+        assert_eq!(first.items, [1, 2]);
+        assert_eq!(first.next.as_deref(), Some("2"));
+        let second = page(items.clone(), key, first.next.as_deref(), Some(2)).unwrap();
+        assert_eq!(second.items, [3, 4]);
+        let last = page(items.clone(), key, second.next.as_deref(), Some(2)).unwrap();
+        assert_eq!(last.items, [5]);
+        assert_eq!(last.next, None);
+        // A page that ends exactly at the end of the list is the last one.
+        let all = page(items.clone(), key, None, Some(5)).unwrap();
+        assert_eq!(all.next, None);
+        // A value that is not of this list is refused, not ignored.
+        let err = page(items, key, Some("nine"), None).unwrap_err();
+        assert_eq!(err.0.code, ErrorCode::RequestInvalid);
+    }
+
+    #[test]
+    fn a_bearer_token_is_read_whatever_the_case_of_the_scheme() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(bearer(&headers), None);
+        headers.insert(header::AUTHORIZATION, "bearer ost_abc".parse().unwrap());
+        assert_eq!(bearer(&headers), Some("ost_abc"));
+        headers.insert(header::AUTHORIZATION, "Basic dXNlcg==".parse().unwrap());
+        assert_eq!(bearer(&headers), None);
+        headers.insert(header::AUTHORIZATION, "Bearer  ".parse().unwrap());
+        assert_eq!(bearer(&headers), None);
+    }
+
+    #[test]
+    fn an_empty_body_reads_as_an_empty_object() {
+        let read: types::versions::ActivateVersion = parse_json(b"").unwrap();
+        assert!(!read.keep_settings);
+        let err = parse_json::<types::deployments::CreateDeployment>(b"").unwrap_err();
+        assert_eq!(err.0.code, ErrorCode::RequestInvalid);
+        let err = parse_json::<types::versions::ActivateVersion>(b"{\"x\":1}").unwrap_err();
+        assert!(err.0.message.contains("unknown field"), "{}", err.0.message);
+    }
+}

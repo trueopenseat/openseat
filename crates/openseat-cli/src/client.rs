@@ -126,6 +126,7 @@ impl Client {
                 content_mode: api::meta::ContentMode::Subdomain,
                 content_domain: None,
                 features: Vec::new(),
+                limits: None,
             },
         };
         let reply = client.send(

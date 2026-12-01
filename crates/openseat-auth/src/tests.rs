@@ -847,7 +847,7 @@ async fn a_return_path_that_could_leave_the_space_is_refused() {
             space.id,
             hub.now()
         );
-        let state = StateValue::new(hub.signer.sign(SignPurpose::Routing, payload.as_bytes()));
+        let state = StateValue::new(hub.signer.sign(SignPurpose::State, payload.as_bytes()));
         let err = hub
             .auth
             .authorize(Some(&signed_in.value), space.id, &state)
@@ -870,12 +870,14 @@ async fn a_return_path_that_could_leave_the_space_is_refused() {
         .authorize(Some(&signed_in.value), space.id, &identity)
         .await
         .unwrap_err();
-    // Nor is a routing value that lacks the state's first line.
-    let routing = StateValue::new(hub.signer.sign(SignPurpose::Routing, b"{\"node\":\"n1\"}"));
-    hub.auth
-        .authorize(Some(&signed_in.value), space.id, &routing)
-        .await
-        .unwrap_err();
+    // Nor is a routing value, whatever it holds.
+    for payload in [payload.as_bytes(), b"{\"node\":\"n1\"}".as_slice()] {
+        let routing = StateValue::new(hub.signer.sign(SignPurpose::Routing, payload));
+        hub.auth
+            .authorize(Some(&signed_in.value), space.id, &routing)
+            .await
+            .unwrap_err();
+    }
 
     // The Hub's own paths on the space host are not a place to return to.
     for path in ["/.openseat/callback?code=x", "/.openseat"] {

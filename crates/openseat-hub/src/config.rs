@@ -1,0 +1,244 @@
+//! The configuration file, and what each crate takes from it.
+
+use openseat_auth::{AuthConfig, SpaceOrigins};
+use openseat_content::{BuiltinOptions, Limits, Registry};
+use openseat_deploy::{AddressRule, DeployConfig};
+use openseat_exec::Interpreter;
+use openseat_exec::env::BuildSettings;
+use openseat_telemetry::TelemetryConfig;
+use openseat_types::api::meta::ContentMode;
+use openseat_types::config::{BackendKind, HubConfig};
+use openseat_types::paths::{DEFAULT_RUN_DIR, Layout};
+use std::path::Path;
+
+/// The node id of a Hub on one host.
+pub const NODE_ID: &str = "local";
+
+/// Variables of the Hub's own environment that builds get too: what an
+/// operator sets on the service at a site whose network inspects TLS.
+/// Nothing of a space is among them.
+const BUILD_ENV_FROM_HUB: &[&str] = &["SSL_CERT_FILE", "UV_NATIVE_TLS", "UV_SYSTEM_CERTS"];
+
+/// Reads and checks the configuration file. The message names the file and
+/// the key, and says what to change.
+pub fn load(path: &Path) -> Result<HubConfig, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        format!(
+            "cannot read the configuration file {}: {e}. Give its path with `--config`.",
+            path.display()
+        )
+    })?;
+    HubConfig::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Where the Hub keeps its files. The runtime directory of the testing
+/// backend is inside the data directory, so that an unprivileged Hub needs
+/// no `/run/openseat`.
+pub fn layout(config: &HubConfig) -> Layout {
+    let data = &config.server.data_dir;
+    match config.default_backend().kind {
+        BackendKind::Systemd => Layout::new(data, DEFAULT_RUN_DIR),
+        BackendKind::Process => Layout::new(data, data.join("run")),
+    }
+}
+
+/// Whether the listener itself speaks TLS.
+pub fn listens_tls(config: &HubConfig) -> bool {
+    config.server.tls_cert.is_some()
+}
+
+/// The scheme browsers use: `https`, except on a development machine that
+/// serves plain HTTP and says so with `server.allow_insecure_cookies`.
+pub fn scheme(config: &HubConfig) -> &'static str {
+    if listens_tls(config) || !config.server.allow_insecure_cookies {
+        "https"
+    } else {
+        "http"
+    }
+}
+
+/// The port browsers use, when it is not the default of the scheme. A Hub
+/// that serves plain HTTP for a reverse proxy is reached on the proxy's
+/// port, which is taken to be the default.
+pub fn public_port(config: &HubConfig) -> Option<u16> {
+    let behind_proxy = !listens_tls(config) && !config.server.allow_insecure_cookies;
+    let port = config.server.listen.port();
+    let default = if scheme(config) == "https" { 443 } else { 80 };
+    (!behind_proxy && port != default).then_some(port)
+}
+
+fn with_port(host: &str, port: Option<u16>) -> String {
+    match port {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    }
+}
+
+/// The Hub's own origin, for example `https://hub.example.com`.
+pub fn hub_origin(config: &HubConfig) -> String {
+    format!(
+        "{}://{}",
+        scheme(config),
+        with_port(&config.server.hub_host, public_port(config))
+    )
+}
+
+pub fn auth_config(config: &HubConfig) -> AuthConfig {
+    let space_origins = SpaceOrigins {
+        scheme: scheme(config).to_owned(),
+        domain: config.content.domain.clone().unwrap_or_default(),
+        port: public_port(config),
+    };
+    let mut auth = AuthConfig::new(hub_origin(config), space_origins);
+    auth.allow_insecure_cookies = config.server.allow_insecure_cookies;
+    auth.cache_ttl = config.access.cache_ttl.as_std();
+    auth.max_stale = config.access.max_stale.as_std();
+    auth
+}
+
+pub fn deploy_config(config: &HubConfig) -> DeployConfig {
+    let mut deploy = DeployConfig::from_hub(config, NODE_ID);
+    // The address a space is told and shown includes the port of a
+    // development listener.
+    deploy.address = match config.content.mode {
+        ContentMode::Subdomain => AddressRule::Subdomain {
+            scheme: scheme(config).to_owned(),
+            domain: with_port(
+                config.content.domain.as_deref().unwrap_or_default(),
+                public_port(config),
+            ),
+        },
+        ContentMode::SameOrigin => AddressRule::SameOrigin {
+            origin: hub_origin(config),
+        },
+    };
+    deploy
+}
+
+pub fn build_settings(config: &HubConfig) -> BuildSettings {
+    let interpreters = |list: &[openseat_types::config::Interpreter]| {
+        list.iter()
+            .map(|i| Interpreter {
+                version: i.version.clone(),
+                path: i.path.clone(),
+            })
+            .collect()
+    };
+    let backend = match config.default_backend().kind {
+        BackendKind::Systemd => "systemd",
+        BackendKind::Process => "process",
+    };
+    BuildSettings {
+        uv: config.tools.uv.clone(),
+        renv_version: config.tools.renv_version.clone(),
+        allowed_hosts: config.repositories.allowed_hosts.clone(),
+        r_repository: config.repositories.r.clone().unwrap_or_default(),
+        python: interpreters(&config.interpreters.python),
+        r: interpreters(&config.interpreters.r),
+        timeout: config.builds.timeout.as_std(),
+        max_concurrent: config.builds.concurrent as usize,
+        backend: backend.to_owned(),
+        extra_env: BUILD_ENV_FROM_HUB
+            .iter()
+            .filter_map(|name| Some(((*name).to_owned(), std::env::var(name).ok()?)))
+            .collect(),
+        // Every Python environment gets the launch scripts as it is built:
+        // an environment is shared by its lockfile, whatever type the
+        // space that built it has.
+        python_scripts: openseat_content::RUNTIME_SCRIPTS
+            .iter()
+            .map(|script| (script.file_name.to_owned(), script.text.to_owned()))
+            .collect(),
+    }
+}
+
+/// The content types of this release, with the configured limits.
+pub fn registry(config: &HubConfig) -> openseat_types::Result<Registry> {
+    Registry::builtin_with(BuiltinOptions {
+        include_unverified_r: false,
+        limits: Limits {
+            eval_timeout: config.content_types.eval_timeout.as_std(),
+            eval_memory: config.content_types.eval_memory.as_bytes(),
+            max_file: config.content_types.max_file.as_bytes(),
+        },
+    })
+}
+
+pub fn telemetry_config(config: &HubConfig) -> TelemetryConfig {
+    TelemetryConfig::new(
+        config.telemetry.otlp_endpoint.clone(),
+        "openseat-hub",
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(extra: &str) -> HubConfig {
+        HubConfig::parse(&format!(
+            "[server]\nhub_host = \"hub.example.com\"\n{extra}\n[content]\nmode = \"subdomain\"\n\
+             domain = \"apps.example.com\"\n[[interpreters.python]]\nversion = \"3.13\"\n\
+             path = \"/usr/bin/python3\"\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_hub_behind_a_reverse_proxy_is_https_on_the_default_port() {
+        let c = config("listen = \"127.0.0.1:8080\"");
+        assert_eq!(hub_origin(&c), "https://hub.example.com");
+        assert_eq!(
+            deploy_config(&c).address.address("sales").url,
+            "https://sales.apps.example.com/"
+        );
+    }
+
+    #[test]
+    fn a_development_listener_keeps_its_port_in_every_address() {
+        let c = config("listen = \"127.0.0.1:8080\"\nallow_insecure_cookies = true");
+        assert_eq!(hub_origin(&c), "http://hub.example.com:8080");
+        assert_eq!(
+            deploy_config(&c).address.address("sales").url,
+            "http://sales.apps.example.com:8080/"
+        );
+        let auth = auth_config(&c);
+        assert_eq!(
+            auth.space_origins.origin(&"sales".parse().unwrap()),
+            "http://sales.apps.example.com:8080"
+        );
+        assert!(auth.allow_insecure_cookies);
+    }
+
+    #[test]
+    fn a_tls_listener_on_443_names_no_port() {
+        let c = config("tls_cert = \"/etc/c.pem\"\ntls_key = \"/etc/k.pem\"");
+        assert_eq!(hub_origin(&c), "https://hub.example.com");
+        let c = config(
+            "listen = \"0.0.0.0:8443\"\ntls_cert = \"/etc/c.pem\"\ntls_key = \"/etc/k.pem\"",
+        );
+        assert_eq!(hub_origin(&c), "https://hub.example.com:8443");
+    }
+
+    #[test]
+    fn the_testing_backend_keeps_its_runtime_files_in_the_data_directory() {
+        let c = config("data_dir = \"/tmp/x\"");
+        assert_eq!(layout(&c), Layout::new("/tmp/x", DEFAULT_RUN_DIR));
+        let c = HubConfig::parse(
+            "[server]\nhub_host = \"localhost\"\ndata_dir = \"/tmp/x\"\n[content]\n\
+             mode = \"subdomain\"\ndomain = \"apps.test\"\n[[interpreters.python]]\n\
+             version = \"3.13\"\npath = \"/usr/bin/python3\"\n[[backends]]\nname = \"t\"\n\
+             kind = \"process\"\ndefault = true\n",
+        )
+        .unwrap();
+        assert_eq!(layout(&c), Layout::new("/tmp/x", "/tmp/x/run"));
+        assert_eq!(build_settings(&c).backend, "process");
+    }
+
+    #[test]
+    fn a_missing_file_says_how_to_name_one() {
+        let err = load(Path::new("/nonexistent/hub.toml")).unwrap_err();
+        assert!(err.contains("--config"), "{err}");
+    }
+}

@@ -86,6 +86,36 @@ impl EventRepo for SqliteStore {
     }
 }
 
+impl SqliteStore {
+    /// The events of a space after the event `after`, oldest first, and
+    /// only those created at or after `since`. For reading the log forward
+    /// and for following it.
+    pub async fn list_events_after(
+        &self,
+        space: SpaceId,
+        after: Option<EventId>,
+        since: Option<Millis>,
+        limit: u32,
+    ) -> StoreResult<Vec<Event>> {
+        sqlx::query(
+            "SELECT * FROM events
+             WHERE space_id = ?1 AND (?2 IS NULL OR id > ?2)
+               AND (?3 IS NULL OR created_at >= ?3)
+             ORDER BY id ASC LIMIT ?4",
+        )
+        .bind(space.to_string())
+        .bind(after.map(|a| a.to_string()))
+        .bind(since)
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?
+        .iter()
+        .map(event_from)
+        .collect()
+    }
+}
+
 enum Message {
     Event(Box<Event>),
     Flush(oneshot::Sender<()>),

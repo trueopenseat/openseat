@@ -1,3 +1,126 @@
-//! The Hub server.
+//! The Hub server binary: `serve`, and the operator's commands.
 
-fn main() {}
+use clap::{Parser, Subcommand};
+use openseat_hub::{backup, check, config, interpreters, startup};
+use openseat_types::api::Timestamp;
+use openseat_types::paths::DEFAULT_CONFIG_FILE;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+/// The Open Seat Hub server.
+#[derive(Parser)]
+#[command(name = "openseat-hub", version, about, max_term_width = 100)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(clap::Args)]
+struct ConfigArg {
+    /// The configuration file.
+    #[arg(long, value_name = "FILE", default_value = DEFAULT_CONFIG_FILE)]
+    config: PathBuf,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the server.
+    Serve(ConfigArg),
+    /// Validate the configuration and test the host, without starting.
+    Check(ConfigArg),
+    /// Create the first administrator and print its one-time password.
+    InitAdmin {
+        #[command(flatten)]
+        config: ConfigArg,
+        /// The administrator's user name.
+        #[arg(long, default_value = "admin")]
+        username: String,
+        #[arg(long)]
+        email: Option<String>,
+    },
+    /// Find installed Python and R and print them as configuration.
+    DetectInterpreters,
+    /// Write a consistent copy of the database and the keys into DIR.
+    Backup {
+        #[command(flatten)]
+        config: ConfigArg,
+        /// An empty or absent directory.
+        dir: PathBuf,
+    },
+}
+
+async fn init_admin(config: ConfigArg, username: &str, email: Option<&str>) -> Result<(), String> {
+    let config = config::load(&config.config)?;
+    // The database belongs to one process. A running Hub holds it.
+    let app = startup::build(config, None).await.map_err(|e| {
+        format!("{e}\nRun `init-admin` while the Hub service is stopped, then start it.")
+    })?;
+    let made = app.auth.init_admin(username, email).await;
+    app.events.flush().await;
+    app.store.close().await;
+    let made = made.map_err(|e| e.message)?;
+    eprintln!(
+        "Administrator `{}` created. Sign in with `openseat login --admin` and this one-time \
+         password, which is shown only now and is valid until {}:",
+        made.user.name,
+        Timestamp::from_millis(made.expires_at)
+    );
+    println!("{}", made.password);
+    Ok(())
+}
+
+async fn run(cli: Cli) -> Result<ExitCode, String> {
+    match cli.command {
+        Command::Serve(config) => startup::serve(&config.config).await?,
+        Command::Check(config) => {
+            let (text, ok) = check::run(&config.config).await;
+            print!("{text}");
+            if !ok {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        Command::InitAdmin {
+            config,
+            username,
+            email,
+        } => init_admin(config, &username, email.as_deref()).await?,
+        Command::DetectInterpreters => print!("{}", interpreters::run_command()),
+        Command::Backup { config, dir } => {
+            let config = config::load(&config.config)?;
+            print!("{}", backup::run(&config, &dir).await?);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("openseat-hub: cannot start: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(cli)) {
+        Ok(code) => code,
+        Err(problem) => {
+            eprintln!("openseat-hub: {problem}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_command_line_definition_is_consistent() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+}

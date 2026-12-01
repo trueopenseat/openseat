@@ -90,7 +90,11 @@ mod tests {
     use super::*;
     use crate::Keys;
 
-    const PURPOSES: [SignPurpose; 2] = [SignPurpose::Routing, SignPurpose::Identity];
+    const PURPOSES: [SignPurpose; 3] = [
+        SignPurpose::Routing,
+        SignPurpose::Identity,
+        SignPurpose::State,
+    ];
 
     fn signer() -> (tempfile::TempDir, HmacSigner) {
         let tmp = tempfile::tempdir().unwrap();

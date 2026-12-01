@@ -1,0 +1,166 @@
+//! Users: the caller's own account, and administration.
+
+use super::{ApiResult, Caller, IfMatch, Json, Query, created, no_content, not_found, ok, page};
+use crate::state::App;
+use axum::extract::{Path, State};
+use axum::response::Response;
+use openseat_auth::admin::UserChange;
+use openseat_store::model::{self, ServerRole as StoredRole};
+use openseat_store::repo::{GroupRepo, StoreError, UserRepo};
+use openseat_types::api::tokens::Needed;
+use openseat_types::api::users::{CreateUser, UpdateUser, User, UserListQuery};
+use openseat_types::api::{ServerRole, Timestamp};
+use std::sync::Arc;
+
+pub fn role_out(role: StoredRole) -> ServerRole {
+    match role {
+        StoredRole::Admin => ServerRole::Admin,
+        StoredRole::Publisher => ServerRole::Publisher,
+        StoredRole::Viewer => ServerRole::Viewer,
+    }
+}
+
+pub fn role_in(role: ServerRole) -> StoredRole {
+    match role {
+        ServerRole::Admin => StoredRole::Admin,
+        ServerRole::Publisher => StoredRole::Publisher,
+        ServerRole::Viewer => StoredRole::Viewer,
+    }
+}
+
+/// A user as the API shows it. The password hash never leaves the store.
+pub async fn user_out(app: &App, user: model::User, otp: Option<String>) -> ApiResult<User> {
+    let groups = app.store.list_groups_of_user(user.id).await?;
+    let mut groups: Vec<String> = groups.into_iter().map(|g| g.name).collect();
+    groups.sort();
+    Ok(User {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: role_out(user.role),
+        disabled: user.disabled,
+        must_change_password: user.must_change_password,
+        groups,
+        revision: user.revision,
+        created_at: Timestamp::from_millis(user.created_at),
+        updated_at: Timestamp::from_millis(user.updated_at),
+        one_time_password: otp,
+    })
+}
+
+async fn by_name(app: &App, name: &str) -> ApiResult<model::User> {
+    app.store
+        .user_by_name(name)
+        .await?
+        .ok_or_else(|| not_found("user with this name"))
+}
+
+pub async fn me(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
+    caller.p.require(Needed::Read, None)?;
+    Ok(ok(&user_out(&app, caller.p.user.clone(), None).await?))
+}
+
+pub async fn list(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Query(query): Query<UserListQuery>,
+) -> ApiResult<Response> {
+    caller.require_admin()?;
+    let mut users = app.store.list_users().await?;
+    if let Some(q) = query.q.as_deref().map(str::to_lowercase) {
+        users.retain(|u| {
+            u.name.to_lowercase().contains(&q)
+                || u.email
+                    .as_deref()
+                    .is_some_and(|e| e.to_lowercase().contains(&q))
+        });
+    }
+    users.sort_by(|a, b| a.name.cmp(&b.name));
+    let page = page(
+        users,
+        |u| u.name.clone(),
+        query.after.as_deref(),
+        query.limit,
+    )?;
+    let mut items = Vec::with_capacity(page.items.len());
+    for user in page.items {
+        items.push(user_out(&app, user, None).await?);
+    }
+    Ok(ok(&openseat_types::api::Page {
+        items,
+        next: page.next,
+    }))
+}
+
+pub async fn create(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Json(body): Json<CreateUser>,
+) -> ApiResult<Response> {
+    let made = app
+        .auth
+        .create_user(
+            &caller.p,
+            &body.name,
+            body.email.as_deref(),
+            role_in(body.role),
+        )
+        .await?;
+    Ok(created(
+        &user_out(&app, made.user, Some(made.password)).await?,
+    ))
+}
+
+pub async fn get(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(name): Path<String>,
+) -> ApiResult<Response> {
+    caller.require_admin()?;
+    Ok(ok(&user_out(&app, by_name(&app, &name).await?, None).await?))
+}
+
+pub async fn update(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(name): Path<String>,
+    IfMatch(revision): IfMatch,
+    Json(body): Json<UpdateUser>,
+) -> ApiResult<Response> {
+    caller.require_admin()?;
+    let mut user = by_name(&app, &name).await?;
+    if user.revision != revision {
+        return Err(StoreError::Conflict.into());
+    }
+    if body.email.is_some() || body.role.is_some() || body.disabled.is_some() {
+        let change = UserChange {
+            email: body.email.clone(),
+            role: body.role.map(role_in),
+            disabled: body.disabled,
+        };
+        user = app
+            .auth
+            .update_user(&caller.p, user.id, revision, change)
+            .await?;
+    }
+    let mut otp = None;
+    if body.reset_password {
+        let reset = app.auth.reset_password(&caller.p, user.id).await?;
+        user = reset.user;
+        otp = Some(reset.password);
+    }
+    Ok(ok(&user_out(&app, user, otp).await?))
+}
+
+pub async fn delete(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(name): Path<String>,
+) -> ApiResult<Response> {
+    caller.require_admin()?;
+    let user = by_name(&app, &name).await?;
+    app.auth
+        .delete_user(&caller.p, user.id, user.revision)
+        .await?;
+    Ok(no_content())
+}

@@ -1,0 +1,116 @@
+//! `GET /admin/status`: what an operator checks first.
+
+use super::meta::meta_of;
+use super::{ApiResult, Caller, ok};
+use crate::state::{App, has_protection};
+use axum::extract::State;
+use axum::response::Response;
+use openseat_exec::env::Platform;
+use openseat_store::sqlite::SqliteStore;
+use openseat_types::api::admin::{
+    AdminStatus, BackendStatus, DatabaseStatus, HostBudget, NodeStatus, ProtectionStatus,
+    VersionsStatus,
+};
+use openseat_types::config::Protection;
+use openseat_types::plan::PLAN_VERSION;
+use openseat_types::units::ByteSize;
+use std::path::Path;
+use std::sync::Arc;
+
+/// The first line a tool prints for `--version`, without the tool's name.
+pub async fn tool_version(tool: &Path) -> Option<String> {
+    let output = tokio::process::Command::new(tool)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.lines().next()?.trim();
+    let version = line.split_whitespace().nth(1).unwrap_or(line);
+    (!version.is_empty()).then(|| version.to_owned())
+}
+
+pub fn host_name() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .or_else(|_| std::fs::read_to_string("/etc/hostname"))
+        .map(|name| name.trim().to_owned())
+        .unwrap_or_default()
+}
+
+pub fn platform_text() -> String {
+    let platform = Platform::detect();
+    format!("{} {} {}", platform.os, platform.os_version, platform.arch)
+}
+
+pub async fn status_of(app: &App) -> AdminStatus {
+    let caps = app.backend.capabilities();
+    let required = app.required_protections();
+    let protections: Vec<ProtectionStatus> = Protection::ALL
+        .into_iter()
+        .map(|name| ProtectionStatus {
+            name,
+            present: has_protection(&caps, name),
+            required: required.contains(&name),
+        })
+        .collect();
+    let ready = protections.iter().all(|p| p.present || !p.required);
+    // What the dispatcher runs now, and what it may use at most.
+    let mut instances = 0u32;
+    let mut memory = 0u64;
+    for space in app.dispatcher.spaces() {
+        let Some(status) = app.dispatcher.status(space) else {
+            continue;
+        };
+        let live = status
+            .instances
+            .iter()
+            .filter(|i| !i.state.is_terminal())
+            .count() as u32;
+        instances += live;
+        if let Ok(Some(spec)) = app.deployer.wanted_spec(space).await {
+            memory += u64::from(live) * spec.settings.memory.as_bytes();
+        }
+    }
+    let meta = meta_of(app);
+    AdminStatus {
+        node: NodeStatus {
+            id: crate::config::NODE_ID.to_owned(),
+            host: host_name(),
+            platform: platform_text(),
+        },
+        backend: BackendStatus {
+            name: app.backend_config.name.clone(),
+            kind: app.backend_config.kind,
+            protections,
+            ready,
+        },
+        database: DatabaseStatus {
+            kind: "sqlite".to_owned(),
+            available: app.store.ping().await,
+            schema_version: u32::try_from(SqliteStore::schema_version()).unwrap_or(0),
+        },
+        versions: VersionsStatus {
+            hub: meta.server_version,
+            api: meta.api_versions,
+            project_schema: meta.project_schema_versions,
+            plan: PLAN_VERSION,
+            uv: tool_version(&app.config.tools.uv).await,
+            renv: (!app.config.interpreters.r.is_empty())
+                .then(|| app.config.tools.renv_version.clone()),
+        },
+        host_budget: HostBudget {
+            instances,
+            max_instances: app.config.limits.host_instances,
+            memory: ByteSize::from_bytes(memory),
+            max_memory: app.config.limits.host_memory,
+        },
+        content_mode: app.config.content.mode,
+        warnings: app.warnings(),
+    }
+}
+
+pub async fn status(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
+    caller.require_admin()?;
+    Ok(ok(&status_of(&app).await))
+}

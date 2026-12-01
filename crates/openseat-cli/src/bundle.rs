@@ -3,6 +3,7 @@
 //! that the server recognises a bundle it already has.
 
 use crate::output::{Failure, Result};
+use openseat_types::api::meta::Limits;
 use openseat_types::error::{BundleRejection, Error, ErrorCode};
 use openseat_types::project;
 use std::io::Write;
@@ -219,6 +220,32 @@ pub fn link_stays_inside(rel: &str, target: &Path) -> bool {
     true
 }
 
+/// Refuses a bundle the server would refuse, before it is uploaded. The
+/// server checks again; this only saves the upload.
+pub fn check_limits(tree: &Tree, archive_len: u64, limits: &Limits) -> Result<()> {
+    if archive_len > limits.bundle_bytes {
+        return Err(rejected(
+            BundleRejection::TooLarge,
+            format!(
+                "the bundle is {} packed and the server accepts at most {}; leave files out with {IGNORE_FILE}, or ask the operator to raise limits.bundle_size",
+                human_size(archive_len),
+                human_size(limits.bundle_bytes)
+            ),
+        ));
+    }
+    let files = tree.entries.len() as u64;
+    if files > limits.bundle_files {
+        return Err(rejected(
+            BundleRejection::TooManyFiles,
+            format!(
+                "the bundle has {files} files and the server accepts at most {}; leave files out with {IGNORE_FILE}, or ask the operator to raise limits.bundle_files",
+                limits.bundle_files
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn rejected(reason: BundleRejection, message: String) -> Failure {
     Error::new(ErrorCode::DeployBundleRejected, message)
         .with_detail(reason)
@@ -432,5 +459,41 @@ mod tests {
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(1536), "1.5 KiB");
         assert_eq!(human_size(5 * 1024 * 1024), "5.0 MiB");
+    }
+    #[test]
+    fn a_bundle_over_the_server_s_limits_is_refused_before_it_is_sent() {
+        let entry = |rel: &str| Entry {
+            rel: rel.to_owned(),
+            path: PathBuf::from(rel),
+            kind: Kind::File { size: 1 },
+            mode: 0o644,
+        };
+        let tree = Tree {
+            entries: vec![entry("openseat.toml"), entry("main.py"), entry("uv.lock")],
+            secrets: Vec::new(),
+            too_large: Vec::new(),
+        };
+        let limits = Limits {
+            bundle_bytes: 1000,
+            bundle_files: 3,
+        };
+        check_limits(&tree, 1000, &limits).unwrap();
+        let rejection = |failure: Failure| match failure {
+            Failure::Api(body) => {
+                assert_eq!(body.code, ErrorCode::DeployBundleRejected);
+                (body.detail.clone().unwrap(), body.message.clone())
+            }
+            _ => panic!("not an API-shaped failure"),
+        };
+        let (detail, message) = rejection(check_limits(&tree, 1001, &limits).unwrap_err());
+        assert_eq!(detail, "too_large");
+        assert!(message.contains("limits.bundle_size"), "{message}");
+        let fewer = Limits {
+            bundle_files: 2,
+            ..limits
+        };
+        let (detail, message) = rejection(check_limits(&tree, 10, &fewer).unwrap_err());
+        assert_eq!(detail, "too_many_files");
+        assert!(message.contains("3 files"), "{message}");
     }
 }

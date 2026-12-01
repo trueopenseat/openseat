@@ -26,10 +26,11 @@ use openseat_types::paths::Layout;
 use openseat_types::spec::{InstanceMetadata, InstanceSpec};
 use rustix::process::{Pid, Signal};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
 
@@ -42,6 +43,9 @@ pub const DEFAULT_MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
 const META_FILE: &str = "meta.json";
 const EXIT_FILE: &str = "exit.json";
 const POLL: Duration = Duration::from_millis(20);
+/// How often removing a runtime directory is tried again when a file
+/// appeared in it meanwhile.
+const REMOVE_PASSES: u32 = 10;
 /// How long to wait for a process to disappear after `SIGKILL`.
 const KILL_WAIT: Duration = Duration::from_secs(5);
 
@@ -79,6 +83,9 @@ pub struct ProcessBackend {
     layout: Layout,
     options: ProcessOptions,
     builder: Arc<EnvBuilder>,
+    /// The instances this process started and whose exit it has yet to
+    /// record. For these, "the process is gone" is not yet "lost".
+    recording: Arc<Mutex<HashSet<InstanceId>>>,
 }
 
 impl ProcessBackend {
@@ -92,6 +99,7 @@ impl ProcessBackend {
             layout,
             options,
             builder,
+            recording: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -132,6 +140,10 @@ impl ProcessBackend {
 
     /// The metadata, the status, and whether the process has ended without
     /// its exit being recorded yet.
+    fn is_recording(&self, instance: &InstanceId) -> bool {
+        lock(&self.recording).contains(instance)
+    }
+
     fn status_in(&self, dir: &Path) -> (Option<InstanceMetadata>, Status, bool) {
         let lost = Status::Exited {
             code: None,
@@ -158,6 +170,20 @@ impl ProcessBackend {
         };
         (Some(state.metadata), status, unrecorded_exit)
     }
+}
+
+fn lock(set: &Mutex<HashSet<InstanceId>>) -> std::sync::MutexGuard<'_, HashSet<InstanceId>> {
+    set.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn is_lost(status: &Status) -> bool {
+    matches!(
+        status,
+        Status::Exited {
+            reason: ExitReason::Lost,
+            ..
+        }
+    )
 }
 
 fn exit_status(exit: ExitFile) -> Status {
@@ -248,10 +274,22 @@ impl Backend for ProcessBackend {
         if let Some(state) = read_json::<StateFile>(&dir.join(META_FILE)) {
             end_process(state.pid, state.start_time, grace).await?;
         }
-        match std::fs::remove_dir_all(&dir) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(io_error("cannot remove the runtime directory", &e)),
+        // The task that records how the process ended may write its file
+        // while the directory is being emptied; another pass removes it.
+        let mut passes = 0;
+        loop {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                        && passes < REMOVE_PASSES =>
+                {
+                    passes += 1;
+                    tokio::time::sleep(POLL).await;
+                }
+                Err(e) => return Err(io_error("cannot remove the runtime directory", &e)),
+            }
         }
     }
 
@@ -297,11 +335,19 @@ impl Backend for ProcessBackend {
         }
         let (_, mut status, mut unrecorded) = self.status_in(&dir);
         // Between a child's exit and the record of it there is a moment in
-        // which only "ended" is known. Give the record that moment.
+        // which only "ended" is known: the child is a zombie, or it was
+        // reaped and its exit is being written. Give the record that moment.
         let deadline = Instant::now() + Duration::from_millis(500);
-        while unrecorded && Instant::now() < deadline {
+        while (unrecorded || (self.is_recording(&instance.instance_id) && is_lost(&status)))
+            && Instant::now() < deadline
+        {
             tokio::time::sleep(POLL).await;
             (_, status, unrecorded) = self.status_in(&dir);
+        }
+        // The record may have been written between the last look and the
+        // end of the wait.
+        if is_lost(&status) {
+            (_, status, _) = self.status_in(&dir);
         }
         Ok(status)
     }
@@ -427,22 +473,23 @@ impl ProcessBackend {
         }
         let exit_path = dir.join(EXIT_FILE);
         let meta_path = dir.join(META_FILE);
+        let recording = Arc::clone(&self.recording);
+        let id = spec.instance_id.clone();
+        lock(&recording).insert(id.clone());
         tokio::spawn(async move {
-            let exit = match child.wait().await {
-                Ok(status) => {
-                    use std::os::unix::process::ExitStatusExt;
-                    ExitFile {
-                        code: status.code(),
-                        signal: status.signal(),
-                    }
+            if let Ok(status) = child.wait().await {
+                use std::os::unix::process::ExitStatusExt;
+                let exit = ExitFile {
+                    code: status.code(),
+                    signal: status.signal(),
+                };
+                // Only while the directory is still this instance's: `stop`
+                // may have removed it, and the id is never used twice.
+                if read_json::<StateFile>(&meta_path).is_some_and(|s| s == state) {
+                    let _ = write_json(&exit_path, &exit);
                 }
-                Err(_) => return,
-            };
-            // Only while the directory is still this instance's: `stop` may
-            // have removed it, and the id is never used twice.
-            if read_json::<StateFile>(&meta_path).is_some_and(|s| s == state) {
-                let _ = write_json(&exit_path, &exit);
             }
+            lock(&recording).remove(&id);
         });
         Ok(())
     }

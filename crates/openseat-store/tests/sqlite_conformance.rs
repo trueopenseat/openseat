@@ -5,6 +5,7 @@ use openseat_store::conformance;
 use openseat_store::repo::{EventRepo, StoreError, UserRepo};
 use openseat_store::sqlite::{EventWriter, SqliteStore};
 use openseat_types::event::{Event, EventSink};
+use openseat_types::id::SpaceId;
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -139,4 +140,94 @@ fn conformance_user() -> openseat_store::model::User {
         otp_expires_at: None,
         disabled: false,
     }
+}
+
+#[tokio::test]
+async fn a_backup_is_a_database_another_store_can_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("hub.db"), 1)
+        .await
+        .unwrap();
+    let space = SpaceId::new();
+    store
+        .insert_events(&[Event::new("kept", 5).space(space)])
+        .await
+        .unwrap();
+    let copy = dir.path().join("copy.db");
+    store.backup_into(&copy).await.unwrap();
+    // A second backup never overwrites the first.
+    assert!(store.backup_into(&copy).await.is_err());
+    // Written after the backup: not in it.
+    store
+        .insert_events(&[Event::new("later", 6).space(space)])
+        .await
+        .unwrap();
+    // The operator's command copies beside a Hub that has the database
+    // open, and sees what was written since.
+    let beside = dir.path().join("beside.db");
+    SqliteStore::backup_file(&dir.path().join("hub.db"), &beside)
+        .await
+        .unwrap();
+    assert!(
+        SqliteStore::backup_file(&dir.path().join("hub.db"), &beside)
+            .await
+            .is_err()
+    );
+    assert!(
+        SqliteStore::backup_file(&dir.path().join("none.db"), &dir.path().join("x.db"))
+            .await
+            .is_err()
+    );
+    let second = SqliteStore::open(&beside, 7).await.unwrap();
+    assert_eq!(
+        second
+            .list_events(Some(space), None, 10)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    let restored = SqliteStore::open(&copy, 7).await.unwrap();
+    let kinds: Vec<String> = restored
+        .list_events(Some(space), None, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    assert_eq!(kinds, ["kept"]);
+    assert!(restored.ping().await);
+}
+
+#[tokio::test]
+async fn events_are_read_forward_from_an_id_and_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("hub.db"), 1)
+        .await
+        .unwrap();
+    let space = SpaceId::new();
+    let mut events = Vec::new();
+    for n in 0..5 {
+        // Ids are made in time order; a pause keeps them apart.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        events.push(Event::new(format!("e{n}"), 100 + n).space(space));
+    }
+    events.push(Event::new("other space", 100).space(SpaceId::new()));
+    store.insert_events(&events).await.unwrap();
+    let kinds = |list: Vec<Event>| list.into_iter().map(|e| e.kind).collect::<Vec<_>>();
+    let all = store
+        .list_events_after(space, None, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(kinds(all), ["e0", "e1", "e2", "e3", "e4"]);
+    let after = store
+        .list_events_after(space, Some(events[1].id), None, 2)
+        .await
+        .unwrap();
+    assert_eq!(kinds(after), ["e2", "e3"]);
+    let since = store
+        .list_events_after(space, None, Some(103), 10)
+        .await
+        .unwrap();
+    assert_eq!(kinds(since), ["e3", "e4"]);
 }

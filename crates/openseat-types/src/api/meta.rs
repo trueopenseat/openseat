@@ -30,6 +30,19 @@ pub struct Meta {
     pub content_domain: Option<String>,
     /// Names of optional features that are enabled. Empty in stage 1.
     pub features: Vec<String>,
+    /// What the server accepts, so that a client can refuse a bundle
+    /// before uploading it. A server older than this field sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Limits>,
+}
+
+/// The limits a client can check for itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    /// The largest bundle archive, in bytes: `limits.bundle_size`.
+    pub bundle_bytes: u64,
+    /// The most files a bundle may hold: `limits.bundle_files`.
+    pub bundle_files: u64,
 }
 
 #[cfg(test)]
@@ -48,11 +61,16 @@ mod tests {
                 content_mode: ContentMode::Subdomain,
                 content_domain: Some("example-apps.com".into()),
                 features: vec![],
+                limits: Some(Limits {
+                    bundle_bytes: 1 << 30,
+                    bundle_files: 50_000,
+                }),
             },
             json!({
                 "server_version": "0.1.0", "api_versions": ["v1"],
                 "project_schema_versions": [1], "content_mode": "subdomain",
-                "content_domain": "example-apps.com", "features": []
+                "content_domain": "example-apps.com", "features": [],
+                "limits": { "bundle_bytes": 1_073_741_824u64, "bundle_files": 50_000 }
             }),
         );
         round_trip(&ContentMode::SameOrigin, json!("same-origin"));
@@ -68,5 +86,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(meta.api_versions, ["v1", "v2"]);
+        // An older server names no limits; the client then checks none.
+        assert_eq!(meta.limits, None);
     }
 }

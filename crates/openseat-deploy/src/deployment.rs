@@ -395,10 +395,14 @@ impl<S: Store + 'static> Deployer<S> {
             .result(deployment.id)
             .and_then(|result| result.error);
         Some(stored.unwrap_or_else(|| {
-            ErrorBody::from(Error::new(
-                code,
-                "the deployment failed; its log is no longer kept",
-            ))
+            // No result in the log: the Hub stopped before it wrote one,
+            // or the log is past its retention.
+            let message = if code == ErrorCode::DeployInterrupted {
+                "the Hub stopped while the deployment was in progress; deploy again"
+            } else {
+                "the deployment failed; its log is no longer kept"
+            };
+            ErrorBody::from(Error::new(code, message))
         }))
     }
 

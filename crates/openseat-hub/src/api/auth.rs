@@ -1,0 +1,67 @@
+//! `POST /auth/token` and `POST /auth/password`: the CLI's sign-in.
+
+use super::{
+    ApiResult, Ctx, Json, authenticate, bearer, ctx_of, invalid, no_content, ok, parse_json,
+};
+use crate::state::App;
+use axum::extract::{FromRequestParts, State};
+use axum::http::HeaderMap;
+use axum::http::request::Parts;
+use axum::response::Response;
+use bytes::Bytes;
+use openseat_types::api::auth::{CHANGE_TOKEN_PREFIX, PasswordRequest, TokenRequest};
+use std::convert::Infallible;
+use std::sync::Arc;
+
+impl<S: Sync> FromRequestParts<S> for Ctx {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        Ok(ctx_of(parts))
+    }
+}
+
+pub async fn token(
+    State(app): State<Arc<App>>,
+    ctx: Ctx,
+    Json(request): Json<TokenRequest>,
+) -> ApiResult<Response> {
+    let issued = app.auth.exchange_password(&request, ctx.client).await?;
+    Ok(ok(&issued))
+}
+
+pub async fn password(
+    State(app): State<Arc<App>>,
+    ctx: Ctx,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    // An account with a one-time password holds a change token and
+    // nothing else; it proves the one-time password was known.
+    if let Some(token) = bearer(&headers).filter(|t| t.starts_with(CHANGE_TOKEN_PREFIX)) {
+        let request: PasswordRequest = parse_json(&body)?;
+        app.auth
+            .change_password_with_token(token, &request.new_password, Some(ctx.client))
+            .await?;
+        return Ok(no_content());
+    }
+    // Who asks is settled before what they ask is read.
+    let p = authenticate(&app, &headers, &ctx).await?;
+    let request: PasswordRequest = parse_json(&body)?;
+    let Some(current) = &request.current_password else {
+        return Err(invalid(
+            "Give `current_password` as well: a signed-in user proves the current password to \
+             set a new one.",
+        ));
+    };
+    app.auth
+        .change_password(
+            p.user.id,
+            current,
+            &request.new_password,
+            p.session,
+            ctx.client,
+        )
+        .await?;
+    Ok(no_content())
+}

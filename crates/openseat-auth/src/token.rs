@@ -244,6 +244,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .detail(token_detail(&issued.token, &user.name));
         self.record(event);
         Ok(TokenResponse {
+            id: Some(issued.token.id),
             token: issued.value,
             expires_at: Timestamp::from_millis(expires_at),
         })

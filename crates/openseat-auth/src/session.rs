@@ -34,8 +34,8 @@ pub const CALLBACK_PATH: &str = "/.openseat/callback";
 /// Where the Hub host decides whether to hand out a code.
 pub const AUTHORIZE_PATH: &str = "/auth/authorize";
 
-/// The first line of a state's payload. Routing values are signed with the
-/// same purpose and never start with it, so one cannot pass for the other.
+/// The first line of a state's payload. A state is also signed for a
+/// purpose of its own, so a routing value can never pass for one.
 const STATE_TAG: &str = "openseat.state.v1";
 
 /// When a session that was used at `now` ends if it is not used again.
@@ -320,7 +320,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let state = self
             .inner
             .signer
-            .sign(SignPurpose::Routing, payload.as_bytes());
+            .sign(SignPurpose::State, payload.as_bytes());
         let redirect = format!(
             "{}{AUTHORIZE_PATH}?space={space_id}&state={state}",
             self.inner.config.hub_origin
@@ -337,7 +337,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let payload = self
             .inner
             .signer
-            .verify(SignPurpose::Routing, state.expose())?;
+            .verify(SignPurpose::State, state.expose())?;
         let text = String::from_utf8(payload).ok()?;
         let mut parts = text.splitn(5, '\n');
         if parts.next()? != STATE_TAG {
