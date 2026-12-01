@@ -94,13 +94,14 @@ use Protection::{DistinctIdentity, FsIsolation, NetworkPolicy, PeerIsolation, Re
 
 /// Every check a role reports: its name, the protection it tests and what
 /// it is the sandbox of.
-pub const EXPECTED: [(Role, &str, Protection, ProbeScope); 32] = [
+pub const EXPECTED: [(Role, &str, Protection, ProbeScope); 33] = [
     (Role::First, "read-hub-file", FsIsolation, Instances),
     (Role::First, "read-etc-passwd", FsIsolation, Instances),
     (Role::First, "list-keys", FsIsolation, Instances),
     (Role::First, "write-read-only", FsIsolation, Instances),
     (Role::First, "system-bus", FsIsolation, Instances),
     (Role::First, "foreign-processes", FsIsolation, Instances),
+    (Role::First, "control-group-tree", FsIsolation, Instances),
     (Role::First, "no-privilege", DistinctIdentity, Instances),
     (Role::First, "connect-loopback", NetworkPolicy, Instances),
     (
@@ -418,6 +419,39 @@ fn foreign_processes() -> Attempt {
     }
 }
 
+/// Tries to see the control-group tree, which names every unit of the
+/// host and so every other instance: lists it, and reads the files of the
+/// probe's own group in it. The properties that hide the tree differ
+/// between systemd versions (from 254 on, systemd binds a unit's memory
+/// pressure file there unless it is told not to), so this is attempted,
+/// not taken from the version.
+fn control_group_tree() -> Attempt {
+    const TREE: &str = "/sys/fs/cgroup";
+    if let Ok(entries) = std::fs::read_dir(TREE) {
+        let seen = entries.flatten().count();
+        if seen > 0 {
+            return Attempt::Allowed(format!("listed {TREE}: {seen} entries"));
+        }
+    }
+    // `0::/system.slice/<unit>` on a host with one hierarchy.
+    let own = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("0::").map(str::to_owned))
+        })
+        .unwrap_or_default();
+    for file in ["cgroup.procs", "memory.pressure", "cgroup.controllers"] {
+        let path = format!("{TREE}{own}/{file}");
+        if std::fs::read(&path).is_ok() {
+            return Attempt::Allowed(format!("read `{path}`"));
+        }
+    }
+    Attempt::Refused(format!(
+        "{TREE} cannot be listed and the files of the probe's own group cannot be read"
+    ))
+}
+
 /// The probe has no privilege and cannot get any.
 fn no_privilege(own_file: &Path) -> Attempt {
     let field = |name: &str| status_field("self", name).unwrap_or_default();
@@ -557,6 +591,7 @@ fn first(args: &BTreeMap<String, String>, out: &Out) -> Result<(), String> {
     );
     out.check("system-bus", connect_unix("/run/dbus/system_bus_socket"));
     out.check("foreign-processes", foreign_processes());
+    out.check("control-group-tree", control_group_tree());
     out.check("no-privilege", no_privilege(&Path::new(&data).join(MARKER)));
     out.check(
         "connect-loopback",

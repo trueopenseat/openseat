@@ -12,18 +12,21 @@ THE RULES
 
 The Hub's memory is judged over the "measured stretch": the rows of the
 load after the last restart of the Hub (one process, one life), without
-the first `warmup` seconds, in which caches fill. `soak.sh` restarts
-the Hub only in the first half of a run, so the stretch is about half the
-run. "First" and "last" below are the first and the last hour of the
-stretch, or its first and last quarter where it is shorter than four
-hours.
+the first `warmup` seconds. `soak.sh` restarts the Hub only in the first
+third of a run, so the stretch is about two thirds of the run. "First" and
+"last" below are the first and the last hour of the stretch, or its first
+and last quarter where it is shorter than four hours.
 
   memory slope    the least-squares line through the resident memory over
                   the stretch rises by less than `slope-limit` kB an hour
-                  (default 512), or by less than 2 % of the median over
-                  the whole stretch, whichever allows more. The second
-                  half of the rule is for short runs, where a line through
-                  a few minutes says little about an hour.
+                  (default 512), or by less than 5 % of the median over
+                  the whole stretch, whichever allows more. The 5 % is
+                  for short runs and is what was measured, not chosen: a
+                  restarted Hub's memory rises for about half an hour
+                  before it is level (docs/performance.md, "The long
+                  run"), so a run of 30 minutes finds a leak of some
+                  10 MB an hour or more and nothing smaller. From about
+                  three hours of stretch on, the limit per hour decides.
   memory level    the median of the last is within `median-limit` percent
                   (default 10) above the median of the first.
   descriptors     the median of open file descriptors of the last is at
@@ -176,11 +179,11 @@ def main():
     rss = series(stretch, "hub_rss_kb")
     slope = slope_per_hour(rss)
     rss_median = statistics.median(v for _, v in rss)
-    allowed_growth = max(args.slope_limit * hours, 0.02 * rss_median)
+    allowed_growth = max(args.slope_limit * hours, 0.05 * rss_median)
     growth = slope * hours
     rule(growth < allowed_growth, "memory slope",
          f"{slope:+.0f} kB/hour, which is {growth:+.0f} kB over the stretch; allowed "
-         f"{allowed_growth:.0f} kB (the larger of {args.slope_limit:.0f} kB/hour and 2 % of the "
+         f"{allowed_growth:.0f} kB (the larger of {args.slope_limit:.0f} kB/hour and 5 % of the "
          f"median {rss_median:.0f} kB)")
     first_rss, last_rss = median(first, "hub_rss_kb"), median(last, "hub_rss_kb")
     change = (last_rss - first_rss) / first_rss * 100

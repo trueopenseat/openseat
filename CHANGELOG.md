@@ -57,6 +57,14 @@ See the status and the known limitations in the [README](./README.md).
   unit binds and its abstract Unix sockets are reachable by nothing
   outside it. The warning about the backend now follows the probe's result
   on the host at hand.
+- systemd 252 to 257. The helper reads the running systemd's version,
+  refuses to start below 252, and starts units with the properties that
+  version knows (systemd 252 of RHEL 9 refused every unit for
+  `MemoryPressureWatch`). A network namespace that its unit left behind
+  (seen with systemd 257 of Debian 13) is removed by a unit of its own, and
+  by a starting helper. The probe also attempts to see the control-group
+  tree. The helper warns when `/etc/nsswitch.conf` does not list `systemd`.
+  What was run on which platform is in `docs/platforms.md`.
 - The documentation in `docs/`, and a test that fails when an error code
   has no entry in `docs/troubleshooting.md`.
 - `content.mode = "same-origin"`, the development mode: every space under
@@ -75,9 +83,29 @@ See the status and the known limitations in the [README](./README.md).
   list of root certificates (`webpki-roots`); it uses the system's, as
   before. One advisory is accepted with its reason in `deny.toml`.
 - The performance targets, measured once: `docs/performance.md`.
+- `tests/e2e/upgrade.sh`: one package version installed over another with a
+  space serving, and the way back with the backup restored. So far rehearsed
+  in a systemd in private namespaces, not run with `apt-get`.
+  `OPENSEAT_RELEASE_VERSION` makes `scripts/build-release.sh` build the same
+  source under a second version for it.
+- Release signing: `scripts/build-release.sh --sign` writes detached OpenPGP
+  signatures of the package, the client archive and `SHA256SUMS`;
+  `scripts/verify-release.sh` checks a download with `gpgv` and the public
+  key; `tests/e2e/signing.sh` tests both with a key of its own. The project
+  has no release key yet.
+- `tests/soak/soak.sh`: the long run under light load, with a verdict on the
+  Hub's memory and on what it leaves on the host; `.github/workflows/soak.yml`
+  runs it for hours on the installed package. See `docs/performance.md`.
 
 ### Fixed
 
+- Streamlit and the R types did not start under the packaged Hub: it runs
+  with `UMask=0077`, so the launch script it wrote into an environment could
+  not be read by the instance's user. The mode is now set. Found by the long
+  run on the installed package; the host tests start the Hub with another
+  umask.
+- The Hub's unit is ordered after the helper's service, so that an upgrade,
+  which restarts both, starts the new Hub against the new helper.
 - A probe on a busy machine could report attempts as not made and so leave
   a protection unestablished until the Hub was restarted. The cause: the
   helper asked systemd about a probe unit whose start was still queued, was

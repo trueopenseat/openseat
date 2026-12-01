@@ -2,7 +2,8 @@
 """Light, continuous load on a Hub, for tests/soak/soak.sh.
 
     load.py --target target.json deploy            deploy the fixtures
-    load.py --target target.json run --seconds N   drive the load
+    load.py --target target.json run --seconds N [--speed F] [--no-restarts]
+                                                   drive the load
     load.py --target target.json delete            delete the spaces
 
 Four spaces: the FastAPI, Shiny for Python and Streamlit fixtures of the
@@ -18,9 +19,9 @@ time is over, what the acceptance tests do one at a time:
                FastAPI space, and the new value seen in its answer
   cold         the idle space is left alone until it has no instance,
                then asked again: a cold start
-  restart      the Hub is restarted three times in the first half of the
-               run, and every space must answer again. The second half
-               has no restart, so that the Hub's memory can be judged
+  restart      the Hub is restarted three times in the first third of the
+               run, and every space must answer again. The rest of the
+               run has no restart, so that the Hub's memory can be judged
                over one long life of one process.
 
 Redeploys, settings changes, cold starts and restarts take turns, so that
@@ -203,9 +204,10 @@ class Counts:
 
 
 class Load:
-    def __init__(self, target, seconds, out):
+    def __init__(self, target, seconds, out, speed=1.0, restarts=True):
         self.target = target
         self.seconds = seconds
+        self.speed = speed
         self.out = out
         self.counts = Counts()
         self.began = time.monotonic()
@@ -220,10 +222,10 @@ class Load:
         self.greeting = "hello"
         # How often each thing happens: more often in a short run, so
         # that a short run does all of them several times.
-        self.redeploy_every = min(600.0, max(60.0, seconds / 20))
-        self.settings_every = min(900.0, max(100.0, seconds / 12))
-        self.cold_every = min(300.0, max(60.0, seconds / 30))
-        self.restart_at = [seconds * k / 6 for k in (1, 2, 3)]
+        self.redeploy_every = min(600.0, max(60.0, seconds / 20)) / speed
+        self.settings_every = min(900.0, max(100.0, seconds / 12)) / speed
+        self.cold_every = min(300.0, max(60.0, seconds / 30)) / speed
+        self.restart_at = [seconds * k / 9 for k in (1, 2, 3)] if restarts else []
 
     def excused(self):
         return self.restarting or time.monotonic() < self.excused_until
@@ -412,11 +414,12 @@ class Load:
             return json.loads(body)["fixture"] == "fastapi"
 
         tasks = [
-            self.requests(API, "/", 0.25, is_api),
-            self.requests(SHINY, "/", 5.0, lambda body: b"shiny" in body.lower()),
-            self.requests(STREAMLIT, "/_stcore/health", 2.0, lambda body: body.strip() == b"ok"),
-            self.sessions("shiny", self.shiny_session, 5.0),
-            self.sessions("streamlit", self.streamlit_session, 10.0),
+            self.requests(API, "/", 0.25 / self.speed, is_api),
+            self.requests(SHINY, "/", 5.0 / self.speed, lambda body: b"shiny" in body.lower()),
+            self.requests(STREAMLIT, "/_stcore/health", 2.0 / self.speed,
+                          lambda body: body.strip() == b"ok"),
+            self.sessions("shiny", self.shiny_session, 5.0 / self.speed),
+            self.sessions("streamlit", self.streamlit_session, 10.0 / self.speed),
             self.periodically("redeploy", self.redeploy_every, self.redeploy_every / 2,
                               self.redeploy),
             self.periodically("settings", self.settings_every, self.settings_every / 3,
@@ -437,6 +440,11 @@ def main():
     parser.add_argument("action", choices=("deploy", "run", "delete"))
     parser.add_argument("--seconds", type=float, default=24 * 3600.0)
     parser.add_argument("--out", default="load.json")
+    parser.add_argument("--speed", type=float, default=1.0,
+                        help="do everything this many times as often; for finding in "
+                             "minutes a leak that the light load shows in hours")
+    parser.add_argument("--no-restarts", action="store_true",
+                        help="never restart the Hub: one process for the whole run")
     args = parser.parse_args()
     target = Target(args.target)
     if args.action == "deploy":
@@ -448,7 +456,7 @@ def main():
         for space in SPACES:
             target.cli("delete", "--yes", "--space", space)
     else:
-        load = Load(target, args.seconds, args.out)
+        load = Load(target, args.seconds, args.out, args.speed, not args.no_restarts)
         asyncio.run(load.run())
         log(f"done {load.counts.done}, failed {load.counts.failed}, "
             f"while restarting {load.counts.during_restart}")

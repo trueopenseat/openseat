@@ -5,8 +5,11 @@
 //! implements it over D-Bus, calling `org.freedesktop.systemd1.Manager`
 //! directly. `fake::FakeSystemd` records what it is asked, for tests.
 //!
-//! `Bus` was run against systemd 255 (Ubuntu 24.04): every call below is
-//! used by `tests/host_systemd.rs`. Found there and fixed here:
+//! `Bus` was run against systemd 255 (Ubuntu 24.04), 252 (Rocky Linux 9)
+//! and 257 (Debian 13): every call below is used by
+//! `tests/host_systemd.rs`. It reads the version once and starts units
+//! with the properties that version knows (`unit::for_systemd`). Found
+//! there and fixed here:
 //! `StartTransientUnit` only queues a start, so `Bus::start` waits until
 //! the unit's first program runs or systemd failed to set the unit up.
 
@@ -195,9 +198,13 @@ const NO_SUCH_UNIT: &str = "org.freedesktop.systemd1.NoSuchUnit";
 /// systemd over the system bus.
 pub struct Bus {
     connection: zbus::blocking::Connection,
+    /// The running systemd's version, read once: units are built for it.
+    version: u32,
 }
 
 impl Bus {
+    /// Connects, and learns which systemd this is. Fails on one older
+    /// than `unit::MINIMUM_SYSTEMD`.
     pub fn connect() -> Result<Self> {
         let connection = zbus::blocking::Connection::system().map_err(|e| {
             SystemdError::Failed(format!(
@@ -205,7 +212,32 @@ impl Bus {
                  host's service manager"
             ))
         })?;
-        Ok(Self { connection })
+        let reply = connection
+            .call_method(
+                Some(DESTINATION),
+                MANAGER_PATH,
+                Some(PROPERTIES),
+                "Get",
+                &(MANAGER, "Version"),
+            )
+            .map_err(|e| bus_error("Get", &e))?;
+        let text = match reply.body().deserialize::<OwnedValue>().as_deref() {
+            Ok(Value::Str(text)) => text.to_string(),
+            _ => String::new(),
+        };
+        if let Some(why) = crate::unit::systemd_too_old(&text) {
+            return Err(SystemdError::Failed(why));
+        }
+        let version = crate::unit::systemd_version(&text).unwrap_or_default();
+        Ok(Self {
+            connection,
+            version,
+        })
+    }
+
+    /// The running systemd's version: 255 for `255.4-1ubuntu8`.
+    pub fn version(&self) -> u32 {
+        self.version
     }
 
     fn call<B>(&self, method: &str, body: &B) -> Result<zbus::Message>
@@ -269,8 +301,9 @@ pub fn setup_failure(status: i32) -> Option<&'static str> {
         208 | 209 => "opening standard input or output",
         214 | 216 | 217 => {
             "changing to the unit's user or group; the account of the unit user could not \
-             be looked up. Check that `libnss-systemd` is installed and that `systemd` is \
-             listed for `passwd` and `group` in /etc/nsswitch.conf"
+             be looked up. Check that `libnss-systemd` is installed (on RHEL the module is \
+             part of `systemd`) and that `systemd` is listed for `passwd` and `group` in \
+             /etc/nsswitch.conf"
         }
         218 => "dropping capabilities",
         219 => "attaching to the control group",
@@ -411,6 +444,9 @@ type Listed = (
 
 impl Systemd for Bus {
     fn start(&self, unit: &Unit, handles: Handles<'_>) -> Result<()> {
+        // Only what this systemd knows: it refuses a whole unit for one
+        // property it does not.
+        let unit = &crate::unit::for_systemd(unit, self.version);
         let properties = render(unit, handles).map_err(SystemdError::Failed)?;
         // No auxiliary units.
         let aux: Vec<(&str, Vec<(&str, Value<'_>)>)> = Vec::new();
@@ -636,6 +672,18 @@ pub mod fake {
                 Some(Value::Str(user)) => user.parse().ok(),
                 _ => None,
             };
+            state.started.push(Started {
+                unit: unit.clone(),
+                environment,
+                log,
+            });
+            // A unit that removes a left namespace does so and is gone.
+            if let Some(Value::Str(description)) = unit.get("Description")
+                && let Some(path) = description.strip_prefix(crate::unit::REMOVAL_DESCRIPTION)
+            {
+                let _ = std::fs::remove_file(path);
+                return Ok(());
+            }
             state.units.insert(
                 unit.name.clone(),
                 UnitRecord {
@@ -649,11 +697,6 @@ pub mod fake {
                     uid,
                 },
             );
-            state.started.push(Started {
-                unit: unit.clone(),
-                environment,
-                log,
-            });
             Ok(())
         }
 

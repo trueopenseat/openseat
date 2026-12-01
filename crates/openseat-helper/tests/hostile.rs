@@ -2025,6 +2025,79 @@ fn a_starting_helper_stops_the_networks_whose_instances_are_gone_and_no_others()
     assert_eq!(world.helper.sweep_networks(), 0);
 }
 
+#[test]
+fn a_namespace_its_network_unit_left_behind_is_removed_and_no_other_file_is() {
+    let world = World::new();
+    let running = Instance::new(&world);
+    let ended = Instance::in_space(&world, running.space, running.data_dir.clone());
+    world.done(allow(&running));
+    world.done(allow(&ended));
+    let netns = world.helper.policy().host.netns_dir.clone();
+    let file = |instance: &Instance| netns.join(format!("i-{}", instance.id));
+    // What the real network units make.
+    std::fs::write(file(&running), "").unwrap();
+    std::fs::write(file(&ended), "").unwrap();
+
+    // The network unit of one ends without removing its namespace (its
+    // commands for that never ran), and systemd forgets it.
+    world
+        .systemd
+        .reset_failed(&network_unit_of(&ended))
+        .unwrap();
+    world.done(Operation::Stop {
+        unit: instance_unit(&ended.id),
+        grace_ms: 0,
+    });
+    assert!(!file(&ended).exists(), "the namespace was left");
+    // By a unit of the network unit's name, in which nothing of a
+    // request is.
+    let started = world.started();
+    let removal = &started.last().unwrap().unit;
+    assert_eq!(removal.name, network_unit_of(&ended));
+    assert_eq!(
+        removal.get("Description"),
+        Some(&Value::Str(format!(
+            "True Open Seat removal of the network namespace {}",
+            file(&ended).display()
+        )))
+    );
+    let text = format!("{removal:?}");
+    assert!(
+        !text.contains(SECRET) && !text.contains("main.py"),
+        "{text}"
+    );
+    assert!(
+        world
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.message.contains("which its unit had left behind")),
+        "the log does not say that a namespace was left"
+    );
+    // The namespace of the running instance is not touched.
+    assert!(file(&running).exists());
+
+    // What a starting helper finds: a namespace without any unit, the
+    // running instance's, the resolver file, and names that are not the
+    // helper's. Only the first goes.
+    let orphan = netns.join("i-orphan000000");
+    std::fs::write(&orphan, "").unwrap();
+    for other in ["n-i-abc", "Upper", "with space", ".hidden"] {
+        std::fs::write(netns.join(other), "").unwrap();
+    }
+    let starts = world.started().len();
+    assert_eq!(world.helper.sweep_networks(), 1);
+    assert!(!orphan.exists());
+    // One unit was started for it, and none for any other name.
+    assert_eq!(world.started().len(), starts + 1);
+    for kept in ["resolv.conf", "n-i-abc", "Upper", "with space", ".hidden"] {
+        assert!(netns.join(kept).exists(), "{kept} was removed");
+    }
+    assert!(file(&running).exists());
+    assert_eq!(world.helper.sweep_networks(), 0);
+}
+
 // ---------------------------------------------------------------------
 // The probe, with probe units that the test plays.
 

@@ -44,7 +44,10 @@ use std::sync::Arc;
 const NOTICE: &str = "openseat-helper: what the sandbox provides on this host is established \
      by the probe, not assumed: `openseat-hub check` runs it, the helper logs its result, and \
      the Hub refuses every deployment that requires a protection the probe did not establish. \
-     Verified on Ubuntu 24.04 with systemd 255 only. Not verified anywhere: hosts with \
+     Needs systemd 252 or later. Verified on a normally booted Ubuntu 24.04 with systemd 255; \
+     run with the userlands of Debian 13 (systemd 257) and Rocky Linux 9 (systemd 252) in \
+     containers on another kernel, without resource limits (docs/platforms.md). Not verified \
+     anywhere: an installation on Debian or RHEL, SELinux in enforcing mode, hosts with \
      AppArmor profiles for instances, IPv6 (instances with `network = allow` have IPv4 only), \
      other distributions, a reading of this helper and the build proxy by a second person, \
      and a 24-hour run.";
@@ -66,6 +69,17 @@ fn host_warnings(pasta: &std::path::Path) -> Vec<String> {
     }
     if let Some(why) = network::pasta_missing(pasta) {
         warnings.push(why);
+    }
+    let nsswitch = std::fs::read_to_string("/etc/nsswitch.conf").unwrap_or_default();
+    let unlisted = openseat_helper::host::nsswitch_without_systemd(&nsswitch);
+    if !unlisted.is_empty() {
+        warnings.push(format!(
+            "/etc/nsswitch.conf does not list `systemd` for {}, so systemd cannot look up the \
+             users of units and no unit will start (status 217). Install the module (package \
+             `libnss-systemd` on Debian and Ubuntu; part of `systemd` on RHEL) and add \
+             `systemd` to those lines",
+            unlisted.join(" and ")
+        ));
     }
     warnings
 }
@@ -188,6 +202,7 @@ fn serve(options: &Options, log: &Log) -> Result<(), String> {
     network::prepare_dir(&policy.host.netns_dir)?;
     let listener = listener(options, policy.hub)?;
     let bus = Bus::connect().map_err(|e| e.to_string())?;
+    let systemd = bus.version();
     log.write(&Record::new(
         Event::Startup,
         format!(
@@ -198,6 +213,16 @@ fn serve(options: &Options, log: &Log) -> Result<(), String> {
     let helper = Arc::new(Helper::new(policy, Box::new(bus), log.clone()));
     // Network units whose instance is gone, from before this start.
     helper.sweep_networks();
+    log.write(&Record::new(Event::Startup, format!("systemd {systemd}")));
+    for (property, protection) in openseat_helper::unit::protections_missing(systemd) {
+        log.write(&Record::new(
+            Event::Startup,
+            format!(
+                "WARNING: systemd {systemd} does not know `{property}`, so units run without \
+                 it: {protection}. Run `openseat-hub check`: the probe says what that opens"
+            ),
+        ));
+    }
     for warning in host_warnings(&helper.policy().host.pasta) {
         log.write(&Record::new(Event::Startup, format!("WARNING: {warning}")));
     }

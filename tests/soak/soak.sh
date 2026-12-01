@@ -38,8 +38,10 @@
 #   --config-dir DIR  systemd backend: the client's configuration directory
 #                     with the administrator's token (OPENSEAT_CONFIG_DIR).
 #   --warmup D        what the verdict leaves out after the Hub's last
-#                     restart. Default 10m, or a tenth of the duration if
-#                     that is shorter.
+#                     restart, which is a third into the run. Default 10m.
+#   --speed F         do everything F times as often. Default 1, the light
+#                     load. For finding in minutes a leak that the light
+#                     load shows in hours; not for the release's run.
 #   --settle D        how long to wait after the spaces are deleted before
 #                     the last sample. Default 3m.
 #   --sample-every D  Default 60s.
@@ -82,7 +84,8 @@ work=
 url=http://localhost:8080
 domain=apps.test
 config_dir=${OPENSEAT_CONFIG_DIR:-}
-warmup=
+warmup=10m
+speed=1
 settle=3m
 every=60s
 slope_limit=512
@@ -94,7 +97,7 @@ while [ $# -gt 0 ]; do
         sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
-    --duration | --backend | --out | --bin-dir | --work | --url | --domain | --config-dir | --warmup | --settle | --sample-every | --slope-limit)
+    --duration | --backend | --out | --bin-dir | --work | --url | --domain | --config-dir | --warmup | --speed | --settle | --sample-every | --slope-limit)
         [ $# -ge 2 ] || die "$1 needs a value"
         case "$1" in
         --duration) duration=$2 ;;
@@ -106,6 +109,7 @@ while [ $# -gt 0 ]; do
         --domain) domain=$2 ;;
         --config-dir) config_dir=$2 ;;
         --warmup) warmup=$2 ;;
+        --speed) speed=$2 ;;
         --settle) settle=$2 ;;
         --sample-every) every=$2 ;;
         --slope-limit) slope_limit=$2 ;;
@@ -120,13 +124,12 @@ done
 duration_s=$(seconds "$duration")
 settle_s=$(seconds "$settle")
 every_s=$(seconds "$every")
-if [ -n "$warmup" ]; then
-    warmup_s=$(seconds "$warmup")
-else
-    warmup_s=$((duration_s / 10 < 600 ? duration_s / 10 : 600))
-fi
-[ "$duration_s" -ge $((every_s * 20)) ] ||
-    die "a run of $duration is too short to judge: it must be at least 20 samples long ($((every_s * 20)) s at one sample every $every)"
+warmup_s=$(seconds "$warmup")
+[[ "$speed" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--speed must be a number, not '$speed'"
+# The verdict needs eight samples of one Hub process after its warm-up:
+# the last restart is a third into the run.
+[ $((duration_s * 2 / 3 - warmup_s)) -ge $((every_s * 8)) ] ||
+    die "a run of $duration is too short to judge: after the last restart, a third into it, and a warm-up of $warmup, fewer than 8 samples (one every $every) are left. With the defaults the shortest run is 30m"
 [ "$settle_s" -ge $((every_s * 2)) ] || die "--settle must be at least two samples long"
 for tool in uv python3 curl; do
     command -v "$tool" >/dev/null || die "'$tool' is needed and was not found"
@@ -249,7 +252,7 @@ wait_samples() {
     while [ "$(wc -l <"$out/samples.csv")" -lt "$wanted" ]; do sleep 1; done
 }
 
-say "$("$cli" --version), backend $backend, load for $duration ($duration_s s), results in $out"
+say "$("$cli" --version), backend $backend, load for $duration ($duration_s s) at speed $speed, results in $out"
 echo baseline >"$phase_file"
 "${as_root[@]}" python3 "$here/sample.py" --target "$target" --csv "$out/samples.csv" \
     --phase-file "$phase_file" --every "$every_s" &
@@ -264,7 +267,7 @@ load deploy || die "the fixtures could not be deployed"
 
 echo load >"$phase_file"
 say "load begins: $(date '+%Y-%m-%d %H:%M:%S')"
-load run --seconds "$duration_s" --out "$out/load.json" || die "the load ended with an error"
+load run --seconds "$duration_s" --speed "$speed" --out "$out/load.json" || die "the load ended with an error"
 say "load ended: $(date '+%Y-%m-%d %H:%M:%S')"
 
 echo deleting >"$phase_file"

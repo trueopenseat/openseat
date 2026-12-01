@@ -5,8 +5,13 @@
 //! (experiments E1 to E7, E11; `docs/research/experiments-systemd.md` in
 //! the specification repository), in private PID and mount namespaces of
 //! a virtual machine and, by the host tests in CI, on a normally booted
-//! Ubuntu 24.04. `request::Helper::probe` measures on each host what
-//! really holds there.
+//! Ubuntu 24.04. The host tests also run them against systemd 252 (Rocky
+//! Linux 9) and 257 (Debian 13), in containers; `docs/platforms.md` says
+//! what that shows. The units are built once, for the newest systemd the
+//! helper knows; `PROPERTIES` says which systemd knows each property
+//! first, and `for_systemd` leaves out what the running one does not
+//! know. `request::Helper::probe` measures on each host what really
+//! holds there.
 //!
 //! *   Identity: a numeric user and group chosen by the helper, with an
 //!     account written by `users` (E6). Verified.
@@ -198,6 +203,198 @@ impl Unit {
     pub fn names(&self) -> Vec<&'static str> {
         self.properties.iter().map(|p| p.name).collect()
     }
+}
+
+/// The oldest systemd the helper runs on: the one of RHEL 9 and its
+/// rebuilds. Below it nothing here was ever run.
+pub const MINIMUM_SYSTEMD: u32 = 252;
+
+/// The number of a systemd version from the manager's `Version` property:
+/// `255` from `255.4-1ubuntu8`, `252` from `252-79.el9`, `257` from
+/// `257.9-1~deb13u1`.
+pub fn systemd_version(text: &str) -> Option<u32> {
+    let digits: &str = text
+        .trim()
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap_or("");
+    digits.parse().ok().filter(|n| *n > 0)
+}
+
+/// Why the helper does not run on this systemd, or `None` when it does.
+pub fn systemd_too_old(version_text: &str) -> Option<String> {
+    match systemd_version(version_text) {
+        Some(version) if version >= MINIMUM_SYSTEMD => None,
+        Some(version) => Some(format!(
+            "this host runs systemd {version}; the helper needs systemd {MINIMUM_SYSTEMD} or \
+             later, because the sandbox of its units was never run on an older one"
+        )),
+        None => Some(format!(
+            "systemd reports the version `{version_text}`, which cannot be read as a number; \
+             the helper needs systemd {MINIMUM_SYSTEMD} or later"
+        )),
+    }
+}
+
+/// What a unit loses when a property is left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Without {
+    /// Nothing an instance could use: the property only switches off
+    /// something that a systemd without the property does not do at all.
+    Nothing,
+    /// A protection, named here. It is never left out without a word:
+    /// the helper says so at its start, and the probe, which attempts
+    /// the forbidden action, is what decides whether the host is fit.
+    Protection(&'static str),
+}
+
+/// One row of the property table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Since {
+    pub name: &'static str,
+    /// The first systemd that takes the property for a transient unit.
+    /// `MINIMUM_SYSTEMD` stands for "that version or an older one".
+    pub first: u32,
+    pub without: Without,
+}
+
+const fn old(name: &'static str) -> Since {
+    Since {
+        name,
+        first: MINIMUM_SYSTEMD,
+        // Never left out, so this is never read.
+        without: Without::Nothing,
+    }
+}
+
+/// Every property the helper sets, and the first systemd that knows it.
+/// systemd refuses a whole unit for one property it does not know, so a
+/// property is sent only to a version that has it; see `for_systemd`.
+///
+/// The rows with `MINIMUM_SYSTEMD` were accepted by systemd 252 of Rocky
+/// Linux 9, 255 of Ubuntu 24.04 and 257 of Debian 13 in the host tests.
+/// A new property must be added here (a test fails otherwise), with what
+/// a unit loses without it.
+pub const PROPERTIES: &[Since] = &[
+    old("After"),
+    old("AmbientCapabilities"),
+    old("BindPaths"),
+    old("BindReadOnlyPaths"),
+    old("BindsTo"),
+    old("CPUQuotaPerSecUSec"),
+    old("CapabilityBoundingSet"),
+    old("Description"),
+    old("DeviceAllow"),
+    old("DevicePolicy"),
+    old("Environment"),
+    old("ExecStartEx"),
+    old("ExecStartPreEx"),
+    old("ExecStopPostEx"),
+    old("Group"),
+    old("IPAddressAllow"),
+    old("IPAddressDeny"),
+    old("InaccessiblePaths"),
+    old("KeyringMode"),
+    old("KillMode"),
+    old("LockPersonality"),
+    old("MemoryDenyWriteExecute"),
+    old("MemoryMax"),
+    // systemd 254 began to watch memory pressure and, for that, to bind
+    // the unit's own pressure file into its view of the control-group
+    // tree, which the helper hides whole. "off" stops that. systemd 252
+    // and 253 have neither the property nor the bind.
+    Since {
+        name: "MemoryPressureWatch",
+        first: 254,
+        without: Without::Nothing,
+    },
+    old("MemorySwapMax"),
+    old("MountAPIVFS"),
+    old("NetworkNamespacePath"),
+    old("NoNewPrivileges"),
+    old("OOMPolicy"),
+    old("PrivateDevices"),
+    old("PrivateIPC"),
+    old("PrivateNetwork"),
+    old("ProcSubset"),
+    old("ProtectClock"),
+    old("ProtectControlGroups"),
+    old("ProtectHostname"),
+    old("ProtectKernelLogs"),
+    old("ProtectKernelModules"),
+    old("ProtectKernelTunables"),
+    old("ProtectProc"),
+    old("RemainAfterExit"),
+    old("RemoveIPC"),
+    old("RestrictAddressFamilies"),
+    old("RestrictNamespaces"),
+    old("RestrictRealtime"),
+    old("RestrictSUIDSGID"),
+    old("RuntimeMaxUSec"),
+    old("SendSIGKILL"),
+    old("StandardErrorFileDescriptor"),
+    old("StandardInputFileDescriptor"),
+    old("StandardOutputFileDescriptor"),
+    old("SystemCallArchitectures"),
+    old("SystemCallErrorNumber"),
+    old("SystemCallFilter"),
+    old("TasksMax"),
+    old("TemporaryFileSystem"),
+    old("TimeoutStartUSec"),
+    old("TimeoutStopUSec"),
+    old("Type"),
+    old("UMask"),
+    old("User"),
+    old("WorkingDirectory"),
+];
+
+/// The unit as a systemd of `version` takes it: without the properties
+/// of `table` that this version does not know. The only place where a
+/// property is left out. A property the table does not list is kept.
+pub fn for_systemd_with(unit: &Unit, version: u32, table: &[Since]) -> Unit {
+    let known = |name: &str| {
+        table
+            .iter()
+            .find(|row| row.name == name)
+            .is_none_or(|row| row.first <= version)
+    };
+    Unit {
+        name: unit.name.clone(),
+        properties: unit
+            .properties
+            .iter()
+            .filter(|property| known(property.name))
+            .cloned()
+            .collect(),
+    }
+}
+
+/// `for_systemd_with` and the helper's own table.
+pub fn for_systemd(unit: &Unit, version: u32) -> Unit {
+    for_systemd_with(unit, version, PROPERTIES)
+}
+
+/// The protections whose property a systemd of `version` does not know:
+/// the property and what it protects. The helper warns about each at its
+/// start; units are then started without it, and the probe reports what
+/// that opens.
+pub fn protections_missing_with(
+    version: u32,
+    table: &[Since],
+) -> Vec<(&'static str, &'static str)> {
+    table
+        .iter()
+        .filter(|row| row.first > version)
+        .filter_map(|row| match row.without {
+            Without::Protection(what) => Some((row.name, what)),
+            Without::Nothing => None,
+        })
+        .collect()
+}
+
+/// `protections_missing_with` and the helper's own table.
+pub fn protections_missing(version: u32) -> Vec<(&'static str, &'static str)> {
+    protections_missing_with(version, PROPERTIES)
 }
 
 fn prop(name: &'static str, value: Value) -> Property {
@@ -476,6 +673,75 @@ pub fn network(host: &Host, main_unit: &str) -> Option<Unit> {
         prop("TimeoutStopUSec", U64(5_000_000)),
     ];
     Some(Unit { name, properties })
+}
+
+/// How the description of a unit that removes a left namespace starts.
+/// The rest is the path of the namespace.
+pub const REMOVAL_DESCRIPTION: &str = "True Open Seat removal of the network namespace ";
+
+/// The unit that removes the namespace of `main_unit` after its network
+/// unit ended without doing so. It has the network unit's name: there is
+/// one name for each namespace, so the two never exist at once.
+///
+/// Why it is needed: a network unit removes its namespace in commands
+/// that run after it stopped, in the unit's own control group. systemd
+/// 257 kills that group whole through the kernel's `cgroup.kill` for
+/// `systemctl kill --signal=KILL`, and the kernel then kills every
+/// process that is later started straight into the group, which is how
+/// systemd 257 starts a unit's commands. So those commands die before
+/// they run, and the namespace stays (seen on Debian 13 with Linux 6.18;
+/// not with systemd 252 or 255). A new unit has a new control group.
+///
+/// It runs as root in the host's mount namespace, as the network unit's
+/// own commands do, with one capability, and nothing of a request is in
+/// it.
+pub fn network_removal(host: &Host, main_unit: &str) -> Option<Unit> {
+    let name = network_unit(main_unit)?;
+    let path = path_text(&namespace_path(host, main_unit)?);
+    let command = |program: &str, args: &[&str], ignore: bool| {
+        let mut argv = vec![program.to_owned()];
+        argv.extend(args.iter().map(|a| (*a).to_owned()));
+        let mut flags = vec!["no-env-expand".to_owned()];
+        if ignore {
+            flags.push("ignore-failure".to_owned());
+        }
+        Exec {
+            path: program.to_owned(),
+            argv,
+            flags,
+        }
+    };
+    use Value::{Bool, U64};
+    let properties = vec![
+        prop("Description", s(format!("{REMOVAL_DESCRIPTION}{path}"))),
+        prop("Type", s("oneshot")),
+        prop(
+            "ExecStartEx",
+            Value::Exec(vec![
+                // Fails when nothing is mounted there any more.
+                command("/usr/bin/umount", &["--lazy", &path], true),
+                command("/usr/bin/rm", &["-f", &path], false),
+            ]),
+        ),
+        prop("StandardInputFileDescriptor", Value::Fd(Handle::Null)),
+        prop("NoNewPrivileges", Bool(true)),
+        // CAP_SYS_ADMIN (21), to unmount. The file is root's own.
+        prop("CapabilityBoundingSet", U64(1u64 << 21)),
+        prop("AmbientCapabilities", U64(0)),
+        prop("TasksMax", U64(16)),
+        prop("KillMode", s("control-group")),
+        prop("SendSIGKILL", Bool(true)),
+        prop("TimeoutStartUSec", U64(10_000_000)),
+    ];
+    Some(Unit { name, properties })
+}
+
+/// The unit whose namespace an entry of `Host::netns_dir` is: for the
+/// file name `i-<instance>`, `openseat-i-<instance>.service`. `None` for
+/// every other name, such as the resolver file's.
+pub fn main_unit_of_namespace(file_name: &str) -> Option<String> {
+    let main = format!("openseat-{file_name}.service");
+    network_stem(&main).is_some().then_some(main)
 }
 
 /// The variables a build takes from the helper's environment. The same
@@ -1712,6 +1978,63 @@ mod tests {
     }
 
     #[test]
+    fn the_unit_that_removes_a_left_namespace_unmounts_and_removes_that_one_path() {
+        let unit = network_removal(&host(), "openseat-i-abcdefghijkl.service").unwrap();
+        // The network unit's own name: never both at once.
+        assert_eq!(unit.name, "openseat-n-i-abcdefghijkl.service");
+        let path = "/run/openseat-netns/i-abcdefghijkl";
+        assert_eq!(
+            unit.get("Description"),
+            Some(&Value::Str(format!("{REMOVAL_DESCRIPTION}{path}")))
+        );
+        // Not a network unit to a helper that sweeps.
+        assert!(!format!("{REMOVAL_DESCRIPTION}{path}").starts_with(NETWORK_DESCRIPTION));
+        assert_eq!(unit.get("Type"), Some(&Value::Str("oneshot".into())));
+        let Some(Value::Exec(commands)) = unit.get("ExecStartEx") else {
+            panic!()
+        };
+        let lines: Vec<String> = commands.iter().map(|c| c.argv.join(" ")).collect();
+        assert_eq!(
+            lines,
+            [
+                format!("/usr/bin/umount --lazy {path}"),
+                format!("/usr/bin/rm -f {path}")
+            ]
+        );
+        // Nothing mounted there is no failure; a file that stays is one.
+        assert!(commands[0].flags.contains(&"ignore-failure".to_owned()));
+        assert!(!commands[1].flags.contains(&"ignore-failure".to_owned()));
+        assert_eq!(unit.get("NoNewPrivileges"), Some(&Value::Bool(true)));
+        assert_eq!(
+            unit.get("CapabilityBoundingSet"),
+            Some(&Value::U64(1 << 21))
+        );
+        // Only the helper's own names, and only inside its directory.
+        for name in [
+            "openseat-n-i-x.service",
+            "openseat-i-../x.service",
+            "other.service",
+        ] {
+            assert_eq!(network_removal(&host(), name), None, "{name}");
+        }
+        assert_eq!(
+            main_unit_of_namespace("i-abcdefghijkl").as_deref(),
+            Some("openseat-i-abcdefghijkl.service")
+        );
+        for name in [
+            "resolv.conf",
+            ".resolv.conf.new",
+            "n-i-x",
+            "",
+            "a/b",
+            "..",
+            "I-X",
+        ] {
+            assert_eq!(main_unit_of_namespace(name), None, "{name}");
+        }
+    }
+
+    #[test]
     fn only_the_helpers_own_unit_names_have_a_network_unit() {
         let host = host();
         assert_eq!(
@@ -2208,6 +2531,185 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// One unit of every kind the helper starts.
+    fn every_kind() -> Vec<Unit> {
+        let fixture = Fixture::new();
+        let mut units = vec![
+            fixture.unit(Network::Allow, "/usr/bin/python3.12"),
+            fixture.unit(Network::Deny, "/opt/python/3.13.1/bin/python3"),
+            network(&host(), "openseat-i-abcdefghijkl.service").unwrap(),
+            network_removal(&host(), "openseat-i-abcdefghijkl.service").unwrap(),
+            probe_unit(ProbeProfile::Instance(Network::Allow), Some(24)),
+            probe_unit(ProbeProfile::Build, None),
+        ];
+        for procedure in [
+            Procedure::PythonUvLock,
+            Procedure::PythonPylock,
+            Procedure::RRenv,
+        ] {
+            units
+                .push(build(&host(), &build_params(procedure, Some("https://r.example"))).unwrap());
+        }
+        units
+    }
+
+    #[test]
+    fn the_version_is_read_from_what_each_distribution_reports() {
+        assert_eq!(systemd_version("252-79.el9_9.1.rocky.0.1"), Some(252));
+        assert_eq!(systemd_version("255.4-1ubuntu8.11"), Some(255));
+        assert_eq!(systemd_version("257.9-1~deb13u1"), Some(257));
+        assert_eq!(systemd_version("256~rc3"), Some(256));
+        assert_eq!(systemd_version(" 254\n"), Some(254));
+        for unreadable in [
+            "",
+            "v255",
+            "-255",
+            "systemd 255",
+            "0",
+            "99999999999999999999",
+        ] {
+            assert_eq!(systemd_version(unreadable), None, "{unreadable}");
+        }
+    }
+
+    #[test]
+    fn a_systemd_older_than_252_is_refused_with_the_reason() {
+        for fine in [
+            "252",
+            "252-79.el9",
+            "255.4-1ubuntu8.11",
+            "257.9-1~deb13u1",
+            "300",
+        ] {
+            assert_eq!(systemd_too_old(fine), None, "{fine}");
+        }
+        let why = systemd_too_old("251.4-1ubuntu7").expect("251 is too old");
+        assert!(why.contains("systemd 251"), "{why}");
+        assert!(why.contains("needs systemd 252 or later"), "{why}");
+        assert!(systemd_too_old("249").is_some());
+        // A version nobody can read is not taken for a new one.
+        let why = systemd_too_old("unknown").expect("not a version");
+        assert!(why.contains("`unknown`") && why.contains("252"), "{why}");
+        assert!(systemd_too_old("").is_some());
+    }
+
+    #[test]
+    fn systemd_252_gets_every_property_but_the_one_it_does_not_know() {
+        for unit in every_kind() {
+            let adapted = for_systemd(&unit, 252);
+            assert_eq!(adapted.name, unit.name);
+            assert!(
+                !adapted.names().contains(&"MemoryPressureWatch"),
+                "{}: systemd 252 refuses the whole unit for it",
+                unit.name
+            );
+            // Nothing else is gone or changed, and the order is kept.
+            let expected: Vec<Property> = unit
+                .properties
+                .iter()
+                .filter(|p| p.name != "MemoryPressureWatch")
+                .cloned()
+                .collect();
+            assert_eq!(adapted.properties, expected, "{}", unit.name);
+        }
+        // The same for 253, the last one without the property.
+        let unit = Fixture::new().unit(Network::Deny, "/usr/bin/python3.12");
+        assert!(
+            !for_systemd(&unit, 253)
+                .names()
+                .contains(&"MemoryPressureWatch")
+        );
+        assert!(
+            for_systemd(&unit, 254)
+                .names()
+                .contains(&"MemoryPressureWatch")
+        );
+    }
+
+    #[test]
+    fn systemd_255_gets_every_property_as_it_was_built() {
+        for unit in every_kind() {
+            assert_eq!(for_systemd(&unit, 255), unit, "{}", unit.name);
+        }
+        let unit = Fixture::new().unit(Network::Deny, "/usr/bin/python3.12");
+        assert_eq!(
+            for_systemd(&unit, 255).get("MemoryPressureWatch"),
+            Some(&Value::Str("off".into()))
+        );
+    }
+
+    #[test]
+    fn systemd_257_gets_every_property_as_it_was_built() {
+        for unit in every_kind() {
+            assert_eq!(for_systemd(&unit, 257), unit, "{}", unit.name);
+            // A later systemd too: the table only says when a property began.
+            assert_eq!(for_systemd(&unit, 300), unit, "{}", unit.name);
+        }
+    }
+
+    #[test]
+    fn every_property_the_helper_sets_is_in_the_table_exactly_once() {
+        for unit in every_kind() {
+            for name in unit.names() {
+                assert_eq!(
+                    PROPERTIES.iter().filter(|row| row.name == name).count(),
+                    1,
+                    "`{name}` of {}: say in `PROPERTIES` which systemd knows it first",
+                    unit.name
+                );
+            }
+        }
+        for pair in PROPERTIES.windows(2) {
+            assert!(
+                pair[0].name < pair[1].name,
+                "{} is out of order",
+                pair[1].name
+            );
+        }
+        for row in PROPERTIES {
+            assert!(row.first >= MINIMUM_SYSTEMD, "{}", row.name);
+        }
+    }
+
+    #[test]
+    fn no_supported_systemd_lacks_a_protection_and_a_missing_one_is_named() {
+        // The helper's own table: from 252 on, nothing that protects is
+        // left out; only refinements are.
+        for version in MINIMUM_SYSTEMD..=257 {
+            assert_eq!(protections_missing(version), [], "systemd {version}");
+        }
+        for row in PROPERTIES.iter().filter(|row| row.first > MINIMUM_SYSTEMD) {
+            assert_eq!(row.without, Without::Nothing, "{}", row.name);
+        }
+
+        // A table in which a protection is newer than the host's systemd:
+        // the property cannot be sent, and it is named, never passed over.
+        let table = [
+            Since {
+                name: "PrivateIPC",
+                first: 256,
+                without: Without::Protection("units share System V IPC with the host"),
+            },
+            Since {
+                name: "MemoryPressureWatch",
+                first: 254,
+                without: Without::Nothing,
+            },
+        ];
+        let unit = Fixture::new().unit(Network::Deny, "/usr/bin/python3.12");
+        let adapted = for_systemd_with(&unit, 255, &table);
+        assert!(!adapted.names().contains(&"PrivateIPC"));
+        assert!(adapted.names().contains(&"MemoryPressureWatch"));
+        assert_eq!(adapted.properties.len(), unit.properties.len() - 1);
+        assert_eq!(
+            protections_missing_with(255, &table),
+            [("PrivateIPC", "units share System V IPC with the host")]
+        );
+        assert_eq!(protections_missing_with(252, &table).len(), 1);
+        assert_eq!(protections_missing_with(256, &table), []);
+        assert_eq!(for_systemd_with(&unit, 256, &table), unit);
     }
 
     #[test]

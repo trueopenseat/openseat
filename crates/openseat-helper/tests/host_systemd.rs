@@ -1113,6 +1113,39 @@ fn an_instance_ends_with_its_network_and_a_network_left_behind_is_swept() {
         since,
         "the network of a running instance was restarted"
     );
+
+    // A namespace no unit stands for: what a network unit leaves when
+    // its own commands that remove it never ran. (That happens for real
+    // on systemd 257, in the first part of this test, where it is
+    // removed by the stop; here it is made by hand, so that the unit
+    // that removes it runs on every systemd.) The next start of a helper
+    // removes it and nothing else.
+    let before = namespaces(&world);
+    assert_eq!(before.len(), 2, "{before:?}");
+    let left = world.helper.policy().host.netns_dir.join("i-leftbehind000");
+    std::fs::write(&left, "").unwrap();
+    let made = std::process::Command::new("unshare")
+        .arg(format!("--net={}", left.display()))
+        .arg("true")
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let mounts = || std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    assert!(
+        mounts().contains("i-leftbehind000"),
+        "nothing is bound there"
+    );
+    assert_eq!(world.helper.sweep_networks(), 1);
+    assert_eq!(namespaces(&world), before);
+    assert!(!mounts().contains("i-leftbehind000"), "still mounted");
+    // The unit that removed it is gone too.
+    assert_eq!(
+        systemctl(&["is-active", "openseat-n-i-leftbehind000.service"]).trim(),
+        "inactive"
+    );
+    assert_eq!(systemctl(&["is-active", &kept_network]).trim(), "active");
+    assert_eq!(systemctl(&["is-active", &twice_network]).trim(), "active");
+    assert_eq!(world.helper.sweep_networks(), 0);
 }
 
 /// The object path systemd gives a unit: every byte of the name that is

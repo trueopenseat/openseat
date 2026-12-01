@@ -132,9 +132,58 @@ pub fn missing_controllers(enabled: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// The databases of `/etc/nsswitch.conf`, of `passwd` and `group`, that
+/// do not list `systemd`. A unit runs as a numeric user whose account the
+/// helper writes for systemd's user database (see `users`); systemd looks
+/// the account up through the name service, so without the `systemd`
+/// module no unit starts (status 217). The module is the package
+/// `libnss-systemd` on Debian and Ubuntu and part of `systemd` on RHEL;
+/// who lists it in the file differs between distributions.
+pub fn nsswitch_without_systemd(nsswitch_conf: &str) -> Vec<&'static str> {
+    ["passwd", "group"]
+        .into_iter()
+        .filter(|database| {
+            !nsswitch_conf.lines().any(|line| {
+                let line = line.split('#').next().unwrap_or("");
+                line.split_once(':').is_some_and(|(name, sources)| {
+                    name.trim() == *database
+                        && sources.split_whitespace().any(|source| source == "systemd")
+                })
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_account_databases_must_list_the_systemd_module() {
+        // Ubuntu 24.04 and Debian 13 with libnss-systemd, and RHEL 9.
+        let debian =
+            "passwd:         files systemd\ngroup:          files systemd\nshadow: files\n";
+        let rhel = "passwd:     sss files systemd\ngroup:      sss files systemd\n";
+        assert!(nsswitch_without_systemd(debian).is_empty());
+        assert!(nsswitch_without_systemd(rhel).is_empty());
+        // A bare image, a line that was commented out, a module of a
+        // similar name, and another database that has it.
+        assert_eq!(
+            nsswitch_without_systemd("passwd: files\ngroup: files\n"),
+            ["passwd", "group"]
+        );
+        assert_eq!(
+            nsswitch_without_systemd("passwd: files # systemd\ngroup: files systemd\n"),
+            ["passwd"]
+        );
+        assert_eq!(
+            nsswitch_without_systemd(
+                "#passwd: files systemd\npasswd: files mysystemd\nshadow: systemd\n"
+            ),
+            ["passwd", "group"]
+        );
+        assert_eq!(nsswitch_without_systemd(""), ["passwd", "group"]);
+    }
 
     #[test]
     fn limits_need_the_memory_pids_and_cpu_controllers() {

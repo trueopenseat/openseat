@@ -7,6 +7,11 @@
 //! without its namespace. Network units are systemd's, like instances:
 //! they outlive the helper and the Hub. One whose instance is gone is
 //! stopped when the helper starts and whenever an instance is stopped.
+//!
+//! A network unit removes its namespace when it stops. The helper does
+//! not rely on that alone: where the namespace is still there after its
+//! unit is gone, a unit of its own removes it (`unit::network_removal`
+//! says when that happens; found on systemd 257 of Debian 13).
 
 use crate::log::{Event, Record};
 use crate::request::{Done, Helper, Refusal};
@@ -26,7 +31,7 @@ pub fn pasta_missing(pasta: &Path) -> Option<String> {
     Some(format!(
         "`{}` is not installed, so an instance with `network = allow` cannot be given a \
          network of its own; install the package `{PASTA_PACKAGE}` (`apt install \
-         {PASTA_PACKAGE}`)",
+         {PASTA_PACKAGE}`, or `dnf install {PASTA_PACKAGE}`)",
         pasta.display()
     ))
 }
@@ -102,26 +107,98 @@ impl Helper {
             })
     }
 
-    /// Stops the network unit of `main_unit`, if there is one, and waits
-    /// until its namespace is gone.
+    /// Stops the network unit of `main_unit`, if there is one, waits
+    /// until it is gone, and makes sure its namespace went with it.
     pub(crate) fn network_down(&self, main_unit: &str) {
         let Some(network) = unit::network_unit(main_unit) else {
             return;
         };
-        if !matches!(self.systemd.status(&network), Ok(Some(_))) {
-            return;
+        if matches!(self.systemd.status(&network), Ok(Some(_))) {
+            let _ = self.systemd.stop(&network);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while self.is_running(&network) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = self.systemd.reset_failed(&network);
         }
-        let _ = self.systemd.stop(&network);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while self.is_running(&network) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+        self.remove_left_namespace(main_unit, &network);
+    }
+
+    /// Removes the namespace of `main_unit` when its network unit is gone
+    /// and the namespace is not: the unit's own commands that remove it
+    /// did not run (see `unit::network_removal` for when that happens).
+    /// Returns whether there was one to remove.
+    fn remove_left_namespace(&self, main_unit: &str, network: &str) -> bool {
+        let host = &self.policy.host;
+        let Some(path) = unit::namespace_path(host, main_unit) else {
+            return false;
+        };
+        let left = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+        // A unit of that name that systemd still knows holds the
+        // namespace, or could not be stopped: not ours to pull away.
+        if !left(&path) || !matches!(self.systemd.status(network), Ok(None)) {
+            return false;
         }
-        let _ = self.systemd.reset_failed(&network);
+        let started = unit::network_removal(host, main_unit)
+            .ok_or_else(|| "it has no unit name".to_owned())
+            .and_then(|removal| {
+                let null = Self::null().map_err(|e| e.message)?;
+                self.systemd
+                    .start(
+                        &removal,
+                        Handles {
+                            environment: None,
+                            log: null.as_fd(),
+                            null: null.as_fd(),
+                        },
+                    )
+                    .map_err(|e| e.to_string())
+            });
+        if started.is_ok() {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while left(&path) && self.is_running(network) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = self.systemd.reset_failed(network);
+        }
+        let (event, text) = match (&started, left(&path)) {
+            (Ok(()), false) => (
+                Event::Done,
+                format!(
+                    "removed the network namespace `{}`, which its unit had left behind",
+                    path.display()
+                ),
+            ),
+            (Ok(()), true) => (
+                Event::Failed,
+                format!(
+                    "the network namespace `{}` was left behind by its unit and could not \
+                     be removed; `journalctl -u {network}` says why",
+                    path.display()
+                ),
+            ),
+            (Err(why), _) => (
+                Event::Failed,
+                format!(
+                    "the network namespace `{}` was left behind by its unit and the unit \
+                     that removes it could not be started: {why}",
+                    path.display()
+                ),
+            ),
+        };
+        self.log.write(&Record {
+            subject: Some(network.to_owned()),
+            ..Record::new(event, text)
+        });
+        true
     }
 
     /// Stops every network unit this helper's configuration made whose
-    /// instance systemd no longer knows: what a crash, or a stop that
-    /// failed half-way, left behind. Returns how many were stopped.
+    /// instance systemd no longer knows, and removes every namespace in
+    /// this helper's directory that neither an instance nor a network
+    /// unit stands for: what a crash, or a stop that failed half-way,
+    /// left behind. Returns how many units were stopped and namespaces
+    /// removed.
     pub fn sweep_networks(&self) -> usize {
         let Ok(networks) = self.systemd.networks() else {
             return 0;
@@ -149,6 +226,28 @@ impl Helper {
                         format!("stopped a network unit left without its unit `{main}`"),
                     )
                 });
+            }
+        }
+        // Namespaces without any unit. The directory is this helper's own.
+        let names: Vec<String> = std::fs::read_dir(&self.policy.host.netns_dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for name in names {
+            let Some(main) = unit::main_unit_of_namespace(&name) else {
+                continue;
+            };
+            let Some(network) = unit::network_unit(&main) else {
+                continue;
+            };
+            if matches!(self.systemd.status(&main), Ok(None))
+                && self.remove_left_namespace(&main, &network)
+            {
+                stopped += 1;
             }
         }
         stopped

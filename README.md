@@ -68,6 +68,7 @@ deploy a FastAPI application, on one Linux machine with Rust and uv.
 | --- | --- |
 | [docs/install.md](./docs/install.md) | Status, the quick start, and what is known about installing on a server. |
 | [docs/upgrade.md](./docs/upgrade.md) | Backup, restore and upgrade. |
+| [docs/platforms.md](./docs/platforms.md) | What was run on which platform (Ubuntu 24.04, aarch64, Debian 13, Rocky Linux 9), what that shows, and the minimum systemd version. |
 | [docs/configuration.md](./docs/configuration.md) | Every key of `hub.toml`. |
 | [docs/project-file.md](./docs/project-file.md) | Every table and setting of `openseat.toml`. |
 | [docs/cli.md](./docs/cli.md) | The commands of `openseat` and `openseat-hub`. |

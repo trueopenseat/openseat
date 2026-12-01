@@ -7,7 +7,7 @@ x86_64.
 
 **What a host provides is established on that host, by test.**
 `openseat-hub check` has the helper attempt every forbidden action in
-probe units (39 attempts). The Hub refuses every deployment that requires
+probe units (40 attempts). The Hub refuses every deployment that requires
 a protection the probe did not see hold there, and says "NOT FIT FOR
 UNTRUSTED CODE ON THIS HOST" with the protections named, in `check`, at
 start and in `admin status`. Where all six hold, it says no such thing.
@@ -148,7 +148,7 @@ Kept as tests (`scripts/host-tests.sh`; 15 host tests in 4 test programs):
 | Space directories, unit users, hand-over, removal (E6) | Work, against planted links, set-user-id attempts and odd modes. A unit user needs an account: see below. |
 | FastAPI with numpy and pandas, Shiny for Python (E7) | Serve under the system-call filter. |
 | Hostile requests over the real socket (E12) | All refused and logged. |
-| The probe (`probe` operation) | 39 attempts in probe units. In the namespaced systemd 34 are refused; the 5 that are not are the limits. |
+| The probe (`probe` operation) | 40 attempts in probe units. In the namespaced systemd 35 are refused; the 5 that are not are the limits. |
 | A unit whose start is still queued | systemd calls it `inactive`, as it calls a unit that has ended, and reports a job for it. Seen in 20 of 20 rounds when the question follows the start at once. The helper reads the job and counts the unit as starting. This was the cause of probes that misjudged on a busy machine: 1 of 22 probes with all cores busy, in the namespaced systemd. |
 | Stopping an instance | Nothing is left in `/run/openseat/i`, also when the instance left a private directory of its own user beside its socket. The socket it listened on is removed without a `suspicious` line in the helper's log; a pipe, a set-id file or a second socket there still gets one. |
 | The Hub end to end, FastAPI | The fixture is deployed through the Hub and served from a unit with a network namespace of its own; the Hub is killed and finds the instance again. With every protection present the default `isolation.require` deploys. |
