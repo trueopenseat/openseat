@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 /// The Open Seat Hub server.
 #[derive(Parser)]
-#[command(name = "openseat-hub", version, about, max_term_width = 100)]
+#[command(name = "openseat-hub", version = openseat_types::VERSION, about, max_term_width = 100)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

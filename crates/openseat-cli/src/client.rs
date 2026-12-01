@@ -14,8 +14,6 @@ use std::io::Read;
 use std::time::Duration;
 use ureq::http;
 
-const USER_AGENT: &str = concat!("openseat-cli/", env!("CARGO_PKG_VERSION"));
-
 /// The largest answer that is read into memory. A stream is not limited.
 const MAX_BODY: u64 = 32 * 1024 * 1024;
 
@@ -82,7 +80,7 @@ fn agent(long: bool) -> ureq::Agent {
         .build();
     let builder = ureq::Agent::config_builder()
         .tls_config(tls)
-        .user_agent(USER_AGENT)
+        .user_agent(format!("openseat-cli/{}", openseat_types::VERSION))
         // An error status is read for its body, not turned into an error.
         .http_status_as_error(false)
         // A redirect is never followed: the token must not travel to an
@@ -181,7 +179,7 @@ impl Client {
             } else {
                 crate::output::clean(&served.join(", "))
             },
-            env!("CARGO_PKG_VERSION"),
+            openseat_types::VERSION,
         )))
     }
 

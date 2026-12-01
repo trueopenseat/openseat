@@ -12,7 +12,7 @@ use std::sync::Arc;
 pub fn meta_of(app: &App) -> Meta {
     let content = &app.config.content;
     Meta {
-        server_version: env!("CARGO_PKG_VERSION").to_owned(),
+        server_version: openseat_types::VERSION.to_owned(),
         api_versions: vec![API_VERSION.to_owned()],
         project_schema_versions: vec![SCHEMA_VERSION],
         content_mode: content.mode,

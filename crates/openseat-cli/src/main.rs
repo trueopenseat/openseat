@@ -11,7 +11,7 @@ use std::process::ExitCode;
 
 /// Deploy and operate spaces on an Open Seat Hub.
 #[derive(Parser)]
-#[command(name = "openseat", version, about, max_term_width = 100)]
+#[command(name = "openseat", version = openseat_types::VERSION, about, max_term_width = 100)]
 struct Cli {
     /// Print the result as JSON, in the shapes of the API.
     #[arg(long, global = true)]

@@ -194,7 +194,7 @@ pub fn telemetry_config(config: &HubConfig) -> TelemetryConfig {
     TelemetryConfig::new(
         config.telemetry.otlp_endpoint.clone(),
         "openseat-hub",
-        env!("CARGO_PKG_VERSION"),
+        openseat_types::VERSION,
     )
 }
 

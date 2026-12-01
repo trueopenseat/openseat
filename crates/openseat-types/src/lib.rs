@@ -19,3 +19,12 @@ pub mod spec;
 pub mod units;
 
 pub use error::{Error, ErrorCode, Fault, Result};
+
+/// The version the programs report. It is the workspace's version, unless
+/// the build was given `OPENSEAT_RELEASE_VERSION`: `scripts/build-release.sh`
+/// sets that to build one source under two versions, which is how the
+/// upgrade test gets a package to upgrade to.
+pub const VERSION: &str = match option_env!("OPENSEAT_RELEASE_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
