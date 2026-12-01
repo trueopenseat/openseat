@@ -397,7 +397,7 @@ impl Client {
 
 /// How an event stream stopped before its last event.
 #[derive(Debug)]
-pub struct Broken(pub String);
+pub struct Broken;
 
 /// The frames of an event stream, as they arrive.
 pub struct EventStream {
@@ -414,17 +414,11 @@ impl EventStream {
             if let Some(frame) = self.ready.pop_front() {
                 return Ok(Some(frame));
             }
-            let n = self
-                .reader
-                .read(&mut buffer)
-                .map_err(|e| Broken(e.to_string()))?;
+            let n = self.reader.read(&mut buffer).map_err(|_| Broken)?;
             if n == 0 {
                 return Ok(None);
             }
-            let frames = self
-                .decoder
-                .push(&buffer[..n])
-                .map_err(|e| Broken(e.to_string()))?;
+            let frames = self.decoder.push(&buffer[..n]).map_err(|_| Broken)?;
             self.ready.extend(frames);
         }
     }

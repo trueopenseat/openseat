@@ -57,10 +57,10 @@ pub fn config_dir() -> Result<PathBuf> {
     if let Some(dir) = var("XDG_CONFIG_HOME") {
         return Ok(PathBuf::from(dir).join("openseat"));
     }
-    if cfg!(windows) {
-        if let Some(dir) = var("APPDATA") {
-            return Ok(PathBuf::from(dir).join("openseat"));
-        }
+    if cfg!(windows)
+        && let Some(dir) = var("APPDATA")
+    {
+        return Ok(PathBuf::from(dir).join("openseat"));
     }
     let home = var("HOME").or_else(|| var("USERPROFILE")).ok_or_else(|| {
         Failure::usage(

@@ -52,9 +52,7 @@ pub enum FileError {
 impl std::fmt::Display for FileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            FileError::NotFound(m) | FileError::Refused(m) | FileError::Failed(m) => {
-                f.write_str(m)
-            }
+            FileError::NotFound(m) | FileError::Refused(m) | FileError::Failed(m) => f.write_str(m),
         }
     }
 }
@@ -508,7 +506,10 @@ fn hand_over_dir(
     for name in names(dir, usize::MAX)? {
         let name = name.as_os_str();
         let Some(hint) = stat_at(dir, name)? else {
-            return Err(refused(name, "disappeared: the tree is still being changed"));
+            return Err(refused(
+                name,
+                "disappeared: the tree is still being changed",
+            ));
         };
         match file_type(&hint) {
             FileType::Directory => {
@@ -686,14 +687,17 @@ fn acl_for(uid: u32) -> Vec<u8> {
 }
 
 /// Arranges an instance's runtime directory so that the instance can
-/// create its socket there and the Hub can connect to it, with a normal
-/// umask in the instance:
+/// create its socket there and the Hub can connect to it. The instance's
+/// unit must run with umask 007 (see `unit`): `bind` applies the umask to
+/// a socket even where a default list exists, so with umask 022 the Hub
+/// would be denied. Umask 007 opens nothing to others; the group of a
+/// space's user holds that user alone.
 ///
 /// *   the directory belongs to the Hub's user and the instance's group,
 ///     mode 1770: the instance can add names, and the sticky bit keeps it
 ///     from removing or replacing the Hub's files;
 /// *   a default access-control list gives the Hub's user access to
-///     whatever the instance creates there, whatever its umask.
+///     whatever the instance creates there.
 ///
 /// The directory must belong to the Hub's user already.
 pub fn share_socket_dir(dir: impl AsFd, hub: Owner, instance_gid: u32) -> Result<()> {
@@ -792,7 +796,11 @@ mod tests {
             let meta = std::fs::symlink_metadata(&self.path).expect("the victim file is gone");
             assert_eq!(std::fs::read(&self.path).unwrap(), b"root:secret-hash\n");
             assert_eq!(meta.mode() & 0o7777, 0o640, "the victim's mode changed");
-            assert_eq!((meta.uid(), meta.gid()), (0, 0), "the victim's owner changed");
+            assert_eq!(
+                (meta.uid(), meta.gid()),
+                (0, 0),
+                "the victim's owner changed"
+            );
             assert_eq!(
                 std::fs::read(self.dir.join("passwd")).unwrap(),
                 b"accounts\n"
@@ -1024,7 +1032,10 @@ mod tests {
         }
         for bad in ["", ".", "..", "a/b", "/"] {
             assert!(open_dir(&root_fd, name(bad)).is_err(), "{bad:?}");
-            assert!(create_dir(&root_fd, name(bad), HUB, 0o700).is_err(), "{bad:?}");
+            assert!(
+                create_dir(&root_fd, name(bad), HUB, 0o700).is_err(),
+                "{bad:?}"
+            );
             assert!(remove_tree(&root_fd, name(bad)).is_err(), "{bad:?}");
             assert!(open_log(&root_fd, name(bad), HUB).is_err(), "{bad:?}");
         }
@@ -1173,7 +1184,10 @@ mod tests {
         .unwrap();
         let root_fd = open_root(dir.path()).unwrap();
         let err = hand_over(&root_fd, name("env"), HUB, Modes::ReadOnly).unwrap_err();
-        assert!(matches!(&err, FileError::Refused(m) if m.contains("pipe")), "{err}");
+        assert!(
+            matches!(&err, FileError::Refused(m) if m.contains("pipe")),
+            "{err}"
+        );
 
         let deep = tempfile::tempdir().unwrap();
         std::fs::create_dir(deep.path().join("env")).unwrap();
@@ -1183,7 +1197,10 @@ mod tests {
         );
         let deep_fd = open_root(deep.path()).unwrap();
         let err = hand_over(&deep_fd, name("env"), HUB, Modes::ReadOnly).unwrap_err();
-        assert!(matches!(&err, FileError::Refused(m) if m.contains("deeper")), "{err}");
+        assert!(
+            matches!(&err, FileError::Refused(m) if m.contains("deeper")),
+            "{err}"
+        );
         // What was refused can still be removed.
         remove_tree(&deep_fd, name("env")).unwrap().unwrap();
     }
@@ -1206,7 +1223,10 @@ mod tests {
 
         let refused = |why: &str| {
             let err = read_owned_file(&root_fd, name("env"), HUB.uid, 100).unwrap_err();
-            assert!(matches!(&err, FileError::Refused(m) if m.contains(why)), "{err}");
+            assert!(
+                matches!(&err, FileError::Refused(m) if m.contains(why)),
+                "{err}"
+            );
         };
         // Another owner.
         chown(&path, USER);
@@ -1224,7 +1244,10 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::hard_link(&victim.path, &path).unwrap();
         let err = read_owned_file(&root_fd, name("env"), 0, 100).unwrap_err();
-        assert!(matches!(&err, FileError::Refused(m) if m.contains("hard link")), "{err}");
+        assert!(
+            matches!(&err, FileError::Refused(m) if m.contains("hard link")),
+            "{err}"
+        );
         std::fs::remove_file(&path).unwrap();
         // A pipe does not hold the helper.
         rustix::fs::mknodat(
@@ -1268,7 +1291,10 @@ mod tests {
         // A link to a root-owned file where the log should be.
         symlink(&victim.path, dir.path().join("b.log")).unwrap();
         let err = open_log(&root_fd, name("b.log"), HUB).unwrap_err();
-        assert!(matches!(&err, FileError::Refused(m) if m.contains("is a link")), "{err}");
+        assert!(
+            matches!(&err, FileError::Refused(m) if m.contains("is a link")),
+            "{err}"
+        );
         // A dangling link must not create its target either.
         symlink(victim.dir.join("created"), dir.path().join("c.log")).unwrap();
         assert!(open_log(&root_fd, name("c.log"), HUB).is_err());
@@ -1276,7 +1302,10 @@ mod tests {
         // A hard link to it.
         std::fs::hard_link(&victim.path, dir.path().join("d.log")).unwrap();
         let err = open_log(&root_fd, name("d.log"), HUB).unwrap_err();
-        assert!(matches!(&err, FileError::Refused(m) if m.contains("hard link")), "{err}");
+        assert!(
+            matches!(&err, FileError::Refused(m) if m.contains("hard link")),
+            "{err}"
+        );
         std::fs::remove_file(dir.path().join("d.log")).unwrap();
         victim.assert_untouched();
     }
@@ -1313,11 +1342,12 @@ mod tests {
 
     /// Runs Python as another user. The tests that need two more users to
     /// act are the only ones that start a program.
-    fn python_as(user: Owner, code: &str, arg: &Path) -> std::process::Output {
+    fn python_as(user: Owner, code: &str, arg: &Path, more: &str) -> std::process::Output {
         use std::os::unix::process::CommandExt;
         std::process::Command::new("python3")
             .args(["-c", code])
             .arg(arg)
+            .arg(more)
             .uid(user.uid)
             .gid(user.gid)
             .output()
@@ -1346,12 +1376,16 @@ mod tests {
         assert_eq!((meta.uid(), meta.gid()), (HUB.uid, USER.gid));
         assert_eq!(meta.mode() & 0o7777, 0o1770);
 
-        // The instance, with umask 022, binds its socket; it can neither
-        // read nor remove nor replace the Hub's environment file.
+        // The instance, with the unit's umask of 007, binds its socket; it
+        // can neither read nor remove nor replace the Hub's environment
+        // file. It also binds one with umask 022, to show why the unit's
+        // umask matters.
         let bind = "\
 import os, socket, sys
 d = sys.argv[1]
 os.umask(0o022)
+socket.socket(socket.AF_UNIX).bind(d + '/strict')
+os.umask(0o007)
 s = socket.socket(socket.AF_UNIX)
 s.bind(d + '/s')
 for attempt in (lambda: open(d + '/env').read(),
@@ -1365,13 +1399,17 @@ for attempt in (lambda: open(d + '/env').read(),
         pass
 os.unlink(d + '/s2')
 ";
-        let out = python_as(USER, bind, &run);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = python_as(USER, bind, &run, "");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert_eq!(std::fs::read(run.join("env")).unwrap(), b"SECRET=1\0");
         let socket = std::fs::metadata(run.join("s")).unwrap();
         assert_eq!(socket.uid(), USER.uid);
-        // Group and others have no write bit of their own on the socket.
-        assert_eq!(socket.mode() & 0o002, 0);
+        // Others have no access to the socket at all.
+        assert_eq!(socket.mode() & 0o007, 0);
 
         // The Hub's user can open the socket: `connect` gets past the
         // permission check. Nobody listens, so it is refused, not denied.
@@ -1379,21 +1417,27 @@ os.unlink(d + '/s2')
 import socket, sys
 s = socket.socket(socket.AF_UNIX)
 try:
-    s.connect(sys.argv[1] + '/s')
+    s.connect(sys.argv[1] + '/' + sys.argv[2])
 except ConnectionRefusedError:
     sys.exit(0)
 except PermissionError:
     sys.exit(13)
 sys.exit(1)
 ";
-        let hub = python_as(HUB, connect, &run);
+        let hub = python_as(HUB, connect, &run, "s");
         assert_eq!(hub.status.code(), Some(0), "the Hub cannot open the socket");
+        // MEASURED HERE (Linux 6.18): `bind` applies the umask before the
+        // list is applied, so with umask 022 the list's mask loses its
+        // write bit and the Hub is denied. The list alone is not enough;
+        // the unit's `UMask=0007` is part of the arrangement.
+        let strict = python_as(HUB, connect, &run, "strict");
+        assert_eq!(strict.status.code(), Some(13));
         // Another space's user cannot even reach it.
         let other = Owner {
             uid: 61201,
             gid: 61201,
         };
-        let stranger = python_as(other, connect, &run);
+        let stranger = python_as(other, connect, &run, "s");
         assert_eq!(stranger.status.code(), Some(13), "another user got through");
         // The Hub's user can clear the directory afterwards.
         let clear = "\
@@ -1402,8 +1446,12 @@ d = sys.argv[1]
 for name in os.listdir(d):
     os.unlink(d + '/' + name)
 ";
-        let out = python_as(HUB, clear, &run);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = python_as(HUB, clear, &run, "");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[test]
@@ -1411,11 +1459,10 @@ for name in os.listdir(d):
         root();
         let dir = tempfile::tempdir().unwrap();
         chown(dir.path(), USER);
+        let before = std::fs::metadata(dir.path()).unwrap().mode();
         let err = share_socket_dir(open_root(dir.path()).unwrap(), HUB, USER.gid).unwrap_err();
         assert!(matches!(err, FileError::Refused(_)));
-        assert_eq!(
-            std::fs::metadata(dir.path()).unwrap().mode() & 0o7777,
-            0o700
-        );
+        let after = std::fs::metadata(dir.path()).unwrap();
+        assert_eq!((after.mode(), after.gid()), (before, USER.gid));
     }
 }

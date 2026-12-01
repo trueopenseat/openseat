@@ -1,0 +1,1959 @@
+//! The built `openseat` run against a server that speaks the API's types.
+
+mod common;
+
+use common::{Home, Mock, Recorded, Reply, TOKEN, archive_names, error, json, run};
+use openseat_types::api::auth::{
+    PasswordChangeRequired, PasswordRequest, TokenRequest, TokenResponse,
+};
+use openseat_types::api::bundles::Bundle;
+use openseat_types::api::changes::{Change, ChangeKind, ChangeState};
+use openseat_types::api::content_types::{DetectMatch, DetectRequest, DetectResponse};
+use openseat_types::api::deployments::{
+    CreateDeployment, Deployment, DeploymentLogEvent, DeploymentState, LineEvent, PhaseEvent,
+    PhaseStatus, ResultEvent,
+};
+use openseat_types::api::secrets::{PutSecret, SecretSummary};
+use openseat_types::api::spaces::{
+    CreateSpace, Space, SpaceKind, SpaceState, SpaceSummary, UpdateSpace,
+};
+use openseat_types::api::users::User;
+use openseat_types::api::versions::Version;
+use openseat_types::api::{ErrorBody, LogStream, Page, Phase, ServerRole, SseFrame, Timestamp};
+use openseat_types::error::{Error, ErrorCode};
+use openseat_types::id::{BundleId, ChangeId, DeploymentId, SpaceId, UserId, VersionId};
+use openseat_types::project::{ProjectFile, Visibility};
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+const PASSWORD: &str = "correct horse battery";
+const SECRET_VALUE: &str = "s3cr3t-value-never-shown";
+const URL: &str = "https://demo.apps.example.com/";
+
+fn ts() -> Timestamp {
+    "2026-11-29T12:00:00Z".parse().unwrap()
+}
+
+fn user() -> User {
+    User {
+        id: UserId::new(),
+        name: "alice".into(),
+        email: Some("alice@example.com".into()),
+        role: ServerRole::Publisher,
+        disabled: false,
+        must_change_password: false,
+        groups: vec!["analysts".into()],
+        revision: 3,
+        created_at: ts(),
+        updated_at: ts(),
+        one_time_password: None,
+    }
+}
+
+fn space(revision: i64, active_version: Option<u32>) -> Space {
+    Space {
+        id: SpaceId::new(),
+        name: "demo".parse().unwrap(),
+        content_type: "fastapi".into(),
+        kind: SpaceKind::Service,
+        title: None,
+        owner: "alice".into(),
+        visibility: Visibility::Private,
+        url: URL.into(),
+        state: SpaceState::Serving,
+        next_probe_at: None,
+        active_version,
+        settings: Default::default(),
+        revision,
+        created_at: ts(),
+        updated_at: ts(),
+    }
+}
+
+fn change(id: ChangeId, kind: ChangeKind, state: ChangeState) -> Change {
+    Change {
+        id,
+        space: "demo".parse().unwrap(),
+        kind,
+        state,
+        error: None,
+        created_at: ts(),
+        finished_at: None,
+    }
+}
+
+/// A project directory with a valid project file and one source file.
+fn fastapi_project(home: &Home) -> std::path::PathBuf {
+    let dir = home.project("demo");
+    fs::write(
+        dir.join("openseat.toml"),
+        "schema_version = 1\n\n[space]\nname = \"demo\"\ntype = \"fastapi\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join("main.py"), "app = None\n").unwrap();
+    fs::write(dir.join("uv.lock"), "version = 1\n").unwrap();
+    dir
+}
+
+// ---- sign-in ----
+
+#[test]
+fn login_stores_a_token_only_its_owner_can_read() {
+    let mock = Mock::start(|r| {
+        if r.is("POST", "/api/v1/auth/token") {
+            let request: TokenRequest = r.json();
+            assert_eq!(request.username, "alice");
+            assert_eq!(request.password, PASSWORD);
+            assert!(!request.label.is_empty());
+            assert!(!request.admin);
+            assert_eq!(r.header("authorization"), None);
+            return json(
+                200,
+                &TokenResponse {
+                    token: TOKEN.into(),
+                    expires_at: ts(),
+                },
+            );
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(
+        home.command().args([
+            "login",
+            "--server",
+            &mock.url,
+            "-u",
+            "alice",
+            "--password-stdin",
+        ]),
+        &format!("{PASSWORD}\n"),
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("Signed in to"), "{ran:#?}");
+    // Neither the token nor the password is ever printed.
+    assert!(
+        !ran.all().contains(TOKEN) && !ran.all().contains(PASSWORD),
+        "{ran:#?}"
+    );
+
+    let path = home.config_path();
+    assert!(fs::read_to_string(&path).unwrap().contains(TOKEN));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // The stored profile is enough for the next command.
+    let mock2_requests = {
+        let ran = run(home.command().args(["whoami", "--json"]), "");
+        // `/users/me` is not served by this mock: the token was sent and
+        // the answer is its 404.
+        assert_eq!(ran.code, 1, "{ran:#?}");
+        mock.calls("GET", "/api/v1/users/me")
+    };
+    assert_eq!(
+        mock2_requests[0].header("authorization"),
+        Some(format!("Bearer {TOKEN}").as_str())
+    );
+}
+
+#[test]
+fn login_replaces_a_one_time_password_with_the_change_token() {
+    const NEW: &str = "a new long password";
+    let mock = Mock::start(|r| {
+        if r.is("POST", "/api/v1/auth/token") {
+            let request: TokenRequest = r.json();
+            if request.password == NEW {
+                return json(
+                    200,
+                    &TokenResponse {
+                        token: TOKEN.into(),
+                        expires_at: ts(),
+                    },
+                );
+            }
+            let body = ErrorBody::from(
+                Error::new(
+                    ErrorCode::AuthPasswordChangeRequired,
+                    "The one-time password must be replaced.",
+                )
+                .with_detail(PasswordChangeRequired {
+                    change_token: "osc_change".into(),
+                }),
+            );
+            return json(403, &body);
+        }
+        if r.is("POST", "/api/v1/auth/password") {
+            assert_eq!(r.header("authorization"), Some("Bearer osc_change"));
+            let request: PasswordRequest = r.json();
+            assert_eq!(request.new_password, NEW);
+            assert_eq!(request.current_password, None);
+            return Some(Reply::Empty(204));
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(
+        home.command().args([
+            "login",
+            "--server",
+            &mock.url,
+            "-u",
+            "alice",
+            "--password-stdin",
+        ]),
+        &format!("{PASSWORD}\n{NEW}\n"),
+    )
+    .expect(0);
+    assert!(
+        !ran.all().contains("osc_change") && !ran.all().contains(NEW),
+        "{ran:#?}"
+    );
+    assert_eq!(mock.calls("POST", "/api/v1/auth/token").len(), 2);
+    assert!(
+        fs::read_to_string(home.config_path())
+            .unwrap()
+            .contains(TOKEN)
+    );
+
+    // A new password that is too short is refused before it is sent.
+    let home = Home::new();
+    let ran = run(
+        home.command().args([
+            "login",
+            "--server",
+            &mock.url,
+            "-u",
+            "alice",
+            "--password-stdin",
+        ]),
+        &format!("{PASSWORD}\nshort\n"),
+    )
+    .expect(2);
+    assert!(ran.stderr.contains("at least 12"), "{ran:#?}");
+    assert!(!home.config_path().exists());
+}
+
+#[test]
+fn a_wrong_password_exits_3_with_the_code_and_stores_nothing() {
+    let mock = Mock::start(|r| {
+        r.is("POST", "/api/v1/auth/token")
+            .then(|| {
+                error(
+                    ErrorCode::AuthInvalidCredentials,
+                    "The user name or password is wrong.",
+                )
+            })
+            .flatten()
+    });
+    let home = Home::new();
+    let ran = run(
+        home.command().args([
+            "login",
+            "--server",
+            &mock.url,
+            "-u",
+            "alice",
+            "--password-stdin",
+        ]),
+        "wrong password\n",
+    )
+    .expect(3);
+    assert!(ran.stderr.contains("auth.invalid_credentials"), "{ran:#?}");
+    assert!(!home.config_path().exists());
+}
+
+#[test]
+fn whoami_prints_the_user_as_the_api_type() {
+    let me = user();
+    let expected = me.clone();
+    let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/users/me") {
+            assert_eq!(
+                r.header("authorization"),
+                Some(format!("Bearer {TOKEN}").as_str())
+            );
+            return json(200, &me);
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).args(["whoami", "--json"]), "").expect(0);
+    assert_eq!(ran.parse::<User>(), expected);
+    let ran = run(home.signed_in(&mock).arg("whoami"), "").expect(0);
+    assert!(
+        ran.stdout.contains("alice") && ran.stdout.contains("publisher"),
+        "{ran:#?}"
+    );
+    assert!(!ran.all().contains(TOKEN));
+}
+
+#[test]
+fn without_a_token_a_command_exits_3_and_says_how_to_sign_in() {
+    let mock = Mock::start(|_| None);
+    let home = Home::new();
+    let ran = run(home.command().args(["whoami", "--server", &mock.url]), "").expect(3);
+    assert!(ran.stderr.contains("openseat login"), "{ran:#?}");
+    // Nothing but `/meta` was asked.
+    assert!(mock.requests().iter().all(|r| r.path == "/api/v1/meta"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_credentials_file_others_can_read_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let mock = Mock::start(|_| None);
+    let home = Home::new();
+    let path = home.config_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        format!(
+            "current = \"default\"\n[profiles.default]\nserver = \"{}\"\ntoken = \"{TOKEN}\"\n",
+            mock.url
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let ran = run(home.command().arg("whoami"), "").expect(2);
+    assert!(ran.stderr.contains("chmod 600"), "{ran:#?}");
+    assert!(mock.requests().is_empty());
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    run(home.command().arg("whoami"), "");
+    assert_eq!(mock.calls("GET", "/api/v1/users/me").len(), 1);
+}
+
+#[test]
+fn a_stored_token_is_not_sent_to_another_server() {
+    let trusted = Mock::start(|_| None);
+    let other = Mock::start(|_| None);
+    let home = Home::new();
+    let path = home.config_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        format!(
+            "[profiles.default]\nserver = \"{}\"\ntoken = \"{TOKEN}\"\n",
+            trusted.url
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    run(home.command().args(["whoami", "--server", &other.url]), "").expect(3);
+    assert!(
+        other
+            .requests()
+            .iter()
+            .all(|r| r.header("authorization").is_none()),
+        "the token of one server reached another"
+    );
+}
+
+// ---- the server as a whole ----
+
+#[test]
+fn a_server_of_another_api_version_is_refused_with_an_explanation() {
+    let mut meta = common::meta();
+    meta.api_versions = vec!["v2".into(), "v3".into()];
+    meta.server_version = "9.0.0".into();
+    let mock = Mock::start_with_meta(meta, |_| None);
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).arg("whoami"), "").expect(4);
+    for part in ["v2, v3", "speaks v1", "9.0.0", "too old"] {
+        assert!(ran.stderr.contains(part), "{part}: {ran:#?}");
+    }
+    assert_eq!(mock.requests().len(), 1, "only /meta was asked");
+}
+
+#[test]
+fn a_server_that_cannot_be_reached_exits_4() {
+    // A port nothing listens on: bound, read, and closed again.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let home = Home::new();
+    let ran = run(
+        home.command()
+            .env("OPENSEAT_SERVER", format!("http://127.0.0.1:{port}"))
+            .env("OPENSEAT_TOKEN", TOKEN)
+            .arg("whoami"),
+        "",
+    )
+    .expect(4);
+    assert!(ran.stderr.contains("cannot reach the server"), "{ran:#?}");
+    assert!(!ran.all().contains(TOKEN));
+}
+
+#[test]
+fn a_redirect_is_not_followed_and_the_token_stays() {
+    let elsewhere = Mock::start(|_| None);
+    let target = format!("{}/api/v1/users/me", elsewhere.url);
+    let mock = Mock::start(move |r| {
+        r.is("GET", "/api/v1/users/me")
+            .then(|| Reply::Redirect(target.clone()))
+    });
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).arg("whoami"), "").expect(4);
+    assert!(ran.stderr.contains("redirects"), "{ran:#?}");
+    assert!(elsewhere.requests().is_empty());
+}
+
+#[test]
+fn an_error_of_the_server_is_shown_with_its_code_and_request_id() {
+    let mock = Mock::start(|r| {
+        r.is("GET", "/api/v1/spaces/demo/versions")
+            .then(|| {
+                error(
+                    ErrorCode::AuthForbidden,
+                    "You need the collaborator role on demo.",
+                )
+            })
+            .flatten()
+    });
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).args(["versions", "-s", "demo"]), "").expect(3);
+    for part in [
+        "auth.forbidden",
+        "collaborator role",
+        "fault: caller",
+        "request id: req-0193",
+    ] {
+        assert!(ran.stderr.contains(part), "{part}: {ran:#?}");
+    }
+    // With --json the error is the API's error body.
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["versions", "-s", "demo", "--json"]),
+        "",
+    )
+    .expect(3);
+    let value: serde_json::Value = serde_json::from_str(&ran.stderr).unwrap();
+    let body: ErrorBody = serde_json::from_value(value["error"].clone()).unwrap();
+    assert_eq!(body.code, ErrorCode::AuthForbidden);
+}
+
+#[test]
+fn an_answer_that_is_not_from_a_hub_exits_4_and_a_new_code_is_still_shown() {
+    let mock = Mock::start(|r| {
+        if r.is("GET", "/api/v1/users/me") {
+            return Some(Reply::Text(502, "<html>Bad Gateway</html>".into()));
+        }
+        if r.is("GET", "/api/v1/content-types") {
+            return Some(Reply::Json(
+                400,
+                serde_json::json!({"code": "future.code", "message": "Something new.", "fault": "caller"}),
+            ));
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).arg("whoami"), "").expect(4);
+    assert!(ran.stderr.contains("502"), "{ran:#?}");
+    let ran = run(home.signed_in(&mock).args(["content-types", "list"]), "").expect(1);
+    assert!(
+        ran.stderr.contains("future.code: Something new."),
+        "{ran:#?}"
+    );
+}
+
+// ---- init ----
+
+#[test]
+fn init_asks_the_server_and_writes_the_best_match() {
+    let mock = Mock::start(|r| {
+        if r.is("POST", "/api/v1/content-types/detect") {
+            let request: DetectRequest = r.json();
+            assert!(request.within_limits());
+            let paths: Vec<&str> = request.files.iter().map(|f| f.path.as_str()).collect();
+            assert_eq!(
+                paths,
+                ["app.R", "data/big.csv", "renv.lock"],
+                "ignored files are not listed"
+            );
+            assert_eq!(
+                request
+                    .contents
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["app.R", "renv.lock"],
+                "only small candidate files are sent"
+            );
+            return json(
+                200,
+                &DetectResponse {
+                    matches: vec![
+                        DetectMatch {
+                            content_type: "shiny-r".into(),
+                            reason: "renv.lock with app.R".into(),
+                            priority: 1,
+                        },
+                        DetectMatch {
+                            content_type: "plumber".into(),
+                            reason: "renv.lock lists plumber".into(),
+                            priority: 0,
+                        },
+                    ],
+                },
+            );
+        }
+        None
+    });
+    let home = Home::new();
+    let dir = home.project("Sales Dashboard");
+    fs::write(dir.join("app.R"), "library(shiny)\n").unwrap();
+    fs::write(
+        dir.join("renv.lock"),
+        r#"{"R": {"Version": "4.4.1"}, "Packages": {}}"#,
+    )
+    .unwrap();
+    fs::write(dir.join(".env"), "KEY=1\n").unwrap();
+    fs::create_dir_all(dir.join("data")).unwrap();
+    fs::write(dir.join("data/big.csv"), "a,b\n").unwrap();
+    fs::create_dir_all(dir.join("renv/library")).unwrap();
+    fs::write(dir.join("renv/library/x"), "x").unwrap();
+
+    let ran = run(home.signed_in(&mock).arg("init").current_dir(&dir), "").expect(0);
+    assert!(
+        ran.stdout.contains("shiny-r: renv.lock with app.R"),
+        "{ran:#?}"
+    );
+    assert!(
+        ran.stdout.contains("plumber: renv.lock lists plumber"),
+        "{ran:#?}"
+    );
+    let file = ProjectFile::parse(&fs::read_to_string(dir.join("openseat.toml")).unwrap()).unwrap();
+    assert_eq!(file.space.name.as_str(), "sales-dashboard");
+    assert_eq!(file.space.content_type, "shiny-r");
+    // The interpreter version comes from renv.lock.
+    assert_eq!(file.runtime.get("r").map(String::as_str), Some("4.4"));
+
+    // An existing file is kept unless --force is given.
+    let before = fs::read_to_string(dir.join("openseat.toml")).unwrap();
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["init", "--type", "plumber"])
+            .current_dir(&dir),
+        "",
+    )
+    .expect(2);
+    assert!(ran.stderr.contains("--force"), "{ran:#?}");
+    assert_eq!(
+        fs::read_to_string(dir.join("openseat.toml")).unwrap(),
+        before
+    );
+    run(
+        home.signed_in(&mock)
+            .args(["init", "--type", "plumber", "--force"])
+            .current_dir(&dir),
+        "",
+    )
+    .expect(0);
+    assert!(
+        fs::read_to_string(dir.join("openseat.toml"))
+            .unwrap()
+            .contains("plumber")
+    );
+}
+
+#[test]
+fn init_asks_the_publisher_when_two_types_fit_equally() {
+    let mock = Mock::start(|r| {
+        r.is("POST", "/api/v1/content-types/detect").then(|| {
+            let matches = ["fastapi", "streamlit"]
+                .iter()
+                .map(|name| DetectMatch {
+                    content_type: (*name).into(),
+                    reason: format!("the lockfile lists {name}"),
+                    priority: 2,
+                })
+                .collect();
+            Reply::Json(
+                200,
+                serde_json::to_value(DetectResponse { matches }).unwrap(),
+            )
+        })
+    });
+    let home = Home::new();
+    let dir = home.project("app");
+    fs::write(dir.join("uv.lock"), "version = 1\n").unwrap();
+    let ran = run(home.signed_in(&mock).arg("init").current_dir(&dir), "2\n").expect(0);
+    assert!(ran.stderr.contains("fit equally well"), "{ran:#?}");
+    assert!(
+        fs::read_to_string(dir.join("openseat.toml"))
+            .unwrap()
+            .contains("streamlit")
+    );
+
+    // No answer: nothing is guessed and nothing is written.
+    fs::remove_file(dir.join("openseat.toml")).unwrap();
+    let ran = run(home.signed_in(&mock).arg("init").current_dir(&dir), "").expect(2);
+    assert!(ran.stderr.contains("--type"), "{ran:#?}");
+    assert!(!dir.join("openseat.toml").exists());
+}
+
+#[test]
+fn init_with_a_type_needs_no_server() {
+    let home = Home::new();
+    let dir = home.project("reports");
+    let ran = run(
+        home.command()
+            .args([
+                "init",
+                "--type",
+                "shiny-python",
+                "--name",
+                "my-reports",
+                "--title",
+                "Reports",
+                "--json",
+            ])
+            .current_dir(&dir),
+        "",
+    )
+    .expect(0);
+    let value: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    let printed: ProjectFile = serde_json::from_value(value["project"].clone()).unwrap();
+    let file = ProjectFile::parse(&fs::read_to_string(dir.join("openseat.toml")).unwrap()).unwrap();
+    assert_eq!(file, printed);
+    assert_eq!(file.space.name.as_str(), "my-reports");
+    assert_eq!(file.space.content_type, "shiny-python");
+    assert_eq!(file.space.title.as_deref(), Some("Reports"));
+
+    // Without a type and without a server there is nothing to go on.
+    let other = home.project("other");
+    let ran = run(home.command().arg("init").current_dir(&other), "").expect(2);
+    assert!(ran.stderr.contains("--type"), "{ran:#?}");
+    assert!(!other.join("openseat.toml").exists());
+    // A name that cannot be a space name is refused.
+    let ran = run(
+        home.command()
+            .args(["init", "--type", "fastapi", "--name", "Bad_Name"])
+            .current_dir(&other),
+        "",
+    )
+    .expect(2);
+    assert!(ran.stderr.contains("not a valid space name"), "{ran:#?}");
+}
+
+#[test]
+fn init_reads_a_connect_manifest() {
+    let home = Home::new();
+    let dir = home.project("api");
+    fs::write(
+        dir.join("manifest.json"),
+        r#"{"version": 1, "metadata": {"appmode": "python-fastapi", "entrypoint": "service.main"},
+            "python": {"version": "3.11.4", "package_manager": {"name": "pip"}}, "files": {}}"#,
+    )
+    .unwrap();
+    // No server is configured: the manifest names the type.
+    let ran = run(
+        home.command()
+            .args(["init", "--name", "orders"])
+            .current_dir(&dir),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("manifest.json"), "{ran:#?}");
+    let file = ProjectFile::parse(&fs::read_to_string(dir.join("openseat.toml")).unwrap()).unwrap();
+    assert_eq!(file.space.content_type, "fastapi");
+    assert_eq!(file.runtime["entrypoint"], "service.main:app");
+    assert_eq!(file.runtime["python"], "3.11");
+}
+
+/// Puts a program named `uv` first on the path. It records its arguments
+/// and writes the lockfile, as uv would.
+#[cfg(unix)]
+fn fake_uv(home: &Home) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = home.project("bin");
+    let script = bin.join("uv");
+    fs::write(
+        &script,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'uv 0.0.0'; exit 0; fi\n\
+         printf '%s\\n' \"$@\" > uv-args.txt\necho 'lock-version = \"1.0\"' > pylock.toml\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = std::ffi::OsString::from(&bin);
+    path.push(":/usr/bin:/bin");
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn init_offers_to_lock_a_requirements_file_with_uv_and_runs_it_only_on_yes() {
+    let home = Home::new();
+    let path = fake_uv(&home);
+    let dir = home.project("dash");
+    fs::write(dir.join("requirements.txt"), "streamlit>=1.40\npandas\n").unwrap();
+    fs::write(dir.join("app.py"), "import streamlit\n").unwrap();
+    fs::write(dir.join(".python-version"), "3.12.7\n").unwrap();
+
+    // Declined: the file is written, uv is not run, and the command is shown.
+    let ran = run(
+        home.command()
+            .env("PATH", &path)
+            .arg("init")
+            .current_dir(&dir),
+        "n\n",
+    )
+    .expect(0);
+    assert!(
+        ran.stderr
+            .contains("uv pip compile requirements.txt --universal"),
+        "{ran:#?}"
+    );
+    assert!(!dir.join("uv-args.txt").exists() && !dir.join("pylock.toml").exists());
+    // The type, entry point and interpreter come from the project's files.
+    let file = ProjectFile::parse(&fs::read_to_string(dir.join("openseat.toml")).unwrap()).unwrap();
+    assert_eq!(file.space.content_type, "streamlit");
+    assert_eq!(file.runtime["entrypoint"], "app.py");
+    assert_eq!(file.runtime["python"], "3.12");
+
+    // Accepted with --yes: uv gets exactly the documented arguments.
+    run(
+        home.command()
+            .env("PATH", &path)
+            .args(["init", "--force", "--yes"])
+            .current_dir(&dir),
+        "",
+    )
+    .expect(0);
+    assert_eq!(
+        fs::read_to_string(dir.join("uv-args.txt"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "pip",
+            "compile",
+            "requirements.txt",
+            "--universal",
+            "--generate-hashes",
+            "-o",
+            "pylock.toml",
+            "--format",
+            "pylock.toml"
+        ]
+    );
+    assert!(dir.join("pylock.toml").exists());
+
+    // With a lockfile present nothing is offered.
+    fs::remove_file(dir.join("uv-args.txt")).unwrap();
+    let ran = run(
+        home.command()
+            .env("PATH", &path)
+            .args(["init", "--force", "--yes"])
+            .current_dir(&dir),
+        "",
+    )
+    .expect(0);
+    assert!(!dir.join("uv-args.txt").exists(), "{ran:#?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn init_says_how_to_lock_when_uv_is_not_installed() {
+    let home = Home::new();
+    let dir = home.project("dash");
+    fs::write(dir.join("requirements.txt"), "fastapi\n").unwrap();
+    let empty = home.project("empty-bin");
+    let ran = run(
+        home.command()
+            .env("PATH", &empty)
+            .arg("init")
+            .current_dir(&dir),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stderr.contains("Install uv"), "{ran:#?}");
+    assert!(
+        fs::read_to_string(dir.join("openseat.toml"))
+            .unwrap()
+            .contains("fastapi")
+    );
+}
+
+// ---- the bundle ----
+
+fn bundle_to(home: &Home, dir: &Path, name: &str) -> (common::Ran, Vec<u8>) {
+    let out = home.path().join(name);
+    let ran = run(
+        home.command()
+            .arg("deploy")
+            .arg(dir)
+            .arg("--output")
+            .arg(&out),
+        "",
+    );
+    let bytes = fs::read(&out).unwrap_or_default();
+    (ran, bytes)
+}
+
+#[test]
+fn a_bundle_leaves_out_ignored_files_and_is_the_same_for_the_same_tree() {
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    for d in [
+        ".git",
+        ".venv/lib",
+        "pkg/__pycache__",
+        "out",
+        "renv/library",
+    ] {
+        fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    fs::write(dir.join(".git/config"), "x").unwrap();
+    fs::write(dir.join(".venv/lib/x.py"), "x").unwrap();
+    fs::write(dir.join("pkg/__pycache__/m.pyc"), "x").unwrap();
+    fs::write(dir.join("pkg/m.py"), "x").unwrap();
+    fs::write(dir.join("renv/library/p"), "x").unwrap();
+    fs::write(dir.join("out/report.html"), "x").unwrap();
+    fs::write(dir.join("notes.md"), "x").unwrap();
+    fs::write(dir.join(".env"), format!("API_KEY={SECRET_VALUE}\n")).unwrap();
+    fs::write(dir.join(".gitignore"), "out/\n").unwrap();
+    fs::write(dir.join(".openseatignore"), "*.md\n").unwrap();
+
+    let (ran, first) = bundle_to(&home, &dir, "one.tar.gz");
+    let ran = ran.expect(0);
+    assert_eq!(
+        archive_names(&first),
+        [
+            ".gitignore",
+            ".openseatignore",
+            "main.py",
+            "openseat.toml",
+            "pkg/m.py",
+            "uv.lock"
+        ]
+    );
+    // The file that looks like a secret is named; its content is not shown.
+    assert!(ran.stderr.contains("Left out .env"), "{ran:#?}");
+    assert!(!ran.all().contains(SECRET_VALUE));
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    fs::write(dir.join("main.py"), "app = None\n").unwrap();
+    let (_, second) = bundle_to(&home, &dir, "two.tar.gz");
+    assert_eq!(first, second, "the bytes depend on a file's time");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_the_project_is_refused_and_one_inside_is_kept() {
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    fs::write(home.path().join("outside.txt"), "private").unwrap();
+    std::os::unix::fs::symlink("main.py", dir.join("alias.py")).unwrap();
+    let (ran, bytes) = bundle_to(&home, &dir, "ok.tar.gz");
+    ran.expect(0);
+    assert!(archive_names(&bytes).contains(&"alias.py".to_owned()));
+
+    for target in ["../outside.txt", "/etc/passwd"] {
+        let link = dir.join("leak");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let (ran, bytes) = bundle_to(&home, &dir, "bad.tar.gz");
+        let ran = ran.expect(1);
+        assert!(bytes.is_empty(), "a bundle was written");
+        assert!(ran.stderr.contains("deploy.bundle_rejected"), "{ran:#?}");
+        assert!(ran.stderr.contains("leak"), "{ran:#?}");
+        fs::remove_file(&link).unwrap();
+    }
+}
+
+#[test]
+fn deploy_checks_the_project_file_before_anything_is_sent() {
+    let mock = Mock::start(|_| None);
+    let home = Home::new();
+    let dir = home.project("demo");
+    // No project file.
+    let ran = run(home.signed_in(&mock).arg("deploy").current_dir(&dir), "").expect(2);
+    assert!(ran.stderr.contains("openseat init"), "{ran:#?}");
+    // A misspelt key.
+    fs::write(
+        dir.join("openseat.toml"),
+        "schema_version = 1\n[space]\nname = \"demo\"\ntype = \"fastapi\"\n[capacity]\nmax_instance = 2\n",
+    )
+    .unwrap();
+    let ran = run(home.signed_in(&mock).arg("deploy").current_dir(&dir), "").expect(1);
+    assert!(ran.stderr.contains("plan.invalid_project_file"), "{ran:#?}");
+    assert!(ran.stderr.contains("max_instance"), "{ran:#?}");
+    assert!(mock.requests().is_empty());
+}
+
+// ---- deploy ----
+
+fn phase(name: Phase, status: PhaseStatus) -> DeploymentLogEvent {
+    DeploymentLogEvent::Phase(PhaseEvent {
+        name,
+        status,
+        duration_ms: (status != PhaseStatus::Started).then_some(1500),
+    })
+}
+
+fn line(text: &str) -> DeploymentLogEvent {
+    DeploymentLogEvent::Line(LineEvent {
+        stream: LogStream::Stdout,
+        text: text.into(),
+    })
+}
+
+fn frames(events: &[DeploymentLogEvent], numbered: bool) -> Vec<SseFrame> {
+    events
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let mut frame = e.to_frame();
+            if numbered {
+                frame.id = Some((i + 1).to_string());
+            }
+            frame
+        })
+        .collect()
+}
+
+/// A server for one deployment of the space `demo`. `log` answers the nth
+/// request for the deployment's log.
+fn deploy_mock(
+    exists: bool,
+    end: ResultEvent,
+    log: impl Fn(usize, &Recorded) -> Reply + Send + Sync + 'static,
+) -> Mock {
+    let id = DeploymentId::new();
+    let bundle_id = BundleId::new();
+    let created = Arc::new(AtomicBool::new(exists));
+    let log_calls = Arc::new(AtomicUsize::new(0));
+    let deployment = move |state: DeploymentState, error: Option<ErrorBody>| Deployment {
+        id,
+        space: "demo".parse().unwrap(),
+        bundle_id,
+        state,
+        phase: error.as_ref().and_then(|e| e.phase),
+        version: (state == DeploymentState::Succeeded).then_some(5),
+        error,
+        user: "alice".into(),
+        created_at: ts(),
+        finished_at: None,
+    };
+    Mock::start(move |r| {
+        let log_path = format!("/api/v1/deployments/{id}/log");
+        if r.is("GET", "/api/v1/spaces/demo") {
+            if !created.load(Ordering::SeqCst) {
+                return None;
+            }
+            return json(200, &space(1, exists.then_some(4)));
+        }
+        if r.is("POST", "/api/v1/spaces") {
+            let request: CreateSpace = r.json();
+            assert_eq!(request.name.as_str(), "demo");
+            assert_eq!(request.content_type, "fastapi");
+            created.store(true, Ordering::SeqCst);
+            return json(201, &space(1, None));
+        }
+        if r.is("POST", "/api/v1/spaces/demo/bundles") {
+            assert_eq!(r.header("content-type"), Some("application/gzip"));
+            assert!(archive_names(&r.body).contains(&"openseat.toml".to_owned()));
+            return json(
+                201,
+                &Bundle {
+                    id: bundle_id,
+                    content_hash: "ab".repeat(32),
+                    existing: false,
+                },
+            );
+        }
+        if r.is("POST", "/api/v1/spaces/demo/deployments") {
+            let request: CreateDeployment = r.json();
+            assert_eq!(request.bundle_id, bundle_id);
+            if !request.wait && end.state == DeploymentState::Cancelled {
+                return error(
+                    ErrorCode::DeployInProgress,
+                    "Another deployment of demo is in progress.",
+                );
+            }
+            return json(202, &deployment(DeploymentState::Planning, None));
+        }
+        if r.is("GET", &log_path) {
+            assert_eq!(r.query, "follow=true");
+            assert_eq!(r.header("accept"), Some("text/event-stream"));
+            return Some(log(log_calls.fetch_add(1, Ordering::SeqCst), r));
+        }
+        if r.is("GET", &format!("/api/v1/deployments/{id}")) {
+            return json(200, &deployment(end.state, end.error.clone()));
+        }
+        None
+    })
+}
+
+fn succeeded() -> ResultEvent {
+    ResultEvent {
+        state: DeploymentState::Succeeded,
+        error: None,
+    }
+}
+
+#[test]
+fn a_deployment_that_succeeds_prints_its_phases_and_the_address() {
+    let events = vec![
+        phase(Phase::Plan, PhaseStatus::Started),
+        phase(Phase::Plan, PhaseStatus::Succeeded),
+        phase(Phase::Restore, PhaseStatus::Started),
+        line("Resolved 12 packages"),
+        phase(Phase::Restore, PhaseStatus::Succeeded),
+        phase(Phase::Start, PhaseStatus::Succeeded),
+        phase(Phase::Activate, PhaseStatus::Succeeded),
+        DeploymentLogEvent::Result(succeeded()),
+    ];
+    let mock = deploy_mock(false, succeeded(), move |_, _| {
+        Reply::Sse(frames(&events, false))
+    });
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    let ran = run(home.signed_in(&mock).arg("deploy").current_dir(&dir), "").expect(0);
+    let out = &ran.stdout;
+    let at = |needle: &str| {
+        out.find(needle)
+            .unwrap_or_else(|| panic!("no `{needle}` in {ran:#?}"))
+    };
+    // The space is created, then the phases in order, then the address.
+    let order = [
+        at("Created space `demo`"),
+        at("upload    done"),
+        at("plan      done    1.5s"),
+        at("restore   ..."),
+        at("| Resolved 12 packages"),
+        at("restore   done"),
+        at("start     done"),
+        at("activate  done"),
+        at("version 5"),
+        at(URL),
+    ];
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{ran:#?}");
+    assert!(out.trim_end().ends_with(URL));
+    assert_eq!(mock.calls("POST", "/api/v1/spaces").len(), 1);
+
+    // With --json the result is the deployment, alone on standard output.
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["deploy", "--json"])
+            .current_dir(&dir),
+        "",
+    )
+    .expect(0);
+    let deployment: Deployment = ran.parse();
+    assert_eq!(deployment.state, DeploymentState::Succeeded);
+    assert_eq!(deployment.version, Some(5));
+    assert!(ran.stderr.contains("restore   done"), "{ran:#?}");
+    // The space exists now and is not created again.
+    assert_eq!(mock.calls("POST", "/api/v1/spaces").len(), 1);
+}
+
+#[test]
+fn a_deployment_that_fails_prints_phase_code_fault_and_log_and_exits_1() {
+    let failure = ErrorBody::from(Error::new(
+        ErrorCode::RestorePackageBuildFailed,
+        "Building package 'xyz' failed.",
+    ))
+    .phase(Phase::Restore)
+    .log_tail(vec!["gcc: fatal error: Python.h: No such file".into()]);
+    let end = ResultEvent {
+        state: DeploymentState::Failed,
+        error: Some(failure),
+    };
+    let events = vec![
+        phase(Phase::Plan, PhaseStatus::Succeeded),
+        phase(Phase::Restore, PhaseStatus::Started),
+        line("Building xyz==1.0"),
+        phase(Phase::Restore, PhaseStatus::Failed),
+        DeploymentLogEvent::Result(end.clone()),
+    ];
+    let mock = deploy_mock(true, end, move |_, _| Reply::Sse(frames(&events, false)));
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    let ran = run(home.signed_in(&mock).arg("deploy").current_dir(&dir), "").expect(1);
+    assert!(ran.stdout.contains("restore   failed"), "{ran:#?}");
+    for part in [
+        "phase: restore",
+        "code:  restore.package_build_failed",
+        "fault: bundle",
+        "| gcc: fatal error: Python.h: No such file",
+        "Building package 'xyz' failed.",
+        "next:",
+        "keeps serving",
+    ] {
+        assert!(ran.stderr.contains(part), "{part}: {ran:#?}");
+    }
+    assert!(!ran.stdout.contains(URL));
+}
+
+#[test]
+fn a_failure_without_a_log_tail_shows_the_lines_that_were_streamed() {
+    let end = ResultEvent {
+        state: DeploymentState::Failed,
+        error: Some(
+            ErrorBody::from(Error::new(
+                ErrorCode::InstanceExitedAtStart,
+                "The instance exited.",
+            ))
+            .phase(Phase::Start),
+        ),
+    };
+    let events = vec![
+        phase(Phase::Start, PhaseStatus::Started),
+        line("ModuleNotFoundError: No module named 'main'"),
+        phase(Phase::Start, PhaseStatus::Failed),
+        DeploymentLogEvent::Result(end.clone()),
+    ];
+    let mock = deploy_mock(true, end, move |_, _| Reply::Sse(frames(&events, false)));
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    let ran = run(home.signed_in(&mock).arg("deploy").current_dir(&dir), "").expect(1);
+    assert!(
+        ran.stderr.contains("code:  instance.exited_at_start"),
+        "{ran:#?}"
+    );
+    assert!(ran.stderr.contains("    | ModuleNotFoundError"), "{ran:#?}");
+}
+
+fn reconnecting(numbered: bool) {
+    let events = vec![
+        phase(Phase::Plan, PhaseStatus::Succeeded),
+        line("first line"),
+        line("second line"),
+        phase(Phase::Restore, PhaseStatus::Succeeded),
+        DeploymentLogEvent::Result(succeeded()),
+    ];
+    let mock = deploy_mock(true, succeeded(), move |n, r| {
+        let all = frames(&events, numbered);
+        match n {
+            // The connection ends after two events and half of a third.
+            0 => {
+                assert_eq!(r.header("last-event-id"), None);
+                let mut text: String = all[..2].iter().map(SseFrame::encode).collect();
+                text.push_str("event: line\ndata: {\"stream\":\"stdout\",\"te");
+                Reply::SseRaw(text)
+            }
+            // The server begins at the start of the log again.
+            _ => {
+                assert_eq!(r.header("last-event-id"), numbered.then_some("2"));
+                Reply::Sse(all)
+            }
+        }
+    });
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    let ran = run(home.signed_in(&mock).arg("deploy").current_dir(&dir), "").expect(0);
+    for once in [
+        "plan      done",
+        "first line",
+        "second line",
+        "restore   done",
+    ] {
+        assert_eq!(ran.stdout.matches(once).count(), 1, "{once}: {ran:#?}");
+    }
+    assert!(ran.stdout.contains(URL));
+}
+
+#[test]
+fn a_log_stream_that_breaks_is_resumed_without_repeating_or_losing_lines() {
+    reconnecting(false);
+}
+
+#[test]
+fn a_log_stream_with_event_ids_is_resumed_from_the_last_id() {
+    reconnecting(true);
+}
+
+#[test]
+fn a_log_that_never_gives_a_result_ends_with_the_deployments_record() {
+    let events = vec![phase(Phase::Plan, PhaseStatus::Succeeded)];
+    let mock = deploy_mock(true, succeeded(), move |_, _| {
+        Reply::Sse(frames(&events, false))
+    });
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    let ran = run(home.signed_in(&mock).arg("deploy").current_dir(&dir), "").expect(0);
+    assert_eq!(ran.stdout.matches("plan      done").count(), 1, "{ran:#?}");
+    assert!(ran.stdout.contains(URL));
+}
+
+#[test]
+fn a_deployment_in_progress_is_refused_unless_wait_is_given() {
+    // `deploy_mock` refuses a deployment without `wait` when its end state
+    // is `cancelled`.
+    let end = ResultEvent {
+        state: DeploymentState::Cancelled,
+        error: None,
+    };
+    let result = end.clone();
+    let mock = deploy_mock(true, end, move |_, _| {
+        Reply::Sse(frames(&[DeploymentLogEvent::Result(result.clone())], false))
+    });
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    let ran = run(home.signed_in(&mock).arg("deploy").current_dir(&dir), "").expect(1);
+    assert!(ran.stderr.contains("deploy.in_progress"), "{ran:#?}");
+    assert!(ran.stderr.contains("--wait"), "{ran:#?}");
+
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["deploy", "--wait"])
+            .current_dir(&dir),
+        "",
+    )
+    .expect(1);
+    let calls = mock.calls("POST", "/api/v1/spaces/demo/deployments");
+    assert!(calls[1].json::<CreateDeployment>().wait);
+    // It was queued and then cancelled: that is a failure with its code.
+    assert!(ran.stderr.contains("deploy.cancelled"), "{ran:#?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupting_deploy_leaves_the_deployment_running_and_says_how_to_follow() {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mock = deploy_mock(true, succeeded(), |_, _| Reply::Hang);
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    let mut child = home
+        .signed_in(&mock)
+        .arg("deploy")
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Wait until it follows the log.
+    let started = std::time::Instant::now();
+    while !mock.requests().iter().any(|r| r.path.ends_with("/log")) {
+        assert!(
+            started.elapsed().as_secs() < 30,
+            "the log was never followed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let killed = std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let status = child.wait().unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(status.code(), Some(130), "{stderr}");
+    assert!(stderr.contains("continues on the server"), "{stderr}");
+    assert!(stderr.contains("openseat deploy --follow"), "{stderr}");
+    // Nothing asked the server to cancel.
+    assert!(mock.requests().iter().all(|r| !r.path.ends_with("/cancel")));
+}
+
+// ---- operating a space ----
+
+#[test]
+fn settings_set_retries_once_when_the_revision_is_stale() {
+    let patches = Arc::new(AtomicUsize::new(0));
+    let seen = patches.clone();
+    let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/spaces/demo") {
+            // The space moves on between the first read and the second.
+            let revision = if seen.load(Ordering::SeqCst) == 0 {
+                7
+            } else {
+                8
+            };
+            return json(200, &space(revision, Some(4)));
+        }
+        if r.is("PATCH", "/api/v1/spaces/demo") {
+            let update: UpdateSpace = r.json();
+            assert_eq!(update.settings.unwrap().capacity.max_instances, Some(5));
+            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                return error(ErrorCode::ConflictRevision, "The space is at revision 8.");
+            }
+            assert_eq!(r.header("if-match"), Some("8"));
+            let mut updated = space(9, Some(4));
+            updated.settings.capacity.max_instances = Some(5);
+            return json(200, &updated);
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock).args([
+            "settings",
+            "set",
+            "capacity.max_instances=5",
+            "-s",
+            "demo",
+            "--json",
+        ]),
+        "",
+    )
+    .expect(0);
+    let updated: Space = ran.parse();
+    assert_eq!(updated.revision, 9);
+    let sent: Vec<_> = mock
+        .calls("PATCH", "/api/v1/spaces/demo")
+        .iter()
+        .map(|r| r.header("if-match").unwrap().to_owned())
+        .collect();
+    assert_eq!(sent, ["7", "8"]);
+}
+
+#[test]
+fn a_second_conflict_is_reported_and_not_retried_for_ever() {
+    let mock = Mock::start(|r| {
+        if r.is("GET", "/api/v1/spaces/demo") {
+            return json(200, &space(7, Some(4)));
+        }
+        r.is("PATCH", "/api/v1/spaces/demo")
+            .then(|| error(ErrorCode::ConflictRevision, "The space changed."))
+            .flatten()
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["settings", "unset", "capacity.max_instances", "-s", "demo"]),
+        "",
+    )
+    .expect(1);
+    assert!(ran.stderr.contains("conflict.revision"), "{ran:#?}");
+    assert_eq!(mock.calls("PATCH", "/api/v1/spaces/demo").len(), 2);
+
+    // A key that is no setting costs no request.
+    let before = mock.requests().len();
+    run(
+        home.signed_in(&mock)
+            .args(["settings", "set", "capacity.nope=1", "-s", "demo"]),
+        "",
+    )
+    .expect(2);
+    assert_eq!(mock.requests().len(), before);
+}
+
+#[test]
+fn a_settings_change_that_replaces_instances_is_followed_to_its_end() {
+    let id = ChangeId::new();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/spaces/demo") {
+            return json(200, &space(7, Some(4)));
+        }
+        if r.is("PATCH", "/api/v1/spaces/demo") {
+            return json(
+                202,
+                &change(id, ChangeKind::Settings, ChangeState::Starting),
+            );
+        }
+        if r.is("GET", &format!("/api/v1/changes/{id}")) {
+            let mut failed = change(id, ChangeKind::Settings, ChangeState::Starting);
+            if polls.fetch_add(1, Ordering::SeqCst) > 0 {
+                failed.state = ChangeState::Failed;
+                failed.error = Some(
+                    Error::new(
+                        ErrorCode::SettingsNewSpecNotReady,
+                        "The new instance did not become ready.",
+                    )
+                    .into(),
+                );
+            }
+            return json(200, &failed);
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["settings", "set", "resources.memory=2GiB", "-s", "demo"]),
+        "",
+    )
+    .expect(1);
+    assert!(
+        ran.stderr.contains("settings.new_spec_not_ready"),
+        "{ran:#?}"
+    );
+}
+
+#[test]
+fn a_secret_is_read_from_standard_input_and_never_shown_or_passed_as_an_argument() {
+    let id = ChangeId::new();
+    let mock = Mock::start(move |r| {
+        if r.is("PUT", "/api/v1/spaces/demo/secrets/API_KEY") {
+            let request: PutSecret = r.json();
+            assert_eq!(request.value, SECRET_VALUE);
+            assert!(!request.force);
+            return json(202, &change(id, ChangeKind::Secrets, ChangeState::Starting));
+        }
+        if r.is("GET", &format!("/api/v1/changes/{id}")) {
+            return json(
+                200,
+                &change(id, ChangeKind::Secrets, ChangeState::Succeeded),
+            );
+        }
+        if r.is("GET", "/api/v1/spaces/demo/secrets") {
+            return json(
+                200,
+                &Page::last(vec![SecretSummary {
+                    name: "API_KEY".into(),
+                    updated_at: ts(),
+                }]),
+            );
+        }
+        None
+    });
+    let home = Home::new();
+    // A value as an argument is a usage error: the command has no place
+    // for one, so it cannot appear in the process list.
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["secrets", "set", "API_KEY", SECRET_VALUE, "-s", "demo"]),
+        "",
+    )
+    .expect(2);
+    assert!(mock.requests().is_empty(), "{ran:#?}");
+
+    let mut command = home.signed_in(&mock);
+    command.args(["secrets", "set", "API_KEY", "-s", "demo"]);
+    assert!(
+        command
+            .get_args()
+            .all(|a| !a.to_string_lossy().contains(SECRET_VALUE)),
+        "the value is among the arguments"
+    );
+    let ran = run(&mut command, &format!("{SECRET_VALUE}\n")).expect(0);
+    assert!(!ran.all().contains(SECRET_VALUE), "{ran:#?}");
+    assert!(ran.stdout.contains("API_KEY is set"), "{ran:#?}");
+
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["secrets", "list", "-s", "demo", "--json"]),
+        "",
+    )
+    .expect(0);
+    let page: Page<SecretSummary> = ran.parse();
+    assert_eq!(page.items[0].name, "API_KEY");
+    assert!(!ran.all().contains(SECRET_VALUE));
+
+    // An empty value and a reserved name are refused here.
+    run(
+        home.signed_in(&mock)
+            .args(["secrets", "set", "API_KEY", "-s", "demo"]),
+        "",
+    )
+    .expect(2);
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["secrets", "set", "OPENSEAT_X", "-s", "demo"]),
+        "v\n",
+    )
+    .expect(1);
+    assert!(ran.stderr.contains("settings.reserved_name"), "{ran:#?}");
+}
+
+#[test]
+fn lists_follow_every_page_and_print_the_api_types() {
+    let versions: Vec<Version> = (1..=3)
+        .rev()
+        .map(|number| Version {
+            id: VersionId::new(),
+            number,
+            bundle_id: BundleId::new(),
+            active: number == 3,
+            interpreter_version: Some("3.12.4".into()),
+            created_at: ts(),
+        })
+        .collect();
+    let expected = versions.clone();
+    let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/spaces/demo/versions") {
+            return match r.query.as_str() {
+                "limit=200" => json(
+                    200,
+                    &Page {
+                        items: versions[..2].to_vec(),
+                        next: Some("cursor 2".into()),
+                    },
+                ),
+                "limit=200&after=cursor%202" => json(200, &Page::last(versions[2..].to_vec())),
+                other => panic!("unexpected query {other}"),
+            };
+        }
+        if r.is("GET", "/api/v1/spaces") {
+            let s = space(1, Some(4));
+            return json(
+                200,
+                &Page::last(vec![SpaceSummary {
+                    id: s.id,
+                    name: s.name,
+                    content_type: s.content_type,
+                    kind: s.kind,
+                    title: None,
+                    owner: s.owner,
+                    visibility: s.visibility,
+                    url: s.url,
+                    state: s.state,
+                    active_version: s.active_version,
+                    updated_at: ts(),
+                }]),
+            );
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["versions", "-s", "demo", "--json"]),
+        "",
+    )
+    .expect(0);
+    let page: Page<Version> = ran.parse();
+    assert_eq!(page.items, expected);
+    assert_eq!(page.next, None);
+
+    let ran = run(home.signed_in(&mock).args(["versions", "-s", "demo"]), "").expect(0);
+    assert!(
+        ran.stdout.lines().count() == 4 && ran.stdout.contains("active"),
+        "{ran:#?}"
+    );
+
+    let ran = run(
+        home.signed_in(&mock).args(["status", "--all", "--json"]),
+        "",
+    )
+    .expect(0);
+    let page: Page<SpaceSummary> = ran.parse();
+    assert_eq!(page.items[0].name.as_str(), "demo");
+}
+
+#[test]
+fn the_space_of_a_command_comes_from_the_project_file() {
+    let mock = Mock::start(|r| {
+        r.is("GET", "/api/v1/spaces/demo/versions")
+            .then(|| Reply::Json(200, serde_json::json!({"items": [], "next": null})))
+    });
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    run(home.signed_in(&mock).arg("versions").current_dir(&dir), "").expect(0);
+    // Outside a project the space has to be named.
+    let ran = run(home.signed_in(&mock).arg("versions"), "").expect(2);
+    assert!(ran.stderr.contains("--space"), "{ran:#?}");
+}
+
+#[test]
+fn delete_asks_for_the_name_of_the_space() {
+    let mock = Mock::start(|r| {
+        if r.is("GET", "/api/v1/spaces/demo") {
+            return json(200, &space(1, Some(4)));
+        }
+        r.is("DELETE", "/api/v1/spaces/demo")
+            .then_some(Reply::Empty(204))
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock).args(["delete", "-s", "demo"]),
+        "demo2\n",
+    )
+    .expect(2);
+    assert!(ran.stderr.contains("nothing was deleted"), "{ran:#?}");
+    run(home.signed_in(&mock).args(["delete", "-s", "demo"]), "").expect(2);
+    assert!(mock.calls("DELETE", "/api/v1/spaces/demo").is_empty());
+
+    run(
+        home.signed_in(&mock).args(["delete", "-s", "demo"]),
+        "demo\n",
+    )
+    .expect(0);
+    run(
+        home.signed_in(&mock)
+            .args(["delete", "-s", "demo", "--yes"]),
+        "",
+    )
+    .expect(0);
+    assert_eq!(mock.calls("DELETE", "/api/v1/spaces/demo").len(), 2);
+}
+
+#[test]
+fn text_from_the_server_cannot_control_the_terminal() {
+    let mock = Mock::start(|r| {
+        r.is("GET", "/api/v1/users/me")
+            .then(|| error(ErrorCode::AuthForbidden, "No.\x1b[2J\x1b[31m red"))
+            .flatten()
+    });
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).arg("whoami"), "").expect(3);
+    assert!(!ran.stderr.contains('\x1b'), "{ran:#?}");
+}
+
+#[test]
+fn wrong_usage_exits_2() {
+    let home = Home::new();
+    run(home.command().arg("no-such-command"), "").expect(2);
+    run(home.command().args(["rollback", "not-a-number"]), "").expect(2);
+    run(
+        home.command().args(["access", "grant", "--role", "viewer"]),
+        "",
+    )
+    .expect(2);
+    let ran = run(home.command().arg("--version"), "").expect(0);
+    assert!(ran.stdout.starts_with("openseat "), "{ran:#?}");
+}
+
+#[test]
+fn logout_revokes_the_stored_token_and_forgets_it() {
+    use openseat_types::api::tokens::{Token, TokenScope};
+    use openseat_types::id::TokenId;
+    let mine = TokenId::new();
+    let token = move |id: TokenId, label: &str| Token {
+        id,
+        user: "alice".into(),
+        label: label.into(),
+        scopes: vec![TokenScope::Read, TokenScope::DEPLOY],
+        expires_at: ts(),
+        last_used_at: None,
+        created_at: ts(),
+        value: None,
+    };
+    let mock = Mock::start(move |r| {
+        if r.is("POST", "/api/v1/auth/token") {
+            return json(
+                200,
+                &TokenResponse {
+                    token: TOKEN.into(),
+                    expires_at: ts(),
+                },
+            );
+        }
+        if r.is("GET", "/api/v1/tokens") {
+            return json(
+                200,
+                &Page::last(vec![
+                    token(TokenId::new(), "another"),
+                    token(mine, "laptop"),
+                ]),
+            );
+        }
+        r.is("DELETE", &format!("/api/v1/tokens/{mine}"))
+            .then_some(Reply::Empty(204))
+    });
+    let home = Home::new();
+    run(
+        home.command().args([
+            "login",
+            "--server",
+            &mock.url,
+            "-u",
+            "alice",
+            "--password-stdin",
+            "--label",
+            "laptop",
+        ]),
+        &format!("{PASSWORD}\n"),
+    )
+    .expect(0);
+    let ran = run(home.command().arg("logout"), "").expect(0);
+    assert!(ran.stdout.contains("revoked on the server"), "{ran:#?}");
+    assert_eq!(
+        mock.calls("DELETE", &format!("/api/v1/tokens/{mine}"))
+            .len(),
+        1
+    );
+    let stored = fs::read_to_string(home.config_path()).unwrap();
+    assert!(
+        !stored.contains(TOKEN) && stored.contains(&mock.url),
+        "{stored}"
+    );
+    run(home.command().arg("whoami"), "").expect(3);
+}
+
+#[test]
+fn access_is_changed_with_the_revision_that_was_read() {
+    use openseat_types::api::access::{Access, AccessRule, PutAccess};
+    use openseat_types::api::{PrincipalKind, SpaceRole};
+    let rule = |name: &str, role| AccessRule {
+        principal_kind: PrincipalKind::User,
+        principal: name.into(),
+        role,
+    };
+    let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/spaces/demo/access") {
+            return json(
+                200,
+                &Access {
+                    visibility: Visibility::Private,
+                    rules: vec![rule("bob", SpaceRole::Viewer)],
+                    revision: 4,
+                },
+            );
+        }
+        if r.is("PUT", "/api/v1/spaces/demo/access") {
+            assert_eq!(r.header("if-match"), Some("4"));
+            let body: PutAccess = r.json();
+            return json(
+                200,
+                &Access {
+                    visibility: body.visibility,
+                    rules: body.rules,
+                    revision: 5,
+                },
+            );
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock).args([
+            "access",
+            "grant",
+            "--user",
+            "bob",
+            "--role",
+            "collaborator",
+            "-s",
+            "demo",
+            "--json",
+        ]),
+        "",
+    )
+    .expect(0);
+    let access: Access = ran.parse();
+    // The rule of a principal is replaced, not added a second time.
+    assert_eq!(access.rules, [rule("bob", SpaceRole::Collaborator)]);
+
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["access", "visibility", "all_users", "-s", "demo"]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("visibility: all_users"), "{ran:#?}");
+    // Revoking a rule that does not exist changes nothing.
+    let puts = mock.calls("PUT", "/api/v1/spaces/demo/access").len();
+    run(
+        home.signed_in(&mock)
+            .args(["access", "revoke", "--group", "nobody", "-s", "demo"]),
+        "",
+    )
+    .expect(2);
+    assert_eq!(mock.calls("PUT", "/api/v1/spaces/demo/access").len(), puts);
+}
+
+#[test]
+fn logs_events_rollback_and_restart_speak_the_api() {
+    use openseat_types::api::logs::{LogLine, LogLines, SpaceEvent};
+    use openseat_types::api::versions::ActivateVersion;
+    use openseat_types::id::{EventId, InstanceId};
+    let id = ChangeId::new();
+    let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/spaces/demo/logs") {
+            assert_eq!(r.query, "since=2026-11-29T12%3A00%3A00.000Z&limit=10");
+            return json(
+                200,
+                &LogLines {
+                    items: vec![LogLine {
+                        at: ts(),
+                        instance: InstanceId::new(),
+                        stream: LogStream::Stderr,
+                        text: "Traceback (most recent call last)".into(),
+                    }],
+                },
+            );
+        }
+        if r.is("GET", "/api/v1/spaces/demo/events") {
+            return json(
+                200,
+                &Page::last(vec![SpaceEvent {
+                    id: EventId::new(),
+                    at: ts(),
+                    kind: "deployment.failed".into(),
+                    reason: Some(ErrorCode::RestorePackageBuildFailed),
+                    actor: Some("alice".into()),
+                    detail: serde_json::json!({"phase": "restore"}),
+                }]),
+            );
+        }
+        if r.is("POST", "/api/v1/spaces/demo/versions/3/activate") {
+            let body: ActivateVersion = r.json();
+            assert!(body.keep_settings);
+            return json(202, &change(id, ChangeKind::Rollback, ChangeState::Queued));
+        }
+        if r.is("POST", "/api/v1/spaces/demo/restart") {
+            assert!(r.body.is_empty());
+            return json(202, &change(id, ChangeKind::Restart, ChangeState::Starting));
+        }
+        if r.is("GET", &format!("/api/v1/changes/{id}")) {
+            return json(
+                200,
+                &change(id, ChangeKind::Rollback, ChangeState::Succeeded),
+            );
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock).args([
+            "logs",
+            "-s",
+            "demo",
+            "--since",
+            "2026-11-29T12:00:00Z",
+            "-n",
+            "10",
+        ]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("stderr Traceback"), "{ran:#?}");
+    let ran = run(home.signed_in(&mock).args(["events", "-s", "demo"]), "").expect(0);
+    assert!(
+        ran.stdout.contains("deployment.failed")
+            && ran.stdout.contains("restore.package_build_failed"),
+        "{ran:#?}"
+    );
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["rollback", "3", "--keep-settings", "-s", "demo"]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("now serves version 3"), "{ran:#?}");
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["restart", "-s", "demo", "--no-wait", "--json"]),
+        "",
+    )
+    .expect(0);
+    assert_eq!(ran.parse::<Change>().kind, ChangeKind::Restart);
+}
+
+#[test]
+fn admin_commands_send_the_request_types() {
+    use openseat_types::api::tokens::{CreateToken, Token, TokenScope};
+    use openseat_types::api::users::{CreateUser, UpdateUser};
+    use openseat_types::id::TokenId;
+    let mock = Mock::start(|r| {
+        if r.is("POST", "/api/v1/users") {
+            let body: CreateUser = r.json();
+            assert_eq!(body.role, ServerRole::Publisher);
+            let mut created = user();
+            created.name = body.name;
+            created.one_time_password = Some("one-time-pw".into());
+            return json(201, &created);
+        }
+        if r.is("GET", "/api/v1/users/bob") {
+            return json(200, &user());
+        }
+        if r.is("PATCH", "/api/v1/users/bob") {
+            assert_eq!(r.header("if-match"), Some("3"));
+            let body: UpdateUser = r.json();
+            assert_eq!(body.disabled, Some(true));
+            assert_eq!(body.email, Some(None));
+            let mut updated = user();
+            updated.disabled = true;
+            return json(200, &updated);
+        }
+        if r.is("POST", "/api/v1/tokens") {
+            let body: CreateToken = r.json();
+            assert_eq!(body.user.as_deref(), Some("ci"));
+            assert_eq!(
+                body.scopes,
+                [TokenScope::Deploy {
+                    space: Some("demo".parse().unwrap())
+                }]
+            );
+            return json(
+                201,
+                &Token {
+                    id: TokenId::new(),
+                    user: "ci".into(),
+                    label: body.label,
+                    scopes: body.scopes,
+                    expires_at: ts(),
+                    last_used_at: None,
+                    created_at: ts(),
+                    value: Some("ost_new_value".into()),
+                },
+            );
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["admin", "users", "create", "bob", "--role", "publisher"]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("one-time-pw"), "{ran:#?}");
+    let ran = run(
+        home.signed_in(&mock).args([
+            "admin",
+            "users",
+            "update",
+            "bob",
+            "--disable",
+            "--no-email",
+            "--json",
+        ]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.parse::<User>().disabled);
+    run(
+        home.signed_in(&mock)
+            .args(["admin", "users", "update", "bob"]),
+        "",
+    )
+    .expect(2);
+    let ran = run(
+        home.signed_in(&mock).args([
+            "admin",
+            "tokens",
+            "create",
+            "--label",
+            "ci",
+            "--scope",
+            "deploy:demo",
+            "--user",
+            "ci",
+        ]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("ost_new_value"), "{ran:#?}");
+    // A scope that does not exist is a usage error.
+    run(
+        home.signed_in(&mock)
+            .args(["tokens", "create", "--label", "x", "--scope", "root"]),
+        "",
+    )
+    .expect(2);
+    // Deleting asks first.
+    run(
+        home.signed_in(&mock)
+            .args(["admin", "users", "delete", "bob"]),
+        "n\n",
+    )
+    .expect(2);
+    assert!(mock.calls("DELETE", "/api/v1/users/bob").is_empty());
+}

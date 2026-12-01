@@ -22,9 +22,13 @@ const EXCLUDED_PATHS: &[&str] = &["renv/library", "renv/staging"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
-    File { size: u64 },
+    File {
+        size: u64,
+    },
     /// A symbolic link and where it points, as written.
-    Link { target: PathBuf },
+    Link {
+        target: PathBuf,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,16 +53,6 @@ pub struct Tree {
 }
 
 impl Tree {
-    pub fn total_size(&self) -> u64 {
-        self.entries
-            .iter()
-            .map(|e| match e.kind {
-                Kind::File { size } => size,
-                Kind::Link { .. } => 0,
-            })
-            .sum()
-    }
-
     pub fn has(&self, rel: &str) -> bool {
         self.entries.iter().any(|e| e.rel == rel)
     }

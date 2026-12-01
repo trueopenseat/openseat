@@ -57,7 +57,9 @@ pub(crate) fn choose<'a>(
     match policy {
         Assignment::Pack => candidates
             .min_by_key(|(in_use, started, id)| (std::cmp::Reverse(*in_use), *started, *id)),
-        Assignment::Spread => candidates.min_by_key(|(in_use, started, id)| (*in_use, *started, *id)),
+        Assignment::Spread => {
+            candidates.min_by_key(|(in_use, started, id)| (*in_use, *started, *id))
+        }
     }
     .map(|(_, _, id)| id)
 }
@@ -176,7 +178,13 @@ impl SpaceCore {
     }
 
     /// Takes a free slot on `instance` for a new session or a request.
-    fn grant(&mut self, request: &Request, instance: &InstanceId, spec: &WantedSpec, now: u64) -> Lease {
+    fn grant(
+        &mut self,
+        request: &Request,
+        instance: &InstanceId,
+        spec: &WantedSpec,
+        now: u64,
+    ) -> Lease {
         self.page_demand.remove(&demand_key(request));
         match spec.slot_unit {
             SlotUnit::Session => {
@@ -228,7 +236,9 @@ impl SpaceCore {
         if self.waiters.is_empty()
             && let Some(instance) = self.free_instance(&spec)
         {
-            return done(Acquired::Granted(self.grant(request, &instance, &spec, now)));
+            return done(Acquired::Granted(
+                self.grant(request, &instance, &spec, now),
+            ));
         }
         if self.backoff.is_active() {
             return done(Acquired::AtCapacity(self.capacity_refusal()));
@@ -237,14 +247,16 @@ impl SpaceCore {
         if request.page {
             let key = demand_key(request);
             let counted = self.page_demand.contains_key(&key);
-            let on_its_way = self.instances.values().any(|i| {
-                i.generation == self.generation && i.state == InstanceState::Starting
-            });
+            let on_its_way = self
+                .instances
+                .values()
+                .any(|i| i.generation == self.generation && i.state == InstanceState::Starting);
             if !(on_its_way || self.can_grow()) || (!counted && self.waiting() >= limit) {
                 self.page_demand.remove(&key);
                 return done(Acquired::AtCapacity(self.capacity_refusal()));
             }
-            let ttl = u64::try_from(self.ctx.options.page_demand_ttl.as_millis()).unwrap_or(u64::MAX);
+            let ttl =
+                u64::try_from(self.ctx.options.page_demand_ttl.as_millis()).unwrap_or(u64::MAX);
             self.page_demand.insert(key, now.saturating_add(ttl));
             return done(Acquired::Wait(Wait {
                 retry_after: self.ctx.options.page_retry,
@@ -383,8 +395,14 @@ mod tests {
     fn ties_go_to_the_oldest_instance_and_then_to_the_lower_id() {
         let ids = ids();
         let by_age = vec![(2, 30, &ids[0]), (2, 10, &ids[1]), (2, 20, &ids[2])];
-        assert_eq!(choose(Assignment::Pack, by_age.clone().into_iter()), Some(&ids[1]));
-        assert_eq!(choose(Assignment::Spread, by_age.into_iter()), Some(&ids[1]));
+        assert_eq!(
+            choose(Assignment::Pack, by_age.clone().into_iter()),
+            Some(&ids[1])
+        );
+        assert_eq!(
+            choose(Assignment::Spread, by_age.into_iter()),
+            Some(&ids[1])
+        );
         let by_id = vec![(0, 5, &ids[2]), (0, 5, &ids[0])];
         assert_eq!(choose(Assignment::Spread, by_id.into_iter()), Some(&ids[0]));
     }

@@ -167,7 +167,10 @@ mod tests {
         assert!(!b.record_crash(2), "earlier crashes were forgotten");
         b.record_crash(3);
         assert!(b.record_crash(4));
-        assert!(!b.record_crash(5), "crashes during a back-off are not counted");
+        assert!(
+            !b.record_crash(5),
+            "crashes during a back-off are not counted"
+        );
         assert!(b.clear());
         assert!(!b.is_active());
         assert_eq!(b.interval(), None);

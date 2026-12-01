@@ -191,11 +191,7 @@ fn follow_log(client: &Client, out: &Output, id: DeploymentId) -> Result<(Result
             Ok(mut stream) => {
                 failed_connects = 0;
                 state.position = 0;
-                loop {
-                    let frame = match stream.next_frame() {
-                        Ok(Some(frame)) => frame,
-                        Ok(None) | Err(_) => break,
-                    };
+                while let Ok(Some(frame)) = stream.next_frame() {
                     let Ok(Some(event)) = DeploymentLogEvent::from_frame(&frame) else {
                         // An event type of a later release, or one that
                         // cannot be read: skipped, as the API asks.
@@ -280,9 +276,8 @@ fn follow(ctx: &Ctx, client: &Client, deployment: &Deployment, had_version: bool
         ctx.out
             .progress("Queued behind another deployment of this space.");
     }
-    let (result, state) = follow_log(client, &ctx.out, id).map_err(|failure| {
+    let (result, state) = follow_log(client, &ctx.out, id).inspect_err(|_| {
         eprintln!("{}", follow_hint(id));
-        failure
     })?;
     // The record has the version number; the result event does not.
     let record = client.get::<Deployment>(&deployment_path(id)).ok();
@@ -347,7 +342,9 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
     check_locally(&file)?;
     let tree = bundle::walk(&args.dir)?;
     for path in &tree.secrets {
-        eprintln!("Left out {path}: its name says it holds secrets. Set them with `openseat secrets set`.");
+        eprintln!(
+            "Left out {path}: its name says it holds secrets. Set them with `openseat secrets set`."
+        );
     }
     for path in &tree.too_large {
         eprintln!(

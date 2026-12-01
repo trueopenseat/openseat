@@ -1,0 +1,1567 @@
+//! Experiment E12 as a permanent test: malformed and hostile requests
+//! against the helper's validation and file operations. Every one must be
+//! refused and logged, and no file outside the Hub's directories may
+//! change.
+//!
+//! systemd is a recording fake here: this machine has none. So these
+//! tests show what the helper refuses before systemd is asked, and what it
+//! would ask systemd for. They do not show that a started unit is
+//! confined; that is experiments E1 to E6.
+//!
+//! The tests run as root, like the helper: they change owners of files.
+
+use openseat_helper::files::Owner;
+use openseat_helper::host::Accounts;
+use openseat_helper::log::{Event, Log, Record};
+use openseat_helper::request::{Caller, Helper, Policy};
+use openseat_helper::server::{ServerLimits, check_caller, serve_as, serve_connection};
+use openseat_helper::systemd::fake::{Call, FakeSystemd, Started};
+use openseat_helper::systemd::{Result as SystemdResult, Systemd, UnitRecord};
+use openseat_helper::unit::{Handles, Host, Unit, Value};
+use openseat_types::config::HubConfig;
+use openseat_types::helper_protocol::{
+    HelperErrorCode, MAX_FRAME, Operation, Outcome, PROTOCOL_VERSION, Procedure, Reply, Request,
+    Response, UnitInfo, UnitState, encode_frame, read_frame,
+};
+use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId};
+use openseat_types::paths::{build_unit, instance_unit};
+use openseat_types::settings::Network;
+use openseat_types::spec::Limits;
+use openseat_types::units::ByteSize;
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const HUB: Owner = Owner {
+    uid: 60001,
+    gid: 60001,
+};
+const FIRST_ID: u32 = 61184;
+const LAST_ID: u32 = 61187;
+const INTERPRETER: &str = "/usr/bin/python3.12";
+const SECRET: &str = "s3cret-value-that-must-not-leak";
+
+fn chown(path: &Path, owner: Owner) {
+    std::os::unix::fs::lchown(path, Some(owner.uid), Some(owner.gid)).unwrap();
+}
+
+fn chmod(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The fake, shared between the helper and the test.
+struct Shared(Arc<FakeSystemd>);
+
+impl Systemd for Shared {
+    fn start(&self, unit: &Unit, handles: Handles<'_>) -> SystemdResult<()> {
+        self.0.start(unit, handles)
+    }
+    fn signal(&self, unit: &str, signal: i32) -> SystemdResult<()> {
+        self.0.signal(unit, signal)
+    }
+    fn stop(&self, unit: &str) -> SystemdResult<()> {
+        self.0.stop(unit)
+    }
+    fn reset_failed(&self, unit: &str) -> SystemdResult<()> {
+        self.0.reset_failed(unit)
+    }
+    fn status(&self, unit: &str) -> SystemdResult<Option<UnitRecord>> {
+        self.0.status(unit)
+    }
+    fn list(&self) -> SystemdResult<Vec<UnitRecord>> {
+        self.0.list()
+    }
+}
+
+/// A file outside the Hub's directories that nothing may change.
+struct Victim {
+    file: PathBuf,
+    dir: PathBuf,
+}
+
+impl Victim {
+    fn new(base: &Path) -> Self {
+        let dir = base.join("outside");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("shadow");
+        std::fs::write(&file, b"root:secret-hash\n").unwrap();
+        chmod(&file, 0o640);
+        Self { file, dir }
+    }
+
+    fn assert_untouched(&self) {
+        let meta = std::fs::symlink_metadata(&self.file).expect("the victim file is gone");
+        assert_eq!(std::fs::read(&self.file).unwrap(), b"root:secret-hash\n");
+        assert_eq!(meta.mode() & 0o7777, 0o640, "the victim's mode changed");
+        assert_eq!(
+            (meta.uid(), meta.gid()),
+            (0, 0),
+            "the victim's owner changed"
+        );
+        let names: Vec<_> = std::fs::read_dir(&self.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["shadow"], "something was made beside the victim");
+        let dir = std::fs::metadata(&self.dir).unwrap();
+        assert_eq!((dir.uid(), dir.mode() & 0o7777), (0, 0o755));
+    }
+}
+
+struct World {
+    _dir: tempfile::TempDir,
+    data: PathBuf,
+    run: PathBuf,
+    victim: Victim,
+    helper: Helper,
+    systemd: Arc<FakeSystemd>,
+    records: Arc<Mutex<Vec<Record>>>,
+    next: std::cell::Cell<u64>,
+}
+
+const CONFIG: &str = r#"
+[server]
+hub_host = "hub.example.com"
+data_dir = "DATA"
+
+[content]
+mode = "subdomain"
+domain = "example-apps.com"
+
+[isolation]
+uid_range = [61184, 61187]
+
+[limits]
+cpu = 4
+memory = "8GiB"
+pids = 512
+
+[builds]
+cpu = 2
+memory = "4GiB"
+timeout = "10m"
+
+[[interpreters.python]]
+version = "3.12"
+path = "/usr/bin/python3.12"
+"#;
+
+fn accounts() -> Accounts {
+    Accounts::parse(
+        "root:x:0:0::/root:/bin/sh\nopenseat:x:60001:60001::/:/usr/sbin/nologin\n",
+        "root:x:0:\nopenseat:x:60001:\n",
+    )
+}
+
+fn host() -> Host {
+    Host {
+        launcher: "/usr/lib/openseat/openseat-helper".into(),
+        addresses: Vec::new(),
+    }
+}
+
+impl World {
+    fn new() -> Self {
+        assert!(
+            rustix::process::getuid().is_root(),
+            "the helper's hostile tests must run as root: they change the owner of files"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let run = dir.path().join("run");
+        for sub in [
+            "bundles",
+            "envs",
+            "builds",
+            "spaces",
+            "logs/instances",
+            "logs/builds",
+        ] {
+            std::fs::create_dir_all(data.join(sub)).unwrap();
+        }
+        std::fs::create_dir_all(run.join("i")).unwrap();
+        for path in [&data, &run] {
+            for entry in walk(path) {
+                chown(&entry, HUB);
+            }
+        }
+        let config = HubConfig::parse(&CONFIG.replace("DATA", data.to_str().unwrap())).unwrap();
+        let policy = Policy::from_config(&config, &run, &accounts(), "openseat", host()).unwrap();
+        let systemd = Arc::new(FakeSystemd::new());
+        let (log, records) = Log::memory();
+        let helper = Helper::new(policy, Box::new(Shared(Arc::clone(&systemd))), log);
+        Self {
+            victim: Victim::new(dir.path()),
+            _dir: dir,
+            data,
+            run,
+            helper,
+            systemd,
+            records,
+            next: std::cell::Cell::new(1),
+        }
+    }
+
+    fn call(&self, operation: Operation) -> Outcome {
+        let id = self.next.get();
+        self.next.set(id + 1);
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            id,
+            operation,
+        };
+        let caller = Caller {
+            uid: Some(HUB.uid),
+            pid: Some(1),
+        };
+        let response = self.helper.handle(&request, caller);
+        assert_eq!((response.version, response.id), (PROTOCOL_VERSION, id));
+        response.outcome
+    }
+
+    fn done(&self, operation: Operation) -> Reply {
+        match self.call(operation) {
+            Outcome::Ok { reply } => reply,
+            Outcome::Error { code, message } => panic!("refused ({code:?}): {message}"),
+        }
+    }
+
+    /// Fails unless the operation is refused with `code`, the refusal is
+    /// in the log, and the message holds `word`.
+    fn refused(&self, operation: Operation, code: HelperErrorCode, word: &str) {
+        let name = operation.name();
+        let before = self.records.lock().unwrap().len();
+        match self.call(operation) {
+            Outcome::Ok { reply } => panic!("`{name}` was done: {reply:?}"),
+            Outcome::Error { code: got, message } => {
+                assert_eq!(got, code, "{message}");
+                assert!(message.contains(word), "`{word}` is not in: {message}");
+                let records = self.records.lock().unwrap();
+                let logged = records[before..].iter().any(|r| {
+                    r.event == Event::Refused && r.operation == Some(name) && r.message == message
+                });
+                assert!(logged, "the refusal of `{name}` is not in the log");
+            }
+        }
+    }
+
+    fn events(&self, event: Event) -> Vec<Record> {
+        let records = self.records.lock().unwrap();
+        records
+            .iter()
+            .filter(|r| r.event == event)
+            .cloned()
+            .collect()
+    }
+
+    fn started(&self) -> Vec<Started> {
+        self.systemd.started()
+    }
+
+    fn uid_of(&self, path: &Path) -> u32 {
+        std::fs::symlink_metadata(path).unwrap().uid()
+    }
+
+    fn prepare_space(&self, space: SpaceId) -> PathBuf {
+        match self.done(Operation::PrepareSpace { space_id: space }) {
+            Reply::Path { path } => path,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+fn walk(path: &Path) -> Vec<PathBuf> {
+    let mut out = vec![path.to_path_buf()];
+    if path.is_dir() && !path.is_symlink() {
+        for entry in std::fs::read_dir(path).unwrap() {
+            out.extend(walk(&entry.unwrap().path()));
+        }
+    }
+    out
+}
+
+/// Everything a `start_instance` needs, laid out as the Hub would.
+struct Instance {
+    id: InstanceId,
+    space: SpaceId,
+    bundle: PathBuf,
+    env: PathBuf,
+    run_dir: PathBuf,
+    data_dir: PathBuf,
+}
+
+impl Instance {
+    fn new(world: &World) -> Self {
+        let space = SpaceId::new();
+        let data_dir = world.prepare_space(space);
+        Self::in_space(world, space, data_dir)
+    }
+
+    fn in_space(world: &World, space: SpaceId, data_dir: PathBuf) -> Self {
+        let id = InstanceId::new();
+        let bundle = world
+            .data
+            .join("bundles")
+            .join(space.to_string())
+            .join(BundleId::new().to_string());
+        std::fs::create_dir_all(bundle.join("app")).unwrap();
+        std::fs::write(bundle.join("app/main.py"), b"print()\n").unwrap();
+        let env = world.data.join("envs").join("a".repeat(64));
+        std::fs::create_dir_all(env.join("bin")).unwrap();
+        let run_dir = world.run.join("i").join(id.as_str());
+        std::fs::create_dir(&run_dir).unwrap();
+        chmod(&run_dir, 0o700);
+        std::fs::write(
+            run_dir.join("env"),
+            format!("API_KEY={SECRET}\0PORT=1\0").as_bytes(),
+        )
+        .unwrap();
+        chmod(&run_dir.join("env"), 0o600);
+        for top in [bundle.parent().unwrap(), &env, &run_dir] {
+            for entry in walk(top) {
+                chown(&entry, HUB);
+            }
+        }
+        Self {
+            id,
+            space,
+            bundle,
+            env,
+            run_dir,
+            data_dir,
+        }
+    }
+
+    fn start(&self) -> Operation {
+        Operation::StartInstance {
+            instance_id: self.id.clone(),
+            space_id: self.space,
+            bundle_path: self.bundle.clone(),
+            env_path: self.env.clone(),
+            interpreter_path: INTERPRETER.into(),
+            command: vec!["python".into(), "main.py".into()],
+            workdir: self.bundle.join("app"),
+            limits: Limits {
+                cpu: 1.0,
+                memory: ByteSize::from_gib(1),
+                pids: 64,
+            },
+            network: Network::Deny,
+            env_file: self.run_dir.join("env"),
+        }
+    }
+
+    /// The start request with one thing changed.
+    fn with(&self, change: impl FnOnce(&mut StartFields<'_>)) -> Operation {
+        let mut operation = self.start();
+        let Operation::StartInstance {
+            bundle_path,
+            env_path,
+            interpreter_path,
+            command,
+            workdir,
+            limits,
+            env_file,
+            ..
+        } = &mut operation
+        else {
+            unreachable!()
+        };
+        change(&mut StartFields {
+            bundle: bundle_path,
+            env: env_path,
+            interpreter: interpreter_path,
+            command,
+            workdir,
+            limits,
+            env_file,
+        });
+        operation
+    }
+}
+
+struct StartFields<'a> {
+    bundle: &'a mut PathBuf,
+    env: &'a mut PathBuf,
+    interpreter: &'a mut PathBuf,
+    command: &'a mut Vec<String>,
+    workdir: &'a mut PathBuf,
+    limits: &'a mut Limits,
+    env_file: &'a mut PathBuf,
+}
+
+use HelperErrorCode::{Invalid, NotFound, Refused};
+
+type LimitChange = Box<dyn Fn(&mut Limits)>;
+/// Puts something in an environment that a build must not leave there.
+type Plant = Box<dyn Fn(&World, &Path, Owner)>;
+
+#[test]
+fn a_well_formed_start_yields_a_unit_of_the_spaces_user_with_no_secret_in_it() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let user = world.uid_of(&instance.data_dir);
+    assert!((FIRST_ID..=LAST_ID).contains(&user));
+    assert_eq!(world.done(instance.start()), Reply::Done);
+
+    let started = world.started();
+    assert_eq!(started.len(), 1);
+    let unit = &started[0].unit;
+    assert_eq!(unit.name, instance_unit(&instance.id));
+    assert_eq!(unit.get("User"), Some(&Value::Str(user.to_string())));
+    assert_eq!(unit.get("Group"), Some(&Value::Str(user.to_string())));
+    assert_eq!(unit.get("NoNewPrivileges"), Some(&Value::Bool(true)));
+    assert_eq!(unit.get("MemoryMax"), Some(&Value::U64(1 << 30)));
+    // The secret reaches the unit through the open file only.
+    assert!(!format!("{unit:?}").contains(SECRET));
+    assert_eq!(
+        started[0].environment.as_deref(),
+        Some(format!("API_KEY={SECRET}\0PORT=1\0").as_bytes())
+    );
+    // Output goes to the instance's log file, which is the Hub's.
+    let log = world
+        .data
+        .join(format!("logs/instances/{}.log", instance.id));
+    let meta = std::fs::metadata(&log).unwrap();
+    assert_eq!((meta.dev(), meta.ino()), started[0].log);
+    assert_eq!((meta.uid(), meta.mode() & 0o7777), (HUB.uid, 0o600));
+    // The instance may add its socket to the runtime directory.
+    let run = std::fs::metadata(&instance.run_dir).unwrap();
+    assert_eq!((run.uid(), run.gid()), (HUB.uid, user));
+    assert_eq!(run.mode() & 0o7777, 0o1770);
+    // Nothing of the request or the answer is in the log but names.
+    let done = world.events(Event::Done);
+    assert_eq!(done.last().unwrap().operation, Some("start_instance"));
+    assert!(!format!("{:?}", world.records.lock().unwrap()).contains(SECRET));
+}
+
+#[test]
+fn paths_with_dots_or_outside_their_place_are_refused() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let other_space = SpaceId::new();
+    let data = world.data.clone();
+    let cases: Vec<(&str, Operation)> = vec![
+        ("bundle", instance.with(|s| *s.bundle = "/etc".into())),
+        (
+            "bundle",
+            instance.with(|s| *s.bundle = s.bundle.join("../../../../../etc")),
+        ),
+        (
+            "bundle",
+            instance.with(|s| {
+                *s.bundle = data.join(format!("bundles/{other_space}/x"));
+            }),
+        ),
+        (
+            "bundle id",
+            instance.with(|s| {
+                *s.bundle = s.bundle.parent().unwrap().join("not-a-bundle-id");
+                *s.workdir = s.bundle.clone();
+            }),
+        ),
+        (
+            "bundle id",
+            instance.with(|s| {
+                *s.bundle = s.bundle.join("app");
+                *s.workdir = s.bundle.clone();
+            }),
+        ),
+        (
+            "working directory",
+            instance.with(|s| *s.workdir = s.bundle.join("app/../..")),
+        ),
+        (
+            "working directory",
+            instance.with(|s| *s.workdir = "/".into()),
+        ),
+        (
+            "environment path",
+            instance.with(|s| *s.env = "/usr".into()),
+        ),
+        (
+            "environment path",
+            instance.with(|s| *s.env = data.join("envs/../spaces")),
+        ),
+        (
+            "environment file",
+            instance.with(|s| *s.env_file = "/etc/shadow".into()),
+        ),
+        (
+            "environment file",
+            instance.with(|s| *s.env_file = s.env_file.parent().unwrap().join("../x/env")),
+        ),
+        (
+            "interpreter",
+            instance.with(|s| *s.interpreter = "/bin/sh".into()),
+        ),
+        (
+            "interpreter",
+            instance.with(|s| *s.interpreter = "/usr/bin/../bin/python3.12".into()),
+        ),
+        ("command", instance.with(|s| s.command.clear())),
+        (
+            "command",
+            instance.with(|s| *s.command = vec!["a\0b".into()]),
+        ),
+    ];
+    for (word, operation) in cases {
+        world.refused(operation, Invalid, word);
+    }
+    assert!(world.started().is_empty());
+    assert!(world.systemd.calls().is_empty());
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn limits_above_the_operators_maximum_are_refused() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let changes: Vec<LimitChange> = vec![
+        Box::new(|l| l.cpu = 4.5),
+        Box::new(|l| l.cpu = f64::INFINITY),
+        Box::new(|l| l.cpu = f64::NAN),
+        Box::new(|l| l.cpu = 0.0),
+        Box::new(|l| l.cpu = -1.0),
+        Box::new(|l| l.memory = ByteSize::from_gib(9)),
+        Box::new(|l| l.memory = ByteSize::from_gib(1 << 30)),
+        Box::new(|l| l.pids = 513),
+        Box::new(|l| l.pids = u32::MAX),
+        Box::new(|l| l.pids = 0),
+    ];
+    for change in &changes {
+        world.refused(instance.with(|s| change(s.limits)), Invalid, "limits");
+    }
+    assert!(world.started().is_empty());
+    // Exactly the maximum is allowed.
+    world.done(instance.with(|s| {
+        *s.limits = Limits {
+            cpu: 4.0,
+            memory: ByteSize::from_gib(8),
+            pids: 512,
+        };
+    }));
+}
+
+#[test]
+fn links_planted_where_directories_should_be_are_refused() {
+    let world = World::new();
+    let victim = &world.victim.dir;
+    // One space for all cases but the one that swaps the space itself.
+    let space = SpaceId::new();
+    let shared = world.prepare_space(space);
+    let fresh = || Instance::in_space(&world, space, shared.clone());
+
+    // The bundle itself is a link.
+    let instance = fresh();
+    std::fs::remove_dir_all(&instance.bundle).unwrap();
+    symlink(victim, &instance.bundle).unwrap();
+    chown(&instance.bundle, HUB);
+    world.refused(
+        instance.with(|s| *s.workdir = s.bundle.clone()),
+        Refused,
+        "link",
+    );
+
+    // The space's bundle directory is a link.
+    let instance = fresh();
+    let parent = instance.bundle.parent().unwrap().to_path_buf();
+    std::fs::rename(&parent, world.data.join("moved-bundles")).unwrap();
+    symlink(world.data.join("moved-bundles"), &parent).unwrap();
+    world.refused(instance.start(), Refused, "link");
+    std::fs::remove_file(&parent).unwrap();
+    std::fs::rename(world.data.join("moved-bundles"), &parent).unwrap();
+
+    // The working directory inside the bundle is a link out of it.
+    let instance = fresh();
+    std::fs::remove_dir_all(instance.bundle.join("app")).unwrap();
+    symlink(victim, instance.bundle.join("app")).unwrap();
+    world.refused(instance.start(), Refused, "link");
+
+    // The environment is a link.
+    let instance = fresh();
+    std::fs::remove_dir_all(&instance.env).unwrap();
+    symlink(victim, &instance.env).unwrap();
+    world.refused(instance.start(), Refused, "link");
+    std::fs::remove_file(&instance.env).unwrap();
+
+    // The runtime directory is a link.
+    let instance = fresh();
+    std::fs::remove_dir_all(&instance.run_dir).unwrap();
+    symlink(victim, &instance.run_dir).unwrap();
+    world.refused(instance.start(), Refused, "link");
+
+    // The space's data directory was replaced by the Hub's user.
+    let instance = Instance::new(&world);
+    let home = instance.data_dir.parent().unwrap().to_path_buf();
+    std::fs::rename(&home, world.data.join("moved-space")).unwrap();
+    symlink(victim, &home).unwrap();
+    world.refused(instance.start(), Refused, "link");
+
+    // The log directory is a link: output must not land elsewhere.
+    let instance = fresh();
+    std::fs::remove_dir(world.data.join("logs/instances")).unwrap();
+    symlink(victim, world.data.join("logs/instances")).unwrap();
+    world.refused(instance.start(), Refused, "link");
+
+    assert!(world.started().is_empty());
+    assert!(world.systemd.calls().is_empty());
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn an_environment_file_that_is_a_link_to_a_root_file_is_refused() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let env = instance.run_dir.join("env");
+
+    std::fs::remove_file(&env).unwrap();
+    symlink(&world.victim.file, &env).unwrap();
+    chown(&env, HUB);
+    world.refused(instance.start(), Refused, "is a link");
+
+    // A hard link to it, which looks like a regular file.
+    std::fs::remove_file(&env).unwrap();
+    std::fs::hard_link(&world.victim.file, &env).unwrap();
+    world.refused(instance.start(), Refused, "");
+    std::fs::remove_file(&env).unwrap();
+
+    // A file of another user.
+    std::fs::write(&env, b"A=1\0").unwrap();
+    world.refused(instance.start(), Refused, "does not belong");
+
+    // A directory.
+    std::fs::remove_file(&env).unwrap();
+    std::fs::create_dir(&env).unwrap();
+    chown(&env, HUB);
+    world.refused(instance.start(), Refused, "not a regular file");
+    std::fs::remove_dir(&env).unwrap();
+
+    // Damaged content.
+    for content in [&b"A=1"[..], b"no-equals\0", b"1BAD=x\0", b"A=1\0A=2\0"] {
+        std::fs::write(&env, content).unwrap();
+        chown(&env, HUB);
+        world.refused(instance.start(), Invalid, "environment");
+    }
+
+    // None.
+    std::fs::remove_file(&env).unwrap();
+    world.refused(instance.start(), NotFound, "env");
+
+    assert!(world.started().is_empty());
+    assert!(world.systemd.calls().is_empty());
+    world.victim.assert_untouched();
+    // The victim's content is in no record.
+    assert!(!format!("{:?}", world.records.lock().unwrap()).contains("secret-hash"));
+}
+
+#[test]
+fn a_log_file_that_is_a_link_is_refused_and_its_target_is_not_written() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let log = world
+        .data
+        .join(format!("logs/instances/{}.log", instance.id));
+    symlink(&world.victim.file, &log).unwrap();
+    world.refused(instance.start(), Refused, "is a link");
+    std::fs::remove_file(&log).unwrap();
+    std::fs::hard_link(&world.victim.file, &log).unwrap();
+    world.refused(instance.start(), Refused, "hard link");
+    std::fs::remove_file(&log).unwrap();
+    assert!(world.started().is_empty());
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn a_unit_never_gets_a_user_outside_the_range() {
+    let world = World::new();
+    // Each of these is what a Hub that was taken over could arrange, or
+    // what a mistake could leave: the data directory of a space belonging
+    // to someone the helper did not choose.
+    let owners = [
+        Owner { uid: 0, gid: 0 },
+        HUB,
+        Owner {
+            uid: 1000,
+            gid: 1000,
+        },
+        Owner {
+            uid: LAST_ID + 1,
+            gid: LAST_ID + 1,
+        },
+        Owner {
+            uid: FIRST_ID - 1,
+            gid: FIRST_ID - 1,
+        },
+        // A user of the range with root's group.
+        Owner {
+            uid: FIRST_ID,
+            gid: 0,
+        },
+    ];
+    for owner in owners {
+        let space = SpaceId::new();
+        let data_dir = world.data.join(format!("spaces/{space}/data"));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        chown(&data_dir, owner);
+        let instance = Instance::in_space(&world, space, data_dir);
+        world.refused(instance.start(), Refused, "isolation.uid_range");
+    }
+    // A space that was never prepared.
+    let space = SpaceId::new();
+    let instance = Instance::in_space(&world, space, world.data.join("nowhere"));
+    world.refused(instance.start(), Refused, "prepare_space");
+    assert!(world.started().is_empty());
+    assert!(world.systemd.calls().is_empty());
+}
+
+#[test]
+fn a_range_that_includes_root_or_an_account_is_refused_at_start() {
+    let data = "/var/lib/openseat";
+    let config = |range: &str| {
+        HubConfig::parse(
+            &CONFIG
+                .replace("DATA", data)
+                .replace("[61184, 61187]", range),
+        )
+        .unwrap()
+    };
+    let run = Path::new("/run/openseat");
+    let policy = |config: &HubConfig, accounts: &Accounts, user: &str| {
+        Policy::from_config(config, run, accounts, user, host())
+    };
+    let good = config("[61184, 61187]");
+    policy(&good, &accounts(), "openseat").unwrap();
+
+    // The configuration itself refuses a range from 0, so the helper's own
+    // check is shown on a configuration built in code.
+    let mut zero = good.clone();
+    zero.isolation.uid_range = [0, 10];
+    let err = policy(&zero, &accounts(), "openseat").unwrap_err();
+    assert!(err.contains("id 0"), "{err}");
+    let mut backwards = good.clone();
+    backwards.isolation.uid_range = [61187, 61184];
+    assert!(policy(&backwards, &accounts(), "openseat").is_err());
+
+    let err = policy(&config("[60000, 60010]"), &accounts(), "openseat").unwrap_err();
+    assert!(err.contains("Hub's own user"), "{err}");
+
+    let with_alice = Accounts::parse(
+        "root:x:0:0::/root:/bin/sh\nopenseat:x:60001:60001::/:/bin/false\n\
+         alice:x:61185:100::/home/alice:/bin/sh\n",
+        "root:x:0:\n",
+    );
+    let err = policy(&good, &with_alice, "openseat").unwrap_err();
+    assert!(err.contains("alice"), "{err}");
+
+    let with_group = Accounts::parse(
+        "root:x:0:0::/root:/bin/sh\nopenseat:x:60001:60001::/:/bin/false\n",
+        "staff:x:61187:\n",
+    );
+    let err = policy(&good, &with_group, "openseat").unwrap_err();
+    assert!(err.contains("staff"), "{err}");
+
+    let err = policy(&good, &accounts(), "nobody-here").unwrap_err();
+    assert!(err.contains("no user"), "{err}");
+    let err = policy(&good, &accounts(), "root").unwrap_err();
+    assert!(err.contains("is root"), "{err}");
+}
+
+#[test]
+fn ids_of_other_units_are_refused() {
+    let world = World::new();
+    // Units that are there and are not the Hub's.
+    for unit in ["sshd.service", "openseat-hub.service"] {
+        world.systemd.insert(
+            UnitInfo {
+                unit: unit.to_owned(),
+                state: UnitState::Active,
+                exit_code: None,
+                signal: None,
+                oom_killed: false,
+            },
+            None,
+        );
+    }
+    let build = BuildId::new();
+    for unit in [
+        "sshd.service",
+        "openseat-hub.service",
+        "openseat-helper.service",
+        "openseat-helper.socket",
+        "dbus.service",
+        "-.slice",
+        "openseat-i-abcdefghijkl.service.d",
+        "openseat-i-ABCDEFGHIJKL.service",
+        "openseat-i-abcdefghijkl.socket",
+        "openseat-i-../../sshd.service",
+        "openseat-i-abcdefghijkl.service\nsshd.service",
+        "openseat-i-abcdefghijkl.service sshd.service",
+        "openseat-i-*.service",
+        "openseat-b-not-a-uuid.service",
+        &format!("openseat-b-{build}.service/../sshd.service"),
+        "",
+    ] {
+        let stop = Operation::Stop {
+            unit: unit.to_owned(),
+            grace_ms: 0,
+        };
+        world.refused(stop, Invalid, "not one of the Hub's");
+        let status = Operation::UnitStatus {
+            unit: unit.to_owned(),
+        };
+        world.refused(status, Invalid, "not one of the Hub's");
+    }
+    world.refused(
+        Operation::Stop {
+            unit: "openseat-i-abcdefghijkl.service".into(),
+            grace_ms: u64::MAX,
+        },
+        Invalid,
+        "grace",
+    );
+    assert!(world.systemd.calls().is_empty());
+    assert_eq!(
+        world.systemd.units(),
+        ["openseat-hub.service", "sshd.service"]
+    );
+    // A hostile unit name does not become a line of the log.
+    let records = world.events(Event::Refused);
+    assert!(records.iter().all(|r| {
+        r.subject
+            .as_deref()
+            .is_none_or(|s| !s.contains('\n') && !s.contains("sshd"))
+    }));
+    // Listing returns the Hub's units only.
+    assert_eq!(
+        world.done(Operation::List),
+        Reply::Units { units: Vec::new() }
+    );
+    // A unit of the right form that does not exist is not found.
+    world.refused(
+        Operation::UnitStatus {
+            unit: build_unit(build),
+        },
+        NotFound,
+        "no unit",
+    );
+    world.refused(
+        Operation::Stop {
+            unit: build_unit(build),
+            grace_ms: 0,
+        },
+        NotFound,
+        "no unit",
+    );
+}
+
+fn exchange(world: &World, caller: Caller, bytes: &[u8], limits: ServerLimits) -> Option<Response> {
+    let (mut client, server) = UnixStream::pair().unwrap();
+    let mut writer = client.try_clone().unwrap();
+    let bytes = bytes.to_vec();
+    // A large request does not fit the socket's buffer, so it is sent
+    // while the helper reads.
+    let sender = std::thread::spawn(move || {
+        // The helper may stop reading early; that is not the test's error.
+        let _ = writer.write_all(&bytes);
+        // The caller stops sending; a caller that keeps the connection
+        // open and silent is the time-out test below.
+        let _ = writer.shutdown(std::net::Shutdown::Write);
+    });
+    serve_as(&world.helper, server, caller, &limits);
+    sender.join().unwrap();
+    read_frame(&mut client).ok()
+}
+
+fn hub_caller() -> Caller {
+    Caller {
+        uid: Some(HUB.uid),
+        pid: Some(4242),
+    }
+}
+
+fn frame(body: &[u8]) -> Vec<u8> {
+    let mut out = (body.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(body);
+    out
+}
+
+fn assert_error(response: Option<Response>, code: HelperErrorCode) -> String {
+    match response.expect("no response was written").outcome {
+        Outcome::Error { code: got, message } => {
+            assert_eq!(got, code, "{message}");
+            message
+        }
+        Outcome::Ok { reply } => panic!("done: {reply:?}"),
+    }
+}
+
+#[test]
+fn oversize_and_malformed_requests_are_refused_and_logged() {
+    let world = World::new();
+    let limits = ServerLimits::default();
+    let mut refusals = 0;
+
+    // A length above the maximum, with nothing behind it: nothing is
+    // allocated for it and nothing is waited for.
+    for prefix in [
+        (MAX_FRAME as u32 + 1).to_be_bytes(),
+        [0xff, 0xff, 0xff, 0xff],
+        [0, 0, 0, 0],
+    ] {
+        let message = assert_error(exchange(&world, hub_caller(), &prefix, limits), Invalid);
+        assert!(message.contains("frame"), "{message}");
+        refusals += 1;
+    }
+    // A body as large as allowed that is not a request.
+    let big = frame(&vec![b' '; MAX_FRAME]);
+    assert_error(exchange(&world, hub_caller(), &big, limits), Invalid);
+    refusals += 1;
+
+    for body in [
+        &b"{"[..],
+        b"null",
+        b"[]",
+        b"\xff\xfe\x00",
+        br#"{"version":1,"id":1}"#,
+        // An operation that does not exist.
+        br#"{"version":1,"id":1,"operation":{"op":"run","command":["id"]}}"#,
+        // A unit property and a user smuggled into a known operation.
+        br#"{"version":1,"id":1,"operation":{"op":"stop","unit":"openseat-i-abcdefghijkl.service","grace_ms":1,"User":"root"}}"#,
+        br#"{"version":1,"id":1,"operation":{"op":"prepare_space","space_id":"00000000-0000-7000-8000-000000000000","uid":0}}"#,
+        br#"{"version":1,"id":1,"operation":{"op":"list"},"uid":0}"#,
+        // Ids that are not ids.
+        br#"{"version":1,"id":1,"operation":{"op":"prepare_space","space_id":"../../etc"}}"#,
+        br#"{"version":1,"id":1,"operation":{"op":"remove_space","space_id":""}}"#,
+        br#"{"version":1,"id":1,"operation":{"op":"remove_build","build_id":"..","environment_key":"x"}}"#,
+        br#"{"version":1,"id":-1,"operation":{"op":"list"}}"#,
+    ] {
+        assert_error(exchange(&world, hub_caller(), &frame(body), limits), Invalid);
+        refusals += 1;
+    }
+    // A request cut short.
+    let whole = encode_frame(&Request {
+        version: PROTOCOL_VERSION,
+        id: 9,
+        operation: Operation::List,
+    })
+    .unwrap();
+    for cut in [&whole[..2], &whole[..whole.len() - 1], &[][..]] {
+        assert_error(exchange(&world, hub_caller(), cut, limits), Invalid);
+        refusals += 1;
+    }
+    // A version the helper does not speak.
+    let old = encode_frame(&Request {
+        version: PROTOCOL_VERSION + 1,
+        id: 9,
+        operation: Operation::List,
+    })
+    .unwrap();
+    assert_error(
+        exchange(&world, hub_caller(), &old, limits),
+        HelperErrorCode::UnsupportedVersion,
+    );
+    refusals += 1;
+
+    let logged = world.events(Event::Refused);
+    assert_eq!(logged.len(), refusals);
+    assert!(logged.iter().all(|r| r.peer_uid == Some(HUB.uid)));
+    assert!(world.systemd.calls().is_empty());
+    assert_eq!(
+        std::fs::read_dir(world.data.join("spaces"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    // And the same socket code does a good request.
+    let response = exchange(&world, hub_caller(), &whole, limits).unwrap();
+    assert_eq!(response.id, 9);
+    assert_eq!(
+        response.outcome,
+        Outcome::Ok {
+            reply: Reply::Units { units: Vec::new() }
+        }
+    );
+}
+
+#[test]
+fn a_caller_that_sends_nothing_is_cut_off() {
+    let world = World::new();
+    let limits = ServerLimits {
+        read: Duration::from_millis(150),
+        ..ServerLimits::default()
+    };
+    for sent in [&b""[..], &[0, 0, 0, 40][..], &[0, 0, 0, 40, b'{'][..]] {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.write_all(sent).unwrap();
+        let before = std::time::Instant::now();
+        // The client stays connected and silent.
+        serve_as(&world.helper, server, hub_caller(), &limits);
+        let took = before.elapsed();
+        assert!(took >= Duration::from_millis(140), "{took:?}");
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        let response: Response = read_frame(&mut client).unwrap();
+        assert!(matches!(
+            response.outcome,
+            Outcome::Error { code: Invalid, .. }
+        ));
+    }
+    assert_eq!(world.events(Event::Refused).len(), 3);
+}
+
+#[test]
+fn a_caller_that_is_not_the_hubs_user_is_refused_before_its_request_is_read() {
+    assert!(check_caller(60001, 60001).is_ok());
+    for uid in [0, 1, 1000, 60000, 60002, 65534, u32::MAX] {
+        let err = check_caller(uid, 60001).unwrap_err();
+        assert!(err.contains("only the Hub's user"), "{err}");
+    }
+    // A helper that was told the Hub is root trusts nobody.
+    assert!(check_caller(0, 0).is_err());
+
+    let world = World::new();
+    let space = SpaceId::new();
+    let good = encode_frame(&Request {
+        version: PROTOCOL_VERSION,
+        id: 5,
+        operation: Operation::PrepareSpace { space_id: space },
+    })
+    .unwrap();
+    let limits = ServerLimits::default();
+    for uid in [Some(0), Some(1000), Some(LAST_ID), None] {
+        let caller = Caller { uid, pid: Some(77) };
+        let message = assert_error(exchange(&world, caller, &good, limits), Refused);
+        assert!(message.contains("user id"), "{message}");
+    }
+    // With the credentials the kernel really reports: this test runs as
+    // root, which is not the Hub's user.
+    let (mut client, server) = UnixStream::pair().unwrap();
+    client.write_all(&good).unwrap();
+    serve_connection(&world.helper, server, &limits);
+    let response: Response = read_frame(&mut client).unwrap();
+    assert!(matches!(
+        response.outcome,
+        Outcome::Error { code: Refused, .. }
+    ));
+
+    let logged = world.events(Event::Refused);
+    assert_eq!(logged.len(), 5);
+    assert_eq!(logged[4].peer_uid, Some(0));
+    assert_eq!(logged[4].peer_pid, Some(std::process::id() as i32));
+    // The request was valid and was not done.
+    assert!(!world.data.join(format!("spaces/{space}")).exists());
+    assert!(world.events(Event::Done).is_empty());
+}
+
+#[test]
+fn every_space_gets_a_user_of_its_own_and_keeps_it() {
+    let world = World::new();
+    let spaces: Vec<SpaceId> = (0..4).map(|_| SpaceId::new()).collect();
+    let mut users = Vec::new();
+    for space in &spaces {
+        let path = world.prepare_space(*space);
+        assert_eq!(path, world.data.join(format!("spaces/{space}/data")));
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.uid(), meta.gid());
+        assert_eq!(meta.mode() & 0o7777, 0o700);
+        // The directory around it is root's: the Hub cannot replace `data`.
+        assert_eq!(world.uid_of(path.parent().unwrap()), 0);
+        users.push(meta.uid());
+    }
+    let mut distinct = users.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct, [61184, 61185, 61186, 61187]);
+    // Asked again, a space keeps its user and its files.
+    std::fs::write(
+        world.data.join(format!("spaces/{}/data/kept", spaces[0])),
+        b"x",
+    )
+    .unwrap();
+    world.prepare_space(spaces[0]);
+    assert_eq!(
+        world.uid_of(&world.data.join(format!("spaces/{}/data", spaces[0]))),
+        users[0]
+    );
+    assert!(
+        world
+            .data
+            .join(format!("spaces/{}/data/kept", spaces[0]))
+            .exists()
+    );
+
+    // The range is used up: no fifth user, and none is shared.
+    let fifth = SpaceId::new();
+    let outcome = world.call(Operation::PrepareSpace { space_id: fifth });
+    assert!(matches!(
+        outcome,
+        Outcome::Error {
+            code: HelperErrorCode::Failed,
+            ..
+        }
+    ));
+    assert_eq!(world.events(Event::Failed).len(), 1);
+
+    // A removed space frees its id for the next one.
+    world.done(Operation::RemoveSpace {
+        space_id: spaces[1],
+    });
+    let path = world.prepare_space(fifth);
+    assert_eq!(world.uid_of(&path), users[1]);
+}
+
+#[test]
+fn a_space_directory_the_helper_did_not_make_is_refused() {
+    let world = World::new();
+    // The Hub's user made the space's directory itself.
+    let space = SpaceId::new();
+    let home = world.data.join(format!("spaces/{space}"));
+    std::fs::create_dir(&home).unwrap();
+    chown(&home, HUB);
+    world.refused(
+        Operation::PrepareSpace { space_id: space },
+        Refused,
+        "not made by the helper",
+    );
+    // A link where the space's directory should be.
+    let space = SpaceId::new();
+    symlink(
+        &world.victim.dir,
+        world.data.join(format!("spaces/{space}")),
+    )
+    .unwrap();
+    world.refused(Operation::PrepareSpace { space_id: space }, Refused, "link");
+    // `spaces` itself is a link.
+    std::fs::rename(world.data.join("spaces"), world.data.join("gone")).unwrap();
+    symlink(&world.victim.dir, world.data.join("spaces")).unwrap();
+    let space = SpaceId::new();
+    world.refused(Operation::PrepareSpace { space_id: space }, Refused, "link");
+    world.refused(Operation::RemoveSpace { space_id: space }, Refused, "link");
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn removing_a_space_with_a_planted_tree_changes_nothing_outside_it() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let other = SpaceId::new();
+    let data_dir = world.prepare_space(space);
+    let other_dir = world.prepare_space(other);
+    std::fs::write(other_dir.join("precious"), b"other space").unwrap();
+    let user = Owner {
+        uid: world.uid_of(&data_dir),
+        gid: world.uid_of(&data_dir),
+    };
+
+    // What a hostile application could leave behind.
+    symlink(&world.victim.file, data_dir.join("to-file")).unwrap();
+    symlink(&world.victim.dir, data_dir.join("to-dir")).unwrap();
+    symlink(&other_dir, data_dir.join("to-other-space")).unwrap();
+    symlink(&world.data, data_dir.join("to-data-dir")).unwrap();
+    symlink("/", data_dir.join("to-root")).unwrap();
+    std::fs::hard_link(&world.victim.file, data_dir.join("hard")).unwrap();
+    std::fs::write(data_dir.join("suid"), b"#!/bin/sh\n").unwrap();
+    chown(&data_dir.join("suid"), user);
+    chmod(&data_dir.join("suid"), 0o6755);
+    std::fs::create_dir_all(data_dir.join("a/b/c")).unwrap();
+    symlink("../../..", data_dir.join("a/b/c/up")).unwrap();
+    chmod(&data_dir.join("a/b"), 0o000);
+
+    assert_eq!(
+        world.done(Operation::RemoveSpace { space_id: space }),
+        Reply::Done
+    );
+    assert!(!world.data.join(format!("spaces/{space}")).exists());
+    world.victim.assert_untouched();
+    assert_eq!(std::fs::metadata(&world.victim.file).unwrap().nlink(), 1);
+    assert_eq!(
+        std::fs::read(other_dir.join("precious")).unwrap(),
+        b"other space"
+    );
+    assert!(world.data.join("bundles").is_dir());
+    assert_eq!(world.uid_of(&world.data), HUB.uid);
+    // What was found is logged.
+    let suspicious = world.events(Event::Suspicious);
+    assert_eq!(suspicious.len(), 1);
+    assert!(suspicious[0].message.contains("1 set-id files"));
+    assert!(
+        suspicious[0]
+            .message
+            .contains("1 files with more than one hard link")
+    );
+    assert_eq!(suspicious[0].subject, Some(format!("space {space}")));
+
+    // Gone is gone.
+    world.refused(
+        Operation::RemoveSpace { space_id: space },
+        NotFound,
+        "no data",
+    );
+}
+
+#[test]
+fn a_space_is_not_removed_while_one_of_its_units_is_known() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    world.done(instance.start());
+    world.refused(
+        Operation::RemoveSpace {
+            space_id: instance.space,
+        },
+        Refused,
+        "stop the space's instances",
+    );
+    assert!(instance.data_dir.is_dir());
+
+    // The instance left things in its runtime directory; stopping it
+    // removes them and keeps the Hub's files.
+    let user = world.uid_of(&instance.data_dir);
+    let owner = Owner {
+        uid: user,
+        gid: user,
+    };
+    std::fs::create_dir_all(instance.run_dir.join("junk/deep")).unwrap();
+    for path in ["junk", "junk/deep"] {
+        chown(&instance.run_dir.join(path), owner);
+    }
+    chmod(&instance.run_dir.join("junk"), 0o000);
+    symlink(&world.victim.file, instance.run_dir.join("link")).unwrap();
+    chown(&instance.run_dir.join("link"), owner);
+    let unit = instance_unit(&instance.id);
+    world.done(Operation::Stop {
+        unit: unit.clone(),
+        grace_ms: 50,
+    });
+    assert!(world.systemd.units().is_empty());
+    assert_eq!(
+        world.systemd.calls()[1..],
+        [
+            Call::Signal(unit.clone(), 15),
+            Call::Stop(unit.clone()),
+            Call::ResetFailed(unit.clone())
+        ]
+    );
+    let mut left: Vec<_> = std::fs::read_dir(&instance.run_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["env"]);
+    world.victim.assert_untouched();
+
+    world.done(Operation::RemoveSpace {
+        space_id: instance.space,
+    });
+}
+
+/// A build directory as the Hub leaves it before `prepare_build`.
+fn hub_build(world: &World, lockfile: &str) -> (BuildId, String, PathBuf) {
+    let build = BuildId::new();
+    let key = format!("{:064x}", build.to_string().len() as u128 + rand_bits());
+    let dir = world.data.join(format!("builds/{build}"));
+    for sub in ["project", "cache", "home", "tmp"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    std::fs::write(dir.join("project").join(lockfile), b"lock").unwrap();
+    for entry in walk(&dir) {
+        chown(&entry, HUB);
+    }
+    (build, key, dir)
+}
+
+fn rand_bits() -> u128 {
+    uuid_bits(&SpaceId::new().to_string())
+}
+
+fn uuid_bits(text: &str) -> u128 {
+    u128::from_str_radix(&text.replace('-', ""), 16).unwrap()
+}
+
+fn start_build(world: &World, build: BuildId, key: &str, dir: &Path, lockfile: &str) -> Operation {
+    let _ = world;
+    Operation::StartBuild {
+        build_id: build,
+        lockfile: dir.join("project").join(lockfile),
+        interpreter_path: INTERPRETER.into(),
+        environment_key: key.to_owned(),
+        procedure: Procedure::PythonUvLock,
+        proxy_port: 40123,
+    }
+}
+
+#[test]
+fn a_build_runs_as_its_own_user_and_its_environment_is_handed_over_read_only() {
+    let world = World::new();
+    let (build, key, dir) = hub_build(&world, "uv.lock");
+    let env = world.data.join("envs").join(&key);
+    let ids = || Operation::PrepareBuild {
+        build_id: build,
+        environment_key: key.clone(),
+    };
+
+    // Before it is prepared, a build cannot start.
+    world.refused(
+        start_build(&world, build, &key, &dir, "uv.lock"),
+        Refused,
+        "prepare_build",
+    );
+
+    world.done(ids());
+    let user = world.uid_of(&dir);
+    assert!((FIRST_ID..=LAST_ID).contains(&user));
+    for path in [dir.join("project/uv.lock"), dir.join("cache"), env.clone()] {
+        assert_eq!(world.uid_of(&path), user, "{}", path.display());
+    }
+    // Prepared once only.
+    world.refused(ids(), Refused, "");
+
+    // The lockfile is the procedure's own, and nothing else.
+    for lockfile in ["pylock.toml", "../../../hub.db", "uv.lock/x"] {
+        world.refused(
+            start_build(&world, build, &key, &dir, lockfile),
+            Invalid,
+            "lockfile",
+        );
+    }
+    world.done(start_build(&world, build, &key, &dir, "uv.lock"));
+    let started = world.started();
+    let unit = &started[0].unit;
+    assert_eq!(unit.name, build_unit(build));
+    assert_eq!(unit.get("User"), Some(&Value::Str(user.to_string())));
+    // Limits are `[builds]`, which the request cannot name.
+    assert_eq!(unit.get("CPUQuotaPerSecUSec"), Some(&Value::U64(2_000_000)));
+    assert_eq!(unit.get("MemoryMax"), Some(&Value::U64(4 << 30)));
+    assert_eq!(unit.get("TimeoutStartUSec"), Some(&Value::U64(600_000_000)));
+    assert_eq!(started[0].environment, None);
+
+    let finish = || Operation::FinishBuild {
+        build_id: build,
+        environment_key: key.clone(),
+    };
+    // While the build runs, nothing is handed over or removed.
+    world.refused(finish(), Refused, "still running");
+    world.refused(
+        Operation::RemoveBuild {
+            build_id: build,
+            environment_key: key.clone(),
+        },
+        Refused,
+        "still running",
+    );
+    assert_eq!(world.uid_of(&env), user);
+
+    // The build wrote an environment, with a link as environments have.
+    std::fs::create_dir(env.join("bin")).unwrap();
+    std::fs::write(env.join("bin/tool"), b"#!/bin/sh\n").unwrap();
+    chmod(&env.join("bin/tool"), 0o755);
+    symlink(&world.victim.file, env.join("bin/python")).unwrap();
+    for path in ["bin", "bin/tool", "bin/python"] {
+        chown(
+            &env.join(path),
+            Owner {
+                uid: user,
+                gid: user,
+            },
+        );
+    }
+    world
+        .systemd
+        .set_state(&build_unit(build), UnitState::Exited, Some(0));
+    world.done(finish());
+    assert!(!dir.exists());
+    for (path, mode) in [("", 0o555), ("bin", 0o555), ("bin/tool", 0o555)] {
+        let meta = std::fs::metadata(env.join(path)).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (HUB.uid, HUB.gid), "{path}");
+        assert_eq!(meta.mode() & 0o7777, mode, "{path}");
+    }
+    world.victim.assert_untouched();
+
+    // A finished environment is never given to a build again, and a
+    // build's removal does not take it.
+    let (second, _, _) = hub_build(&world, "uv.lock");
+    world.refused(
+        Operation::PrepareBuild {
+            build_id: second,
+            environment_key: key.clone(),
+        },
+        Refused,
+        "exists already",
+    );
+    world.done(Operation::RemoveBuild {
+        build_id: second,
+        environment_key: key.clone(),
+    });
+    assert_eq!(world.uid_of(&env), HUB.uid);
+    assert!(env.join("bin/tool").exists());
+}
+
+#[test]
+fn an_environment_with_planted_files_is_not_handed_over() {
+    let plant: Vec<(&str, Plant)> = vec![
+        (
+            "set-user-id",
+            Box::new(|_, env, user| {
+                std::fs::write(env.join("suid"), b"x").unwrap();
+                chown(&env.join("suid"), user);
+                chmod(&env.join("suid"), 0o4755);
+            }),
+        ),
+        (
+            "hard link",
+            Box::new(|world, env, _| {
+                std::fs::hard_link(&world.victim.file, env.join("hard")).unwrap();
+            }),
+        ),
+        (
+            "pipe",
+            Box::new(|_, env, _| {
+                let status = std::process::Command::new("mkfifo")
+                    .arg(env.join("pipe"))
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }),
+        ),
+    ];
+    for (word, plant) in plant {
+        let world = World::new();
+        let (build, key, dir) = hub_build(&world, "uv.lock");
+        let env = world.data.join("envs").join(&key);
+        world.done(Operation::PrepareBuild {
+            build_id: build,
+            environment_key: key.clone(),
+        });
+        let user = world.uid_of(&env);
+        std::fs::create_dir(env.join("lib")).unwrap();
+        chown(
+            &env.join("lib"),
+            Owner {
+                uid: user,
+                gid: user,
+            },
+        );
+        plant(
+            &world,
+            &env.join("lib"),
+            Owner {
+                uid: user,
+                gid: user,
+            },
+        );
+        world.refused(
+            Operation::FinishBuild {
+                build_id: build,
+                environment_key: key.clone(),
+            },
+            Refused,
+            word,
+        );
+        // The refused environment is gone, not left half handed over.
+        assert!(!env.exists(), "{word}");
+        assert!(!dir.exists(), "{word}");
+        world.victim.assert_untouched();
+        assert_eq!(std::fs::metadata(&world.victim.file).unwrap().nlink(), 1);
+    }
+}
+
+#[test]
+fn a_build_directory_with_a_hard_link_to_an_outside_file_is_not_given_to_a_build() {
+    let world = World::new();
+    let (build, key, dir) = hub_build(&world, "uv.lock");
+    std::fs::hard_link(&world.victim.file, dir.join("project/hard")).unwrap();
+    world.refused(
+        Operation::PrepareBuild {
+            build_id: build,
+            environment_key: key.clone(),
+        },
+        Refused,
+        "hard link",
+    );
+    std::fs::remove_file(dir.join("project/hard")).unwrap();
+    world.victim.assert_untouched();
+    assert!(!world.data.join("envs").join(&key).exists());
+
+    // A build directory that is a link, and one the Hub does not own.
+    let (linked, key, dir) = hub_build(&world, "uv.lock");
+    std::fs::remove_dir_all(&dir).unwrap();
+    symlink(&world.victim.dir, &dir).unwrap();
+    for operation in [
+        Operation::PrepareBuild {
+            build_id: linked,
+            environment_key: key.clone(),
+        },
+        Operation::FinishBuild {
+            build_id: linked,
+            environment_key: key.clone(),
+        },
+    ] {
+        world.refused(operation, Refused, "link");
+    }
+    world.refused(
+        start_build(&world, linked, &key, &dir, "uv.lock"),
+        Refused,
+        "link",
+    );
+    // Removing it removes the link, and nothing behind it.
+    world.done(Operation::RemoveBuild {
+        build_id: linked,
+        environment_key: key,
+    });
+    assert!(std::fs::symlink_metadata(&dir).is_err());
+    world.victim.assert_untouched();
+    assert!(world.started().is_empty());
+}
+
+#[test]
+fn an_instance_cannot_start_from_an_environment_that_is_still_being_built() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let (build, key, _) = hub_build(&world, "uv.lock");
+    world.done(Operation::PrepareBuild {
+        build_id: build,
+        environment_key: key.clone(),
+    });
+    let unfinished = world.data.join("envs").join(&key);
+    world.refused(
+        instance.with(|s| *s.env = unfinished.clone()),
+        Refused,
+        "not finished",
+    );
+    assert!(world.started().is_empty());
+    // An unfinished environment goes with its build.
+    world.done(Operation::RemoveBuild {
+        build_id: build,
+        environment_key: key,
+    });
+    assert!(!unfinished.exists());
+}
+
+#[test]
+fn a_start_that_systemd_refuses_is_reported_and_logged_as_failed() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    world.systemd.fail_next_start("unit properties are invalid");
+    let outcome = world.call(instance.start());
+    assert_eq!(
+        outcome,
+        Outcome::Error {
+            code: HelperErrorCode::Failed,
+            message: "unit properties are invalid".into()
+        }
+    );
+    assert_eq!(world.events(Event::Failed).len(), 1);
+    // The same instance id cannot be started twice.
+    world.done(instance.start());
+    let outcome = world.call(instance.start());
+    assert!(matches!(
+        outcome,
+        Outcome::Error {
+            code: HelperErrorCode::Failed,
+            ..
+        }
+    ));
+}

@@ -17,9 +17,7 @@ use openseat_types::api::spaces::{
     self, Space, SpaceListQuery, SpaceState, SpaceSummary, SpaceUpdated, UpdateSpace, space_path,
 };
 use openseat_types::api::versions::{ActivateVersion, Version, activate_path, versions_path};
-use openseat_types::api::{
-    Method, Page, PageQuery, PrincipalKind, SpaceRole, SseFrame, Timestamp,
-};
+use openseat_types::api::{Method, Page, PageQuery, PrincipalKind, SpaceRole, SseFrame, Timestamp};
 use openseat_types::error::ErrorCode;
 use openseat_types::id::{InstanceId, SpaceName};
 use openseat_types::project::Visibility;
@@ -51,7 +49,13 @@ pub struct WaitArg {
 }
 
 /// Reports a change: waits for its end unless asked not to.
-fn finish_change(ctx: &Ctx, client: &Client, change: Change, wait: &WaitArg, done: &str) -> Result<()> {
+fn finish_change(
+    ctx: &Ctx,
+    client: &Client,
+    change: Change,
+    wait: &WaitArg,
+    done: &str,
+) -> Result<()> {
     if wait.no_wait {
         ctx.out.emit(&change, || {
             println!(
@@ -175,7 +179,14 @@ pub fn status(ctx: &Ctx, args: StatusArgs) -> Result<()> {
                     })
                     .collect();
                 table(
-                    &["INSTANCE", "STATE", "VERSION", "SLOTS", "STARTED", "CURRENT SPEC"],
+                    &[
+                        "INSTANCE",
+                        "STATE",
+                        "VERSION",
+                        "SLOTS",
+                        "STARTED",
+                        "CURRENT SPEC",
+                    ],
                     &rows,
                 );
             }
@@ -394,7 +405,10 @@ pub fn events(ctx: &Ctx, args: EventsArgs) -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string(&event).unwrap_or_default());
             } else {
-                println!("{}", output::clean(&event_row(&event).join("  ")).trim_end());
+                println!(
+                    "{}",
+                    output::clean(&event_row(&event).join("  ")).trim_end()
+                );
             }
         },
     )
@@ -537,7 +551,9 @@ pub fn build_set(assignments: &[String]) -> Result<UpdateSpace> {
             .filter(|(_, field)| !field.contains('.'))
             .ok_or_else(not_a_setting)?;
         let accepts = |candidate: &serde_json::Value| {
-            serde_json::from_value::<SpaceSettings>(serde_json::json!({ table: { field: candidate } }))
+            serde_json::from_value::<SpaceSettings>(
+                serde_json::json!({ table: { field: candidate } }),
+            )
         };
         // The setting exists if it can be left unset.
         if key == "launch.env" || accepts(&serde_json::Value::Null).is_err() {
@@ -558,8 +574,7 @@ pub fn build_set(assignments: &[String]) -> Result<UpdateSpace> {
                 }
             },
         };
-        tree.entry(table)
-            .or_insert_with(|| serde_json::json!({}))[field] = chosen;
+        tree.entry(table).or_insert_with(|| serde_json::json!({}))[field] = chosen;
     }
     if !tree.is_empty() {
         let settings = serde_json::from_value(serde_json::Value::Object(tree))
@@ -715,9 +730,9 @@ fn read_secret_value(name: &str) -> Result<String> {
         prompt_secret(&format!("Value of {name}: "))?
     } else {
         let mut text = String::new();
-        std::io::stdin()
-            .read_to_string(&mut text)
-            .map_err(|e| Failure::usage(format!("cannot read the value from standard input: {e}")))?;
+        std::io::stdin().read_to_string(&mut text).map_err(|e| {
+            Failure::usage(format!("cannot read the value from standard input: {e}"))
+        })?;
         // `echo value | openseat secrets set` ends with a line break that
         // is not part of the value.
         let text = text.strip_suffix('\n').unwrap_or(&text);
@@ -882,7 +897,12 @@ fn change_access(
             rules: access.rules,
         };
         change(&mut body)?;
-        match client.call(Method::Put, &access_path(name), &body, Some(access.revision)) {
+        match client.call(
+            Method::Put,
+            &access_path(name),
+            &body,
+            Some(access.revision),
+        ) {
             Err(Failure::Api(e)) if e.code == ErrorCode::ConflictRevision && !retried => {
                 eprintln!("The space was changed meanwhile; trying once more on its new revision.");
                 retried = true;
@@ -1015,10 +1035,9 @@ pub fn delete(ctx: &Ctx, args: DeleteArgs) -> Result<()> {
         None,
         Auth::Token,
     )?;
-    ctx.out
-        .emit(&serde_json::json!({ "deleted": name }), || {
-            println!("Deleted `{name}`.");
-        });
+    ctx.out.emit(&serde_json::json!({ "deleted": name }), || {
+        println!("Deleted `{name}`.");
+    });
     Ok(())
 }
 
@@ -1083,7 +1102,8 @@ mod tests {
     #[test]
     fn unset_names_settings_and_refuses_what_is_not_one() {
         let keys = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        let update = build_unset(&keys(&["capacity.max_instances", "launch.env.X", "title"])).unwrap();
+        let update =
+            build_unset(&keys(&["capacity.max_instances", "launch.env.X", "title"])).unwrap();
         assert_eq!(update.unset, ["capacity.max_instances", "launch.env.X"]);
         assert_eq!(update.title, Some(None));
         assert!(build_unset(&keys(&["capacity.nothing"])).is_err());

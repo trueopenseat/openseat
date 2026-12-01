@@ -110,10 +110,7 @@ impl SpaceCore {
             return false;
         }
         self.have() < u64::from(spec.settings.max_instances)
-            && self
-                .ctx
-                .host()
-                .has_room(spec.settings.memory.as_bytes())
+            && self.ctx.host().has_room(spec.settings.memory.as_bytes())
     }
 
     /// One pass of the scaler: start what is missing, drain what is idle
@@ -178,9 +175,7 @@ impl SpaceCore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openseat_types::settings::{
-        OperatorLimits, ServerDefaults, SpaceSettings, resolve,
-    };
+    use openseat_types::settings::{OperatorLimits, ServerDefaults, SpaceSettings, resolve};
 
     fn settings(min: u32, max: u32, slots: u32, spare: u32) -> EffectiveSettings {
         let mut space = SpaceSettings::default();
@@ -229,7 +224,11 @@ mod tests {
         assert!(!budget.try_reserve(2_001), "memory would be exceeded");
         assert!(budget.try_reserve(2_000));
         budget.reserve(500);
-        assert_eq!(budget.instances(), 3, "an existing instance is counted anyway");
+        assert_eq!(
+            budget.instances(),
+            3,
+            "an existing instance is counted anyway"
+        );
         budget.release(500);
         budget.release(1_000);
         budget.release(2_000);

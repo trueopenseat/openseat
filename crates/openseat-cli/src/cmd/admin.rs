@@ -1,0 +1,576 @@
+//! `admin users`, `admin groups`, `admin tokens`, `admin status`, and
+//! `tokens` for a user's own tokens.
+
+use super::{Ctx, parse_word};
+use crate::client::{Auth, Client, Payload};
+use crate::output::{self, Failure, Result, opt, table, word};
+use openseat_types::api::admin::{self, AdminStatus};
+use openseat_types::api::groups::{self, Group, GroupBody, group_path};
+use openseat_types::api::tokens::{
+    self, CreateToken, Token, TokenListQuery, TokenScope, token_path,
+};
+use openseat_types::api::users::{self, CreateUser, UpdateUser, User, UserListQuery, user_path};
+use openseat_types::api::{Method, Page, PageQuery, ServerRole, Timestamp};
+use openseat_types::error::ErrorCode;
+use openseat_types::id::TokenId;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+#[derive(clap::Args)]
+pub struct AdminArgs {
+    #[command(subcommand)]
+    command: AdminCommand,
+}
+
+#[derive(clap::Subcommand)]
+enum AdminCommand {
+    /// Accounts.
+    Users {
+        #[command(subcommand)]
+        command: UsersCommand,
+    },
+    /// Groups of users.
+    Groups {
+        #[command(subcommand)]
+        command: GroupsCommand,
+    },
+    /// Tokens of any user.
+    Tokens {
+        #[command(subcommand)]
+        command: TokensCommand,
+    },
+    /// The node, backend, protections, database, versions and host budget.
+    Status,
+}
+
+#[derive(clap::Subcommand)]
+enum UsersCommand {
+    /// List the accounts.
+    List {
+        /// Only users whose name contains this text.
+        #[arg(short, long)]
+        q: Option<String>,
+    },
+    /// Show one account.
+    Show { name: String },
+    /// Create an account. Its one-time password is printed once.
+    Create {
+        name: String,
+        /// viewer, publisher or admin.
+        #[arg(long, value_parser = parse_word::<ServerRole>)]
+        role: ServerRole,
+        #[arg(long)]
+        email: Option<String>,
+    },
+    /// Change an account.
+    Update {
+        name: String,
+        #[arg(long, value_parser = parse_word::<ServerRole>)]
+        role: Option<ServerRole>,
+        #[arg(long, conflicts_with = "no_email")]
+        email: Option<String>,
+        /// Remove the email address.
+        #[arg(long)]
+        no_email: bool,
+        /// Disable the account; this ends its sessions.
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+        #[arg(long)]
+        enable: bool,
+        /// Replace the password with a new one-time password, printed once.
+        #[arg(long)]
+        reset_password: bool,
+    },
+    /// Delete an account.
+    Delete {
+        name: String,
+        /// Do not ask to confirm.
+        #[arg(short, long)]
+        yes: bool,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum GroupsCommand {
+    /// List the groups.
+    List,
+    /// Show one group.
+    Show { name: String },
+    /// Create a group.
+    Create {
+        name: String,
+        /// A member, by user name; may be repeated.
+        #[arg(long = "member", value_name = "USER")]
+        members: Vec<String>,
+    },
+    /// Add users to a group.
+    Add {
+        name: String,
+        #[arg(required = true, value_name = "USER")]
+        users: Vec<String>,
+    },
+    /// Remove users from a group.
+    Remove {
+        name: String,
+        #[arg(required = true, value_name = "USER")]
+        users: Vec<String>,
+    },
+    /// Delete a group.
+    Delete {
+        name: String,
+        /// Do not ask to confirm.
+        #[arg(short, long)]
+        yes: bool,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum TokensCommand {
+    /// List tokens: your own, or with --user another user's.
+    List {
+        #[arg(long, value_name = "NAME")]
+        user: Option<String>,
+    },
+    /// Create a token. Its value is printed once.
+    Create {
+        /// What the token is for.
+        #[arg(long)]
+        label: String,
+        /// read, deploy, deploy:<space> or admin; may be repeated.
+        #[arg(long = "scope", required = true, value_name = "SCOPE")]
+        scopes: Vec<TokenScope>,
+        /// When it expires, like 2027-01-31T00:00:00Z; by default in 30 days.
+        #[arg(long, value_name = "TIME")]
+        expires: Option<Timestamp>,
+        /// Create it for another user.
+        #[arg(long, value_name = "NAME")]
+        user: Option<String>,
+    },
+    /// Revoke a token by its id.
+    Revoke { id: TokenId },
+}
+
+/// `openseat tokens`: the same without `--user`.
+#[derive(clap::Args)]
+pub struct OwnTokensArgs {
+    #[command(subcommand)]
+    command: OwnTokensCommand,
+}
+
+#[derive(clap::Subcommand)]
+enum OwnTokensCommand {
+    /// List your tokens.
+    List,
+    /// Create a token. Its value is printed once.
+    Create {
+        /// What the token is for.
+        #[arg(long)]
+        label: String,
+        /// read, deploy or deploy:<space>; may be repeated.
+        #[arg(long = "scope", required = true, value_name = "SCOPE")]
+        scopes: Vec<TokenScope>,
+        /// When it expires, like 2027-01-31T00:00:00Z; by default in 30 days.
+        #[arg(long, value_name = "TIME")]
+        expires: Option<Timestamp>,
+    },
+    /// Revoke a token by its id.
+    Revoke { id: TokenId },
+}
+
+/// Reads a resource, changes it and writes it back with the revision read.
+/// On a conflict, reads again and tries once more.
+fn update<T: DeserializeOwned, B: Serialize>(
+    client: &Client,
+    method: Method,
+    path: &str,
+    revision: impl Fn(&T) -> i64,
+    body: impl Fn(&T) -> Result<B>,
+) -> Result<T> {
+    let mut retried = false;
+    loop {
+        let current: T = client.get(path)?;
+        match client.call(method, path, &body(&current)?, Some(revision(&current))) {
+            Err(Failure::Api(e)) if e.code == ErrorCode::ConflictRevision && !retried => {
+                eprintln!("It was changed meanwhile; trying once more on its new revision.");
+                retried = true;
+            }
+            other => return other,
+        }
+    }
+}
+
+fn confirm_delete(what: &str, yes: bool) -> Result<()> {
+    if yes || output::confirm(&format!("Delete {what}? This cannot be undone.")) {
+        Ok(())
+    } else {
+        Err(Failure::usage("not confirmed; nothing was deleted"))
+    }
+}
+
+fn delete(ctx: &Ctx, client: &Client, path: &str, what: &str) -> Result<()> {
+    client.send(Method::Delete, path, Payload::Empty, None, Auth::Token)?;
+    ctx.out.emit(&serde_json::json!({ "deleted": what }), || {
+        println!("Deleted {what}.");
+    });
+    Ok(())
+}
+
+fn print_user(user: &User) {
+    println!("user:     {}", output::clean(&user.name));
+    println!("role:     {}", word(&user.role));
+    println!("email:    {}", output::clean(&opt(user.email.as_ref())));
+    println!("disabled: {}", user.disabled);
+    println!("groups:   {}", output::clean(&user.groups.join(", ")));
+    if user.must_change_password {
+        println!("The user must replace a one-time password at the next sign-in.");
+    }
+    if let Some(password) = &user.one_time_password {
+        // Shown here once by design: the administrator passes it on.
+        println!("one-time password: {}", output::clean(password));
+        println!("It is valid for 24 hours and is not shown again.");
+    }
+}
+
+fn users(ctx: &Ctx, command: UsersCommand) -> Result<()> {
+    let client = ctx.client()?;
+    let user: User = match command {
+        UsersCommand::List { q } => {
+            let page: Page<User> = client.list_all(|after| {
+                format!(
+                    "{}{}",
+                    users::LIST.path,
+                    UserListQuery {
+                        limit: Some(200),
+                        after,
+                        q: q.clone()
+                    }
+                    .to_query()
+                )
+            })?;
+            ctx.out.emit(&page, || {
+                let rows: Vec<_> = page
+                    .items
+                    .iter()
+                    .map(|u| {
+                        vec![
+                            u.name.clone(),
+                            word(&u.role),
+                            opt(u.email.as_ref()),
+                            if u.disabled { "disabled" } else { "" }.to_owned(),
+                            u.groups.join(","),
+                        ]
+                    })
+                    .collect();
+                table(&["NAME", "ROLE", "EMAIL", "", "GROUPS"], &rows);
+            });
+            return Ok(());
+        }
+        UsersCommand::Show { name } => client.get(&user_path(&name))?,
+        UsersCommand::Create { name, role, email } => client.call(
+            Method::Post,
+            users::CREATE.path,
+            &CreateUser { name, email, role },
+            None,
+        )?,
+        UsersCommand::Update {
+            name,
+            role,
+            email,
+            no_email,
+            disable,
+            enable,
+            reset_password,
+        } => {
+            let body = UpdateUser {
+                email: if no_email {
+                    Some(None)
+                } else {
+                    email.map(Some)
+                },
+                role,
+                disabled: if disable {
+                    Some(true)
+                } else if enable {
+                    Some(false)
+                } else {
+                    None
+                },
+                reset_password,
+            };
+            if body == UpdateUser::default() {
+                return Err(Failure::usage(
+                    "nothing to change; give --role, --email, --no-email, --disable, --enable or --reset-password",
+                ));
+            }
+            update(
+                &client,
+                Method::Patch,
+                &user_path(&name),
+                |u: &User| u.revision,
+                |_| Ok(body.clone()),
+            )?
+        }
+        UsersCommand::Delete { name, yes } => {
+            confirm_delete(&format!("the user `{name}`"), yes)?;
+            return delete(ctx, &client, &user_path(&name), &format!("user {name}"));
+        }
+    };
+    ctx.out.emit(&user, || print_user(&user));
+    Ok(())
+}
+
+fn groups(ctx: &Ctx, command: GroupsCommand) -> Result<()> {
+    let client = ctx.client()?;
+    let change_members = |name: &str, change: &dyn Fn(&mut Vec<String>)| {
+        update(
+            &client,
+            Method::Put,
+            &group_path(name),
+            |g: &Group| g.revision,
+            |g| {
+                let mut members = g.members.clone();
+                change(&mut members);
+                members.sort();
+                members.dedup();
+                Ok(GroupBody {
+                    name: g.name.clone(),
+                    members,
+                })
+            },
+        )
+    };
+    let group: Group = match command {
+        GroupsCommand::List => {
+            let page: Page<Group> = client.list_all(|after| {
+                format!(
+                    "{}{}",
+                    groups::LIST.path,
+                    PageQuery {
+                        limit: Some(200),
+                        after
+                    }
+                    .to_query()
+                )
+            })?;
+            ctx.out.emit(&page, || {
+                let rows: Vec<_> = page
+                    .items
+                    .iter()
+                    .map(|g| vec![g.name.clone(), g.members.join(",")])
+                    .collect();
+                table(&["NAME", "MEMBERS"], &rows);
+            });
+            return Ok(());
+        }
+        GroupsCommand::Show { name } => client.get(&group_path(&name))?,
+        GroupsCommand::Create { name, members } => client.call(
+            Method::Post,
+            groups::CREATE.path,
+            &GroupBody { name, members },
+            None,
+        )?,
+        GroupsCommand::Add { name, users } => {
+            change_members(&name, &|members| members.extend(users.iter().cloned()))?
+        }
+        GroupsCommand::Remove { name, users } => {
+            change_members(&name, &|members| members.retain(|m| !users.contains(m)))?
+        }
+        GroupsCommand::Delete { name, yes } => {
+            confirm_delete(&format!("the group `{name}`"), yes)?;
+            return delete(ctx, &client, &group_path(&name), &format!("group {name}"));
+        }
+    };
+    ctx.out.emit(&group, || {
+        println!("group:   {}", output::clean(&group.name));
+        println!("members: {}", output::clean(&group.members.join(", ")));
+    });
+    Ok(())
+}
+
+fn list_tokens(ctx: &Ctx, client: &Client, user: Option<String>) -> Result<()> {
+    let page: Page<Token> = client.list_all(|after| {
+        format!(
+            "{}{}",
+            tokens::LIST.path,
+            TokenListQuery {
+                limit: Some(200),
+                after,
+                user: user.clone()
+            }
+            .to_query()
+        )
+    })?;
+    ctx.out.emit(&page, || {
+        let rows: Vec<_> = page
+            .items
+            .iter()
+            .map(|t| {
+                vec![
+                    t.id.to_string(),
+                    t.user.clone(),
+                    t.label.clone(),
+                    t.scopes
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    t.expires_at.to_string(),
+                    opt(t.last_used_at.as_ref()),
+                ]
+            })
+            .collect();
+        table(
+            &["ID", "USER", "LABEL", "SCOPES", "EXPIRES", "LAST USED"],
+            &rows,
+        );
+    });
+    Ok(())
+}
+
+fn create_token(ctx: &Ctx, client: &Client, body: &CreateToken) -> Result<()> {
+    let token: Token = client.call(Method::Post, tokens::CREATE.path, body, None)?;
+    // The value is the result of this command: it is shown once, here.
+    ctx.out.emit(&token, || {
+        println!("id:      {}", token.id);
+        println!("user:    {}", output::clean(&token.user));
+        println!("expires: {}", token.expires_at);
+        match &token.value {
+            Some(value) => {
+                println!("token:   {}", output::clean(value));
+                println!("Keep it now; it is not shown again.");
+            }
+            None => println!("The server did not return the token's value."),
+        }
+    });
+    Ok(())
+}
+
+fn revoke_token(ctx: &Ctx, client: &Client, id: TokenId) -> Result<()> {
+    client.send(
+        Method::Delete,
+        &token_path(id),
+        Payload::Empty,
+        None,
+        Auth::Token,
+    )?;
+    ctx.out.emit(&serde_json::json!({ "revoked": id }), || {
+        println!("Revoked token {id}.");
+    });
+    Ok(())
+}
+
+pub fn own_tokens(ctx: &Ctx, args: OwnTokensArgs) -> Result<()> {
+    let client = ctx.client()?;
+    match args.command {
+        OwnTokensCommand::List => list_tokens(ctx, &client, None),
+        OwnTokensCommand::Create {
+            label,
+            scopes,
+            expires,
+        } => create_token(
+            ctx,
+            &client,
+            &CreateToken {
+                label,
+                scopes,
+                expires_at: expires,
+                user: None,
+            },
+        ),
+        OwnTokensCommand::Revoke { id } => revoke_token(ctx, &client, id),
+    }
+}
+
+fn status(ctx: &Ctx) -> Result<()> {
+    let status: AdminStatus = ctx.client()?.get(admin::STATUS.path)?;
+    ctx.out.emit(&status, || {
+        let s = &status;
+        println!(
+            "node:     {} on {} ({})",
+            output::clean(&s.node.id),
+            output::clean(&s.node.host),
+            output::clean(&s.node.platform)
+        );
+        println!(
+            "backend:  {} ({}), {}",
+            output::clean(&s.backend.name),
+            word(&s.backend.kind),
+            if s.backend.ready {
+                "ready"
+            } else {
+                "NOT ready: a required protection is missing"
+            }
+        );
+        for p in &s.backend.protections {
+            println!(
+                "  {:<22} {}{}",
+                word(&p.name),
+                if p.present { "present" } else { "missing" },
+                if p.required { ", required" } else { "" }
+            );
+        }
+        println!(
+            "database: {}, {}, schema {}",
+            output::clean(&s.database.kind),
+            if s.database.available {
+                "available"
+            } else {
+                "NOT available"
+            },
+            s.database.schema_version
+        );
+        println!(
+            "versions: hub {}, api {}, project schema {:?}, plan {}, uv {}, renv {}",
+            output::clean(&s.versions.hub),
+            output::clean(&s.versions.api.join(",")),
+            s.versions.project_schema,
+            s.versions.plan,
+            output::clean(&opt(s.versions.uv.as_ref())),
+            output::clean(&opt(s.versions.renv.as_ref())),
+        );
+        println!(
+            "budget:   {} of {} instances, {} of {} memory",
+            s.host_budget.instances,
+            s.host_budget.max_instances,
+            s.host_budget.memory,
+            s.host_budget
+                .max_memory
+                .map_or_else(|| "unchecked".to_owned(), |m| m.to_string()),
+        );
+        println!("content:  {}", word(&s.content_mode));
+        for warning in &s.warnings {
+            println!("warning:  {}", output::clean(warning));
+        }
+    });
+    Ok(())
+}
+
+pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
+    match args.command {
+        AdminCommand::Users { command } => users(ctx, command),
+        AdminCommand::Groups { command } => groups(ctx, command),
+        AdminCommand::Status => status(ctx),
+        AdminCommand::Tokens { command } => {
+            let client = ctx.client()?;
+            match command {
+                TokensCommand::List { user } => list_tokens(ctx, &client, user),
+                TokensCommand::Create {
+                    label,
+                    scopes,
+                    expires,
+                    user,
+                } => create_token(
+                    ctx,
+                    &client,
+                    &CreateToken {
+                        label,
+                        scopes,
+                        expires_at: expires,
+                        user,
+                    },
+                ),
+                TokensCommand::Revoke { id } => revoke_token(ctx, &client, id),
+            }
+        }
+    }
+}

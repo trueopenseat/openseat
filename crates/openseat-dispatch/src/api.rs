@@ -750,7 +750,8 @@ impl Dispatcher {
     /// settle.
     pub fn is_quiet(&self) -> bool {
         self.ctx.in_flight.load(Ordering::SeqCst) == 0
-            && self.registry().values().all(|shared| shared.is_settled())
+            && (self.ctx.stopped.load(Ordering::SeqCst)
+                || self.registry().values().all(|shared| shared.is_settled()))
     }
 
     /// Checks the slot accounting of a space against its sessions and

@@ -143,7 +143,10 @@ impl Dispatcher {
 
         let mut by_space: HashMap<SpaceId, Vec<Kept>> = HashMap::new();
         for found in kept {
-            by_space.entry(found.metadata.space_id).or_default().push(found);
+            by_space
+                .entry(found.metadata.space_id)
+                .or_default()
+                .push(found);
         }
         for (space, spec) in &wanted {
             let shared = self.find_or_create(*space);

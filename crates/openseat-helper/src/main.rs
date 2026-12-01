@@ -83,11 +83,9 @@ fn listener(options: &Options, hub: openseat_helper::files::Owner) -> Result<Uni
         let mut passed = listenfd::ListenFd::from_env();
         return match passed.take_unix_listener(0) {
             Ok(Some(listener)) => Ok(listener),
-            Ok(None) => Err(
-                "no socket was passed by systemd. Start the helper through \
+            Ok(None) => Err("no socket was passed by systemd. Start the helper through \
                  `openseat-helper.socket`, or give `--socket PATH` for an experiment"
-                    .to_owned(),
-            ),
+                .to_owned()),
             Err(e) => Err(format!("the socket passed by systemd cannot be used: {e}")),
         };
     };
@@ -95,10 +93,7 @@ fn listener(options: &Options, hub: openseat_helper::files::Owner) -> Result<Uni
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         use std::os::unix::fs::FileTypeExt;
         if !meta.file_type().is_socket() {
-            return Err(format!(
-                "`{}` exists and is not a socket",
-                path.display()
-            ));
+            return Err(format!("`{}` exists and is not a socket", path.display()));
         }
         std::fs::remove_file(path).map_err(|e| format!("cannot remove the old socket: {e}"))?;
     }
@@ -120,12 +115,11 @@ fn serve(options: &Options, log: &Log) -> Result<(), String> {
         .map_err(|e| format!("cannot read `{}`: {e}", options.config.display()))?;
     let config = HubConfig::parse(&text)
         .map_err(|e| format!("`{}`: {}", options.config.display(), e.message))?;
-    let accounts =
-        Accounts::read().map_err(|e| format!("cannot read the host's accounts: {e}"))?;
+    let accounts = Accounts::read().map_err(|e| format!("cannot read the host's accounts: {e}"))?;
     let addresses =
         host::addresses().map_err(|e| format!("cannot read the host's addresses: {e}"))?;
-    let launcher = std::env::current_exe()
-        .map_err(|e| format!("cannot find the helper's own path: {e}"))?;
+    let launcher =
+        std::env::current_exe().map_err(|e| format!("cannot find the helper's own path: {e}"))?;
     let policy = Policy::from_config(
         &config,
         &options.run_dir,

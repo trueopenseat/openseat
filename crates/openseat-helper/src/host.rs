@@ -71,12 +71,11 @@ pub fn parse_fib_trie(text: &str) -> Vec<Ipv4Addr> {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("|-- ") {
             last = rest.trim().parse().ok();
-        } else if line.starts_with("/32 host LOCAL") {
-            if let Some(address) = last {
-                if !found.contains(&address) {
-                    found.push(address);
-                }
-            }
+        } else if line.starts_with("/32 host LOCAL")
+            && let Some(address) = last
+            && !found.contains(&address)
+        {
+            found.push(address);
         }
     }
     found

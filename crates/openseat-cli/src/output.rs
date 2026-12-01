@@ -46,14 +46,6 @@ impl Failure {
         Failure::Unreachable(message.into())
     }
 
-    /// The code, when the failure has one.
-    pub fn code(&self) -> Option<ErrorCode> {
-        match self {
-            Failure::Api(body) => Some(body.code),
-            _ => None,
-        }
-    }
-
     pub fn exit_code(&self) -> u8 {
         match self {
             Failure::Api(body) if body.code.as_str().starts_with("auth.") => EXIT_NOT_ALLOWED,
@@ -203,7 +195,7 @@ pub fn print_json<T: Serialize>(value: &T) {
 
 /// An error as a person reads it: the code first, then who has to act.
 pub fn render_error(body: &ErrorBody) -> String {
-    let mut out = format!("error: {}: {}\n", body.code, body.message);
+    let mut out = format!("error: {}: {}\n", body.code, clean(&body.message));
     if let Some(phase) = body.phase {
         out.push_str(&format!("  phase: {phase}\n"));
     }

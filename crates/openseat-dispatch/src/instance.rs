@@ -190,7 +190,8 @@ impl SpaceCore {
                     }
                 }
                 InstanceState::Ready => {
-                    let age = u64::try_from(wall.saturating_sub(instance.started_wall)).unwrap_or(0);
+                    let age =
+                        u64::try_from(wall.saturating_sub(instance.started_wall)).unwrap_or(0);
                     let too_old = settings
                         .and_then(|s| s.max_lifetime)
                         .is_some_and(|max| age >= max.as_millis());
@@ -213,9 +214,7 @@ impl SpaceCore {
                         Todo::Nothing
                     }
                 }
-                InstanceState::Stopping | InstanceState::Crashed
-                    if instance.launched && due =>
-                {
+                InstanceState::Stopping | InstanceState::Crashed if instance.launched && due => {
                     Todo::SendStop
                 }
                 _ => Todo::Nothing,
@@ -295,7 +294,12 @@ impl SpaceCore {
                 Some(error.code),
                 json!({ "instance": id.as_str(), "message": error.message }),
             );
-            self.crash(id, Some(ErrorCode::InstanceExitedAtStart), "start_failed", now);
+            self.crash(
+                id,
+                Some(ErrorCode::InstanceExitedAtStart),
+                "start_failed",
+                now,
+            );
         }
     }
 
@@ -454,8 +458,7 @@ impl SpaceCore {
         if let (Some(metrics), Some(name)) = (&self.ctx.metrics, &self.name) {
             metrics.instance_crash(name, reason.map_or(cause, ErrorCode::as_str));
         }
-        let gated = role == Role::Candidate
-            && self.rollout.as_ref().is_some_and(|r| !r.committed);
+        let gated = role == Role::Candidate && self.rollout.as_ref().is_some_and(|r| !r.committed);
         match role {
             Role::Candidate => self.candidate_failed(id, reason, cause, now),
             Role::Probe => {

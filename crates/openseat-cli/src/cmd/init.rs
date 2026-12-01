@@ -4,11 +4,11 @@
 use super::Ctx;
 use crate::bundle::{self, Kind, Tree};
 use crate::output::{self, Failure, Result};
+use openseat_types::api::Method;
 use openseat_types::api::content_types::{
     self, DetectFile, DetectMatch, DetectRequest, DetectResponse, MAX_DETECT_CONTENT_BYTES,
     MAX_DETECT_FILES,
 };
-use openseat_types::api::Method;
 use openseat_types::id::SpaceName;
 use openseat_types::project::{self, AccessTable, ProjectFile, RuntimeTable, SpaceTable};
 use std::collections::BTreeMap;
@@ -189,7 +189,8 @@ pub fn read_foreign(dir: &Path) -> Foreign {
         let small = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 16 << 20);
         small.then(|| std::fs::read_to_string(path).ok()).flatten()
     };
-    let json = |name: &str| read(name).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let json =
+        |name: &str| read(name).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
     let text_at = |value: &serde_json::Value, pointer: &str| {
         value
             .pointer(pointer)
@@ -212,14 +213,16 @@ pub fn read_foreign(dir: &Path) -> Foreign {
             ));
         }
     }
-    if let Some(lock) = json("renv.lock") {
-        if let Some(r) = text_at(&lock, "/R/Version").and_then(|v| minor_version(&v)) {
-            foreign.notes.push(format!("renv.lock: R {r}"));
-            foreign.r = Some(r);
-        }
+    if let Some(lock) = json("renv.lock")
+        && let Some(r) = text_at(&lock, "/R/Version").and_then(|v| minor_version(&v))
+    {
+        foreign.notes.push(format!("renv.lock: R {r}"));
+        foreign.r = Some(r);
     }
     if let Some(version) = read(".python-version").and_then(|v| minor_version(&v)) {
-        foreign.notes.push(format!(".python-version: Python {version}"));
+        foreign
+            .notes
+            .push(format!(".python-version: Python {version}"));
         foreign.python = Some(version);
     }
     if let Some(requirements) = read("requirements.txt") {
@@ -339,7 +342,8 @@ fn uv_installed() -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Asks the server which types fit. `Ok(None)` when no server can be asked.
+/// Asks the server which types fit. The inner error says why no server
+/// could be asked.
 fn detect(ctx: &Ctx, tree: &Tree) -> Result<std::result::Result<DetectResponse, Failure>> {
     let client = match ctx.client() {
         Ok(client) => client,
@@ -377,10 +381,10 @@ fn choose(matches: &[DetectMatch], foreign: &Foreign, json: bool) -> Result<Opti
     if equal.len() == 1 {
         return Ok(Some(best.content_type.clone()));
     }
-    if let Some(hint) = &foreign.content_type {
-        if equal.iter().any(|m| &m.content_type == hint) {
-            return Ok(Some(hint.clone()));
-        }
+    if let Some(hint) = &foreign.content_type
+        && equal.iter().any(|m| &m.content_type == hint)
+    {
+        return Ok(Some(hint.clone()));
     }
     let names: Vec<&str> = equal.iter().map(|m| m.content_type.as_str()).collect();
     let tie = || {
@@ -619,7 +623,10 @@ mod tests {
             fs::create_dir(&path).unwrap();
             name_from_dir(&path).map(|n| n.to_string())
         };
-        assert_eq!(make("Sales Dashboard_v2").as_deref(), Some("sales-dashboard-v2"));
+        assert_eq!(
+            make("Sales Dashboard_v2").as_deref(),
+            Some("sales-dashboard-v2")
+        );
         assert_eq!(make("2024-report").as_deref(), Some("report"));
         assert_eq!(make("api"), None);
         assert_eq!(make("___"), None);

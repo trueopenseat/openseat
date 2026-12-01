@@ -18,9 +18,7 @@ use openseat_types::event::{Event, EventSink};
 use openseat_types::id::{InstanceId, SpaceId, VersionId};
 use openseat_types::plan::{Readiness, SlotUnit};
 use openseat_types::ports::{SignPurpose, Signer};
-use openseat_types::settings::{
-    OperatorLimits, ServerDefaults, SpaceSettings, resolve,
-};
+use openseat_types::settings::{OperatorLimits, ServerDefaults, SpaceSettings, resolve};
 use openseat_types::spec::InstanceSpec;
 use openseat_types::units;
 use std::collections::BTreeMap;
@@ -74,7 +72,12 @@ impl Backend for Scripted {
     async fn connect(&self, instance: &InstanceRef) -> Result<UnixStream> {
         Backend::connect(&self.fake, instance).await
     }
-    async fn logs(&self, instance: &InstanceRef, from_offset: u64, follow: bool) -> Result<LogStream> {
+    async fn logs(
+        &self,
+        instance: &InstanceRef,
+        from_offset: u64,
+        follow: bool,
+    ) -> Result<LogStream> {
         Backend::logs(&self.fake, instance, from_offset, follow).await
     }
     async fn prepare_space(&self, space: SpaceId) -> Result<PathBuf> {
@@ -247,7 +250,10 @@ impl Hub {
     }
 
     pub fn instances(&self, space: SpaceId) -> Vec<InstanceStatus> {
-        self.d.status(space).map(|s| s.instances).unwrap_or_default()
+        self.d
+            .status(space)
+            .map(|s| s.instances)
+            .unwrap_or_default()
     }
 
     /// Instances that have not ended.
@@ -366,7 +372,9 @@ impl App {
                 timeout: None,
             },
             settings,
-            template: Arc::new(|_: &InstanceId| Ok(test_spec(vec!["app".to_owned()], BTreeMap::new()))),
+            template: Arc::new(|_: &InstanceId| {
+                Ok(test_spec(vec!["app".to_owned()], BTreeMap::new()))
+            }),
         }
     }
 }

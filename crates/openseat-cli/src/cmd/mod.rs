@@ -56,9 +56,9 @@ pub fn read_project(dir: &Path) -> Result<ProjectFile> {
 /// file in the current directory.
 pub fn space_name(named: Option<&str>) -> Result<SpaceName> {
     match named {
-        Some(name) => name.parse().map_err(|e: openseat_types::id::InvalidId| {
-            Failure::usage(e.0)
-        }),
+        Some(name) => name
+            .parse()
+            .map_err(|e: openseat_types::id::InvalidId| Failure::usage(e.0)),
         None => match read_project(Path::new(".")) {
             Ok(file) => Ok(file.space.name),
             Err(Failure::Usage(_)) => Err(Failure::usage(
@@ -79,7 +79,9 @@ pub fn wait_change(client: &Client, out: &Output, mut change: Change) -> Result<
                 ChangeState::Queued => {
                     "Waiting for a deployment or change of the same space to end...".to_owned()
                 }
-                _ => "Starting an instance with the change; the old ones keep serving...".to_owned(),
+                _ => {
+                    "Starting an instance with the change; the old ones keep serving...".to_owned()
+                }
             });
             shown = Some(change.state);
         }

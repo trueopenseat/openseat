@@ -21,7 +21,9 @@
 //!     a link, and the unit's first program is this helper's `launch`
 //!     command, which reads it and then runs the application (E1).
 //! *   Socket: the instance's runtime directory is the only writable path
-//!     outside its data and temporary directories (E3).
+//!     outside its data and temporary directories; a default access list
+//!     there plus `UMask=0007` lets the Hub open the socket (E3). Measured
+//!     on this machine: with umask 022 the list alone does not.
 //! *   Network: a private network namespace for `network = deny`; else
 //!     address rules that deny loopback, link-local and the host's own
 //!     addresses, and a rule that denies binding any port (E4). With
@@ -256,7 +258,10 @@ fn sandbox(user: Owner, read_only: Vec<Bind>, writable: Vec<Bind>) -> Vec<Proper
         prop("CapabilityBoundingSet", U64(0)),
         prop("AmbientCapabilities", U64(0)),
         prop("RestrictSUIDSGID", Bool(true)),
-        prop("UMask", U32(0o022)),
+        // Not 022: the Hub must be able to open the instance's socket, and
+        // `bind` applies the umask (see `files::share_socket_dir`). The
+        // group is the space's own, so this opens nothing to anyone else.
+        prop("UMask", U32(0o007)),
         // Filesystem: an empty root, then only what is listed.
         prop(
             "TemporaryFileSystem",
@@ -290,7 +295,10 @@ fn sandbox(user: Owner, read_only: Vec<Bind>, writable: Vec<Bind>) -> Vec<Proper
                 names: vec!["@system-service".to_owned()],
             },
         ),
-        prop("SystemCallArchitectures", Value::List(vec!["native".into()])),
+        prop(
+            "SystemCallArchitectures",
+            Value::List(vec!["native".into()]),
+        ),
         // EPERM, so that a refused call is an error and not a kill.
         prop("SystemCallErrorNumber", Value::I32(1)),
         // No port can be bound: every listener is a Unix socket.
@@ -386,7 +394,10 @@ pub fn instance(host: &Host, p: &InstanceParams<'_>) -> Unit {
         prop("WorkingDirectory", s(path_text(p.workdir))),
         // The environment, secrets included, arrives on standard input and
         // is in no property.
-        prop("StandardInputFileDescriptor", Value::Fd(Handle::Environment)),
+        prop(
+            "StandardInputFileDescriptor",
+            Value::Fd(Handle::Environment),
+        ),
     ];
     properties.extend(sandbox(p.user, read_only_binds(&extra), writable));
     properties.extend(limits(
@@ -477,7 +488,10 @@ fn build_commands(p: &BuildParams<'_>) -> Result<Vec<Exec>, String> {
     let words = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
     match p.procedure {
         Procedure::PythonUvLock | Procedure::PythonPylock => {
-            let venv = exec(p.uv, words(&["venv", "--python", &interpreter, &environment]));
+            let venv = exec(
+                p.uv,
+                words(&["venv", "--python", &interpreter, &environment]),
+            );
             let sync = if p.procedure == Procedure::PythonPylock {
                 words(&[
                     "pip",
@@ -770,9 +784,9 @@ pub fn render<'a>(
             Value::BindRules(rules) => V::from(rules.clone()),
             Value::Fd(handle) => {
                 let fd = match handle {
-                    Handle::Environment => handles.environment.ok_or_else(|| {
-                        format!("`{}` needs the environment file", property.name)
-                    })?,
+                    Handle::Environment => handles
+                        .environment
+                        .ok_or_else(|| format!("`{}` needs the environment file", property.name))?,
                     Handle::Log => handles.log,
                     Handle::Null => handles.null,
                 };
@@ -1087,7 +1101,10 @@ mod tests {
             unit.name,
             "openseat-b-018f2b7e-0000-7000-8000-000000000001.service"
         );
-        assert_eq!(binds(&unit, "BindPaths"), ["/data/builds/b", "/data/envs/k"]);
+        assert_eq!(
+            binds(&unit, "BindPaths"),
+            ["/data/builds/b", "/data/envs/k"]
+        );
         assert_eq!(unit.get("Type"), Some(&Value::Str("oneshot".into())));
         assert_eq!(unit.get("User"), Some(&Value::Str("61300".into())));
         assert_eq!(unit.get("NoNewPrivileges"), Some(&Value::Bool(true)));
@@ -1222,7 +1239,11 @@ mod tests {
             ("StandardOutputFileDescriptor", "h"),
             ("StandardErrorFileDescriptor", "h"),
         ] {
-            assert_eq!(seen.get(name).map(String::as_str), Some(signature), "{name}");
+            assert_eq!(
+                seen.get(name).map(String::as_str),
+                Some(signature),
+                "{name}"
+            );
         }
     }
 

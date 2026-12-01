@@ -34,7 +34,9 @@ impl Browser {
     }
 
     fn page(&self) -> Request {
-        Request::page().user(self.user).content_session(self.content)
+        Request::page()
+            .user(self.user)
+            .content_session(self.content)
     }
 
     fn with_cookie(&self, routing: &str) -> Request {
@@ -158,7 +160,10 @@ async fn a_start_the_backend_refuses_counts_as_a_crash_at_start() {
     // The backend's own reason is in the event log.
     let failed = h.events.of("instance.start_failed");
     assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].reason, Some(ErrorCode::IsolationProtectionMissing));
+    assert_eq!(
+        failed[0].reason,
+        Some(ErrorCode::IsolationProtectionMissing)
+    );
     assert!(h.live(app.space).is_empty());
 }
 
@@ -207,8 +212,14 @@ async fn a_ready_instance_drains_when_it_is_idle_and_no_longer_needed() {
     h.run(mins(5) - secs(1)).await;
     assert_eq!(h.state_of(app.space, &instance), Some(InstanceState::Ready));
     h.run(secs(1)).await;
-    assert_eq!(h.state_of(app.space, &instance), Some(InstanceState::Exited));
-    assert_eq!(h.events.last_cause("instance.draining").as_deref(), Some("idle"));
+    assert_eq!(
+        h.state_of(app.space, &instance),
+        Some(InstanceState::Exited)
+    );
+    assert_eq!(
+        h.events.last_cause("instance.draining").as_deref(),
+        Some("idle")
+    );
     assert_eq!(h.d.status(app.space).unwrap().state, SpaceState::Idle);
 }
 
@@ -222,7 +233,9 @@ async fn a_ready_instance_drains_at_its_maximum_lifetime_and_is_replaced() {
     let first = deployed(&h, &app, "h1").await;
     let browser = Browser::new();
     let (_, routing) = open_session(&h, &app, &browser).await;
-    let socket = h.lease(app.space, browser.with_cookie(&routing).websocket()).await;
+    let socket = h
+        .lease(app.space, browser.with_cookie(&routing).websocket())
+        .await;
 
     h.run(mins(60) - secs(1)).await;
     assert_eq!(h.state_of(app.space, &first), Some(InstanceState::Ready));
@@ -250,7 +263,10 @@ async fn a_ready_instance_whose_process_exits_has_crashed_and_is_replaced() {
     assert!(h.fake.kill(&InstanceRef::new(first.clone()), 1));
     h.run(secs(1)).await;
     assert_eq!(h.state_of(app.space, &first), Some(InstanceState::Crashed));
-    assert_eq!(h.events.last_cause("instance.crashed").as_deref(), Some("exited"));
+    assert_eq!(
+        h.events.last_cause("instance.crashed").as_deref(),
+        Some("exited")
+    );
     // A crashed instance is not restarted in place: another one starts.
     let ready = h.in_state(app.space, InstanceState::Ready);
     assert_eq!(ready.len(), 1);
@@ -308,7 +324,10 @@ async fn a_draining_instance_stops_when_its_last_slot_is_free() {
     assert!(h.d.end_session(app.space, &routing));
     h.settle().await;
     assert_eq!(h.state_of(app.space, &old), Some(InstanceState::Exited));
-    assert_eq!(h.events.last_cause("instance.stopping").as_deref(), Some("drained"));
+    assert_eq!(
+        h.events.last_cause("instance.stopping").as_deref(),
+        Some("drained")
+    );
 }
 
 #[tokio::test]
@@ -321,7 +340,9 @@ async fn a_draining_instance_stops_when_the_drain_timeout_passes() {
     let browser = Browser::new();
     let (_, routing) = open_session(&h, &app, &browser).await;
     // An open WebSocket keeps the session, and so the slot, for good.
-    let socket = h.lease(app.space, browser.with_cookie(&routing).websocket()).await;
+    let socket = h
+        .lease(app.space, browser.with_cookie(&routing).websocket())
+        .await;
     h.d.set_spec(app.space, app.spec("h2"), Gate::ReadyFirst);
     h.settle().await;
 
@@ -350,7 +371,10 @@ async fn a_stopping_instance_is_stopped_with_the_stop_grace_and_has_then_exited(
     h.d.stop_instance(app.space, &instance).unwrap();
     h.settle().await;
     assert_eq!(h.stops(), vec![(instance.clone(), secs(7))]);
-    assert_eq!(h.state_of(app.space, &instance), Some(InstanceState::Exited));
+    assert_eq!(
+        h.state_of(app.space, &instance),
+        Some(InstanceState::Exited)
+    );
     assert_eq!(h.events.count("instance.stopping"), 1);
     assert_eq!(
         h.events.last_reason("instance.exited"),
@@ -372,11 +396,17 @@ async fn a_stop_that_fails_is_tried_again() {
     h.backend.stop_fails.store(true, Ordering::SeqCst);
     h.d.stop_instance(app.space, &instance).unwrap();
     h.run(secs(3)).await;
-    assert_eq!(h.state_of(app.space, &instance), Some(InstanceState::Stopping));
+    assert_eq!(
+        h.state_of(app.space, &instance),
+        Some(InstanceState::Stopping)
+    );
     assert_eq!(h.fake.instance_count(), 1);
     h.backend.stop_fails.store(false, Ordering::SeqCst);
     h.run(secs(5)).await;
-    assert_eq!(h.state_of(app.space, &instance), Some(InstanceState::Exited));
+    assert_eq!(
+        h.state_of(app.space, &instance),
+        Some(InstanceState::Exited)
+    );
     assert_eq!(h.fake.instance_count(), 0);
 }
 
@@ -423,7 +453,9 @@ async fn a_provisional_session_becomes_active_when_it_opens_a_websocket() {
     let first = h.lease(app.space, browser.page()).await;
     let routing = first.routing_value().unwrap().to_owned();
     drop(first);
-    let socket = h.lease(app.space, browser.with_cookie(&routing).websocket()).await;
+    let socket = h
+        .lease(app.space, browser.with_cookie(&routing).websocket())
+        .await;
     // Far beyond both the confirm and the idle timeout: the open
     // WebSocket keeps the session.
     h.run(mins(40)).await;
@@ -451,7 +483,9 @@ async fn a_provisional_session_that_is_not_confirmed_in_time_closes() {
     let status = h.d.status(app.space).unwrap();
     assert_eq!((status.sessions, status.slots_in_use), (0, 0));
     // The cookie of a closed session is ignored: a new session begins.
-    let again = h.lease(app.space, Request::held().routing(routing.clone())).await;
+    let again = h
+        .lease(app.space, Request::held().routing(routing.clone()))
+        .await;
     assert!(again.routing_value().is_some_and(|new| new != routing));
     h.check(app.space);
 }
@@ -468,7 +502,9 @@ async fn an_active_session_without_activity_closes_after_the_idle_timeout() {
     let (_, routing) = open_session(&h, &app, &browser).await;
 
     // A WebSocket with traffic keeps the session beyond the timeout.
-    let socket = h.lease(app.space, browser.with_cookie(&routing).websocket()).await;
+    let socket = h
+        .lease(app.space, browser.with_cookie(&routing).websocket())
+        .await;
     h.run(mins(14)).await;
     h.d.activity(&socket);
     h.run(mins(14)).await;
@@ -492,7 +528,10 @@ async fn a_session_closes_when_its_instance_stops_serving() {
     h.d.stop_instance(app.space, &instance).unwrap();
     h.settle().await;
     assert_eq!(h.d.status(app.space).unwrap().sessions, 0);
-    assert!(!h.d.end_session(app.space, &routing), "it has closed already");
+    assert!(
+        !h.d.end_session(app.space, &routing),
+        "it has closed already"
+    );
     let lease = h.lease(app.space, browser.with_cookie(&routing)).await;
     assert_ne!(lease.instance_id(), &instance);
     assert!(lease.routing_value().is_some());
@@ -587,7 +626,10 @@ async fn journey_3_one_instance_per_session_with_two_kept_spare() {
         let browser = Browser::new();
         // No session waits for a start: a spare instance is ready.
         let (instance, routing) = open_session(&h, &app, &browser).await;
-        assert!(used.insert(instance), "session {n} has an instance of its own");
+        assert!(
+            used.insert(instance),
+            "session {n} has an instance of its own"
+        );
         cookies.push(routing);
         h.settle().await;
         let expected = (n + 2).min(20);
@@ -670,7 +712,11 @@ async fn journey_5_a_restarted_hub_adopts_instances_and_keeps_sessions_in_place(
         .insert_existing(&outdated, Some(metadata(&outdated, app.space, "h0")));
 
     // A new Hub process over the same backend.
-    let h2 = Hub::over(h.backend.clone(), h.clock.clone(), DispatchOptions::default());
+    let h2 = Hub::over(
+        h.backend.clone(),
+        h.clock.clone(),
+        DispatchOptions::default(),
+    );
     let report = h2.d.adopt(vec![(app.space, app.spec("h1"))]).await.unwrap();
     h2.settle().await;
     assert_eq!(report.spaces, 1);
@@ -740,7 +786,11 @@ async fn an_adopted_instance_may_briefly_hold_more_sessions_than_it_has_slots() 
     h.d.shutdown();
     h.clock.advance(secs(1));
 
-    let h2 = Hub::over(h.backend.clone(), h.clock.clone(), DispatchOptions::default());
+    let h2 = Hub::over(
+        h.backend.clone(),
+        h.clock.clone(),
+        DispatchOptions::default(),
+    );
     h2.d.adopt(vec![(app.space, app.spec("h1"))]).await.unwrap();
     h2.settle().await;
     // Until Anna returns, the instance looks empty and takes Ben.
@@ -769,13 +819,20 @@ async fn an_adopted_instance_that_fails_its_check_is_checked_again() {
     h.d.shutdown();
     drop(change);
 
-    let h2 = Hub::over(h.backend.clone(), h.clock.clone(), DispatchOptions::default());
+    let h2 = Hub::over(
+        h.backend.clone(),
+        h.clock.clone(),
+        DispatchOptions::default(),
+    );
     // The first Hub made one probe; adoption makes the second, which
     // still fails.
     let report = h2.d.adopt(vec![(app.space, app.spec("h1"))]).await.unwrap();
     assert_eq!((report.ready.len(), report.starting.len()), (0, 1));
     h2.settle().await;
-    assert_eq!(h2.in_state(app.space, InstanceState::Ready), report.starting);
+    assert_eq!(
+        h2.in_state(app.space, InstanceState::Ready),
+        report.starting
+    );
     assert_eq!(h2.starts(), 1);
 }
 
@@ -856,7 +913,10 @@ async fn journey_7_an_api_client_gets_503_when_the_wait_timeout_passes() {
     h.run(secs(29)).await;
     assert!(!held.is_finished(), "a timeout does not fire early");
     h.run(secs(1)).await;
-    assert!(held.is_finished(), "a timeout fires within a second of its value");
+    assert!(
+        held.is_finished(),
+        "a timeout fires within a second of its value"
+    );
     let Acquired::AtCapacity(refusal) = held.await.unwrap() else {
         panic!("expected a refusal");
     };
@@ -879,13 +939,15 @@ async fn journey_8_a_change_that_breaks_the_application_is_not_rolled_out() {
 
     // The new secret makes the application hang at start.
     h.fake.push_behaviour(Behaviour::NeverReady);
-    let change = h.d.set_spec(app.space, app.spec("secret-2"), Gate::ReadyFirst);
+    let change =
+        h.d.set_spec(app.space, app.spec("secret-2"), Gate::ReadyFirst);
     h.settle().await;
     assert!(h.d.status(app.space).unwrap().changing);
     let candidate = h.in_state(app.space, InstanceState::Starting)[0].clone();
     let candidate_ref = InstanceRef::new(candidate.clone());
     h.fake.log(&candidate_ref, "connecting to the database");
-    h.fake.log(&candidate_ref, "error: password authentication failed");
+    h.fake
+        .log(&candidate_ref, "error: password authentication failed");
 
     // While it is tried, the existing instance serves with the old value.
     h.run(secs(15)).await;
@@ -910,11 +972,23 @@ async fn journey_8_a_change_that_breaks_the_application_is_not_rolled_out() {
     );
     let error = failure.into_error();
     assert_eq!(error.code, ErrorCode::SettingsNewSpecNotReady);
-    assert_eq!(error.detail.unwrap()["reason"], "instance.readiness_timeout");
+    assert_eq!(
+        error.detail.unwrap()["reason"],
+        "instance.readiness_timeout"
+    );
 
     assert_eq!(h.state_of(app.space, &old), Some(InstanceState::Ready));
-    assert_eq!(h.d.status(app.space).unwrap().spec_hash.as_deref(), Some("secret-1"));
-    assert_eq!(h.stops().iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), vec![candidate]);
+    assert_eq!(
+        h.d.status(app.space).unwrap().spec_hash.as_deref(),
+        Some("secret-1")
+    );
+    assert_eq!(
+        h.stops()
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>(),
+        vec![candidate]
+    );
     h.check(app.space);
 }
 
@@ -936,20 +1010,34 @@ async fn a_burst_starts_no_more_instances_than_it_needs() {
     for _ in 0..10 {
         let d = h.d.clone();
         let space = app.space;
-        held.push(tokio::spawn(async move { d.acquire(space, Request::held()).await }));
+        held.push(tokio::spawn(async move {
+            d.acquire(space, Request::held()).await
+        }));
     }
     h.settle().await;
     assert_eq!(h.d.status(app.space).unwrap().waiting, 10);
-    assert_eq!(h.starts(), 2, "ten requests need two instances of five slots");
+    assert_eq!(
+        h.starts(),
+        2,
+        "ten requests need two instances of five slots"
+    );
     // Starting instances count as "have": later passes start no more.
     h.run(secs(2)).await;
     assert_eq!(h.starts(), 2);
     let mut leases = Vec::new();
     for task in held {
-        leases.push(task.await.unwrap().lease().expect("every request gets a slot"));
+        leases.push(
+            task.await
+                .unwrap()
+                .lease()
+                .expect("every request gets a slot"),
+        );
     }
     let status = h.d.status(app.space).unwrap();
-    assert_eq!((status.slots_in_use, status.slots_total, status.waiting), (10, 10, 0));
+    assert_eq!(
+        (status.slots_in_use, status.slots_total, status.waiting),
+        (10, 10, 0)
+    );
     h.check(app.space);
     drop(leases);
     h.settle().await;
@@ -1022,10 +1110,19 @@ async fn a_request_goes_to_the_instance_with_the_most_free_slots() {
     let b = h.lease(app.space, Request::held()).await;
     let c = h.lease(app.space, Request::held()).await;
     assert_ne!(a.instance_id(), b.instance_id());
-    assert_eq!(a.routing_value(), None, "request units have no routing value");
-    drop(a);
+    assert_eq!(
+        a.routing_value(),
+        None,
+        "request units have no routing value"
+    );
+    // One instance now has two requests and the other one.
+    assert_eq!(
+        c.instance_id(),
+        a.instance_id(),
+        "a tie goes to the older instance"
+    );
     let d = h.lease(app.space, Request::held().websocket()).await;
-    assert_ne!(d.instance_id(), c.instance_id(), "c's instance is the fuller one");
+    assert_eq!(d.instance_id(), b.instance_id(), "the emptier instance");
     h.check(app.space);
 }
 
@@ -1044,7 +1141,9 @@ async fn the_wait_queue_takes_no_more_than_its_limit_and_serves_in_order() {
     for _ in 0..2 {
         let d = h.d.clone();
         let space = app.space;
-        waiting.push(tokio::spawn(async move { d.acquire(space, Request::held()).await }));
+        waiting.push(tokio::spawn(async move {
+            d.acquire(space, Request::held()).await
+        }));
         h.settle().await;
     }
     assert_eq!(h.d.status(app.space).unwrap().waiting, 2);
@@ -1059,7 +1158,10 @@ async fn the_wait_queue_takes_no_more_than_its_limit_and_serves_in_order() {
     h.settle().await;
     let second = waiting.pop().unwrap();
     let first = waiting.pop().unwrap();
-    assert!(first.is_finished(), "the one that waited longest is served first");
+    assert!(
+        first.is_finished(),
+        "the one that waited longest is served first"
+    );
     assert!(!second.is_finished());
     drop(first.await.unwrap().lease().unwrap());
     h.settle().await;
@@ -1097,11 +1199,18 @@ async fn a_caller_that_gives_up_leaves_the_queue_and_frees_nothing_twice() {
 #[tokio::test]
 async fn one_user_holds_no_more_sessions_than_the_limit() {
     let h = Hub::new();
-    let app = App::session().tune(|s| s.session.max_sessions_per_user = Some(2));
+    let app = App::session().tune(|s| {
+        s.session.max_sessions_per_user = Some(2);
+        s.capacity.slots_per_instance = Some(10);
+    });
     deployed(&h, &app, "h1").await;
     let user = UserId::new();
     // The same user in three browsers: three content sessions.
-    let request = || Request::page().user(user).content_session(ContentSessionId::new());
+    let request = || {
+        Request::page()
+            .user(user)
+            .content_session(ContentSessionId::new())
+    };
     let first = h.lease(app.space, request()).await;
     let _second = h.lease(app.space, request()).await;
     let third = h.d.acquire(app.space, request()).await;
@@ -1148,12 +1257,19 @@ async fn the_host_budget_for_instances_stops_growth_with_node_at_capacity() {
     h.settle().await;
     assert_eq!(h.starts(), 2, "no instance is started beyond the budget");
     h.run(secs(5)).await;
-    assert_eq!(held.await.unwrap().refused(), Some(ErrorCode::NodeAtCapacity));
+    assert_eq!(
+        held.await.unwrap().refused(),
+        Some(ErrorCode::NodeAtCapacity)
+    );
 
     // A change cannot try its new spec either, and says why.
-    let change = h.d.set_spec(greedy.space, greedy.spec("g2"), Gate::ReadyFirst);
+    let change =
+        h.d.set_spec(greedy.space, greedy.spec("g2"), Gate::ReadyFirst);
     h.settle().await;
-    assert_eq!(change.wait().await.unwrap_err().code, ErrorCode::NodeAtCapacity);
+    assert_eq!(
+        change.wait().await.unwrap_err().code,
+        ErrorCode::NodeAtCapacity
+    );
     assert_eq!(h.in_state(greedy.space, InstanceState::Ready).len(), 2);
 
     // Room appears when the greedy space is removed.
@@ -1214,7 +1330,9 @@ async fn a_routing_value_for_an_instance_that_is_gone_is_assigned_anew() {
     let old = deployed(&h, &app, "h1").await;
     let browser = Browser::new();
     let (_, routing) = open_session(&h, &app, &browser).await;
-    let socket = h.lease(app.space, browser.with_cookie(&routing).websocket()).await;
+    let socket = h
+        .lease(app.space, browser.with_cookie(&routing).websocket())
+        .await;
     h.d.set_spec(app.space, app.spec("h2"), Gate::ReadyFirst);
     h.settle().await;
     h.run(mins(1)).await;
@@ -1223,7 +1341,9 @@ async fn a_routing_value_for_an_instance_that_is_gone_is_assigned_anew() {
 
     let lease = h.lease(app.space, browser.with_cookie(&routing)).await;
     assert_ne!(lease.instance_id(), &old);
-    let fresh = lease.routing_value().expect("a new session with a new value");
+    let fresh = lease
+        .routing_value()
+        .expect("a new session with a new value");
     assert_ne!(fresh, routing);
 }
 
@@ -1263,7 +1383,10 @@ async fn a_forged_stolen_or_foreign_routing_value_is_ignored() {
     ];
     for (n, value) in junk.iter().enumerate() {
         let lease = h.lease(app.space, anna.with_cookie(value)).await;
-        assert!(lease.routing_value().is_some(), "case {n} begins a new session");
+        assert!(
+            lease.routing_value().is_some(),
+            "case {n} begins a new session"
+        );
         assert!(h.d.end_session(app.space, lease.routing_value().unwrap()));
         assert!(!h.d.end_session(app.space, value), "case {n} ends nothing");
     }
@@ -1279,7 +1402,10 @@ async fn a_forged_stolen_or_foreign_routing_value_is_ignored() {
     // A value of this space means nothing in another space, and the
     // other way round.
     let elsewhere = h.lease(other.space, anna.with_cookie(&routing)).await;
-    let other_value = elsewhere.routing_value().expect("a new session there").to_owned();
+    let other_value = elsewhere
+        .routing_value()
+        .expect("a new session there")
+        .to_owned();
     assert!(!h.d.end_session(other.space, &routing));
     let back = h.lease(app.space, anna.with_cookie(&other_value)).await;
     assert!(back.routing_value().is_some());
@@ -1331,7 +1457,9 @@ async fn a_forced_change_replaces_instances_at_once() {
     let old = deployed(&h, &app, "leaked").await;
     let browser = Browser::new();
     let (_, routing) = open_session(&h, &app, &browser).await;
-    let socket = h.lease(app.space, browser.with_cookie(&routing).websocket()).await;
+    let socket = h
+        .lease(app.space, browser.with_cookie(&routing).websocket())
+        .await;
 
     h.fake.push_behaviour(Behaviour::ReadyAfterProbes(1));
     let change = h.d.set_spec(app.space, app.spec("rotated"), Gate::Force);
@@ -1340,7 +1468,10 @@ async fn a_forced_change_replaces_instances_at_once() {
     // its sessions.
     assert_eq!(h.state_of(app.space, &old), Some(InstanceState::Exited));
     assert_eq!(h.stops(), vec![(old.clone(), secs(3))]);
-    assert_eq!(h.events.last_cause("instance.stopping").as_deref(), Some("forced_change"));
+    assert_eq!(
+        h.events.last_cause("instance.stopping").as_deref(),
+        Some("forced_change")
+    );
     assert_eq!(h.d.status(app.space).unwrap().sessions, 0);
     assert_eq!(h.in_state(app.space, InstanceState::Starting).len(), 1);
     drop(socket);
@@ -1367,7 +1498,10 @@ async fn a_forced_change_that_does_not_start_is_reported() {
     assert_eq!(failure.code, ErrorCode::SettingsNewSpecNotReady);
     assert!(failure.message.contains("forced"));
     // The space wants the new spec all the same.
-    assert_eq!(h.d.status(app.space).unwrap().spec_hash.as_deref(), Some("h2"));
+    assert_eq!(
+        h.d.status(app.space).unwrap().spec_hash.as_deref(),
+        Some("h2")
+    );
 }
 
 #[tokio::test]
@@ -1382,7 +1516,9 @@ async fn a_change_of_dispatch_settings_alone_applies_at_once_and_restarts_nothin
     let refused = h.d.acquire(app.space, Request::page()).await;
     assert_eq!(refused.refused(), Some(ErrorCode::SpaceAtCapacity));
 
-    let wider = app.clone().tune(|s| s.capacity.slots_per_instance = Some(3));
+    let wider = app
+        .clone()
+        .tune(|s| s.capacity.slots_per_instance = Some(3));
     h.d.set_spec(app.space, wider.spec("h1"), Gate::ReadyFirst)
         .wait()
         .await
@@ -1410,8 +1546,14 @@ async fn a_newer_change_replaces_one_that_is_under_way() {
     assert_eq!(failure.code, ErrorCode::DeployCancelled);
     assert_eq!(failure.instance, Some(abandoned.clone()));
     quick.wait().await.unwrap();
-    assert_eq!(h.state_of(app.space, &abandoned), Some(InstanceState::Exited));
-    assert_eq!(h.d.status(app.space).unwrap().spec_hash.as_deref(), Some("h3"));
+    assert_eq!(
+        h.state_of(app.space, &abandoned),
+        Some(InstanceState::Exited)
+    );
+    assert_eq!(
+        h.d.status(app.space).unwrap().spec_hash.as_deref(),
+        Some("h3")
+    );
     assert_ne!(h.in_state(app.space, InstanceState::Ready), vec![old]);
 
     // Asking for the spec the space already runs gives up a pending change.
@@ -1422,7 +1564,10 @@ async fn a_newer_change_replaces_one_that_is_under_way() {
         .wait()
         .await
         .unwrap();
-    assert_eq!(pending.wait().await.unwrap_err().code, ErrorCode::DeployCancelled);
+    assert_eq!(
+        pending.wait().await.unwrap_err().code,
+        ErrorCode::DeployCancelled
+    );
     h.settle().await;
     assert_eq!(h.live(app.space).len(), 1);
 }
@@ -1444,7 +1589,10 @@ async fn a_restart_replaces_every_instance_by_the_usual_sequence() {
     let lease = h.lease(app.space, browser.with_cookie(&routing)).await;
     assert_eq!(lease.instance_id(), &old);
     // A space nobody has deployed has nothing to restart.
-    h.d.restart(SpaceId::new(), Gate::Force).wait().await.unwrap();
+    h.d.restart(SpaceId::new(), Gate::Force)
+        .wait()
+        .await
+        .unwrap();
 }
 
 // ---------------------------------------------------------------------
@@ -1507,7 +1655,12 @@ async fn a_space_that_keeps_crashing_enters_the_back_off_probes_and_leaves_it() 
     assert_eq!(status.state, SpaceState::Serving);
     assert_eq!(status.next_probe_at, None);
     assert_eq!(h.events.count("space.crash_loop_ended"), 1);
-    assert!(h.lease(app.space, Request::held()).await.routing_value().is_none());
+    assert!(
+        h.lease(app.space, Request::held())
+            .await
+            .routing_value()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -1570,17 +1723,20 @@ async fn crashes_far_apart_do_not_start_a_back_off() {
 }
 
 #[tokio::test]
-async fn an_instance_killed_for_memory_is_reported_as_such() {
+async fn an_exit_while_ready_is_a_crash_without_a_reason_code_of_its_own() {
     let h = Hub::new();
     let app = App::request();
     let _ = deployed(&h, &app, "h1").await;
-    // The fake cannot script an OOM kill, so the reason is checked where
-    // it is decided: an exit while ready has no reason code of its own.
+    // The specification has reason codes for an exit at start and for an
+    // out-of-memory kill only; the cause is in the event's detail.
     let ready = h.in_state(app.space, InstanceState::Ready);
     h.fake.kill(&InstanceRef::new(ready[0].clone()), 137);
     h.run(secs(1)).await;
     assert_eq!(h.events.last_reason("instance.crashed"), None);
-    assert_eq!(h.events.last_cause("instance.crashed").as_deref(), Some("exited"));
+    assert_eq!(
+        h.events.last_cause("instance.crashed").as_deref(),
+        Some("exited")
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -1604,8 +1760,14 @@ async fn removing_a_space_stops_its_instances_and_refuses_what_waits() {
     h.settle().await;
 
     h.d.remove_space(app.space).await;
-    assert_eq!(held.await.unwrap().refused(), Some(ErrorCode::SpaceNotDeployed));
-    assert_eq!(change.wait().await.unwrap_err().code, ErrorCode::SpaceNotDeployed);
+    assert_eq!(
+        held.await.unwrap().refused(),
+        Some(ErrorCode::SpaceNotDeployed)
+    );
+    assert_eq!(
+        change.wait().await.unwrap_err().code,
+        ErrorCode::SpaceNotDeployed
+    );
     assert_eq!(h.fake.instance_count(), 0);
     assert!(h.stops().iter().any(|(id, _)| id == &instance));
     assert_eq!(h.d.status(app.space), None);
@@ -1638,8 +1800,14 @@ async fn shutdown_leaves_instances_running_and_ends_what_is_pending() {
 
     h.d.shutdown();
     h.settle().await;
-    assert_eq!(held.await.unwrap().refused(), Some(ErrorCode::SpaceAtCapacity));
-    assert_eq!(change.wait().await.unwrap_err().code, ErrorCode::DeployInterrupted);
+    assert_eq!(
+        held.await.unwrap().refused(),
+        Some(ErrorCode::SpaceAtCapacity)
+    );
+    assert_eq!(
+        change.wait().await.unwrap_err().code,
+        ErrorCode::DeployInterrupted
+    );
     drop(busy);
     h.clock.advance(mins(60));
     h.d.poke_all();
@@ -1648,7 +1816,10 @@ async fn shutdown_leaves_instances_running_and_ends_what_is_pending() {
     assert!(h.stops().is_empty());
     // Nothing new is taken on.
     let late = h.d.set_spec(SpaceId::new(), app.spec("h3"), Gate::Deploy);
-    assert_eq!(late.wait().await.unwrap_err().code, ErrorCode::DeployInterrupted);
+    assert_eq!(
+        late.wait().await.unwrap_err().code,
+        ErrorCode::DeployInterrupted
+    );
     let refused = h.d.acquire(app.space, Request::held()).await;
     assert_eq!(refused.refused(), Some(ErrorCode::SpaceAtCapacity));
 }
@@ -1744,7 +1915,7 @@ async fn many_tasks_acquiring_and_releasing_requests_keep_the_slot_counts_right(
     for seed in 1..=32u64 {
         let h = h.clone();
         tasks.push(tokio::spawn(async move {
-            let mut dice = Dice(seed * 0x9e37_79b9_7f4a_7c15);
+            let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let mut granted = 0u32;
             for _ in 0..60 {
                 let request = if dice.roll(4) == 0 {
@@ -1805,13 +1976,15 @@ async fn many_tasks_opening_and_ending_sessions_keep_the_slot_counts_right() {
     for seed in 1..=24u64 {
         let h = h.clone();
         tasks.push(tokio::spawn(async move {
-            let mut dice = Dice(seed * 0x2545_f491_4f6c_dd1d);
+            let mut dice = Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
             let browser = Browser::new();
             let mut cookie: Option<String> = None;
             let mut sessions = 0u32;
             for _ in 0..80 {
                 let mut request = if dice.roll(3) == 0 {
-                    Request::held().user(browser.user).content_session(browser.content)
+                    Request::held()
+                        .user(browser.user)
+                        .content_session(browser.content)
                 } else {
                     browser.page()
                 };
@@ -1858,7 +2031,10 @@ async fn many_tasks_opening_and_ending_sessions_keep_the_slot_counts_right() {
     assert!(sessions > 50, "sessions were opened, got {sessions}");
     settle_threads(&h).await;
     let status = h.d.status(space).unwrap();
-    assert_eq!((status.sessions, status.slots_in_use, status.waiting), (0, 0, 0));
+    assert_eq!(
+        (status.sessions, status.slots_in_use, status.waiting),
+        (0, 0, 0)
+    );
     assert!(h.starts() <= 3);
     assert_slots_in_range(&h, space, 4);
 }

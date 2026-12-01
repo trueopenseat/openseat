@@ -185,6 +185,8 @@ pub(crate) struct SpaceCore {
     pub removed: bool,
     pub halted: bool,
     pub effects: Vec<Effect>,
+    /// Counts the events written, which is to say the transitions made.
+    transitions: std::cell::Cell<u64>,
 }
 
 impl SpaceCore {
@@ -217,6 +219,7 @@ impl SpaceCore {
             removed: false,
             halted: false,
             effects: Vec::new(),
+            transitions: std::cell::Cell::new(0),
         }
     }
 
@@ -228,6 +231,7 @@ impl SpaceCore {
         if let Some(reason) = reason {
             event = event.reason(reason);
         }
+        self.transitions.set(self.transitions.get() + 1);
         self.ctx.events.record(event);
     }
 
@@ -239,12 +243,21 @@ impl SpaceCore {
         if self.halted {
             return None;
         }
-        self.prune_waiting(now);
-        self.expire_sessions(now);
-        self.advance_instances(now);
-        self.advance_rollout(now);
-        self.scale(now);
-        self.grant_waiters(now);
+        // One transition can make the next one due at once: an idle
+        // instance drains, and a drained one stops. Repeat until nothing
+        // moves, so that no timeout waits for further ticks.
+        for _ in 0..4 {
+            let before = self.transitions.get();
+            self.prune_waiting(now);
+            self.expire_sessions(now);
+            self.advance_instances(now);
+            self.advance_rollout(now);
+            self.scale(now);
+            self.grant_waiters(now);
+            if self.transitions.get() == before {
+                break;
+            }
+        }
         self.publish_metrics();
         self.next_wake()
     }
@@ -270,7 +283,11 @@ impl SpaceCore {
             .map(|spec| crate::instance::probe_interval(&spec.readiness))
             .min();
         let tick = self.ctx.options.tick;
-        Some(probe.map_or(tick, |p| p.min(tick)).max(Duration::from_millis(10)))
+        Some(
+            probe
+                .map_or(tick, |p| p.min(tick))
+                .max(Duration::from_millis(10)),
+        )
     }
 
     /// Stops everything, for a space that is being deleted.
@@ -318,8 +335,15 @@ impl SpaceCore {
             .instances
             .values()
             .any(|i| i.state == InstanceState::Starting);
-        let state = if self.current.is_none() || self.removed {
+        let state = if self.removed {
             SpaceState::NotDeployed
+        } else if self.current.is_none() {
+            // A first deployment is under way, or there is nothing.
+            if self.rollout.is_some() {
+                SpaceState::Starting
+            } else {
+                SpaceState::NotDeployed
+            }
         } else if self.backoff.is_active() {
             SpaceState::CrashLoop
         } else if !ready.is_empty() {
@@ -451,9 +475,10 @@ impl SpaceCore {
             }
         }
         for lease in self.leases.values() {
-            let serving = self.instances.get(&lease.instance).is_some_and(|i| {
-                matches!(i.state, InstanceState::Ready | InstanceState::Draining)
-            });
+            let serving = self
+                .instances
+                .get(&lease.instance)
+                .is_some_and(|i| matches!(i.state, InstanceState::Ready | InstanceState::Draining));
             if !serving {
                 return Err(format!(
                     "a lease names instance {} which does not serve",
@@ -489,11 +514,7 @@ pub(crate) async fn drive(shared: Arc<Shared>, ctx: Arc<Ctx>, registry: Weak<Reg
         };
         for effect in effects {
             ctx.in_flight.fetch_add(1, Ordering::SeqCst);
-            tokio::spawn(run_effect(
-                Arc::clone(&ctx),
-                Arc::clone(&shared),
-                effect,
-            ));
+            tokio::spawn(run_effect(Arc::clone(&ctx), Arc::clone(&shared), effect));
         }
         shared.handled.store(seen, Ordering::SeqCst);
         if gone {

@@ -462,18 +462,19 @@ impl Helper {
             .file_name()
             .ok_or_else(|| Refusal::invalid("the environment path has no key"))?;
         let environment = files::open_beneath(&data, &Path::new("envs").join(key))?;
-        self.hub_owned(&environment, "the environment").map_err(|_| {
-            Refusal::refused(
-                "the environment does not belong to the Hub's user: it is not finished",
-            )
-        })?;
+        self.hub_owned(&environment, "the environment")
+            .map_err(|_| {
+                Refusal::refused(
+                    "the environment does not belong to the Hub's user: it is not finished",
+                )
+            })?;
 
         // The space's user is the owner of its data directory.
         let space_data = Path::new("spaces").join(space_id.to_string()).join("data");
         let space = files::open_beneath(&data, &space_data).map_err(|e| match e {
-            FileError::NotFound(_) => Refusal::refused(
-                "the space has no data directory; ask for `prepare_space` first",
-            ),
+            FileError::NotFound(_) => {
+                Refusal::refused("the space has no data directory; ask for `prepare_space` first")
+            }
             e => e.into(),
         })?;
         let user = self.user_of(&space, "the space's data directory")?;
@@ -547,8 +548,10 @@ impl Helper {
             .map_err(|e| {
                 Refusal::refused(format!("{}; ask for `prepare_build` first", e.message))
             })?;
-        let environment =
-            files::open_beneath(&data, &Path::new("envs").join(key_component(environment_key)))?;
+        let environment = files::open_beneath(
+            &data,
+            &Path::new("envs").join(key_component(environment_key)),
+        )?;
         if files::stat_fd(&environment)?.st_uid != user.uid {
             return Err(Refusal::refused(
                 "the environment directory does not belong to this build",
@@ -627,19 +630,18 @@ impl Helper {
             .strip_prefix("openseat-i-")
             .and_then(|rest| rest.strip_suffix(".service"))
             .and_then(|id| id.parse::<InstanceId>().ok())
+            && let Err(refusal) = self.clean_run_dir(&instance)
         {
-            if let Err(refusal) = self.clean_run_dir(&instance) {
-                self.log.write(&Record {
-                    subject: Some(unit.to_owned()),
-                    ..Record::new(
-                        Event::Failed,
-                        format!(
-                            "the runtime directory could not be cleaned: {}",
-                            refusal.message
-                        ),
-                    )
-                });
-            }
+            self.log.write(&Record {
+                subject: Some(unit.to_owned()),
+                ..Record::new(
+                    Event::Failed,
+                    format!(
+                        "the runtime directory could not be cleaned: {}",
+                        refusal.message
+                    ),
+                )
+            });
         }
         stopped?;
         Ok(Reply::Done)
@@ -690,10 +692,10 @@ impl Helper {
                 used.insert(stat.st_uid);
                 if directory == "spaces" {
                     // The space's user owns `data` inside.
-                    if let Ok(space) = files::open_dir(&dir, &name) {
-                        if let Some(stat) = files::stat_at(&space, OsStr::new("data"))? {
-                            used.insert(stat.st_uid);
-                        }
+                    if let Ok(space) = files::open_dir(&dir, &name)
+                        && let Some(stat) = files::stat_at(&space, OsStr::new("data"))?
+                    {
+                        used.insert(stat.st_uid);
                     }
                 }
             }
@@ -766,17 +768,18 @@ impl Helper {
             Err(e) => return Err(e.into()),
         };
         // While a unit of the space runs, its id must not become free.
-        if let Ok(home) = files::open_dir(&spaces, OsStr::new(&name)) {
-            if let Some(stat) = files::stat_at(&home, OsStr::new("data"))? {
-                let running = self.systemd.list()?.into_iter().any(|record| {
+        if let Ok(home) = files::open_dir(&spaces, OsStr::new(&name))
+            && let Some(stat) = files::stat_at(&home, OsStr::new("data"))?
+        {
+            let running =
+                self.systemd.list()?.into_iter().any(|record| {
                     record.uid == Some(stat.st_uid) && self.policy.in_range(stat.st_uid)
                 });
-                if running {
-                    return Err(Refusal::refused(
-                        "a unit of this space is still known to systemd; stop the space's \
+            if running {
+                return Err(Refusal::refused(
+                    "a unit of this space is still known to systemd; stop the space's \
                          instances first",
-                    ));
-                }
+                ));
             }
         }
         match files::remove_tree(&spaces, OsStr::new(&name))? {
@@ -801,9 +804,7 @@ impl Helper {
         if files::stat_at(&envs, key_component(key))?.is_some() {
             // Never hand an existing environment to a build: instances
             // may be running from it.
-            return Err(Refusal::refused(
-                "the environment directory exists already",
-            ));
+            return Err(Refusal::refused("the environment directory exists already"));
         }
         let user = self.free_id(&data, &name)?;
         files::hand_over(&builds, OsStr::new(&name), user, Modes::OwnerWritable)?;
