@@ -1,0 +1,107 @@
+name: platforms
+
+# The platforms the specification names beside Ubuntu 24.04 on x86_64:
+# aarch64, Debian 13 and RHEL 9 (as Rocky Linux 9). Kept apart from ci.yml:
+# these say how far the other platforms get, and do not gate a change.
+on:
+  push:
+    branches: [main, "claude/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: platforms-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  # The host tests on a normally booted Ubuntu 24.04 on aarch64: the helper
+  # and the systemd backend with every controller, and the Python types.
+  aarch64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install libnss-systemd and pasta
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libnss-systemd passt
+      - name: Install Python 3.13
+        run: sudo env UV_PYTHON_INSTALL_DIR=/opt/openseat-python "$HOME/.local/bin/uv" python install 3.13
+      - name: Let other users into the checkout
+        run: chmod o+rx "$HOME" "$HOME/work" "$HOME/work/openseat" "$GITHUB_WORKSPACE"
+      # R is left out here: there are no pre-built R packages for aarch64,
+      # and the R types are covered on x86_64. The skip is said by name.
+      - name: Host tests
+        run: >
+          sudo --preserve-env=PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG
+          env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup"
+          OPENSEAT_SKIP_R_TESTS=1
+          "OPENSEAT_TEST_PYTHON=$(ls -d /opt/openseat-python/cpython-3.13*/bin/python3.13)"
+          scripts/host-tests.sh --on-host
+      - name: Helper logs
+        if: failure()
+        run: sudo sh -c 'tail -n 200 target/host-tests/run-*/*.log' || true
+
+  # Debian 13 and Rocky Linux 9 userlands, each with its own systemd, in a
+  # privileged container on the runner's kernel. systemd is booted in
+  # private namespaces by scripts/boot-systemd-ns.sh, as on any machine
+  # whose first process is not systemd. This shows that the helper's unit
+  # properties are accepted by those systemd versions and that the sandbox
+  # holds there; it is not an installation on those distributions, and
+  # resource limits are shown only where the container gets the
+  # controllers (the tests say which).
+  userland:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: debian-13
+            image: debian:13
+            setup: |
+              apt-get update
+              apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
+                systemd systemd-sysv dbus libnss-systemd passt util-linux procps iproute2 python3 sudo
+          - name: rocky-9
+            image: rockylinux:9
+            setup: |
+              dnf install -y --allowerasing ca-certificates curl git gcc gcc-c++ make \
+                systemd dbus passt util-linux procps-ng iproute python3 sudo shadow-utils findutils
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ matrix.image }}
+      options: --privileged --cgroupns=host --tmpfs /run --tmpfs /tmp
+    steps:
+      - name: Install what the build and the tests need
+        run: ${{ matrix.setup }}
+      - uses: actions/checkout@v4
+      - name: Install Rust and uv
+        run: |
+          curl -LsSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install Python 3.13
+        run: UV_PYTHON_INSTALL_DIR=/opt/openseat-python "$HOME/.local/bin/uv" python install 3.13
+      - name: Versions
+        run: |
+          cat /etc/os-release | head -2
+          systemctl --version | head -1
+          pasta --version | head -1 || true
+      - name: Host tests in a systemd booted in namespaces
+        run: >
+          env OPENSEAT_SKIP_R_TESTS=1
+          "OPENSEAT_TEST_PYTHON=$(ls -d /opt/openseat-python/cpython-3.13*/bin/python3.13)"
+          scripts/host-tests.sh
+      - name: Logs
+        if: failure()
+        run: sh -c 'tail -n 200 target/host-tests/run-*/*.log target/host-tests/boot.log' || true
