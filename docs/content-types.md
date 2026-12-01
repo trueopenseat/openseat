@@ -180,6 +180,46 @@ They were confirmed with R 4.3.3, shiny 1.8.0, plumber 1.2.1, httpuv 1.6.14
 and renv 1.0.3, the versions Ubuntu 24.04 ships. Other versions have not
 been run.
 
+## On the `systemd` backend
+
+The host tests (`scripts/host-tests.sh`, test program `e2e_systemd`) deploy
+the fixture of every built-in type through the `systemd` backend and ask
+it through the Hub:
+
+| Type | What the test asks | Found |
+| --- | --- | --- |
+| `fastapi` | JSON answers; the Hub is killed and finds the unit again. | Works. |
+| `shiny-python` | The page and a computed value over a WebSocket, before and after the Hub is killed. | Works. |
+| `streamlit` | The page and `/_stcore/health`. | Works. `run-streamlit.py` binds the socket itself; it gets the unit's file mode mask, so only the space's group and the Hub may connect. |
+| `shiny-r` | The page, `shared/shiny.min.js`, a computed value over a WebSocket; the bundle's `.Rprofile` did not run. | Works. httpuv makes the socket with the unit's mask. |
+| `plumber` | JSON answers and the router's own 404. | Works. |
+
+What holds for every one of them there:
+
+*   The environment is built in a build unit with an empty network
+    namespace. uv and R (libcurl) reach the repositories through the
+    Hub's build proxy and nothing else; the proxy's
+    `repositories.allowed_hosts` is the whole policy. R packages with C
+    and C++ code are compiled inside the unit; that needs the compilers
+    and libraries on the host, under `/usr`.
+*   The instance runs as the space's user with an empty root, in a
+    network namespace of its own. R is visible there because `/usr` and
+    `/etc/R` are; an interpreter outside `/usr` is shown with its
+    installation directory.
+*   The socket is `/run/openseat/i/<instance>/s`, far below the 107 bytes
+    a socket's path may have.
+*   httpuv and Streamlit do not remove their socket when they are
+    stopped. The helper removes it with the rest of the runtime
+    directory. (It used to log every such stop as `suspicious`; a socket
+    under the instance's own socket name is now expected, and anything
+    else an instance leaves is still logged.)
+
+Where this was run, and where not yet: see
+[packaging/README.md](../packaging/README.md#status). The Streamlit
+fixture needs Python 3.13 or newer; the R tests need R and a repository
+that holds the fixtures' package versions, and fail on a host without R
+unless `OPENSEAT_SKIP_R_TESTS=1` skips them by name.
+
 ### `shiny-r`
 
 **Detects**: `renv.lock` with `app.R`, or with `ui.R` and `server.R`, at the

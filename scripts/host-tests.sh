@@ -10,10 +10,22 @@
 #   scripts/host-tests.sh ... NAME     only the test programs whose name
 #                                      contains NAME (host_systemd, conformance, g3,
 #                                      e2e)
+#   scripts/host-tests.sh ... NAME TEST  and of those only the tests whose
+#                                      name contains TEST
 #
-# Needs root, cargo, uv, a Python 3 under /usr, and `pasta` (package
+# Needs root, cargo, uv, a Python 3 under /usr or /opt, and `pasta` (package
 # `passt`): every instance with network access gets a network namespace
-# of its own through it. The tests reach pypi.org.
+# of its own through it. The tests reach pypi.org. The Streamlit fixture
+# needs Python 3.13 or newer and its test FAILS with an older one; the
+# script takes `python3.13` from the PATH, or the interpreter that
+# OPENSEAT_TEST_PYTHON names.
+#
+# The R tests (Shiny for R and Plumber in the sandbox) also need R with
+# `Rscript` beside it, the compilers R packages are built with (on Ubuntu:
+# `apt-get install r-base-core r-base-dev`), and an R package repository
+# that holds the versions in the fixtures' renv.lock files. When the script
+# finds `R` on the PATH it lists it in the test configuration. Without R
+# those tests FAIL, unless OPENSEAT_SKIP_R_TESTS=1 skips them by name.
 #
 # What it does:
 #   1. builds the helper, the Hub, the CLI and the test programs;
@@ -40,6 +52,18 @@
 #   OPENSEAT_NS_DIR      where the namespace's systemd.pid is kept (default:
 #                        OPENSEAT_HOST_WORK). Point it at an existing
 #                        namespace to reuse it.
+#   OPENSEAT_TEST_PYTHON the Python interpreter the units run, where it is
+#                        not the `python3.13` (or 3.12, or 3) of the PATH.
+#   OPENSEAT_TEST_R_REPOSITORY   the https URL of the R package repository
+#                        (default: Posit Public Package Manager). Its host is
+#                        put on the test configuration's
+#                        `repositories.allowed_hosts`; builds reach it through
+#                        the Hub's build proxy and in no other way.
+#   OPENSEAT_TEST_RENV_VERSION   the renv version that repository holds, where
+#                        it is not the Hub's default.
+#   OPENSEAT_SKIP_R_TESTS=1      skip the R tests, and say so.
+#   SSL_CERT_FILE, UV_NATIVE_TLS, UV_SYSTEM_CERTS   given to the helper, and by
+#                        it to builds, as at a site whose network inspects TLS.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -47,14 +71,15 @@ work=${OPENSEAT_HOST_WORK:-$repo/target/host-tests}
 ns_dir=${OPENSEAT_NS_DIR:-$work}
 mode=namespace
 filter=
+test_filter=
 inner=
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --on-host) mode=host ;;
     --inner) inner=$2; shift ;;
-    -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
-    *) filter=$1 ;;
+    -h|--help) sed -n '2,66p' "$0"; exit 0 ;;
+    *) if [ -z "$filter" ]; then filter=$1; else test_filter=$1; fi ;;
   esac
   shift
 done
@@ -87,11 +112,43 @@ if [ -n "$inner" ]; then
     fi
   done
 
-  python=$(command -v python3.13 || command -v python3.12 || command -v python3)
+  python=${OPENSEAT_TEST_PYTHON:-$(command -v python3.13 || command -v python3.12 || command -v python3)}
+  [ -x "$python" ] || die "the Python interpreter $python (OPENSEAT_TEST_PYTHON) cannot be run"
   python=$(readlink -f "$python")
-  case "$python" in /usr/*) ;; *) die "the Python interpreter $python is not under /usr, where a unit can see it";; esac
+  # A unit sees /usr, and the installation directory of an interpreter
+  # elsewhere (for /opt/python/3.13/bin/python3, /opt/python/3.13), but
+  # nothing below /home or /root.
+  case "$python" in /usr/*|/opt/*/*/*) ;; *) die "the Python interpreter $python is not under /usr or in a directory of its own under /opt, where a unit can see it; name one with OPENSEAT_TEST_PYTHON";; esac
   version=$("$python" -c 'import platform; print(platform.python_version())')
   uv=$(command -v uv) || die "uv is not on the PATH"
+
+  # R, when the machine has one. The tests decide what its absence means.
+  r_config=
+  r_hosts=
+  renv_line=
+  if r=$(command -v R); then
+    case "$r" in /usr/*|/opt/*) ;; *) die "R is at $r, which is not under /usr or /opt, where a unit can see it";; esac
+    [ -x "$(dirname "$r")/Rscript" ] || die "there is no Rscript beside $r"
+    r_version=$("$r" --version | sed -n '1s/^R version \([0-9][0-9.]*\).*/\1/p')
+    [ -n "$r_version" ] || die "cannot read the version of $r"
+    r_repository=${OPENSEAT_TEST_R_REPOSITORY:-https://packagemanager.posit.co/cran/latest}
+    case "$r_repository" in https://*) ;; *) die "OPENSEAT_TEST_R_REPOSITORY must be an https URL: $r_repository";; esac
+    r_host=${r_repository#https://}; r_host=${r_host%%/*}
+    r_hosts=", \"$r_host\""
+    # Posit Package Manager answers some downloads with a redirect to this
+    # second host; a build may reach only hosts that are listed.
+    if [ "$r_host" = packagemanager.posit.co ]; then r_hosts="$r_hosts, \"rspm-sync.rstudio.com\""; fi
+    codename=$(. /etc/os-release 2>/dev/null && echo "${VERSION_CODENAME:-}")
+    r_config=$(printf '[[interpreters.r]]\nversion = "%s"\npath = "%s"\n' "$r_version" "$r")
+    r_repository_line="r = \"$r_repository\""
+    r_platform_line="r_platform = \"${codename:-noble}\""
+    if [ -n "${OPENSEAT_TEST_RENV_VERSION:-}" ]; then renv_line="renv_version = \"$OPENSEAT_TEST_RENV_VERSION\""; fi
+    say "R $r_version at $r; packages from $r_repository"
+  else
+    r_repository_line=
+    r_platform_line=
+    say "NOTE: there is no R on the PATH: the R tests fail, or are skipped with OPENSEAT_SKIP_R_TESTS=1"
+  fi
 
   install -d -m 0755 "$state" "$state/bin"
   install -m 0755 "$uv" "$state/bin/uv"
@@ -126,17 +183,27 @@ cpu = 4
 memory = "4GiB"
 pids = 512
 
+# The R fixtures' packages are compiled where the repository has no
+# pre-built ones, which takes minutes.
 [builds]
 cpu = 2
 memory = "4GiB"
-timeout = "10m"
+timeout = "30m"
 
 [[interpreters.python]]
 version = "$version"
 path = "$python"
 
+$r_config
+
+[repositories]
+allowed_hosts = ["pypi.org", "files.pythonhosted.org"$r_hosts]
+$r_repository_line
+$r_platform_line
+
 [tools]
 uv = "$3"
+$renv_line
 
 [[backends]]
 name = "systemd"
@@ -205,11 +272,11 @@ TOML
     ran=$((ran + 1))
     say "running $name as $who"
     if [ "$who" = root ]; then
-      "$binary" --test-threads=1 --nocapture || failed=$((failed + 1))
+      "$binary" --test-threads=1 --nocapture ${test_filter:+"$test_filter"} || failed=$((failed + 1))
     else
       # /tmp of the tests is the namespace's; HOME is in the state directory.
       setpriv --reuid=openseat --regid=openseat --init-groups \
-        env HOME="$state/home" "$binary" --test-threads=1 --nocapture || failed=$((failed + 1))
+        env HOME="$state/home" "$binary" --test-threads=1 --nocapture ${test_filter:+"$test_filter"} || failed=$((failed + 1))
     fi
   done < "$list"
   stop_all
@@ -247,7 +314,7 @@ programs root -p openseat-helper --test host_systemd \
 
 if [ "$mode" = host ]; then
   [ -d /run/systemd/system ] || die "--on-host needs systemd as this machine's service manager"
-  exec "$repo/scripts/host-tests.sh" --inner "$list" ${filter:+"$filter"}
+  exec "$repo/scripts/host-tests.sh" --inner "$list" ${filter:+"$filter"} ${test_filter:+"$test_filter"}
 fi
 
 pid=
@@ -263,4 +330,4 @@ if [ -z "$pid" ]; then
 else
   say "using the systemd already running in namespaces (PID $pid)"
 fi
-exec nsenter -t "$pid" -m -p "$repo/scripts/host-tests.sh" --inner "$list" ${filter:+"$filter"}
+exec nsenter -t "$pid" -m -p "$repo/scripts/host-tests.sh" --inner "$list" ${filter:+"$filter"} ${test_filter:+"$test_filter"}

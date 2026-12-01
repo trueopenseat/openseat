@@ -421,12 +421,33 @@ fn move_to_top(
 /// Removes everything inside `dir` that does not belong to `keep`, and
 /// leaves `dir` itself. Used on an instance's runtime directory, which the
 /// instance can write to.
-pub fn remove_foreign(dir: impl AsFd, keep: u32) -> Result<Removal> {
+///
+/// `listening` is the name of the socket the instance was told to listen
+/// on. A socket of that name directly in `dir` is removed like everything
+/// else but is not counted as `special`: R's httpuv and Streamlit leave
+/// theirs behind when they are stopped, and so does every program that is
+/// killed. Reporting it made each such stop look like an incident. A
+/// socket anywhere else, and anything of that name that is not a socket,
+/// is counted as before.
+pub fn remove_foreign(dir: impl AsFd, keep: u32, listening: Option<&OsStr>) -> Result<Removal> {
     let dir = dir.as_fd();
     let mut total = Removal::default();
     for (name, stat) in entries(dir)? {
         if stat.st_uid == keep {
             continue;
+        }
+        if listening == Some(name.as_os_str()) && file_type(&stat) == FileType::Socket {
+            match rustix::fs::unlinkat(dir, &name, AtFlags::empty()) {
+                Ok(()) => {
+                    total.entries += 1;
+                    continue;
+                }
+                Err(Errno::NOENT) => continue,
+                // Swapped for a directory since it was listed: removed and
+                // counted below like any other tree.
+                Err(Errno::ISDIR) => {}
+                Err(e) => return Err(failed("remove", &name, e)),
+            }
         }
         if let Some(removal) = remove_tree(dir, &name)? {
             total.entries += removal.entries;
@@ -1378,8 +1399,10 @@ mod tests {
         let _socket = std::os::unix::net::UnixListener::bind(run.join("s")).unwrap();
         chown(&run.join("s"), USER);
 
-        let removal = remove_foreign(open_root(run).unwrap(), HUB.uid).unwrap();
+        let removal = remove_foreign(open_root(run).unwrap(), HUB.uid, None).unwrap();
         assert_eq!(removal.entries, 5);
+        // Nobody said the instance listens there: the socket is reported.
+        assert_eq!(removal.special, 1);
         let mut left: Vec<_> = std::fs::read_dir(run)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -1387,6 +1410,65 @@ mod tests {
         left.sort();
         assert_eq!(left, ["env", "meta.json"]);
         victim.assert_untouched();
+    }
+
+    #[test]
+    fn the_socket_an_instance_listened_on_is_removed_without_being_reported() {
+        root();
+        let name = OsStr::new("s");
+        let clean = |run: &Path| remove_foreign(open_root(run).unwrap(), HUB.uid, Some(name));
+
+        // What httpuv and Streamlit leave when they are stopped.
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path();
+        let _socket = std::os::unix::net::UnixListener::bind(run.join("s")).unwrap();
+        chown(&run.join("s"), USER);
+        let removal = clean(run).unwrap();
+        assert_eq!(removal.entries, 1);
+        assert!(!removal.suspicious(), "{removal:?}");
+        assert!(!run.join("s").exists());
+
+        // The name excuses a socket and nothing else: not a pipe, not a
+        // set-id file, not a directory that holds a socket.
+        let pipe = |path: &Path| {
+            let made = std::process::Command::new("mkfifo").arg(path).status();
+            assert!(made.unwrap().success());
+            chown(path, USER);
+        };
+        pipe(&run.join("s"));
+        let removal = clean(run).unwrap();
+        assert_eq!((removal.entries, removal.special), (1, 1));
+
+        std::fs::write(run.join("s"), b"x").unwrap();
+        chown(&run.join("s"), USER);
+        chmod(&run.join("s"), 0o4755);
+        let removal = clean(run).unwrap();
+        assert_eq!((removal.entries, removal.set_id), (1, 1));
+
+        std::fs::create_dir(run.join("s")).unwrap();
+        let _inner = std::os::unix::net::UnixListener::bind(run.join("s/s")).unwrap();
+        for path in ["s/s", "s"] {
+            chown(&run.join(path), USER);
+        }
+        let removal = clean(run).unwrap();
+        assert_eq!((removal.entries, removal.special), (2, 1));
+
+        // A socket under any other name is still reported, beside the
+        // expected one.
+        let _own = std::os::unix::net::UnixListener::bind(run.join("s")).unwrap();
+        let _other = std::os::unix::net::UnixListener::bind(run.join("other")).unwrap();
+        for path in ["s", "other"] {
+            chown(&run.join(path), USER);
+        }
+        let removal = clean(run).unwrap();
+        assert_eq!((removal.entries, removal.special), (2, 1));
+        assert!(removal.suspicious());
+
+        // The Hub's own file of that name is kept, as every file of the Hub.
+        std::fs::write(run.join("s"), b"x").unwrap();
+        chown(&run.join("s"), HUB);
+        assert_eq!(clean(run).unwrap().entries, 0);
+        assert!(run.join("s").exists());
     }
 
     /// Runs Python as another user. The tests that need two more users to

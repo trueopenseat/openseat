@@ -1,26 +1,37 @@
 //! The Hub for real on the systemd backend: the `openseat-hub` binary, the
-//! real `openseat-helper`, a real systemd, the `openseat` CLI, uv and the
-//! package index. The FastAPI fixture is deployed and served from a
-//! transient unit that runs as the space's user.
+//! real `openseat-helper`, a real systemd, the `openseat` CLI, uv, R and
+//! the package repositories. Every built-in content type is deployed and
+//! served from a transient unit that runs as the space's user, in a
+//! network namespace of its own, from an environment a build unit made
+//! through the Hub's build proxy.
 //!
-//! A host test. It needs systemd as the service manager, the helper
+//! Host tests. They need systemd as the service manager, the helper
 //! listening on its socket, the helper's configuration file in
 //! `OPENSEAT_HOST_CONFIG`, and to run as the Hub's user. Without systemd
-//! or the helper it FAILS, unless `OPENSEAT_SKIP_HOST_TESTS=1` asks for
+//! or the helper they FAIL, unless `OPENSEAT_SKIP_HOST_TESTS=1` asks for
 //! the skip by name: a security test that skips itself silently looks
 //! like one that passed. `scripts/host-tests.sh` arranges all of it.
+//!
+//! The two R tests also need R, listed in the helper's configuration
+//! with a package repository (the script writes both when it finds R; see
+//! there for `OPENSEAT_TEST_R_REPOSITORY`). On a host without R they FAIL
+//! and name `OPENSEAT_SKIP_R_TESTS`, which skips them aloud.
+//!
+//! The tests share the helper's data directory, so they run one at a
+//! time, and each new test deletes its space when it is done.
 
 mod common;
 
-use common::{ADMIN_PASSWORD, Hub, project};
+use common::{ADMIN_PASSWORD, Hub, computed_by_shiny, project};
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::HELPER_SOCKET;
 use openseat_types::paths::DEFAULT_CONFIG_FILE;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const SKIP_VARIABLE: &str = "OPENSEAT_SKIP_HOST_TESTS";
+const SKIP_R_VARIABLE: &str = "OPENSEAT_SKIP_R_TESTS";
 const ALICE_PASSWORD: &str = "alice has a long password";
 const SPACE: &str = "api-on-systemd";
 
@@ -95,13 +106,27 @@ fn hub_config(host: &HubConfig, port: u16, require: Option<&[&str]>) -> String {
                 .join(", ")
         ),
     };
+    let mut r = String::new();
+    for interpreter in &host.interpreters.r {
+        r.push_str(&format!(
+            "\n[[interpreters.r]]\nversion = \"{}\"\npath = \"{}\"\n",
+            interpreter.version,
+            interpreter.path.display()
+        ));
+    }
+    let repositories = &host.repositories;
+    let repository = match &repositories.r {
+        Some(url) => format!("r = \"{url}\"\n"),
+        None => String::new(),
+    };
     format!(
         "[server]\nhub_host = \"{}\"\nlisten = \"127.0.0.1:{port}\"\n\
          data_dir = \"{}\"\nkeys_dir = \"{}\"\nallow_insecure_cookies = true\n\n\
          [content]\nmode = \"subdomain\"\ndomain = \"{}\"\n\n\
          [isolation]\nuid_range = [{}, {}]\n{require}\n\
-         [tools]\nuv = \"{}\"\n\n\
-         [[interpreters.python]]\nversion = \"{}\"\npath = \"{}\"\n\n\
+         [tools]\nuv = \"{}\"\nrenv_version = \"{}\"\n\n\
+         [repositories]\n{repository}r_platform = \"{}\"\nallowed_hosts = [{}]\n\n\
+         [[interpreters.python]]\nversion = \"{}\"\npath = \"{}\"\n{r}\n\
          [[backends]]\nname = \"systemd\"\nkind = \"systemd\"\ndefault = true\n",
         common::HUB_HOST,
         host.server.data_dir.display(),
@@ -110,6 +135,14 @@ fn hub_config(host: &HubConfig, port: u16, require: Option<&[&str]>) -> String {
         host.isolation.uid_range[0],
         host.isolation.uid_range[1],
         host.tools.uv.display(),
+        host.tools.renv_version,
+        repositories.r_platform,
+        repositories
+            .allowed_hosts
+            .iter()
+            .map(|h| format!("\"{h}\""))
+            .collect::<Vec<_>>()
+            .join(", "),
         python.version,
         python.path.display(),
     )
@@ -128,6 +161,257 @@ fn systemctl(args: &[&str]) -> String {
         .output()
         .expect("systemctl runs");
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn my_user_id() -> u32 {
+    std::fs::metadata("/proc/self").unwrap().uid()
+}
+
+/// The helper's configuration when the host tests run here, `None` when
+/// they are skipped by name, and a failure otherwise.
+fn host_or_skip() -> Option<HubConfig> {
+    let skip = std::env::var(SKIP_VARIABLE).ok();
+    match host_tests_can_run(missing(), skip.as_deref()) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(why) => panic!("{why}"),
+    }
+    let host = host_config();
+    let owner = std::fs::metadata(&host.server.data_dir)
+        .expect("the helper's data directory")
+        .uid();
+    assert_eq!(
+        my_user_id(),
+        owner,
+        "this test runs as the Hub's user, the owner of the data directory (user id {owner}); \
+         use `scripts/host-tests.sh`"
+    );
+    Some(host)
+}
+
+/// Makes the first administrator while the Hub is stopped and returns the
+/// one-time password. `None` when an earlier test of this run made the
+/// account: the tests share the helper's data directory.
+fn first_administrator(hub: &Hub) -> Option<String> {
+    let made = hub.operator(&["init-admin"]);
+    if made.code == 0 {
+        return Some(made.stdout.trim().to_owned());
+    }
+    assert!(
+        made.all().contains("already has an administrator"),
+        "{}",
+        made.all()
+    );
+    None
+}
+
+/// Signs the administrator in with the CLI: with the one-time password,
+/// which is replaced on the way, or with the password an earlier test set.
+fn sign_in_administrator(hub: &Hub, one_time_password: Option<&str>) {
+    match one_time_password {
+        Some(otp) => hub.login("admin", "admin", otp, Some(ADMIN_PASSWORD), true),
+        None => hub.login("admin", "admin", ADMIN_PASSWORD, None, true),
+    }
+    .ok();
+}
+
+/// A started Hub on the systemd backend that deploys, with the
+/// administrator signed in. It requires all six protections where the
+/// host has them, and all but resource limits where the host's control
+/// groups cannot enforce those; the FastAPI test shows what `check` and a
+/// deployment say there.
+fn serving_hub(host: &HubConfig) -> Hub {
+    let controllers = missing_controllers();
+    let five = [
+        "fs_isolation",
+        "distinct_identity",
+        "survives_hub_restart",
+        "network_policy",
+        "peer_isolation",
+    ];
+    let require = if controllers.is_empty() {
+        None
+    } else {
+        eprintln!(
+            "NOT VERIFIED HERE: resource limits of the units: this host's control groups have \
+             no {} controller. Deploying with the other five protections required.",
+            controllers.join(", ")
+        );
+        Some(&five[..])
+    };
+    let mut hub = Hub::with_config(|_, port| hub_config(host, port, require));
+    let check = hub.operator(&["check"]);
+    assert_eq!(check.code, 0, "{}", check.all());
+    let otp = first_administrator(&hub);
+    hub.start();
+    sign_in_administrator(&hub, otp.as_deref());
+    hub
+}
+
+/// `openseat init` in a copy of a fixture; the type must be detected.
+fn init(hub: &Hub, fixture: &str, space: &str) -> PathBuf {
+    let dir = project(hub, fixture, space);
+    let ran = hub.cli("admin", Some(&dir), &["init"], None).ok();
+    let project_file = std::fs::read_to_string(dir.join("openseat.toml")).unwrap();
+    assert!(
+        project_file.contains(&format!("type = \"{fixture}\"")),
+        "{project_file}\n{}",
+        ran.all()
+    );
+    dir
+}
+
+/// Deploys a project. A failure shows the build's output, which the CLI
+/// prints, and the Hub's log.
+fn deploy(hub: &Hub, dir: &Path) -> common::Ran {
+    let started = Instant::now();
+    let deployed = hub.cli("admin", Some(dir), &["deploy"], None);
+    assert_eq!(
+        deployed.code,
+        0,
+        "{}\n--- the Hub's log ---\n{}",
+        deployed.all(),
+        hub.log()
+    );
+    eprintln!(
+        "{}: the deployment took {:.1}s",
+        dir.file_name().unwrap().to_string_lossy(),
+        started.elapsed().as_secs_f64()
+    );
+    deployed
+}
+
+/// The space's one ready instance.
+fn ready_instance(hub: &Hub, space: &str) -> String {
+    let token = hub.token("admin");
+    hub.wait_for("a ready instance", Duration::from_secs(60), || {
+        let instances = hub
+            .api(
+                "GET",
+                &format!("/api/v1/spaces/{space}/instances"),
+                Some(&token),
+                None,
+            )
+            .json();
+        let ready: Vec<String> = instances["items"]
+            .as_array()?
+            .iter()
+            .filter(|i| i["state"] == "ready")
+            .filter_map(|i| i["id"].as_str().map(str::to_owned))
+            .collect();
+        (ready.len() == 1).then(|| ready[0].clone())
+    })
+}
+
+/// What every instance on this backend must be, whatever it runs: a
+/// running unit of systemd, as a user of the range that is neither the
+/// Hub's nor root, in the network namespace its own network unit holds.
+/// Returns the unit's user.
+fn assert_sandboxed_unit(host: &HubConfig, instance: &str) -> u32 {
+    let unit = format!("openseat-i-{instance}.service");
+    let shown = systemctl(&[
+        "show",
+        &unit,
+        "-p",
+        "ActiveState",
+        "-p",
+        "User",
+        "-p",
+        "UMask",
+        "-p",
+        "NetworkNamespacePath",
+        "-p",
+        "BindsTo",
+    ]);
+    assert!(shown.contains("ActiveState=active"), "{shown}");
+    let user: u32 = shown
+        .lines()
+        .find_map(|l| l.strip_prefix("User="))
+        .and_then(|u| u.parse().ok())
+        .unwrap_or_else(|| panic!("the unit has no numeric user: {shown}"));
+    let [first, last] = host.isolation.uid_range;
+    assert!((first..=last).contains(&user), "{shown}");
+    assert_ne!(user, my_user_id());
+    assert!(shown.contains("UMask=0007"), "{shown}");
+    assert!(
+        shown.contains(&format!(
+            "NetworkNamespacePath=/run/openseat-netns/i-{instance}"
+        )),
+        "{shown}"
+    );
+    let network_unit = format!("openseat-n-i-{instance}.service");
+    assert!(shown.contains(&network_unit), "{shown}");
+    assert!(
+        systemctl(&["show", &network_unit, "-p", "ActiveState"]).contains("ActiveState=active"),
+        "the instance's network unit is not running"
+    );
+    user
+}
+
+/// Deletes the space and waits until its instance's unit is gone, so
+/// that the next test finds the host as this one found it.
+fn delete_space(hub: &Hub, space: &str, instance: &str) {
+    hub.cli("admin", None, &["delete", "--space", space, "--yes"], None)
+        .ok();
+    let unit = format!("openseat-i-{instance}.service");
+    hub.wait_for(
+        "the deleted space's unit to stop",
+        Duration::from_secs(60),
+        || {
+            let state = systemctl(&["show", &unit, "-p", "ActiveState", "-p", "LoadState"]);
+            (state.contains("ActiveState=inactive") || state.contains("LoadState=not-found"))
+                .then_some(())
+        },
+    );
+    // An instance that was stopped left at most its socket behind (R's
+    // httpuv and Streamlit do not remove theirs). The helper removes it
+    // and must not call that suspicious.
+    match helper_log() {
+        Some(log) => {
+            let alarms: Vec<&str> = log
+                .lines()
+                .filter(|line| line.contains("\"suspicious\"") && line.contains(&unit))
+                .collect();
+            assert!(alarms.is_empty(), "{alarms:?}");
+            assert!(log.contains(&unit), "the helper's log does not name {unit}");
+        }
+        None => eprintln!(
+            "NOT VERIFIED HERE: that the helper logged nothing suspicious when {unit} stopped: \
+             there is no helper.log beside the helper's configuration"
+        ),
+    }
+}
+
+/// The log of the helper `scripts/host-tests.sh` started: `helper.log`
+/// beside its configuration.
+fn helper_log() -> Option<String> {
+    let config = std::env::var_os("OPENSEAT_HOST_CONFIG")?;
+    std::fs::read_to_string(Path::new(&config).with_file_name("helper.log")).ok()
+}
+
+/// The environments in the helper's data directory that hold `marker`.
+fn environments_with(host: &HubConfig, marker: &str) -> Vec<PathBuf> {
+    std::fs::read_dir(host.server.data_dir.join("envs"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|env| env.join(marker).exists())
+        .collect()
+}
+
+/// A finished environment is the Hub's and read-only, whoever built it.
+fn assert_handed_over(env: &Path) {
+    let meta = env.metadata().unwrap();
+    assert_eq!(
+        meta.uid(),
+        my_user_id(),
+        "a finished environment is the Hub's"
+    );
+    assert_eq!(
+        meta.mode() & 0o222,
+        0,
+        "a finished environment is read-only"
+    );
 }
 
 fn served(hub: &Hub, token: &str) -> serde_json::Value {
@@ -150,22 +434,8 @@ fn served(hub: &Hub, token: &str) -> serde_json::Value {
 
 #[test]
 fn a_fastapi_space_is_deployed_and_served_from_a_unit_of_the_systemd_backend() {
-    let skip = std::env::var(SKIP_VARIABLE).ok();
-    match host_tests_can_run(missing(), skip.as_deref()) {
-        Ok(true) => {}
-        Ok(false) => return,
-        Err(why) => panic!("{why}"),
-    }
-    let host = host_config();
-    let me = std::fs::metadata("/proc/self").unwrap().uid();
-    let owner = std::fs::metadata(&host.server.data_dir)
-        .expect("the helper's data directory")
-        .uid();
-    assert_eq!(
-        me, owner,
-        "this test runs as the Hub's user, the owner of the data directory (user id {owner}); \
-         use `scripts/host-tests.sh`"
-    );
+    let Some(host) = host_or_skip() else { return };
+    let me = my_user_id();
     let controllers = missing_controllers();
     let limits_possible = controllers.is_empty();
 
@@ -209,12 +479,11 @@ fn a_fastapi_space_is_deployed_and_served_from_a_unit_of_the_systemd_backend() {
     }
     assert!(!report.contains("PARTIAL"), "{report}");
 
-    let otp = hub.operator(&["init-admin"]).ok().stdout.trim().to_owned();
+    let otp = first_administrator(&hub);
     let dir;
     let alice;
     let users = |hub: &mut Hub| -> (String, PathBuf) {
-        hub.login("admin", "admin", &otp, Some(ADMIN_PASSWORD), true)
-            .ok();
+        sign_in_administrator(hub, otp.as_deref());
         let made = hub
             .cli(
                 "admin",
@@ -423,6 +692,359 @@ fn a_fastapi_space_is_deployed_and_served_from_a_unit_of_the_systemd_backend() {
     hub.stop();
     // Units are not the Hub's children: they stay until the helper is
     // asked to stop them. The runner ends them after the tests.
+}
+
+const SHINY_PYTHON: &str = "shiny-on-systemd";
+const STREAMLIT: &str = "streamlit-on-systemd";
+const SHINY_R: &str = "shiny-r-on-systemd";
+const PLUMBER: &str = "plumber-on-systemd";
+
+/// The headers of a WebSocket handshake a page of another site would send.
+fn foreign_websocket(cookie: &str) -> [(&'static str, &str); 6] {
+    [
+        ("Cookie", cookie),
+        ("Origin", "https://evil.example.com"),
+        ("Connection", "Upgrade"),
+        ("Upgrade", "websocket"),
+        ("Sec-WebSocket-Version", "13"),
+        ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+    ]
+}
+
+/// Whether a version such as `3.13.1` is at least `major.minor`.
+fn python_is_at_least(version: &str, major: u32, minor: u32) -> bool {
+    let mut parts = version.split('.').map(|part| part.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(have_major), Some(have_minor)) => (have_major, have_minor) >= (major, minor),
+        _ => false,
+    }
+}
+
+/// An instance's socket, as the Hub's user sees it.
+fn socket_of(instance: &str) -> std::fs::Metadata {
+    let path = Path::new(openseat_types::paths::DEFAULT_RUN_DIR)
+        .join("i")
+        .join(instance)
+        .join(openseat_types::paths::SOCKET_NAME);
+    std::fs::metadata(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+#[test]
+fn a_shiny_for_python_space_serves_its_page_and_a_websocket_from_a_unit_in_its_own_network() {
+    let Some(host) = host_or_skip() else { return };
+    let mut hub = serving_hub(&host);
+    let hub_jar = hub.browser_sign_in("admin", ADMIN_PASSWORD);
+
+    let dir = init(&hub, "shiny-python", SHINY_PYTHON);
+    deploy(&hub, &dir);
+    let (page, jar) = hub.open_space(SHINY_PYTHON, "/", &hub_jar);
+    assert_eq!(page.status, 200, "{}", page.text());
+    assert!(page.text().contains("shiny"), "{}", page.text());
+    assert!(jar.has("openseat_route"), "{:?}", page.headers);
+    // A value the application computed, over a WebSocket that crosses the
+    // Hub's proxy and the instance's Unix socket.
+    assert_eq!(
+        computed_by_shiny(&hub, SHINY_PYTHON, &jar, 6),
+        "computed:42"
+    );
+    let cookie = jar.header();
+    let foreign = hub.space(
+        SHINY_PYTHON,
+        "GET",
+        "/websocket/",
+        &foreign_websocket(&cookie),
+    );
+    assert_eq!(foreign.status, 403, "{}", foreign.text());
+
+    let instance = ready_instance(&hub, SHINY_PYTHON);
+    assert_sandboxed_unit(&host, &instance);
+    assert!(socket_of(&instance).file_type().is_socket());
+
+    // --- G-6 with a session: the Hub is killed, the unit is not, and the
+    // returning browser is served by the same instance ---
+    hub.kill();
+    hub.start();
+    assert_eq!(ready_instance(&hub, SHINY_PYTHON), instance);
+    let returned = hub.space(
+        SHINY_PYTHON,
+        "GET",
+        "/",
+        &[("Accept", "text/html"), ("Cookie", &cookie)],
+    );
+    assert_eq!(returned.status, 200, "{}", returned.text());
+    assert_eq!(
+        computed_by_shiny(&hub, SHINY_PYTHON, &jar, 3),
+        "computed:21"
+    );
+    delete_space(&hub, SHINY_PYTHON, &instance);
+}
+
+#[test]
+fn a_streamlit_space_serves_its_page_and_health_through_the_socket_wrapper_in_a_unit() {
+    let Some(host) = host_or_skip() else { return };
+    // The fixture's lockfile was made for Python 3.13.
+    let python = &host.interpreters.python[0];
+    assert!(
+        python_is_at_least(&python.version, 3, 13),
+        "the Streamlit fixture needs Python 3.13 or newer, and the helper's configuration lists \
+         {} at {}. Install one under /usr or /opt and name it in OPENSEAT_TEST_PYTHON for \
+         `scripts/host-tests.sh`",
+        python.version,
+        python.path.display()
+    );
+    let hub = serving_hub(&host);
+    let hub_jar = hub.browser_sign_in("admin", ADMIN_PASSWORD);
+
+    let dir = init(&hub, "streamlit", STREAMLIT);
+    deploy(&hub, &dir);
+    let (page, jar) = hub.open_space(STREAMLIT, "/", &hub_jar);
+    assert_eq!(page.status, 200, "{}", page.text());
+    assert!(
+        page.text().to_lowercase().contains("streamlit"),
+        "{}",
+        page.text()
+    );
+    let cookie = jar.header();
+    let health = hub.space(STREAMLIT, "GET", "/_stcore/health", &[("Cookie", &cookie)]);
+    assert_eq!(health.status, 200, "{}", health.text());
+    assert_eq!(health.text().trim(), "ok");
+
+    let instance = ready_instance(&hub, STREAMLIT);
+    assert_sandboxed_unit(&host, &instance);
+    // The wrapper binds the socket itself, under the unit's file mode
+    // mask: nobody outside the space's group and the Hub may connect.
+    let socket = socket_of(&instance);
+    assert!(socket.file_type().is_socket());
+    assert_eq!(socket.mode() & 0o007, 0, "{:o}", socket.mode());
+    // The build unit's environment holds the wrapper, written by the Hub.
+    let envs = environments_with(&host, "openseat/run-streamlit.py");
+    assert!(!envs.is_empty(), "no environment holds the wrapper");
+    for env in &envs {
+        assert_handed_over(env);
+        assert_eq!(
+            std::fs::read_to_string(env.join("openseat/run-streamlit.py")).unwrap(),
+            openseat_content::RUN_STREAMLIT.text
+        );
+    }
+    delete_space(&hub, STREAMLIT, &instance);
+}
+
+/// Whether the R tests run: yes when the helper's configuration lists an
+/// R, no with the skip variable, and otherwise a failure that names it.
+fn r_tests_can_run(host: &HubConfig, skip: Option<&str>) -> Result<bool, String> {
+    let why = if host.interpreters.r.is_empty() {
+        "the helper's configuration lists no R (`[[interpreters.r]]`)"
+    } else if host.repositories.r.is_none() {
+        "the helper's configuration names no R package repository (`repositories.r`)"
+    } else {
+        return Ok(true);
+    };
+    if skip == Some("1") {
+        eprintln!(
+            "SKIPPED: the R tests on the systemd backend did not run: {why} ({SKIP_R_VARIABLE}=1)"
+        );
+        return Ok(false);
+    }
+    Err(format!(
+        "the R tests on the systemd backend cannot run here: {why}. Install R (on Ubuntu: \
+         `apt-get install r-base-core r-base-dev`) and run `scripts/host-tests.sh`, which \
+         then lists it, or set {SKIP_R_VARIABLE}=1 where it is acceptable and visible that R \
+         content is not tested in the sandbox"
+    ))
+}
+
+/// The host for an R test, or `None` when the test is skipped by name.
+fn host_with_r_or_skip() -> Option<HubConfig> {
+    let host = host_or_skip()?;
+    let skip = std::env::var(SKIP_R_VARIABLE).ok();
+    match r_tests_can_run(&host, skip.as_deref()) {
+        Ok(true) => Some(host),
+        Ok(false) => None,
+        Err(why) => panic!("{why}"),
+    }
+}
+
+/// `init` for an R fixture. The project asks for the R that is installed,
+/// whatever version the lockfile was written with.
+fn init_r(hub: &Hub, host: &HubConfig, fixture: &str, space: &str) -> PathBuf {
+    let dir = init(hub, fixture, space);
+    assert!(dir.join(".Rprofile").is_file(), "the fixture has a profile");
+    let path = dir.join("openseat.toml");
+    let mut file: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    file["runtime"].as_table_mut().unwrap().insert(
+        "r".to_owned(),
+        host.interpreters.r[0].version.clone().into(),
+    );
+    std::fs::write(&path, file.to_string()).unwrap();
+    dir
+}
+
+/// Deploys an R project. When the build fails, the reason is most often
+/// the repository, so the message says how one is chosen.
+fn deploy_r(hub: &Hub, host: &HubConfig, dir: &Path) {
+    let deployed = hub.cli("admin", Some(dir), &["deploy"], None);
+    assert_eq!(
+        deployed.code,
+        0,
+        "the deployment failed. R packages come from {} through the build proxy; set \
+         OPENSEAT_TEST_R_REPOSITORY to an https repository that holds the versions in the \
+         fixture's renv.lock, and OPENSEAT_TEST_RENV_VERSION to the renv version it holds, \
+         for `scripts/host-tests.sh`:\n{}\n--- the Hub's log ---\n{}",
+        host.repositories.r.as_deref().unwrap_or("nowhere"),
+        deployed.all(),
+        hub.log()
+    );
+    assert!(
+        deployed.all().contains("building environment")
+            || deployed.all().contains("the environment exists already"),
+        "{}",
+        deployed.all()
+    );
+}
+
+/// The one R library a build unit restored that holds `package`: complete,
+/// with both launch scripts, the Hub's and read-only.
+fn assert_r_environment(host: &HubConfig, package: &str, others: &[&str]) {
+    let envs = environments_with(host, &format!("library/{package}/DESCRIPTION"));
+    assert_eq!(envs.len(), 1, "{envs:?}");
+    let env = &envs[0];
+    assert_handed_over(env);
+    for other in others {
+        assert!(
+            env.join("library")
+                .join(other)
+                .join("DESCRIPTION")
+                .is_file(),
+            "{other} is not in {}",
+            env.display()
+        );
+    }
+    for script in [openseat_content::RUN_SHINY_R, openseat_content::RUN_PLUMBER] {
+        let path = env.join("openseat").join(script.file_name);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), script.text);
+    }
+}
+
+#[test]
+fn a_shiny_for_r_space_is_restored_in_a_build_unit_and_served_with_its_websocket_from_a_unit() {
+    let Some(host) = host_with_r_or_skip() else {
+        return;
+    };
+    let hub = serving_hub(&host);
+    let hub_jar = hub.browser_sign_in("admin", ADMIN_PASSWORD);
+
+    let dir = init_r(&hub, &host, "shiny-r", SHINY_R);
+    let started = Instant::now();
+    deploy_r(&hub, &host, &dir);
+    eprintln!(
+        "shiny-r on systemd: the deployment took {:.1}s",
+        started.elapsed().as_secs_f64()
+    );
+
+    let (page, jar) = hub.open_space(SHINY_R, "/", &hub_jar);
+    assert_eq!(page.status, 200, "{}", page.text());
+    assert!(page.text().contains("shiny"), "{}", page.text());
+    assert!(jar.has("openseat_route"), "{:?}", page.headers);
+    let cookie = jar.header();
+    let script = hub.space(
+        SHINY_R,
+        "GET",
+        "/shared/shiny.min.js",
+        &[("Cookie", &cookie)],
+    );
+    assert_eq!(script.status, 200);
+    // The bundle carries a `.Rprofile`. It did not run when R started.
+    assert_eq!(
+        computed_by_shiny(&hub, SHINY_R, &jar, 6),
+        "computed:42 profile:not run"
+    );
+    let foreign = hub.space(SHINY_R, "GET", "/websocket/", &foreign_websocket(&cookie));
+    assert_eq!(foreign.status, 403, "{}", foreign.text());
+
+    let instance = ready_instance(&hub, SHINY_R);
+    assert_sandboxed_unit(&host, &instance);
+    // httpuv made the socket with the unit's file mode mask.
+    let socket = socket_of(&instance);
+    assert!(socket.file_type().is_socket());
+    assert_eq!(socket.mode() & 0o007, 0, "{:o}", socket.mode());
+    assert_r_environment(&host, "shiny", &["httpuv", "later", "Rcpp"]);
+    delete_space(&hub, SHINY_R, &instance);
+}
+
+#[test]
+fn a_plumber_space_is_restored_in_a_build_unit_and_answers_with_json_from_a_unit() {
+    let Some(host) = host_with_r_or_skip() else {
+        return;
+    };
+    let hub = serving_hub(&host);
+    let bearer = format!("Bearer {}", hub.token("admin"));
+    let get = |path: &str| hub.space(PLUMBER, "GET", path, &[("Authorization", &bearer)]);
+
+    let dir = init_r(&hub, &host, "plumber", PLUMBER);
+    let started = Instant::now();
+    deploy_r(&hub, &host, &dir);
+    eprintln!(
+        "plumber on systemd: the deployment took {:.1}s",
+        started.elapsed().as_secs_f64()
+    );
+
+    let root = get("/");
+    assert_eq!(root.status, 200, "{}", root.text());
+    assert_eq!(
+        root.json(),
+        serde_json::json!({"fixture": "plumber", "answer": 42, "profile": "not run"})
+    );
+    let sum = get("/sum?a=2&b=40");
+    assert_eq!(sum.json(), serde_json::json!({"sum": 42}), "{}", sum.text());
+    assert_eq!(get("/nothing-here").status, 404);
+
+    let instance = ready_instance(&hub, PLUMBER);
+    assert_sandboxed_unit(&host, &instance);
+    let socket = socket_of(&instance);
+    assert!(socket.file_type().is_socket());
+    assert_eq!(socket.mode() & 0o007, 0, "{:o}", socket.mode());
+    assert_r_environment(&host, "plumber", &["httpuv", "jsonlite"]);
+    delete_space(&hub, PLUMBER, &instance);
+}
+
+#[test]
+fn the_streamlit_fixture_is_refused_a_python_older_than_its_lockfile() {
+    assert!(python_is_at_least("3.13.18", 3, 13));
+    assert!(python_is_at_least("3.14", 3, 13));
+    assert!(python_is_at_least("4.0.0", 3, 13));
+    for older in ["3.12.3", "3.9", "2.7.18", "", "3", "three.13"] {
+        assert!(!python_is_at_least(older, 3, 13), "{older}");
+    }
+}
+
+#[test]
+fn a_host_without_r_fails_the_r_tests_unless_the_skip_is_said_aloud() {
+    let mut host = HubConfig::parse(
+        "[server]\nhub_host = \"hub.example\"\n[content]\nmode = \"subdomain\"\n\
+         domain = \"apps.example\"\n\
+         [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3.13\"\n",
+    )
+    .unwrap_or_else(|e| panic!("{}", e.message));
+    let without = |host: &HubConfig, part: &str| {
+        assert_eq!(r_tests_can_run(host, Some("1")), Ok(false));
+        for not_asked in [None, Some(""), Some("0"), Some("true")] {
+            let why = r_tests_can_run(host, not_asked).unwrap_err();
+            assert!(why.contains(part), "{why}");
+            assert!(why.contains("OPENSEAT_SKIP_R_TESTS=1"), "{why}");
+        }
+    };
+    without(&host, "lists no R");
+    host.interpreters
+        .r
+        .push(openseat_types::config::Interpreter {
+            version: "4.3.3".into(),
+            path: "/usr/bin/R".into(),
+        });
+    without(&host, "names no R package repository");
+    host.repositories.r = Some("https://packages.example/cran".into());
+    // With R and a repository the tests run, whatever the variable says.
+    assert_eq!(r_tests_can_run(&host, None), Ok(true));
+    assert_eq!(r_tests_can_run(&host, Some("1")), Ok(true));
 }
 
 #[test]

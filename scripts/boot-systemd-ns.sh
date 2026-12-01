@@ -39,11 +39,16 @@ fi
 mkdir -p "$state"
 test -s /etc/machine-id || systemd-machine-id-setup >/dev/null 2>&1
 nohup setsid unshare --pid --fork --mount --cgroup "$here/boot-systemd-ns.sh" inner > "$state/boot.log" 2>&1 &
+unshare=$!
 pid=
 for i in $(seq 30); do
-  # The newest such process: the one started just now.
-  pid=$(pgrep -n -f 'systemd --system --log-target=console' || true)
+  # The systemd this call started: the child of its own `unshare`. Not
+  # simply the newest systemd of that kind: while the new one is still
+  # starting, that is the systemd of another namespace, which would then
+  # be taken for this one.
+  pid=$(pgrep -P "$unshare" -f 'systemd --system --log-target=console' || true)
   if [ -n "$pid" ] && nsenter -t "$pid" -m -p systemctl is-system-running 2>/dev/null | grep -Eq 'running|degraded'; then break; fi
+  pid=
   sleep 1
 done
 if [ -z "$pid" ]; then

@@ -7,73 +7,11 @@
 
 mod common;
 
-use common::{ADMIN_PASSWORD, Hub, Jar, project};
-use futures_util::{SinkExt, StreamExt};
+use common::{ADMIN_PASSWORD, Hub, project};
 use std::time::Duration;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const SHINY: &str = "shiny-fixture";
 const STREAMLIT: &str = "streamlit-fixture";
-
-/// Opens the Shiny application's WebSocket as a browser with these
-/// cookies would, starts a session and returns the text the application
-/// computed.
-fn computed_by_shiny(hub: &Hub, jar: &Jar) -> String {
-    let host = hub.space_host(SHINY);
-    let port = hub.port;
-    let cookie = jar.header();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    runtime.block_on(async move {
-        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .unwrap();
-        let mut request = format!("ws://{host}/websocket/")
-            .into_client_request()
-            .unwrap();
-        request
-            .headers_mut()
-            .insert("Cookie", cookie.parse().unwrap());
-        // A browser names the page's origin, and the proxy checks it.
-        request
-            .headers_mut()
-            .insert("Origin", format!("http://{host}").parse().unwrap());
-        let (mut socket, response) = tokio_tungstenite::client_async(request, stream)
-            .await
-            .expect("the WebSocket opens through the proxy");
-        assert_eq!(response.status(), 101);
-        // What the browser's Shiny client sends first: the inputs, and
-        // that the output is on the page.
-        let init = serde_json::json!({
-            "method": "init",
-            "data": { "n": 6, ".clientdata_output_answer_hidden": false }
-        });
-        socket
-            .send(Message::Text(init.to_string().into()))
-            .await
-            .unwrap();
-        let mut seen = Vec::new();
-        let reading = async {
-            while let Some(message) = socket.next().await {
-                let Ok(Message::Text(text)) = message else {
-                    continue;
-                };
-                let text = text.to_string();
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
-                    && let Some(answer) = value["values"]["answer"].as_str()
-                {
-                    return Some(answer.to_owned());
-                }
-                seen.push(text);
-            }
-            None
-        };
-        let answer = tokio::time::timeout(Duration::from_secs(30), reading)
-            .await
-            .unwrap_or(None);
-        answer.unwrap_or_else(|| panic!("the application sent no computed value; it sent {seen:?}"))
-    })
-}
 
 fn deploy(hub: &Hub, fixture: &str, space: &str) {
     let dir = project(hub, fixture, space);
@@ -123,7 +61,10 @@ fn shiny_and_streamlit_serve_sessions_and_a_session_survives_a_hub_restart() {
     assert!(page.text().contains("shiny"), "{}", page.text());
     // The first request began a session: the browser is kept on its instance.
     assert!(jar.has("openseat_route"), "{:?}", page.headers);
-    assert_eq!(computed_by_shiny(&hub, &jar), "computed:42");
+    assert_eq!(
+        common::computed_by_shiny(&hub, SHINY, &jar, 6),
+        "computed:42"
+    );
     // A WebSocket from another site's page is refused.
     let foreign = hub.space(
         SHINY,
@@ -167,7 +108,10 @@ fn shiny_and_streamlit_serve_sessions_and_a_session_survives_a_hub_restart() {
         &[("Accept", "text/html"), ("Cookie", &cookie)],
     );
     assert_eq!(returned.status, 200, "{}", returned.text());
-    assert_eq!(computed_by_shiny(&hub, &jar), "computed:42");
+    assert_eq!(
+        common::computed_by_shiny(&hub, SHINY, &jar, 6),
+        "computed:42"
+    );
     assert_eq!(ready_instances(&hub, SHINY, &token), before);
 
     // --- G-1, Streamlit: the page and the health endpoint, through the

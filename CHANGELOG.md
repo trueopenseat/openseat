@@ -104,3 +104,5 @@ See the status and the known limitations in the [README](./README.md).
 - A published or signed release. The package has not been installed with
   `apt-get` on a normally booted host.
 - The client for macOS, Windows and aarch64.
+- The helper no longer reports the listening socket that R and Streamlit
+  leave behind as suspicious when an instance stops.

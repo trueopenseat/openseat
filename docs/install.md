@@ -26,7 +26,9 @@ development on a machine where every publisher is trusted.
 *   **R Shiny and Plumber were run with Ubuntu 24.04's R packages only.**
     See [content-types.md](./content-types.md#r-types) for the versions.
     R content needs R on the host and `repositories.r` set; see
-    [R content](#r-content).
+    [R content](#r-content). On the `systemd` backend they were deployed
+    in a systemd booted in private namespaces only, not yet on a normally
+    booted host.
 *   **No release has been published.** `scripts/build-release.sh` builds a
     `.deb` for Ubuntu 24.04 and an archive of the client. The installation
     is a script, `tests/e2e/install.sh`; see
@@ -458,8 +460,12 @@ default. Set at least:
     openseat-hub detect-interpreters
     ```
 
-    List only interpreters under `/usr`: that is what an instance's unit
-    can see.
+    List only interpreters a unit can see: those under `/usr`, and those
+    in an installation directory of their own elsewhere, such as
+    `/opt/python/3.13/bin/python3` or `/opt/R/4.4.1/bin/R`. The unit is
+    shown that directory (here `/opt/python/3.13`). An interpreter below
+    `/home` or `/root`, or directly in `/opt/bin`, does not work. A Python
+    under `/opt` was run that way; an R outside `/usr` was not.
 
 Leave `[isolation]`, `[tools]` and `[repositories]` as they are: all six
 protections required, the package's own uv, builds that reach `pypi.org`.
@@ -690,11 +696,41 @@ content only. For R:
 *   For a Posit Package Manager repository, renv asks for the packages
     pre-built for the distribution `repositories.r_platform` names. That
     path has not been run; only its address was checked.
-*   At a site whose network inspects TLS, set `SSL_CERT_FILE` on the Hub's
-    service. R builds get the same file as `CURL_CA_BUNDLE`.
+*   At a site whose network inspects TLS, set `SSL_CERT_FILE` on the
+    helper's service (`openseat-helper.service`; with the `process`
+    backend, on the Hub's). R builds get the same file as
+    `CURL_CA_BUNDLE`.
 
 `openseat-hub check` reports a listed R without `Rscript`, and a missing or
 refused `repositories.r`.
+
+On a host with the `systemd` backend, a build and an instance see `/usr`,
+`/etc/R` and little else. So:
+
+*   **R itself** must be under `/usr`, as Ubuntu's `r-base-core` is
+    (`/usr/bin/R`, `/usr/lib/R`, `/usr/share/R`, with its settings in
+    `/etc/R`), or in an installation directory of its own, such as
+    `/opt/R/4.4.1`. Only Ubuntu's R was run.
+*   **What packages are compiled with** must be under `/usr` too: the
+    compilers (`r-base-dev`) and the libraries the packages link to. For
+    the packages of the two R types, where the repository has no
+    pre-built ones: `apt-get install libuv1-dev zlib1g-dev libsodium-dev
+    libicu-dev libcurl4-openssl-dev`. A package that is linked to a
+    library needs it again when the instance runs.
+*   **The repository is reached through the Hub's build proxy only.** A
+    build unit has no network of its own. Every host a download uses
+    must be in `repositories.allowed_hosts`, including hosts the
+    repository redirects to: Posit Package Manager
+    (`packagemanager.posit.co`) sends some downloads to
+    `rspm-sync.rstudio.com`. A host that is missing is named in the
+    build log as refused.
+*   **Packages installed on the host are not used.** A build and an
+    instance see `/usr/lib/R/site-library`, but R is told to use the
+    restored library alone, so every package must be in `renv.lock`.
+*   **Build limits.** Compiling takes minutes and memory: `[builds]`
+    (`cpu`, `memory`, `timeout`) bounds the build unit. The fixtures of
+    the two R types took about three minutes each on the test machine
+    with eleven of their packages compiled, and half a minute with two.
 
 See [configuration.md](./configuration.md) for every key and
 [upgrade.md](./upgrade.md) for backup and restore.

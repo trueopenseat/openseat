@@ -15,13 +15,10 @@
 
 mod common;
 
-use common::{ADMIN_PASSWORD, Hub, Jar, hub_binary, project};
-use futures_util::{SinkExt, StreamExt};
+use common::{ADMIN_PASSWORD, Hub, hub_binary, project};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use std::time::Instant;
 
 const SKIP_VARIABLE: &str = "OPENSEAT_SKIP_R_TESTS";
 const REPOSITORY_VARIABLE: &str = "OPENSEAT_TEST_R_REPOSITORY";
@@ -268,65 +265,6 @@ fn assert_environment(env: &Path, packages: &[&str]) {
     assert!(found.1.is_empty(), "writable files: {:?}", found.1);
 }
 
-/// Opens the Shiny application's WebSocket as a browser with these
-/// cookies would, starts a session and returns the text the application
-/// computed for the input `n`.
-fn computed_by_shiny(hub: &Hub, jar: &Jar, n: u32) -> String {
-    let host = hub.space_host(SHINY);
-    let port = hub.port;
-    let cookie = jar.header();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    runtime.block_on(async move {
-        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .unwrap();
-        let mut request = format!("ws://{host}/websocket/")
-            .into_client_request()
-            .unwrap();
-        request
-            .headers_mut()
-            .insert("Cookie", cookie.parse().unwrap());
-        // A browser names the page's origin, and the proxy checks it.
-        request
-            .headers_mut()
-            .insert("Origin", format!("http://{host}").parse().unwrap());
-        let (mut socket, response) = tokio_tungstenite::client_async(request, stream)
-            .await
-            .expect("the WebSocket opens through the proxy");
-        assert_eq!(response.status(), 101);
-        // What the browser's Shiny client sends first: the inputs, and
-        // that the output is on the page.
-        let init = serde_json::json!({
-            "method": "init",
-            "data": { "n": n, ".clientdata_output_answer_hidden": false }
-        });
-        socket
-            .send(Message::Text(init.to_string().into()))
-            .await
-            .unwrap();
-        let mut seen = Vec::new();
-        let reading = async {
-            while let Some(message) = socket.next().await {
-                let Ok(Message::Text(text)) = message else {
-                    continue;
-                };
-                let text = text.to_string();
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
-                    && let Some(answer) = value["values"]["answer"].as_str()
-                {
-                    return Some(answer.to_owned());
-                }
-                seen.push(text);
-            }
-            None
-        };
-        let answer = tokio::time::timeout(Duration::from_secs(30), reading)
-            .await
-            .unwrap_or(None);
-        answer.unwrap_or_else(|| panic!("the application sent no computed value; it sent {seen:?}"))
-    })
-}
-
 #[test]
 fn a_machine_without_r_fails_the_r_tests_unless_the_skip_is_said_aloud() {
     let r = || R {
@@ -377,11 +315,11 @@ fn a_shiny_for_r_project_is_detected_deployed_and_served_with_its_websocket() {
     assert_eq!(script.status, 200);
     // The bundle carries a `.Rprofile`. It did not run when R started.
     assert_eq!(
-        computed_by_shiny(&hub, &jar, 6),
+        common::computed_by_shiny(&hub, SHINY, &jar, 6),
         "computed:42 profile:not run"
     );
     assert_eq!(
-        computed_by_shiny(&hub, &jar, 3),
+        common::computed_by_shiny(&hub, SHINY, &jar, 3),
         "computed:21 profile:not run"
     );
     // A WebSocket from another site's page is refused.
@@ -426,7 +364,7 @@ fn a_shiny_for_r_project_is_detected_deployed_and_served_with_its_websocket() {
     let (page, jar) = hub.open_space(SHINY, "/", &hub_jar);
     assert_eq!(page.status, 200, "{}", page.text());
     assert_eq!(
-        computed_by_shiny(&hub, &jar, 6),
+        common::computed_by_shiny(&hub, SHINY, &jar, 6),
         "computed:48 profile:not run"
     );
 }

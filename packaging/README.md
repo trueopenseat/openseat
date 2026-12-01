@@ -25,11 +25,30 @@ start and in `admin status`. Where all six hold, it says no such thing.
 *   **systemd 255 as PID 1 of private PID and mount namespaces inside a
     virtual machine** (no memory, pids or cpu controller; the machine's
     own network namespace): everything again, **with the network
-    namespaces of instances and builds** described below: 11 host tests
+    namespaces of instances and builds** described below: 15 host tests
     in 4 test programs, all passing. Limits cannot be seen there; the
-    tests say so and do not count them.
+    tests say so and do not count them. Since 2026-12-01 these include
+    **every built-in content type deployed through the Hub**: FastAPI,
+    Shiny for Python (with its WebSocket), Streamlit, Shiny for R (with
+    its WebSocket) and Plumber, each built in a build unit through the
+    relay and the build proxy and served from a unit in a network
+    namespace of its own. R was Ubuntu's 4.3.3; its packages came from a
+    repository on the machine's own loopback address, which the build
+    proxy reaches because the test configuration lists `localhost`
+    (never a default). In one run 30 of 32 packages were pre-built and
+    two compiled (C and C++); in another, Rcpp, httpuv, sass, stringi,
+    sodium, curl, cli, rlang, digest, later and jsonlite were all
+    compiled in the build unit, configure scripts included. Python was
+    3.13 under `/usr/local`, and in one run a Python under `/opt`.
 
 **Not run anywhere yet:**
+
+*   **Shiny for Python, Streamlit, Shiny for R and Plumber on the
+    `systemd` backend of a normally booted host**, and an R build in a
+    build unit **against Posit Package Manager** (with its redirect to a
+    second host). The host tests do both in CI once the host job installs
+    R, the libraries R packages are compiled with, and a Python 3.13 that
+    a unit can see; see "What was verified" for what it needs.
 
 *   **The network namespaces (pasta, the relay) on a normally booted
     host.** The same host tests run them in CI once the host job installs
@@ -113,7 +132,7 @@ Without `pasta` the helper refuses to start an instance with
 
 ## What was verified, and how to repeat it
 
-Kept as tests (`scripts/host-tests.sh`; 11 host tests in 4 test programs):
+Kept as tests (`scripts/host-tests.sh`; 15 host tests in 4 test programs):
 
 | What | Result |
 | --- | --- |
@@ -131,16 +150,32 @@ Kept as tests (`scripts/host-tests.sh`; 11 host tests in 4 test programs):
 | Hostile requests over the real socket (E12) | All refused and logged. |
 | The probe (`probe` operation) | 39 attempts in probe units. In the namespaced systemd 34 are refused; the 5 that are not are the limits. |
 | A unit whose start is still queued | systemd calls it `inactive`, as it calls a unit that has ended, and reports a job for it. Seen in 20 of 20 rounds when the question follows the start at once. The helper reads the job and counts the unit as starting. This was the cause of probes that misjudged on a busy machine: 1 of 22 probes with all cores busy, in the namespaced systemd. |
-| Stopping an instance | Nothing is left in `/run/openseat/i`, also when the instance left a private directory of its own user beside its socket. |
-| The Hub end to end | The FastAPI fixture is deployed through the Hub and served from a unit with a network namespace of its own; the Hub is killed and finds the instance again. With every protection present the default `isolation.require` deploys. |
+| Stopping an instance | Nothing is left in `/run/openseat/i`, also when the instance left a private directory of its own user beside its socket. The socket it listened on is removed without a `suspicious` line in the helper's log; a pipe, a set-id file or a second socket there still gets one. |
+| The Hub end to end, FastAPI | The fixture is deployed through the Hub and served from a unit with a network namespace of its own; the Hub is killed and finds the instance again. With every protection present the default `isolation.require` deploys. |
+| The Hub end to end, Shiny for Python | The page and a value computed over a WebSocket through the proxy, before and after the Hub is killed, from the same unit. |
+| The Hub end to end, Streamlit | The page and the health endpoint, through `run-streamlit.py`, which binds the instance's Unix socket inside the unit's filesystem view, system-call filter and umask 007. Needs Python 3.13 or newer. |
+| The Hub end to end, Shiny for R and Plumber | renv restores in a build unit: R's downloads go through the relay and the build proxy, the host's R libraries are hidden, and packages are compiled there. The instance starts with `--vanilla` under the sandbox; httpuv makes the socket with the unit's mask and the Hub connects through the access list. Without R these two tests fail, or are skipped by name with `OPENSEAT_SKIP_R_TESTS=1`. |
 
-To repeat, as root, with cargo, uv, a Python 3 under `/usr` and `passt`
-installed:
+To repeat, as root, with cargo, uv, `passt`, and a Python 3.13 or newer
+under `/usr` or `/opt` (the Streamlit fixture needs 3.13; the script takes
+`python3.13` from the `PATH`, or the interpreter `OPENSEAT_TEST_PYTHON`
+names):
 
 ```bash
 scripts/host-tests.sh              # boots systemd in namespaces if needed
 scripts/host-tests.sh --on-host    # on a normally booted TEST host
+scripts/host-tests.sh e2e plumber  # one test program, one test
 ```
+
+The two R tests also need R with the compilers (`apt-get install
+r-base-core r-base-dev`), the libraries the fixtures' packages are
+compiled with where the repository has no pre-built ones (`libuv1-dev
+zlib1g-dev libsodium-dev libicu-dev libcurl4-openssl-dev`), and a
+repository that holds the versions in the fixtures' `renv.lock` files:
+Posit Public Package Manager unless `OPENSEAT_TEST_R_REPOSITORY` names
+another (`OPENSEAT_TEST_RENV_VERSION` for the renv version it holds). The
+script lists the R it finds on the `PATH` and the repository's host in the
+test configuration.
 
 On a normally booted host the same tests then **require** the limits to
 hold, and the end-to-end test deploys with the default

@@ -1319,11 +1319,16 @@ fn a_space_is_not_removed_while_one_of_its_units_is_known() {
     chmod(&instance.run_dir.join("junk"), 0o000);
     symlink(&world.victim.file, instance.run_dir.join("link")).unwrap();
     chown(&instance.run_dir.join("link"), owner);
+    // Its own socket is among them: R's httpuv and Streamlit do not remove
+    // theirs. That is no incident, and is not logged as one.
+    let _socket = std::os::unix::net::UnixListener::bind(instance.run_dir.join("s")).unwrap();
+    chown(&instance.run_dir.join("s"), owner);
     let unit = instance_unit(&instance.id);
     world.done(Operation::Stop {
         unit: unit.clone(),
         grace_ms: 50,
     });
+    assert_eq!(world.events(Event::Suspicious), []);
     assert!(world.systemd.units().is_empty());
     assert_eq!(
         world.systemd.calls()[1..],
@@ -2252,6 +2257,39 @@ fn an_attack_on_a_peer_that_is_gone_was_not_made() {
     for check in checks_of_role(&checks, "first") {
         assert_eq!(check.outcome, ProbeOutcome::Refused, "{}", check.name);
     }
+}
+
+#[test]
+fn a_pipe_left_where_an_instance_s_socket_belongs_is_logged_as_suspicious() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    world.done(instance.start());
+    let user = world.uid_of(&instance.data_dir);
+    let pipe = instance.run_dir.join("s");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    chown(
+        &pipe,
+        Owner {
+            uid: user,
+            gid: user,
+        },
+    );
+    world.done(Operation::Stop {
+        unit: instance_unit(&instance.id),
+        grace_ms: 0,
+    });
+    assert!(!pipe.exists());
+    let suspicious = world.events(Event::Suspicious);
+    assert_eq!(suspicious.len(), 1, "{suspicious:?}");
+    assert!(
+        suspicious[0]
+            .message
+            .contains("1 sockets, pipes or devices"),
+        "{}",
+        suspicious[0].message
+    );
+    world.victim.assert_untouched();
 }
 
 #[test]

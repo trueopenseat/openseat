@@ -42,7 +42,9 @@ use openseat_types::helper_protocol::{
     Request, Response, ValidationContext, is_hub_unit,
 };
 use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId};
-use openseat_types::paths::{BUILD_PROXY_SOCKET_NAME, Layout, build_unit, instance_unit};
+use openseat_types::paths::{
+    BUILD_PROXY_SOCKET_NAME, Layout, SOCKET_NAME, build_unit, instance_unit,
+};
 use openseat_types::spec::Limits;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -725,7 +727,9 @@ impl Helper {
             Err(e) => return Err(e.into()),
         };
         let _guard = self.lock();
-        let removal = files::remove_foreign(&run, self.policy.hub.uid)?;
+        // The socket the instance listened on is expected there.
+        let removal =
+            files::remove_foreign(&run, self.policy.hub.uid, Some(OsStr::new(SOCKET_NAME)))?;
         self.note_removal(&instance_unit(instance), &removal);
         Ok(())
     }

@@ -37,8 +37,15 @@ from source, or build the package yourself.
     between applications, and none between an application and the Hub. The
     Hub says so at start, in `check` and in `admin status`.
 *   **Five content types work: FastAPI, Shiny for Python, Streamlit, Shiny
-    for R and Plumber.** The R types were run on the `process` backend
-    only, with R 4.3 and the packages of Posit Package Manager.
+    for R and Plumber.** The host tests deploy each of them through the
+    `systemd` backend: the environment is built in a build unit that
+    reaches only the Hub's build proxy, and the application is served
+    from a sandboxed unit in a network namespace of its own. That was run
+    in a systemd booted in private namespaces of a virtual machine, with
+    R 4.3 from Ubuntu and a repository on that machine. On a normally
+    booted host, and against Posit Package Manager, the four types other
+    than FastAPI have run on the `process` backend only; the CI host job
+    runs them on `systemd` once it installs R and a Python 3.13.
 
 Before it is used for code you do not trust, know what has **not** been
 done: nobody but its authors has read the helper and the proxy; it has run

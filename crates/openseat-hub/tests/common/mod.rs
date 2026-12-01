@@ -5,6 +5,7 @@
 
 #![allow(dead_code)]
 
+use futures_util::{SinkExt, StreamExt};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -12,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 pub const HUB_HOST: &str = "localhost";
 pub const CONTENT_DOMAIN: &str = "apps.test";
@@ -732,4 +735,64 @@ pub fn project(hub: &Hub, fixture_name: &str, name: &str) -> PathBuf {
         }
     }
     dir
+}
+
+/// Opens the Shiny application's WebSocket as a browser with these
+/// cookies would, starts a session and returns the text the application
+/// computed for the input `n`. The fixtures for Python and for R speak the
+/// same protocol.
+pub fn computed_by_shiny(hub: &Hub, space: &str, jar: &Jar, n: u32) -> String {
+    let host = hub.space_host(space);
+    let port = hub.port;
+    let cookie = jar.header();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async move {
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut request = format!("ws://{host}/websocket/")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("Cookie", cookie.parse().unwrap());
+        // A browser names the page's origin, and the proxy checks it.
+        request
+            .headers_mut()
+            .insert("Origin", format!("http://{host}").parse().unwrap());
+        let (mut socket, response) = tokio_tungstenite::client_async(request, stream)
+            .await
+            .expect("the WebSocket opens through the proxy");
+        assert_eq!(response.status(), 101);
+        // What the browser's Shiny client sends first: the inputs, and
+        // that the output is on the page.
+        let init = serde_json::json!({
+            "method": "init",
+            "data": { "n": n, ".clientdata_output_answer_hidden": false }
+        });
+        socket
+            .send(Message::Text(init.to_string().into()))
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        let reading = async {
+            while let Some(message) = socket.next().await {
+                let Ok(Message::Text(text)) = message else {
+                    continue;
+                };
+                let text = text.to_string();
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+                    && let Some(answer) = value["values"]["answer"].as_str()
+                {
+                    return Some(answer.to_owned());
+                }
+                seen.push(text);
+            }
+            None
+        };
+        let answer = tokio::time::timeout(Duration::from_secs(30), reading)
+            .await
+            .unwrap_or(None);
+        answer.unwrap_or_else(|| panic!("the application sent no computed value; it sent {seen:?}"))
+    })
 }
