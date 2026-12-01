@@ -4,13 +4,14 @@
 use crate::{Auth, DAY, MINUTE, SECOND, db, internal, random_value};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
-use openseat_store::model::{LoginAttempt, Millis, ServerRole, Token, User};
-use openseat_store::repo::{Store, StoreError};
+use openseat_store::model::{AttemptPolicy, LoginReservation, Millis, ServerRole, Token, User};
+use openseat_store::repo::Store;
 use openseat_types::api::auth::{CHANGE_TOKEN_PREFIX, MIN_PASSWORD_LEN, PasswordChangeRequired};
 use openseat_types::event::Event;
 use openseat_types::id::{SessionId, TokenId, UserId};
 use openseat_types::{Error, ErrorCode, Result};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 /// Failures that cost nothing. Each failure after them is delayed.
 pub const FREE_FAILURES: i64 = 5;
@@ -108,16 +109,16 @@ pub fn check_password_policy(password: &str) -> Result<()> {
     Ok(())
 }
 
+/// The throttling of failed sign-ins, as the store applies it.
+const POLICY: AttemptPolicy = AttemptPolicy {
+    free_failures: FREE_FAILURES,
+    first_delay: FIRST_DELAY,
+    max_delay: MAX_DELAY,
+};
+
 /// How long the next attempt must wait after `failures` failures in a row.
 pub fn delay_after(failures: i64) -> Millis {
-    if failures < FREE_FAILURES {
-        return 0;
-    }
-    let doublings = u32::try_from(failures - FREE_FAILURES).unwrap_or(u32::MAX);
-    match 1i64.checked_shl(doublings) {
-        Some(factor) if doublings < 20 => (FIRST_DELAY * factor).min(MAX_DELAY),
-        _ => MAX_DELAY,
-    }
+    POLICY.delay_after(failures)
 }
 
 fn invalid_credentials() -> Error {
@@ -161,25 +162,57 @@ pub(crate) fn is_change_token(token: &Token) -> bool {
 }
 
 impl<S: Store + Clone + 'static> Auth<S> {
+    /// Waits for a turn to hash. Each hash takes tens of megabytes and a
+    /// processor for tens of milliseconds, so only a few run at once; a
+    /// request that waits too long is turned away and can try again.
+    async fn hash_turn(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        let slots = Arc::clone(&self.inner.hash_slots);
+        match tokio::time::timeout(self.inner.config.hash_wait, slots.acquire_owned()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(closed)) => Err(internal(closed)),
+            Err(_) => Err(Error::new(
+                ErrorCode::AuthThrottled,
+                "The Hub is checking too many passwords at the moment. Wait a few seconds and \
+                 try again.",
+            )
+            .with_detail(serde_json::json!({ "retry_after_seconds": 5 }))),
+        }
+    }
+
     pub(crate) async fn hash_password(&self, password: &str) -> Result<String> {
         let hasher = self.inner.hasher;
         let password = password.to_owned();
-        // Hashing takes tens of milliseconds: keep it off the request threads.
-        tokio::task::spawn_blocking(move || hasher.hash(&password))
-            .await
-            .map_err(internal)?
+        let turn = self.hash_turn().await?;
+        // Hashing takes tens of milliseconds: keep it off the request
+        // threads. The turn goes into the thread, so that it is held until
+        // the hash is done even if the request is given up.
+        tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            hasher.hash(&password)
+        })
+        .await
+        .map_err(internal)?
     }
 
     async fn verify_password(&self, password: &str, stored: &str) -> Result<bool> {
         let hasher = self.inner.hasher;
         let (password, stored) = (password.to_owned(), stored.to_owned());
-        tokio::task::spawn_blocking(move || hasher.verify(&password, &stored))
-            .await
-            .map_err(internal)
+        let turn = self.hash_turn().await?;
+        tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            hasher.verify(&password, &stored)
+        })
+        .await
+        .map_err(internal)
     }
 
     /// Checks a user name and password, with throttling. Returns the
     /// account, which may still have to change its password.
+    ///
+    /// The attempt is counted before the password is looked at, in one
+    /// step in the database, so that attempts made at the same moment
+    /// cannot all be checked: no more pass than one after another would. A
+    /// success clears the count.
     ///
     /// Fails with `auth.throttled` while a delay runs and for every failure
     /// after the fifth in a row, and with `auth.invalid_credentials` for
@@ -196,18 +229,18 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
         let store = &self.inner.store;
         let now = self.now();
-        let attempt = store
-            .login_attempt(username, client_addr)
+        let user = store.user_by_name(username).await.map_err(db)?;
+        let reserved = store
+            .reserve_login_attempt(username, client_addr, now, POLICY)
             .await
             .map_err(db)?;
-        let user = store.user_by_name(username).await.map_err(db)?;
-        if let Some(a) = &attempt
-            && a.failures >= FREE_FAILURES
-            && now < a.next_allowed_at
-        {
-            self.sign_in_event("sign_in.throttled", user.as_ref(), client_addr);
-            return Err(throttled(a.next_allowed_at - now));
-        }
+        let failures = match reserved {
+            LoginReservation::Allowed(attempt) => attempt.failures,
+            LoginReservation::Refused(attempt) => {
+                self.sign_in_event("sign_in.throttled", user.as_ref(), client_addr);
+                return Err(throttled(attempt.next_allowed_at - now));
+            }
+        };
 
         // An unknown account costs one hash too.
         let stored = user
@@ -237,40 +270,12 @@ impl<S: Store + Clone + 'static> Auth<S> {
             }
         }
 
-        let failures = self.count_failure(username, client_addr, now).await?;
         if failures > FREE_FAILURES {
             self.sign_in_event("sign_in.throttled", user.as_ref(), client_addr);
             return Err(throttled(delay_after(failures)));
         }
         self.sign_in_event("sign_in.failed", user.as_ref(), client_addr);
         Err(refusal.unwrap_or_else(invalid_credentials))
-    }
-
-    /// Adds one failure to the count and returns the new count.
-    async fn count_failure(&self, username: &str, addr: IpAddr, now: Millis) -> Result<i64> {
-        let store = &self.inner.store;
-        let mut last = StoreError::Conflict;
-        // Another failure may be counted at the same moment: count again on
-        // top of it, so that none is lost.
-        for _ in 0..8 {
-            let current = store.login_attempt(username, addr).await.map_err(db)?;
-            let failures = current.as_ref().map_or(0, |a| a.failures) + 1;
-            let attempt = LoginAttempt {
-                created_at: current.as_ref().map_or(now, |a| a.created_at),
-                updated_at: now,
-                revision: current.as_ref().map_or(0, |a| a.revision),
-                user_name: username.to_owned(),
-                client_addr: addr,
-                failures,
-                next_allowed_at: now + delay_after(failures),
-            };
-            match store.put_login_attempt(&attempt).await {
-                Ok(stored) => return Ok(stored.failures),
-                Err(StoreError::Conflict) => last = StoreError::Conflict,
-                Err(e) => return Err(db(e)),
-            }
-        }
-        Err(db(last))
     }
 
     /// The user name is recorded only when it is an account's: what was
@@ -334,7 +339,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// Changes the password of an account that signed in with a one-time
     /// password, given the change token it received. The token works once.
-    /// All sessions of the account end.
+    /// All sessions of the account end and all its API tokens are revoked.
     pub async fn change_password_with_token(
         &self,
         change_token: &str,
@@ -363,8 +368,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Err(refused());
         };
         let user = self.store_new_password(user, new_password).await?;
-        store.delete_token(token.id).await.map_err(db)?;
-        self.end_sessions(user.id, None).await?;
+        self.revoke_credentials(user.id, None).await?;
         let mut event = Event::new("password.changed", now).actor(user.id, client_addr);
         event.detail = serde_json::json!({ "user": user.name, "one_time": true });
         self.record(event);
@@ -373,7 +377,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// Changes the password of a signed-in user, who proves the current
     /// one. The user's other sessions end; `keep` is the session the
-    /// request came with, if any. Wrong current passwords are throttled as
+    /// request came with, if any. All the user's API tokens are revoked,
+    /// the one the request came with too: whoever holds one signs in again
+    /// with the new password. Wrong current passwords are throttled as
     /// failed sign-ins are.
     pub async fn change_password(
         &self,
@@ -391,7 +397,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .check_password(&user.name, current_password, client_addr)
             .await?;
         let user = self.store_new_password(user, new_password).await?;
-        self.end_sessions(user.id, keep).await?;
+        self.revoke_credentials(user.id, keep).await?;
         let mut event =
             Event::new("password.changed", self.now()).actor(user.id, Some(client_addr));
         event.detail = serde_json::json!({ "user": user.name });
@@ -427,6 +433,24 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .map_err(db)?;
         self.inner.cache.invalidate_user(user);
         Ok(())
+    }
+
+    /// Ends everything that was issued under the old password: the
+    /// sessions and content sessions of a user, except `keep`, and all the
+    /// user's API tokens, here and in the cache. A password is changed or
+    /// reset because it may be known to someone else, and that someone may
+    /// have made a token with it.
+    pub(crate) async fn revoke_credentials(
+        &self,
+        user: UserId,
+        keep: Option<SessionId>,
+    ) -> Result<()> {
+        self.inner
+            .store
+            .delete_tokens_of_user(user)
+            .await
+            .map_err(db)?;
+        self.end_sessions(user, keep).await
     }
 
     /// A new one-time password and its hash.

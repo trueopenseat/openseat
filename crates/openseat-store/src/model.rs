@@ -266,6 +266,43 @@ pub struct LoginAttempt {
     pub next_allowed_at: Millis,
 }
 
+/// How failed sign-ins are throttled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttemptPolicy {
+    /// Attempts that are not delayed.
+    pub free_failures: i64,
+    /// The delay after the last free attempt. It doubles with each further
+    /// attempt.
+    pub first_delay: Millis,
+    /// The longest delay.
+    pub max_delay: Millis,
+}
+
+impl AttemptPolicy {
+    /// How long the next attempt must wait once `failures` are counted.
+    pub fn delay_after(&self, failures: i64) -> Millis {
+        if failures < self.free_failures {
+            return 0;
+        }
+        let doublings = u32::try_from(failures - self.free_failures).unwrap_or(u32::MAX);
+        match 1i64.checked_shl(doublings) {
+            Some(factor) if doublings < 20 => {
+                self.first_delay.saturating_mul(factor).min(self.max_delay)
+            }
+            _ => self.max_delay,
+        }
+    }
+}
+
+/// The answer to a sign-in attempt that asks to be counted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoginReservation {
+    /// The attempt is counted in the row and may go on.
+    Allowed(LoginAttempt),
+    /// A delay runs until the row's `next_allowed_at`. Nothing was counted.
+    Refused(LoginAttempt),
+}
+
 /// A sign-in session on the Hub host. Only the hash of its value is stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {

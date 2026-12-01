@@ -219,7 +219,8 @@ pub struct FoundToken {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TokenLookup {
     Found(Box<FoundToken>),
-    /// No such token, or its account is gone or disabled.
+    /// No such token, or its account is gone, disabled, or has a one-time
+    /// password it must replace first.
     Unknown,
     Expired,
     /// The database has been unreachable for too long to vouch for it.
@@ -451,6 +452,9 @@ impl<D: AccessSource> AccessCache<D> {
             return TokenLookup::Expired;
         }
         let user = match self.enabled_user(entry.token.user_id).await {
+            // An account with a one-time password can do nothing but
+            // replace it, with a token as little as with a session.
+            Lookup::Found(user) if user.user.must_change_password => return TokenLookup::Unknown,
             Lookup::Found(user) => user,
             Lookup::Missing => return TokenLookup::Unknown,
             Lookup::Unavailable(_) => return TokenLookup::Unavailable,

@@ -69,8 +69,9 @@ mkdir -p "$EVAL/hub" "$EVAL/hello"
 ```
 
 Keep this path short. Each instance listens on a Unix socket at
-`<data_dir>/run/i/<instance id>/s`, and Linux limits a socket path to 107
-bytes. A data directory path of up to about 80 bytes is safe.
+`<data_dir>/run/i/<instance id>/s`, which is 21 bytes longer than
+`data_dir`, and Linux limits a socket path to 107 bytes. Keep the path of
+`data_dir` under 80 bytes. The run for this guide used one of 85 bytes.
 
 ### 3. Write the configuration
 
@@ -248,7 +249,9 @@ The space is private, so a request needs a token. Create one:
 openseat tokens create --label curl --scope read
 ```
 
-The token's value is printed once. Put it in a variable:
+The command prints the token's id, user and expiry, and its value on the
+line that begins with `token:`. The value is printed once. Put it in a
+variable:
 
 ```bash
 export TOKEN="<the value that was printed>"
@@ -262,7 +265,9 @@ curl -H "Host: hello.apps.test:8080" -H "Authorization: Bearer $TOKEN" http://12
 
 The answer is `{"message":"hello from a space"}`.
 
-Without the token, the Hub answers with a redirect to its sign-in page.
+Without the token, curl gets status 401 with the code
+`auth.invalid_credentials`. A request that asks for HTML, as a browser's
+does, is redirected to the Hub's sign-in page instead.
 
 ### 12. Look around
 
@@ -291,7 +296,8 @@ openseat delete --yes
 Then stop the Hub with Ctrl-C in its terminal. With the `process` backend, an
 instance that is still running when the Hub stops is not stopped: it keeps
 running, and the next Hub on the same data directory adopts it. If you
-stopped the Hub first, find what is left with:
+stopped the Hub first, list what is left with the command below, and stop
+it with `pkill -f` and the same pattern:
 
 ```bash
 pgrep -af "$EVAL/hub/data"
@@ -339,9 +345,11 @@ With these names, curl needs no `Host` header:
 curl -H "Authorization: Bearer $TOKEN" http://hello.apps.localhost:8080/
 ```
 
-This variant was checked with curl only, on a machine whose resolver does not
-know `hub.localhost`. The sign-in pages were not opened in a browser for this
-guide.
+This variant was checked with curl only: the Hub answered on
+`hub.localhost` and the space on `hello.apps.localhost`. The machine's
+resolver did not know `hub.localhost`, so the client was not run against
+that name, and the `/etc/hosts` line was not tried. The sign-in pages were
+not opened in a browser.
 
 ### If something fails
 

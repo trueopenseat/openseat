@@ -1,0 +1,361 @@
+# Command reference
+
+Two programs: `openseat`, the client that publishers and administrators use,
+and `openseat-hub`, the server with the operator's commands.
+
+The text here follows the `--help` output of the binaries. Run any command
+with `--help` to see it.
+
+## `openseat`
+
+### Options of every command
+
+| Option | Meaning |
+| --- | --- |
+| `--json` | Print the result as JSON, in the shapes of the API. |
+| `--server <URL>` | The server address. Overrides the profile and `OPENSEAT_SERVER`. |
+| `--profile <NAME>` | The profile to use. Overrides `OPENSEAT_PROFILE`. |
+| `-h`, `--help` | Print help. |
+| `-V`, `--version` | Print the version. On `openseat` itself only. |
+
+Most commands about one space take `-s`, `--space <NAME>`. Without it the
+space is the one named in `openseat.toml` in the current directory.
+
+### Server, token and profiles
+
+The client keeps a server address and a token for each named profile in
+`config.toml` in the user's configuration directory. On Linux that is
+`~/.config/openseat/`, or `$XDG_CONFIG_HOME/openseat/`. The file holds
+tokens. The client refuses to read it if other users can read it.
+
+| Variable | Meaning |
+| --- | --- |
+| `OPENSEAT_SERVER` | The server address. |
+| `OPENSEAT_TOKEN` | A token. With `OPENSEAT_SERVER` also set, the configuration file is not read. This is the way for CI. |
+| `OPENSEAT_PROFILE` | The profile to use. The default profile is `default`. |
+| `OPENSEAT_CONFIG_DIR` | The directory of `config.toml`, instead of the platform's place. |
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success. |
+| 1 | The server refused or the operation failed, for example a failed deployment. |
+| 2 | The command line or a local file is wrong. |
+| 3 | Not signed in, or not allowed: every `auth.*` error. |
+| 4 | The server cannot be reached. |
+
+An error is printed with its code, such as `plan.lockfile_missing`. See
+[troubleshooting.md](./troubleshooting.md).
+
+### `openseat login`
+
+Sign in with a user name and password, and store a token.
+
+```bash
+openseat login --server https://hub.example.com --username alice
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-u`, `--username <USERNAME>` | The user name. Asked for when absent. |
+| `--password-stdin` | Read the password from the first line of standard input instead of asking. If the account has a one-time password, the second line is the new password. |
+| `--admin` | Ask for the admin scope as well. For users with the admin role. Needed for `openseat admin`. |
+| `--label <LABEL>` | What the token is for, shown in the list of tokens. |
+
+An account with a one-time password must set a new one of at least 12
+characters at its first sign-in. The stored token expires after 30 days.
+
+### `openseat logout`
+
+Delete the stored token and revoke it on the server.
+
+### `openseat whoami`
+
+Show the account and the server in use.
+
+### `openseat init`
+
+Write `openseat.toml` for a project directory.
+
+```bash
+openseat init
+```
+
+| Argument or option | Meaning |
+| --- | --- |
+| `[DIR]` | The project directory. Default `.`. |
+| `--type <NAME>` | The content type. It is written without asking the server. |
+| `--name <NAME>` | The space's name. By default the directory's name, in lower case with other characters as hyphens. |
+| `--title <TITLE>` | The space's title. |
+| `--force` | Replace an existing `openseat.toml`. |
+| `-y`, `--yes` | Answer yes to the offer to produce a lockfile with uv. |
+
+Without `--type`, the client sends the server the list of files and the text
+of a few small files, and the server answers which content types fit. This
+needs a sign-in. If several types fit equally well the client asks which one.
+
+`init` also reads the files of other tools. See
+[from-connect.md](./from-connect.md#what-openseat-init-reads).
+
+If the directory has a `requirements.txt` and no `uv.lock` or `pylock.toml`,
+`init` offers to run uv to write `pylock.toml`. Without uv on the machine it
+prints the command to run.
+
+### `openseat deploy`
+
+Bundle the project, upload it, deploy it, and follow the deployment to its
+end.
+
+```bash
+openseat deploy
+```
+
+| Argument or option | Meaning |
+| --- | --- |
+| `[DIR]` | The project directory. Default `.`. |
+| `--wait` | Queue behind a deployment in progress instead of being refused with `deploy.in_progress`. |
+| `--detach` | Start the deployment and return without following it. |
+| `--follow <ID>` | Follow a deployment that was started before, by its id. |
+| `-o`, `--output <FILE>` | Write the bundle to a file and stop. Nothing is sent. |
+
+The first deployment creates the space. The phases are `upload`, `plan`,
+`restore`, `start` and `activate`. If a deployment fails, the version that
+was active keeps serving.
+
+The bundle holds the files of the directory, except:
+
+*   what `.gitignore` and `.openseatignore` name; `.openseatignore` has the
+    syntax of `.gitignore`;
+*   the directories `.git`, `.venv`, `__pycache__` and `.Rproj.user`, and
+    any Python virtual environment;
+*   `renv/library` and `renv/staging`;
+*   files larger than 100 MiB.
+
+### `openseat status`
+
+Show a space and its instances.
+
+| Option | Meaning |
+| --- | --- |
+| `-s`, `--space <NAME>` | The space. |
+| `--all` | List every space you may see. |
+
+### `openseat logs`
+
+Print what a space's instances wrote.
+
+| Option | Meaning |
+| --- | --- |
+| `-s`, `--space <NAME>` | The space. |
+| `-f`, `--follow` | Keep printing new lines until interrupted. |
+| `--instance <ID>` | Only this instance. |
+| `--since <TIME>` | Only lines written at or after this time, like `2026-01-31T12:00:00Z`. |
+| `-n`, `--limit <LIMIT>` | The newest lines, at most this many. Default 50, at most 200. |
+
+### `openseat events`
+
+Print what happened to a space: deployments, instance starts and crashes
+with their reason codes, and changes.
+
+| Option | Meaning |
+| --- | --- |
+| `-s`, `--space <NAME>` | The space. |
+| `-f`, `--follow` | Keep printing new events until interrupted. |
+| `--since <TIME>` | Only events at or after this time. |
+| `-n`, `--limit <LIMIT>` | At most this many. By default all of them. |
+
+### `openseat versions`
+
+List the versions of a space.
+
+### `openseat rollback`
+
+Activate an earlier version.
+
+```bash
+openseat rollback 3
+```
+
+| Argument or option | Meaning |
+| --- | --- |
+| `<VERSION>` | The number of the version to activate. |
+| `-s`, `--space <NAME>` | The space. |
+| `--keep-settings` | Keep the space's current settings instead of bringing back those the version was deployed with. |
+| `--no-wait` | Return at once instead of waiting until the change has ended. |
+
+### `openseat settings`
+
+Show or change a space's settings without deploying.
+
+| Command | Meaning |
+| --- | --- |
+| `settings get` | Show what is set for the space. What is not shown has its default. |
+| `settings set <KEY=VALUE>...` | Set settings, as `<table>.<key>=<value>`. |
+| `settings unset <KEY>...` | Return settings to their default, by `<table>.<key>`. |
+
+```bash
+openseat settings set capacity.max_instances=5 resources.memory=2GiB launch.env.LOG_LEVEL=debug
+```
+
+`title=...` sets the title. `set` and `unset` take `-s`, `--space` and
+`--no-wait`. The keys are those of
+[project-file.md](./project-file.md).
+
+### `openseat secrets`
+
+A secret is a variable of the instances whose value the Hub stores sealed
+and never shows again.
+
+| Command | Meaning |
+| --- | --- |
+| `secrets list` | List the names. Values are never shown. |
+| `secrets set <NAME>` | Set a secret. The value is read from standard input, or asked for without echo. It is never an argument. |
+| `secrets unset <NAME>` | Remove a secret. |
+
+```bash
+openseat secrets set API_KEY
+```
+
+`set` and `unset` take `-s`, `--space`, `--no-wait`, and `--force`. Setting a
+secret replaces the instances; the Hub first waits for an instance with the
+new value to become ready. `--force` replaces the instances at once, for a
+space that cannot start as it is.
+
+### `openseat access`
+
+| Command | Meaning |
+| --- | --- |
+| `access show` | Show the visibility and the rules. |
+| `access visibility <VISIBILITY>` | Set who may open the space: `private`, `all_users` or `public`. |
+| `access grant --role <ROLE> (--user <NAME> \| --group <NAME>)` | Give a user or a group a role on the space: `viewer`, `collaborator` or `owner`. |
+| `access revoke (--user <NAME> \| --group <NAME>)` | Remove the rule of a user or a group. |
+
+```bash
+openseat access grant --user bob --role viewer
+```
+
+`public` is refused with `isolation.protection_missing` on a Hub that uses
+the `process` backend.
+
+### `openseat restart`
+
+Replace a space's instances. Takes `-s`, `--space` and `--no-wait`.
+
+### `openseat delete`
+
+Delete a space with its versions, settings and secrets.
+
+| Option | Meaning |
+| --- | --- |
+| `-s`, `--space <NAME>` | The space. |
+| `-y`, `--yes` | Do not ask for the space's name to confirm. |
+
+### `openseat content-types list`
+
+List the installed content types with the settings each reads from
+`[runtime]`.
+
+### `openseat tokens`
+
+Your own tokens.
+
+| Command | Meaning |
+| --- | --- |
+| `tokens list` | List your tokens. |
+| `tokens create --label <LABEL> --scope <SCOPE>` | Create a token. Its value is printed once. |
+| `tokens revoke <ID>` | Revoke a token by its id. |
+
+`--scope` is `read`, `deploy` or `deploy:<space>`, and may be repeated.
+`--expires <TIME>` sets when the token expires, like `2027-01-31T00:00:00Z`;
+by default in 30 days.
+
+```bash
+openseat tokens create --label ci --scope deploy:sales-dashboard
+```
+
+### `openseat admin`
+
+Administration. Needs the admin role and a token from `openseat login
+--admin`.
+
+| Command | Meaning |
+| --- | --- |
+| `admin users list [-q <TEXT>]` | List the accounts, or those whose name contains the text. |
+| `admin users show <NAME>` | Show one account. |
+| `admin users create <NAME> --role <ROLE> [--email <EMAIL>]` | Create an account. The role is `viewer`, `publisher` or `admin`. The one-time password is printed once. |
+| `admin users update <NAME>` | Change an account. Options: `--role <ROLE>`, `--email <EMAIL>`, `--no-email`, `--disable` (this ends its sessions), `--enable`, `--reset-password` (prints a new one-time password). |
+| `admin users delete <NAME> [-y]` | Delete an account. |
+| `admin groups list` | List the groups. |
+| `admin groups show <NAME>` | Show one group. |
+| `admin groups create <NAME> [--member <USER>]...` | Create a group. |
+| `admin groups add <NAME> <USER>...` | Add users to a group. |
+| `admin groups remove <NAME> <USER>...` | Remove users from a group. |
+| `admin groups delete <NAME>` | Delete a group. |
+| `admin tokens list [--user <NAME>]` | List tokens: your own, or another user's. |
+| `admin tokens create --label <LABEL> --scope <SCOPE> [--user <NAME>] [--expires <TIME>]` | Create a token, for yourself or another user. The scope is `read`, `deploy`, `deploy:<space>` or `admin`, and may be repeated. The value is printed once. |
+| `admin tokens revoke <ID>` | Revoke a token by its id. |
+| `admin status` | The node, backend, protections, database, versions and host budget. |
+
+```bash
+openseat admin users create alice --role publisher
+```
+
+## `openseat-hub`
+
+The commands that read the configuration take `--config <FILE>`. The default
+is `/etc/openseat/hub.toml`.
+
+### `openseat-hub serve`
+
+Run the server.
+
+```bash
+openseat-hub serve --config /etc/openseat/hub.toml
+```
+
+At start the Hub reads the configuration, checks the layout version of the
+data directory, applies database migrations, loads or creates the keys,
+loads the content types, cleans up what a stopped Hub left, and adopts the
+instances that are still running. Then it listens.
+
+On SIGINT or SIGTERM it finishes open requests and exits. It does not stop
+the instances.
+
+Only one Hub may use a data directory at a time.
+
+### `openseat-hub check`
+
+Validate the configuration and test the host, without starting the server.
+
+It prints the warnings, the addresses of the Hub and of spaces, the
+listener, each interpreter and uv as found or not, and each of the six
+protections with how it is established. It ends with a result line. The exit
+status is 0 when the Hub would serve deployments, and 1 otherwise.
+
+### `openseat-hub init-admin`
+
+Create the first administrator and print its one-time password.
+
+| Option | Meaning |
+| --- | --- |
+| `--username <USERNAME>` | The administrator's user name. Default `admin`. |
+| `--email <EMAIL>` | The email address. |
+
+The password is printed on standard output, the explanation on standard
+error. Run it while the Hub is stopped.
+
+### `openseat-hub detect-interpreters`
+
+Find installed Python and R and print them as `[[interpreters.*]]` entries
+for the configuration. Takes no `--config`.
+
+### `openseat-hub backup`
+
+```bash
+openseat-hub backup --config /etc/openseat/hub.toml /var/backups/openseat/2026-12-01
+```
+
+Write a consistent copy of the database and a copy of the keys into `<DIR>`,
+which must be empty or absent. It works while the Hub runs. See
+[upgrade.md](./upgrade.md).

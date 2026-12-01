@@ -1,0 +1,511 @@
+# Troubleshooting
+
+Every error of the Hub has a stable code of the form `<area>.<reason>`. The
+client prints it, the API returns it, and events and deployments carry it.
+This page has one entry for each code. A test in the source tree fails if a
+code has no entry here.
+
+## Finding out what happened
+
+Start with these three commands. Each takes `--space <NAME>`.
+
+```bash
+openseat status
+```
+
+```bash
+openseat events
+```
+
+```bash
+openseat logs
+```
+
+`status` shows the state of the space and of each instance. `events` lists
+each deployment, start and crash with its reason code. `logs` shows what the
+instances wrote. A failed `openseat deploy` prints the phase, the code, who
+must act, and the end of the log.
+
+Every response of the Hub has an `X-Openseat-Request-Id` header. An operator
+can find the request by that id in the Hub's log.
+
+For the operator:
+
+```bash
+openseat-hub check --config /etc/openseat/hub.toml
+```
+
+```bash
+openseat admin status
+```
+
+## Who must act
+
+Each code has a fault. It says who can make the error go away.
+
+| Fault | Who acts |
+| --- | --- |
+| caller | The person or script that sent the request: correct the request. |
+| bundle | The publisher: change the project and deploy again. |
+| operator | The operator: change the server's configuration or its host. |
+| hub | Nobody did anything wrong. Try again; if it repeats, tell the operator, and the operator reports a defect. |
+
+"HTTP" below is the status of the response. "none" means the code is not a
+response by itself: it appears as the error of a deployment or change, or as
+the reason of an event.
+
+## Signing in and permissions
+
+### `auth.invalid_credentials`
+
+HTTP 401. Fault: caller.
+
+The user name or password is wrong, the account is disabled, or the token is
+not valid or was revoked. A request to a space that is not public, sent
+without a token by a client that is not a browser, gets this code too. Sign
+in again with `openseat login`. If the
+password is lost, an administrator runs `openseat admin users update <name>
+--reset-password`.
+
+### `auth.token_expired`
+
+HTTP 401. Fault: caller.
+
+The token or the one-time password has passed its expiry. Sign in again with
+`openseat login`. In CI, create a new token with `openseat tokens create`
+and replace `OPENSEAT_TOKEN`. For an expired one-time password, an
+administrator resets the password.
+
+### `auth.throttled`
+
+HTTP 429. Fault: caller.
+
+Too many failed sign-in attempts. Wait, then try again with the right
+password. The response says when.
+
+### `auth.password_change_required`
+
+HTTP 403. Fault: caller.
+
+The account still has its one-time password. Run `openseat login`; it asks
+for a new password of at least 12 characters. A token cannot be used until
+the password is changed.
+
+### `auth.forbidden`
+
+HTTP 403. Fault: caller.
+
+You are signed in, and your role or the token's scopes do not allow this.
+Examples: a viewer deploys; a token with the scope `read` changes a space; an
+`openseat admin` command runs without a token from `openseat login --admin`.
+Ask an owner of
+the space for a role with `openseat access grant`, or an administrator for
+another account role, or sign in with the scope you need.
+
+### `auth.origin_refused`
+
+HTTP 403. Fault: caller.
+
+A browser request that changes something came from another origin than the
+Hub's own. This protects against cross-site requests. Use the Hub's pages or
+the `openseat` client. Behind a reverse proxy, the operator checks that the
+proxy passes the `Host`, and that its address is in
+`server.trusted_proxies`.
+
+## Requests
+
+### `request.invalid`
+
+HTTP 400. Fault: caller.
+
+The request cannot be read: a field is missing or has the wrong form, or the
+request breaks HTTP's rules. With status 421 it means the `Host` of the
+request is neither the Hub's host name nor a space's: use the Hub's own host
+name in `--server`. The message names what is wrong.
+
+### `request.not_found`
+
+HTTP 404. Fault: caller.
+
+The space, version, deployment, user, group or token does not exist, or you
+may not see it. Check the name. `openseat status --all` lists the spaces you
+may see.
+
+### `conflict.revision`
+
+HTTP 409. Fault: caller.
+
+Someone else changed the same thing since you read it. Read it again and
+repeat the change.
+
+### `conflict.name_taken`
+
+HTTP 409. Fault: caller.
+
+The name of the space, user or group is in use, or a space name is reserved.
+Choose another name. For a space, change `[space] name` in `openseat.toml`.
+
+## Settings
+
+### `settings.invalid`
+
+HTTP 400. Fault: caller.
+
+A setting has a value that breaks a rule. Examples: `min_instances` is
+greater than `max_instances`; a timeout is zero; `identity = "start"`, which
+is not available in this release; a variable name has a character that is
+not allowed. The message names the setting. Correct it in `openseat.toml` or
+in the `openseat settings set` command. See
+[project-file.md](./project-file.md).
+
+### `settings.reserved_name`
+
+HTTP 400. Fault: caller.
+
+A variable or secret has a name that only the Hub may set: a name that
+begins with `OPENSEAT_` or `CONNECT_`, or one of `PATH`, `HOME`, `TMPDIR`,
+`VIRTUAL_ENV`, `R_LIBS`, `R_LIBS_USER`, `R_LIBS_SITE`. Choose another name.
+
+### `settings.new_spec_not_ready`
+
+HTTP none. Fault: bundle.
+
+A change of settings or secrets, a restart or a rollback started an instance
+with the new values, and it did not become ready. The change was not
+applied. The instances that served before keep serving. Look at `openseat
+logs` for what the new instance wrote, correct the value, and repeat the
+change. For a space that cannot start at all without the new secret, use
+`openseat secrets set <NAME> --force`.
+
+## Deployments
+
+### `deploy.in_progress`
+
+HTTP 409. Fault: caller.
+
+The space has a deployment or change in progress. Wait for it to end, or run
+`openseat deploy --wait` to queue behind it.
+
+### `deploy.type_mismatch`
+
+HTTP 409. Fault: caller.
+
+The project file states another content type than the space has. A space
+keeps its type. Deploy to a space with another name, or delete the space
+with `openseat delete` and deploy again.
+
+### `deploy.bundle_rejected`
+
+HTTP 400. Fault: bundle.
+
+The Hub refused the archive. The detail says why:
+
+| Detail | Meaning | What to do |
+| --- | --- | --- |
+| `path_traversal` | A path in the archive leads outside the bundle. | Build the bundle with `openseat deploy`, not by hand. |
+| `outside_link` | A symbolic link points outside the bundle. | Remove the link, or replace it with the file. |
+| `device_file` | The archive holds a device file, socket or similar. | Remove it, or name it in `.openseatignore`. |
+| `too_large` | The bundle is larger than `limits.bundle_size`. | Leave data and build output out with `.openseatignore`. Otherwise the operator raises the limit. |
+| `too_many_files` | More files than `limits.bundle_files`. | The same. |
+
+### `deploy.interrupted`
+
+HTTP none. Fault: hub.
+
+The Hub stopped while the deployment or change was in progress. Nothing was
+activated; the version that was active is still active. Deploy again.
+
+### `deploy.cancelled`
+
+HTTP none. Fault: caller.
+
+The deployment was cancelled before it ended, for example because the space
+was deleted while it ran. Nothing was activated. Deploy again if you still
+want it.
+
+## The plan phase
+
+### `plan.unknown_type`
+
+HTTP none. Fault: bundle.
+
+`[space] type` names a content type this server does not have. `openseat
+content-types list` shows the installed types. `shiny-r` and `plumber` are
+not available in this release; see
+[content-types.md](./content-types.md#r-types-present-not-loaded).
+
+### `plan.invalid_project_file`
+
+HTTP none. Fault: bundle.
+
+`openseat.toml` is missing, is not valid TOML, has another `schema_version`
+than 1, has an unknown key, or has a value of the wrong form. The
+`streamlit` type also gives this code when its entrypoint file is not in the
+bundle. The message names the key. See
+[project-file.md](./project-file.md).
+
+### `plan.lockfile_missing`
+
+HTTP none. Fault: bundle.
+
+The bundle has no lockfile. A Python type needs `uv.lock` or `pylock.toml`
+at the root. Run `uv lock` in a project with a `pyproject.toml`. For a
+project with only a `requirements.txt`, `openseat init` offers to write
+`pylock.toml`. Check that `.gitignore` or `.openseatignore` does not leave
+the lockfile out.
+
+### `plan.missing_package`
+
+HTTP none. Fault: bundle.
+
+The lockfile does not list a package the content type needs to start the
+application. For `fastapi` and `shiny-python` that is `uvicorn`. Add it to
+the project's dependencies, write the lockfile again, and deploy.
+
+### `plan.limit_exceeded`
+
+HTTP none. Fault: operator.
+
+The space asks for more than the server allows: `max_instances`,
+`slots_per_instance`, `cpu`, `memory` or `pids` above the key of the same
+name in `[limits]`, or a `[launch] command` where
+`limits.allow_launch_override` is `false`. The message names the setting and
+the limit. The publisher lowers the value, or the operator raises the limit
+in `hub.toml`.
+
+### `plan.script_limit`
+
+HTTP none. Fault: hub.
+
+The content type's definition took too long or used too much memory while
+it read the bundle. The limits are `content_types.eval_timeout`,
+`content_types.eval_memory` and `content_types.max_file`. A very large
+lockfile can cause it; the operator can raise the limits. For a built-in
+type with an ordinary project this is a defect: report it.
+
+### `plan.script_error`
+
+HTTP none. Fault: hub.
+
+The content type's definition failed or returned something that is not a
+valid plan. The publisher cannot correct this. Report it with the message.
+
+## The restore phase
+
+The log that `openseat deploy` prints during `restore` is the output of the
+package installer. Read it first.
+
+### `restore.package_build_failed`
+
+HTTP none. Fault: bundle.
+
+A package could not be installed or built. Usual causes: the package has no
+pre-built file for this platform and Python version and needs a compiler or
+a system library; or the lockfile was written for another platform. The log
+names the package. Pin a version that has a pre-built file, or ask the
+operator to install the system library.
+
+### `restore.unsupported_source`
+
+HTTP none. Fault: bundle.
+
+The lockfile takes a package from a kind of source the Hub does not install
+from, such as a local path, a Git repository or an editable install. Publish
+the package to a package index, or use a released version.
+
+### `restore.interpreter_unavailable`
+
+HTTP none. Fault: operator.
+
+No interpreter in `hub.toml` fits the version the project asks for, through
+the type setting `python` or the lockfile's `requires-python`. The operator
+adds an `[[interpreters.python]]` entry; `openseat-hub detect-interpreters`
+lists what is installed. Or the publisher widens the version the project
+accepts.
+
+### `restore.repository_denied`
+
+HTTP none. Fault: operator.
+
+The lockfile names a package host that is not in
+`repositories.allowed_hosts`, or an R project is deployed and
+`repositories.r` is not set. The operator adds the host, or the publisher
+locks against an allowed repository.
+
+### `restore.repository_unreachable`
+
+HTTP none. Fault: operator.
+
+The build could not reach an allowed package host. The operator checks the
+Hub host's network, DNS and proxy settings. At a site whose network inspects
+TLS, set `SSL_CERT_FILE` or `UV_SYSTEM_CERTS` on the Hub's service. Then
+deploy again.
+
+### `restore.timeout`
+
+HTTP none. Fault: operator.
+
+The build took longer than `builds.timeout`. Deploy again: what was
+downloaded may be cached. If it repeats, the operator raises
+`builds.timeout`, or `builds.cpu` and `builds.memory`.
+
+## Instances
+
+These codes are the reason of an event, or the error of a deployment whose
+`start` phase failed. `openseat logs` shows what the instance wrote.
+
+### `instance.readiness_timeout`
+
+HTTP none. Fault: bundle.
+
+The instance started and did not answer its readiness check within
+`startup_timeout`. Usual causes: the application takes long to load; the
+`entrypoint` names the wrong module or object, so the server started
+something else or nothing; the application does not listen on the socket it
+was given. Check the logs. Raise `[capacity] startup_timeout` if the
+application is only slow.
+
+### `instance.exited_at_start`
+
+HTTP none. Fault: bundle.
+
+The process ended before it was ready. The event carries the exit code.
+Usual causes: an import error, a wrong `entrypoint`, a missing variable or
+secret, or an unsupported Streamlit version. The logs show the traceback.
+
+### `instance.oom_killed`
+
+HTTP none. Fault: bundle.
+
+The instance used more memory than `[resources] memory` and the kernel
+killed it. Raise the setting, up to the operator's `limits.memory`, lower
+`slots_per_instance` so that one instance serves fewer sessions, or make the
+application use less. The `process` backend does not limit memory and does
+not report this.
+
+### `instance.stopped`
+
+HTTP none. Fault: hub.
+
+The Hub stopped the instance on purpose: it was idle, it was drained after a
+new version or a change, it reached `max_lifetime`, or the space was
+deleted. This is the ordinary end of an instance. Nothing needs to be done.
+
+### `instance.lost`
+
+HTTP none. Fault: hub.
+
+The Hub found that an instance it believed to be running is gone, for
+example after a restart of the Hub or of the host. The Hub starts a new
+instance when a request needs one. Sessions on the lost instance ended. If
+it happens without a restart, the operator looks at the Hub's log.
+
+## Serving
+
+### `space.not_deployed`
+
+HTTP 404. Fault: caller.
+
+The space exists and has no active version. No deployment has succeeded yet.
+Run `openseat deploy`, and look at `openseat events` if a deployment failed.
+
+### `space.at_capacity`
+
+HTTP 503. Fault: operator.
+
+Every slot of the space is in use, the space is at `max_instances`, and the
+request waited `wait_timeout` or the waiting line was at `wait_limit`. Try
+again shortly. A publisher who may change the space raises
+`[capacity] max_instances` or `slots_per_instance`, up to the operator's
+limits.
+
+### `node.at_capacity`
+
+HTTP 503. Fault: operator.
+
+The host's budget is used up: `limits.host_instances` instances are running,
+or their memory adds up to `limits.host_memory`. No new instance can start.
+The operator raises the budget if the host has room, or lowers what spaces
+keep running.
+
+### `space.crash_loop`
+
+HTTP 503. Fault: bundle.
+
+Instances of the space crashed `dispatch.crash_threshold` times within
+`dispatch.crash_window`. The Hub stopped starting instances for every
+request and tries a probe start from time to time, with a growing pause.
+`openseat status` shows the state `crash_loop` and when the next probe start
+is. `openseat events` lists each crash with its reason and exit code, and
+`openseat logs` shows the output of the last instance. Correct the
+application and deploy, or go back with `openseat rollback`.
+
+## The host
+
+### `isolation.protection_missing`
+
+HTTP 503. Fault: operator.
+
+The backend lacks a protection that `isolation.require` lists. The Hub
+serves its API and refuses every deployment. `openseat-hub check` names the
+missing protection and what provides it. With the `systemd` backend this
+also appears when the helper cannot be reached. See the status of that
+backend in [install.md](./install.md#read-this-first).
+
+A Hub that uses the testing-only `process` backend gives this code, with
+status 503, when a space is made `public`. That backend does not isolate
+content, so the Hub does not show its spaces to the world. Use `private` or
+`all_users`.
+
+### `storage.no_space`
+
+HTTP 503. Fault: operator.
+
+The disk of the data directory is full. The operator frees space. The Hub
+removes unused environments after `retention.env_unused` and old logs after
+`retention.logs`; publishers can lower `[retention] versions_kept`.
+
+### `storage.database_unavailable`
+
+HTTP 503. Fault: operator.
+
+The Hub cannot read or write its database. The operator checks that
+`<data_dir>/hub.db` exists, that the Hub's user owns it, that the disk is
+not full or read-only, and that no second Hub uses the same data directory.
+While the database is away, spaces that are already serving keep serving to
+known viewers for up to `access.max_stale`.
+
+## Problems without a code
+
+### The Hub does not start
+
+`openseat-hub serve` prints one message and exits. The message names the key
+of `hub.toml` or the file that is wrong and says what to change. Run
+`openseat-hub check` for the full picture.
+
+*   `cannot listen on ...`: the port is in use, or it is below 1024 and the
+    Hub's user may not bind it.
+*   A message about the database and a running Hub: another Hub holds the
+    data directory. `openseat-hub init-admin` must run while the Hub is
+    stopped.
+*   A message about `layout_version`: the data directory was written by a
+    newer release. See [upgrade.md](./upgrade.md).
+
+### The client cannot reach the server
+
+Exit code 4. The address in `--server` or the profile is wrong, the Hub is
+not running, or a proxy from `HTTP_PROXY` or `HTTPS_PROXY` stands between;
+add the Hub's host to `NO_PROXY`.
+
+### A space opens the sign-in page again and again
+
+The browser does not keep the cookie. Over plain HTTP, cookies are set only
+with `server.allow_insecure_cookies = true`. Behind a reverse proxy, the
+proxy must send `X-Forwarded-Proto` and be listed in
+`server.trusted_proxies`.
+
+### The start fails with a message about a socket path
+
+The path of the instance's socket is longer than Linux allows. With the
+`process` backend the socket is under `<data_dir>/run`. Use a shorter
+`server.data_dir`.

@@ -5,8 +5,9 @@ use super::{
     token, user, version,
 };
 use crate::model::{
-    AccessRule, ChangeKind, ChangeState, DeploymentState, EnvironmentKind, EnvironmentState,
-    Identity, IdentityId, LoginAttempt, Principal, SecretChange, ServerRole, SpaceRole,
+    AccessRule, AttemptPolicy, ChangeKind, ChangeState, DeploymentState, EnvironmentKind,
+    EnvironmentState, Identity, IdentityId, LoginAttempt, LoginReservation, Principal,
+    SecretChange, ServerRole, SpaceRole,
 };
 use crate::repo::{Store, StoreError};
 use openseat_types::event::Event;
@@ -502,6 +503,17 @@ pub async fn tokens<S: Store>(store: &S) {
     store.delete_token(second.id).await.unwrap();
     store.delete_token(second.id).await.unwrap();
     assert_eq!(store.token_by_hash("hash-2").await.unwrap(), None);
+
+    // All tokens of one user go at once, and nobody else's.
+    let fourth = token(&ada, "hash-4");
+    let fifth = token(&ada, "hash-5");
+    let sixth = token(&bob, "hash-6");
+    for t in [&fourth, &fifth, &sixth] {
+        store.insert_token(t).await.unwrap();
+    }
+    assert_eq!(store.delete_tokens_of_user(ada.id).await.unwrap(), 2);
+    assert_eq!(store.delete_tokens_of_user(ada.id).await.unwrap(), 0);
+    assert_eq!(store.list_tokens(None).await.unwrap(), vec![sixth]);
 }
 
 pub async fn login_attempts<S: Store>(store: &S) {
@@ -583,6 +595,100 @@ pub async fn login_attempts<S: Store>(store: &S) {
     store.delete_login_attempt("bob", home).await.unwrap();
     store.delete_login_attempt("bob", home).await.unwrap();
     assert_eq!(store.login_attempt("bob", home).await.unwrap(), None);
+}
+
+/// An attempt is counted before it is checked, and refused while a delay
+/// runs.
+pub async fn reserved_login_attempts<S: Store>(store: &S) {
+    let home: IpAddr = "2001:db8::1".parse().unwrap();
+    let cafe: IpAddr = "192.0.2.7".parse().unwrap();
+    let policy = AttemptPolicy {
+        free_failures: 3,
+        first_delay: 1000,
+        max_delay: 3000,
+    };
+    let allowed = |r: LoginReservation| match r {
+        LoginReservation::Allowed(row) => row,
+        LoginReservation::Refused(row) => panic!("refused: {row:?}"),
+    };
+    let refused = |r: LoginReservation| match r {
+        LoginReservation::Refused(row) => row,
+        LoginReservation::Allowed(row) => panic!("allowed: {row:?}"),
+    };
+
+    // The free attempts pass at one moment, each counted.
+    for n in 1..=3 {
+        let row = allowed(
+            store
+                .reserve_login_attempt("ada", home, T0, policy)
+                .await
+                .unwrap(),
+        );
+        assert_eq!((row.failures, row.revision), (n, n));
+        assert_eq!(row.created_at, T0);
+    }
+    // The last free attempt started the first delay.
+    let stored = store.login_attempt("ada", home).await.unwrap().unwrap();
+    assert_eq!(stored.next_allowed_at, T0 + 1000);
+    // During the delay an attempt is refused and changes nothing.
+    let row = refused(
+        store
+            .reserve_login_attempt("ada", home, T0 + 999, policy)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(row, stored);
+    assert_eq!(
+        store.login_attempt("ada", home).await.unwrap(),
+        Some(stored)
+    );
+    // Other names and other addresses are not delayed by it.
+    allowed(
+        store
+            .reserve_login_attempt("ada", cafe, T0, policy)
+            .await
+            .unwrap(),
+    );
+    allowed(
+        store
+            .reserve_login_attempt("bob", home, T0, policy)
+            .await
+            .unwrap(),
+    );
+
+    // When the delay has passed one attempt passes, and the delay doubles
+    // up to the longest.
+    let row = allowed(
+        store
+            .reserve_login_attempt("ada", home, T0 + 1000, policy)
+            .await
+            .unwrap(),
+    );
+    assert_eq!((row.failures, row.next_allowed_at), (4, T0 + 3000));
+    refused(
+        store
+            .reserve_login_attempt("ada", home, T0 + 2999, policy)
+            .await
+            .unwrap(),
+    );
+    let row = allowed(
+        store
+            .reserve_login_attempt("ada", home, T0 + 3000, policy)
+            .await
+            .unwrap(),
+    );
+    assert_eq!((row.failures, row.next_allowed_at), (5, T0 + 6000));
+    assert_eq!((row.created_at, row.updated_at), (T0, T0 + 3000));
+
+    // Clearing the count, as a success does, gives the free attempts back.
+    store.delete_login_attempt("ada", home).await.unwrap();
+    let row = allowed(
+        store
+            .reserve_login_attempt("ada", home, T0 + 3001, policy)
+            .await
+            .unwrap(),
+    );
+    assert_eq!((row.failures, row.next_allowed_at), (1, T0 + 3001));
 }
 
 pub async fn sessions<S: Store>(store: &S) {

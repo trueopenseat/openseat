@@ -36,6 +36,7 @@ where
     crud::groups_and_identities(&open().await).await;
     crud::tokens(&open().await).await;
     crud::login_attempts(&open().await).await;
+    crud::reserved_login_attempts(&open().await).await;
     crud::sessions(&open().await).await;
     crud::access_rules(&open().await).await;
     crud::secrets(&open().await).await;
@@ -53,6 +54,7 @@ where
     concurrency::one_code_used_twice(&open().await).await;
     concurrency::version_numbers_are_distinct_and_consecutive(&open().await).await;
     concurrency::no_failed_sign_in_is_lost(&open().await).await;
+    concurrency::attempts_at_one_moment_pass_only_while_free(&open().await).await;
     concurrency::every_secret_change_raises_the_revision(&open().await).await;
 }
 

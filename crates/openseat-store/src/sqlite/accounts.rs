@@ -5,7 +5,10 @@ use super::{
     SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, json, map_error, parsed,
     repeated_insert, unmatched,
 };
-use crate::model::{Group, Identity, IdentityId, LoginAttempt, Millis, ServerRole, Token, User};
+use crate::model::{
+    AttemptPolicy, Group, Identity, IdentityId, LoginAttempt, LoginReservation, Millis, ServerRole,
+    Token, User,
+};
 use crate::repo::{GroupRepo, StoreError, StoreResult, TokenRepo, UserRepo};
 use openseat_types::id::{EventId, GroupId, TokenId, UserId};
 use sqlx::sqlite::SqliteRow;
@@ -512,6 +515,14 @@ impl TokenRepo for SqliteStore {
         Ok(())
     }
 
+    async fn delete_tokens_of_user(&self, user: UserId) -> StoreResult<u64> {
+        execute(
+            sqlx::query("DELETE FROM tokens WHERE user_id = ?").bind(user.to_string()),
+            &self.writer,
+        )
+        .await
+    }
+
     async fn delete_expired_tokens(&self, now: Millis) -> StoreResult<u64> {
         execute(
             sqlx::query("DELETE FROM tokens WHERE expires_at <= ?").bind(now),
@@ -565,6 +576,60 @@ impl TokenRepo for SqliteStore {
         )
         .await?;
         stored.ok_or(StoreError::Conflict)
+    }
+
+    async fn reserve_login_attempt(
+        &self,
+        user_name: &str,
+        client_addr: IpAddr,
+        now: Millis,
+        policy: AttemptPolicy,
+    ) -> StoreResult<LoginReservation> {
+        let addr = client_addr.to_string();
+        // The writer has one connection, so the read and the write of this
+        // transaction are one step for every other attempt.
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let current = fetch_opt(
+            sqlx::query("SELECT * FROM login_attempts WHERE user_name = ? AND client_addr = ?")
+                .bind(user_name)
+                .bind(&addr),
+            &mut *tx,
+            login_attempt_from,
+        )
+        .await?;
+        if let Some(row) = &current
+            && row.failures >= policy.free_failures
+            && now < row.next_allowed_at
+        {
+            return Ok(LoginReservation::Refused(row.clone()));
+        }
+        let failures = current.as_ref().map_or(0, |r| r.failures).saturating_add(1);
+        let stored = fetch_opt(
+            sqlx::query(
+                "INSERT INTO login_attempts (id, created_at, updated_at, revision, user_name,
+                    client_addr, failures, next_allowed_at)
+                 VALUES (?1, ?2, ?2, 1, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (user_name, client_addr) DO UPDATE SET
+                    updated_at = excluded.updated_at,
+                    revision = login_attempts.revision + 1,
+                    failures = excluded.failures,
+                    next_allowed_at = excluded.next_allowed_at
+                 RETURNING *",
+            )
+            .bind(EventId::new().to_string())
+            .bind(now)
+            .bind(user_name)
+            .bind(&addr)
+            .bind(failures)
+            .bind(now.saturating_add(policy.delay_after(failures))),
+            &mut *tx,
+            login_attempt_from,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)?;
+        stored
+            .map(LoginReservation::Allowed)
+            .ok_or_else(|| StoreError::Unavailable("the sign-in count was not stored".to_owned()))
     }
 
     async fn delete_login_attempt(&self, user_name: &str, client_addr: IpAddr) -> StoreResult<()> {

@@ -2038,3 +2038,272 @@ async fn the_local_provider_names_the_account_and_other_identities_are_found_by_
     let found = find_account(&hub.store, &external).await.unwrap().unwrap();
     assert_eq!(found.id, alice.id);
 }
+
+// ------------------------------------------- sign-ins at the same moment ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_many_wrong_guesses_made_at_once_only_the_free_ones_are_checked() {
+    let hub = hub().await;
+    hub.user("alice", ServerRole::Publisher).await;
+
+    let mut guesses = Vec::new();
+    for n in 0..40 {
+        let auth = hub.auth.clone();
+        guesses.push(tokio::spawn(async move {
+            auth.sign_in("alice", &format!("wrong guess {n}"), addr(A))
+                .await
+                .map(|_| ())
+        }));
+    }
+    let (mut refused, mut throttled) = (0, 0);
+    for guess in guesses {
+        match guess.await.unwrap().unwrap_err().code {
+            ErrorCode::AuthInvalidCredentials => refused += 1,
+            ErrorCode::AuthThrottled => throttled += 1,
+            // In particular never a conflict of the storage.
+            other => panic!("a guess was answered with {other:?}"),
+        }
+    }
+    assert_eq!(
+        (refused, throttled),
+        (5, 35),
+        "only the free attempts are checked"
+    );
+    assert_eq!(hub.events.count("sign_in.failed"), 5);
+
+    // The right password, tried while the delay runs, does not sign in:
+    // neither alone nor among others at the same moment.
+    let mut tries = Vec::new();
+    for _ in 0..8 {
+        let auth = hub.auth.clone();
+        tries.push(tokio::spawn(async move {
+            auth.sign_in("alice", PASSWORD, addr(A)).await.map(|_| ())
+        }));
+    }
+    for attempt in tries {
+        let err = attempt.await.unwrap().unwrap_err();
+        assert_eq!(err.code, ErrorCode::AuthThrottled);
+    }
+    assert_eq!(hub.events.count("sign_in.succeeded"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guesses_made_at_once_are_bounded_on_the_token_exchange_and_the_password_change_too() {
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+
+    let mut guesses = Vec::new();
+    for n in 0..20 {
+        let auth = hub.auth.clone();
+        guesses.push(tokio::spawn(async move {
+            let request = TokenRequest {
+                username: "alice".to_owned(),
+                password: format!("wrong guess {n}"),
+                label: String::new(),
+                admin: false,
+            };
+            auth.exchange_password(&request, addr(A)).await.map(|_| ())
+        }));
+    }
+    for n in 0..20 {
+        let auth = hub.auth.clone();
+        guesses.push(tokio::spawn(async move {
+            auth.change_password(
+                alice.id,
+                &format!("wrong guess {n}"),
+                "a new long password",
+                None,
+                addr(A),
+            )
+            .await
+            .map(|_| ())
+        }));
+    }
+    let (mut refused, mut throttled) = (0, 0);
+    for guess in guesses {
+        match guess.await.unwrap().unwrap_err().code {
+            ErrorCode::AuthInvalidCredentials => refused += 1,
+            ErrorCode::AuthThrottled => throttled += 1,
+            other => panic!("a guess was answered with {other:?}"),
+        }
+    }
+    // The two ways share one count for the name and address.
+    assert_eq!((refused, throttled), (5, 35));
+}
+
+#[tokio::test]
+async fn a_sign_in_that_cannot_get_a_turn_to_hash_is_turned_away_as_throttled() {
+    let mut config = config();
+    config.hash_parallelism = 1;
+    config.hash_wait = Duration::from_millis(30);
+    let hub = hub_with(config).await;
+    hub.user("alice", ServerRole::Publisher).await;
+
+    // Another request is hashing: the only turn is taken.
+    let turn = hub.auth.inner.hash_slots.clone().acquire_owned().await;
+    let err = hub
+        .auth
+        .sign_in("alice", PASSWORD, addr(A))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthThrottled);
+    assert!(err.message.contains("try again"), "{}", err.message);
+
+    drop(turn);
+    hub.auth.sign_in("alice", PASSWORD, addr(A)).await.unwrap();
+}
+
+#[test]
+fn only_a_few_passwords_are_hashed_at_once_by_default() {
+    let config = crate::AuthConfig::new("https://hub.example.com", config().space_origins);
+    assert!((1..=4).contains(&config.hash_parallelism));
+}
+
+// ------------------------------------- passwords and the tokens under them ----
+
+async fn login_token(hub: &Hub, name: &str, password: &str) -> String {
+    let request = TokenRequest {
+        username: name.to_owned(),
+        password: password.to_owned(),
+        label: "laptop".to_owned(),
+        admin: false,
+    };
+    hub.auth
+        .exchange_password(&request, addr(B))
+        .await
+        .unwrap()
+        .token
+}
+
+#[tokio::test]
+async fn a_password_reset_by_an_administrator_revokes_the_users_tokens() {
+    let hub = hub().await;
+    let root = hub.user("root", ServerRole::Admin).await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let root = hub.principal(&root).await;
+    let token = login_token(&hub, "alice", PASSWORD).await;
+    let roots = login_token(&hub, "root", PASSWORD).await;
+    // Used once, so that the cache holds it.
+    hub.auth.authenticate_bearer(&token, None).await.unwrap();
+
+    hub.auth.reset_password(&root, alice.id).await.unwrap();
+
+    let err = hub
+        .auth
+        .authenticate_bearer(&token, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthInvalidCredentials);
+    assert!(
+        hub.store
+            .list_tokens(Some(alice.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Nobody else's token is touched.
+    hub.auth.authenticate_bearer(&roots, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_token_of_an_account_that_must_change_its_password_is_refused_and_dies_with_the_change() {
+    let hub = hub().await;
+    let root = hub.user("root", ServerRole::Admin).await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let root = hub.principal(&root).await;
+    let reset = hub.auth.reset_password(&root, alice.id).await.unwrap();
+
+    // A token that is stored all the same, as one written by a request
+    // that raced the reset would be.
+    let value = format!("ost_{}", crate::random_value().unwrap());
+    let stale = openseat_store::model::Token {
+        id: openseat_types::id::TokenId::new(),
+        created_at: hub.now(),
+        updated_at: hub.now(),
+        revision: 1,
+        user_id: alice.id,
+        hash: openseat_secrets::token_hash(&value),
+        scopes: vec!["read".to_owned(), "deploy".to_owned()],
+        expires_at: hub.now() + DAY,
+        last_used_at: None,
+        label: "stale".to_owned(),
+    };
+    hub.store.insert_token(&stale).await.unwrap();
+    let err = hub
+        .auth
+        .authenticate_bearer(&value, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthInvalidCredentials);
+    assert!(
+        hub.auth
+            .decider()
+            .token(&TokenValue::new(value.clone()))
+            .await
+            .is_none()
+    );
+
+    // Choosing the new password with the change token revokes it for good.
+    let err = hub
+        .auth
+        .sign_in("alice", &reset.password, addr(A))
+        .await
+        .unwrap_err();
+    let change: PasswordChangeRequired = serde_json::from_value(err.detail.unwrap()).unwrap();
+    hub.auth
+        .change_password_with_token(&change.change_token, "a new long password", None)
+        .await
+        .unwrap();
+    assert!(
+        hub.store
+            .list_tokens(Some(alice.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let err = hub
+        .auth
+        .authenticate_bearer(&value, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthInvalidCredentials);
+}
+
+#[tokio::test]
+async fn changing_ones_own_password_revokes_all_ones_tokens_and_nobody_elses() {
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    hub.user("bob", ServerRole::Publisher).await;
+    let here = hub.sign_in("alice").await;
+    let first = login_token(&hub, "alice", PASSWORD).await;
+    let second = login_token(&hub, "alice", PASSWORD).await;
+    let bobs = login_token(&hub, "bob", PASSWORD).await;
+    for token in [&first, &second, &bobs] {
+        hub.auth.authenticate_bearer(token, None).await.unwrap();
+    }
+
+    hub.auth
+        .change_password(
+            alice.id,
+            PASSWORD,
+            "a new long password",
+            Some(here.session.id),
+            addr(A),
+        )
+        .await
+        .unwrap();
+
+    for token in [&first, &second] {
+        let err = hub.auth.authenticate_bearer(token, None).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::AuthInvalidCredentials);
+    }
+    hub.auth.authenticate_bearer(&bobs, None).await.unwrap();
+    // The session the change came from stays.
+    hub.auth
+        .authenticate_session(&here.value, None)
+        .await
+        .unwrap();
+    // A new token comes from signing in with the new password.
+    let fresh = login_token(&hub, "alice", "a new long password").await;
+    hub.auth.authenticate_bearer(&fresh, None).await.unwrap();
+}

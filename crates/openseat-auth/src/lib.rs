@@ -86,6 +86,23 @@ pub struct AuthConfig {
     pub cache_capacity: usize,
     /// The cost of a password hash.
     pub hash: HashParams,
+    /// How many passwords are hashed or verified at once. Each takes the
+    /// memory of `hash` and a processor.
+    pub hash_parallelism: usize,
+    /// How long a request waits for its turn to hash before it is turned
+    /// away with `auth.throttled`.
+    pub hash_wait: Duration,
+}
+
+/// The most passwords hashed at once, however many processors there are.
+const MAX_HASH_PARALLELISM: usize = 4;
+
+/// One hash for each processor, and at most four: with the default cost
+/// that is under 80 MiB, whatever number of sign-ins arrive together.
+fn default_hash_parallelism() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(MAX_HASH_PARALLELISM)
 }
 
 impl AuthConfig {
@@ -99,6 +116,8 @@ impl AuthConfig {
             max_stale: Duration::from_secs(300),
             cache_capacity: 10_000,
             hash: HashParams::default(),
+            hash_parallelism: default_hash_parallelism(),
+            hash_wait: Duration::from_secs(10),
         }
     }
 }
@@ -163,6 +182,8 @@ pub(crate) struct Inner<S> {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) config: AuthConfig,
     pub(crate) hasher: Hasher,
+    /// The turns to hash or verify a password.
+    pub(crate) hash_slots: Arc<tokio::sync::Semaphore>,
     /// Verified against when the account does not exist, so that an unknown
     /// name takes as long as a wrong password.
     pub(crate) dummy_hash: String,
@@ -206,10 +227,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 signer,
                 events,
                 clock,
-                config,
                 hasher,
+                hash_slots: Arc::new(tokio::sync::Semaphore::new(config.hash_parallelism.max(1))),
                 dummy_hash,
                 cache,
+                config,
             }),
         })
     }

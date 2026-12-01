@@ -85,8 +85,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(created)
     }
 
-    /// Replaces an account's password with a new one-time password and
-    /// ends its sessions.
+    /// Replaces an account's password with a new one-time password, ends
+    /// its sessions and revokes its API tokens.
     pub async fn reset_password(&self, actor: &Principal, user: UserId) -> Result<OneTimePassword> {
         require_admin(actor)?;
         let store = &self.inner.store;
@@ -100,7 +100,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         user.otp_expires_at = Some(now + ONE_TIME_PASSWORD_LIFE);
         user.updated_at = now;
         let user = store.update_user(&user).await.map_err(db)?;
-        self.end_sessions(user.id, None).await?;
+        self.revoke_credentials(user.id, None).await?;
         self.record(
             self.event_by("user.password_reset", actor)
                 .detail(json!({ "user": user.name })),

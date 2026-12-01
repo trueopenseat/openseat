@@ -1,7 +1,7 @@
 //! Cases with more than one writer.
 
 use super::{T0, auth_code, bundle, deployment, session, space, user, version};
-use crate::model::{DeploymentState, LoginAttempt, SecretChange};
+use crate::model::{AttemptPolicy, DeploymentState, LoginAttempt, LoginReservation, SecretChange};
 use crate::repo::{Store, StoreError};
 use std::net::IpAddr;
 
@@ -272,6 +272,40 @@ pub async fn no_failed_sign_in_is_lost<S: Store + Clone + 'static>(store: &S) {
     let end = store.login_attempt("ada", addr).await.unwrap().unwrap();
     assert_eq!(end.failures, WRITERS as i64);
     assert_eq!(end.revision, WRITERS as i64);
+}
+
+/// Many sign-in attempts for one name from one address ask to be counted
+/// at once. Only the free ones pass; the others are refused.
+pub async fn attempts_at_one_moment_pass_only_while_free<S: Store + Clone + 'static>(store: &S) {
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    let policy = AttemptPolicy {
+        free_failures: 5,
+        first_delay: 1000,
+        max_delay: 300_000,
+    };
+    let mut attempts = Vec::new();
+    for _ in 0..WRITERS * 4 {
+        let store = store.clone();
+        attempts.push(tokio::spawn(async move {
+            store
+                .reserve_login_attempt("ada", addr, T0, policy)
+                .await
+                .unwrap()
+        }));
+    }
+    let mut counts = Vec::new();
+    let mut refused = 0;
+    for attempt in attempts {
+        match attempt.await.unwrap() {
+            LoginReservation::Allowed(row) => counts.push(row.failures),
+            LoginReservation::Refused(_) => refused += 1,
+        }
+    }
+    counts.sort_unstable();
+    assert_eq!(counts, vec![1, 2, 3, 4, 5], "each free attempt passes once");
+    assert_eq!(refused, WRITERS * 4 - 5);
+    let end = store.login_attempt("ada", addr).await.unwrap().unwrap();
+    assert_eq!((end.failures, end.next_allowed_at), (5, T0 + 1000));
 }
 
 /// Many secrets of one space change at once. The secrets revision counts

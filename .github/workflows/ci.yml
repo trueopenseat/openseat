@@ -11,13 +11,27 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
+    env:
+      # The systemd conformance suite needs a host set up for it. This job
+      # is not one, so it says so here; the suite fails without this
+      # variable, so that a skipped security test is always visible.
+      OPENSEAT_SKIP_HOST_TESTS: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Format
         run: cargo fmt --all --check
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Dependency rule
         run: cargo xtask check-deps
+      - name: Build
+        run: cargo build --workspace --locked
+      # The tests create files owned by other users and start processes in
+      # their own groups, so they run as root. They build real Python
+      # environments and need the network.
       - name: Test
-        run: cargo test --workspace --locked
+        run: sudo --preserve-env=OPENSEAT_SKIP_HOST_TESTS,PATH env "PATH=$PATH" "$(which cargo)" test --workspace --locked

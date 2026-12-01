@@ -13,9 +13,10 @@
 //!   at `now` if `expires_at > now`.
 
 use crate::model::{
-    AccessRule, AuthCode, Bundle, Change, ChangeState, ContentSession, Deployment, DeploymentState,
-    Environment, EnvironmentState, Group, Identity, IdentityId, Lease, LoginAttempt, Millis,
-    Principal, Secret, SecretChange, Session, Space, Token, User, Version,
+    AccessRule, AttemptPolicy, AuthCode, Bundle, Change, ChangeState, ContentSession, Deployment,
+    DeploymentState, Environment, EnvironmentState, Group, Identity, IdentityId, Lease,
+    LoginAttempt, LoginReservation, Millis, Principal, Secret, SecretChange, Session, Space, Token,
+    User, Version,
 };
 use openseat_types::event::Event;
 use openseat_types::id::{
@@ -184,6 +185,9 @@ pub trait TokenRepo: Send + Sync {
     -> impl Future<Output = StoreResult<()>> + Send;
     /// Does nothing if the token does not exist.
     fn delete_token(&self, id: TokenId) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Deletes every token of the user, change tokens too. Returns how
+    /// many.
+    fn delete_tokens_of_user(&self, user: UserId) -> impl Future<Output = StoreResult<u64>> + Send;
     /// Deletes tokens that expired at or before `now`. Returns how many.
     fn delete_expired_tokens(&self, now: Millis) -> impl Future<Output = StoreResult<u64>> + Send;
 
@@ -200,6 +204,21 @@ pub trait TokenRepo: Send + Sync {
         &self,
         attempt: &LoginAttempt,
     ) -> impl Future<Output = StoreResult<LoginAttempt>> + Send;
+    /// Counts one sign-in attempt for the name and address and says
+    /// whether it may go on, in one step: of any number of attempts made at
+    /// the same moment, no more pass than the policy allows. An attempt is
+    /// refused, and not counted, while the row has used its free failures
+    /// and `now` is before its `next_allowed_at`. An allowed attempt adds
+    /// one to `failures` and sets `next_allowed_at` to `now` plus the
+    /// policy's delay for the new count. The caller clears the count when
+    /// the attempt turns out to be a success.
+    fn reserve_login_attempt(
+        &self,
+        user_name: &str,
+        client_addr: IpAddr,
+        now: Millis,
+        policy: AttemptPolicy,
+    ) -> impl Future<Output = StoreResult<LoginReservation>> + Send;
     /// Clears the count. Does nothing if there is none.
     fn delete_login_attempt(
         &self,

@@ -177,6 +177,8 @@ them.
 
 Later changes are made with `openseat access visibility`, not by deploying
 again. `public` is refused on a Hub that uses the `process` backend.
+Whether the project file's `visibility = "public"` is refused the same way
+at the first deployment was not tried.
 
 ## Changing settings without deploying
 
