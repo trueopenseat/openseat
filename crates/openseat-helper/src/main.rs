@@ -1,3 +1,204 @@
-//! The privileged helper of the systemd backend.
+//! `openseat-helper`: the root program of the systemd backend. Socket,
+//! caller check, request loop.
+//!
+//! ```text
+//! openseat-helper [--config FILE] [--socket PATH] [--hub-user NAME] [--run-dir DIR]
+//! openseat-helper launch -- COMMAND [ARGUMENT]...
+//! ```
+//!
+//! The first form serves the Hub's requests. The socket comes from
+//! `openseat-helper.socket` (socket activation); `--socket` binds a path
+//! instead, for experiments. The second form is the first program of an
+//! instance's unit; see `launch`.
 
-fn main() {}
+use openseat_helper::host::{self, Accounts};
+use openseat_helper::launch;
+use openseat_helper::log::{Event, Log, Record};
+use openseat_helper::request::{Helper, Policy};
+use openseat_helper::server::{self, ServerLimits};
+use openseat_helper::systemd::Bus;
+use openseat_helper::unit::Host;
+use openseat_types::config::HubConfig;
+use openseat_types::paths::{DEFAULT_CONFIG_FILE, DEFAULT_RUN_DIR};
+use std::ffi::OsString;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+/// Printed at every start, and said again in `packaging/README.md`.
+const UNVERIFIED: &str = "openseat-helper: WARNING: this helper and the sandbox it builds are \
+     UNVERIFIED. The unit template has not been validated by the experiments the \
+     specification requires (stage 1, section 6, question Q8; experiments E1 to E12 on \
+     Ubuntu 24.04). Do not rely on it as a security boundary.";
+
+const USAGE: &str = "usage: openseat-helper [--config FILE] [--socket PATH] [--hub-user NAME] \
+     [--run-dir DIR]\n       openseat-helper launch -- COMMAND [ARGUMENT]...";
+
+struct Options {
+    config: PathBuf,
+    socket: Option<PathBuf>,
+    hub_user: String,
+    run_dir: PathBuf,
+}
+
+fn options(mut args: impl Iterator<Item = OsString>) -> Result<Options, String> {
+    let mut options = Options {
+        config: DEFAULT_CONFIG_FILE.into(),
+        socket: None,
+        hub_user: "openseat".to_owned(),
+        run_dir: DEFAULT_RUN_DIR.into(),
+    };
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| {
+            args.next()
+                .ok_or_else(|| format!("`{name}` needs a value\n{USAGE}"))
+        };
+        match arg.to_str() {
+            Some("--config") => options.config = value("--config")?.into(),
+            Some("--socket") => options.socket = Some(value("--socket")?.into()),
+            Some("--run-dir") => options.run_dir = value("--run-dir")?.into(),
+            Some("--hub-user") => {
+                options.hub_user = value("--hub-user")?
+                    .into_string()
+                    .map_err(|_| "the user name is not valid text".to_owned())?;
+            }
+            _ => {
+                return Err(format!(
+                    "unknown argument `{}`\n{USAGE}",
+                    arg.to_string_lossy()
+                ));
+            }
+        }
+    }
+    Ok(options)
+}
+
+/// The socket to serve: the one systemd passed, or the path given.
+fn listener(options: &Options, hub: openseat_helper::files::Owner) -> Result<UnixListener, String> {
+    let Some(path) = &options.socket else {
+        let mut passed = listenfd::ListenFd::from_env();
+        return match passed.take_unix_listener(0) {
+            Ok(Some(listener)) => Ok(listener),
+            Ok(None) => Err(
+                "no socket was passed by systemd. Start the helper through \
+                 `openseat-helper.socket`, or give `--socket PATH` for an experiment"
+                    .to_owned(),
+            ),
+            Err(e) => Err(format!("the socket passed by systemd cannot be used: {e}")),
+        };
+    };
+    // A socket left by an earlier run. Only a socket is removed.
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        use std::os::unix::fs::FileTypeExt;
+        if !meta.file_type().is_socket() {
+            return Err(format!(
+                "`{}` exists and is not a socket",
+                path.display()
+            ));
+        }
+        std::fs::remove_file(path).map_err(|e| format!("cannot remove the old socket: {e}"))?;
+    }
+    let listener = UnixListener::bind(path)
+        .map_err(|e| format!("cannot listen on `{}`: {e}", path.display()))?;
+    // Only the Hub's user may connect. The caller's id is checked again
+    // for every connection.
+    std::os::unix::fs::chown(path, Some(hub.uid), Some(hub.gid))
+        .and_then(|()| std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)))
+        .map_err(|e| format!("cannot restrict `{}`: {e}", path.display()))?;
+    Ok(listener)
+}
+
+fn serve(options: &Options, log: &Log) -> Result<(), String> {
+    if !rustix::process::getuid().is_root() {
+        return Err("the helper must run as root; start it through its systemd unit".to_owned());
+    }
+    let text = std::fs::read_to_string(&options.config)
+        .map_err(|e| format!("cannot read `{}`: {e}", options.config.display()))?;
+    let config = HubConfig::parse(&text)
+        .map_err(|e| format!("`{}`: {}", options.config.display(), e.message))?;
+    let accounts =
+        Accounts::read().map_err(|e| format!("cannot read the host's accounts: {e}"))?;
+    let addresses =
+        host::addresses().map_err(|e| format!("cannot read the host's addresses: {e}"))?;
+    let launcher = std::env::current_exe()
+        .map_err(|e| format!("cannot find the helper's own path: {e}"))?;
+    let policy = Policy::from_config(
+        &config,
+        &options.run_dir,
+        &accounts,
+        &options.hub_user,
+        Host {
+            launcher,
+            addresses,
+        },
+    )?;
+    let listener = listener(options, policy.hub)?;
+    let bus = Bus::connect().map_err(|e| e.to_string())?;
+    log.write(&Record::new(
+        Event::Startup,
+        format!(
+            "serving the Hub's user, id {}; unit users from {} to {}",
+            policy.hub.uid, policy.uid_range.0, policy.uid_range.1
+        ),
+    ));
+    let helper = Arc::new(Helper::new(policy, Box::new(bus), log.clone()));
+    let error = server::serve(helper, listener, ServerLimits::default());
+    Err(format!("the socket failed: {error}"))
+}
+
+/// Runs the application of an instance with the environment read from
+/// standard input. Returns only when that failed.
+fn launch_application(argv: &[OsString]) -> String {
+    if let Err(why) = launch::check_user(rustix::process::getuid().as_raw()) {
+        return why;
+    }
+    let mut environment = Vec::new();
+    let read = std::io::stdin()
+        .lock()
+        .take(launch::MAX_ENVIRONMENT + 1)
+        .read_to_end(&mut environment);
+    if let Err(e) = read {
+        return format!("cannot read the environment from standard input: {e}");
+    }
+    match launch::command(&environment, argv) {
+        Ok(mut command) => {
+            let error = command.exec();
+            format!(
+                "cannot run `{}`: {error}",
+                argv.first()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            )
+        }
+        Err(why) => why,
+    }
+}
+
+fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|a| a == "launch") {
+        args.next();
+        if args.next().is_none_or(|a| a != "--") {
+            eprintln!("openseat-helper: `launch` is followed by `--` and a command\n{USAGE}");
+            return ExitCode::from(2);
+        }
+        let argv: Vec<OsString> = args.collect();
+        // The message goes to the instance's log file.
+        eprintln!("openseat-helper: {}", launch_application(&argv));
+        return ExitCode::from(126);
+    }
+    eprintln!("{UNVERIFIED}");
+    let log = Log::stderr();
+    let result = options(args).and_then(|options| serve(&options, &log));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            log.write(&Record::new(Event::Startup, format!("not started: {why}")));
+            ExitCode::FAILURE
+        }
+    }
+}

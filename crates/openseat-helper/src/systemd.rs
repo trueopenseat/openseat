@@ -1,0 +1,635 @@
+//! Starting, stopping and listing units: the only code that talks to
+//! systemd.
+//!
+//! `Systemd` is the small interface the rest of the helper uses. `Bus`
+//! implements it over D-Bus, calling `org.freedesktop.systemd1.Manager`
+//! directly. `fake::FakeSystemd` records what it is asked, for tests.
+//!
+//! NOT RUN: `Bus` has never talked to a systemd. This machine has none.
+//! Its method names, argument types and property names are taken from
+//! systemd's D-Bus documentation and must be confirmed by experiments E1
+//! to E6 on an Ubuntu 24.04 host. What is tested here is the stop
+//! sequence and the reading of unit states, against the fake.
+
+use crate::unit::{Handles, Unit, render};
+use openseat_types::helper_protocol::{UnitInfo, UnitState, is_hub_unit};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+/// Why systemd did not do what was asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SystemdError {
+    /// There is no such unit.
+    NotFound(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for SystemdError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SystemdError::NotFound(m) | SystemdError::Failed(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for SystemdError {}
+
+pub type Result<T> = std::result::Result<T, SystemdError>;
+
+/// What systemd knows about one unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnitRecord {
+    pub info: UnitInfo,
+    /// The numeric user the unit runs as, when it has one.
+    pub uid: Option<u32>,
+}
+
+pub const SIGTERM: i32 = 15;
+
+/// What the helper needs from systemd.
+pub trait Systemd: Send + Sync {
+    /// Starts a transient unit. `handles` are the open files its
+    /// descriptor properties stand for.
+    fn start(&self, unit: &Unit, handles: Handles<'_>) -> Result<()>;
+    /// Sends a signal to every process of a unit.
+    fn signal(&self, unit: &str, signal: i32) -> Result<()>;
+    /// Stops a unit: systemd asks, then kills after the unit's own stop
+    /// time-out.
+    fn stop(&self, unit: &str) -> Result<()>;
+    /// Forgets a failed unit.
+    fn reset_failed(&self, unit: &str) -> Result<()>;
+    /// One unit, or `None` when systemd does not know it.
+    fn status(&self, unit: &str) -> Result<Option<UnitRecord>>;
+    /// The Hub's units, and no other.
+    fn list(&self) -> Result<Vec<UnitRecord>>;
+}
+
+fn running(state: UnitState) -> bool {
+    matches!(state, UnitState::Activating | UnitState::Active)
+}
+
+/// How long the unit is given to disappear once systemd was told to stop
+/// it. The unit's own stop time-out is two seconds.
+const STOP_WAIT: Duration = Duration::from_secs(15);
+
+/// Stops a unit: asks its processes to end, waits up to `grace` for them
+/// to do so, then has systemd end what is left and forgets the unit.
+/// `poll` is how often the unit is looked at while waiting.
+pub fn stop_with_grace(
+    systemd: &dyn Systemd,
+    unit: &str,
+    grace: Duration,
+    poll: Duration,
+) -> Result<()> {
+    let Some(record) = systemd.status(unit)? else {
+        return Err(SystemdError::NotFound(format!("there is no unit `{unit}`")));
+    };
+    if running(record.info.state) && !grace.is_zero() {
+        // A unit whose processes are already gone has nothing to signal.
+        let _ = systemd.signal(unit, SIGTERM);
+        let deadline = Instant::now() + grace;
+        loop {
+            match systemd.status(unit)? {
+                Some(record) if running(record.info.state) => {}
+                _ => break,
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));
+        }
+    }
+    match systemd.stop(unit) {
+        Ok(()) | Err(SystemdError::NotFound(_)) => {}
+        Err(e) => return Err(e),
+    }
+    let deadline = Instant::now() + STOP_WAIT;
+    loop {
+        match systemd.status(unit)? {
+            Some(record) if running(record.info.state) => {}
+            _ => break,
+        }
+        if Instant::now() >= deadline {
+            return Err(SystemdError::Failed(format!(
+                "`{unit}` is still running {STOP_WAIT:?} after systemd was told to stop it"
+            )));
+        }
+        std::thread::sleep(poll);
+    }
+    // A unit that ended with a failure stays known until it is reset.
+    let _ = systemd.reset_failed(unit);
+    Ok(())
+}
+
+/// The state of a service from systemd's `ActiveState` and `SubState`.
+pub fn unit_state(active: &str, sub: &str) -> UnitState {
+    match (active, sub) {
+        ("activating", _) => UnitState::Activating,
+        // `RemainAfterExit` keeps a unit active after its program ended.
+        ("active", "exited") | ("inactive", _) => UnitState::Exited,
+        ("failed", _) => UnitState::Failed,
+        // `active`, `reloading`, `deactivating`, and anything a later
+        // systemd adds: something may still be running.
+        _ => UnitState::Active,
+    }
+}
+
+/// What the helper reports about a service, from its properties.
+/// `main_code` is systemd's `ExecMainCode`: 1 when the program exited, 2
+/// or 3 when a signal ended it.
+pub fn unit_info(
+    unit: &str,
+    active: &str,
+    sub: &str,
+    result: &str,
+    main_code: i32,
+    main_status: i32,
+) -> UnitInfo {
+    let state = unit_state(active, sub);
+    let ended = matches!(state, UnitState::Exited | UnitState::Failed);
+    UnitInfo {
+        unit: unit.to_owned(),
+        state,
+        exit_code: (ended && main_code == 1).then_some(main_status),
+        signal: (ended && matches!(main_code, 2 | 3)).then_some(main_status),
+        oom_killed: result == "oom-kill",
+    }
+}
+
+const DESTINATION: &str = "org.freedesktop.systemd1";
+const MANAGER_PATH: &str = "/org/freedesktop/systemd1";
+const MANAGER: &str = "org.freedesktop.systemd1.Manager";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const NO_SUCH_UNIT: &str = "org.freedesktop.systemd1.NoSuchUnit";
+
+/// systemd over the system bus.
+pub struct Bus {
+    connection: zbus::blocking::Connection,
+}
+
+impl Bus {
+    pub fn connect() -> Result<Self> {
+        let connection = zbus::blocking::Connection::system().map_err(|e| {
+            SystemdError::Failed(format!(
+                "cannot connect to the system bus: {e}. The helper needs systemd as the \
+                 host's service manager"
+            ))
+        })?;
+        Ok(Self { connection })
+    }
+
+    fn call<B>(&self, method: &str, body: &B) -> Result<zbus::Message>
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
+    {
+        self.connection
+            .call_method(Some(DESTINATION), MANAGER_PATH, Some(MANAGER), method, body)
+            .map_err(|e| bus_error(method, &e))
+    }
+
+    fn properties(&self, path: &OwnedObjectPath, interface: &str) -> Result<Props> {
+        let reply = self
+            .connection
+            .call_method(
+                Some(DESTINATION),
+                path.as_str(),
+                Some(PROPERTIES),
+                "GetAll",
+                &(interface,),
+            )
+            .map_err(|e| bus_error("GetAll", &e))?;
+        reply
+            .body()
+            .deserialize::<HashMap<String, OwnedValue>>()
+            .map(Props)
+            .map_err(|e| SystemdError::Failed(format!("systemd's answer cannot be read: {e}")))
+    }
+
+    fn record(&self, unit: &str, path: &OwnedObjectPath) -> Result<UnitRecord> {
+        let general = self.properties(path, "org.freedesktop.systemd1.Unit")?;
+        let service = self.properties(path, "org.freedesktop.systemd1.Service")?;
+        Ok(UnitRecord {
+            info: unit_info(
+                unit,
+                &general.text("ActiveState"),
+                &general.text("SubState"),
+                &service.text("Result"),
+                service.number("ExecMainCode"),
+                service.number("ExecMainStatus"),
+            ),
+            uid: service.text("User").parse().ok(),
+        })
+    }
+}
+
+struct Props(HashMap<String, OwnedValue>);
+
+impl Props {
+    fn text(&self, name: &str) -> String {
+        match self.0.get(name).map(|v| &**v) {
+            Some(Value::Str(text)) => text.to_string(),
+            _ => String::new(),
+        }
+    }
+
+    fn number(&self, name: &str) -> i32 {
+        match self.0.get(name).map(|v| &**v) {
+            Some(Value::I32(n)) => *n,
+            _ => 0,
+        }
+    }
+}
+
+fn bus_error(method: &str, error: &zbus::Error) -> SystemdError {
+    if let zbus::Error::MethodError(name, detail, _) = error {
+        let text = format!(
+            "systemd refused `{method}`: {}",
+            detail.as_deref().unwrap_or(name.as_str())
+        );
+        if name.as_str() == NO_SUCH_UNIT {
+            return SystemdError::NotFound(text);
+        }
+        return SystemdError::Failed(text);
+    }
+    SystemdError::Failed(format!("`{method}` could not be sent to systemd: {error}"))
+}
+
+/// The row of `ListUnitsByPatterns`: name, description, load state, active
+/// state, sub state, followed unit, object path, job id, job type, job
+/// path.
+type Listed = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    OwnedObjectPath,
+    u32,
+    String,
+    OwnedObjectPath,
+);
+
+impl Systemd for Bus {
+    fn start(&self, unit: &Unit, handles: Handles<'_>) -> Result<()> {
+        let properties = render(unit, handles).map_err(SystemdError::Failed)?;
+        // No auxiliary units.
+        let aux: Vec<(&str, Vec<(&str, Value<'_>)>)> = Vec::new();
+        // `fail`: do not replace a unit of this name that is queued.
+        self.call(
+            "StartTransientUnit",
+            &(unit.name.as_str(), "fail", properties, aux),
+        )?;
+        Ok(())
+    }
+
+    fn signal(&self, unit: &str, signal: i32) -> Result<()> {
+        self.call("KillUnit", &(unit, "all", signal))?;
+        Ok(())
+    }
+
+    fn stop(&self, unit: &str) -> Result<()> {
+        self.call("StopUnit", &(unit, "replace"))?;
+        Ok(())
+    }
+
+    fn reset_failed(&self, unit: &str) -> Result<()> {
+        self.call("ResetFailedUnit", &(unit,))?;
+        Ok(())
+    }
+
+    fn status(&self, unit: &str) -> Result<Option<UnitRecord>> {
+        let reply = match self.call("GetUnit", &(unit,)) {
+            Ok(reply) => reply,
+            Err(SystemdError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let path: OwnedObjectPath = reply
+            .body()
+            .deserialize()
+            .map_err(|e| SystemdError::Failed(format!("systemd's answer cannot be read: {e}")))?;
+        self.record(unit, &path).map(Some)
+    }
+
+    fn list(&self) -> Result<Vec<UnitRecord>> {
+        let states: Vec<&str> = Vec::new();
+        let patterns = vec!["openseat-i-*.service", "openseat-b-*.service"];
+        let reply = self.call("ListUnitsByPatterns", &(states, patterns))?;
+        let rows: Vec<Listed> = reply
+            .body()
+            .deserialize()
+            .map_err(|e| SystemdError::Failed(format!("systemd's answer cannot be read: {e}")))?;
+        let mut records = Vec::new();
+        for row in rows {
+            // The pattern is systemd's; the exact form is checked here.
+            if is_hub_unit(&row.0) {
+                records.push(self.record(&row.0, &row.6)?);
+            }
+        }
+        Ok(records)
+    }
+}
+
+pub mod fake {
+    //! A systemd that records what it is asked and keeps units in memory.
+
+    use super::{Result, SIGTERM, Systemd, SystemdError, UnitRecord};
+    use crate::unit::{Handles, Unit, Value, render};
+    use openseat_types::helper_protocol::{UnitInfo, UnitState};
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::FileExt;
+    use std::sync::Mutex;
+
+    /// One call the fake received.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Call {
+        Start(String),
+        Signal(String, i32),
+        Stop(String),
+        ResetFailed(String),
+    }
+
+    /// A unit the fake was asked to start.
+    #[derive(Clone, Debug)]
+    pub struct Started {
+        pub unit: Unit,
+        /// What could be read from the environment descriptor.
+        pub environment: Option<Vec<u8>>,
+        /// The device and inode of the log descriptor.
+        pub log: (u64, u64),
+    }
+
+    #[derive(Default)]
+    struct State {
+        units: BTreeMap<String, UnitRecord>,
+        started: Vec<Started>,
+        calls: Vec<Call>,
+        ignore_sigterm: bool,
+        fail_start: Option<String>,
+    }
+
+    #[derive(Default)]
+    pub struct FakeSystemd {
+        state: Mutex<State>,
+    }
+
+    impl FakeSystemd {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        fn state(&self) -> std::sync::MutexGuard<'_, State> {
+            self.state.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        pub fn calls(&self) -> Vec<Call> {
+            self.state().calls.clone()
+        }
+
+        pub fn started(&self) -> Vec<Started> {
+            self.state().started.clone()
+        }
+
+        pub fn units(&self) -> Vec<String> {
+            self.state().units.keys().cloned().collect()
+        }
+
+        /// Puts a unit there, as if something had started it.
+        pub fn insert(&self, info: UnitInfo, uid: Option<u32>) {
+            self.state()
+                .units
+                .insert(info.unit.clone(), UnitRecord { info, uid });
+        }
+
+        pub fn set_state(&self, unit: &str, state: UnitState, exit_code: Option<i32>) {
+            if let Some(record) = self.state().units.get_mut(unit) {
+                record.info.state = state;
+                record.info.exit_code = exit_code;
+            }
+        }
+
+        /// Units no longer end when asked to.
+        pub fn ignore_sigterm(&self) {
+            self.state().ignore_sigterm = true;
+        }
+
+        /// The next start fails with this message.
+        pub fn fail_next_start(&self, message: &str) {
+            self.state().fail_start = Some(message.to_owned());
+        }
+    }
+
+    impl Systemd for FakeSystemd {
+        fn start(&self, unit: &Unit, handles: Handles<'_>) -> Result<()> {
+            // What cannot be rendered could not be sent to a real systemd.
+            render(unit, handles).map_err(SystemdError::Failed)?;
+            let mut state = self.state();
+            state.calls.push(Call::Start(unit.name.clone()));
+            if let Some(message) = state.fail_start.take() {
+                return Err(SystemdError::Failed(message));
+            }
+            if state.units.contains_key(&unit.name) {
+                return Err(SystemdError::Failed(format!(
+                    "unit `{}` exists already",
+                    unit.name
+                )));
+            }
+            let environment = handles.environment.and_then(|fd| {
+                let file = std::fs::File::from(fd.try_clone_to_owned().ok()?);
+                let mut content = vec![0u8; 1 << 20];
+                let n = file.read_at(&mut content, 0).ok()?;
+                content.truncate(n);
+                Some(content)
+            });
+            let log = rustix::fs::fstat(handles.log)
+                .map(|s| (s.st_dev, s.st_ino))
+                .unwrap_or_default();
+            let uid = match unit.get("User") {
+                Some(Value::Str(user)) => user.parse().ok(),
+                _ => None,
+            };
+            state.units.insert(
+                unit.name.clone(),
+                UnitRecord {
+                    info: UnitInfo {
+                        unit: unit.name.clone(),
+                        state: UnitState::Active,
+                        exit_code: None,
+                        signal: None,
+                        oom_killed: false,
+                    },
+                    uid,
+                },
+            );
+            state.started.push(Started {
+                unit: unit.clone(),
+                environment,
+                log,
+            });
+            Ok(())
+        }
+
+        fn signal(&self, unit: &str, signal: i32) -> Result<()> {
+            let mut state = self.state();
+            state.calls.push(Call::Signal(unit.to_owned(), signal));
+            let ignore = state.ignore_sigterm;
+            match state.units.get_mut(unit) {
+                None => Err(SystemdError::NotFound(format!("no unit `{unit}`"))),
+                Some(record) => {
+                    if signal == SIGTERM && !ignore {
+                        record.info.state = UnitState::Failed;
+                        record.info.signal = Some(SIGTERM);
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        fn stop(&self, unit: &str) -> Result<()> {
+            let mut state = self.state();
+            state.calls.push(Call::Stop(unit.to_owned()));
+            match state.units.get(unit).map(|r| r.info.state) {
+                None => Err(SystemdError::NotFound(format!("no unit `{unit}`"))),
+                // A failed unit stays known until it is reset.
+                Some(UnitState::Failed) => Ok(()),
+                Some(_) => {
+                    state.units.remove(unit);
+                    Ok(())
+                }
+            }
+        }
+
+        fn reset_failed(&self, unit: &str) -> Result<()> {
+            let mut state = self.state();
+            state.calls.push(Call::ResetFailed(unit.to_owned()));
+            state.units.remove(unit);
+            Ok(())
+        }
+
+        fn status(&self, unit: &str) -> Result<Option<UnitRecord>> {
+            Ok(self.state().units.get(unit).cloned())
+        }
+
+        fn list(&self) -> Result<Vec<UnitRecord>> {
+            Ok(self.state().units.values().cloned().collect())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::{Call, FakeSystemd};
+    use super::*;
+
+    const UNIT: &str = "openseat-i-abcdefghijkl.service";
+    const POLL: Duration = Duration::from_millis(1);
+
+    fn active(fake: &FakeSystemd) {
+        fake.insert(
+            UnitInfo {
+                unit: UNIT.to_owned(),
+                state: UnitState::Active,
+                exit_code: None,
+                signal: None,
+                oom_killed: false,
+            },
+            Some(61200),
+        );
+    }
+
+    #[test]
+    fn a_unit_is_asked_first_and_then_stopped_and_forgotten() {
+        let fake = FakeSystemd::new();
+        active(&fake);
+        stop_with_grace(&fake, UNIT, Duration::from_secs(5), POLL).unwrap();
+        assert_eq!(
+            fake.calls(),
+            [
+                Call::Signal(UNIT.into(), SIGTERM),
+                Call::Stop(UNIT.into()),
+                Call::ResetFailed(UNIT.into()),
+            ]
+        );
+        assert!(fake.units().is_empty());
+    }
+
+    #[test]
+    fn a_unit_that_does_not_end_when_asked_is_stopped_after_the_grace_period() {
+        let fake = FakeSystemd::new();
+        active(&fake);
+        fake.ignore_sigterm();
+        let before = Instant::now();
+        stop_with_grace(&fake, UNIT, Duration::from_millis(60), POLL).unwrap();
+        assert!(before.elapsed() >= Duration::from_millis(60));
+        assert_eq!(fake.calls()[1], Call::Stop(UNIT.into()));
+        assert!(fake.units().is_empty());
+    }
+
+    #[test]
+    fn no_grace_means_no_asking() {
+        let fake = FakeSystemd::new();
+        active(&fake);
+        stop_with_grace(&fake, UNIT, Duration::ZERO, POLL).unwrap();
+        assert_eq!(fake.calls()[0], Call::Stop(UNIT.into()));
+    }
+
+    #[test]
+    fn a_unit_that_ended_is_released_without_a_signal() {
+        let fake = FakeSystemd::new();
+        active(&fake);
+        fake.set_state(UNIT, UnitState::Failed, Some(3));
+        stop_with_grace(&fake, UNIT, Duration::from_secs(5), POLL).unwrap();
+        assert_eq!(
+            fake.calls(),
+            [Call::Stop(UNIT.into()), Call::ResetFailed(UNIT.into())]
+        );
+        assert!(fake.units().is_empty());
+    }
+
+    #[test]
+    fn stopping_an_unknown_unit_is_not_found() {
+        let fake = FakeSystemd::new();
+        assert!(matches!(
+            stop_with_grace(&fake, UNIT, Duration::ZERO, POLL),
+            Err(SystemdError::NotFound(_))
+        ));
+        assert!(fake.calls().is_empty());
+    }
+
+    #[test]
+    fn states_are_read_from_systemds_words() {
+        for (active, sub, state) in [
+            ("activating", "start", UnitState::Activating),
+            ("active", "running", UnitState::Active),
+            ("active", "exited", UnitState::Exited),
+            ("deactivating", "stop-sigterm", UnitState::Active),
+            ("reloading", "reload", UnitState::Active),
+            ("failed", "failed", UnitState::Failed),
+            ("inactive", "dead", UnitState::Exited),
+            ("maintenance", "", UnitState::Active),
+        ] {
+            assert_eq!(unit_state(active, sub), state, "{active}/{sub}");
+        }
+    }
+
+    #[test]
+    fn the_exit_code_the_signal_and_an_oom_kill_are_reported() {
+        let exited = unit_info(UNIT, "failed", "failed", "exit-code", 1, 3);
+        assert_eq!(
+            (exited.exit_code, exited.signal, exited.oom_killed),
+            (Some(3), None, false)
+        );
+        let killed = unit_info(UNIT, "failed", "failed", "oom-kill", 2, 9);
+        assert_eq!(
+            (killed.exit_code, killed.signal, killed.oom_killed),
+            (None, Some(9), true)
+        );
+        let done = unit_info(UNIT, "active", "exited", "success", 1, 0);
+        assert_eq!((done.state, done.exit_code), (UnitState::Exited, Some(0)));
+        // A running unit has no exit code, whatever a property still holds
+        // from an earlier command.
+        let running = unit_info(UNIT, "active", "running", "success", 1, 0);
+        assert_eq!((running.exit_code, running.signal), (None, None));
+    }
+}

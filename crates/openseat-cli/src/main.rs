@@ -1,3 +1,116 @@
 //! The openseat command-line client.
 
-fn main() {}
+mod bundle;
+mod client;
+mod cmd;
+mod config;
+mod output;
+
+use clap::{Parser, Subcommand};
+use std::process::ExitCode;
+
+/// Deploy and operate spaces on an Open Seat Hub.
+#[derive(Parser)]
+#[command(name = "openseat", version, about, max_term_width = 100)]
+struct Cli {
+    /// Print the result as JSON, in the shapes of the API.
+    #[arg(long, global = true)]
+    json: bool,
+    /// The server address; overrides the profile and OPENSEAT_SERVER.
+    #[arg(long, global = true, value_name = "URL")]
+    server: Option<String>,
+    /// The profile to use; overrides OPENSEAT_PROFILE.
+    #[arg(long, global = true, value_name = "NAME")]
+    profile: Option<String>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Sign in with a user name and password, and store a token.
+    Login(cmd::login::LoginArgs),
+    /// Delete the stored token and revoke it on the server.
+    Logout,
+    /// Show the account and server in use.
+    Whoami,
+    /// Write openseat.toml for a project directory.
+    Init(cmd::init::InitArgs),
+    /// Bundle the project, upload it, deploy it and follow it to the end.
+    Deploy(cmd::deploy::DeployArgs),
+    /// Show a space and its instances, or every space with --all.
+    Status(cmd::space::StatusArgs),
+    /// Print what a space's instances wrote.
+    Logs(cmd::space::LogsArgs),
+    /// Print what happened to a space.
+    Events(cmd::space::EventsArgs),
+    /// List the versions of a space.
+    Versions(cmd::space::SpaceArg),
+    /// Activate an earlier version.
+    Rollback(cmd::space::RollbackArgs),
+    /// Show or change a space's settings without deploying.
+    Settings(cmd::space::SettingsArgs),
+    /// List, set or remove a space's secrets.
+    Secrets(cmd::space::SecretsArgs),
+    /// Show or change who may open and change a space.
+    Access(cmd::space::AccessArgs),
+    /// Replace a space's instances.
+    Restart(cmd::space::RestartArgs),
+    /// Delete a space with its versions, settings and secrets.
+    Delete(cmd::space::DeleteArgs),
+    /// The content types installed on the server.
+    ContentTypes(cmd::content_types::ContentTypesArgs),
+    /// Create, list and revoke your own tokens.
+    Tokens(cmd::admin::OwnTokensArgs),
+    /// Administration; needs the admin role and a token from `login --admin`.
+    Admin(cmd::admin::AdminArgs),
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let ctx = cmd::Ctx {
+        out: output::Output { json: cli.json },
+        overrides: config::Overrides {
+            server: cli.server,
+            profile: cli.profile,
+        },
+    };
+    let result = match cli.command {
+        Command::Login(args) => cmd::login::login(&ctx, args),
+        Command::Logout => cmd::login::logout(&ctx),
+        Command::Whoami => cmd::login::whoami(&ctx),
+        Command::Init(args) => cmd::init::init(&ctx, args),
+        Command::Deploy(args) => cmd::deploy::deploy(&ctx, args),
+        Command::Status(args) => cmd::space::status(&ctx, args),
+        Command::Logs(args) => cmd::space::logs(&ctx, args),
+        Command::Events(args) => cmd::space::events(&ctx, args),
+        Command::Versions(args) => cmd::space::versions(&ctx, args),
+        Command::Rollback(args) => cmd::space::rollback(&ctx, args),
+        Command::Settings(args) => cmd::space::settings(&ctx, args),
+        Command::Secrets(args) => cmd::space::secrets(&ctx, args),
+        Command::Access(args) => cmd::space::access(&ctx, args),
+        Command::Restart(args) => cmd::space::restart(&ctx, args),
+        Command::Delete(args) => cmd::space::delete(&ctx, args),
+        Command::ContentTypes(args) => cmd::content_types::run(&ctx, args),
+        Command::Tokens(args) => cmd::admin::own_tokens(&ctx, args),
+        Command::Admin(args) => cmd::admin::run(&ctx, args),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(failure) => {
+            ctx.out.failure(&failure);
+            ExitCode::from(failure.exit_code())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_command_line_definition_is_consistent() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+}

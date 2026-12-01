@@ -1,0 +1,915 @@
+//! Validation of every request against the configuration, and the
+//! operations themselves. Nothing unchecked reaches systemd or the disk.
+//!
+//! The request format is `openseat_types::helper_protocol`, shared with
+//! the Hub. What the Hub claims is never taken on trust:
+//!
+//! *   Ids have their exact form, or the message is not read at all.
+//! *   Every path that follows from an id is made here, from the helper's
+//!     own configuration, with `openseat_types::paths::Layout`.
+//! *   A path that must come from the request (bundle, working directory,
+//!     lockfile, interpreter) must have exactly the form the layout gives
+//!     it, and is then opened one part at a time without following a
+//!     link, beneath a directory the helper trusts.
+//! *   Limits are at or below `[limits]`. A build's limits come from
+//!     `[builds]`.
+//! *   The user of a unit is never in a request. It is the owner of the
+//!     space's data directory or of the build's directory, which only the
+//!     helper can set, and must lie inside `isolation.uid_range`.
+//!
+//! WHAT A TAKEN-OVER HUB CAN STILL DO, by design of the specification: run
+//! code of its choosing inside a sandbox, as the user of any space. It
+//! owns the bundles and the data directory, so it could do that anyway.
+//!
+//! KNOWN LIMIT, to be settled by the experiments: systemd mounts a unit's
+//! paths by name. The helper checks each directory through an open
+//! descriptor, but the Hub's user owns the directories above them and
+//! could swap one for a link between the check and the mount. The unit
+//! would then see another path of the host, with the rights of the
+//! space's unprivileged user only. Log and environment files are not
+//! affected: they are passed as open descriptors.
+
+use crate::files::{self, FileError, Modes, Owner};
+use crate::host::Accounts;
+use crate::launch;
+use crate::log::{Event, Log, Record};
+use crate::systemd::{Systemd, SystemdError, stop_with_grace};
+use crate::unit::{self, BuildParams, Handles, Host, InstanceParams};
+use openseat_types::config::HubConfig;
+use openseat_types::helper_protocol::{
+    ENV_FILE_NAME, HelperErrorCode, Operation, Outcome, PROTOCOL_VERSION, Procedure, Reply,
+    Request, Response, ValidationContext, is_hub_unit,
+};
+use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId};
+use openseat_types::paths::{Layout, build_unit, instance_unit};
+use openseat_types::spec::Limits;
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// What the helper holds from its own configuration.
+#[derive(Clone, Debug)]
+pub struct Policy {
+    pub layout: Layout,
+    /// The directory of the runtime directories, `/run/openseat`.
+    pub run_dir: PathBuf,
+    /// The Hub's user: the only caller, and the owner of what is handed
+    /// over.
+    pub hub: Owner,
+    /// First and last id the helper may give to spaces and builds.
+    pub uid_range: (u32, u32),
+    pub interpreters: Vec<PathBuf>,
+    pub max_limits: Limits,
+    pub build_cpu: f64,
+    pub build_memory: u64,
+    pub build_timeout: Duration,
+    pub uv: PathBuf,
+    pub r_repository: Option<String>,
+    pub renv_version: String,
+    pub host: Host,
+}
+
+impl Policy {
+    /// Makes the policy from the configuration and the host's accounts.
+    /// Refuses, with a message for the operator, a Hub user that is
+    /// missing or is root, and an id range that includes id 0, the Hub's
+    /// user, or an id of an existing account or group.
+    pub fn from_config(
+        config: &HubConfig,
+        run_dir: &Path,
+        accounts: &Accounts,
+        hub_user: &str,
+        host: Host,
+    ) -> Result<Self, String> {
+        let Some((uid, gid)) = accounts.user(hub_user) else {
+            return Err(format!(
+                "there is no user `{hub_user}` in /etc/passwd; install the package's \
+                 `openseat.sysusers` file and run `systemd-sysusers`"
+            ));
+        };
+        if uid == 0 {
+            return Err(format!(
+                "the Hub's user `{hub_user}` is root; the Hub must run as an unprivileged user"
+            ));
+        }
+        let [first, last] = config.isolation.uid_range;
+        let key = "`isolation.uid_range`";
+        if first > last {
+            return Err(format!("{key}: the first id is above the last"));
+        }
+        if first == 0 {
+            return Err(format!("{key} includes id 0, which is root"));
+        }
+        let inside = |id: u32| (first..=last).contains(&id);
+        if inside(uid) || inside(gid) {
+            return Err(format!("{key} includes the Hub's own user or group"));
+        }
+        if let Some((name, id, _)) = accounts.users.iter().find(|(_, id, _)| inside(*id)) {
+            return Err(format!(
+                "{key} includes id {id}, which is the account `{name}`; choose a range no \
+                 account uses"
+            ));
+        }
+        if let Some((name, id)) = accounts.groups.iter().find(|(_, id)| inside(*id)) {
+            return Err(format!(
+                "{key} includes id {id}, which is the group `{name}`; choose a range no \
+                 group uses"
+            ));
+        }
+        let interpreters = config
+            .interpreters
+            .python
+            .iter()
+            .chain(&config.interpreters.r)
+            .map(|i| i.path.clone())
+            .collect();
+        Ok(Self {
+            layout: Layout::new(&config.server.data_dir, run_dir),
+            run_dir: run_dir.to_path_buf(),
+            hub: Owner { uid, gid },
+            uid_range: (first, last),
+            interpreters,
+            max_limits: Limits {
+                cpu: config.limits.cpu,
+                memory: config.limits.memory,
+                pids: config.limits.pids,
+            },
+            build_cpu: config.builds.cpu,
+            build_memory: config.builds.memory.as_bytes(),
+            build_timeout: config.builds.timeout.as_std(),
+            uv: config.tools.uv.clone(),
+            r_repository: config.repositories.r.clone(),
+            renv_version: config.tools.renv_version.clone(),
+            host,
+        })
+    }
+
+    fn in_range(&self, id: u32) -> bool {
+        id != 0 && (self.uid_range.0..=self.uid_range.1).contains(&id)
+    }
+
+    fn validation(&self) -> ValidationContext {
+        ValidationContext {
+            layout: self.layout.clone(),
+            interpreters: self.interpreters.clone(),
+            max_limits: self.max_limits.clone(),
+        }
+    }
+}
+
+/// Why a request was not done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub code: HelperErrorCode,
+    pub message: String,
+}
+
+impl Refusal {
+    fn new(code: HelperErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn invalid(message: impl Into<String>) -> Self {
+        Self::new(HelperErrorCode::Invalid, message)
+    }
+
+    fn refused(message: impl Into<String>) -> Self {
+        Self::new(HelperErrorCode::Refused, message)
+    }
+
+    fn failed(message: impl Into<String>) -> Self {
+        Self::new(HelperErrorCode::Failed, message)
+    }
+}
+
+impl From<FileError> for Refusal {
+    fn from(error: FileError) -> Self {
+        match error {
+            FileError::NotFound(m) => Self::new(HelperErrorCode::NotFound, m),
+            FileError::Refused(m) => Self::refused(m),
+            FileError::Failed(m) => Self::failed(m),
+        }
+    }
+}
+
+impl From<SystemdError> for Refusal {
+    fn from(error: SystemdError) -> Self {
+        match error {
+            SystemdError::NotFound(m) => Self::new(HelperErrorCode::NotFound, m),
+            SystemdError::Failed(m) => Self::failed(m),
+        }
+    }
+}
+
+type Done<T> = Result<T, Refusal>;
+
+/// Who sent a request, as the socket says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Caller {
+    pub uid: Option<u32>,
+    pub pid: Option<i32>,
+}
+
+/// The helper: its policy, systemd, and its log.
+pub struct Helper {
+    policy: Policy,
+    systemd: Box<dyn Systemd>,
+    log: Log,
+    /// Held while directories are created, handed over or removed and
+    /// while a user id is chosen, so that two requests cannot choose the
+    /// same id.
+    files: Mutex<()>,
+    /// How often a unit is looked at while it is being stopped.
+    poll: Duration,
+}
+
+/// The form of a 64-character environment key.
+fn key_component(key: &str) -> &OsStr {
+    OsStr::new(key)
+}
+
+fn subject(operation: &Operation) -> Option<String> {
+    Some(match operation {
+        Operation::StartInstance { instance_id, .. } => instance_unit(instance_id),
+        Operation::StartBuild { build_id, .. }
+        | Operation::PrepareBuild { build_id, .. }
+        | Operation::RemoveBuild { build_id, .. }
+        | Operation::FinishBuild { build_id, .. } => build_unit(*build_id),
+        // Only a name of the right form is worth a line; anything else is
+        // shortened so that a caller cannot write what it likes to the log.
+        Operation::Stop { unit, .. } | Operation::UnitStatus { unit } => {
+            if is_hub_unit(unit) {
+                unit.clone()
+            } else {
+                format!("(not a unit of the Hub, {} bytes)", unit.len())
+            }
+        }
+        Operation::PrepareSpace { space_id } | Operation::RemoveSpace { space_id } => {
+            format!("space {space_id}")
+        }
+        Operation::List => return None,
+    })
+}
+
+/// A number from text, for spreading ids over the range. Not a secret and
+/// not a security measure.
+fn spread(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+impl Helper {
+    pub fn new(policy: Policy, systemd: Box<dyn Systemd>, log: Log) -> Self {
+        Self {
+            policy,
+            systemd,
+            log,
+            files: Mutex::new(()),
+            poll: Duration::from_millis(100),
+        }
+    }
+
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
+    pub fn log(&self) -> &Log {
+        &self.log
+    }
+
+    /// Does one request and writes one record about it.
+    pub fn handle(&self, request: &Request, caller: Caller) -> Response {
+        let operation = &request.operation;
+        let result = if request.version == PROTOCOL_VERSION {
+            self.perform(operation)
+        } else {
+            Err(Refusal::new(
+                HelperErrorCode::UnsupportedVersion,
+                format!(
+                    "the request is of protocol version {}, the helper speaks \
+                     {PROTOCOL_VERSION}; install the same release of the Hub and the helper",
+                    request.version
+                ),
+            ))
+        };
+        let (event, message) = match &result {
+            Ok(_) => (Event::Done, String::new()),
+            Err(refusal) if refusal.code == HelperErrorCode::Failed => {
+                (Event::Failed, refusal.message.clone())
+            }
+            Err(refusal) => (Event::Refused, refusal.message.clone()),
+        };
+        self.log.write(&Record {
+            event,
+            peer_uid: caller.uid,
+            peer_pid: caller.pid,
+            request: Some(request.id),
+            operation: Some(operation.name()),
+            subject: subject(operation),
+            message,
+        });
+        Response {
+            version: PROTOCOL_VERSION,
+            id: request.id,
+            outcome: match result {
+                Ok(reply) => Outcome::Ok { reply },
+                Err(Refusal { code, message }) => Outcome::Error { code, message },
+            },
+        }
+    }
+
+    fn perform(&self, operation: &Operation) -> Done<Reply> {
+        operation
+            .validate(&self.policy.validation())
+            .map_err(Refusal::invalid)?;
+        match operation {
+            Operation::StartInstance { .. } => self.start_instance(operation),
+            Operation::StartBuild { .. } => self.start_build(operation),
+            Operation::Stop { unit, grace_ms } => self.stop(unit, *grace_ms),
+            Operation::List => {
+                let units = self
+                    .systemd
+                    .list()?
+                    .into_iter()
+                    .map(|record| record.info)
+                    .filter(|info| is_hub_unit(&info.unit))
+                    .collect();
+                Ok(Reply::Units { units })
+            }
+            Operation::UnitStatus { unit } => match self.systemd.status(unit)? {
+                Some(record) => Ok(Reply::Unit { unit: record.info }),
+                None => Err(Refusal::new(
+                    HelperErrorCode::NotFound,
+                    format!("there is no unit `{unit}`"),
+                )),
+            },
+            Operation::PrepareSpace { space_id } => self.prepare_space(*space_id),
+            Operation::RemoveSpace { space_id } => self.remove_space(*space_id),
+            Operation::PrepareBuild {
+                build_id,
+                environment_key,
+            } => self.prepare_build(*build_id, environment_key),
+            Operation::RemoveBuild {
+                build_id,
+                environment_key,
+            } => self.remove_build(*build_id, environment_key),
+            Operation::FinishBuild {
+                build_id,
+                environment_key,
+            } => self.finish_build(*build_id, environment_key),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.files.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn data_root(&self) -> Done<OwnedFd> {
+        Ok(files::open_root(self.policy.layout.data_dir())?)
+    }
+
+    fn null() -> Done<std::fs::File> {
+        std::fs::File::open("/dev/null")
+            .map_err(|e| Refusal::failed(format!("cannot open /dev/null: {e}")))
+    }
+
+    /// The user a directory was given to by the helper: its owner, which
+    /// must lie in the id range and have the group of the same number.
+    fn user_of(&self, dir: impl AsFd, what: &str) -> Done<Owner> {
+        let stat = files::stat_fd(dir)?;
+        if !self.policy.in_range(stat.st_uid) || stat.st_gid != stat.st_uid {
+            return Err(Refusal::refused(format!(
+                "{what} does not belong to a user of `isolation.uid_range`; it was not \
+                 prepared by the helper"
+            )));
+        }
+        Ok(Owner {
+            uid: stat.st_uid,
+            gid: stat.st_gid,
+        })
+    }
+
+    /// Fails unless the directory belongs to the Hub's user.
+    fn hub_owned(&self, dir: impl AsFd, what: &str) -> Done<()> {
+        if files::stat_fd(dir)?.st_uid != self.policy.hub.uid {
+            return Err(Refusal::refused(format!(
+                "{what} does not belong to the Hub's user"
+            )));
+        }
+        Ok(())
+    }
+
+    fn open_log(&self, data: &OwnedFd, directory: &str, name: String) -> Done<OwnedFd> {
+        let logs = files::open_beneath(data, Path::new(directory)).map_err(|e| match e {
+            FileError::NotFound(_) => Refusal::failed(format!(
+                "the log directory `{directory}` is missing from the data directory; \
+                 install the package's `openseat.tmpfiles` file"
+            )),
+            e => e.into(),
+        })?;
+        Ok(files::open_log(&logs, OsStr::new(&name), self.policy.hub)?)
+    }
+
+    fn start_instance(&self, operation: &Operation) -> Done<Reply> {
+        let Operation::StartInstance {
+            instance_id,
+            space_id,
+            bundle_path,
+            env_path,
+            interpreter_path,
+            command,
+            workdir,
+            limits,
+            network,
+            env_file: _,
+        } = operation
+        else {
+            unreachable!("called for `start_instance` only");
+        };
+        let policy = &self.policy;
+        let layout = &policy.layout;
+        let data = self.data_root()?;
+
+        // The bundle: exactly `bundles/<space>/<bundle id>`.
+        let bundles = PathBuf::from("bundles").join(space_id.to_string());
+        let bundle_name = bundle_path
+            .strip_prefix(layout.data_dir().join(&bundles))
+            .ok()
+            .and_then(|rest| rest.to_str())
+            .filter(|name| name.parse::<BundleId>().is_ok())
+            .ok_or_else(|| Refusal::invalid("the bundle path does not end in a bundle id"))?;
+        let bundle = files::open_beneath(&data, &bundles.join(bundle_name))?;
+        self.hub_owned(&bundle, "the bundle")?;
+        // `validate` has shown that the working directory lies in the
+        // bundle; here, that it is a real directory with no link on the way.
+        let inside = workdir
+            .strip_prefix(bundle_path)
+            .map_err(|_| Refusal::invalid("the working directory is not inside the bundle"))?;
+        files::open_beneath(&bundle, inside)?;
+
+        // The environment: finished, so it belongs to the Hub's user.
+        let key = env_path
+            .file_name()
+            .ok_or_else(|| Refusal::invalid("the environment path has no key"))?;
+        let environment = files::open_beneath(&data, &Path::new("envs").join(key))?;
+        self.hub_owned(&environment, "the environment").map_err(|_| {
+            Refusal::refused(
+                "the environment does not belong to the Hub's user: it is not finished",
+            )
+        })?;
+
+        // The space's user is the owner of its data directory.
+        let space_data = Path::new("spaces").join(space_id.to_string()).join("data");
+        let space = files::open_beneath(&data, &space_data).map_err(|e| match e {
+            FileError::NotFound(_) => Refusal::refused(
+                "the space has no data directory; ask for `prepare_space` first",
+            ),
+            e => e.into(),
+        })?;
+        let user = self.user_of(&space, "the space's data directory")?;
+
+        // The runtime directory and the environment file in it.
+        let run_root = files::open_root(&policy.run_dir)?;
+        let run_relative = Path::new("i").join(instance_id.as_str());
+        let run = files::open_beneath(&run_root, &run_relative)?;
+        self.hub_owned(&run, "the instance's runtime directory")?;
+        let (env_file, content) = files::read_owned_file(
+            &run,
+            OsStr::new(ENV_FILE_NAME),
+            policy.hub.uid,
+            launch::MAX_ENVIRONMENT,
+        )?;
+        launch::parse_environment(&content).map_err(Refusal::invalid)?;
+
+        let log = self.open_log(&data, "logs/instances", format!("{instance_id}.log"))?;
+        files::share_socket_dir(&run, policy.hub, user.gid)?;
+
+        let run_dir = layout.instance_run_dir(instance_id);
+        let data_dir = layout.space_data(*space_id);
+        let unit = unit::instance(
+            &policy.host,
+            &InstanceParams {
+                instance_id,
+                user,
+                bundle: bundle_path,
+                environment: env_path,
+                interpreter: interpreter_path,
+                data: &data_dir,
+                run_dir: &run_dir,
+                workdir,
+                command,
+                limits,
+                network: *network,
+            },
+        );
+        let null = Self::null()?;
+        self.systemd.start(
+            &unit,
+            Handles {
+                environment: Some(env_file.as_fd()),
+                log: log.as_fd(),
+                null: null.as_fd(),
+            },
+        )?;
+        Ok(Reply::Done)
+    }
+
+    fn start_build(&self, operation: &Operation) -> Done<Reply> {
+        let Operation::StartBuild {
+            build_id,
+            lockfile,
+            interpreter_path,
+            environment_key,
+            procedure,
+            proxy_port,
+        } = operation
+        else {
+            unreachable!("called for `start_build` only");
+        };
+        let policy = &self.policy;
+        let layout = &policy.layout;
+        let data = self.data_root()?;
+
+        let build_relative = Path::new("builds").join(build_id.to_string());
+        let build_dir = files::open_beneath(&data, &build_relative)?;
+        let user = self
+            .user_of(&build_dir, "the build's directory")
+            .map_err(|e| {
+                Refusal::refused(format!("{}; ask for `prepare_build` first", e.message))
+            })?;
+        let environment =
+            files::open_beneath(&data, &Path::new("envs").join(key_component(environment_key)))?;
+        if files::stat_fd(&environment)?.st_uid != user.uid {
+            return Err(Refusal::refused(
+                "the environment directory does not belong to this build",
+            ));
+        }
+
+        // The lockfile: exactly the file the procedure reads.
+        let expected = match procedure {
+            Procedure::PythonUvLock => "uv.lock",
+            Procedure::PythonPylock => "pylock.toml",
+            Procedure::RRenv => "renv.lock",
+        };
+        let build_path = layout.build(*build_id);
+        if *lockfile != build_path.join("project").join(expected) {
+            return Err(Refusal::invalid(format!(
+                "the lockfile of this procedure is `project/{expected}` in the build's \
+                 directory"
+            )));
+        }
+        let project = files::open_beneath(&build_dir, Path::new("project"))?;
+        match files::stat_at(&project, OsStr::new(expected))? {
+            Some(stat) if stat.st_mode & 0o170_000 == 0o100_000 => {}
+            Some(_) => return Err(Refusal::refused("the lockfile is not a regular file")),
+            None => {
+                return Err(Refusal::new(
+                    HelperErrorCode::NotFound,
+                    format!("there is no `project/{expected}` in the build's directory"),
+                ));
+            }
+        }
+
+        let log = self.open_log(&data, "logs/builds", format!("{build_id}.log"))?;
+        let environment_path = layout.environment(environment_key);
+        let unit = unit::build(
+            &policy.host,
+            &BuildParams {
+                build_id: *build_id,
+                user,
+                build_dir: &build_path,
+                environment: &environment_path,
+                interpreter: interpreter_path,
+                procedure: *procedure,
+                proxy_port: *proxy_port,
+                cpu: policy.build_cpu,
+                memory_bytes: policy.build_memory,
+                timeout: policy.build_timeout,
+                uv: &policy.uv,
+                r_repository: policy.r_repository.as_deref(),
+                renv_version: &policy.renv_version,
+            },
+        )
+        .map_err(Refusal::refused)?;
+        let null = Self::null()?;
+        self.systemd.start(
+            &unit,
+            Handles {
+                environment: None,
+                log: log.as_fd(),
+                null: null.as_fd(),
+            },
+        )?;
+        Ok(Reply::Done)
+    }
+
+    fn stop(&self, unit: &str, grace_ms: u64) -> Done<Reply> {
+        let stopped = stop_with_grace(
+            self.systemd.as_ref(),
+            unit,
+            Duration::from_millis(grace_ms),
+            self.poll,
+        );
+        // An instance can write to its runtime directory. What it left
+        // there is removed here, because the Hub's user could not remove
+        // another user's directories.
+        if let Some(instance) = unit
+            .strip_prefix("openseat-i-")
+            .and_then(|rest| rest.strip_suffix(".service"))
+            .and_then(|id| id.parse::<InstanceId>().ok())
+        {
+            if let Err(refusal) = self.clean_run_dir(&instance) {
+                self.log.write(&Record {
+                    subject: Some(unit.to_owned()),
+                    ..Record::new(
+                        Event::Failed,
+                        format!(
+                            "the runtime directory could not be cleaned: {}",
+                            refusal.message
+                        ),
+                    )
+                });
+            }
+        }
+        stopped?;
+        Ok(Reply::Done)
+    }
+
+    fn clean_run_dir(&self, instance: &InstanceId) -> Done<()> {
+        let run_root = files::open_root(&self.policy.run_dir)?;
+        let run = match files::open_beneath(&run_root, &Path::new("i").join(instance.as_str())) {
+            Ok(run) => run,
+            Err(FileError::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let _guard = self.lock();
+        let removal = files::remove_foreign(&run, self.policy.hub.uid)?;
+        self.note_removal(&instance_unit(instance), &removal);
+        Ok(())
+    }
+
+    fn note_removal(&self, subject: &str, removal: &files::Removal) {
+        if removal.suspicious() {
+            self.log.write(&Record {
+                subject: Some(subject.to_owned()),
+                ..Record::new(
+                    Event::Suspicious,
+                    format!(
+                        "the removed tree held {} set-id files, {} files with more than one \
+                         hard link and {} sockets, pipes or devices; they were removed by \
+                         name and nothing outside the tree was touched",
+                        removal.set_id, removal.hard_links, removal.special
+                    ),
+                )
+            });
+        }
+    }
+
+    /// The ids in use: the owners of every space's data directory, of
+    /// every build directory and of every environment, and the users of
+    /// the Hub's units that systemd still knows.
+    fn used_ids(&self, data: &OwnedFd) -> Done<BTreeSet<u32>> {
+        let mut used = BTreeSet::new();
+        for directory in ["spaces", "builds", "envs"] {
+            let dir = match files::open_dir(data, OsStr::new(directory)) {
+                Ok(dir) => dir,
+                Err(FileError::NotFound(_)) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            for (name, stat) in files::entries(&dir)? {
+                used.insert(stat.st_uid);
+                if directory == "spaces" {
+                    // The space's user owns `data` inside.
+                    if let Ok(space) = files::open_dir(&dir, &name) {
+                        if let Some(stat) = files::stat_at(&space, OsStr::new("data"))? {
+                            used.insert(stat.st_uid);
+                        }
+                    }
+                }
+            }
+        }
+        used.extend(self.systemd.list()?.into_iter().filter_map(|r| r.uid));
+        Ok(used)
+    }
+
+    /// Chooses an id of the range that nothing uses. Call with the lock
+    /// held.
+    fn free_id(&self, data: &OwnedFd, seed: &str) -> Done<Owner> {
+        let used = self.used_ids(data)?;
+        let (first, last) = self.policy.uid_range;
+        let size = u64::from(last - first) + 1;
+        let start = spread(seed) % size;
+        (0..size)
+            .map(|step| first + ((start + step) % size) as u32)
+            .find(|id| self.policy.in_range(*id) && !used.contains(id))
+            .map(|id| Owner { uid: id, gid: id })
+            .ok_or_else(|| {
+                Refusal::failed(
+                    "every id of `isolation.uid_range` is in use; widen the range or remove \
+                     spaces",
+                )
+            })
+    }
+
+    const ROOT: Owner = Owner { uid: 0, gid: 0 };
+
+    fn prepare_space(&self, space: SpaceId) -> Done<Reply> {
+        let _guard = self.lock();
+        let data = self.data_root()?;
+        let reply = Reply::Path {
+            path: self.policy.layout.space_data(space),
+        };
+        let spaces = files::ensure_dir(&data, OsStr::new("spaces"), self.policy.hub, 0o700)?;
+        let name = space.to_string();
+        // The directory around `data` is root's, so that nobody but the
+        // helper can replace `data`.
+        let home = files::ensure_dir(&spaces, OsStr::new(&name), Self::ROOT, 0o755)?;
+        if files::stat_fd(&home)?.st_uid != 0 {
+            return Err(Refusal::refused(
+                "the space's directory was not made by the helper",
+            ));
+        }
+        if files::stat_at(&home, OsStr::new("data"))?.is_some() {
+            // Prepared before: the same directory and the same user.
+            let existing = files::open_dir(&home, OsStr::new("data"))?;
+            self.user_of(&existing, "the space's data directory")?;
+            return Ok(reply);
+        }
+        let user = self.free_id(&data, &name)?;
+        files::create_dir(&home, OsStr::new("data"), user, 0o700)?;
+        Ok(reply)
+    }
+
+    fn remove_space(&self, space: SpaceId) -> Done<Reply> {
+        let _guard = self.lock();
+        let data = self.data_root()?;
+        let name = space.to_string();
+        let not_found = || {
+            Refusal::new(
+                HelperErrorCode::NotFound,
+                format!("space {space} has no data directory"),
+            )
+        };
+        let spaces = match files::open_dir(&data, OsStr::new("spaces")) {
+            Ok(spaces) => spaces,
+            Err(FileError::NotFound(_)) => return Err(not_found()),
+            Err(e) => return Err(e.into()),
+        };
+        // While a unit of the space runs, its id must not become free.
+        if let Ok(home) = files::open_dir(&spaces, OsStr::new(&name)) {
+            if let Some(stat) = files::stat_at(&home, OsStr::new("data"))? {
+                let running = self.systemd.list()?.into_iter().any(|record| {
+                    record.uid == Some(stat.st_uid) && self.policy.in_range(stat.st_uid)
+                });
+                if running {
+                    return Err(Refusal::refused(
+                        "a unit of this space is still known to systemd; stop the space's \
+                         instances first",
+                    ));
+                }
+            }
+        }
+        match files::remove_tree(&spaces, OsStr::new(&name))? {
+            Some(removal) => {
+                self.note_removal(&format!("space {space}"), &removal);
+                Ok(Reply::Done)
+            }
+            None => Err(not_found()),
+        }
+    }
+
+    fn prepare_build(&self, build: BuildId, key: &str) -> Done<Reply> {
+        let _guard = self.lock();
+        let data = self.data_root()?;
+        let builds = files::open_dir(&data, OsStr::new("builds"))?;
+        let name = build.to_string();
+        let build_dir = files::open_dir(&builds, OsStr::new(&name))?;
+        // The Hub made and filled it; a directory already given to a
+        // build is not given twice.
+        self.hub_owned(&build_dir, "the build's directory")?;
+        let envs = files::ensure_dir(&data, OsStr::new("envs"), self.policy.hub, 0o700)?;
+        if files::stat_at(&envs, key_component(key))?.is_some() {
+            // Never hand an existing environment to a build: instances
+            // may be running from it.
+            return Err(Refusal::refused(
+                "the environment directory exists already",
+            ));
+        }
+        let user = self.free_id(&data, &name)?;
+        files::hand_over(&builds, OsStr::new(&name), user, Modes::OwnerWritable)?;
+        files::create_dir(&envs, key_component(key), user, 0o700)?;
+        Ok(Reply::Done)
+    }
+
+    fn build_is_running(&self, build: BuildId) -> Done<bool> {
+        use openseat_types::helper_protocol::UnitState;
+        Ok(self
+            .systemd
+            .status(&build_unit(build))?
+            .is_some_and(|r| matches!(r.info.state, UnitState::Activating | UnitState::Active)))
+    }
+
+    /// Removes the environment `key` if it is unfinished: if it belongs to
+    /// a user of the id range and not to the Hub.
+    fn remove_unfinished(&self, data: &OwnedFd, key: &str, subject: &str) -> Done<bool> {
+        let envs = match files::open_dir(data, OsStr::new("envs")) {
+            Ok(envs) => envs,
+            Err(FileError::NotFound(_)) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        match files::stat_at(&envs, key_component(key))? {
+            Some(stat) if self.policy.in_range(stat.st_uid) => {
+                if let Some(removal) = files::remove_tree(&envs, key_component(key))? {
+                    self.note_removal(subject, &removal);
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn remove_build(&self, build: BuildId, key: &str) -> Done<Reply> {
+        let _guard = self.lock();
+        if self.build_is_running(build)? {
+            return Err(Refusal::refused(
+                "the build's unit is still running; stop it first",
+            ));
+        }
+        let data = self.data_root()?;
+        let subject = build_unit(build);
+        let mut found = self.remove_unfinished(&data, key, &subject)?;
+        match files::open_dir(&data, OsStr::new("builds")) {
+            Ok(builds) => {
+                if let Some(removal) = files::remove_tree(&builds, OsStr::new(&build.to_string()))?
+                {
+                    self.note_removal(&subject, &removal);
+                    found = true;
+                }
+            }
+            Err(FileError::NotFound(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+        if found {
+            Ok(Reply::Done)
+        } else {
+            Err(Refusal::new(
+                HelperErrorCode::NotFound,
+                format!("build {build} has no directory"),
+            ))
+        }
+    }
+
+    fn finish_build(&self, build: BuildId, key: &str) -> Done<Reply> {
+        let _guard = self.lock();
+        // The hand-over looks at every file once. Nothing may still be
+        // writing to the tree.
+        if self.build_is_running(build)? {
+            return Err(Refusal::refused(
+                "the build's unit is still running; an environment is handed over only \
+                 after its build ended",
+            ));
+        }
+        let data = self.data_root()?;
+        let builds = files::open_dir(&data, OsStr::new("builds"))?;
+        let name = build.to_string();
+        let build_dir = files::open_dir(&builds, OsStr::new(&name))?;
+        let user = self.user_of(&build_dir, "the build's directory")?;
+        let envs = files::open_dir(&data, OsStr::new("envs"))?;
+        let environment = files::open_dir(&envs, key_component(key))?;
+        if files::stat_fd(&environment)?.st_uid != user.uid {
+            return Err(Refusal::refused(
+                "the environment directory does not belong to this build",
+            ));
+        }
+        let subject = build_unit(build);
+        let handed = files::hand_over(&envs, key_component(key), self.policy.hub, Modes::ReadOnly);
+        if let Err(error) = handed {
+            // A tree that was refused may be partly changed and is not
+            // trusted: it goes, with the build's directory.
+            let _ = files::remove_tree(&envs, key_component(key));
+            let _ = files::remove_tree(&builds, OsStr::new(&name));
+            let refusal = Refusal::from(error);
+            return Err(Refusal::new(
+                refusal.code,
+                format!(
+                    "the environment was not handed over and has been removed: {}",
+                    refusal.message
+                ),
+            ));
+        }
+        if let Some(removal) = files::remove_tree(&builds, OsStr::new(&name))? {
+            self.note_removal(&subject, &removal);
+        }
+        Ok(Reply::Done)
+    }
+}

@@ -1,0 +1,444 @@
+//! The one way the CLI calls the server: the address and token of a
+//! [`Target`], the `/meta` check, and errors decoded into the API's type.
+
+use crate::config::Target;
+use crate::output::{Failure, Result};
+use openseat_types::api::meta::Meta;
+use openseat_types::api::{
+    self, API_VERSION, AUTHORIZATION, ErrorBody, IF_MATCH, Method, Page, SseDecoder, SseFrame,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::collections::VecDeque;
+use std::io::Read;
+use std::time::Duration;
+use ureq::http;
+
+const USER_AGENT: &str = concat!("openseat-cli/", env!("CARGO_PKG_VERSION"));
+
+/// The largest answer that is read into memory. A stream is not limited.
+const MAX_BODY: u64 = 32 * 1024 * 1024;
+
+/// Which token a request presents.
+#[derive(Clone, Copy)]
+pub enum Auth<'a> {
+    /// None: `/meta` and the password exchange.
+    None,
+    /// The stored token. The request is not sent without one.
+    Token,
+    /// A change token, accepted once.
+    Bearer(&'a str),
+}
+
+/// A body to send.
+pub enum Payload<'a> {
+    Empty,
+    Json(Vec<u8>),
+    Bundle(&'a [u8]),
+}
+
+impl Payload<'_> {
+    pub fn json(value: &impl Serialize) -> Result<Payload<'static>> {
+        serde_json::to_vec(value)
+            .map(Payload::Json)
+            .map_err(|e| Failure::usage(format!("the request could not be written: {e}")))
+    }
+}
+
+/// An answer with a status below 300.
+pub struct Reply {
+    pub status: u16,
+    pub body: String,
+}
+
+impl Reply {
+    pub fn parse<T: DeserializeOwned>(&self) -> Result<T> {
+        serde_json::from_str(&self.body).map_err(|e| {
+            Failure::unreachable(format!(
+                "the server's answer could not be read ({e}); the server and this CLI may be of different releases"
+            ))
+        })
+    }
+}
+
+pub struct Client {
+    agent: ureq::Agent,
+    /// For uploads and event streams, which have no limit on their length,
+    /// only on how long the connection may be silent.
+    long_agent: ureq::Agent,
+    pub server: String,
+    token: Option<String>,
+    pub meta: Meta,
+}
+
+fn agent(long: bool) -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    let builder = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .user_agent(USER_AGENT)
+        // An error status is read for its body, not turned into an error.
+        .http_status_as_error(false)
+        // A redirect is never followed: the token must not travel to an
+        // address the user did not name.
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .timeout_resolve(Some(Duration::from_secs(10)))
+        .timeout_connect(Some(Duration::from_secs(10)));
+    let builder = if long {
+        builder
+            .timeout_per_read(Some(Duration::from_secs(120)))
+            .timeout_per_write(Some(Duration::from_secs(120)))
+            .timeout_recv_response(Some(Duration::from_secs(600)))
+            .accept_encoding("identity")
+    } else {
+        builder
+            .timeout_send_request(Some(Duration::from_secs(30)))
+            .timeout_send_body(Some(Duration::from_secs(60)))
+            .timeout_recv_response(Some(Duration::from_secs(60)))
+            .timeout_recv_body(Some(Duration::from_secs(60)))
+    };
+    builder.build().into()
+}
+
+fn is_loopback(server: &str) -> bool {
+    let host = server.split("://").nth(1).unwrap_or(server);
+    host.starts_with("localhost")
+        || host.starts_with("127.")
+        || host.starts_with("[::1]")
+        || host == "::1"
+}
+
+impl Client {
+    /// Asks the server what it is and refuses to continue when it does not
+    /// serve the API version this CLI speaks.
+    pub fn connect(target: &Target) -> Result<Client> {
+        let mut client = Client {
+            agent: agent(false),
+            long_agent: agent(true),
+            server: target.server.clone(),
+            token: target.token.clone(),
+            meta: Meta {
+                server_version: String::new(),
+                api_versions: Vec::new(),
+                project_schema_versions: Vec::new(),
+                content_mode: api::meta::ContentMode::Subdomain,
+                content_domain: None,
+                features: Vec::new(),
+            },
+        };
+        let reply = client.send(
+            Method::Get,
+            api::meta::GET.path,
+            Payload::Empty,
+            None,
+            Auth::None,
+        )?;
+        client.meta = serde_json::from_str(&reply.body).map_err(|_| {
+            Failure::unreachable(format!(
+                "{} answered, but not as an Open Seat Hub does; check the server address",
+                client.server
+            ))
+        })?;
+        client.check_version()?;
+        if client.token.is_some()
+            && client.server.starts_with("http://")
+            && !is_loopback(&client.server)
+        {
+            eprintln!(
+                "warning: {} is not an https address; the token is sent unencrypted",
+                client.server
+            );
+        }
+        Ok(client)
+    }
+
+    fn check_version(&self) -> Result<()> {
+        let served = &self.meta.api_versions;
+        if served.iter().any(|v| v == API_VERSION) {
+            return Ok(());
+        }
+        let number = |v: &str| v.strip_prefix('v').and_then(|n| n.parse::<u32>().ok());
+        let mine = number(API_VERSION).unwrap_or(1);
+        let advice = if served.iter().filter_map(|v| number(v)).all(|n| n > mine) {
+            "This CLI is too old for the server: install the CLI release that matches the server."
+        } else {
+            "The server is too old for this CLI: install the CLI release that matches the server, or upgrade the server."
+        };
+        Err(Failure::unreachable(format!(
+            "the server at {} (version {}) serves API {}, and this CLI (version {}) speaks {API_VERSION}. {advice}",
+            self.server,
+            crate::output::clean(&self.meta.server_version),
+            if served.is_empty() {
+                "no version".to_owned()
+            } else {
+                crate::output::clean(&served.join(", "))
+            },
+            env!("CARGO_PKG_VERSION"),
+        )))
+    }
+
+    pub fn signed_in(&self) -> bool {
+        self.token.is_some()
+    }
+
+    fn not_signed_in(&self) -> Failure {
+        Failure::NotSignedIn(format!(
+            "not signed in to {}. Run `openseat login`, or set OPENSEAT_TOKEN.",
+            self.server
+        ))
+    }
+
+    fn transport(&self, e: &ureq::Error) -> Failure {
+        let why = match e {
+            ureq::Error::Timeout(_) => "it did not answer in time".to_owned(),
+            ureq::Error::HostNotFound => "its name was not found".to_owned(),
+            ureq::Error::ConnectionFailed => "the connection was refused".to_owned(),
+            other => other.to_string(),
+        };
+        Failure::unreachable(format!("cannot reach the server at {}: {why}", self.server))
+    }
+
+    fn open(
+        &self,
+        long: bool,
+        method: Method,
+        path: &str,
+        payload: Payload<'_>,
+        headers: &[(&str, String)],
+        auth: Auth<'_>,
+    ) -> Result<http::Response<ureq::Body>> {
+        let mut request = http::Request::builder()
+            .method(method.as_str())
+            .uri(format!("{}{path}", self.server));
+        match auth {
+            Auth::None => {}
+            Auth::Token => {
+                let token = self.token.as_deref().ok_or_else(|| self.not_signed_in())?;
+                request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+            }
+            Auth::Bearer(token) => {
+                request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+            }
+        }
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let agent = if long { &self.long_agent } else { &self.agent };
+        let bad = |e: http::Error| Failure::usage(format!("the request could not be built: {e}"));
+        let response = match payload {
+            Payload::Empty => agent.run(request.body(()).map_err(bad)?),
+            Payload::Json(bytes) => agent.run(
+                request
+                    .header("Content-Type", "application/json")
+                    .body(&bytes[..])
+                    .map_err(bad)?,
+            ),
+            Payload::Bundle(bytes) => agent.run(
+                request
+                    .header("Content-Type", api::BUNDLE_CONTENT_TYPE)
+                    .body(bytes)
+                    .map_err(bad)?,
+            ),
+        }
+        .map_err(|e| self.transport(&e))?;
+        let status = response.status().as_u16();
+        if status < 300 {
+            return Ok(response);
+        }
+        Err(self.error(status, response))
+    }
+
+    /// Turns an answer that is not a success into a failure.
+    fn error(&self, status: u16, mut response: http::Response<ureq::Body>) -> Failure {
+        if (300..400).contains(&status) {
+            let to = response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("another address");
+            return Failure::unreachable(format!(
+                "the server at {} redirects to {}. The CLI does not follow redirects, so that a token is never sent to another host; use the address the server redirects to.",
+                self.server,
+                crate::output::clean(to)
+            ));
+        }
+        let header_id = response
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let text = response
+            .body_mut()
+            .with_config()
+            .limit(1024 * 1024)
+            .read_to_string()
+            .unwrap_or_default();
+        if let Ok(mut body) = serde_json::from_str::<ErrorBody>(&text) {
+            if body.request_id.is_none() {
+                body.request_id = header_id;
+            }
+            return body.into();
+        }
+        // An error with a code of a later release still has a code and a
+        // message to show.
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            let field = |name: &str| value.get(name).and_then(|v| v.as_str()).map(str::to_owned);
+            if let (Some(code), Some(message)) = (field("code"), field("message")) {
+                return Failure::Unknown {
+                    code,
+                    message,
+                    request_id: field("request_id").or(header_id),
+                };
+            }
+        }
+        if status == 401 {
+            return self.not_signed_in();
+        }
+        Failure::unreachable(format!(
+            "the server at {} answered {status} without an error this CLI can read; a proxy in front of it may have answered instead",
+            self.server
+        ))
+    }
+
+    /// Sends a request and reads the whole answer.
+    pub fn send(
+        &self,
+        method: Method,
+        path: &str,
+        payload: Payload<'_>,
+        if_match: Option<i64>,
+        auth: Auth<'_>,
+    ) -> Result<Reply> {
+        let headers: Vec<(&str, String)> = if_match
+            .map(|revision| (IF_MATCH, api::if_match_value(revision)))
+            .into_iter()
+            .chain([("Accept", "application/json".to_owned())])
+            .collect();
+        let long = matches!(payload, Payload::Bundle(_));
+        let mut response = self.open(long, method, path, payload, &headers, auth)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_BODY)
+            .read_to_string()
+            .map_err(|e| self.transport(&e))?;
+        Ok(Reply { status, body })
+    }
+
+    pub fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.send(Method::Get, path, Payload::Empty, None, Auth::Token)?
+            .parse()
+    }
+
+    /// Sends a JSON body with the stored token and reads a JSON answer.
+    pub fn call<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+        if_match: Option<i64>,
+    ) -> Result<T> {
+        self.send(method, path, Payload::json(body)?, if_match, Auth::Token)?
+            .parse()
+    }
+
+    /// Sends a request without a body and reads a JSON answer.
+    pub fn call_empty<T: DeserializeOwned>(&self, method: Method, path: &str) -> Result<T> {
+        self.send(method, path, Payload::Empty, None, Auth::Token)?
+            .parse()
+    }
+
+    /// Reads every page of a list. `path` gets the `after` of the page
+    /// before and returns the path with its query.
+    pub fn list_all<T: DeserializeOwned>(
+        &self,
+        path: impl Fn(Option<String>) -> String,
+    ) -> Result<Page<T>> {
+        let mut items = Vec::new();
+        let mut after = None;
+        // A server that never ends its list must not hold the CLI for ever.
+        for _ in 0..10_000 {
+            let page: Page<T> = self.get(&path(after.take()))?;
+            items.extend(page.items);
+            match page.next {
+                Some(next) => after = Some(next),
+                None => return Ok(Page::last(items)),
+            }
+        }
+        Err(Failure::unreachable(
+            "the server's list did not end after 10000 pages",
+        ))
+    }
+
+    /// Opens an event stream.
+    pub fn stream(&self, path: &str, last_event_id: Option<&str>) -> Result<EventStream> {
+        let mut headers = vec![("Accept", api::EVENT_STREAM.to_owned())];
+        if let Some(id) = last_event_id {
+            headers.push(("Last-Event-ID", id.to_owned()));
+        }
+        let response = self.open(
+            true,
+            Method::Get,
+            path,
+            Payload::Empty,
+            &headers,
+            Auth::Token,
+        )?;
+        Ok(EventStream {
+            reader: Box::new(response.into_body().into_reader()),
+            decoder: SseDecoder::new(),
+            ready: VecDeque::new(),
+        })
+    }
+}
+
+/// How an event stream stopped before its last event.
+#[derive(Debug)]
+pub struct Broken(pub String);
+
+/// The frames of an event stream, as they arrive.
+pub struct EventStream {
+    reader: Box<dyn Read>,
+    decoder: SseDecoder,
+    ready: VecDeque<SseFrame>,
+}
+
+impl EventStream {
+    /// The next frame; `Ok(None)` when the server closed the stream.
+    pub fn next_frame(&mut self) -> std::result::Result<Option<SseFrame>, Broken> {
+        let mut buffer = [0u8; 8192];
+        loop {
+            if let Some(frame) = self.ready.pop_front() {
+                return Ok(Some(frame));
+            }
+            let n = self
+                .reader
+                .read(&mut buffer)
+                .map_err(|e| Broken(e.to_string()))?;
+            if n == 0 {
+                return Ok(None);
+            }
+            let frames = self
+                .decoder
+                .push(&buffer[..n])
+                .map_err(|e| Broken(e.to_string()))?;
+            self.ready.extend(frames);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_local_addresses_count_as_loopback() {
+        assert!(is_loopback("http://127.0.0.1:8080"));
+        assert!(is_loopback("http://localhost:3000"));
+        assert!(is_loopback("http://[::1]:3000"));
+        assert!(!is_loopback("http://hub.example.com"));
+    }
+}

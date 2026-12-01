@@ -1,0 +1,590 @@
+//! The instance life cycle of the core specification, section 4:
+//! starting, ready, draining, stopping, exited; crashed; lost.
+
+use crate::api::WantedSpec;
+use crate::session::RoutingSessionId;
+use crate::space::{Effect, Outcome, SpaceCore, stop_retry_ms};
+use openseat_exec::{Check, ExitReason, InstanceRef, ProbeResult, Status};
+use openseat_types::api::instances::InstanceState;
+use openseat_types::error::ErrorCode;
+use openseat_types::id::{InstanceId, VersionId};
+use openseat_types::plan::Readiness;
+use serde_json::json;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Timings used for an instance whose spec is not known any more.
+const FALLBACK_DRAIN_MS: u64 = 30 * 60 * 1000;
+const FALLBACK_STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// Why an instance was started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// By the scaler, or adopted.
+    Normal,
+    /// For a change: the handle of the change waits for it.
+    Candidate,
+    /// As the one probe start of a back-off interval.
+    Probe,
+}
+
+pub(crate) struct Instance {
+    pub id: InstanceId,
+    pub iref: InstanceRef,
+    /// The spec it was started from. `None` for an adopted instance of a
+    /// spec the space no longer wants.
+    pub spec: Option<Arc<WantedSpec>>,
+    pub version_id: VersionId,
+    pub generation: u64,
+    pub state: InstanceState,
+    pub role: Role,
+    /// Sessions (session unit) or requests in flight (request unit).
+    pub in_use: u32,
+    /// Milliseconds since the Unix epoch.
+    pub started_wall: i64,
+    /// Clock time from which `startup_timeout` runs.
+    pub started: u64,
+    /// The backend's `start` has returned. Nothing else is asked of the
+    /// backend about the instance before that.
+    pub launched: bool,
+    /// A check or a stop is in flight.
+    pub busy: bool,
+    /// When the next check, or the next attempt to stop, is due.
+    pub next_check: u64,
+    pub health_failures: u32,
+    /// Since when no slot has been in use, while that is so.
+    pub idle_since: Option<u64>,
+    pub drain_deadline: u64,
+    /// A draining instance is not stopped for being empty before this.
+    pub hold_until: u64,
+    /// Set for an adopted instance: the wall time of its adoption.
+    pub adopted_wall: Option<i64>,
+    /// Sessions from before the adoption that have closed since.
+    pub forgotten: HashSet<RoutingSessionId>,
+    /// Bytes counted against the host budget.
+    pub memory: u64,
+    /// Read the instance's output when stopping it.
+    pub want_tail: bool,
+}
+
+pub(crate) fn probe_interval(readiness: &Readiness) -> Duration {
+    match readiness {
+        Readiness::HttpGet { interval, .. } => interval.as_std().max(Duration::from_millis(10)),
+    }
+}
+
+fn ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// What a pass decides for one instance.
+enum Todo {
+    Nothing,
+    Crash(Option<ErrorCode>, &'static str),
+    Check(Option<Check>),
+    Drain(&'static str),
+    Stop(&'static str),
+    SendStop,
+}
+
+impl SpaceCore {
+    /// The spec whose timings govern an instance. Dispatch settings apply
+    /// at once, so an instance of the current generation follows the
+    /// space's current spec, not the one it was started from.
+    pub(crate) fn spec_of<'a>(&'a self, instance: &'a Instance) -> Option<&'a Arc<WantedSpec>> {
+        if instance.generation == self.generation {
+            self.current.as_ref().or(instance.spec.as_ref())
+        } else {
+            instance.spec.as_ref().or(self.current.as_ref())
+        }
+    }
+
+    pub(crate) fn instance_event(
+        &self,
+        instance: &Instance,
+        kind: &str,
+        reason: Option<ErrorCode>,
+        cause: Option<&str>,
+    ) {
+        self.event(
+            kind,
+            reason,
+            json!({
+                "instance": instance.id.as_str(),
+                "version_id": instance.version_id,
+                "cause": cause,
+            }),
+        );
+    }
+
+    /// Creates an instance in `starting` and asks the backend to start
+    /// it. The caller has taken room in the host budget.
+    pub(crate) fn start_instance(
+        &mut self,
+        spec: &Arc<WantedSpec>,
+        generation: u64,
+        role: Role,
+        now: u64,
+    ) -> InstanceId {
+        let id = InstanceId::new();
+        let wall = self.ctx.clock.wall_ms();
+        let instance = Instance {
+            id: id.clone(),
+            iref: InstanceRef::new(id.clone()),
+            spec: Some(Arc::clone(spec)),
+            version_id: spec.version_id,
+            generation,
+            state: InstanceState::Starting,
+            role,
+            in_use: 0,
+            started_wall: wall,
+            started: now,
+            launched: false,
+            busy: false,
+            next_check: now,
+            health_failures: 0,
+            idle_since: None,
+            drain_deadline: u64::MAX,
+            hold_until: 0,
+            adopted_wall: None,
+            forgotten: HashSet::new(),
+            memory: spec.settings.memory.as_bytes(),
+            want_tail: false,
+        };
+        let cause = match role {
+            Role::Normal => "scaler",
+            Role::Candidate => "change",
+            Role::Probe => "crash_loop_probe",
+        };
+        self.instance_event(&instance, "instance.starting", None, Some(cause));
+        self.instances.insert(id.clone(), instance);
+        self.effects.push(Effect::Start {
+            instance: id.clone(),
+            spec: Arc::clone(spec),
+            started_at: wall,
+        });
+        id
+    }
+
+    /// Lets time act on every instance.
+    pub(crate) fn advance_instances(&mut self, now: u64) {
+        let wall = self.ctx.clock.wall_ms();
+        let ids: Vec<InstanceId> = self.instances.keys().cloned().collect();
+        for id in ids {
+            let Some(instance) = self.instances.get(&id) else {
+                continue;
+            };
+            let spec = self.spec_of(instance);
+            let settings = spec.map(|s| &s.settings);
+            let due = !instance.busy && now >= instance.next_check;
+            let todo = match instance.state {
+                InstanceState::Starting => {
+                    let limit = settings.map_or(u64::MAX, |s| s.startup_timeout.as_millis());
+                    if now.saturating_sub(instance.started) >= limit {
+                        Todo::Crash(Some(ErrorCode::InstanceReadinessTimeout), "startup_timeout")
+                    } else if instance.launched && due {
+                        Todo::Check(spec.map(|s| Check::from_readiness(&s.readiness)))
+                    } else {
+                        Todo::Nothing
+                    }
+                }
+                InstanceState::Ready => {
+                    let age = u64::try_from(wall.saturating_sub(instance.started_wall)).unwrap_or(0);
+                    let too_old = settings
+                        .and_then(|s| s.max_lifetime)
+                        .is_some_and(|max| age >= max.as_millis());
+                    if too_old {
+                        Todo::Drain("max_lifetime")
+                    } else if due {
+                        Todo::Check(None)
+                    } else {
+                        Todo::Nothing
+                    }
+                }
+                InstanceState::Draining => {
+                    if instance.in_use == 0 && now >= instance.hold_until {
+                        Todo::Stop("drained")
+                    } else if now >= instance.drain_deadline {
+                        Todo::Stop("drain_timeout")
+                    } else if due {
+                        Todo::Check(None)
+                    } else {
+                        Todo::Nothing
+                    }
+                }
+                InstanceState::Stopping | InstanceState::Crashed
+                    if instance.launched && due =>
+                {
+                    Todo::SendStop
+                }
+                _ => Todo::Nothing,
+            };
+            match todo {
+                Todo::Nothing => {}
+                Todo::Crash(reason, cause) => self.crash(&id, reason, cause, now),
+                Todo::Drain(cause) => self.drain(&id, cause, now),
+                Todo::Stop(cause) => {
+                    self.stop(&id, cause, now);
+                }
+                Todo::Check(probe) => {
+                    if let Some(instance) = self.instances.get_mut(&id) {
+                        instance.busy = true;
+                        self.effects.push(Effect::Check {
+                            instance: instance.iref.clone(),
+                            probe,
+                        });
+                    }
+                }
+                Todo::SendStop => self.send_stop(&id),
+            }
+        }
+    }
+
+    fn send_stop(&mut self, id: &InstanceId) {
+        let Some(instance) = self.instances.get(id) else {
+            return;
+        };
+        // A crashed instance has nothing left to end gently; the stop
+        // only clears what the backend kept for it.
+        let grace = if instance.state == InstanceState::Crashed {
+            Duration::ZERO
+        } else {
+            self.spec_of(instance)
+                .map_or(FALLBACK_STOP_GRACE, |s| s.settings.stop_grace.as_std())
+        };
+        let effect = Effect::Stop {
+            instance: instance.iref.clone(),
+            grace,
+            tail: instance.want_tail,
+        };
+        if let Some(instance) = self.instances.get_mut(id) {
+            instance.busy = true;
+        }
+        self.effects.push(effect);
+    }
+
+    /// Applies what the backend answered.
+    pub(crate) fn apply(&mut self, outcome: Outcome, now: u64) {
+        match outcome {
+            Outcome::Started { instance, result } => self.on_started(&instance, result, now),
+            Outcome::Checked {
+                instance,
+                status,
+                probe,
+            } => self.on_checked(&instance, status, probe, now),
+            Outcome::Stopped {
+                instance,
+                result,
+                tail,
+            } => self.on_stopped(&instance, result.is_ok(), tail, now),
+        }
+    }
+
+    fn on_started(&mut self, id: &InstanceId, result: openseat_types::Result<()>, now: u64) {
+        let Some(instance) = self.instances.get_mut(id) else {
+            return;
+        };
+        instance.launched = true;
+        instance.next_check = now;
+        if let Err(error) = result
+            && instance.state == InstanceState::Starting
+        {
+            self.event(
+                "instance.start_failed",
+                Some(error.code),
+                json!({ "instance": id.as_str(), "message": error.message }),
+            );
+            self.crash(id, Some(ErrorCode::InstanceExitedAtStart), "start_failed", now);
+        }
+    }
+
+    fn on_checked(
+        &mut self,
+        id: &InstanceId,
+        status: openseat_types::Result<Status>,
+        probe: Option<ProbeResult>,
+        now: u64,
+    ) {
+        let health_interval = ms(self.ctx.options.health_interval);
+        let Some(instance) = self.instances.get(id) else {
+            return;
+        };
+        let spec = self.spec_of(instance);
+        let allowed = spec.map_or(3, |s| s.settings.health_failures);
+        let interval = match instance.state {
+            InstanceState::Starting => {
+                spec.map_or(health_interval, |s| ms(probe_interval(&s.readiness)))
+            }
+            _ => health_interval,
+        };
+        let state = instance.state;
+        let serving = matches!(state, InstanceState::Ready | InstanceState::Draining);
+        let Some(instance) = self.instances.get_mut(id) else {
+            return;
+        };
+        instance.busy = false;
+        instance.next_check = now.saturating_add(interval);
+        if !serving && state != InstanceState::Starting {
+            // It was stopped or has crashed while the check was under way.
+            instance.next_check = now;
+            return;
+        }
+        match status {
+            Err(error) if error.code == ErrorCode::InstanceLost => self.lose(id, now),
+            Ok(Status::Exited { reason, .. }) => {
+                let oom = reason == ExitReason::OomKilled;
+                let code = if oom {
+                    Some(ErrorCode::InstanceOomKilled)
+                } else if state == InstanceState::Starting {
+                    Some(ErrorCode::InstanceExitedAtStart)
+                } else {
+                    // No reason code exists for an exit after start-up.
+                    None
+                };
+                self.crash(id, code, if oom { "oom_killed" } else { "exited" }, now);
+            }
+            Ok(_) if state == InstanceState::Starting => {
+                if probe.is_some_and(|p| p.passed()) {
+                    self.make_ready(id, now);
+                }
+            }
+            Ok(Status::Running) => instance.health_failures = 0,
+            // The status cannot be read, or the listener of an instance
+            // that was ready is gone: a failed health check.
+            Ok(Status::Starting) | Err(_) => {
+                if serving {
+                    instance.health_failures += 1;
+                    if instance.health_failures >= allowed {
+                        self.crash(id, None, "unhealthy", now);
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_stopped(&mut self, id: &InstanceId, ok: bool, tail: Vec<String>, now: u64) {
+        let Some(instance) = self.instances.get_mut(id) else {
+            return;
+        };
+        instance.busy = false;
+        self.rollout_output(id, tail);
+        let Some(instance) = self.instances.get_mut(id) else {
+            return;
+        };
+        if !ok {
+            // The workload may still exist. Ask again later.
+            instance.next_check = now.saturating_add(stop_retry_ms());
+            return;
+        }
+        match instance.state {
+            InstanceState::Stopping => {
+                let instance = &self.instances[id];
+                self.instance_event(
+                    instance,
+                    "instance.exited",
+                    Some(ErrorCode::InstanceStopped),
+                    None,
+                );
+                self.retire(id, InstanceState::Exited);
+            }
+            InstanceState::Crashed => self.retire(id, InstanceState::Crashed),
+            _ => {}
+        }
+    }
+
+    /// `starting` to `ready`.
+    pub(crate) fn make_ready(&mut self, id: &InstanceId, now: u64) {
+        let Some(instance) = self.instances.get_mut(id) else {
+            return;
+        };
+        instance.state = InstanceState::Ready;
+        instance.idle_since = Some(now);
+        instance.health_failures = 0;
+        let took = now.saturating_sub(instance.started);
+        let role = instance.role;
+        instance.role = Role::Normal;
+        let instance = &self.instances[id];
+        self.instance_event(instance, "instance.ready", None, None);
+        if let (Some(metrics), Some(name), Some(spec)) =
+            (&self.ctx.metrics, &self.name, &instance.spec)
+        {
+            metrics.instance_start(name, &spec.content_type, Duration::from_millis(took));
+        }
+        match role {
+            Role::Normal => {}
+            Role::Candidate => self.candidate_ready(id, now),
+            Role::Probe => self.end_backoff("probe_ready"),
+        }
+    }
+
+    /// Ends the crash back-off, if one is in effect.
+    pub(crate) fn end_backoff(&mut self, cause: &str) {
+        if self.backoff.clear() {
+            self.event("space.crash_loop_ended", None, json!({ "cause": cause }));
+        }
+        // Instances that were started as probes are ordinary from now on.
+        for instance in self.instances.values_mut() {
+            if instance.role == Role::Probe {
+                instance.role = Role::Normal;
+            }
+        }
+    }
+
+    /// To `crashed`: the process is gone or counts as gone.
+    pub(crate) fn crash(
+        &mut self,
+        id: &InstanceId,
+        reason: Option<ErrorCode>,
+        cause: &'static str,
+        now: u64,
+    ) {
+        let Some(instance) = self.instances.get_mut(id) else {
+            return;
+        };
+        if instance.state.is_terminal() || instance.state == InstanceState::Stopping {
+            return;
+        }
+        instance.state = InstanceState::Crashed;
+        instance.next_check = now;
+        let role = instance.role;
+        self.detach(id);
+        let instance = &self.instances[id];
+        self.instance_event(instance, "instance.crashed", reason, Some(cause));
+        if let (Some(metrics), Some(name)) = (&self.ctx.metrics, &self.name) {
+            metrics.instance_crash(name, reason.map_or(cause, ErrorCode::as_str));
+        }
+        let gated = role == Role::Candidate
+            && self.rollout.as_ref().is_some_and(|r| !r.committed);
+        match role {
+            Role::Candidate => self.candidate_failed(id, reason, cause, now),
+            Role::Probe => {
+                self.backoff.probe_failed(now);
+                self.event(
+                    "space.crash_loop",
+                    Some(ErrorCode::SpaceCrashLoop),
+                    json!({
+                        "cause": "probe_failed",
+                        "next_probe_in_ms": self.backoff.interval(),
+                    }),
+                );
+            }
+            Role::Normal => {}
+        }
+        // A new spec that never served does not count against the space;
+        // what ran before still serves.
+        if !gated && role != Role::Probe && self.backoff.record_crash(now) {
+            self.event(
+                "space.crash_loop",
+                Some(ErrorCode::SpaceCrashLoop),
+                json!({
+                    "cause": "entered",
+                    "next_probe_in_ms": self.backoff.interval(),
+                }),
+            );
+            self.refuse_waiters(
+                ErrorCode::SpaceCrashLoop,
+                "the application keeps crashing at start; see its log",
+            );
+            self.page_demand.clear();
+        }
+    }
+
+    /// To `lost`: the backend no longer knows the instance.
+    fn lose(&mut self, id: &InstanceId, now: u64) {
+        let Some(instance) = self.instances.get(id) else {
+            return;
+        };
+        let role = instance.role;
+        let iref = instance.iref.clone();
+        self.instance_event(
+            instance,
+            "instance.lost",
+            Some(ErrorCode::InstanceLost),
+            None,
+        );
+        self.detach(id);
+        match role {
+            Role::Candidate => {
+                self.candidate_failed(id, Some(ErrorCode::InstanceLost), "lost", now);
+            }
+            Role::Probe => self.backoff.probe_failed(now),
+            Role::Normal => {}
+        }
+        self.rollout_output(id, Vec::new());
+        self.retire(id, InstanceState::Lost);
+        // Clears what the backend may still keep for it. The answer is
+        // of no interest.
+        self.effects.push(Effect::Stop {
+            instance: iref,
+            grace: Duration::ZERO,
+            tail: false,
+        });
+    }
+
+    /// `ready` to `draining`: no new sessions, existing ones may finish.
+    /// An instance that is still starting is stopped instead.
+    pub(crate) fn drain(&mut self, id: &InstanceId, cause: &'static str, now: u64) {
+        let Some(instance) = self.instances.get(id) else {
+            return;
+        };
+        match instance.state {
+            InstanceState::Ready => {
+                let limit = self
+                    .spec_of(instance)
+                    .map_or(FALLBACK_DRAIN_MS, |s| s.settings.drain_timeout.as_millis());
+                let Some(instance) = self.instances.get_mut(id) else {
+                    return;
+                };
+                instance.state = InstanceState::Draining;
+                instance.drain_deadline = now.saturating_add(limit);
+                let instance = &self.instances[id];
+                self.instance_event(instance, "instance.draining", None, Some(cause));
+            }
+            InstanceState::Starting => {
+                self.stop(id, cause, now);
+            }
+            _ => {}
+        }
+    }
+
+    /// To `stopping`. Its sessions close. Returns false if there is no
+    /// such instance or it is ending already.
+    pub(crate) fn stop(&mut self, id: &InstanceId, cause: &'static str, now: u64) -> bool {
+        let Some(instance) = self.instances.get_mut(id) else {
+            return false;
+        };
+        if !matches!(
+            instance.state,
+            InstanceState::Starting | InstanceState::Ready | InstanceState::Draining
+        ) {
+            return false;
+        }
+        instance.state = InstanceState::Stopping;
+        instance.next_check = now;
+        let role = instance.role;
+        instance.role = Role::Normal;
+        self.detach(id);
+        let instance = &self.instances[id];
+        self.instance_event(instance, "instance.stopping", None, Some(cause));
+        match role {
+            Role::Probe => self.backoff.probe_failed(now),
+            Role::Candidate => {
+                self.candidate_failed(id, Some(ErrorCode::InstanceStopped), cause, now);
+            }
+            Role::Normal => {}
+        }
+        true
+    }
+
+    /// Closes the sessions and forgets the leases of an instance that
+    /// stops serving.
+    fn detach(&mut self, id: &InstanceId) {
+        self.sessions.retain(|_, s| &s.instance != id);
+        self.leases.retain(|_, l| &l.instance != id);
+        if let Some(instance) = self.instances.get_mut(id) {
+            instance.in_use = 0;
+            instance.idle_since = None;
+        }
+    }
+}

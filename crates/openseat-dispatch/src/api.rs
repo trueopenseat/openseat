@@ -1,0 +1,790 @@
+//! The `Dispatcher`: what the proxy, the deployer and the Hub's API call.
+
+use crate::clock::Clock;
+use crate::rollout::Change;
+use crate::scaler::HostBudget;
+use crate::space::{Ctx, Shared, SpaceCore, drive};
+use openseat_exec::{DynBackend, InstanceRef};
+use openseat_telemetry::Metrics;
+use openseat_types::api::instances::InstanceState;
+use openseat_types::api::spaces::SpaceState;
+use openseat_types::config::{DispatchConfig, LimitsConfig};
+use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::event::EventSink;
+use openseat_types::id::{ContentSessionId, InstanceId, SpaceId, UserId, VersionId};
+use openseat_types::plan::{Readiness, SlotUnit};
+use openseat_types::ports::{Signer, Viewer};
+use openseat_types::settings::EffectiveSettings;
+use openseat_types::spec::InstanceSpec;
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
+use tokio::sync::oneshot;
+
+/// Makes the spec of one new instance of a space.
+///
+/// The deployer knows everything about a version except what differs
+/// between instances: the instance id, and with it the socket path that
+/// replaces the `{socket}` placeholder and the value of
+/// `OPENSEAT_INSTANCE`. The dispatcher picks the id and asks the template
+/// for the finished spec. It then writes the instance id, space, version,
+/// spec hash and start time into the spec and its metadata itself, so a
+/// template cannot get those wrong.
+///
+/// Called outside every lock; it may read files but should be quick.
+pub trait SpecTemplate: Send + Sync {
+    fn instance_spec(&self, instance: &InstanceId) -> Result<InstanceSpec>;
+}
+
+impl<F> SpecTemplate for F
+where
+    F: Fn(&InstanceId) -> Result<InstanceSpec> + Send + Sync,
+{
+    fn instance_spec(&self, instance: &InstanceId) -> Result<InstanceSpec> {
+        self(instance)
+    }
+}
+
+/// What a space should be running, and how it is dispatched.
+#[derive(Clone)]
+pub struct WantedSpec {
+    /// The space's name, for the `openseat.space` attribute of metrics.
+    pub space_name: String,
+    /// The content type's name, for metrics.
+    pub content_type: String,
+    /// Decides whether running instances are replaced.
+    pub spec_hash: String,
+    pub version_id: VersionId,
+    /// The version's number, as people see it.
+    pub version: u32,
+    pub slot_unit: SlotUnit,
+    pub readiness: Readiness,
+    /// Capacity, session and resource settings. A change to these alone
+    /// (same spec hash) applies at once and restarts nothing.
+    pub settings: EffectiveSettings,
+    pub template: Arc<dyn SpecTemplate>,
+}
+
+impl fmt::Debug for WantedSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WantedSpec")
+            .field("space_name", &self.space_name)
+            .field("spec_hash", &self.spec_hash)
+            .field("version", &self.version)
+            .field("slot_unit", &self.slot_unit)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How a change to what is running is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    /// Start one instance with the new spec and wait until it is ready;
+    /// only then drain the existing ones. If it does not become ready the
+    /// existing instances keep serving and the change fails. When nothing
+    /// is running, nothing is started: the next start uses the new spec.
+    ReadyFirst,
+    /// As `ReadyFirst`, but one instance is started and must become ready
+    /// even when nothing is running. For deployments, whose start phase
+    /// ends when one instance of the new version is ready.
+    Deploy,
+    /// Stop the existing instances at once and start a replacement. For
+    /// revoking a leaked secret.
+    Force,
+}
+
+/// Why a change did not take effect.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangeFailure {
+    /// `settings.new_spec_not_ready` when the new instance did not become
+    /// ready; `node.at_capacity` when the host budget had no room for it;
+    /// `deploy.cancelled` when a newer change replaced this one;
+    /// `deploy.interrupted` when the dispatcher shut down;
+    /// `space.not_deployed` when the space is being removed.
+    pub code: ErrorCode,
+    pub message: String,
+    /// The instance that was started for the change, if any.
+    pub instance: Option<InstanceId>,
+    /// Why that instance failed, where a code exists for it, such as
+    /// `instance.readiness_timeout`.
+    pub reason: Option<ErrorCode>,
+    /// The last lines the instance wrote.
+    pub output: Vec<String>,
+}
+
+impl ChangeFailure {
+    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            instance: None,
+            reason: None,
+            output: Vec::new(),
+        }
+    }
+
+    /// The failure as an error for the API, with the instance, its reason
+    /// and its output as detail.
+    pub fn into_error(self) -> Error {
+        let detail = serde_json::json!({
+            "instance": self.instance.as_ref().map(InstanceId::as_str),
+            "reason": self.reason.map(ErrorCode::as_str),
+            "output": self.output,
+        });
+        Error::new(self.code, self.message).with_detail(detail)
+    }
+}
+
+/// Resolves when a change sequence has ended.
+#[derive(Debug)]
+pub struct ChangeHandle {
+    rx: oneshot::Receiver<std::result::Result<(), ChangeFailure>>,
+}
+
+impl ChangeHandle {
+    pub(crate) fn pending() -> (
+        oneshot::Sender<std::result::Result<(), ChangeFailure>>,
+        Self,
+    ) {
+        let (tx, rx) = oneshot::channel();
+        (tx, Self { rx })
+    }
+
+    pub(crate) fn done(result: std::result::Result<(), ChangeFailure>) -> Self {
+        let (tx, handle) = Self::pending();
+        let _ = tx.send(result);
+        handle
+    }
+
+    /// Waits for the end of the change: the space now runs the new spec,
+    /// or the change failed and what ran before still runs.
+    pub async fn wait(self) -> std::result::Result<(), ChangeFailure> {
+        self.rx.await.unwrap_or_else(|_| {
+            Err(ChangeFailure::new(
+                ErrorCode::DeployInterrupted,
+                "the Hub stopped before the change ended; make the change again",
+            ))
+        })
+    }
+}
+
+/// One request that needs a slot.
+///
+/// The fields cover the three cases of the interface: a request of an
+/// existing session (`routing` holds the routing cookie's value), a new
+/// session (no valid `routing`), and a request to a request-unit service
+/// (where `routing` is ignored).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Request {
+    /// The value of the routing cookie, if the request carried one.
+    pub routing: Option<String>,
+    /// The signed-in user. `None` for an anonymous visitor of a public
+    /// space; the per-user session limit does not apply then.
+    pub user: Option<UserId>,
+    /// The content session the request came with. A routing value is
+    /// honoured only with the content session it was issued to.
+    pub content_session: Option<ContentSessionId>,
+    /// A browser asking for a page: `Accept` prefers `text/html`. Such a
+    /// request is never held; it gets the starting page instead.
+    pub page: bool,
+    /// A WebSocket upgrade. It confirms a session, and keeps the session
+    /// or the slot for as long as the lease lives.
+    pub websocket: bool,
+    /// Something that tells one waiting browser without a user from
+    /// another, such as the client's address. Used only to count the
+    /// browsers that are looking at the starting page.
+    pub client: Option<String>,
+}
+
+impl Request {
+    /// A browser's page request.
+    pub fn page() -> Self {
+        Self {
+            page: true,
+            ..Self::default()
+        }
+    }
+
+    /// Any request that is not a browser's page request.
+    pub fn held() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn viewer(mut self, viewer: &Viewer) -> Self {
+        self.user = Some(viewer.user_id);
+        self.content_session = viewer.content_session();
+        self
+    }
+
+    #[must_use]
+    pub fn user(mut self, user: UserId) -> Self {
+        self.user = Some(user);
+        self
+    }
+
+    #[must_use]
+    pub fn content_session(mut self, session: ContentSessionId) -> Self {
+        self.content_session = Some(session);
+        self
+    }
+
+    #[must_use]
+    pub fn routing(mut self, value: impl Into<String>) -> Self {
+        self.routing = Some(value.into());
+        self
+    }
+
+    #[must_use]
+    pub fn websocket(mut self) -> Self {
+        self.websocket = true;
+        self.page = false;
+        self
+    }
+
+    #[must_use]
+    pub fn client(mut self, client: impl Into<String>) -> Self {
+        self.client = Some(client.into());
+        self
+    }
+}
+
+/// The right to send one request, or keep one WebSocket, on an instance.
+///
+/// Give it back with [`Dispatcher::release`] or simply drop it when the
+/// response has ended; a lease that is dropped releases itself, so a
+/// request that is cancelled half-way cannot leak a slot.
+pub struct Lease {
+    pub(crate) id: u64,
+    pub(crate) space: SpaceId,
+    pub(crate) instance: InstanceRef,
+    pub(crate) version_id: VersionId,
+    pub(crate) routing: Option<String>,
+    pub(crate) home: Option<Weak<Shared>>,
+}
+
+impl Lease {
+    pub fn space(&self) -> SpaceId {
+        self.space
+    }
+
+    /// What to hand the backend's `connect`.
+    pub fn instance(&self) -> &InstanceRef {
+        &self.instance
+    }
+
+    pub fn instance_id(&self) -> &InstanceId {
+        &self.instance.instance_id
+    }
+
+    /// The version the instance runs.
+    pub fn version_id(&self) -> VersionId {
+        self.version_id
+    }
+
+    /// The routing value to set as the routing cookie. `Some` only when
+    /// this request began a session; later requests of the session carry
+    /// the cookie already.
+    pub fn routing_value(&self) -> Option<&str> {
+        self.routing.as_deref()
+    }
+
+    /// Makes dropping the lease do nothing. For the dispatcher itself,
+    /// when it has already taken the lease back.
+    pub(crate) fn defuse(&mut self) {
+        self.home = None;
+    }
+}
+
+impl fmt::Debug for Lease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Lease")
+            .field("space", &self.space)
+            .field("instance", &self.instance.instance_id)
+            .field("new_session", &self.routing.is_some())
+            .finish()
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let Some(shared) = self.home.take().and_then(|home| home.upgrade()) else {
+            return;
+        };
+        {
+            let mut core = shared.lock();
+            let now = core.ctx.clock.now();
+            core.release_lease(self.id, now);
+        }
+        shared.poke();
+    }
+}
+
+/// "Show the starting page": an instance is on its way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wait {
+    /// When the page should try again.
+    pub retry_after: Duration,
+}
+
+/// No slot, and none to wait for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// `space.at_capacity`; `node.at_capacity` when the host budget is
+    /// what stops the space from growing; `space.crash_loop` during the
+    /// crash back-off; `space.not_deployed` when the space has nothing to
+    /// run.
+    pub code: ErrorCode,
+    pub message: String,
+    /// For the `Retry-After` header.
+    pub retry_after: Duration,
+}
+
+impl Refusal {
+    pub fn into_error(self) -> Error {
+        Error::new(self.code, self.message)
+            .with_detail(serde_json::json!({ "retry_after_s": self.retry_after.as_secs() }))
+    }
+}
+
+/// The answer to [`Dispatcher::acquire`].
+#[derive(Debug)]
+pub enum Acquired {
+    Granted(Lease),
+    /// Only for page requests: serve the starting page, which retries.
+    Wait(Wait),
+    /// Serve the "at capacity" or error page, or `503` with `Retry-After`.
+    AtCapacity(Refusal),
+}
+
+impl Acquired {
+    /// The lease, if one was granted.
+    pub fn lease(self) -> Option<Lease> {
+        match self {
+            Acquired::Granted(lease) => Some(lease),
+            _ => None,
+        }
+    }
+
+    /// The refusal's code, if the request was refused.
+    pub fn refused(&self) -> Option<ErrorCode> {
+        match self {
+            Acquired::AtCapacity(refusal) => Some(refusal.code),
+            _ => None,
+        }
+    }
+}
+
+/// One instance, as the API shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstanceStatus {
+    pub id: InstanceId,
+    pub state: InstanceState,
+    pub version_id: VersionId,
+    /// The version's number. Unknown for an adopted instance of a version
+    /// the space no longer wants.
+    pub version: Option<u32>,
+    pub slots_in_use: u32,
+    pub slots: u32,
+    /// Milliseconds since the Unix epoch.
+    pub started_at: i64,
+    /// Whether it matches the spec the space currently wants.
+    pub spec_current: bool,
+}
+
+/// One space, as the API shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceStatus {
+    pub space: SpaceId,
+    pub state: SpaceState,
+    pub spec_hash: Option<String>,
+    pub version_id: Option<VersionId>,
+    /// Live instances first, then the most recent ones that have ended.
+    pub instances: Vec<InstanceStatus>,
+    pub slots_in_use: u32,
+    /// Slots of the ready instances that take new work.
+    pub slots_total: u32,
+    pub waiting: u32,
+    pub sessions: u32,
+    /// Whether a change sequence is under way.
+    pub changing: bool,
+    /// During the crash back-off: when the next probe start is due, in
+    /// milliseconds since the Unix epoch.
+    pub next_probe_at: Option<i64>,
+}
+
+/// What adoption found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdoptionReport {
+    /// Spaces that now have a wanted spec.
+    pub spaces: usize,
+    /// Instances that passed their readiness check and serve again.
+    pub ready: Vec<InstanceId>,
+    /// Instances of a wanted spec that failed the one check; they are
+    /// checked again like any starting instance.
+    pub starting: Vec<InstanceId>,
+    /// Instances whose spec is no longer wanted: draining.
+    pub draining: Vec<InstanceId>,
+    /// Instances that were stopped, each with the reason.
+    pub stopped: Vec<(InstanceId, &'static str)>,
+}
+
+/// The server settings the dispatcher needs, and its fixed intervals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DispatchOptions {
+    /// `dispatch.crash_threshold`.
+    pub crash_threshold: u32,
+    /// `dispatch.crash_window`.
+    pub crash_window: Duration,
+    /// `limits.host_instances`.
+    pub host_instances: u32,
+    /// `limits.host_memory`, in bytes. `None`: not checked.
+    pub host_memory: Option<u64>,
+    /// The first probe interval of the crash back-off.
+    pub backoff_initial: Duration,
+    /// The longest probe interval.
+    pub backoff_max: Duration,
+    /// How often each space is looked at when nothing wakes it. Every
+    /// timeout fires within this time of its value.
+    pub tick: Duration,
+    /// How often the backend is asked for the status of a ready instance.
+    pub health_interval: Duration,
+    /// How soon the starting page tries again.
+    pub page_retry: Duration,
+    /// How long a browser on the starting page counts as waiting after its
+    /// last request.
+    pub page_demand_ttl: Duration,
+    /// The `Retry-After` of a refusal.
+    pub retry_after: Duration,
+}
+
+impl Default for DispatchOptions {
+    fn default() -> Self {
+        Self::from_config(&DispatchConfig::default(), &LimitsConfig::default())
+    }
+}
+
+impl DispatchOptions {
+    pub fn from_config(dispatch: &DispatchConfig, limits: &LimitsConfig) -> Self {
+        Self {
+            crash_threshold: dispatch.crash_threshold,
+            crash_window: dispatch.crash_window.as_std(),
+            host_instances: limits.host_instances,
+            host_memory: limits.host_memory.map(|m| m.as_bytes()),
+            backoff_initial: Duration::from_secs(30),
+            backoff_max: Duration::from_secs(600),
+            tick: Duration::from_secs(1),
+            health_interval: Duration::from_secs(1),
+            page_retry: Duration::from_secs(2),
+            page_demand_ttl: Duration::from_secs(10),
+            retry_after: Duration::from_secs(10),
+        }
+    }
+}
+
+pub(crate) type Registry = Mutex<HashMap<SpaceId, Arc<Shared>>>;
+
+/// Capacity and dispatch for every space of this Hub. Cheap to clone.
+#[derive(Clone)]
+pub struct Dispatcher {
+    pub(crate) ctx: Arc<Ctx>,
+    pub(crate) spaces: Arc<Registry>,
+}
+
+impl Dispatcher {
+    /// Must be called inside a tokio runtime; the tasks that look after
+    /// the spaces are spawned on it.
+    pub fn new(
+        backend: Arc<dyn DynBackend>,
+        clock: Arc<dyn Clock>,
+        events: Arc<dyn EventSink>,
+        signer: Arc<dyn Signer>,
+        metrics: Option<Metrics>,
+        options: DispatchOptions,
+    ) -> Self {
+        let host = HostBudget::new(options.host_instances, options.host_memory);
+        Self {
+            ctx: Arc::new(Ctx::new(
+                backend, clock, events, signer, metrics, options, host,
+            )),
+            spaces: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn registry(&self) -> MutexGuard<'_, HashMap<SpaceId, Arc<Shared>>> {
+        self.spaces.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn find(&self, space: SpaceId) -> Option<Arc<Shared>> {
+        self.registry().get(&space).cloned()
+    }
+
+    /// The space's state, created empty if this is the first mention.
+    pub(crate) fn find_or_create(&self, space: SpaceId) -> Arc<Shared> {
+        let mut registry = self.registry();
+        if let Some(shared) = registry.get(&space) {
+            return Arc::clone(shared);
+        }
+        let shared = Shared::new(space, Arc::clone(&self.ctx));
+        registry.insert(space, Arc::clone(&shared));
+        if !self.ctx.stopped.load(Ordering::SeqCst) {
+            tokio::spawn(drive(
+                Arc::clone(&shared),
+                Arc::clone(&self.ctx),
+                Arc::downgrade(&self.spaces),
+            ));
+        }
+        shared
+    }
+
+    fn change(&self, space: SpaceId, change: Change) -> ChangeHandle {
+        if self.ctx.stopped.load(Ordering::SeqCst) {
+            return ChangeHandle::done(Err(ChangeFailure::new(
+                ErrorCode::DeployInterrupted,
+                "the Hub is stopping; make the change again after it has started",
+            )));
+        }
+        let shared = match &change {
+            Change::Spec(..) => self.find_or_create(space),
+            Change::Restart(_) => match self.find(space) {
+                Some(shared) => shared,
+                None => return ChangeHandle::done(Ok(())),
+            },
+        };
+        let handle = {
+            let mut core = shared.lock();
+            let now = self.ctx.clock.now();
+            core.begin_change(change, now)
+        };
+        shared.poke();
+        handle
+    }
+
+    /// Says what a space should run from now on. The handle resolves when
+    /// the change sequence of the core specification, section 9, has
+    /// ended. A spec with the hash the space already wants only replaces
+    /// the dispatch settings, at once.
+    pub fn set_spec(&self, space: SpaceId, spec: WantedSpec, gate: Gate) -> ChangeHandle {
+        self.change(space, Change::Spec(Arc::new(spec), gate))
+    }
+
+    /// Replaces every instance of the space with a fresh one of the same
+    /// spec, by the same sequence as a changed spec. Ends a crash
+    /// back-off at once.
+    pub fn restart(&self, space: SpaceId, gate: Gate) -> ChangeHandle {
+        self.change(space, Change::Restart(gate))
+    }
+
+    /// Stops one instance now, without draining. Its sessions close; the
+    /// scaler starts another if the space needs one.
+    pub fn stop_instance(&self, space: SpaceId, instance: &InstanceId) -> Result<()> {
+        let unknown = || {
+            Error::new(
+                ErrorCode::RequestNotFound,
+                format!("space `{space}` has no running instance `{instance}`"),
+            )
+        };
+        let shared = self.find(space).ok_or_else(unknown)?;
+        let stopped = {
+            let mut core = shared.lock();
+            let now = self.ctx.clock.now();
+            core.stop(instance, "requested", now)
+        };
+        shared.poke();
+        if stopped { Ok(()) } else { Err(unknown()) }
+    }
+
+    /// Stops everything of a space and forgets it. Returns when its
+    /// instances have been stopped.
+    pub async fn remove_space(&self, space: SpaceId) {
+        let Some(shared) = self.find(space) else {
+            return;
+        };
+        let mut gone = shared.gone.subscribe();
+        {
+            let mut core = shared.lock();
+            let now = self.ctx.clock.now();
+            core.remove(now);
+        }
+        shared.poke();
+        if self.ctx.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let _ = gone.wait_for(|gone| *gone).await;
+    }
+
+    /// Asks for a slot.
+    ///
+    /// A request of an existing session is granted at once. Otherwise a
+    /// free slot is granted if there is one. If there is none, a page
+    /// request gets [`Acquired::Wait`] at once (the starting page), and
+    /// any other request is held here for up to `wait_timeout`.
+    pub async fn acquire(&self, space: SpaceId, request: Request) -> Acquired {
+        let Some(shared) = self.find(space) else {
+            return Acquired::AtCapacity(Refusal {
+                code: ErrorCode::SpaceNotDeployed,
+                message: "the space has no active version; deploy it first".to_owned(),
+                retry_after: self.ctx.options.retry_after,
+            });
+        };
+        let asked = self.ctx.clock.now();
+        let attempt = shared.lock().acquire(&request, asked);
+        shared.poke();
+        let (mut rx, waiter, timeout) = match attempt {
+            crate::assign::Attempt::Done(answer) => {
+                if matches!(answer, Acquired::Granted(_)) {
+                    self.record_wait(&shared, Duration::ZERO);
+                }
+                return answer;
+            }
+            crate::assign::Attempt::Queued {
+                rx,
+                waiter,
+                timeout,
+            } => (rx, waiter, timeout),
+        };
+        // If the caller gives up, the waiter leaves the queue at once, so
+        // that it no longer counts as demand.
+        let mut guard = WaitGuard {
+            shared: &shared,
+            waiter: Some(waiter),
+        };
+        let answer = tokio::select! {
+            biased;
+            sent = &mut rx => sent.ok(),
+            () = self.ctx.clock.sleep(timeout) => None,
+        };
+        let answer = answer.or_else(|| {
+            // Leave the queue first; a grant made just before that is
+            // still in the channel.
+            guard.leave();
+            rx.try_recv().ok()
+        });
+        guard.waiter = None;
+        match answer {
+            Some(Ok(lease)) => {
+                let waited = self.ctx.clock.now().saturating_sub(asked);
+                self.record_wait(&shared, Duration::from_millis(waited));
+                Acquired::Granted(lease)
+            }
+            Some(Err(refusal)) => Acquired::AtCapacity(refusal),
+            None => Acquired::AtCapacity(shared.lock().capacity_refusal()),
+        }
+    }
+
+    fn record_wait(&self, shared: &Shared, waited: Duration) {
+        if let Some(metrics) = &self.ctx.metrics {
+            let name = shared.lock().name.clone();
+            if let Some(name) = name {
+                metrics.slot_wait(&name, waited);
+            }
+        }
+    }
+
+    /// Gives a lease back. The same as dropping it.
+    pub fn release(&self, lease: Lease) {
+        drop(lease);
+    }
+
+    /// Reports traffic on a lease that stays open, such as a WebSocket, so
+    /// that its session does not count as idle.
+    pub fn activity(&self, lease: &Lease) {
+        if let Some(shared) = lease.home.as_ref().and_then(Weak::upgrade) {
+            let mut core = shared.lock();
+            let now = self.ctx.clock.now();
+            core.lease_activity(lease.id, now);
+        }
+    }
+
+    /// Ends the session a routing value names, freeing its slot. For
+    /// sign-out. Returns whether a session was ended.
+    pub fn end_session(&self, space: SpaceId, routing: &str) -> bool {
+        let Some(shared) = self.find(space) else {
+            return false;
+        };
+        let ended = {
+            let mut core = shared.lock();
+            let now = self.ctx.clock.now();
+            core.end_session(routing, now)
+        };
+        shared.poke();
+        ended
+    }
+
+    /// What the space is doing. `None` for a space the dispatcher has
+    /// never been told about.
+    pub fn status(&self, space: SpaceId) -> Option<SpaceStatus> {
+        self.find(space).map(|shared| shared.lock().status())
+    }
+
+    /// The spaces the dispatcher knows.
+    pub fn spaces(&self) -> Vec<SpaceId> {
+        self.registry().keys().copied().collect()
+    }
+
+    /// Stops dispatching and leaves every instance running, for a Hub
+    /// that is about to exit. Waiting requests are refused and pending
+    /// changes end as interrupted.
+    pub fn shutdown(&self) {
+        self.ctx.stopped.store(true, Ordering::SeqCst);
+        let spaces: Vec<_> = self.registry().values().cloned().collect();
+        for shared in spaces {
+            shared.lock().halt();
+            shared.poke();
+        }
+    }
+
+    /// Runs a pass over every space now instead of at its next tick.
+    /// Tests call it after moving a fake clock.
+    pub fn poke_all(&self) {
+        let spaces: Vec<_> = self.registry().values().cloned().collect();
+        for shared in spaces {
+            shared.poke();
+        }
+    }
+
+    /// Whether nothing is in progress: no backend call in flight and no
+    /// pass owed to any space. For tests that wait for the dispatcher to
+    /// settle.
+    pub fn is_quiet(&self) -> bool {
+        self.ctx.in_flight.load(Ordering::SeqCst) == 0
+            && self.registry().values().all(|shared| shared.is_settled())
+    }
+
+    /// Checks the slot accounting of a space against its sessions and
+    /// leases. For tests.
+    pub fn check_invariants(&self, space: SpaceId) -> std::result::Result<(), String> {
+        match self.find(space) {
+            Some(shared) => SpaceCore::check_invariants(&shared.lock()),
+            None => Ok(()),
+        }
+    }
+
+    /// Instances counted against the host budget.
+    pub fn host_instances(&self) -> u64 {
+        self.ctx.host().instances()
+    }
+}
+
+/// Removes a waiter from its queue when the caller stops waiting.
+struct WaitGuard<'a> {
+    shared: &'a Arc<Shared>,
+    waiter: Option<u64>,
+}
+
+impl WaitGuard<'_> {
+    fn leave(&mut self) {
+        if let Some(waiter) = self.waiter.take() {
+            self.shared.lock().leave_queue(waiter);
+            self.shared.poke();
+        }
+    }
+}
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}

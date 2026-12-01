@@ -1,0 +1,614 @@
+//! Per-space state: the unit of dispatch. Plain data behind one mutex,
+//! and the task that runs passes over it.
+
+use crate::api::{InstanceStatus, Registry, SpaceStatus, WantedSpec};
+use crate::assign::Waiter;
+use crate::backoff::Backoff;
+use crate::clock::Clock;
+use crate::instance::Instance;
+use crate::rollout::Rollout;
+use crate::scaler::HostBudget;
+use crate::session::{RoutingSessionId, Session};
+use openseat_exec::{Check, DynBackend, InstanceRef, ProbeResult, Status};
+use openseat_telemetry::Metrics;
+use openseat_types::api::instances::InstanceState;
+use openseat_types::api::spaces::SpaceState;
+use openseat_types::error::{ErrorCode, Result};
+use openseat_types::event::{Event, EventSink};
+use openseat_types::id::{InstanceId, SpaceId};
+use openseat_types::ports::Signer;
+use openseat_types::spec::InstanceMetadata;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
+use tokio::sync::{Notify, watch};
+
+/// How many ended instances a space remembers for its status.
+const RECENT: usize = 16;
+/// How many lines of a failed instance's output a change reports.
+const TAIL_LINES: usize = 40;
+/// How long to wait before asking again after a failed stop.
+const STOP_RETRY_MS: u64 = 5_000;
+
+/// What every space shares.
+pub(crate) struct Ctx {
+    pub backend: Arc<dyn DynBackend>,
+    pub clock: Arc<dyn Clock>,
+    pub events: Arc<dyn EventSink>,
+    pub signer: Arc<dyn Signer>,
+    pub metrics: Option<Metrics>,
+    pub options: crate::api::DispatchOptions,
+    host: Mutex<HostBudget>,
+    /// Backend calls in flight.
+    pub in_flight: AtomicUsize,
+    /// Set by `shutdown`.
+    pub stopped: AtomicBool,
+}
+
+impl Ctx {
+    pub fn new(
+        backend: Arc<dyn DynBackend>,
+        clock: Arc<dyn Clock>,
+        events: Arc<dyn EventSink>,
+        signer: Arc<dyn Signer>,
+        metrics: Option<Metrics>,
+        options: crate::api::DispatchOptions,
+        host: HostBudget,
+    ) -> Self {
+        Self {
+            backend,
+            clock,
+            events,
+            signer,
+            metrics,
+            options,
+            host: Mutex::new(host),
+            in_flight: AtomicUsize::new(0),
+            stopped: AtomicBool::new(false),
+        }
+    }
+
+    /// The host budget. Taken only for a moment, and always after a
+    /// space's own lock, never before.
+    pub fn host(&self) -> MutexGuard<'_, HostBudget> {
+        self.host.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// A space as the rest of the crate holds it.
+pub(crate) struct Shared {
+    pub id: SpaceId,
+    core: Mutex<SpaceCore>,
+    wake: Notify,
+    /// Pokes made, and pokes the task has acted on.
+    pokes: AtomicU64,
+    handled: AtomicU64,
+    /// Becomes true when a removed space has no instance left.
+    pub gone: watch::Sender<bool>,
+}
+
+impl Shared {
+    pub fn new(id: SpaceId, ctx: Arc<Ctx>) -> Arc<Self> {
+        Arc::new_cyclic(|me| Self {
+            id,
+            core: Mutex::new(SpaceCore::new(id, ctx, me.clone())),
+            wake: Notify::new(),
+            pokes: AtomicU64::new(0),
+            handled: AtomicU64::new(0),
+            gone: watch::channel(false).0,
+        })
+    }
+
+    /// The space's data. Never held across an await.
+    pub fn lock(&self) -> MutexGuard<'_, SpaceCore> {
+        // A panic elsewhere must not stop the space from being served.
+        self.core.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Asks the space's task for a pass now.
+    pub fn poke(&self) {
+        self.pokes.fetch_add(1, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.handled.load(Ordering::SeqCst) == self.pokes.load(Ordering::SeqCst)
+    }
+}
+
+/// Something to ask of the backend, decided under the lock and done
+/// outside it.
+pub(crate) enum Effect {
+    Start {
+        instance: InstanceId,
+        spec: Arc<WantedSpec>,
+        started_at: i64,
+    },
+    /// Ask for the status, and with `probe` also make a readiness check.
+    Check {
+        instance: InstanceRef,
+        probe: Option<Check>,
+    },
+    /// Stop the instance. With `tail`, read its last output first.
+    Stop {
+        instance: InstanceRef,
+        grace: Duration,
+        tail: bool,
+    },
+}
+
+/// What the backend answered.
+pub(crate) enum Outcome {
+    Started {
+        instance: InstanceId,
+        result: Result<()>,
+    },
+    Checked {
+        instance: InstanceId,
+        status: Result<Status>,
+        probe: Option<ProbeResult>,
+    },
+    Stopped {
+        instance: InstanceId,
+        result: Result<()>,
+        tail: Vec<String>,
+    },
+}
+
+/// The data of one space.
+pub(crate) struct SpaceCore {
+    pub ctx: Arc<Ctx>,
+    pub space: SpaceId,
+    pub me: Weak<Shared>,
+    /// The space's name, once a spec has told it.
+    pub name: Option<String>,
+    /// What the space wants to run.
+    pub current: Option<Arc<WantedSpec>>,
+    /// Counts the specs the space has wanted. An instance takes new work
+    /// only while its generation is the space's.
+    pub generation: u64,
+    pub instances: BTreeMap<InstanceId, Instance>,
+    pub recent: VecDeque<InstanceStatus>,
+    pub sessions: HashMap<RoutingSessionId, Session>,
+    pub leases: HashMap<u64, crate::assign::LeaseRecord>,
+    pub next_id: u64,
+    pub waiters: VecDeque<Waiter>,
+    /// Browsers on the starting page, each with the time it stops
+    /// counting.
+    pub page_demand: HashMap<String, u64>,
+    pub rollout: Option<Rollout>,
+    pub backoff: Backoff,
+    /// The scaler wanted to start an instance and the host budget had no
+    /// room.
+    pub node_blocked: bool,
+    pub removed: bool,
+    pub halted: bool,
+    pub effects: Vec<Effect>,
+}
+
+impl SpaceCore {
+    fn new(space: SpaceId, ctx: Arc<Ctx>, me: Weak<Shared>) -> Self {
+        let o = &ctx.options;
+        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let backoff = Backoff::new(
+            o.crash_threshold,
+            ms(o.crash_window),
+            ms(o.backoff_initial),
+            ms(o.backoff_max),
+        );
+        Self {
+            ctx,
+            space,
+            me,
+            name: None,
+            current: None,
+            generation: 0,
+            instances: BTreeMap::new(),
+            recent: VecDeque::new(),
+            sessions: HashMap::new(),
+            leases: HashMap::new(),
+            next_id: 1,
+            waiters: VecDeque::new(),
+            page_demand: HashMap::new(),
+            rollout: None,
+            backoff,
+            node_blocked: false,
+            removed: false,
+            halted: false,
+            effects: Vec::new(),
+        }
+    }
+
+    /// Writes an event about the space.
+    pub fn event(&self, kind: &str, reason: Option<ErrorCode>, detail: serde_json::Value) {
+        let mut event = Event::new(kind, self.ctx.clock.wall_ms())
+            .space(self.space)
+            .detail(detail);
+        if let Some(reason) = reason {
+            event = event.reason(reason);
+        }
+        self.ctx.events.record(event);
+    }
+
+    /// One pass: let time act on sessions and instances, move a change
+    /// along, scale, and hand free slots to those waiting. Returns how
+    /// long the space may be left alone, or `None` when only a poke needs
+    /// to wake it.
+    pub fn step(&mut self, now: u64) -> Option<Duration> {
+        if self.halted {
+            return None;
+        }
+        self.prune_waiting(now);
+        self.expire_sessions(now);
+        self.advance_instances(now);
+        self.advance_rollout(now);
+        self.scale(now);
+        self.grant_waiters(now);
+        self.publish_metrics();
+        self.next_wake()
+    }
+
+    fn next_wake(&self) -> Option<Duration> {
+        let at_rest = self.instances.is_empty()
+            && self.sessions.is_empty()
+            && self.waiters.is_empty()
+            && self.page_demand.is_empty()
+            && self.rollout.is_none()
+            && !self.backoff.is_active()
+            && !self.node_blocked;
+        if at_rest {
+            return None;
+        }
+        // Readiness is checked at the pace the plan asks for, which may
+        // be faster than the tick.
+        let probe = self
+            .instances
+            .values()
+            .filter(|i| i.state == InstanceState::Starting)
+            .filter_map(|i| self.spec_of(i))
+            .map(|spec| crate::instance::probe_interval(&spec.readiness))
+            .min();
+        let tick = self.ctx.options.tick;
+        Some(probe.map_or(tick, |p| p.min(tick)).max(Duration::from_millis(10)))
+    }
+
+    /// Stops everything, for a space that is being deleted.
+    pub fn remove(&mut self, now: u64) {
+        self.removed = true;
+        self.cancel_rollout(ErrorCode::SpaceNotDeployed, "the space was removed", now);
+        let ids: Vec<_> = self.instances.keys().cloned().collect();
+        for id in ids {
+            self.stop(&id, "space_removed", now);
+        }
+        self.refuse_waiters(ErrorCode::SpaceNotDeployed, "the space was removed");
+        self.page_demand.clear();
+    }
+
+    /// Stops dispatching and leaves the instances alone, for a Hub that
+    /// is about to exit.
+    pub fn halt(&mut self) {
+        self.halted = true;
+        // Dropping the sender ends the change as interrupted.
+        self.rollout = None;
+        self.refuse_waiters(
+            ErrorCode::SpaceAtCapacity,
+            "the Hub is restarting; try again in a moment",
+        );
+        self.effects.clear();
+    }
+
+    pub fn status(&self) -> SpaceStatus {
+        let slots = self.slots_per_instance();
+        let mut instances: Vec<InstanceStatus> = self
+            .instances
+            .values()
+            .map(|i| self.instance_status(i, slots))
+            .collect();
+        instances.extend(self.recent.iter().rev().cloned());
+        let ready: Vec<_> = self
+            .instances
+            .values()
+            .filter(|i| i.state == InstanceState::Ready && i.generation == self.generation)
+            .collect();
+        let slots_total = slots.saturating_mul(u32::try_from(ready.len()).unwrap_or(u32::MAX));
+        let in_use: u32 = self.instances.values().map(|i| i.in_use).sum();
+        let free = ready.iter().any(|i| i.in_use < slots);
+        let starting = self
+            .instances
+            .values()
+            .any(|i| i.state == InstanceState::Starting);
+        let state = if self.current.is_none() || self.removed {
+            SpaceState::NotDeployed
+        } else if self.backoff.is_active() {
+            SpaceState::CrashLoop
+        } else if !ready.is_empty() {
+            if free || starting || self.can_grow() {
+                SpaceState::Serving
+            } else {
+                SpaceState::AtCapacity
+            }
+        } else if starting {
+            SpaceState::Starting
+        } else {
+            SpaceState::Idle
+        };
+        let wall = self.ctx.clock.wall_ms();
+        let now = self.ctx.clock.now();
+        SpaceStatus {
+            space: self.space,
+            state,
+            spec_hash: self.current.as_ref().map(|s| s.spec_hash.clone()),
+            version_id: self.current.as_ref().map(|s| s.version_id),
+            instances,
+            slots_in_use: in_use,
+            slots_total,
+            waiting: u32::try_from(self.waiting()).unwrap_or(u32::MAX),
+            sessions: u32::try_from(self.sessions.len()).unwrap_or(u32::MAX),
+            changing: self.rollout.is_some(),
+            next_probe_at: self.backoff.next_probe().map(|at| {
+                wall.saturating_add(i64::try_from(at.saturating_sub(now)).unwrap_or(i64::MAX))
+            }),
+        }
+    }
+
+    pub fn slots_per_instance(&self) -> u32 {
+        self.current
+            .as_ref()
+            .map_or(0, |s| s.settings.slots_per_instance)
+    }
+
+    pub fn instance_status(&self, i: &Instance, slots: u32) -> InstanceStatus {
+        InstanceStatus {
+            id: i.id.clone(),
+            state: i.state,
+            version_id: i.version_id,
+            version: i.spec.as_ref().map(|s| s.version),
+            slots_in_use: i.in_use,
+            slots,
+            started_at: i.started_wall,
+            spec_current: i.generation == self.generation,
+        }
+    }
+
+    /// Forgets an instance that has ended, keeping a line for the status.
+    pub fn retire(&mut self, id: &InstanceId, state: InstanceState) {
+        let Some(mut instance) = self.instances.remove(id) else {
+            return;
+        };
+        instance.state = state;
+        instance.in_use = 0;
+        self.ctx.host().release(instance.memory);
+        let status = self.instance_status(&instance, self.slots_per_instance());
+        self.recent.push_back(status);
+        while self.recent.len() > RECENT {
+            self.recent.pop_front();
+        }
+    }
+
+    fn publish_metrics(&self) {
+        let (Some(metrics), Some(name)) = (&self.ctx.metrics, &self.name) else {
+            return;
+        };
+        const STATES: [(InstanceState, &str); 4] = [
+            (InstanceState::Starting, "starting"),
+            (InstanceState::Ready, "ready"),
+            (InstanceState::Draining, "draining"),
+            (InstanceState::Stopping, "stopping"),
+        ];
+        for (state, text) in STATES {
+            let count = self.instances.values().filter(|i| i.state == state).count();
+            metrics.set_instances(name, text, count as u64);
+        }
+        let slots = u64::from(self.slots_per_instance());
+        let ready = self
+            .instances
+            .values()
+            .filter(|i| i.state == InstanceState::Ready)
+            .count() as u64;
+        let in_use: u64 = self.instances.values().map(|i| u64::from(i.in_use)).sum();
+        metrics.set_slots(name, in_use, slots * ready, self.waiting());
+    }
+
+    /// Checks that the slot counts agree with the sessions and leases
+    /// that hold the slots.
+    pub fn check_invariants(&self) -> std::result::Result<(), String> {
+        let session_unit = self
+            .current
+            .as_ref()
+            .is_some_and(|s| s.slot_unit == openseat_types::plan::SlotUnit::Session);
+        let slots = self.slots_per_instance();
+        for (id, instance) in &self.instances {
+            let held = if session_unit {
+                self.sessions.values().filter(|s| &s.instance == id).count()
+            } else {
+                self.leases
+                    .values()
+                    .filter(|l| &l.instance == id && l.holds_slot)
+                    .count()
+            };
+            if instance.in_use as usize != held {
+                return Err(format!(
+                    "instance {id} counts {} slots in use but {held} are held",
+                    instance.in_use
+                ));
+            }
+            let serving = matches!(
+                instance.state,
+                InstanceState::Ready | InstanceState::Draining
+            );
+            if !serving && instance.in_use != 0 {
+                return Err(format!(
+                    "instance {id} is {:?} and has {} slots in use",
+                    instance.state, instance.in_use
+                ));
+            }
+            if instance.adopted_wall.is_none() && instance.in_use > slots {
+                return Err(format!(
+                    "instance {id} has {} of {slots} slots in use",
+                    instance.in_use
+                ));
+            }
+        }
+        for lease in self.leases.values() {
+            let serving = self.instances.get(&lease.instance).is_some_and(|i| {
+                matches!(i.state, InstanceState::Ready | InstanceState::Draining)
+            });
+            if !serving {
+                return Err(format!(
+                    "a lease names instance {} which does not serve",
+                    lease.instance
+                ));
+            }
+        }
+        for session in self.sessions.values() {
+            if !self.instances.contains_key(&session.instance) {
+                return Err(format!(
+                    "a session names instance {} which is gone",
+                    session.instance
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The task of one space: a pass whenever it is poked or its time comes.
+pub(crate) async fn drive(shared: Arc<Shared>, ctx: Arc<Ctx>, registry: Weak<Registry>) {
+    loop {
+        let seen = shared.pokes.load(Ordering::SeqCst);
+        if ctx.stopped.load(Ordering::SeqCst) {
+            shared.handled.store(seen, Ordering::SeqCst);
+            break;
+        }
+        let (effects, wake, gone) = {
+            let mut core = shared.lock();
+            let wake = core.step(ctx.clock.now());
+            let gone = core.removed && core.instances.is_empty();
+            (std::mem::take(&mut core.effects), wake, gone)
+        };
+        for effect in effects {
+            ctx.in_flight.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(run_effect(
+                Arc::clone(&ctx),
+                Arc::clone(&shared),
+                effect,
+            ));
+        }
+        shared.handled.store(seen, Ordering::SeqCst);
+        if gone {
+            if let Some(registry) = registry.upgrade() {
+                let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+                if registry
+                    .get(&shared.id)
+                    .is_some_and(|found| Arc::ptr_eq(found, &shared))
+                {
+                    registry.remove(&shared.id);
+                }
+            }
+            shared.gone.send_replace(true);
+            break;
+        }
+        match wake {
+            Some(after) => {
+                tokio::select! {
+                    () = shared.wake.notified() => {}
+                    () = ctx.clock.sleep(after) => {}
+                }
+            }
+            None => shared.wake.notified().await,
+        }
+    }
+}
+
+/// Makes one backend call and applies its result.
+async fn run_effect(ctx: Arc<Ctx>, shared: Arc<Shared>, effect: Effect) {
+    let outcome = match effect {
+        Effect::Start {
+            instance,
+            spec,
+            started_at,
+        } => {
+            let result = match build_spec(&spec, shared.id, &instance, started_at) {
+                Ok(built) => ctx.backend.start(built).await.map(|_| ()),
+                Err(e) => Err(e),
+            };
+            Outcome::Started { instance, result }
+        }
+        Effect::Check { instance, probe } => {
+            let status = ctx.backend.status(&instance).await;
+            let probe = match (&status, probe) {
+                (Ok(status), Some(check)) if !status.is_exited() => {
+                    Some(ctx.backend.probe(&instance, &check).await)
+                }
+                _ => None,
+            };
+            Outcome::Checked {
+                instance: instance.instance_id,
+                status,
+                probe,
+            }
+        }
+        Effect::Stop {
+            instance,
+            grace,
+            tail,
+        } => {
+            let tail = if tail {
+                last_output(&ctx, &instance).await
+            } else {
+                Vec::new()
+            };
+            let result = ctx.backend.stop(&instance, grace).await;
+            Outcome::Stopped {
+                instance: instance.instance_id,
+                result,
+                tail,
+            }
+        }
+    };
+    {
+        let mut core = shared.lock();
+        let now = ctx.clock.now();
+        core.apply(outcome, now);
+    }
+    // Poke before the call stops counting as in flight, so that the
+    // dispatcher never looks settled in between.
+    shared.poke();
+    ctx.in_flight.fetch_sub(1, Ordering::SeqCst);
+}
+
+async fn last_output(ctx: &Ctx, instance: &InstanceRef) -> Vec<String> {
+    let Ok(stream) = ctx.backend.logs(instance, 0, false).await else {
+        return Vec::new();
+    };
+    let lines = stream.collect().await;
+    let skip = lines.len().saturating_sub(TAIL_LINES);
+    lines.into_iter().skip(skip).map(|l| l.text).collect()
+}
+
+/// The spec of one instance: what the template makes, with the parts the
+/// dispatcher is responsible for written over it.
+fn build_spec(
+    spec: &WantedSpec,
+    space: SpaceId,
+    instance: &InstanceId,
+    started_at: i64,
+) -> Result<openseat_types::spec::InstanceSpec> {
+    let mut built = spec.template.instance_spec(instance)?;
+    built.instance_id = instance.clone();
+    built.space_id = space;
+    built.version_id = spec.version_id;
+    built.metadata = InstanceMetadata {
+        instance_id: instance.clone(),
+        space_id: space,
+        version_id: spec.version_id,
+        spec_hash: spec.spec_hash.clone(),
+        started_at,
+    };
+    Ok(built)
+}
+
+pub(crate) const fn stop_retry_ms() -> u64 {
+    STOP_RETRY_MS
+}

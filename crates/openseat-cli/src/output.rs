@@ -1,0 +1,339 @@
+//! What the CLI prints, and the exit code it ends with.
+//!
+//! Results go to standard output: tables for a person, or with `--json` the
+//! API's own types as JSON. Progress and errors go to standard error.
+
+use openseat_types::api::ErrorBody;
+use openseat_types::error::{Error, ErrorCode, Fault};
+use serde::Serialize;
+use std::io::Write;
+
+/// The exit codes of core §15.
+pub const EXIT_FAILED: u8 = 1;
+pub const EXIT_USAGE: u8 = 2;
+pub const EXIT_NOT_ALLOWED: u8 = 3;
+pub const EXIT_UNREACHABLE: u8 = 4;
+
+/// Why a command did not succeed.
+#[derive(Debug)]
+pub enum Failure {
+    /// The operation failed with one of the stable codes: on the server, or
+    /// in a check the CLI makes with the same rules before it sends.
+    Api(Box<ErrorBody>),
+    /// The server answered with an error whose code this release does not
+    /// know. It is shown as the server wrote it.
+    Unknown {
+        code: String,
+        message: String,
+        request_id: Option<String>,
+    },
+    /// The command was used wrongly, or the project directory is not ready.
+    Usage(String),
+    /// No token is stored for this server.
+    NotSignedIn(String),
+    /// The server did not answer, or speaks another API version.
+    Unreachable(String),
+}
+
+pub type Result<T> = std::result::Result<T, Failure>;
+
+impl Failure {
+    pub fn usage(message: impl Into<String>) -> Self {
+        Failure::Usage(message.into())
+    }
+
+    pub fn unreachable(message: impl Into<String>) -> Self {
+        Failure::Unreachable(message.into())
+    }
+
+    /// The code, when the failure has one.
+    pub fn code(&self) -> Option<ErrorCode> {
+        match self {
+            Failure::Api(body) => Some(body.code),
+            _ => None,
+        }
+    }
+
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Failure::Api(body) if body.code.as_str().starts_with("auth.") => EXIT_NOT_ALLOWED,
+            Failure::Api(_) => EXIT_FAILED,
+            Failure::Unknown { code, .. } if code.starts_with("auth.") => EXIT_NOT_ALLOWED,
+            Failure::Unknown { .. } => EXIT_FAILED,
+            Failure::Usage(_) => EXIT_USAGE,
+            Failure::NotSignedIn(_) => EXIT_NOT_ALLOWED,
+            Failure::Unreachable(_) => EXIT_UNREACHABLE,
+        }
+    }
+}
+
+impl From<Error> for Failure {
+    fn from(e: Error) -> Self {
+        Failure::Api(Box::new(e.into()))
+    }
+}
+
+impl From<ErrorBody> for Failure {
+    fn from(e: ErrorBody) -> Self {
+        Failure::Api(Box::new(e))
+    }
+}
+
+/// Who has to act, in words.
+pub fn fault_text(fault: Fault) -> &'static str {
+    match fault {
+        Fault::Caller => "caller (the request needs a change)",
+        Fault::Bundle => "bundle (the project or its lockfile needs a change)",
+        Fault::Operator => "operator (the server's configuration or host; ask its administrator)",
+        Fault::Hub => "hub (a fault of the server itself; report it with the request id)",
+    }
+}
+
+/// What to do next for the codes where one sentence helps.
+pub fn suggestion(code: ErrorCode) -> Option<&'static str> {
+    Some(match code {
+        ErrorCode::AuthInvalidCredentials | ErrorCode::AuthTokenExpired => {
+            "Sign in again with `openseat login`."
+        }
+        ErrorCode::AuthThrottled => "Wait before trying again; each failed attempt adds delay.",
+        ErrorCode::AuthForbidden => {
+            "Ask the space's owner or an administrator for the role this needs."
+        }
+        ErrorCode::ConflictRevision => "Someone else changed it meanwhile; run the command again.",
+        ErrorCode::ConflictNameTaken => "Choose another name in `[space] name` of openseat.toml.",
+        ErrorCode::DeployInProgress => {
+            "Run `openseat deploy --wait` to queue behind the deployment in progress."
+        }
+        ErrorCode::DeployTypeMismatch => {
+            "A space keeps its type; deploy to a space with another name."
+        }
+        ErrorCode::PlanUnknownType => "See the installed types with `openseat content-types list`.",
+        ErrorCode::PlanInvalidProjectFile => "Correct openseat.toml and deploy again.",
+        ErrorCode::PlanLockfileMissing => {
+            "Add a lockfile: `uv lock` for Python, `renv::snapshot()` for R."
+        }
+        ErrorCode::PlanMissingPackage => "Add the package to the project and lock again.",
+        ErrorCode::RestorePackageBuildFailed => {
+            "Read the build log above; a missing system library has to be installed by the operator."
+        }
+        ErrorCode::RestoreInterpreterUnavailable => {
+            "Ask for one of the installed versions in `[runtime]`, or ask the operator to install this one."
+        }
+        ErrorCode::InstanceReadinessTimeout | ErrorCode::InstanceExitedAtStart => {
+            "Read the instance's output above; `openseat logs` shows more."
+        }
+        ErrorCode::InstanceOomKilled => "Raise `resources.memory` with `openseat settings set`.",
+        ErrorCode::SpaceNotDeployed => "Deploy it first with `openseat deploy`.",
+        _ => return None,
+    })
+}
+
+/// How results are printed.
+#[derive(Clone, Copy, Debug)]
+pub struct Output {
+    pub json: bool,
+}
+
+impl Output {
+    /// Prints a result: as JSON with `--json`, otherwise by `human`.
+    pub fn emit<T: Serialize>(&self, value: &T, human: impl FnOnce()) {
+        if self.json {
+            print_json(value);
+        } else {
+            human();
+        }
+    }
+
+    /// A line of progress. With `--json`, standard output is kept for the
+    /// result, so progress goes to standard error.
+    pub fn progress(&self, line: &str) {
+        if self.json {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+            // A following command may be reading a pipe.
+            let _ = std::io::stdout().flush();
+        }
+    }
+
+    /// Reports a failure on standard error.
+    pub fn failure(&self, failure: &Failure) {
+        if self.json {
+            let value = match failure {
+                Failure::Api(body) => serde_json::json!({ "error": body }),
+                Failure::Unknown {
+                    code,
+                    message,
+                    request_id,
+                } => serde_json::json!({ "error": {
+                    "code": code, "message": message, "request_id": request_id,
+                } }),
+                Failure::Usage(m) | Failure::NotSignedIn(m) | Failure::Unreachable(m) => {
+                    serde_json::json!({ "error": { "message": m } })
+                }
+            };
+            eprintln!("{value}");
+            return;
+        }
+        match failure {
+            Failure::Api(body) => eprint!("{}", render_error(body)),
+            Failure::Unknown {
+                code,
+                message,
+                request_id,
+            } => {
+                eprintln!("error: {}: {}", clean(code), clean(message));
+                if let Some(id) = request_id {
+                    eprintln!("  request id: {}", clean(id));
+                }
+            }
+            Failure::Usage(m) | Failure::NotSignedIn(m) | Failure::Unreachable(m) => {
+                eprintln!("error: {m}");
+            }
+        }
+    }
+}
+
+pub fn print_json<T: Serialize>(value: &T) {
+    match serde_json::to_string_pretty(value) {
+        Ok(text) => println!("{text}"),
+        Err(e) => eprintln!("error: the result could not be written as JSON: {e}"),
+    }
+}
+
+/// An error as a person reads it: the code first, then who has to act.
+pub fn render_error(body: &ErrorBody) -> String {
+    let mut out = format!("error: {}: {}\n", body.code, body.message);
+    if let Some(phase) = body.phase {
+        out.push_str(&format!("  phase: {phase}\n"));
+    }
+    out.push_str(&format!("  code:  {}\n", body.code));
+    out.push_str(&format!("  fault: {}\n", fault_text(body.fault)));
+    if let Some(next) = suggestion(body.code) {
+        out.push_str(&format!("  next:  {next}\n"));
+    }
+    if !body.log_tail.is_empty() {
+        out.push_str("  log:\n");
+        for line in &body.log_tail {
+            out.push_str(&format!("    | {}\n", clean(line)));
+        }
+    }
+    if let Some(id) = &body.request_id {
+        out.push_str(&format!("  request id: {}\n", clean(id)));
+    }
+    out
+}
+
+/// Text from the server with control characters removed, so that a log line
+/// cannot move the cursor or recolour the terminal.
+pub fn clean(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
+        .collect()
+}
+
+/// Prints rows under headers, in columns as wide as their widest cell.
+pub fn table(headers: &[&str], rows: &[Vec<String>]) {
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| r.iter().map(|c| clean(c)).collect())
+        .collect();
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i < widths.len() {
+                widths[i] = widths[i].max(cell.chars().count());
+            }
+        }
+    }
+    let line = |cells: Vec<&str>| {
+        let mut out = String::new();
+        for (i, cell) in cells.iter().enumerate() {
+            if i + 1 == cells.len() {
+                out.push_str(cell);
+            } else {
+                out.push_str(&format!("{cell:<width$}  ", width = widths[i]));
+            }
+        }
+        println!("{}", out.trim_end());
+    };
+    line(headers.to_vec());
+    for row in &rows {
+        line(row.iter().map(String::as_str).collect());
+    }
+}
+
+/// `-` for a value that is not set.
+pub fn opt<T: ToString>(value: Option<&T>) -> String {
+    value.map_or_else(|| "-".to_owned(), ToString::to_string)
+}
+
+/// A value of an API enum as the API writes it, for example `crash_loop`.
+pub fn word<T: Serialize>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(s)) => s,
+        Ok(other) => other.to_string(),
+        Err(_) => "?".to_owned(),
+    }
+}
+
+/// Reads one line of an answer from standard input. `None` at its end.
+pub fn read_line() -> Option<String> {
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(line.trim_end_matches(['\r', '\n']).to_owned()),
+    }
+}
+
+/// Asks a yes-or-no question on standard error. No answer means no.
+pub fn confirm(question: &str) -> bool {
+    eprint!("{question} [y/N] ");
+    let _ = std::io::stderr().flush();
+    matches!(
+        read_line().as_deref().map(str::trim),
+        Some("y" | "Y" | "yes" | "Yes")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_codes_follow_the_specification() {
+        let api = |code| Failure::from(Error::new(code, "x"));
+        assert_eq!(api(ErrorCode::RestoreTimeout).exit_code(), 1);
+        assert_eq!(api(ErrorCode::ConflictRevision).exit_code(), 1);
+        assert_eq!(api(ErrorCode::AuthForbidden).exit_code(), 3);
+        assert_eq!(api(ErrorCode::AuthInvalidCredentials).exit_code(), 3);
+        assert_eq!(Failure::usage("x").exit_code(), 2);
+        assert_eq!(Failure::NotSignedIn("x".into()).exit_code(), 3);
+        assert_eq!(Failure::unreachable("x").exit_code(), 4);
+    }
+
+    #[test]
+    fn an_error_shows_phase_code_fault_log_and_request_id() {
+        let body = ErrorBody::from(Error::new(
+            ErrorCode::RestorePackageBuildFailed,
+            "Building package 'xyz' failed.",
+        ))
+        .phase(openseat_types::api::Phase::Restore)
+        .log_tail(vec!["gcc: error".into()])
+        .request_id("0193");
+        let text = render_error(&body);
+        assert!(text.contains("phase: restore"), "{text}");
+        assert!(
+            text.contains("code:  restore.package_build_failed"),
+            "{text}"
+        );
+        assert!(text.contains("fault: bundle"), "{text}");
+        assert!(text.contains("| gcc: error"), "{text}");
+        assert!(text.contains("request id: 0193"), "{text}");
+    }
+
+    #[test]
+    fn control_characters_from_the_server_are_not_printed() {
+        assert_eq!(clean("a\x1b[31mb\rc"), "a [31mb c");
+    }
+}

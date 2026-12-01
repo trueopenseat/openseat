@@ -1,0 +1,388 @@
+//! What the scenarios share: a scriptable backend, a signer, an event log
+//! and a Hub that tests move through time by hand.
+
+#![allow(dead_code)]
+
+use openseat_dispatch::{
+    DispatchOptions, Dispatcher, FakeClock, InstanceState, InstanceStatus, Lease, Request,
+    WantedSpec,
+};
+use openseat_exec::conformance::test_spec;
+use openseat_exec::fake::{Call, FakeBackend};
+use openseat_exec::{
+    Backend, Capabilities, Check, EnvironmentRef, EnvironmentSpec, InstanceRef, ListedInstance,
+    LogSink, LogStream, ProbeResult, Status,
+};
+use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::event::{Event, EventSink};
+use openseat_types::id::{InstanceId, SpaceId, VersionId};
+use openseat_types::plan::{Readiness, SlotUnit};
+use openseat_types::ports::{SignPurpose, Signer};
+use openseat_types::settings::{
+    OperatorLimits, ServerDefaults, SpaceSettings, resolve,
+};
+use openseat_types::spec::InstanceSpec;
+use openseat_types::units;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::net::UnixStream;
+
+/// The fake backend with two faults a test can switch on: a status that
+/// cannot be read, and a stop that fails.
+#[derive(Clone)]
+pub struct Scripted {
+    pub fake: FakeBackend,
+    pub status_fails: Arc<AtomicBool>,
+    pub stop_fails: Arc<AtomicBool>,
+}
+
+fn fault(what: &str) -> Error {
+    Error::new(ErrorCode::StorageNoSpace, format!("scripted fault: {what}"))
+}
+
+impl Backend for Scripted {
+    fn capabilities(&self) -> Capabilities {
+        Backend::capabilities(&self.fake)
+    }
+    async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
+        Backend::prepare(&self.fake, spec, log).await
+    }
+    async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
+        Backend::start(&self.fake, spec).await
+    }
+    async fn stop(&self, instance: &InstanceRef, grace: Duration) -> Result<()> {
+        if self.stop_fails.load(Ordering::SeqCst) {
+            return Err(fault("stop"));
+        }
+        Backend::stop(&self.fake, instance, grace).await
+    }
+    async fn list(&self) -> Result<Vec<ListedInstance>> {
+        Backend::list(&self.fake).await
+    }
+    async fn status(&self, instance: &InstanceRef) -> Result<Status> {
+        if self.status_fails.load(Ordering::SeqCst) {
+            return Err(fault("status"));
+        }
+        Backend::status(&self.fake, instance).await
+    }
+    async fn probe(&self, instance: &InstanceRef, check: &Check) -> ProbeResult {
+        Backend::probe(&self.fake, instance, check).await
+    }
+    async fn connect(&self, instance: &InstanceRef) -> Result<UnixStream> {
+        Backend::connect(&self.fake, instance).await
+    }
+    async fn logs(&self, instance: &InstanceRef, from_offset: u64, follow: bool) -> Result<LogStream> {
+        Backend::logs(&self.fake, instance, from_offset, follow).await
+    }
+    async fn prepare_space(&self, space: SpaceId) -> Result<PathBuf> {
+        Backend::prepare_space(&self.fake, space).await
+    }
+    async fn remove_space(&self, space: SpaceId) -> Result<()> {
+        Backend::remove_space(&self.fake, space).await
+    }
+}
+
+/// Signs with a keyed checksum. Enough to tell the Hub's own values from
+/// others; the real signer belongs to another crate.
+pub struct TestSigner {
+    key: u64,
+}
+
+impl TestSigner {
+    pub fn new(key: u64) -> Self {
+        Self { key }
+    }
+
+    fn tag(&self, purpose: SignPurpose, payload: &[u8]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ self.key;
+        for byte in purpose.label().bytes().chain(payload.iter().copied()) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+}
+
+impl Signer for TestSigner {
+    fn sign(&self, purpose: SignPurpose, payload: &[u8]) -> String {
+        let mut text: String = payload.iter().map(|b| format!("{b:02x}")).collect();
+        text.push_str(&format!(".{:016x}", self.tag(purpose, payload)));
+        text
+    }
+
+    fn verify(&self, purpose: SignPurpose, signed: &str) -> Option<Vec<u8>> {
+        let (hex, tag) = signed.split_once('.')?;
+        if hex.len() % 2 != 0 || !hex.is_ascii() {
+            return None;
+        }
+        let payload: Option<Vec<u8>> = (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).ok())
+            .collect();
+        let payload = payload?;
+        (format!("{:016x}", self.tag(purpose, &payload)) == tag).then_some(payload)
+    }
+}
+
+/// Keeps every event.
+#[derive(Default)]
+pub struct EventLog {
+    events: Mutex<Vec<Event>>,
+}
+
+impl EventSink for EventLog {
+    fn record(&self, event: Event) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+impl EventLog {
+    pub fn all(&self) -> Vec<Event> {
+        self.events.lock().unwrap().clone()
+    }
+
+    /// The events of one kind.
+    pub fn of(&self, kind: &str) -> Vec<Event> {
+        self.all().into_iter().filter(|e| e.kind == kind).collect()
+    }
+
+    pub fn count(&self, kind: &str) -> usize {
+        self.of(kind).len()
+    }
+
+    /// The `cause` in the detail of the latest event of a kind.
+    pub fn last_cause(&self, kind: &str) -> Option<String> {
+        self.of(kind)
+            .last()
+            .and_then(|e| e.detail["cause"].as_str().map(str::to_owned))
+    }
+
+    pub fn last_reason(&self, kind: &str) -> Option<ErrorCode> {
+        self.of(kind).last().and_then(|e| e.reason)
+    }
+}
+
+/// One Hub process as far as dispatch goes.
+pub struct Hub {
+    pub fake: FakeBackend,
+    pub backend: Scripted,
+    pub clock: FakeClock,
+    pub events: Arc<EventLog>,
+    pub d: Dispatcher,
+}
+
+pub const SIGNING_KEY: u64 = 0x5eed;
+
+impl Hub {
+    pub fn new() -> Self {
+        Self::with(DispatchOptions::default())
+    }
+
+    pub fn with(options: DispatchOptions) -> Self {
+        let fake = FakeBackend::new();
+        let backend = Scripted {
+            fake: fake.clone(),
+            status_fails: Arc::new(AtomicBool::new(false)),
+            stop_fails: Arc::new(AtomicBool::new(false)),
+        };
+        Self::over(backend, FakeClock::new(), options)
+    }
+
+    /// A Hub over an existing backend and clock: a restarted Hub.
+    pub fn over(backend: Scripted, clock: FakeClock, options: DispatchOptions) -> Self {
+        let events = Arc::new(EventLog::default());
+        let d = Dispatcher::new(
+            Arc::new(backend.clone()),
+            Arc::new(clock.clone()),
+            events.clone(),
+            Arc::new(TestSigner::new(SIGNING_KEY)),
+            None,
+            options,
+        );
+        Self {
+            fake: backend.fake.clone(),
+            backend,
+            clock,
+            events,
+            d,
+        }
+    }
+
+    /// Lets every task run until the dispatcher has nothing left to do
+    /// at the present time.
+    pub async fn settle(&self) {
+        let mut quiet = 0;
+        for _ in 0..100_000 {
+            tokio::task::yield_now().await;
+            if self.d.is_quiet() {
+                quiet += 1;
+                if quiet >= 10 {
+                    return;
+                }
+            } else {
+                quiet = 0;
+            }
+        }
+        panic!("the dispatcher did not settle");
+    }
+
+    /// Moves time forward in one step.
+    pub async fn advance(&self, by: Duration) {
+        self.clock.advance(by);
+        self.d.poke_all();
+        self.settle().await;
+    }
+
+    /// Moves time forward second by second, as a running Hub sees it.
+    pub async fn run(&self, total: Duration) {
+        let mut left = total;
+        while !left.is_zero() {
+            let step = left.min(Duration::from_secs(1));
+            self.advance(step).await;
+            left -= step;
+        }
+    }
+
+    pub fn instances(&self, space: SpaceId) -> Vec<InstanceStatus> {
+        self.d.status(space).map(|s| s.instances).unwrap_or_default()
+    }
+
+    /// Instances that have not ended.
+    pub fn live(&self, space: SpaceId) -> Vec<InstanceStatus> {
+        self.instances(space)
+            .into_iter()
+            .filter(|i| !i.state.is_terminal())
+            .collect()
+    }
+
+    pub fn in_state(&self, space: SpaceId, state: InstanceState) -> Vec<InstanceId> {
+        self.instances(space)
+            .into_iter()
+            .filter(|i| i.state == state)
+            .map(|i| i.id)
+            .collect()
+    }
+
+    pub fn state_of(&self, space: SpaceId, id: &InstanceId) -> Option<InstanceState> {
+        self.instances(space)
+            .into_iter()
+            .find(|i| &i.id == id)
+            .map(|i| i.state)
+    }
+
+    pub fn starts(&self) -> usize {
+        self.fake
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, Call::Start { .. }))
+            .count()
+    }
+
+    pub fn stops(&self) -> Vec<(InstanceId, Duration)> {
+        self.fake
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                Call::Stop { instance, grace } => Some((instance, grace)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn check(&self, space: SpaceId) {
+        if let Err(problem) = self.d.check_invariants(space) {
+            panic!("{problem}");
+        }
+    }
+
+    /// A lease, or a panic that says what came instead.
+    pub async fn lease(&self, space: SpaceId, request: Request) -> Lease {
+        match self.d.acquire(space, request).await {
+            openseat_dispatch::Acquired::Granted(lease) => lease,
+            other => panic!("expected a lease, got {other:?}"),
+        }
+    }
+}
+
+/// One application: a space and the version it deploys.
+#[derive(Clone)]
+pub struct App {
+    pub space: SpaceId,
+    pub version: VersionId,
+    pub unit: SlotUnit,
+    pub settings: SpaceSettings,
+}
+
+impl App {
+    pub fn new(unit: SlotUnit) -> Self {
+        let mut settings = SpaceSettings::default();
+        settings.capacity.slots_per_instance = Some(5);
+        Self {
+            space: SpaceId::new(),
+            version: VersionId::new(),
+            unit,
+            settings,
+        }
+    }
+
+    pub fn session() -> Self {
+        Self::new(SlotUnit::Session)
+    }
+
+    pub fn request() -> Self {
+        Self::new(SlotUnit::Request)
+    }
+
+    /// Changes settings.
+    #[must_use]
+    pub fn tune(mut self, change: impl FnOnce(&mut SpaceSettings)) -> Self {
+        change(&mut self.settings);
+        self
+    }
+
+    /// The wanted spec with a given spec hash.
+    pub fn spec(&self, hash: &str) -> WantedSpec {
+        let settings = resolve(
+            &self.settings,
+            &SpaceSettings::default(),
+            &ServerDefaults::default(),
+            &OperatorLimits::default(),
+        )
+        .expect("the test's settings are valid");
+        WantedSpec {
+            space_name: "demo".to_owned(),
+            content_type: "test".to_owned(),
+            spec_hash: hash.to_owned(),
+            version_id: self.version,
+            version: 1,
+            slot_unit: self.unit,
+            readiness: Readiness::HttpGet {
+                path: "/".to_owned(),
+                expect_status: vec![200],
+                interval: units::Duration::from_secs(1),
+                timeout: None,
+            },
+            settings,
+            template: Arc::new(|_: &InstanceId| Ok(test_spec(vec!["app".to_owned()], BTreeMap::new()))),
+        }
+    }
+}
+
+pub fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+pub fn mins(n: u64) -> Duration {
+    Duration::from_secs(n * 60)
+}
+
+impl Hub {
+    /// The wall time of the Hub's clock.
+    pub fn clock_wall(&self) -> i64 {
+        use openseat_dispatch::Clock;
+        self.clock.wall_ms()
+    }
+}

@@ -1,0 +1,1421 @@
+//! Creating, handing over and removing trees without following links.
+//!
+//! Every tree handled here was written by code the helper does not trust:
+//! a publisher's application, a package's build script, or a Hub that may
+//! have been taken over. So nothing here resolves a path string twice. A
+//! directory is opened once, relative to an already open directory and
+//! with `O_NOFOLLOW`; everything beneath it is reached through that
+//! descriptor. What is checked and what is changed is always the same open
+//! file, never a name looked up again.
+//!
+//! Two rules differ on purpose:
+//!
+//! *   Handing a tree over (changing owner and mode) REFUSES a file with a
+//!     set-user-id or set-group-id bit, a file with more than one hard
+//!     link, and anything that is not a directory, a regular file or a
+//!     link. Changing the owner of a hard link would change a file outside
+//!     the tree.
+//! *   Removing a tree removes NAMES only (`unlinkat`), so it copes with
+//!     all of those: a planted link is removed, not followed; a hard link
+//!     to an outside file loses one name and the outside file is untouched.
+//!     What was found is counted, so that it can be logged.
+//!
+//! This part does not need systemd and is tested as root in temporary
+//! directories.
+
+use rustix::fs::{AtFlags, Dir, FileType, Gid, Mode, OFlags, Stat, Uid, XattrFlags};
+use rustix::io::Errno;
+use std::ffi::{OsStr, OsString};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Component, Path};
+
+/// A user and a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owner {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// Why a file operation was not done.
+#[derive(Debug)]
+pub enum FileError {
+    /// What should be there is not.
+    NotFound(String),
+    /// What is on the disk forbids it. Nothing outside the tree was
+    /// touched.
+    Refused(String),
+    /// The system said no.
+    Failed(String),
+}
+
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FileError::NotFound(m) | FileError::Refused(m) | FileError::Failed(m) => {
+                f.write_str(m)
+            }
+        }
+    }
+}
+
+impl std::error::Error for FileError {}
+
+pub type Result<T> = std::result::Result<T, FileError>;
+
+fn failed(what: &str, name: &OsStr, e: Errno) -> FileError {
+    let text = format!("cannot {what} `{}`: {e}", name.to_string_lossy());
+    if e == Errno::NOENT {
+        FileError::NotFound(text)
+    } else {
+        FileError::Failed(text)
+    }
+}
+
+fn refused(name: &OsStr, why: &str) -> FileError {
+    FileError::Refused(format!("`{}` {why}", name.to_string_lossy()))
+}
+
+/// How deep a tree may be for a hand-over. A deeper tree is refused.
+pub const MAX_HAND_OVER_DEPTH: usize = 128;
+
+/// How many open directories a removal holds at most. A deeper directory
+/// is first moved up to the top of the tree being removed.
+const MAX_REMOVE_DEPTH: usize = 32;
+
+/// How many names are read from a directory in one pass.
+const BATCH: usize = 4096;
+
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NONBLOCK);
+
+fn file_type(stat: &Stat) -> FileType {
+    FileType::from_raw_mode(stat.st_mode)
+}
+
+fn is_single_name(name: &OsStr) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty() && bytes != b"." && bytes != b".." && !bytes.contains(&b'/')
+}
+
+/// Opens a directory the helper trusts: a path from its own configuration,
+/// whose parents only root can change.
+pub fn open_root(path: &Path) -> Result<OwnedFd> {
+    rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| failed("open the directory", path.as_os_str(), e))
+}
+
+/// Opens the directory `name` inside `parent`. A link is refused.
+pub fn open_dir(parent: impl AsFd, name: &OsStr) -> Result<OwnedFd> {
+    if !is_single_name(name) {
+        return Err(refused(name, "is not a single name"));
+    }
+    rustix::fs::openat(parent, name, DIR_FLAGS, Mode::empty()).map_err(|e| match e {
+        Errno::LOOP | Errno::NOTDIR => refused(name, "is a link or not a directory"),
+        e => failed("open the directory", name, e),
+    })
+}
+
+/// Opens the directory at `relative` beneath `root`, one part at a time,
+/// following no link on the way.
+pub fn open_beneath(root: impl AsFd, relative: &Path) -> Result<OwnedFd> {
+    let mut current = root
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|e| FileError::Failed(format!("cannot copy a descriptor: {e}")))?;
+    for part in relative.components() {
+        match part {
+            Component::Normal(name) => current = open_dir(&current, name)?,
+            _ => {
+                return Err(refused(
+                    relative.as_os_str(),
+                    "is not a plain path beneath its directory",
+                ));
+            }
+        }
+    }
+    Ok(current)
+}
+
+/// What `name` inside `parent` is, without following a link. `None` when
+/// there is no such name.
+pub fn stat_at(parent: impl AsFd, name: &OsStr) -> Result<Option<Stat>> {
+    match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some(stat)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(e) => Err(failed("look at", name, e)),
+    }
+}
+
+/// What an open file is.
+pub fn stat_fd(fd: impl AsFd) -> Result<Stat> {
+    rustix::fs::fstat(fd).map_err(|e| FileError::Failed(format!("cannot look at a file: {e}")))
+}
+
+fn set_owner(fd: impl AsFd, name: &OsStr, owner: Owner) -> Result<()> {
+    rustix::fs::fchown(
+        fd,
+        Some(Uid::from_raw(owner.uid)),
+        Some(Gid::from_raw(owner.gid)),
+    )
+    .map_err(|e| failed("change the owner of", name, e))
+}
+
+fn set_mode(fd: impl AsFd, name: &OsStr, mode: u32) -> Result<()> {
+    rustix::fs::fchmod(fd, Mode::from_bits_truncate(mode))
+        .map_err(|e| failed("change the mode of", name, e))
+}
+
+/// Creates the directory `name` inside `parent`, with the owner and mode
+/// given. Fails if the name exists, whatever it is.
+pub fn create_dir(parent: impl AsFd, name: &OsStr, owner: Owner, mode: u32) -> Result<OwnedFd> {
+    if !is_single_name(name) {
+        return Err(refused(name, "is not a single name"));
+    }
+    let parent = parent.as_fd();
+    rustix::fs::mkdirat(parent, name, Mode::from_bits_truncate(0o700)).map_err(|e| match e {
+        Errno::EXIST => refused(name, "exists already"),
+        e => failed("create the directory", name, e),
+    })?;
+    let dir = open_dir(parent, name)?;
+    set_owner(&dir, name, owner)?;
+    set_mode(&dir, name, mode)?;
+    Ok(dir)
+}
+
+/// Opens the directory `name` inside `parent`, creating it first, with the
+/// owner and mode given, when there is none. One that exists is not
+/// changed.
+pub fn ensure_dir(parent: impl AsFd, name: &OsStr, owner: Owner, mode: u32) -> Result<OwnedFd> {
+    let parent = parent.as_fd();
+    match stat_at(parent, name)? {
+        Some(_) => open_dir(parent, name),
+        None => create_dir(parent, name, owner, mode),
+    }
+}
+
+/// The names in a directory, at most `limit` of them.
+fn names(dir: BorrowedFd<'_>, limit: usize) -> Result<Vec<OsString>> {
+    let read = |e: Errno| FileError::Failed(format!("cannot read a directory: {e}"));
+    let mut out = Vec::new();
+    for entry in Dir::read_from(dir).map_err(read)? {
+        let entry = entry.map_err(read)?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        out.push(OsString::from_vec(name.to_vec()));
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// The entries of a directory with what each is, links not followed.
+pub fn entries(dir: impl AsFd) -> Result<Vec<(OsString, Stat)>> {
+    let dir = dir.as_fd();
+    let mut out = Vec::new();
+    for name in names(dir, usize::MAX)? {
+        if let Some(stat) = stat_at(dir, &name)? {
+            out.push((name, stat));
+        }
+    }
+    Ok(out)
+}
+
+/// What a removal found in the tree. None of it stopped the removal; it is
+/// reported so that it can be logged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Removal {
+    /// Names removed, directories included.
+    pub entries: u64,
+    pub links: u64,
+    /// Files with a set-user-id or set-group-id bit.
+    pub set_id: u64,
+    /// Files with more than one hard link.
+    pub hard_links: u64,
+    /// Sockets, pipes and devices.
+    pub special: u64,
+}
+
+impl Removal {
+    /// Whether the tree held anything a well-behaved program does not
+    /// leave behind.
+    pub fn suspicious(&self) -> bool {
+        self.set_id + self.hard_links + self.special > 0
+    }
+
+    fn note(&mut self, stat: &Stat) {
+        self.entries += 1;
+        match file_type(stat) {
+            FileType::Directory => {}
+            FileType::Symlink => self.links += 1,
+            FileType::RegularFile => {
+                if stat.st_mode & 0o6000 != 0 {
+                    self.set_id += 1;
+                }
+                if stat.st_nlink > 1 {
+                    self.hard_links += 1;
+                }
+            }
+            _ => self.special += 1,
+        }
+    }
+}
+
+/// Removes `name` inside `parent` and everything beneath it. Returns
+/// `None` when there is no such name.
+///
+/// Only names are removed. No link is followed, no file is opened, and no
+/// file's owner, mode or content is changed, inside the tree or outside.
+pub fn remove_tree(parent: impl AsFd, name: &OsStr) -> Result<Option<Removal>> {
+    if !is_single_name(name) {
+        return Err(refused(name, "is not a single name"));
+    }
+    let parent = parent.as_fd();
+    let Some(stat) = stat_at(parent, name)? else {
+        return Ok(None);
+    };
+    let mut report = Removal::default();
+    if file_type(&stat) != FileType::Directory {
+        // A link or a file where the tree should be: the name goes, and
+        // what a link points to stays.
+        report.note(&stat);
+        rustix::fs::unlinkat(parent, name, AtFlags::empty())
+            .map_err(|e| failed("remove", name, e))?;
+        return Ok(Some(report));
+    }
+    let top = open_dir(parent, name)?;
+    let device = stat_fd(&top)?.st_dev;
+    let mut moved = 0u64;
+    empty_dir(top.as_fd(), top.as_fd(), device, 0, &mut report, &mut moved)?;
+    report.entries += 1;
+    rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR)
+        .map_err(|e| failed("remove the directory", name, e))?;
+    Ok(Some(report))
+}
+
+/// Removes everything inside `dir`, which lies `depth` levels beneath
+/// `top`.
+fn empty_dir(
+    dir: BorrowedFd<'_>,
+    top: BorrowedFd<'_>,
+    device: u64,
+    depth: usize,
+    report: &mut Removal,
+    moved: &mut u64,
+) -> Result<()> {
+    // Passes in a row that removed nothing. A name can be swapped between
+    // looking and removing, which is tried again; a tree that something
+    // keeps filling is given up on.
+    let mut stalled = 0;
+    loop {
+        let batch = names(dir, BATCH)?;
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut progress = false;
+        for name in &batch {
+            let Some(stat) = stat_at(dir, name)? else {
+                continue;
+            };
+            if file_type(&stat) != FileType::Directory {
+                match rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
+                    Ok(()) => {
+                        report.note(&stat);
+                        progress = true;
+                    }
+                    // Gone, or swapped for a directory: the next pass.
+                    Err(Errno::NOENT | Errno::ISDIR) => {}
+                    Err(e) => return Err(failed("remove", name, e)),
+                }
+                continue;
+            }
+            match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
+                Ok(()) => {
+                    report.note(&stat);
+                    progress = true;
+                    continue;
+                }
+                Err(Errno::NOENT | Errno::NOTDIR) => continue,
+                Err(Errno::NOTEMPTY | Errno::EXIST) => {}
+                Err(e) => return Err(failed("remove the directory", name, e)),
+            }
+            if stat.st_dev != device {
+                return Err(refused(
+                    name,
+                    "is on another filesystem: something is mounted inside the tree",
+                ));
+            }
+            if depth >= MAX_REMOVE_DEPTH {
+                // Too deep to hold one more open directory: move it to the
+                // top, where a later pass finds it. Both ends of the move
+                // are open descriptors inside the tree.
+                move_to_top(dir, name, top, moved)?;
+                progress = true;
+                continue;
+            }
+            let child = match rustix::fs::openat(dir, name, DIR_FLAGS, Mode::empty()) {
+                Ok(child) => child,
+                // Swapped for a link or a file: the next pass removes it.
+                Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => continue,
+                Err(e) => return Err(failed("open the directory", name, e)),
+            };
+            if stat_fd(&child)?.st_dev != device {
+                return Err(refused(
+                    name,
+                    "is on another filesystem: something is mounted inside the tree",
+                ));
+            }
+            empty_dir(child.as_fd(), top, device, depth + 1, report, moved)?;
+            match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
+                Ok(()) => {
+                    report.note(&stat);
+                    progress = true;
+                }
+                // Moved away meanwhile, or filled again: the next pass.
+                Err(Errno::NOENT | Errno::NOTDIR | Errno::NOTEMPTY | Errno::EXIST) => {}
+                Err(e) => return Err(failed("remove the directory", name, e)),
+            }
+        }
+        if progress {
+            stalled = 0;
+        } else {
+            stalled += 1;
+            if stalled > 8 {
+                return Err(FileError::Failed(
+                    "the tree does not get empty: something is still writing to it. Stop \
+                     the units that use it and try again"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+}
+
+fn move_to_top(
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+    top: BorrowedFd<'_>,
+    moved: &mut u64,
+) -> Result<()> {
+    for _ in 0..1024 {
+        *moved += 1;
+        let fresh = OsString::from(format!(".openseat-removing-{moved}"));
+        match rustix::fs::renameat(dir, name, top, &fresh) {
+            Ok(()) | Err(Errno::NOENT) => return Ok(()),
+            // The fresh name is taken: try the next one.
+            Err(Errno::NOTEMPTY | Errno::EXIST | Errno::NOTDIR | Errno::ISDIR) => {}
+            Err(e) => return Err(failed("move the directory", name, e)),
+        }
+    }
+    Err(refused(name, "cannot be moved up for removal"))
+}
+
+/// Removes everything inside `dir` that does not belong to `keep`, and
+/// leaves `dir` itself. Used on an instance's runtime directory, which the
+/// instance can write to.
+pub fn remove_foreign(dir: impl AsFd, keep: u32) -> Result<Removal> {
+    let dir = dir.as_fd();
+    let mut total = Removal::default();
+    for (name, stat) in entries(dir)? {
+        if stat.st_uid == keep {
+            continue;
+        }
+        if let Some(removal) = remove_tree(dir, &name)? {
+            total.entries += removal.entries;
+            total.links += removal.links;
+            total.set_id += removal.set_id;
+            total.hard_links += removal.hard_links;
+            total.special += removal.special;
+        }
+    }
+    Ok(total)
+}
+
+/// The modes a hand-over leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Modes {
+    /// Modes stay, except that the new owner can read and write: for a
+    /// directory given to a build.
+    OwnerWritable,
+    /// Directories 0555; files 0555 if any execute bit was set, else 0444:
+    /// for a built environment.
+    ReadOnly,
+}
+
+impl Modes {
+    fn dir(self, old: u32) -> u32 {
+        match self {
+            Modes::OwnerWritable => (old & 0o777) | 0o700,
+            Modes::ReadOnly => 0o555,
+        }
+    }
+
+    fn file(self, old: u32) -> u32 {
+        match self {
+            Modes::OwnerWritable => (old & 0o777) | 0o600,
+            Modes::ReadOnly if old & 0o111 != 0 => 0o555,
+            Modes::ReadOnly => 0o444,
+        }
+    }
+}
+
+/// Gives the tree `name` inside `parent` to `owner`. Returns how many
+/// entries were changed.
+///
+/// Refuses, with nothing outside the tree touched, a tree that holds a
+/// file with a set-user-id or set-group-id bit, a file with more than one
+/// hard link, a socket, pipe or device, a mount point, or more than
+/// `MAX_HAND_OVER_DEPTH` levels. A refusal can leave the tree partly
+/// changed; the caller removes it.
+///
+/// Whoever could write to the tree must have been stopped first. The
+/// checks and the changes are made on the same open file, so a name that
+/// is swapped meanwhile cannot redirect a change; but a tree that is still
+/// being written to can gain entries this walk does not see.
+pub fn hand_over(parent: impl AsFd, name: &OsStr, owner: Owner, modes: Modes) -> Result<u64> {
+    let top = open_dir(parent, name)?;
+    let stat = stat_fd(&top)?;
+    let mut changed = 0;
+    hand_over_dir(top.as_fd(), stat.st_dev, owner, modes, 0, &mut changed)?;
+    set_owner(&top, name, owner)?;
+    set_mode(&top, name, modes.dir(stat.st_mode))?;
+    Ok(changed + 1)
+}
+
+fn hand_over_dir(
+    dir: BorrowedFd<'_>,
+    device: u64,
+    owner: Owner,
+    modes: Modes,
+    depth: usize,
+    changed: &mut u64,
+) -> Result<()> {
+    if depth >= MAX_HAND_OVER_DEPTH {
+        return Err(FileError::Refused(format!(
+            "the tree is deeper than {MAX_HAND_OVER_DEPTH} directories"
+        )));
+    }
+    for name in names(dir, usize::MAX)? {
+        let name = name.as_os_str();
+        let Some(hint) = stat_at(dir, name)? else {
+            return Err(refused(name, "disappeared: the tree is still being changed"));
+        };
+        match file_type(&hint) {
+            FileType::Directory => {
+                let child = open_dir(dir, name)?;
+                let stat = stat_fd(&child)?;
+                if stat.st_dev != device {
+                    return Err(refused(name, "is a mount point"));
+                }
+                hand_over_dir(child.as_fd(), device, owner, modes, depth + 1, changed)?;
+                set_owner(&child, name, owner)?;
+                set_mode(&child, name, modes.dir(stat.st_mode))?;
+            }
+            FileType::RegularFile => {
+                // `NONBLOCK`, so that a pipe swapped in cannot hold the
+                // helper; what was opened is looked at again below.
+                let flags = OFlags::RDONLY
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::NOCTTY
+                    | OFlags::CLOEXEC;
+                let file =
+                    rustix::fs::openat(dir, name, flags, Mode::empty()).map_err(|e| match e {
+                        Errno::LOOP => refused(name, "was swapped for a link"),
+                        e => failed("open", name, e),
+                    })?;
+                let stat = stat_fd(&file)?;
+                if file_type(&stat) != FileType::RegularFile {
+                    return Err(refused(name, "was swapped for something else"));
+                }
+                if stat.st_mode & 0o6000 != 0 {
+                    return Err(refused(name, "has a set-user-id or set-group-id bit"));
+                }
+                if stat.st_nlink != 1 {
+                    return Err(refused(name, "has more than one hard link"));
+                }
+                set_owner(&file, name, owner)?;
+                set_mode(&file, name, modes.file(stat.st_mode))?;
+            }
+            FileType::Symlink => {
+                // The link itself changes owner; what it points to is not
+                // looked at.
+                let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+                let link = rustix::fs::openat(dir, name, flags, Mode::empty())
+                    .map_err(|e| failed("open", name, e))?;
+                if file_type(&stat_fd(&link)?) != FileType::Symlink {
+                    return Err(refused(name, "was swapped for something else"));
+                }
+                rustix::fs::chownat(
+                    &link,
+                    "",
+                    Some(Uid::from_raw(owner.uid)),
+                    Some(Gid::from_raw(owner.gid)),
+                    AtFlags::EMPTY_PATH,
+                )
+                .map_err(|e| failed("change the owner of", name, e))?;
+            }
+            _ => return Err(refused(name, "is a socket, a pipe or a device")),
+        }
+        *changed += 1;
+    }
+    Ok(())
+}
+
+/// Opens the regular file `name` inside `dir` for reading and returns it
+/// with its content. Refuses a link, a file of another owner, a file with
+/// more than one hard link, and a file larger than `max` bytes.
+pub fn read_owned_file(
+    dir: impl AsFd,
+    name: &OsStr,
+    owner_uid: u32,
+    max: u64,
+) -> Result<(std::fs::File, Vec<u8>)> {
+    use std::os::unix::fs::FileExt;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let fd = rustix::fs::openat(dir, name, flags | OFlags::CLOEXEC, Mode::empty()).map_err(
+        |e| match e {
+            Errno::LOOP => refused(name, "is a link"),
+            e => failed("open", name, e),
+        },
+    )?;
+    let stat = stat_fd(&fd)?;
+    if file_type(&stat) != FileType::RegularFile {
+        return Err(refused(name, "is not a regular file"));
+    }
+    if stat.st_uid != owner_uid {
+        return Err(refused(name, "does not belong to the Hub's user"));
+    }
+    if stat.st_nlink != 1 {
+        return Err(refused(name, "has more than one hard link"));
+    }
+    let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
+    if size > max {
+        return Err(refused(name, "is too large"));
+    }
+    let file = std::fs::File::from(fd);
+    // Read by position, so that the descriptor still stands at the start
+    // when it is handed on.
+    let mut content = vec![0u8; size as usize];
+    let mut done = 0;
+    while done < content.len() {
+        match file.read_at(&mut content[done..], done as u64) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(e) => {
+                return Err(FileError::Failed(format!(
+                    "cannot read `{}`: {e}",
+                    name.to_string_lossy()
+                )));
+            }
+        }
+    }
+    content.truncate(done);
+    Ok((file, content))
+}
+
+/// Opens the log file `name` inside `dir` for appending, creating it when
+/// there is none, and gives it to `owner` with mode 0600. Refuses a link
+/// and a file with more than one hard link: output written by a unit must
+/// not land in another file.
+pub fn open_log(dir: impl AsFd, name: &OsStr, owner: Owner) -> Result<OwnedFd> {
+    if !is_single_name(name) {
+        return Err(refused(name, "is not a single name"));
+    }
+    let flags = OFlags::WRONLY
+        | OFlags::APPEND
+        | OFlags::CREATE
+        | OFlags::NOFOLLOW
+        | OFlags::NONBLOCK
+        | OFlags::NOCTTY
+        | OFlags::CLOEXEC;
+    let fd = rustix::fs::openat(dir, name, flags, Mode::from_bits_truncate(0o600)).map_err(
+        |e| match e {
+            Errno::LOOP => refused(name, "is a link"),
+            e => failed("open the log file", name, e),
+        },
+    )?;
+    let stat = stat_fd(&fd)?;
+    if file_type(&stat) != FileType::RegularFile {
+        return Err(refused(name, "is not a regular file"));
+    }
+    if stat.st_nlink != 1 {
+        return Err(refused(name, "has more than one hard link"));
+    }
+    if stat.st_mode & 0o6000 != 0 {
+        return Err(refused(name, "has a set-user-id or set-group-id bit"));
+    }
+    set_owner(&fd, name, owner)?;
+    set_mode(&fd, name, 0o600)?;
+    Ok(fd)
+}
+
+/// The bytes of a POSIX access-control list that gives `uid` and the
+/// owning user full access, and nobody else any.
+fn acl_for(uid: u32) -> Vec<u8> {
+    const VERSION: u32 = 2;
+    const USER_OBJ: u16 = 0x01;
+    const USER: u16 = 0x02;
+    const GROUP_OBJ: u16 = 0x04;
+    const MASK: u16 = 0x10;
+    const OTHER: u16 = 0x20;
+    const NO_ID: u32 = u32::MAX;
+    let mut out = VERSION.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (USER_OBJ, 7u16, NO_ID),
+        (USER, 7, uid),
+        (GROUP_OBJ, 0, NO_ID),
+        (MASK, 7, NO_ID),
+        (OTHER, 0, NO_ID),
+    ] {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&perm.to_le_bytes());
+        out.extend_from_slice(&id.to_le_bytes());
+    }
+    out
+}
+
+/// Arranges an instance's runtime directory so that the instance can
+/// create its socket there and the Hub can connect to it, with a normal
+/// umask in the instance:
+///
+/// *   the directory belongs to the Hub's user and the instance's group,
+///     mode 1770: the instance can add names, and the sticky bit keeps it
+///     from removing or replacing the Hub's files;
+/// *   a default access-control list gives the Hub's user access to
+///     whatever the instance creates there, whatever its umask.
+///
+/// The directory must belong to the Hub's user already.
+pub fn share_socket_dir(dir: impl AsFd, hub: Owner, instance_gid: u32) -> Result<()> {
+    let dir = dir.as_fd();
+    let name = OsStr::new("the runtime directory");
+    let stat = stat_fd(dir)?;
+    if file_type(&stat) != FileType::Directory {
+        return Err(refused(name, "is not a directory"));
+    }
+    if stat.st_uid != hub.uid {
+        return Err(refused(name, "does not belong to the Hub's user"));
+    }
+    set_owner(
+        dir,
+        name,
+        Owner {
+            uid: hub.uid,
+            gid: instance_gid,
+        },
+    )?;
+    set_mode(dir, name, 0o1770)?;
+    rustix::fs::fsetxattr(
+        dir,
+        "system.posix_acl_default",
+        &acl_for(hub.uid),
+        XattrFlags::empty(),
+    )
+    .map_err(|e| {
+        FileError::Failed(format!(
+            "cannot set the access-control list of the runtime directory: {e}. The \
+             filesystem of the runtime directory must support POSIX ACLs"
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::path::PathBuf;
+
+    /// These tests change owners, so they need root, as the helper does.
+    fn root() {
+        assert!(
+            rustix::process::getuid().is_root(),
+            "the helper's file tests must run as root: they change the owner of files"
+        );
+    }
+
+    const HUB: Owner = Owner {
+        uid: 60001,
+        gid: 60001,
+    };
+    const USER: Owner = Owner {
+        uid: 61200,
+        gid: 61200,
+    };
+
+    fn name(text: &str) -> &OsStr {
+        OsStr::new(text)
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn chown(path: &Path, owner: Owner) {
+        std::os::unix::fs::lchown(path, Some(owner.uid), Some(owner.gid)).unwrap();
+    }
+
+    /// A file outside every tree, which nothing may change.
+    struct Victim {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+        dir: PathBuf,
+    }
+
+    impl Victim {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("shadow");
+            std::fs::write(&path, b"root:secret-hash\n").unwrap();
+            chmod(&path, 0o640);
+            let inner = dir.path().join("etc");
+            std::fs::create_dir(&inner).unwrap();
+            std::fs::write(inner.join("passwd"), b"accounts\n").unwrap();
+            Self {
+                path,
+                dir: inner,
+                _dir: dir,
+            }
+        }
+
+        /// Fails unless the file is exactly as it was made.
+        fn assert_untouched(&self) {
+            let meta = std::fs::symlink_metadata(&self.path).expect("the victim file is gone");
+            assert_eq!(std::fs::read(&self.path).unwrap(), b"root:secret-hash\n");
+            assert_eq!(meta.mode() & 0o7777, 0o640, "the victim's mode changed");
+            assert_eq!((meta.uid(), meta.gid()), (0, 0), "the victim's owner changed");
+            assert_eq!(
+                std::fs::read(self.dir.join("passwd")).unwrap(),
+                b"accounts\n"
+            );
+            let dir = std::fs::metadata(&self.dir).unwrap();
+            assert_eq!((dir.uid(), dir.mode() & 0o7777), (0, 0o755));
+        }
+    }
+
+    #[test]
+    fn a_tree_is_removed_and_a_missing_one_is_reported_as_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_fd = open_root(dir.path()).unwrap();
+        std::fs::create_dir_all(dir.path().join("t/a/b")).unwrap();
+        std::fs::write(dir.path().join("t/a/b/f"), b"x").unwrap();
+        std::fs::write(dir.path().join("t/g"), b"x").unwrap();
+        std::fs::write(dir.path().join("sibling"), b"stays").unwrap();
+        let removal = remove_tree(&root_fd, name("t")).unwrap().unwrap();
+        assert_eq!(removal.entries, 5);
+        assert!(!removal.suspicious());
+        assert!(!dir.path().join("t").exists());
+        assert_eq!(std::fs::read(dir.path().join("sibling")).unwrap(), b"stays");
+        assert_eq!(remove_tree(&root_fd, name("t")).unwrap(), None);
+    }
+
+    #[test]
+    fn removal_does_not_follow_planted_links() {
+        root();
+        let victim = Victim::new();
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("t");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        symlink(&victim.path, tree.join("to-file")).unwrap();
+        symlink(&victim.dir, tree.join("to-dir")).unwrap();
+        symlink(&victim.dir, tree.join("sub/to-dir")).unwrap();
+        symlink("/", tree.join("to-root")).unwrap();
+        symlink("../../..", tree.join("sub/up")).unwrap();
+        symlink("nowhere", tree.join("dangling")).unwrap();
+        let root_fd = open_root(dir.path()).unwrap();
+        let removal = remove_tree(&root_fd, name("t")).unwrap().unwrap();
+        assert_eq!(removal.links, 6);
+        assert!(!tree.exists());
+        victim.assert_untouched();
+    }
+
+    #[test]
+    fn removal_takes_only_the_name_of_a_hard_link_to_an_outside_file() {
+        root();
+        let victim = Victim::new();
+        let dir = tempfile::tempdir_in(victim.path.parent().unwrap()).unwrap();
+        let tree = dir.path().join("t");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::hard_link(&victim.path, tree.join("planted")).unwrap();
+        assert_eq!(std::fs::metadata(&victim.path).unwrap().nlink(), 2);
+        let root_fd = open_root(dir.path()).unwrap();
+        let removal = remove_tree(&root_fd, name("t")).unwrap().unwrap();
+        assert_eq!(removal.hard_links, 1);
+        assert!(removal.suspicious());
+        assert_eq!(std::fs::metadata(&victim.path).unwrap().nlink(), 1);
+        victim.assert_untouched();
+    }
+
+    #[test]
+    fn removal_copes_with_set_id_files_special_files_and_unusual_modes_and_names() {
+        root();
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("t");
+        std::fs::create_dir_all(tree.join("locked/inner")).unwrap();
+        std::fs::write(tree.join("suid"), b"#!/bin/sh\n").unwrap();
+        chown(&tree.join("suid"), USER);
+        chmod(&tree.join("suid"), 0o4755);
+        std::fs::write(tree.join("sgid"), b"x").unwrap();
+        chmod(&tree.join("sgid"), 0o2755);
+        std::fs::write(tree.join("unreadable"), b"x").unwrap();
+        chmod(&tree.join("unreadable"), 0o000);
+        std::fs::write(tree.join("locked/inner/f"), b"x").unwrap();
+        chown(&tree.join("locked/inner"), USER);
+        chmod(&tree.join("locked/inner"), 0o000);
+        chmod(&tree.join("locked"), 0o000);
+        rustix::fs::mknodat(
+            open_root(&tree).unwrap(),
+            "pipe",
+            FileType::Fifo,
+            Mode::from_bits_truncate(0o666),
+            0,
+        )
+        .unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(tree.join("socket")).unwrap();
+        for odd in ["-rf", "new\nline", " ", "..."] {
+            std::fs::write(tree.join(odd), b"x").unwrap();
+        }
+        use std::os::unix::ffi::OsStrExt;
+        std::fs::write(tree.join(OsStr::from_bytes(b"not-utf8-\xff\xfe")), b"x").unwrap();
+
+        let root_fd = open_root(dir.path()).unwrap();
+        let removal = remove_tree(&root_fd, name("t")).unwrap().unwrap();
+        assert_eq!(removal.set_id, 2);
+        assert_eq!(removal.special, 2);
+        assert!(removal.suspicious());
+        assert!(!tree.exists());
+    }
+
+    /// Makes a chain of `depth` directories named `d` beneath `top`, with
+    /// a file in each, and returns nothing: the chain is too long for a
+    /// path.
+    fn deep_chain(top: &OwnedFd, depth: usize) {
+        let mut current = top.try_clone().unwrap();
+        for _ in 0..depth {
+            rustix::fs::mkdirat(&current, "d", Mode::from_bits_truncate(0o700)).unwrap();
+            let file = rustix::fs::openat(
+                &current,
+                "f",
+                OFlags::CREATE | OFlags::WRONLY,
+                Mode::from_bits_truncate(0o600),
+            )
+            .unwrap();
+            drop(file);
+            current = open_dir(&current, name("d")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_tree_far_deeper_than_a_path_can_be_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("t")).unwrap();
+        // A name the removal would use for moving is taken, by a full
+        // directory.
+        std::fs::create_dir_all(dir.path().join("t/.openseat-removing-1/x")).unwrap();
+        let depth = 3000;
+        deep_chain(&open_root(&dir.path().join("t")).unwrap(), depth);
+        let root_fd = open_root(dir.path()).unwrap();
+        let removal = remove_tree(&root_fd, name("t")).unwrap().unwrap();
+        // The chain's directories and files, the taken name and its child,
+        // and the top.
+        assert_eq!(removal.entries, 2 * depth as u64 + 3);
+        assert!(!dir.path().join("t").exists());
+    }
+
+    #[test]
+    fn a_directory_with_more_names_than_one_pass_reads_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("t");
+        std::fs::create_dir(&tree).unwrap();
+        let count = BATCH + 500;
+        for n in 0..count {
+            std::fs::write(tree.join(format!("f{n}")), b"").unwrap();
+        }
+        let root_fd = open_root(dir.path()).unwrap();
+        let removal = remove_tree(&root_fd, name("t")).unwrap().unwrap();
+        assert_eq!(removal.entries, count as u64 + 1);
+        assert!(!tree.exists());
+    }
+
+    #[test]
+    fn removing_a_name_that_is_a_link_removes_the_link_only() {
+        root();
+        let victim = Victim::new();
+        let dir = tempfile::tempdir().unwrap();
+        symlink(&victim.dir, dir.path().join("t")).unwrap();
+        let root_fd = open_root(dir.path()).unwrap();
+        let removal = remove_tree(&root_fd, name("t")).unwrap().unwrap();
+        assert_eq!((removal.entries, removal.links), (1, 1));
+        assert!(std::fs::symlink_metadata(dir.path().join("t")).is_err());
+        victim.assert_untouched();
+    }
+
+    #[test]
+    fn a_directory_swapped_for_a_link_between_calls_is_not_followed() {
+        root();
+        let victim = Victim::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root_fd = open_root(dir.path()).unwrap();
+        std::fs::create_dir_all(dir.path().join("spaces/s")).unwrap();
+        // The first call sees a real directory and keeps it open.
+        let held = open_beneath(&root_fd, Path::new("spaces/s")).unwrap();
+
+        // The attacker moves the directory away and puts a link there.
+        std::fs::rename(dir.path().join("spaces"), dir.path().join("moved")).unwrap();
+        symlink(victim.dir.parent().unwrap(), dir.path().join("spaces")).unwrap();
+
+        // A second walk by name is refused at the link.
+        for relative in ["spaces", "spaces/etc", "spaces/s"] {
+            assert!(
+                matches!(
+                    open_beneath(&root_fd, Path::new(relative)),
+                    Err(FileError::Refused(_))
+                ),
+                "{relative}"
+            );
+        }
+        assert!(matches!(
+            create_dir(&root_fd, name("spaces"), USER, 0o700),
+            Err(FileError::Refused(_))
+        ));
+        assert!(matches!(
+            hand_over(&root_fd, name("spaces"), USER, Modes::ReadOnly),
+            Err(FileError::Refused(_))
+        ));
+        assert!(matches!(
+            ensure_dir(&root_fd, name("spaces"), USER, 0o700),
+            Err(FileError::Refused(_))
+        ));
+        // What was opened before the swap still means the real directory:
+        // a directory made through it lands there, not in the victim.
+        create_dir(&held, name("data"), USER, 0o700).unwrap();
+        assert!(dir.path().join("moved/s/data").is_dir());
+        assert!(!victim.dir.join("data").exists());
+        assert!(!victim.dir.parent().unwrap().join("s").exists());
+        // Removing the name removes the link.
+        remove_tree(&root_fd, name("spaces")).unwrap().unwrap();
+        assert!(std::fs::symlink_metadata(dir.path().join("spaces")).is_err());
+        victim.assert_untouched();
+    }
+
+    #[test]
+    fn paths_that_are_not_plain_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        let root_fd = open_root(dir.path()).unwrap();
+        open_beneath(&root_fd, Path::new("a/b")).unwrap();
+        for relative in ["..", "a/..", "a/../..", "/etc", "a/./b/../../.."] {
+            assert!(
+                matches!(
+                    open_beneath(&root_fd, Path::new(relative)),
+                    Err(FileError::Refused(_))
+                ),
+                "{relative}"
+            );
+        }
+        for bad in ["", ".", "..", "a/b", "/"] {
+            assert!(open_dir(&root_fd, name(bad)).is_err(), "{bad:?}");
+            assert!(create_dir(&root_fd, name(bad), HUB, 0o700).is_err(), "{bad:?}");
+            assert!(remove_tree(&root_fd, name(bad)).is_err(), "{bad:?}");
+            assert!(open_log(&root_fd, name(bad), HUB).is_err(), "{bad:?}");
+        }
+        assert!(dir.path().join("a/b").is_dir());
+        assert!(matches!(
+            open_beneath(&root_fd, Path::new("a/missing")),
+            Err(FileError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn a_directory_is_created_with_its_owner_and_mode_and_never_over_something() {
+        root();
+        let dir = tempfile::tempdir().unwrap();
+        let root_fd = open_root(dir.path()).unwrap();
+        create_dir(&root_fd, name("data"), USER, 0o700).unwrap();
+        let meta = std::fs::metadata(dir.path().join("data")).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (USER.uid, USER.gid));
+        assert_eq!(meta.mode() & 0o7777, 0o700);
+        assert!(matches!(
+            create_dir(&root_fd, name("data"), HUB, 0o755),
+            Err(FileError::Refused(_))
+        ));
+        // One that exists is opened and left as it is.
+        ensure_dir(&root_fd, name("data"), HUB, 0o755).unwrap();
+        let meta = std::fs::metadata(dir.path().join("data")).unwrap();
+        assert_eq!((meta.uid(), meta.mode() & 0o7777), (USER.uid, 0o700));
+        ensure_dir(&root_fd, name("fresh"), HUB, 0o750).unwrap();
+        let meta = std::fs::metadata(dir.path().join("fresh")).unwrap();
+        assert_eq!((meta.uid(), meta.mode() & 0o7777), (HUB.uid, 0o750));
+    }
+
+    fn built_environment(dir: &Path) -> PathBuf {
+        let tree = dir.join("env");
+        std::fs::create_dir_all(tree.join("bin")).unwrap();
+        std::fs::create_dir_all(tree.join("lib/pkg")).unwrap();
+        std::fs::write(tree.join("bin/tool"), b"#!/bin/sh\n").unwrap();
+        chmod(&tree.join("bin/tool"), 0o755);
+        std::fs::write(tree.join("lib/pkg/mod.py"), b"x = 1\n").unwrap();
+        chmod(&tree.join("lib/pkg/mod.py"), 0o600);
+        chmod(&tree.join("lib/pkg"), 0o700);
+        for path in ["", "bin", "bin/tool", "lib", "lib/pkg", "lib/pkg/mod.py"] {
+            chown(&tree.join(path), USER);
+        }
+        tree
+    }
+
+    #[test]
+    fn a_built_environment_is_handed_over_read_only() {
+        root();
+        let victim = Victim::new();
+        let dir = tempfile::tempdir().unwrap();
+        let tree = built_environment(dir.path());
+        // An environment has links, for example to its interpreter.
+        symlink(&victim.path, tree.join("bin/python")).unwrap();
+        chown(&tree.join("bin/python"), USER);
+        let root_fd = open_root(dir.path()).unwrap();
+        assert_eq!(
+            hand_over(&root_fd, name("env"), HUB, Modes::ReadOnly).unwrap(),
+            7
+        );
+        for (path, mode) in [
+            ("", 0o555),
+            ("bin", 0o555),
+            ("bin/tool", 0o555),
+            ("lib", 0o555),
+            ("lib/pkg", 0o555),
+            ("lib/pkg/mod.py", 0o444),
+        ] {
+            let meta = std::fs::symlink_metadata(tree.join(path)).unwrap();
+            assert_eq!((meta.uid(), meta.gid()), (HUB.uid, HUB.gid), "{path}");
+            assert_eq!(meta.mode() & 0o7777, mode, "{path}");
+        }
+        // The link changed owner; what it points to did not change at all.
+        let link = std::fs::symlink_metadata(tree.join("bin/python")).unwrap();
+        assert!(link.file_type().is_symlink());
+        assert_eq!(link.uid(), HUB.uid);
+        victim.assert_untouched();
+    }
+
+    #[test]
+    fn a_directory_is_handed_to_a_build_with_its_modes_kept() {
+        root();
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("build");
+        std::fs::create_dir_all(tree.join("project")).unwrap();
+        std::fs::write(tree.join("project/uv.lock"), b"lock").unwrap();
+        chmod(&tree.join("project/uv.lock"), 0o440);
+        chmod(&tree.join("project"), 0o550);
+        let root_fd = open_root(dir.path()).unwrap();
+        hand_over(&root_fd, name("build"), USER, Modes::OwnerWritable).unwrap();
+        let file = std::fs::metadata(tree.join("project/uv.lock")).unwrap();
+        assert_eq!((file.uid(), file.mode() & 0o7777), (USER.uid, 0o640));
+        let project = std::fs::metadata(tree.join("project")).unwrap();
+        assert_eq!((project.uid(), project.mode() & 0o7777), (USER.uid, 0o750));
+    }
+
+    #[test]
+    fn a_hand_over_refuses_set_id_files() {
+        root();
+        for bits in [0o4755, 0o2755, 0o6755, 0o4000] {
+            let dir = tempfile::tempdir().unwrap();
+            let tree = built_environment(dir.path());
+            chmod(&tree.join("bin/tool"), bits);
+            let root_fd = open_root(dir.path()).unwrap();
+            let err = hand_over(&root_fd, name("env"), HUB, Modes::ReadOnly).unwrap_err();
+            assert!(
+                matches!(&err, FileError::Refused(m) if m.contains("set-user-id")),
+                "{bits:o}: {err}"
+            );
+            // The file is not the Hub's, and keeps no privilege of root.
+            let meta = std::fs::metadata(tree.join("bin/tool")).unwrap();
+            assert_eq!(meta.uid(), USER.uid, "{bits:o}");
+        }
+    }
+
+    #[test]
+    fn a_hand_over_refuses_a_hard_link_and_leaves_the_outside_file_alone() {
+        root();
+        let victim = Victim::new();
+        let dir = tempfile::tempdir_in(victim.path.parent().unwrap()).unwrap();
+        let tree = built_environment(dir.path());
+        std::fs::hard_link(&victim.path, tree.join("lib/planted")).unwrap();
+        let root_fd = open_root(dir.path()).unwrap();
+        let err = hand_over(&root_fd, name("env"), HUB, Modes::ReadOnly).unwrap_err();
+        assert!(
+            matches!(&err, FileError::Refused(m) if m.contains("hard link")),
+            "{err}"
+        );
+        std::fs::remove_file(tree.join("lib/planted")).unwrap();
+        victim.assert_untouched();
+    }
+
+    #[test]
+    fn a_hand_over_refuses_special_files_and_trees_that_are_too_deep() {
+        root();
+        let dir = tempfile::tempdir().unwrap();
+        let tree = built_environment(dir.path());
+        rustix::fs::mknodat(
+            open_root(&tree).unwrap(),
+            "pipe",
+            FileType::Fifo,
+            Mode::from_bits_truncate(0o666),
+            0,
+        )
+        .unwrap();
+        let root_fd = open_root(dir.path()).unwrap();
+        let err = hand_over(&root_fd, name("env"), HUB, Modes::ReadOnly).unwrap_err();
+        assert!(matches!(&err, FileError::Refused(m) if m.contains("pipe")), "{err}");
+
+        let deep = tempfile::tempdir().unwrap();
+        std::fs::create_dir(deep.path().join("env")).unwrap();
+        deep_chain(
+            &open_root(&deep.path().join("env")).unwrap(),
+            MAX_HAND_OVER_DEPTH + 1,
+        );
+        let deep_fd = open_root(deep.path()).unwrap();
+        let err = hand_over(&deep_fd, name("env"), HUB, Modes::ReadOnly).unwrap_err();
+        assert!(matches!(&err, FileError::Refused(m) if m.contains("deeper")), "{err}");
+        // What was refused can still be removed.
+        remove_tree(&deep_fd, name("env")).unwrap().unwrap();
+    }
+
+    #[test]
+    fn an_environment_file_is_read_only_if_it_is_the_hubs_own_regular_file() {
+        root();
+        let victim = Victim::new();
+        let dir = tempfile::tempdir_in(victim.path.parent().unwrap()).unwrap();
+        let root_fd = open_root(dir.path()).unwrap();
+        let path = dir.path().join("env");
+        std::fs::write(&path, b"A=1\0").unwrap();
+        chown(&path, HUB);
+        let (file, content) = read_owned_file(&root_fd, name("env"), HUB.uid, 100).unwrap();
+        assert_eq!(content, b"A=1\0");
+        // The descriptor still stands at the start, for whoever gets it.
+        let mut again = Vec::new();
+        std::io::Read::read_to_end(&mut &file, &mut again).unwrap();
+        assert_eq!(again, b"A=1\0");
+
+        let refused = |why: &str| {
+            let err = read_owned_file(&root_fd, name("env"), HUB.uid, 100).unwrap_err();
+            assert!(matches!(&err, FileError::Refused(m) if m.contains(why)), "{err}");
+        };
+        // Another owner.
+        chown(&path, USER);
+        refused("does not belong");
+        // Too large.
+        chown(&path, HUB);
+        std::fs::write(&path, vec![b'A'; 101]).unwrap();
+        refused("too large");
+        // A link to a file only root may read.
+        std::fs::remove_file(&path).unwrap();
+        symlink(&victim.path, &path).unwrap();
+        chown(&path, HUB);
+        refused("is a link");
+        // A hard link to it.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::hard_link(&victim.path, &path).unwrap();
+        let err = read_owned_file(&root_fd, name("env"), 0, 100).unwrap_err();
+        assert!(matches!(&err, FileError::Refused(m) if m.contains("hard link")), "{err}");
+        std::fs::remove_file(&path).unwrap();
+        // A pipe does not hold the helper.
+        rustix::fs::mknodat(
+            &root_fd,
+            "env",
+            FileType::Fifo,
+            Mode::from_bits_truncate(0o600),
+            0,
+        )
+        .unwrap();
+        chown(&path, HUB);
+        refused("not a regular file");
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            read_owned_file(&root_fd, name("env"), HUB.uid, 100),
+            Err(FileError::NotFound(_))
+        ));
+        victim.assert_untouched();
+    }
+
+    #[test]
+    fn a_log_file_is_the_hubs_and_is_never_a_link() {
+        root();
+        let victim = Victim::new();
+        let dir = tempfile::tempdir_in(victim.path.parent().unwrap()).unwrap();
+        let root_fd = open_root(dir.path()).unwrap();
+        let path = dir.path().join("a.log");
+
+        let fd = open_log(&root_fd, name("a.log"), HUB).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (HUB.uid, HUB.gid));
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+        rustix::io::write(&fd, b"first\n").unwrap();
+        // An existing log is appended to and made private again.
+        chmod(&path, 0o666);
+        let fd = open_log(&root_fd, name("a.log"), HUB).unwrap();
+        rustix::io::write(&fd, b"second\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first\nsecond\n");
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+
+        // A link to a root-owned file where the log should be.
+        symlink(&victim.path, dir.path().join("b.log")).unwrap();
+        let err = open_log(&root_fd, name("b.log"), HUB).unwrap_err();
+        assert!(matches!(&err, FileError::Refused(m) if m.contains("is a link")), "{err}");
+        // A dangling link must not create its target either.
+        symlink(victim.dir.join("created"), dir.path().join("c.log")).unwrap();
+        assert!(open_log(&root_fd, name("c.log"), HUB).is_err());
+        assert!(!victim.dir.join("created").exists());
+        // A hard link to it.
+        std::fs::hard_link(&victim.path, dir.path().join("d.log")).unwrap();
+        let err = open_log(&root_fd, name("d.log"), HUB).unwrap_err();
+        assert!(matches!(&err, FileError::Refused(m) if m.contains("hard link")), "{err}");
+        std::fs::remove_file(dir.path().join("d.log")).unwrap();
+        victim.assert_untouched();
+    }
+
+    #[test]
+    fn only_what_is_not_the_hubs_is_removed_from_a_runtime_directory() {
+        root();
+        let victim = Victim::new();
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path();
+        for hub_file in ["env", "meta.json"] {
+            std::fs::write(run.join(hub_file), b"x").unwrap();
+            chown(&run.join(hub_file), HUB);
+        }
+        std::fs::create_dir_all(run.join("junk/deep")).unwrap();
+        std::fs::write(run.join("junk/deep/f"), b"x").unwrap();
+        chown(&run.join("junk"), USER);
+        chmod(&run.join("junk"), 0o000);
+        symlink(&victim.path, run.join("link")).unwrap();
+        chown(&run.join("link"), USER);
+        let _socket = std::os::unix::net::UnixListener::bind(run.join("s")).unwrap();
+        chown(&run.join("s"), USER);
+
+        let removal = remove_foreign(open_root(run).unwrap(), HUB.uid).unwrap();
+        assert_eq!(removal.entries, 5);
+        let mut left: Vec<_> = std::fs::read_dir(run)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["env", "meta.json"]);
+        victim.assert_untouched();
+    }
+
+    /// Runs Python as another user. The tests that need two more users to
+    /// act are the only ones that start a program.
+    fn python_as(user: Owner, code: &str, arg: &Path) -> std::process::Output {
+        use std::os::unix::process::CommandExt;
+        std::process::Command::new("python3")
+            .args(["-c", code])
+            .arg(arg)
+            .uid(user.uid)
+            .gid(user.gid)
+            .output()
+            .expect("these tests need `python3` on the path")
+    }
+
+    #[test]
+    fn the_hub_can_connect_to_a_socket_the_instance_made_with_a_normal_umask() {
+        root();
+        let outer = tempfile::Builder::new()
+            .prefix("osh")
+            .tempdir_in("/tmp")
+            .unwrap();
+        // Other users must be able to pass through to the directory.
+        chmod(outer.path(), 0o711);
+        let run = outer.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        chown(&run, HUB);
+        chmod(&run, 0o700);
+        std::fs::write(run.join("env"), b"SECRET=1\0").unwrap();
+        chown(&run.join("env"), HUB);
+        chmod(&run.join("env"), 0o600);
+
+        share_socket_dir(open_root(&run).unwrap(), HUB, USER.gid).unwrap();
+        let meta = std::fs::metadata(&run).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (HUB.uid, USER.gid));
+        assert_eq!(meta.mode() & 0o7777, 0o1770);
+
+        // The instance, with umask 022, binds its socket; it can neither
+        // read nor remove nor replace the Hub's environment file.
+        let bind = "\
+import os, socket, sys
+d = sys.argv[1]
+os.umask(0o022)
+s = socket.socket(socket.AF_UNIX)
+s.bind(d + '/s')
+for attempt in (lambda: open(d + '/env').read(),
+                lambda: os.unlink(d + '/env'),
+                lambda: os.rename(d + '/s2', d + '/env')):
+    open(d + '/s2', 'w').close()
+    try:
+        attempt()
+        sys.exit('the instance got at the environment file')
+    except PermissionError:
+        pass
+os.unlink(d + '/s2')
+";
+        let out = python_as(USER, bind, &run);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(std::fs::read(run.join("env")).unwrap(), b"SECRET=1\0");
+        let socket = std::fs::metadata(run.join("s")).unwrap();
+        assert_eq!(socket.uid(), USER.uid);
+        // Group and others have no write bit of their own on the socket.
+        assert_eq!(socket.mode() & 0o002, 0);
+
+        // The Hub's user can open the socket: `connect` gets past the
+        // permission check. Nobody listens, so it is refused, not denied.
+        let connect = "\
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+try:
+    s.connect(sys.argv[1] + '/s')
+except ConnectionRefusedError:
+    sys.exit(0)
+except PermissionError:
+    sys.exit(13)
+sys.exit(1)
+";
+        let hub = python_as(HUB, connect, &run);
+        assert_eq!(hub.status.code(), Some(0), "the Hub cannot open the socket");
+        // Another space's user cannot even reach it.
+        let other = Owner {
+            uid: 61201,
+            gid: 61201,
+        };
+        let stranger = python_as(other, connect, &run);
+        assert_eq!(stranger.status.code(), Some(13), "another user got through");
+        // The Hub's user can clear the directory afterwards.
+        let clear = "\
+import os, sys
+d = sys.argv[1]
+for name in os.listdir(d):
+    os.unlink(d + '/' + name)
+";
+        let out = python_as(HUB, clear, &run);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn a_runtime_directory_of_another_owner_is_not_shared() {
+        root();
+        let dir = tempfile::tempdir().unwrap();
+        chown(dir.path(), USER);
+        let err = share_socket_dir(open_root(dir.path()).unwrap(), HUB, USER.gid).unwrap_err();
+        assert!(matches!(err, FileError::Refused(_)));
+        assert_eq!(
+            std::fs::metadata(dir.path()).unwrap().mode() & 0o7777,
+            0o700
+        );
+    }
+}

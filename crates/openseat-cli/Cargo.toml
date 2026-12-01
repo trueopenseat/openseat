@@ -10,6 +10,21 @@ publish.workspace = true
 
 [dependencies]
 openseat-types.workspace = true
+clap.workspace = true
+ctrlc.workspace = true
+flate2.workspace = true
+ignore.workspace = true
+rpassword.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tar.workspace = true
+toml.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true

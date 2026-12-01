@@ -1,0 +1,440 @@
+//! `openseat deploy`: bundle, upload, deploy, and follow to the end.
+
+use super::{Ctx, read_project};
+use crate::bundle::{self, human_size};
+use crate::client::{Auth, Client, Payload};
+use crate::output::{self, Failure, Output, Result};
+use openseat_types::api::bundles::{Bundle, bundles_path};
+use openseat_types::api::deployments::{
+    CreateDeployment, Deployment, DeploymentLogEvent, DeploymentLogQuery, DeploymentState,
+    PhaseStatus, ResultEvent, deployment_path, deployments_path, log_path,
+};
+use openseat_types::api::spaces::{self, CreateSpace, Space, space_path};
+use openseat_types::api::{ErrorBody, Method, Phase};
+use openseat_types::error::{Error, ErrorCode};
+use openseat_types::id::DeploymentId;
+use openseat_types::project::ProjectFile;
+use openseat_types::settings::check_env_name;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[derive(clap::Args)]
+pub struct DeployArgs {
+    /// The project directory.
+    #[arg(default_value = ".")]
+    dir: PathBuf,
+    /// Queue behind a deployment in progress instead of being refused.
+    #[arg(long)]
+    wait: bool,
+    /// Start the deployment and return without following it.
+    #[arg(long)]
+    detach: bool,
+    /// Follow a deployment that was started before, by its id.
+    #[arg(long, value_name = "ID", conflicts_with_all = ["wait", "detach", "output"])]
+    follow: Option<DeploymentId>,
+    /// Write the bundle to a file and stop; nothing is sent.
+    #[arg(long, short, value_name = "FILE")]
+    output: Option<PathBuf>,
+}
+
+/// The last lines of output kept for the report of a failure.
+const TAIL_LINES: usize = 20;
+
+/// Reconnections in a row that may fail before following is given up.
+const MAX_FAILED_CONNECTS: u32 = 8;
+
+fn seconds(duration: Duration) -> String {
+    format!("{:.1}s", duration.as_secs_f64())
+}
+
+fn phase_line(out: &Output, phase: Phase, status: &str, took: Option<Duration>) {
+    out.progress(
+        format!(
+            "{:<9} {:<7} {}",
+            phase.as_str(),
+            status,
+            took.map(seconds).unwrap_or_default()
+        )
+        .trim_end(),
+    );
+}
+
+/// Checks the project file as far as the CLI can, before anything is sent.
+fn check_locally(file: &ProjectFile) -> Result<()> {
+    if file.space.name.is_reserved() {
+        return Err(Error::new(
+            ErrorCode::PlanInvalidProjectFile,
+            format!(
+                "`{}` is a reserved name; choose another `[space] name`",
+                file.space.name
+            ),
+        )
+        .into());
+    }
+    for name in file.launch.env.keys() {
+        check_env_name(name)?;
+    }
+    Ok(())
+}
+
+/// Reads the space, or creates it when its name is free.
+fn ensure_space(client: &Client, out: &Output, file: &ProjectFile) -> Result<Space> {
+    let name = &file.space.name;
+    match client.get::<Space>(&space_path(name)) {
+        Ok(space) => {
+            if space.content_type != file.space.content_type {
+                return Err(Error::new(
+                    ErrorCode::DeployTypeMismatch,
+                    format!(
+                        "space `{name}` has the type `{}` and openseat.toml says `{}`",
+                        output::clean(&space.content_type),
+                        output::clean(&file.space.content_type)
+                    ),
+                )
+                .into());
+            }
+            Ok(space)
+        }
+        Err(Failure::Api(body)) if body.code == ErrorCode::RequestNotFound => {
+            let space: Space = client.call(
+                Method::Post,
+                spaces::CREATE.path,
+                &CreateSpace {
+                    name: name.clone(),
+                    content_type: file.space.content_type.clone(),
+                    title: file.space.title.clone(),
+                    visibility: file.access.visibility,
+                },
+                None,
+            )?;
+            out.progress(&format!("Created space `{name}`."));
+            Ok(space)
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// What following a log has shown so far.
+struct Follow {
+    /// Events taken from the current connection.
+    position: usize,
+    /// Events shown over all connections. A new connection begins at the
+    /// start of the log again, so this many are skipped.
+    shown: usize,
+    /// The id of the last event that had one, and its number.
+    last_id: Option<String>,
+    last_number: Option<u64>,
+    tail: VecDeque<String>,
+    started: Vec<(Phase, Instant)>,
+}
+
+impl Follow {
+    fn show(&mut self, out: &Output, event: &DeploymentLogEvent) {
+        match event {
+            DeploymentLogEvent::Phase(phase) => match phase.status {
+                PhaseStatus::Started => {
+                    self.started.push((phase.name, Instant::now()));
+                    phase_line(out, phase.name, "...", None);
+                }
+                status => {
+                    let took = phase.duration_ms.map(Duration::from_millis).or_else(|| {
+                        self.started
+                            .iter()
+                            .rev()
+                            .find(|(name, _)| *name == phase.name)
+                            .map(|(_, at)| at.elapsed())
+                    });
+                    let word = if status == PhaseStatus::Succeeded {
+                        "done"
+                    } else {
+                        "failed"
+                    };
+                    phase_line(out, phase.name, word, took);
+                }
+            },
+            DeploymentLogEvent::Line(line) => {
+                let text = output::clean(&line.text);
+                out.progress(&format!("  | {text}"));
+                if self.tail.len() == TAIL_LINES {
+                    self.tail.pop_front();
+                }
+                self.tail.push_back(text);
+            }
+            DeploymentLogEvent::Result(_) => {}
+        }
+    }
+}
+
+/// Follows a deployment's log to its `result` event, reconnecting when the
+/// connection ends early.
+fn follow_log(client: &Client, out: &Output, id: DeploymentId) -> Result<(ResultEvent, Follow)> {
+    let path = format!(
+        "{}{}",
+        log_path(id),
+        DeploymentLogQuery { follow: Some(true) }.to_query()
+    );
+    let mut state = Follow {
+        position: 0,
+        shown: 0,
+        last_id: None,
+        last_number: None,
+        tail: VecDeque::new(),
+        started: Vec::new(),
+    };
+    let mut failed_connects = 0;
+    // Set once the deployment is known to have ended: the next connection
+    // then holds the whole log, and is the last one tried.
+    let mut ended: Option<Deployment> = None;
+    loop {
+        match client.stream(&path, state.last_id.as_deref()) {
+            Ok(mut stream) => {
+                failed_connects = 0;
+                state.position = 0;
+                loop {
+                    let frame = match stream.next_frame() {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) | Err(_) => break,
+                    };
+                    let Ok(Some(event)) = DeploymentLogEvent::from_frame(&frame) else {
+                        // An event type of a later release, or one that
+                        // cannot be read: skipped, as the API asks.
+                        continue;
+                    };
+                    state.position += 1;
+                    if let DeploymentLogEvent::Result(result) = event {
+                        return Ok((result, state));
+                    }
+                    // A server that resumes after `Last-Event-ID` numbers
+                    // its events; one that begins again, as this API does,
+                    // is told apart by position.
+                    let number = frame.id.as_deref().and_then(|i| i.parse::<u64>().ok());
+                    let seen = match (number, state.last_number) {
+                        (Some(n), Some(last)) => n <= last,
+                        (Some(_), None) => false,
+                        (None, _) => state.position <= state.shown,
+                    };
+                    if seen {
+                        continue;
+                    }
+                    state.shown = state.shown.max(state.position);
+                    if number.is_some() {
+                        state.last_number = number;
+                        state.last_id = frame.id.clone();
+                    }
+                    state.show(out, &event);
+                }
+            }
+            Err(failure @ Failure::Unreachable(_)) => {
+                failed_connects += 1;
+                if failed_connects > MAX_FAILED_CONNECTS {
+                    return Err(failure);
+                }
+            }
+            Err(other) => return Err(other),
+        }
+        if let Some(deployment) = ended {
+            // The whole log was read and had no result: the record says how
+            // it ended.
+            return Ok((
+                ResultEvent {
+                    state: deployment.state,
+                    error: deployment.error,
+                },
+                state,
+            ));
+        }
+        let pause = Duration::from_millis(200 * (1 << failed_connects.min(5)));
+        std::thread::sleep(pause.min(Duration::from_secs(5)));
+        match client.get::<Deployment>(&deployment_path(id)) {
+            Ok(deployment) if deployment.state.is_terminal() => ended = Some(deployment),
+            Ok(_) => {}
+            Err(failure @ Failure::Unreachable(_)) => {
+                failed_connects += 1;
+                if failed_connects > MAX_FAILED_CONNECTS {
+                    return Err(failure);
+                }
+            }
+            Err(other) => return Err(other),
+        }
+    }
+}
+
+fn follow_hint(id: DeploymentId) -> String {
+    format!(
+        "Deployment {id} continues on the server. Follow it with `openseat deploy --follow {id}`."
+    )
+}
+
+/// Follows a deployment to its end and reports how it ended.
+fn follow(ctx: &Ctx, client: &Client, deployment: &Deployment, had_version: bool) -> Result<()> {
+    let id = deployment.id;
+    let hint = follow_hint(id);
+    // Ctrl-C ends the CLI, not the deployment. A handler that cannot be
+    // installed changes nothing about that.
+    let _ = ctrlc::set_handler(move || {
+        eprintln!("\nStopped following. {hint}");
+        std::process::exit(130);
+    });
+    if deployment.state == DeploymentState::Queued {
+        ctx.out
+            .progress("Queued behind another deployment of this space.");
+    }
+    let (result, state) = follow_log(client, &ctx.out, id).map_err(|failure| {
+        eprintln!("{}", follow_hint(id));
+        failure
+    })?;
+    // The record has the version number; the result event does not.
+    let record = client.get::<Deployment>(&deployment_path(id)).ok();
+
+    if result.state == DeploymentState::Succeeded {
+        let space = client.get::<Space>(&space_path(&deployment.space));
+        let record = record.unwrap_or_else(|| Deployment {
+            state: result.state,
+            ..deployment.clone()
+        });
+        if ctx.out.json {
+            output::print_json(&record);
+            return Ok(());
+        }
+        match record.version {
+            Some(version) => println!("Deployed `{}`, version {version}.", record.space),
+            None => println!("Deployed `{}`.", record.space),
+        }
+        match space {
+            Ok(space) => println!("{}", output::clean(&space.url)),
+            Err(failure) => {
+                eprintln!("The deployment succeeded, but the space's address could not be read:");
+                ctx.out.failure(&failure);
+            }
+        }
+        return Ok(());
+    }
+
+    let recorded = record.as_ref().and_then(|d| d.error.clone());
+    let mut error: ErrorBody = result.error.or(recorded).unwrap_or_else(|| {
+        if result.state == DeploymentState::Cancelled {
+            Error::new(ErrorCode::DeployCancelled, "The deployment was cancelled.").into()
+        } else {
+            Error::new(
+                ErrorCode::DeployInterrupted,
+                "The deployment failed and the server gave no reason.",
+            )
+            .into()
+        }
+    });
+    if error.phase.is_none() {
+        error.phase = record.as_ref().and_then(|d| d.phase);
+    }
+    if error.log_tail.is_empty() {
+        error.log_tail = state.tail.into_iter().collect();
+    }
+    if had_version && !ctx.out.json {
+        eprintln!("The deployment failed. The version that was active before keeps serving.");
+    }
+    Err(error.into())
+}
+
+pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
+    if let Some(id) = args.follow {
+        let client = ctx.client()?;
+        let deployment: Deployment = client.get(&deployment_path(id))?;
+        return follow(ctx, &client, &deployment, false);
+    }
+
+    // Everything that can be checked here is checked before the upload.
+    let file = read_project(&args.dir)?;
+    check_locally(&file)?;
+    let tree = bundle::walk(&args.dir)?;
+    for path in &tree.secrets {
+        eprintln!("Left out {path}: its name says it holds secrets. Set them with `openseat secrets set`.");
+    }
+    for path in &tree.too_large {
+        eprintln!(
+            "Left out {path}: it is larger than {}.",
+            human_size(bundle::MAX_FILE_SIZE)
+        );
+    }
+    let archive = bundle::build(&tree)?;
+    let summary = format!(
+        "{} files, {} packed",
+        tree.entries.len(),
+        human_size(archive.len() as u64)
+    );
+    if let Some(path) = &args.output {
+        std::fs::write(path, &archive)
+            .map_err(|e| Failure::usage(format!("cannot write {}: {e}", path.display())))?;
+        let value = serde_json::json!({
+            "path": path.display().to_string(),
+            "files": tree.entries.iter().map(|e| &e.rel).collect::<Vec<_>>(),
+            "size": archive.len(),
+            "skipped": tree.secrets.iter().chain(&tree.too_large).collect::<Vec<_>>(),
+        });
+        ctx.out.emit(&value, || {
+            println!("Wrote {} ({summary}).", path.display());
+        });
+        return Ok(());
+    }
+
+    let client = ctx.client()?;
+    if !client
+        .meta
+        .project_schema_versions
+        .contains(&file.schema_version)
+    {
+        return Err(Failure::unreachable(format!(
+            "the server at {} does not accept schema_version = {} of openseat.toml; install the CLI release that matches the server",
+            client.server, file.schema_version
+        )));
+    }
+    let space = ensure_space(&client, &ctx.out, &file)?;
+    let had_version = space.active_version.is_some();
+
+    let started = Instant::now();
+    let upload = client
+        .send(
+            Method::Post,
+            &bundles_path(&file.space.name),
+            Payload::Bundle(&archive),
+            None,
+            Auth::Token,
+        )
+        .and_then(|reply| reply.parse::<Bundle>());
+    let uploaded = match upload {
+        Ok(uploaded) => uploaded,
+        Err(Failure::Api(mut body)) => {
+            phase_line(&ctx.out, Phase::Upload, "failed", Some(started.elapsed()));
+            body.phase.get_or_insert(Phase::Upload);
+            return Err(Failure::Api(body));
+        }
+        Err(other) => return Err(other),
+    };
+    ctx.out.progress(&format!(
+        "{:<9} {:<7} {} ({summary}{})",
+        Phase::Upload.as_str(),
+        "done",
+        seconds(started.elapsed()),
+        if uploaded.existing {
+            "; the server has this bundle already"
+        } else {
+            ""
+        }
+    ));
+
+    let deployment: Deployment = client.call(
+        Method::Post,
+        &deployments_path(&file.space.name),
+        &CreateDeployment {
+            bundle_id: uploaded.id,
+            wait: args.wait,
+        },
+        None,
+    )?;
+    if args.detach {
+        ctx.out.emit(&deployment, || {
+            println!("{}", follow_hint(deployment.id));
+        });
+        return Ok(());
+    }
+    follow(ctx, &client, &deployment, had_version)
+}
