@@ -1,0 +1,196 @@
+# The project file: `openseat.toml`
+
+The project file is at the root of a project directory, and so at the root
+of every bundle. It names the space, states the content type, and holds
+settings. `openseat init` writes it; see [cli.md](./cli.md#openseat-init).
+
+## Rules for the whole file
+
+*   The format is TOML. The file may be at most 64 KiB.
+*   It must set `schema_version = 1`. A file with another version is refused
+    with a message about the version.
+*   An unknown key or table is an error, so that a misspelt setting is not
+    silently ignored.
+*   A file that breaks a rule fails the deployment in the `plan` phase with
+    `plan.invalid_project_file`. A value that is well formed but not allowed
+    fails with `settings.invalid`, `settings.reserved_name` or
+    `plan.limit_exceeded`.
+
+Durations and sizes are written as in
+[configuration.md](./configuration.md#rules-for-the-whole-file): `"10m"`,
+`"4GiB"`.
+
+## The smallest file
+
+```toml
+schema_version = 1
+
+[space]
+name = "api"
+type = "fastapi"
+```
+
+## A longer example
+
+```toml
+schema_version = 1
+
+[space]
+name = "sales-dashboard"
+type = "shiny-python"
+title = "Sales dashboard"
+
+[runtime]
+python = "3.13"
+entrypoint = "app:app"
+
+[capacity]
+min_instances = 0
+max_instances = 5
+slots_per_instance = 10
+spare_slots = 2
+idle_timeout = "10m"
+startup_timeout = "2m"
+
+[session]
+session_idle_timeout = "15m"
+
+[launch]
+env = { LOG_LEVEL = "INFO" }
+
+[resources]
+cpu = 2.0
+memory = "4GiB"
+network = "deny"
+
+[access]
+visibility = "all_users"
+```
+
+## Where a setting's value comes from
+
+For each setting of `[capacity]`, `[session]`, `[launch]`, `[resources]` and
+`[retention]`, the first source that sets it wins:
+
+1.  The space: the project file at the last deployment, or a later change
+    with `openseat settings set`.
+2.  The content type's defaults. The built-in types set only
+    `slots_per_instance`.
+3.  The server's defaults, shown in the tables below.
+
+Variables in `[launch] env` are joined across the sources. Where two sources
+name the same variable, the higher one wins.
+
+## `[space]`
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `name` | text | none, required | The space's name. It is also its address: `<name>.<content domain>`. A DNS label. The names `www`, `api`, `admin`, `hub` and `s` are reserved. |
+| `type` | text | none, required | The content type, for example `fastapi`. It is always explicit; a deployment never guesses it. A space keeps its type: deploying another type to it fails with `deploy.type_mismatch`. |
+| `title` | text | unset | A title for people. |
+
+## `[runtime]`
+
+The type settings. The content type declares which keys exist, and every
+value is text. See [content-types.md](./content-types.md) for the keys of
+each type. Write a version in quotes: `python = "3.13"`, not `python = 3.13`.
+
+## `[capacity]`
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `min_instances` | integer | `0` | Instances kept running with no traffic. `0` lets the space scale to zero. |
+| `max_instances` | integer | `3` | The most instances. At least 1, and not below `min_instances`. |
+| `slots_per_instance` | integer | from the content type | How many sessions or requests one instance serves at once. At least 1. |
+| `spare_slots` | integer | `0` | Free slots the Hub keeps ready by starting instances ahead of demand. |
+| `startup_timeout` | duration | `"2m"` | An instance that is not ready within this time is stopped, with `instance.readiness_timeout`. |
+| `idle_timeout` | duration | `"5m"` | An instance with no work for this long is stopped, down to `min_instances`. |
+| `drain_timeout` | duration | `"30m"` | How long an instance of a replaced version may finish its sessions before it is stopped. |
+| `wait_limit` | integer | `100` | How many requests may wait for a free slot. |
+| `wait_timeout` | duration | `"30s"` | How long a request waits for a free slot before the Hub answers `space.at_capacity`. |
+| `request_timeout` | duration | `"5m"` | The longest one request may take. |
+| `health_failures` | integer | `3` | This many failed health checks in a row mark an instance as failed. At least 1. |
+| `stop_grace` | duration | `"10s"` | The time between asking an instance to stop and killing it. |
+| `max_lifetime` | duration | unset | An instance older than this is drained and replaced. Unset means no limit. |
+| `assignment` | `"pack"` or `"spread"` | `"pack"` | How a new session picks an instance. `pack` fills the busiest instance that has a free slot. `spread` uses the emptiest. |
+
+## `[session]`
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `session_idle_timeout` | duration | `"15m"` | A session with no request for this long ends and frees its slot. |
+| `session_confirm_timeout` | duration | `"60s"` | How long a new session may take to be confirmed before its slot is freed. |
+| `max_sessions_per_user` | integer | `10` | The most sessions one user may hold on the space. At least 1. |
+| `identity` | `"header"` or `"start"` | `"header"` | How the application learns who the viewer is. `header` sends `X-Openseat-User` and `X-Openseat-Groups` with each request. `start` is not available in this release and is refused with `settings.invalid`. |
+
+## `[launch]`
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `command` | list of text | unset | Replaces the launch command of the content type's plan. Not an empty list. Refused with `plan.limit_exceeded` where the operator set `limits.allow_launch_override = false`. |
+| `env` | table of text | empty | Variables for every instance. |
+
+A variable name is made of letters, digits and `_`, and does not begin with a
+digit. These names are reserved and are refused with
+`settings.reserved_name`:
+
+*   every name that begins with `OPENSEAT_` or `CONNECT_`;
+*   `PATH`, `HOME`, `TMPDIR`, `VIRTUAL_ENV`, `R_LIBS`, `R_LIBS_USER`,
+    `R_LIBS_SITE`.
+
+The Hub sets these variables for every instance: `OPENSEAT_SPACE`,
+`OPENSEAT_SPACE_ID`, `OPENSEAT_CONTENT_TYPE`, `OPENSEAT_VERSION`,
+`OPENSEAT_INSTANCE`, `OPENSEAT_URL`, `OPENSEAT_BASE_PATH`,
+`OPENSEAT_DATA_DIR` and `HOME`. `OPENSEAT_DATA_DIR` and `HOME` are the
+space's writable data directory, which is kept across versions.
+
+Do not put a secret in `[launch] env`: the project file is part of the
+bundle. Use `openseat secrets set`. A secret reaches the instance as a
+variable too.
+
+## `[resources]`
+
+Limits for each instance. The defaults are the operator's
+`[defaults.resources]`; the values below are that table's own defaults.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `cpu` | number | `1` | CPUs. Greater than zero. |
+| `memory` | size | `"2GiB"` | Memory. |
+| `pids` | integer | `256` | Processes and threads. |
+| `network` | `"allow"` or `"deny"` | `"allow"` | Whether the instance may open outbound connections. |
+
+The testing-only `process` backend records these values and enforces none of
+them.
+
+## `[retention]`
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `versions_kept` | integer | `5` | How many versions of the space are kept for `openseat rollback`. At least 1. |
+
+## `[access]`
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `visibility` | `"private"`, `"all_users"` or `"public"` | unset | Who may open the space. Applied only when the deployment creates the space. A space created without it is private. |
+
+Later changes are made with `openseat access visibility`, not by deploying
+again. `public` is refused on a Hub that uses the `process` backend.
+
+## Changing settings without deploying
+
+`openseat settings set` and `openseat settings unset` change the settings of
+`[capacity]`, `[session]`, `[launch]`, `[resources]` and `[retention]`, and
+the title, on a deployed space. The key is written `<table>.<key>`:
+
+```bash
+openseat settings set capacity.max_instances=5 resources.memory=2GiB
+```
+
+If the change affects how an instance is started, the Hub starts an instance
+with the new settings first. If that instance does not become ready, the
+change fails with `settings.new_spec_not_ready` and the old instances keep
+serving.
+
+The next `openseat deploy` applies the project file again.

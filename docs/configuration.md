@@ -1,0 +1,264 @@
+# Configuration: `hub.toml`
+
+The Hub reads one file. Its default path is `/etc/openseat/hub.toml`; every
+command of `openseat-hub` that reads it takes `--config <FILE>`.
+
+An example with every key at its default is in
+`crates/openseat-types/hub.example.toml`. `packaging/hub.toml.example` is a
+copy of it.
+
+Check a file without starting the server:
+
+```bash
+openseat-hub check --config /etc/openseat/hub.toml
+```
+
+## Rules for the whole file
+
+*   The format is TOML.
+*   An unknown key or table is an error. The message names the line.
+*   Three things are required: `server.hub_host`, `content.mode`, and at
+    least one interpreter. In `subdomain` mode `content.domain` is required
+    too.
+*   An error names the key and says what to change.
+
+Value types used below:
+
+| Type | Written as |
+| --- | --- |
+| duration | A whole number and a unit, in quotes: `"500ms"`, `"30s"`, `"5m"`, `"2h"`, `"30d"`. |
+| size | A whole number and a binary unit, in quotes: `"512B"`, `"3KiB"`, `"64MiB"`, `"2GiB"`, `"1TiB"`. `"4GB"`, `"1.5GiB"` and `"4 GiB"` are refused. |
+| number | An integer or a decimal: `1`, `0.5`. |
+| path | An absolute path, in quotes. |
+
+## `[server]`
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `hub_host` | text | none, required | The Hub's own host name, in lower case, without scheme, port or path. The API and the sign-in pages are served on this name only. |
+| `listen` | address and port | `"0.0.0.0:443"` | Where the Hub listens. One listener serves the Hub host and every space. |
+| `tls_cert` | path | unset | The certificate for the Hub host. Give `tls_cert` and `tls_key` together, or neither. Without them the Hub serves plain HTTP, for a reverse proxy that terminates TLS. |
+| `tls_key` | path | unset | The key of `tls_cert`. |
+| `trusted_proxies` | list of IP addresses | `[]` | Peers whose forwarded headers (`X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`) are believed. Single addresses, not ranges. |
+| `data_dir` | path | `"/var/lib/openseat"` | The database, bundles, environments, logs and each space's data directory. The Hub creates it with mode 0700 if it is absent. |
+| `keys_dir` | path | `"/etc/openseat/keys"` | The key files. The Hub creates the keys at first start if there are none. |
+| `allow_insecure_cookies` | true or false | `false` | For development only. Cookies are set over plain HTTP, and the addresses the Hub prints are `http://` with the listener's port. The Hub warns at start when it is `true`. |
+
+How the Hub decides its public address:
+
+| `tls_cert` set | `allow_insecure_cookies` | Addresses printed |
+| --- | --- | --- |
+| yes | any | `https://<host>`, with the port if it is not 443 |
+| no | `false` | `https://<host>` without a port: a reverse proxy on port 443 is assumed |
+| no | `true` | `http://<host>`, with the port if it is not 80 |
+
+## `[content]`
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `mode` | `"subdomain"` or `"same-origin"` | none, required | How spaces are addressed. Only `"subdomain"` is served. `"same-origin"` passes the check of the file, with `allow_insecure_same_origin = true`, but the listener does not route any request to a space in that mode. |
+| `domain` | text | unset; required in `subdomain` mode | Spaces are served at `<space>.<domain>`. It must differ from `server.hub_host` and must not be a name under it, so that a space never shares an origin with the Hub. |
+| `tls_cert` | path | unset | A wildcard certificate for the content domain. Give it with `tls_key`, or neither. |
+| `tls_key` | path | unset | The key of `tls_cert`. |
+| `allow_insecure_same_origin` | true or false | `false` | Must be `true` for `mode = "same-origin"` to be accepted. |
+
+## `[isolation]`
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `uid_range` | two integers | `[61184, 65519]` | The first and the last user id the helper may give to spaces and builds. The first must be lower than the last and at least 1000. The range must not include 65534, 65535 or 4294967295. |
+| `require` | list of protections | all six | The protections the backend must report. If one is missing, the Hub starts, serves its API, and refuses every deployment with `isolation.protection_missing`. No name may appear twice. |
+
+The six protections are `fs_isolation`, `distinct_identity`,
+`resource_limits`, `peer_isolation`, `network_policy` and
+`survives_hub_restart`.
+
+This table applies to the `systemd` backend. For a backend of kind `process`
+nothing is required, whatever `require` says, and `uid_range` is not used.
+
+## `[limits]`
+
+The most a space may ask for, and the budget of the host.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `max_instances` | integer | `20` | The highest `max_instances` a space may set. |
+| `slots_per_instance` | integer | `200` | The highest `slots_per_instance` a space may set. |
+| `cpu` | number | `8` | The highest `[resources] cpu` a space may set. |
+| `memory` | size | `"16GiB"` | The highest `[resources] memory` a space may set. |
+| `pids` | integer | `512` | The highest `[resources] pids` a space may set. |
+| `allow_launch_override` | true or false | `true` | Whether a publisher may replace the launch command with `[launch] command`. |
+| `host_instances` | integer | `200` | No instance is started beyond this many on the host. |
+| `host_memory` | size | unset | The memory budget of the host. Unset means memory is not counted. |
+| `bundle_size` | size | `"1GiB"` | The largest bundle accepted. |
+| `bundle_files` | integer | `50000` | The most files in a bundle. |
+
+A space that asks for more than a limit fails with `plan.limit_exceeded`.
+
+## `[defaults.resources]`
+
+Used where a space sets none. Each value must not be greater than the
+matching key of `[limits]`.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `cpu` | number | `1` | CPUs for each instance. |
+| `memory` | size | `"2GiB"` | Memory for each instance. |
+| `pids` | integer | `256` | Processes and threads for each instance. |
+| `network` | `"allow"` or `"deny"` | `"allow"` | Whether an instance may open outbound connections. |
+
+The `process` backend enforces none of these four. It reports
+`resource_limits` and `network_policy` as missing.
+
+## `[defaults.env]`
+
+A table of variables given to every instance, with the lowest precedence: a
+space's own `[launch] env` wins. Empty by default. A name must be made of
+letters, digits and `_`, must not begin with a digit, and must not be a
+reserved name (see [project-file.md](./project-file.md#launch)).
+
+```toml
+[defaults.env]
+TZ = "UTC"
+```
+
+## `[builds]`
+
+Environment builds, which run during the `restore` phase.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `concurrent` | integer | `2` | How many builds run at once. |
+| `cpu` | number | `4` | CPUs for one build. |
+| `memory` | size | `"8GiB"` | Memory for one build. |
+| `timeout` | duration | `"30m"` | A build that takes longer fails with `restore.timeout`. |
+
+The `process` backend does not enforce `cpu` and `memory`.
+
+## `[repositories]`
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `allowed_hosts` | list of host names | `["pypi.org", "files.pythonhosted.org"]` | The hosts a build may reach. A lockfile that names another host fails with `restore.repository_denied`. |
+| `r` | URL | unset | The R package repository. Without it an R build fails with `restore.repository_denied`. R types are not loaded in this release. |
+| `r_platform` | text | `"noble"` | The platform part of a binary repository path. One path segment. |
+
+With the `process` backend a build is asked to use the Hub's build proxy, but
+nothing forces it to: the build uses the host's network.
+
+## `[[interpreters.python]]` and `[[interpreters.r]]`
+
+One entry for each installed interpreter. At least one entry in total is
+required.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `version` | text | none, required | Numbers separated by dots: `"3.12"` or `"3.13.1"`. A version may be listed once for each language. |
+| `path` | path | none, required | The executable. |
+
+```toml
+[[interpreters.python]]
+version = "3.12"
+path = "/usr/bin/python3.12"
+```
+
+`openseat-hub check` runs each interpreter and compares what it reports.
+`version = "3.13"` fits an interpreter that reports `3.13.1`.
+
+A space that asks for a plain version gets that exact version if it is
+listed, otherwise the newest listed patch release of the same minor version.
+A constraint such as `>=3.11` gets the newest listed version that satisfies
+it. If none fits, the deployment fails with
+`restore.interpreter_unavailable`.
+
+Print the installed interpreters as entries to paste:
+
+```bash
+openseat-hub detect-interpreters
+```
+
+## `[tools]`
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `uv` | path | `"/usr/lib/openseat/uv"` | The uv binary the Hub runs to build Python environments. Nothing installs uv at this path; set the key to where uv is. |
+| `renv_version` | text | `"1.1.5"` | The renv version installed into R build libraries. |
+
+## `[access]`
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `cache_ttl` | duration | `"30s"` | A revoked session, token or access rule stops working within this time. |
+| `max_stale` | duration | `"5m"` | How long cached entries are trusted while the database cannot be reached. Not shorter than `cache_ttl`. |
+
+## `[dispatch]`
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `crash_threshold` | integer | `3` | This many crashes within `crash_window` put a space into the state `crash_loop`. |
+| `crash_window` | duration | `"5m"` | The window for `crash_threshold`. |
+
+## `[content_types]`
+
+Limits for evaluating a content type's definition.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `eval_timeout` | duration | `"2s"` | The longest one evaluation may take. Beyond it: `plan.script_limit`. |
+| `eval_memory` | size | `"64MiB"` | The most memory one evaluation may use. |
+| `max_file` | size | `"1MiB"` | The largest file of a bundle a definition may read. |
+
+## `[retention]`
+
+The Hub cleans up once an hour.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `env_unused` | duration | `"30d"` | How long an environment that no version uses is kept. |
+| `logs` | duration | `"14d"` | How long log files are kept. |
+| `events` | duration | `"90d"` | How long events are kept. |
+
+How many versions of a space are kept is a space setting,
+`[retention] versions_kept`.
+
+## `[telemetry]`
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `otlp_endpoint` | URL | unset | An OTLP collector, for example `"http://localhost:4317"`. Unset means nothing is exported. The Hub always logs to standard error. |
+
+## `[[backends]]`
+
+How content is run. Without this table there is one backend named `default`
+of kind `systemd`.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `name` | text | none, required | Letters, digits and `-`, at most 63 characters, unique. |
+| `kind` | `"systemd"` or `"process"` | none, required | See below. |
+| `default` | true or false | `false` | The backend of a space that names none. Exactly one entry must have `default = true`, also when there is only one entry. |
+
+```toml
+[[backends]]
+name = "testing"
+kind = "process"
+default = true
+```
+
+Kinds:
+
+*   `systemd`: the root helper starts each instance as a transient systemd
+    unit. Written, and never run under systemd. See
+    [install.md](./install.md#read-this-first).
+*   `process`: instances are plain processes of the Hub's own user. For
+    testing only. It provides none of the six protections. A `process`
+    backend must be the only backend. Its runtime directory is
+    `<data_dir>/run`, not `/run/openseat`. A space on it cannot be made
+    `public`. The Hub warns at every start, in `openseat-hub check`, and in
+    every deployment log.
+
+## Environment variables of the Hub process
+
+The Hub passes three variables of its own environment to builds when they
+are set: `SSL_CERT_FILE`, `UV_NATIVE_TLS` and `UV_SYSTEM_CERTS`. Set them on
+the Hub's service at a site whose network inspects TLS.
