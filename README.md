@@ -15,37 +15,37 @@ installs and configures the Hub.
 
 ## Status
 
-**For evaluation and development only. Not for production.** Use it on a
-machine where every publisher is trusted.
+**Not released.** The code implements stage 1 of the specification, and
+every release gate of that stage passes on Ubuntu 24.04 in CI. You build
+from source, or build the package yourself.
 
+*   **The `systemd` backend is the one for real use.** A root helper runs
+    each application as a unit with a user, a filesystem view and a network
+    namespace of its own, under memory, process and CPU limits.
+    `openseat-hub check` has the helper attempt every forbidden action on
+    the host at hand, and the Hub refuses deployments that need a
+    protection the attempts did not see hold. On a normally booted Ubuntu
+    24.04 with systemd 255, in CI, all six protections are present and
+    tested, and a deployment runs under the default requirements. It needs
+    the packages `passt` and `libnss-systemd`.
+*   **The package installs and works.** CI builds the Debian package,
+    installs it with apt on a fresh machine, starts the packaged services,
+    deploys through them, restarts the Hub, takes a backup and removes the
+    package. `tests/e2e/install.sh` is that test and the worked example of
+    an installation.
 *   **The `process` backend is for testing only.** It gives no isolation
-    between applications, and none between an application and the Hub. Every
-    application, and every package installation, runs as the Hub's own user
-    and can read the Hub's database, its keys, and every space's files and
-    secrets. It is the only backend that has actually been run.
-*   **The `systemd` backend establishes its six protections by test on
-    each host, and has been run on Ubuntu 24.04 with systemd 255 only.**
-    `openseat-hub check` has the root helper attempt every forbidden
-    action in probe units; the Hub refuses deployments that require a
-    protection the probe did not see hold, and calls such a host "NOT FIT
-    FOR UNTRUSTED CODE ON THIS HOST". Kept as host tests: the filesystem
-    view, separate users, the environment hand-over, the socket, a
-    network namespace for every unit, real builds, resource limits, a
-    FastAPI deployment through the Hub. The limits were seen enforced on a
-    normally booted Ubuntu 24.04 in CI. The network namespaces (through
-    `pasta`, package `passt`) were added after that run and have so far
-    run only on systemd in private namespaces of a virtual machine; the
-    same tests run them in CI once its host job installs `passt`.
-    **Not verified anywhere:** the packaged unit files, hosts with
-    AppArmor profiles for instances, IPv6, other distributions, a second
-    person's reading of the helper and the build proxy, a 24-hour run.
-    See [packaging/README.md](./packaging/README.md).
+    between applications, and none between an application and the Hub. The
+    Hub says so at start, in `check` and in `admin status`.
 *   **Five content types work: FastAPI, Shiny for Python, Streamlit, Shiny
-    for R and Plumber.** The two R types were run with the R packages of
-    Ubuntu 24.04 only, and never against a public R repository.
-*   **Nothing has been released.** `scripts/build-release.sh` builds a
-    Debian package and an archive of the client, and neither has been
-    published, signed or installed on a host. You build from source.
+    for R and Plumber.** The R types were run on the `process` backend
+    only, with R 4.3 and the packages of Posit Package Manager.
+
+Before it is used for code you do not trust, know what has **not** been
+done: nobody but its authors has read the helper and the proxy; it has run
+on Ubuntu 24.04 x86_64 only, never on another distribution, on aarch64, or
+with AppArmor confining `pasta`; instances have IPv4 only; there has been
+no long run; nothing is signed. One independent security review of the
+running code found no critical or high defect; its findings are fixed.
 
 More in [Known limitations](#known-limitations).
 
@@ -102,16 +102,15 @@ Isolation and the host:
     of its own (package `passt`; about 28 MiB of memory each), outbound
     only and IPv4 only; nothing reaches a port it binds or its abstract
     Unix sockets. A build has no network and reaches only the Hub's build
-    proxy. This was run in the namespaced systemd of a virtual machine;
-    the run on a normally booted host is the CI host job's, which must
-    install `passt`. This mechanism is more than the specification names
-    (systemd properties only) and awaits its author's confirmation; see
+    proxy. The CI host job runs this on a normally booted Ubuntu 24.04.
+    The mechanism is more than the specification names (systemd
+    properties only) and awaits its author's confirmation; see
     `docs/research/experiments-systemd.md` there.
 *   The unit files of `openseat-helper` and of the Hub, with their
-    hardening directives, were started by the installation test
-    (`tests/e2e/install.sh`) in the namespaced systemd of a virtual machine,
-    with the package unpacked there. On a normally booted host with
-    `apt-get` it is the CI run's; see `docs/install.md`, "The tested path".
+    hardening directives, are started by the installation test
+    (`tests/e2e/install.sh`), which CI runs on a normally booted Ubuntu
+    24.04 after installing the package with apt; see `docs/install.md`,
+    "The tested path".
 *   Known limits of the sandbox: the Hub's user could swap a directory
     for a link between the helper's check and the mount; there is no size
     limit on data directories or logs; the helper sees accounts in
@@ -123,9 +122,9 @@ Isolation and the host:
     writes the accounts of unit users to `/run/userdb`; `pasta` gives
     each instance with network access its own network namespace.
 *   The package that `scripts/build-release.sh` builds from `packaging/`
-    was unpacked into a scratch directory only. Its post-installation
-    script has not been run and no unit in it has been started. It cannot
-    be signed yet: there is no release key.
+    is installed, used and removed by that test. It cannot be signed yet:
+    there is no release key. An upgrade from one package version to the
+    next has not been tried: there is only one version.
     See [packaging/README.md](./packaging/README.md).
 *   The client is built and packaged for Linux on x86_64 only. For the
     other platforms the specification names, see
