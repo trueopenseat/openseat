@@ -49,7 +49,12 @@ start and in `admin status`. Where all six hold, it says no such thing.
     CI's. The rehearsal found: the socket's directory must come from
     tmpfiles (`root:openseat`; the socket unit makes it `root:root`), and
     `prerm` must stop the `openseat-n-*` and `openseat-p-*` units and
-    remove the accounts in `/run/userdb`.
+    remove the accounts in `/run/userdb`. Later, also there and with
+    `prerm` alone run by hand: `prerm remove` clears `/run/openseat/i`, `b`
+    and `p` (the directory an end-to-end test's instance had left, and
+    made-up ones with a private directory of another user, a socket and
+    links), touches nothing a link points to, and `prerm upgrade` clears
+    nothing.
 *   Hosts with AppArmor profiles for instances. (Ubuntu 24.04 ships a
     profile for `passt` but none that applies to `/usr/bin/pasta`; that
     was read from the package, not tested with AppArmor active.)
@@ -125,6 +130,8 @@ Kept as tests (`scripts/host-tests.sh`; 11 host tests in 4 test programs):
 | FastAPI with numpy and pandas, Shiny for Python (E7) | Serve under the system-call filter. |
 | Hostile requests over the real socket (E12) | All refused and logged. |
 | The probe (`probe` operation) | 39 attempts in probe units. In the namespaced systemd 34 are refused; the 5 that are not are the limits. |
+| A unit whose start is still queued | systemd calls it `inactive`, as it calls a unit that has ended, and reports a job for it. Seen in 20 of 20 rounds when the question follows the start at once. The helper reads the job and counts the unit as starting. This was the cause of probes that misjudged on a busy machine: 1 of 22 probes with all cores busy, in the namespaced systemd. |
+| Stopping an instance | Nothing is left in `/run/openseat/i`, also when the instance left a private directory of its own user beside its socket. |
 | The Hub end to end | The FastAPI fixture is deployed through the Hub and served from a unit with a network namespace of its own; the Hub is killed and finds the instance again. With every protection present the default `isolation.require` deploys. |
 
 To repeat, as root, with cargo, uv, a Python 3 under `/usr` and `passt`

@@ -142,6 +142,10 @@ impl SystemdBackend {
 /// *   every check refused: present;
 /// *   some refused and some not: partial, which does not meet a
 ///     requirement. The limit names each attempt that was not refused.
+///
+/// An attempt that was not made is never counted as refused: it leaves
+/// the protection unestablished like one that succeeded, and is named as
+/// what it is. `undecided` tells the two apart.
 fn established(protection: Protection, scope: ProbeScope, checks: &[ProbeCheck]) -> Established {
     let mine: Vec<&ProbeCheck> = checks
         .iter()
@@ -156,6 +160,7 @@ fn established(protection: Protection, scope: ProbeScope, checks: &[ProbeCheck])
         .map(|c| {
             let how = match c.outcome {
                 ProbeOutcome::Allowed => "succeeded",
+                ProbeOutcome::NotAttempted => "was not attempted",
                 _ => "could not be judged",
             };
             format!("`{}` {how}: {}", c.name, c.detail)
@@ -188,6 +193,31 @@ pub fn protections_from(checks: &[ProbeCheck]) -> Vec<ProtectionReport> {
             protection,
             instances: established(protection, ProbeScope::Instances, checks),
             builds: established(protection, ProbeScope::Builds, checks),
+        })
+        .collect()
+}
+
+/// The protections a probe left undecided: not established, and only
+/// because attempts were not made. No forbidden action of theirs
+/// succeeded and none went unjudged, so nothing speaks against them; a
+/// later probe may establish them. A protection one of whose attempts
+/// succeeded is not undecided: it is missing.
+pub fn undecided(checks: &[ProbeCheck]) -> Vec<Protection> {
+    Protection::ALL
+        .into_iter()
+        .filter(|protection| {
+            let mine: Vec<&ProbeCheck> = checks
+                .iter()
+                .filter(|c| c.protection.as_str() == protection.as_str())
+                .collect();
+            // A sandbox no attempt tests at all is not a matter of time.
+            let both_tested = [ProbeScope::Instances, ProbeScope::Builds]
+                .into_iter()
+                .all(|scope| mine.iter().any(|c| c.scope == scope));
+            let mut open = mine.iter().filter(|c| c.outcome != ProbeOutcome::Refused);
+            both_tested
+                && open.clone().next().is_some()
+                && open.all(|c| c.outcome == ProbeOutcome::NotAttempted)
         })
         .collect()
 }
@@ -290,7 +320,11 @@ impl Backend for SystemdBackend {
             .map_err(|e| io_error("cannot read the runtime directory", &e))?;
         for id in dirs {
             if !listed.iter().any(|l| l.instance.instance_id == id) {
-                let _ = runtime_dir::remove(&self.layout, &id);
+                // As a stop, so that the helper is asked first: the
+                // instance may have left files of its own user there,
+                // which the Hub cannot remove, and the helper removes
+                // them also when the unit is gone.
+                let _ = self.stop(&InstanceRef::new(id), Duration::ZERO).await;
             }
         }
         listed.sort_by(|a, b| a.instance.instance_id.cmp(&b.instance.instance_id));
@@ -757,6 +791,87 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_attempt_that_was_not_made_is_never_counted_as_refused_and_leaves_the_protection_undecided()
+     {
+        use ProbeOutcome::{Allowed, NotAttempted, Refused, Unknown};
+        use ProbeScope::{Builds, Instances};
+        use openseat_types::config::Protection as P;
+        let checks = vec![
+            // Every attempt for instances was not made; builds are fine.
+            check("memory", P::ResourceLimits, Instances, NotAttempted),
+            check("pids", P::ResourceLimits, Instances, NotAttempted),
+            check("build-memory", P::ResourceLimits, Builds, Refused),
+            // One made and refused, one not made.
+            check("peer-socket", P::PeerIsolation, Instances, Refused),
+            check("peer-tmp", P::PeerIsolation, Instances, NotAttempted),
+            check("build-peer-socket", P::PeerIsolation, Builds, Refused),
+            // One not made, but another succeeded: that decides.
+            check(
+                "connect-loopback",
+                P::NetworkPolicy,
+                Instances,
+                NotAttempted,
+            ),
+            check("listen-tcp", P::NetworkPolicy, Instances, Allowed),
+            check("build-listen-tcp", P::NetworkPolicy, Builds, Refused),
+            // One not made, and one that could not be judged.
+            check("no-privilege", P::DistinctIdentity, Instances, Unknown),
+            check(
+                "distinct-users",
+                P::DistinctIdentity,
+                Instances,
+                NotAttempted,
+            ),
+            check("build-distinct-user", P::DistinctIdentity, Builds, Refused),
+            // Not made, and nothing tests the builds' sandbox at all.
+            check(
+                "own-control-group",
+                P::SurvivesHubRestart,
+                Instances,
+                NotAttempted,
+            ),
+            // All made and refused.
+            check("read-hub-file", P::FsIsolation, Instances, Refused),
+            check("build-read-hub-file", P::FsIsolation, Builds, Refused),
+        ];
+        let reports = protections_from(&checks);
+        let report = |p: Protection| reports.iter().find(|r| r.protection == p).unwrap().clone();
+
+        // Not made at all: missing, in so many words. Not present.
+        match report(Protection::ResourceLimits).instances {
+            Established::Missing { reason } => {
+                assert!(reason.contains("`memory` was not attempted"), "{reason}");
+                assert!(!reason.contains("succeeded"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // One of two not made: partial, which meets no requirement.
+        match report(Protection::PeerIsolation).instances {
+            Established::Partial { limit } => {
+                assert!(limit.contains("`peer-tmp` was not attempted"), "{limit}");
+            }
+            other => panic!("{other:?}"),
+        }
+        for protection in Protection::ALL {
+            let r = report(protection);
+            assert_eq!(
+                r.instances.is_present() && r.builds.is_present(),
+                protection == Protection::FsIsolation,
+                "{protection}"
+            );
+        }
+        // Undecided: unestablished only for want of an attempt. A success
+        // or an unjudged attempt decides against, and a sandbox nothing
+        // tests is not waiting for anything.
+        assert_eq!(
+            undecided(&checks),
+            [Protection::ResourceLimits, Protection::PeerIsolation]
+        );
+        assert_eq!(undecided(&[]), []);
+        assert_eq!(undecided(&probe_answer()), []);
+    }
+
     #[tokio::test]
     async fn a_host_that_cannot_be_probed_has_no_protection() {
         let dir = tempfile::Builder::new()
@@ -1017,6 +1132,20 @@ mod tests {
             !f.layout.instance_run_dir(&orphan.instance_id).exists(),
             "a directory without a unit is removed"
         );
+        // Through the helper: what the instance's user left in it is
+        // not the Hub's to remove.
+        let asked_to_stop: Vec<String> = f
+            .helper
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|r| match &r.operation {
+                Operation::Stop { unit, .. } => Some(unit.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked_to_stop, [instance_unit(&orphan.instance_id)]);
     }
 
     #[tokio::test]

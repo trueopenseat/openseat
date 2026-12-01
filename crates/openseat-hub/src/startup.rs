@@ -20,9 +20,9 @@ use openseat_secrets::Keys;
 use openseat_store::repo::SpaceRepo;
 use openseat_store::sqlite::{EventWriter, SqliteStore};
 use openseat_telemetry::{LineAttributes, LogTail, LogTailConfig, Metrics, StartAt};
-use openseat_types::config::{BackendKind, HubConfig};
+use openseat_types::config::{BackendKind, HubConfig, Protection};
 use openseat_types::event::EventSink;
-use openseat_types::helper_protocol::HELPER_SOCKET;
+use openseat_types::helper_protocol::{HELPER_SOCKET, ProbeCheck};
 use openseat_types::id::{InstanceId, SpaceId};
 use openseat_types::paths::{LAYOUT_VERSION, Layout};
 use openseat_types::ports::Signer;
@@ -113,42 +113,151 @@ fn private_file(path: &Path, content: &[u8]) -> Result<(), String> {
 /// backend declares every protection missing. Returns the single attempts,
 /// or why the host could not be probed. A `process` backend has nothing
 /// to establish.
-pub async fn establish(
-    handle: &BackendHandle,
-) -> Option<Result<Vec<openseat_types::helper_protocol::ProbeCheck>, String>> {
+pub async fn establish(handle: &BackendHandle) -> Option<Result<Vec<ProbeCheck>, String>> {
     match handle {
         BackendHandle::Systemd(backend) => Some(backend.establish().await.map_err(|e| e.message)),
         BackendHandle::Process(_) => None,
     }
 }
 
-/// How often the probe is tried again while the helper does not answer.
-const ESTABLISH_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+/// When the probe is tried again after it did not decide what the Hub
+/// needs to know.
+#[derive(Clone, Copy, Debug)]
+struct ProbeDelays {
+    /// While the helper does not answer.
+    unreachable: Duration,
+    /// After a probe that left a required protection undecided because
+    /// attempts were not made; as for adoption. Doubled after each such
+    /// probe, up to `undecided_max`: a cause that stays, such as a
+    /// missing program, must not have probe units started all the time.
+    undecided: Duration,
+    undecided_max: Duration,
+}
+
+const PROBE_DELAYS: ProbeDelays = ProbeDelays {
+    unreachable: Duration::from_secs(30),
+    undecided: ADOPT_RETRY,
+    undecided_max: Duration::from_secs(5 * 60),
+};
+
+/// Why a probe must be tried again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProbeAgain {
+    /// The helper could not be asked.
+    Unreachable(String),
+    /// These required protections are not established, and only because
+    /// attempts were not made. Nothing speaks against them.
+    Undecided(Vec<String>),
+}
+
+/// Whether a probe's result calls for another probe. It does not when
+/// every required protection is decided: established, or seen missing
+/// because a forbidden action succeeded or could not be judged. Another
+/// probe would only say the same.
+fn probe_again(
+    result: &Result<Vec<ProbeCheck>, String>,
+    required: &[Protection],
+) -> Option<ProbeAgain> {
+    match result {
+        Err(why) => Some(ProbeAgain::Unreachable(why.clone())),
+        Ok(checks) => {
+            let undecided: Vec<String> = openseat_exec::systemd::undecided(checks)
+                .into_iter()
+                .map(|p| p.as_str().to_owned())
+                .filter(|name| required.iter().any(|r| r.as_str() == name))
+                .collect();
+            (!undecided.is_empty()).then_some(ProbeAgain::Undecided(undecided))
+        }
+    }
+}
+
+/// Probes again, on a timer, until a probe has decided every required
+/// protection. `again` is why the probe before did not.
+async fn probe_until_decided<F, Fut>(
+    mut probe: F,
+    required: Vec<Protection>,
+    delays: ProbeDelays,
+    mut again: ProbeAgain,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Vec<ProbeCheck>, String>>,
+{
+    let mut undecided_wait = delays.undecided;
+    loop {
+        let wait = match &again {
+            ProbeAgain::Unreachable(_) => delays.unreachable,
+            ProbeAgain::Undecided(_) => {
+                let wait = undecided_wait;
+                undecided_wait = (undecided_wait * 2).min(delays.undecided_max);
+                wait
+            }
+        };
+        tokio::time::sleep(wait).await;
+        match probe_again(&probe().await, &required) {
+            None => {
+                tracing::info!(
+                    "the host was probed again and every required protection is decided; \
+                     `openseat-hub check` shows each"
+                );
+                return;
+            }
+            Some(next) => {
+                match &next {
+                    ProbeAgain::Unreachable(why) => {
+                        tracing::warn!("the host could still not be probed: {why}");
+                    }
+                    ProbeAgain::Undecided(names) => tracing::warn!(
+                        "the probe again did not get to every attempt; still undecided: {}",
+                        names.join(", ")
+                    ),
+                }
+                again = next;
+            }
+        }
+    }
+}
 
 /// Probes the host as the Hub starts. A helper that is not running yet
 /// does not keep the Hub from serving its API: deployments are refused
-/// meanwhile, and the probe is tried again until it has run once.
-async fn establish_at_start(handle: &BackendHandle) {
-    let Some(Err(why)) = establish(handle).await else {
+/// meanwhile, and the probe is tried again until it has run.
+///
+/// The same holds for a probe that did not get to every attempt, as
+/// happens on a busy machine. An attempt that was not made is not a
+/// protection, so deployments that require it are refused; but it is no
+/// sign of a missing protection either, so the Hub does not stay that way
+/// until it is restarted: the probe is tried again.
+async fn establish_at_start(handle: &BackendHandle, required: Vec<Protection>) {
+    let BackendHandle::Systemd(backend) = handle else {
         return;
     };
-    tracing::error!(
-        "the host's protections could not be established: {why}. Every deployment is refused \
-         until they are; trying again every {} seconds.",
-        ESTABLISH_RETRY.as_secs()
-    );
-    if let BackendHandle::Systemd(backend) = handle {
-        let backend = Arc::clone(backend);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(ESTABLISH_RETRY).await;
-                if backend.establish().await.is_ok() {
-                    tracing::info!("the host's protections have been established");
-                    return;
-                }
-            }
-        });
+    let result = backend.establish().await.map_err(|e| e.message);
+    let Some(again) = probe_again(&result, &required) else {
+        return;
+    };
+    match &again {
+        ProbeAgain::Unreachable(why) => tracing::error!(
+            "the host's protections could not be established: {why}. Every deployment is \
+             refused until they are; trying again every {} seconds.",
+            PROBE_DELAYS.unreachable.as_secs()
+        ),
+        ProbeAgain::Undecided(names) => tracing::error!(
+            "the probe did not get to every attempt, so these required protections are \
+             undecided: {}. Nothing was seen to be allowed. Deployments are refused until a \
+             probe has decided them; trying again in {} seconds, then less often.",
+            names.join(", "),
+            PROBE_DELAYS.undecided.as_secs()
+        ),
     }
+    let backend = Arc::clone(backend);
+    tokio::spawn(probe_until_decided(
+        move || {
+            let backend = Arc::clone(&backend);
+            async move { backend.establish().await.map_err(|e| e.message) }
+        },
+        required,
+        PROBE_DELAYS,
+        again,
+    ));
 }
 
 /// The backend the configuration names.
@@ -184,7 +293,8 @@ pub async fn build(config: HubConfig, metrics: Option<Metrics>) -> Result<Arc<Ap
             .map_err(|e| format!("the content types cannot be loaded: {}", e.message))?,
     );
     let backend_handle = backend(&config, &layout);
-    establish_at_start(&backend_handle).await;
+    let required = config.required_protections(config.default_backend());
+    establish_at_start(&backend_handle, required).await;
     let backend: Arc<dyn DynBackend> = backend_handle.dynamic();
     let events = EventWriter::start(store.clone());
     let sink: Arc<dyn EventSink> = Arc::new(events.clone());
@@ -517,6 +627,135 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openseat_types::helper_protocol::{ProbeOutcome, ProbeScope};
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    /// A probe's answer about one protection: one check for instances
+    /// with `outcome`, and one for builds that was refused.
+    fn answer(protection: Protection, outcome: ProbeOutcome) -> Vec<ProbeCheck> {
+        let check = |name: &str, scope, outcome| ProbeCheck {
+            name: name.to_owned(),
+            protection,
+            scope,
+            outcome,
+            detail: String::new(),
+        };
+        vec![
+            check("for-instances", ProbeScope::Instances, outcome),
+            check("for-builds", ProbeScope::Builds, ProbeOutcome::Refused),
+        ]
+    }
+
+    #[test]
+    fn only_a_probe_that_left_a_required_protection_undecided_is_tried_again() {
+        let limits = Protection::ResourceLimits;
+        let required = [limits, Protection::FsIsolation];
+        // Not made: nothing is known, so the probe is tried again.
+        assert_eq!(
+            probe_again(&Ok(answer(limits, ProbeOutcome::NotAttempted)), &required),
+            Some(ProbeAgain::Undecided(vec!["resource_limits".to_owned()]))
+        );
+        // Made and allowed, or made and not judged: the protection is
+        // missing, and another probe would say the same. The Hub refuses
+        // deployments and waits for the operator.
+        for decided in [ProbeOutcome::Allowed, ProbeOutcome::Unknown] {
+            assert_eq!(probe_again(&Ok(answer(limits, decided)), &required), None);
+        }
+        // Made and refused: established.
+        assert_eq!(
+            probe_again(&Ok(answer(limits, ProbeOutcome::Refused)), &required),
+            None
+        );
+        // Not made, but the operator does not require it.
+        assert_eq!(
+            probe_again(
+                &Ok(answer(
+                    Protection::NetworkPolicy,
+                    ProbeOutcome::NotAttempted
+                )),
+                &required
+            ),
+            None
+        );
+        // A helper that cannot be asked.
+        assert_eq!(
+            probe_again(&Err("no helper".to_owned()), &required),
+            Some(ProbeAgain::Unreachable("no helper".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_probe_is_tried_again_on_a_timer_until_nothing_required_is_undecided() {
+        let limits = Protection::ResourceLimits;
+        let not_made = || Ok(answer(limits, ProbeOutcome::NotAttempted));
+        // What the probes after the first answer, in order.
+        let answers = Mutex::new(vec![
+            not_made(),
+            not_made(),
+            not_made(),
+            Err("the helper went away".to_owned()),
+            Ok(answer(limits, ProbeOutcome::Refused)),
+        ]);
+        let times = Mutex::new(Vec::new());
+        let delays = ProbeDelays {
+            unreachable: Duration::from_millis(15),
+            undecided: Duration::from_millis(40),
+            undecided_max: Duration::from_millis(160),
+        };
+        let begun = Instant::now();
+        probe_until_decided(
+            || {
+                times.lock().unwrap().push(begun.elapsed());
+                let next = answers.lock().unwrap().remove(0);
+                async move { next }
+            },
+            vec![limits],
+            delays,
+            ProbeAgain::Undecided(vec!["resource_limits".to_owned()]),
+        )
+        .await;
+        // It stopped at the probe that decided, and asked no more.
+        assert!(answers.lock().unwrap().is_empty());
+        let times = times.into_inner().unwrap();
+        assert_eq!(times.len(), 5);
+        // Never at once, and less often each time, up to the longest wait:
+        // 40, 80, 160 and 160 milliseconds, then 15 for the helper.
+        let ms = |d: Duration| d.as_millis();
+        assert!(ms(times[0]) >= 40, "{times:?}");
+        assert!(ms(times[1] - times[0]) >= 80, "{times:?}");
+        assert!(ms(times[2] - times[1]) >= 160, "{times:?}");
+        assert!(ms(times[3] - times[2]) >= 160, "{times:?}");
+        assert!(
+            ms(times[3] - times[2]) < 320,
+            "the wait has a longest: {times:?}"
+        );
+        assert!(ms(times[4] - times[3]) >= 15, "{times:?}");
+    }
+
+    #[tokio::test]
+    async fn a_protection_seen_missing_is_not_probed_again() {
+        // The decision whether to start the timer at all: a probe whose
+        // forbidden action succeeded settles it, at the first answer.
+        let limits = Protection::ResourceLimits;
+        let calls = Mutex::new(0);
+        let delays = ProbeDelays {
+            unreachable: Duration::from_millis(1),
+            undecided: Duration::from_millis(1),
+            undecided_max: Duration::from_millis(1),
+        };
+        probe_until_decided(
+            || {
+                *calls.lock().unwrap() += 1;
+                async move { Ok(answer(limits, ProbeOutcome::Allowed)) }
+            },
+            vec![limits],
+            delays,
+            ProbeAgain::Undecided(vec!["resource_limits".to_owned()]),
+        )
+        .await;
+        assert_eq!(*calls.lock().unwrap(), 1);
+    }
 
     #[test]
     fn a_new_data_directory_gets_the_layout_version_and_keeps_it() {

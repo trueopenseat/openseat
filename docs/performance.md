@@ -160,3 +160,21 @@ is recorded as it is; nothing was changed to improve it.
 *   Streamlit and the R types.
 *   A long run. The specification asks for 24 hours under light load
     before a release, to show that memory does not grow.
+
+## Installation (target T-1)
+
+`tests/e2e/install.sh`, run by the `package` job of CI on a fresh hosted
+Ubuntu 24.04 machine, 2026-12-01:
+
+| Step | Time |
+| --- | --- |
+| Install the package with apt, with its dependencies | 42 s |
+| Write `/etc/openseat/hub.toml` | under 1 s |
+| Check the host, create the administrator, start the services | 22 s |
+| A publisher signs in, deploys a FastAPI application and opens it | 2 s |
+| Restart the Hub, back up, delete, remove the package | 10 s |
+| In all | 76 s |
+
+The target is an installation in under 30 minutes by a person following
+the guide. The script takes the guide's steps without a person's reading
+and typing time, and the package was already built.

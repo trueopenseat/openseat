@@ -460,6 +460,16 @@ What `check` most often names on the `systemd` backend:
     cgroup v1. The limits cannot be enforced there. Use a normally booted
     host, or take `resource_limits` out of `isolation.require` on a machine
     where every publisher is trusted.
+*   Attempts that were "NOT ATTEMPTED", with "the probe unit ended, or ran
+    out of time, before it made this attempt": the machine was too busy
+    for the probe, which the helper had already started again twice.
+    Nothing is known about such an attempt: it is never counted as
+    refused, and it is no sign of a missing protection. Run `check` again.
+    A running Hub does the same by itself: when its probe at start leaves
+    a required protection undecided for this reason alone, it refuses
+    deployments, says so in its log, and probes again after 10 seconds,
+    then at growing intervals up to 5 minutes, until a probe decides. It
+    needs no restart.
 *   A check that "could not be judged" because the helper could not open a
     TCP listener on the loopback address: the helper's unit must allow
     `AF_INET` and `IPAddressAllow=localhost`, as the packaged

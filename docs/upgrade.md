@@ -37,8 +37,12 @@ The directory must be empty or absent. The command works while the Hub runs.
 It writes:
 
 *   `hub.db`, a consistent copy of the database;
-*   `keys/`, the key files, readable by their owner only;
+*   `keys/`, the key files;
 *   `layout_version`.
+
+Every file has mode 0600, like the live database and keys, and a directory
+the command makes has mode 0700. A directory that existed before keeps its
+mode.
 
 It prints what it wrote and what it left out.
 

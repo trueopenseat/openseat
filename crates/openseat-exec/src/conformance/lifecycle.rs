@@ -181,8 +181,21 @@ pub async fn writes_output_to_its_log<B: Backend>(backend: &B, harness: &Harness
 /// An instance that honours the stop request is gone well within the grace
 /// period, and afterwards the backend no longer holds it.
 pub async fn stops_within_the_grace_period<B: Backend>(backend: &B, harness: &Harness) {
-    let instance = backend.start(harness.spec(&[])).await.expect("start");
+    // The instance leaves files of its own beside its socket, in a
+    // directory nobody else may enter. Stopping removes them too.
+    let instance = backend
+        .start(harness.spec(&["--litter"]))
+        .await
+        .expect("start");
     wait_ready(backend, &instance, READY).await;
+    let litter = harness
+        .layout()
+        .instance_run_dir(&instance.instance_id)
+        .join("litter");
+    assert!(
+        litter.is_dir(),
+        "the instance wrote into its runtime directory"
+    );
     let started = Instant::now();
     backend
         .stop(&instance, Duration::from_secs(20))
@@ -193,7 +206,7 @@ pub async fn stops_within_the_grace_period<B: Backend>(backend: &B, harness: &Ha
         "stop waited {:?} for an instance that ends on request",
         started.elapsed()
     );
-    assert_gone(backend, &instance).await;
+    assert_gone(backend, harness, &instance).await;
     // Stopping again succeeds.
     backend
         .stop(&instance, Duration::ZERO)
@@ -205,7 +218,7 @@ pub async fn stops_within_the_grace_period<B: Backend>(backend: &B, harness: &Ha
 /// grace period has passed, and not before.
 pub async fn kills_after_the_grace_period<B: Backend>(backend: &B, harness: &Harness) {
     let instance = backend
-        .start(harness.spec(&["--ignore-term"]))
+        .start(harness.spec(&["--ignore-term", "--litter"]))
         .await
         .expect("start");
     wait_ready(backend, &instance, READY).await;
@@ -218,7 +231,7 @@ pub async fn kills_after_the_grace_period<B: Backend>(backend: &B, harness: &Har
         "it was ended after {took:?}, before the grace period"
     );
     assert!(took < grace + Duration::from_secs(10), "it took {took:?}");
-    assert_gone(backend, &instance).await;
+    assert_gone(backend, harness, &instance).await;
     let lines = backend
         .logs(&instance, 0, false)
         .await
@@ -231,11 +244,19 @@ pub async fn kills_after_the_grace_period<B: Backend>(backend: &B, harness: &Har
     );
 }
 
-async fn assert_gone<B: Backend>(backend: &B, instance: &InstanceRef) {
+async fn assert_gone<B: Backend>(backend: &B, harness: &Harness, instance: &InstanceRef) {
     let listed = backend.list().await.expect("list");
     assert!(
         listed.iter().all(|l| l.instance != *instance),
         "a stopped instance is still listed"
+    );
+    // Nothing is left behind: not the runtime directory, and so nothing
+    // the instance wrote into it.
+    let run_dir = harness.layout().instance_run_dir(&instance.instance_id);
+    assert!(
+        !run_dir.exists(),
+        "stopping left the runtime directory {} behind",
+        run_dir.display()
     );
     assert!(backend.connect(instance).await.is_err());
     assert!(!backend.probe(instance, &ready_check()).await.passed());
@@ -277,7 +298,7 @@ pub async fn reports_an_exit_at_start<B: Backend>(backend: &B, harness: &Harness
         .stop(&instance, Duration::from_secs(1))
         .await
         .expect("stop");
-    assert_gone(backend, &instance).await;
+    assert_gone(backend, harness, &instance).await;
 }
 
 /// A command that does not exist either fails `start` with
@@ -297,7 +318,7 @@ pub async fn refuses_a_command_that_cannot_run<B: Backend>(backend: &B, harness:
                 .expect("stop");
         }
     }
-    assert_gone(backend, &instance).await;
+    assert_gone(backend, harness, &instance).await;
 
     let mut empty = harness.spec(&[]);
     empty.command.clear();
@@ -403,5 +424,5 @@ pub async fn adopts_after_restart<B: Backend>(make: impl Fn() -> B, harness: &Ha
         .stop(&instance, Duration::from_secs(5))
         .await
         .expect("stop");
-    assert_gone(&second, &instance).await;
+    assert_gone(&second, harness, &instance).await;
 }

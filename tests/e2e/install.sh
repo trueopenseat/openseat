@@ -388,6 +388,8 @@ cp "$fixture"/* "$work/$kept_space/"
 wait_for 60 "the second application answers" ask "$kept_space"
 kept_unit=openseat-i-$(instance_of "$answer").service
 systemctl is-active --quiet "$kept_unit" || fail "$kept_unit is not active"
+kept_run_dir=/run/openseat/i/$(instance_of "$answer")
+sudo test -d "$kept_run_dir" || fail "the instance has no runtime directory $kept_run_dir"
 
 say "deleting a space stops its instance"
 openseat delete --yes
@@ -411,6 +413,9 @@ left=$(pgrep --list-full --full '^/usr/bin/pasta .*openseat' || true)
 [ -z "$left" ] || fail "pasta processes of instances are left: $left"
 left=$(find /run/userdb -name 'openseat-u*')
 [ -z "$left" ] || fail "accounts of instance users are left: $left"
+# The instance that was left running had a runtime directory.
+left=$(sudo find /run/openseat/i /run/openseat/b /run/openseat/p -mindepth 1 2>/dev/null || true)
+[ -z "$left" ] || fail "runtime directories of instances, builds or probes are left: $left"
 [ ! -e /usr/bin/openseat-hub ] || fail "/usr/bin/openseat-hub is still there"
 [ ! -e /usr/lib/systemd/system/openseat-hub.service ] || fail "the Hub's unit file is still there"
 # Removal keeps what cannot be made again.

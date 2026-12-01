@@ -141,9 +141,14 @@ pub enum ProbeOutcome {
     Refused,
     /// The action succeeded: the protection does not hold.
     Allowed,
-    /// The attempt could not be made or its result could not be read.
-    /// Never counts as a protection.
+    /// The attempt was made, or something stood in for it, and its result
+    /// could not be judged. Never counts as a protection.
     Unknown,
+    /// The attempt was not made: the probe unit did not get to it, or
+    /// what it needs is missing on the host. It is evidence of nothing:
+    /// it never counts as a protection, and it does not show that one is
+    /// absent. A later probe may still decide.
+    NotAttempted,
 }
 
 /// One forbidden action a probe unit attempted.
@@ -664,6 +669,14 @@ mod tests {
         assert_eq!(serde_json::from_str::<Reply>(&text).unwrap(), reply);
         // An outcome the Hub does not know is not read as a protection.
         assert!(serde_json::from_str::<Reply>(&text.replace("refused", "fine")).is_err());
+        // An attempt that was not made has a word of its own, so that it
+        // is taken neither for a refusal nor for a success.
+        let Reply::Probes { checks } =
+            serde_json::from_str::<Reply>(&text.replace("refused", "not_attempted")).unwrap()
+        else {
+            panic!("a probe's answer");
+        };
+        assert_eq!(checks[0].outcome, ProbeOutcome::NotAttempted);
     }
 
     #[test]

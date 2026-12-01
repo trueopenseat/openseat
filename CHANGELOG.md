@@ -76,6 +76,24 @@ See the status and the known limitations in the [README](./README.md).
   before. One advisory is accepted with its reason in `deny.toml`.
 - The performance targets, measured once: `docs/performance.md`.
 
+### Fixed
+
+- A probe on a busy machine could report attempts as not made and so leave
+  a protection unestablished until the Hub was restarted. The cause: the
+  helper asked systemd about a probe unit whose start was still queued, was
+  told `inactive`, and took the unit for ended. Such a unit now counts as
+  starting. Beyond that, an attempt that was not made has an outcome of its
+  own, `not_attempted`, and is never counted as refused: the helper starts
+  the probe unit again, twice at most; the Hub probes again on a timer while
+  a required protection is undecided for that reason alone; and
+  `openseat-hub check` lists such attempts apart and exits 1.
+- `openseat-hub backup` wrote `hub.db` and `layout_version` with mode 0644.
+  Every file of a backup now has mode 0600.
+- Removing the package left the runtime directories of the instances it
+  stopped in `/run/openseat/i`. `prerm` clears them. A runtime directory
+  whose unit is gone is now cleared through the helper, which can remove
+  what the instance's own user left there.
+
 ### Not in this state
 
 - No isolation that has been verified on a host. The host experiments of the

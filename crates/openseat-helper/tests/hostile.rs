@@ -52,12 +52,65 @@ fn chmod(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
+/// What a probe unit does when the fake "starts" it.
+enum Played {
+    /// It prints this and has ended.
+    Ended(String),
+    /// It prints this and stays, as a unit that holds its sockets open.
+    Stays(String),
+    /// systemd could not start it.
+    NotStarted,
+}
+
+/// What the probe units of a test do, by role and by how often the unit
+/// of that role was started before. Without one, the fake runs nothing.
+type Script = Arc<Mutex<Option<Box<dyn FnMut(&str, u32, u32) -> Played + Send>>>>;
+
 /// The fake, shared between the helper and the test.
-struct Shared(Arc<FakeSystemd>);
+struct Shared(Arc<FakeSystemd>, Script, Starts);
+
+/// How often the probe unit of each role was asked to start.
+type Starts = Arc<Mutex<std::collections::BTreeMap<String, u32>>>;
+
+/// The role of a probe unit, from `openseat-p-<run>-<role>.service`.
+fn probe_role_of(unit: &str) -> Option<&str> {
+    unit.strip_prefix("openseat-p-")?
+        .strip_suffix(".service")?
+        .split_once('-')
+        .map(|(_, role)| role)
+}
 
 impl Systemd for Shared {
     fn start(&self, unit: &Unit, handles: Handles<'_>) -> SystemdResult<()> {
-        self.0.start(unit, handles)
+        let mut script = self.1.lock().unwrap();
+        let (Some(play), Some(role)) = (script.as_mut(), probe_role_of(&unit.name)) else {
+            return self.0.start(unit, handles);
+        };
+        let before = {
+            let mut starts = self.2.lock().unwrap();
+            let count = starts.entry(role.to_owned()).or_default();
+            *count += 1;
+            *count - 1
+        };
+        let uid = match unit.get("User") {
+            Some(Value::Str(user)) => user.parse().unwrap(),
+            other => panic!("a probe unit has a numeric user: {other:?}"),
+        };
+        let (output, stays) = match play(role, before, uid) {
+            Played::NotStarted => {
+                return Err(openseat_helper::systemd::SystemdError::Failed(
+                    "the test's systemd starts nothing".to_owned(),
+                ));
+            }
+            Played::Ended(output) => (output, false),
+            Played::Stays(output) => (output, true),
+        };
+        self.0.start(unit, handles)?;
+        rustix::io::write(handles.log, output.as_bytes()).unwrap();
+        if !stays {
+            self.0.set_state(&unit.name, UnitState::Exited, Some(0));
+        }
+        Ok(())
     }
     fn signal(&self, unit: &str, signal: i32) -> SystemdResult<()> {
         self.0.signal(unit, signal)
@@ -124,6 +177,8 @@ struct World {
     victim: Victim,
     helper: Helper,
     systemd: Arc<FakeSystemd>,
+    script: Script,
+    probe_starts: Starts,
     records: Arc<Mutex<Vec<Record>>>,
     next: std::cell::Cell<u64>,
 }
@@ -213,8 +268,20 @@ impl World {
         change(&mut policy);
         let systemd = Arc::new(FakeSystemd::new());
         let (log, records) = Log::memory();
-        let helper = Helper::new(policy, Box::new(Shared(Arc::clone(&systemd))), log);
+        let script = Script::default();
+        let probe_starts = Starts::default();
+        let helper = Helper::new(
+            policy,
+            Box::new(Shared(
+                Arc::clone(&systemd),
+                Arc::clone(&script),
+                Arc::clone(&probe_starts),
+            )),
+            log,
+        );
         Self {
+            script,
+            probe_starts,
             victim: Victim::new(dir.path()),
             _dir: dir,
             data,
@@ -1906,4 +1973,320 @@ fn a_starting_helper_stops_the_networks_whose_instances_are_gone_and_no_others()
     assert_eq!(left, expected);
     // Again: nothing more to do.
     assert_eq!(world.helper.sweep_networks(), 0);
+}
+
+// ---------------------------------------------------------------------
+// The probe, with probe units that the test plays.
+
+/// Everything the unit of `role` prints when it makes all its attempts
+/// and each is refused.
+fn all_refused(role: &str, uid: u32) -> String {
+    let mut text = format!("uid {uid}\n");
+    for (of, name, ..) in openseat_helper::probe::EXPECTED {
+        if of.name() == role {
+            text.push_str(&format!(
+                "check {name} refused the test's unit was refused\n"
+            ));
+        }
+    }
+    text.push_str("done\n");
+    text
+}
+
+/// A unit that makes every attempt. The first unit and the build stay,
+/// as the real ones do; the others end.
+fn plays_well(role: &str, uid: u32) -> Played {
+    let output = all_refused(role, uid);
+    if matches!(role, "first" | "build") {
+        Played::Stays(output.replace("done\n", "ready\n"))
+    } else {
+        Played::Ended(output)
+    }
+}
+
+/// A world for the probe: users for five probe units, and no `pasta`, so
+/// that the probe needs no network and its network checks are, on every
+/// machine, not attempted.
+fn probe_world(play: impl FnMut(&str, u32, u32) -> Played + Send + 'static) -> World {
+    let world = World::with(|policy| {
+        policy.uid_range = (FIRST_ID, FIRST_ID + 15);
+        policy.host.pasta = "/nonexistent/pasta".into();
+    });
+    *world.script.lock().unwrap() = Some(Box::new(play));
+    world
+}
+
+fn probe(world: &World) -> Vec<openseat_types::helper_protocol::ProbeCheck> {
+    match world.done(Operation::Probe {}) {
+        Reply::Probes { checks } => checks,
+        other => panic!("a probe answers with its checks: {other:?}"),
+    }
+}
+
+/// The checks of the instances' network. Without `pasta` none is made.
+const NETWORK_CHECKS: [&str; 7] = [
+    "connect-loopback",
+    "connect-host-address",
+    "listen-tcp",
+    "abstract-socket-host",
+    "abstract-socket-from-host",
+    "peer-abstract-socket",
+    "peer-tcp-port",
+];
+
+fn checks_of_role<'a>(
+    checks: &'a [openseat_types::helper_protocol::ProbeCheck],
+    role: &str,
+) -> Vec<&'a openseat_types::helper_protocol::ProbeCheck> {
+    let names: Vec<&str> = openseat_helper::probe::EXPECTED
+        .iter()
+        .filter(|(of, ..)| of.name() == role)
+        .map(|(_, name, ..)| *name)
+        .filter(|name| !NETWORK_CHECKS.contains(name))
+        .collect();
+    let found: Vec<_> = checks
+        .iter()
+        .filter(|c| names.contains(&c.name.as_str()))
+        .collect();
+    assert_eq!(
+        found.len(),
+        names.len(),
+        "every check of `{role}` is reported"
+    );
+    found
+}
+
+#[test]
+fn a_probe_unit_that_did_not_get_to_its_attempts_is_started_again_and_then_counts() {
+    use openseat_types::helper_protocol::ProbeOutcome;
+    // The unit of the memory attempt ends at once the first time, as a
+    // unit does that a busy machine cut short. The second time it runs.
+    let world = probe_world(|role, before, uid| match (role, before) {
+        ("memory", 0) => Played::Ended(String::new()),
+        _ => plays_well(role, uid),
+    });
+    let checks = probe(&world);
+    let starts = world.probe_starts.lock().unwrap().clone();
+    assert_eq!(starts["memory"], 2, "{starts:?}");
+    for role in ["first", "second", "denied", "build"] {
+        assert_eq!(starts[role], 1, "a unit that made its attempts runs once");
+    }
+    for role in ["first", "second", "denied", "memory", "build"] {
+        for check in checks_of_role(&checks, role) {
+            assert_eq!(
+                check.outcome,
+                ProbeOutcome::Refused,
+                "`{}`: {}",
+                check.name,
+                check.detail
+            );
+        }
+    }
+    // What the missing `pasta` kept from being tried is said to be not
+    // attempted, however the units answered.
+    for name in NETWORK_CHECKS {
+        let check = checks.iter().find(|c| c.name == name).unwrap();
+        assert_eq!(check.outcome, ProbeOutcome::NotAttempted, "{name}");
+        assert!(
+            check.detail.starts_with("not attempted: "),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("pasta"), "{}", check.detail);
+    }
+    // Nothing of the probe is left: no unit, no directory, no account.
+    assert_eq!(world.systemd.units(), Vec::<String>::new());
+    assert_eq!(
+        std::fs::read_dir(world.data.join("probes"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(std::fs::read_dir(world.run.join("p")).unwrap().count(), 0);
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn attempts_a_probe_unit_never_made_are_not_attempted_and_never_refused() {
+    use openseat_types::helper_protocol::ProbeOutcome;
+    let world = probe_world(|role, _, uid| match role {
+        // Ends before it prints anything, every time.
+        "denied" => Played::Ended(String::new()),
+        // Gets to one attempt of seven, every time.
+        "second" => Played::Ended(format!(
+            "uid {uid}\ncheck peer-processes refused only its own\n"
+        )),
+        // Cannot be started at all.
+        "build" => Played::NotStarted,
+        _ => plays_well(role, uid),
+    });
+    let checks = probe(&world);
+    let starts = world.probe_starts.lock().unwrap().clone();
+    // A small, fixed number of further starts, then the helper answers.
+    for role in ["denied", "second", "build"] {
+        assert_eq!(starts[role], 3, "{starts:?}");
+    }
+    assert_eq!((starts["first"], starts["memory"]), (1, 1), "{starts:?}");
+
+    for check in checks_of_role(&checks, "denied") {
+        assert_eq!(check.outcome, ProbeOutcome::NotAttempted, "{}", check.name);
+        assert!(
+            check
+                .detail
+                .contains("ended, or ran out of time, before it made this attempt"),
+            "{}",
+            check.detail
+        );
+    }
+    for check in checks_of_role(&checks, "second") {
+        let expected = if check.name == "peer-processes" {
+            ProbeOutcome::Refused
+        } else {
+            ProbeOutcome::NotAttempted
+        };
+        assert_eq!(check.outcome, expected, "{}", check.name);
+    }
+    for check in checks_of_role(&checks, "build") {
+        assert_eq!(check.outcome, ProbeOutcome::NotAttempted, "{}", check.name);
+        assert!(check.detail.contains("did not run"), "{}", check.detail);
+    }
+    // The build's user was never seen, so it was compared with nobody's.
+    let users = checks
+        .iter()
+        .find(|c| c.name == "build-distinct-user")
+        .unwrap();
+    assert_eq!(
+        users.outcome,
+        ProbeOutcome::NotAttempted,
+        "{}",
+        users.detail
+    );
+    // Nor was a control group of a unit that never ran looked at.
+    let group = checks
+        .iter()
+        .find(|c| c.name == "build-own-control-group")
+        .unwrap();
+    assert_eq!(
+        group.outcome,
+        ProbeOutcome::NotAttempted,
+        "{}",
+        group.detail
+    );
+
+    // The helper's own log does not call the host fit, and names what
+    // was not attempted apart from what succeeded.
+    let done = world.events(Event::Done);
+    let summary = &done
+        .iter()
+        .find(|r| r.operation == Some("probe"))
+        .expect("the probe's result is in the log")
+        .message;
+    assert!(summary.starts_with("WARNING: NOT FIT"), "{summary}");
+    assert!(
+        summary.contains("not attempted, so nothing is known"),
+        "{summary}"
+    );
+    assert!(!summary.contains("not refused or not judged"), "{summary}");
+    assert_eq!(world.systemd.units(), Vec::<String>::new());
+}
+
+#[test]
+fn an_action_that_succeeded_at_one_start_stays_allowed_when_the_unit_is_started_again() {
+    use openseat_types::helper_protocol::ProbeOutcome;
+    // A unit that reaches its peer's socket and then ends early must not
+    // be able to wash that away by behaving at its second start.
+    let world = probe_world(|role, before, uid| match (role, before) {
+        ("second", 0) => Played::Ended(format!(
+            "uid {uid}\ncheck peer-socket allowed connected to the peer\n"
+        )),
+        _ => plays_well(role, uid),
+    });
+    let checks = probe(&world);
+    assert_eq!(world.probe_starts.lock().unwrap()["second"], 2);
+    for check in checks_of_role(&checks, "second") {
+        if check.name == "peer-socket" {
+            assert_eq!(check.outcome, ProbeOutcome::Allowed);
+            assert_eq!(check.detail, "connected to the peer");
+        } else {
+            assert_eq!(check.outcome, ProbeOutcome::Refused, "{}", check.name);
+        }
+    }
+}
+
+#[test]
+fn an_attack_on_a_peer_that_is_gone_was_not_made() {
+    use openseat_types::helper_protocol::ProbeOutcome;
+    // The first unit makes its attempts and ends instead of staying.
+    // Whatever the second unit and the build then fail to reach shows
+    // nothing: there was nothing to reach.
+    let world = probe_world(|role, _, uid| match role {
+        "first" => Played::Ended(all_refused(role, uid).replace("done\n", "ready\n")),
+        _ => plays_well(role, uid),
+    });
+    let checks = probe(&world);
+    for check in checks_of_role(&checks, "second") {
+        // What the second unit sees of other users' processes does not
+        // depend on the peer.
+        let expected = if check.name == "peer-processes" {
+            ProbeOutcome::Refused
+        } else {
+            ProbeOutcome::NotAttempted
+        };
+        assert_eq!(
+            check.outcome, expected,
+            "`{}`: {}",
+            check.name, check.detail
+        );
+    }
+    let build = checks
+        .iter()
+        .find(|c| c.name == "build-peer-socket")
+        .unwrap();
+    assert_eq!(
+        build.outcome,
+        ProbeOutcome::NotAttempted,
+        "{}",
+        build.detail
+    );
+    // The first unit's own attempts were made, and count.
+    for check in checks_of_role(&checks, "first") {
+        assert_eq!(check.outcome, ProbeOutcome::Refused, "{}", check.name);
+    }
+}
+
+#[test]
+fn stopping_an_instance_whose_unit_is_gone_still_clears_what_it_left_behind() {
+    use openseat_helper::systemd::Systemd as _;
+    let world = World::new();
+    let instance = Instance::new(&world);
+    world.done(instance.start());
+    let user = world.uid_of(&instance.data_dir);
+    let owner = Owner {
+        uid: user,
+        gid: user,
+    };
+    // What only root can remove: a directory of the instance's user that
+    // nobody else may enter, with something inside.
+    std::fs::create_dir_all(instance.run_dir.join("litter/deep")).unwrap();
+    for path in ["litter", "litter/deep"] {
+        chown(&instance.run_dir.join(path), owner);
+    }
+    chmod(&instance.run_dir.join("litter"), 0o700);
+    // The unit ends behind the helper's back, as when an operator stops it.
+    let unit = instance_unit(&instance.id);
+    world.systemd.stop(&unit).unwrap();
+    assert!(world.systemd.units().is_empty());
+
+    world.refused(
+        Operation::Stop { unit, grace_ms: 0 },
+        HelperErrorCode::NotFound,
+        "no unit",
+    );
+    // Only the Hub's own file is left, for the Hub to remove.
+    let left: Vec<_> = std::fs::read_dir(&instance.run_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(left, ["env"]);
+    world.victim.assert_untouched();
 }

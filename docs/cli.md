@@ -333,6 +333,13 @@ listener, each interpreter and uv as found or not, and each of the six
 protections with how it is established. It ends with a result line. The exit
 status is 0 when the Hub would serve deployments, and 1 otherwise.
 
+On the `systemd` backend the helper attempts each forbidden action in probe
+units. Attempts that succeeded or could not be judged are listed under
+"attempts that were not refused". Attempts that were not made, on a machine
+too busy for the probe or without `pasta`, are listed apart under "not
+attempted": nothing is known about them, none is counted as refused, and
+the exit status is 1, because the check is incomplete. Run it again.
+
 ### `openseat-hub init-admin`
 
 Create the first administrator and print its one-time password.
@@ -357,5 +364,5 @@ openseat-hub backup --config /etc/openseat/hub.toml /var/backups/openseat/2026-1
 ```
 
 Write a consistent copy of the database and a copy of the keys into `<DIR>`,
-which must be empty or absent. It works while the Hub runs. See
-[upgrade.md](./upgrade.md).
+which must be empty or absent. It works while the Hub runs. Every file it
+writes has mode 0600. See [upgrade.md](./upgrade.md).

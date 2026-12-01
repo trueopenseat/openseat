@@ -653,10 +653,13 @@ fn the_probe_attempts_every_forbidden_action_and_reports_what_this_host_really_d
     }
     // Every expected attempt was made and judged.
     for (_, name, ..) in probe::EXPECTED {
-        assert_ne!(
+        assert!(
+            matches!(
+                outcome_of(&checks, name).outcome,
+                ProbeOutcome::Refused | ProbeOutcome::Allowed
+            ),
+            "`{name}`: {:?}: {}",
             outcome_of(&checks, name).outcome,
-            ProbeOutcome::Unknown,
-            "`{name}`: {}",
             outcome_of(&checks, name).detail
         );
     }
@@ -755,6 +758,17 @@ fn the_probe_attempts_every_forbidden_action_and_reports_what_this_host_really_d
             "`{name}`: {detail}"
         );
     }
+
+    // How often a probe unit had to be started again: none on a quiet
+    // machine. Printed, so that a run under load shows it.
+    let again = world
+        .records
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.message.contains("it is started again"))
+        .count();
+    eprintln!("  probe units started again: {again}");
 
     // Nothing of the probe is left.
     let left: Vec<_> = std::fs::read_dir(world.data.join("probes"))
@@ -1098,5 +1112,129 @@ fn an_instance_ends_with_its_network_and_a_network_left_behind_is_swept() {
         ]),
         since,
         "the network of a running instance was restarted"
+    );
+}
+
+/// The object path systemd gives a unit: every byte of the name that is
+/// not a letter or a digit is written as `_` and two hexadecimal digits.
+fn unit_object_path(unit: &str) -> String {
+    let mut path = String::from("/org/freedesktop/systemd1/unit/");
+    for byte in unit.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            path.push(char::from(byte));
+        } else {
+            path.push_str(&format!("_{byte:02x}"));
+        }
+    }
+    path
+}
+
+/// The cause of a probe that misjudged under load. `StartTransientUnit`
+/// only queues the start, and systemd runs queued jobs when it has
+/// nothing else to do. A question about the unit that reaches systemd
+/// before that is answered with `inactive`, the word for a unit that has
+/// ended. The helper read that as "the probe unit ended" and reported
+/// the unit's attempts as not made.
+///
+/// Here the question is sent right behind the start, without waiting for
+/// the start's answer, so that systemd finds both at once: what a busy
+/// machine does now and then, made to happen every time.
+#[test]
+fn a_unit_whose_start_is_still_queued_is_reported_as_starting_not_as_ended() {
+    use zbus::zvariant::{OwnedValue, Value};
+    if !should_run() {
+        return;
+    }
+    let connection = zbus::blocking::Connection::system().expect("the system bus");
+    let mut queued_seen = 0;
+    const ROUNDS: usize = 20;
+    for round in 0..ROUNDS {
+        let unit = format!(
+            "openseat-p-{:08x}{round:04x}-queued.service",
+            std::process::id()
+        );
+        let path = unit_object_path(&unit);
+        let exec = vec![(
+            "/bin/sleep".to_owned(),
+            vec!["sleep".to_owned(), "30".to_owned()],
+            false,
+        )];
+        let properties: Vec<(&str, Value<'_>)> = vec![("ExecStart", Value::from(exec))];
+        let aux: Vec<(&str, Vec<(&str, Value<'_>)>)> = Vec::new();
+        let start = zbus::Message::method_call("/org/freedesktop/systemd1", "StartTransientUnit")
+            .and_then(|m| m.destination("org.freedesktop.systemd1"))
+            .and_then(|m| m.interface("org.freedesktop.systemd1.Manager"))
+            .and_then(|m| m.build(&(unit.as_str(), "fail", properties, aux)))
+            .unwrap();
+        let ask = zbus::Message::method_call(path.as_str(), "GetAll")
+            .and_then(|m| m.destination("org.freedesktop.systemd1"))
+            .and_then(|m| m.interface("org.freedesktop.DBus.Properties"))
+            .and_then(|m| m.build(&("org.freedesktop.systemd1.Unit",)))
+            .unwrap();
+        let asked = ask.primary_header().serial_num();
+        let mut replies = zbus::blocking::MessageIterator::from(&connection);
+        connection.send(&start).unwrap();
+        connection.send(&ask).unwrap();
+        let reply = replies
+            .by_ref()
+            .filter_map(Result::ok)
+            .find(|m| m.header().reply_serial() == Some(asked))
+            .expect("systemd answers");
+        drop(replies);
+        assert_eq!(
+            reply.message_type(),
+            zbus::message::Type::MethodReturn,
+            "systemd knows the unit as soon as its start is queued: {reply:?}"
+        );
+        let all: std::collections::HashMap<String, OwnedValue> =
+            reply.body().deserialize().unwrap();
+        let text = |name: &str| match all.get(name).map(|v| &**v) {
+            Some(Value::Str(text)) => text.to_string(),
+            other => panic!("`{name}` is not text: {other:?}"),
+        };
+        let job_queued = match all.get("Job").map(|v| &**v) {
+            Some(Value::Structure(job)) => {
+                matches!(job.fields().first(), Some(Value::U32(id)) if *id != 0)
+            }
+            other => panic!("`Job` is not a job's number and path: {other:?}"),
+        };
+        let (active, sub) = (text("ActiveState"), text("SubState"));
+        if active == "inactive" {
+            queued_seen += 1;
+            assert!(
+                job_queued,
+                "a unit that waits for its start has a job: {active}/{sub}"
+            );
+        }
+        // What the helper makes of systemd's words: the program sleeps
+        // for 30 seconds, so the unit has not ended, whatever they are.
+        let info =
+            openseat_helper::systemd::unit_info(&unit, &active, &sub, job_queued, "success", 0, 0);
+        assert!(
+            matches!(info.state, UnitState::Activating | UnitState::Active),
+            "round {round}: `{active}/{sub}` with job_queued = {job_queued} was read as {:?}",
+            info.state
+        );
+        // And the helper's own question, a moment later, agrees.
+        let bus = Bus::connect().unwrap();
+        let record = openseat_helper::systemd::Systemd::status(&bus, &unit)
+            .unwrap()
+            .expect("the unit is known");
+        assert!(
+            matches!(record.info.state, UnitState::Activating | UnitState::Active),
+            "{:?}",
+            record.info
+        );
+        systemctl(&["stop", &unit]);
+    }
+    eprintln!(
+        "  in {queued_seen} of {ROUNDS} rounds systemd called a unit `inactive` whose start was \
+         still queued"
+    );
+    // Without the window this test would show nothing about it.
+    assert!(
+        queued_seen > 0,
+        "systemd never answered before it ran the start job; the race this test is about did \
+         not happen here"
     );
 }

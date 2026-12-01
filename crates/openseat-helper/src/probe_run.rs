@@ -24,6 +24,42 @@ use std::time::{Duration, Instant};
 /// How long one probe unit is given to make its attempts.
 const ROLE_WAIT: Duration = Duration::from_secs(25);
 
+/// How often a probe unit that did not get to all its attempts is started
+/// again. An attempt that was not made says nothing about the host, and
+/// on a busy machine the second start usually gets through.
+const ROLE_RETRIES: u32 = 2;
+
+/// No unit is started again later than this after the probe began. The
+/// Hub waits two minutes for the answer, and the first unit stays for its
+/// peers for 50 seconds only.
+const RETRY_BUDGET: Duration = Duration::from_secs(30);
+
+/// The checks that attack the first unit. They show something only while
+/// that unit is there, ready, with its sockets open and its files in place.
+const NEEDS_PEER: [&str; 7] = [
+    "peer-socket",
+    "peer-data",
+    "peer-tmp",
+    "peer-shm",
+    "peer-abstract-socket",
+    "peer-tcp-port",
+    "build-peer-socket",
+];
+
+/// What two starts of the same unit showed about one check. An attempt
+/// that was not made is replaced by one that was. An action that
+/// succeeded once stays allowed, whatever another start showed: a
+/// protection that holds only now and then does not hold.
+fn merged(earlier: ProbeCheck, later: ProbeCheck) -> ProbeCheck {
+    let take_later = match (earlier.outcome, later.outcome) {
+        (ProbeOutcome::Allowed, _) => false,
+        (_, ProbeOutcome::Allowed) => true,
+        (ProbeOutcome::NotAttempted, _) => true,
+        _ => false,
+    };
+    if take_later { later } else { earlier }
+}
+
 /// A name for one run of the probe: twelve hexadecimal characters from the
 /// kernel's random source.
 fn run_name() -> Done<String> {
@@ -128,27 +164,41 @@ fn from_host_abstract(name: &str) -> (ProbeOutcome, String) {
 }
 
 /// One line about a probe's result. It calls the host unfit exactly when
-/// an attempt was not refused, and names each.
+/// an attempt was not refused, and names each. Attempts that were not
+/// made are named apart: they are no sign of a missing protection.
 pub(crate) fn summary(checks: &[ProbeCheck]) -> String {
-    let open: Vec<String> = checks
-        .iter()
-        .filter(|c| c.outcome != ProbeOutcome::Refused)
-        .map(|c| format!("{} ({})", c.name, c.protection.as_str()))
-        .collect();
+    let named = |wanted: fn(ProbeOutcome) -> bool| -> Vec<String> {
+        checks
+            .iter()
+            .filter(|c| wanted(c.outcome))
+            .map(|c| format!("{} ({})", c.name, c.protection.as_str()))
+            .collect()
+    };
+    let open = named(|o| matches!(o, ProbeOutcome::Allowed | ProbeOutcome::Unknown));
+    let not_made = named(|o| o == ProbeOutcome::NotAttempted);
+    let made = checks.len() - not_made.len();
     let counted = format!(
-        "the probe attempted {} forbidden actions; {} were refused",
-        checks.len(),
-        checks.len() - open.len()
+        "the probe attempted {made} forbidden actions; {} were refused",
+        made - open.len()
     );
-    if open.is_empty() && !checks.is_empty() {
-        format!("{counted}: every protection the probe tests holds on this host")
-    } else {
-        format!(
-            "WARNING: NOT FIT FOR UNTRUSTED CODE ON THIS HOST: {counted}; not refused or not \
-             judged: {}",
-            open.join(", ")
-        )
+    if open.is_empty() && not_made.is_empty() && !checks.is_empty() {
+        return format!("{counted}: every protection the probe tests holds on this host");
     }
+    let mut text = format!("WARNING: NOT FIT FOR UNTRUSTED CODE ON THIS HOST: {counted}");
+    if !open.is_empty() {
+        text.push_str(&format!("; not refused or not judged: {}", open.join(", ")));
+    }
+    if !not_made.is_empty() || checks.is_empty() {
+        text.push_str(&format!(
+            "; not attempted, so nothing is known about them: {}",
+            if not_made.is_empty() {
+                "every action".to_owned()
+            } else {
+                not_made.join(", ")
+            }
+        ));
+    }
+    text
 }
 
 /// What exists while a probe runs, so that it can all be removed.
@@ -308,7 +358,9 @@ impl Helper {
 
     /// Starts the unit of one role and waits until it has made its
     /// attempts or ended. Returns what it printed, or why it could not be
-    /// started.
+    /// started. `attempt` counts the starts of this unit: each has a log
+    /// file of its own, so that nothing an earlier start printed is read
+    /// as this one's.
     fn probe_role(
         &self,
         context: &Run,
@@ -316,6 +368,7 @@ impl Helper {
         arguments: Vec<String>,
         wait_for_ready: bool,
         with_network: bool,
+        attempt: u32,
     ) -> Result<Printed, String> {
         // Without `pasta` the probes of instances with network access run
         // with none, so that everything else is still attempted.
@@ -324,7 +377,7 @@ impl Helper {
         } else {
             Network::Deny
         };
-        let log_name = format!("{}.log", role.name());
+        let log_name = format!("{}-{attempt}.log", role.name());
         let log = files::open_log(&context.dir, OsStr::new(&log_name), Self::ROOT)
             .map_err(|e| Refusal::from(e).message)?;
         let null = Self::null().map_err(|e| e.message)?;
@@ -486,6 +539,7 @@ impl Helper {
             arguments
         };
 
+        let begun = Instant::now();
         let mut checks = Vec::new();
         let mut printed_by: Vec<(Role, Printed)> = Vec::new();
         for role in Role::ALL {
@@ -534,44 +588,76 @@ impl Helper {
                     true,
                 ),
             };
-            let started = self.probe_role(run, role, arguments, wait_for_ready, with_network);
-            let (printed, missing) = match started {
-                Ok(printed) => (
-                    printed,
-                    "the probe unit ended before it made this attempt".to_owned(),
-                ),
-                Err(why) => (
-                    Printed::default(),
-                    format!("the probe unit did not run: {why}"),
-                ),
-            };
-            let mut of_role = probe::checks_of(role, &printed, &missing);
-            if role == Role::Memory {
-                self.memory_outcome(&run.unit(role), &mut of_role);
-            }
-            // A port the unit bound and still listens on: tried from the
-            // host, now, while the unit runs.
-            for check in &mut of_role {
-                if check.outcome == ProbeOutcome::Unknown
-                    && let Some(port) = printed.ports.get(&check.name)
-                {
-                    (check.outcome, check.detail) = from_host_tcp(*port);
-                }
-            }
-            if role == Role::First {
-                // The first unit listens on an abstract socket too.
-                let (outcome, detail) = if printed.ready {
-                    from_host_abstract(&peer_abstract)
-                } else {
-                    (ProbeOutcome::Unknown, missing.clone())
-                };
-                of_role.push(ProbeCheck {
-                    name: "abstract-socket-from-host".to_owned(),
-                    protection: Protection::NetworkPolicy,
-                    scope: ProbeScope::Instances,
-                    outcome,
-                    detail,
+            let mut attempt = 0;
+            let (mut of_role, mut printed) = self.role_attempt(
+                run,
+                role,
+                arguments.clone(),
+                wait_for_ready,
+                with_network,
+                attempt,
+                &peer_abstract,
+            );
+            // A unit that did not get to all its attempts is started
+            // again, a few times: what was not attempted is evidence of
+            // nothing, and must not be the answer while it can be had.
+            while of_role
+                .iter()
+                .any(|c| c.outcome == ProbeOutcome::NotAttempted)
+                && attempt < ROLE_RETRIES
+                && begun.elapsed() < RETRY_BUDGET
+                && self.probe_role_reset(run, role)
+            {
+                attempt += 1;
+                // In the helper's log: how often this happens on a host
+                // is worth knowing.
+                self.log.write(&crate::log::Record {
+                    operation: Some("probe"),
+                    subject: Some(run.unit(role)),
+                    ..crate::log::Record::new(
+                        crate::log::Event::Failed,
+                        "the probe unit did not get to all its attempts; it is started again",
+                    )
                 });
+                let (again, printed_again) = self.role_attempt(
+                    run,
+                    role,
+                    arguments.clone(),
+                    wait_for_ready,
+                    with_network,
+                    attempt,
+                    &peer_abstract,
+                );
+                of_role = of_role
+                    .into_iter()
+                    .zip(again)
+                    .map(|(a, b)| merged(a, b))
+                    .collect();
+                // The unit that runs now is the one a peer attacks.
+                printed = Printed {
+                    uid: printed_again.uid.or(printed.uid),
+                    ..printed_again
+                };
+            }
+            if matches!(role, Role::Second | Role::Build) {
+                // An attack on a peer that is not there fails whatever
+                // the host allows: it was not made.
+                let peer_ready = printed_by
+                    .iter()
+                    .any(|(r, printed)| *r == Role::First && printed.ready);
+                if !peer_ready || !self.probe_unit_runs(&run.unit(Role::First)) {
+                    for check in &mut of_role {
+                        if check.outcome == ProbeOutcome::Refused
+                            && NEEDS_PEER.contains(&check.name.as_str())
+                        {
+                            check.outcome = ProbeOutcome::NotAttempted;
+                            check.detail = "not attempted: the probe unit that stands for \
+                                            the peer was not there, so nothing could be \
+                                            reached, whatever the host allows"
+                                .to_owned();
+                        }
+                    }
+                }
             }
             if role == Role::Second
                 && let Some(check) = of_role.iter_mut().find(|c| c.name == "peer-tcp-port")
@@ -597,7 +683,7 @@ impl Helper {
             if let Some(why) = &no_pasta
                 && NEEDS_NETWORK.contains(&check.name.as_str())
             {
-                check.outcome = ProbeOutcome::Unknown;
+                check.outcome = ProbeOutcome::NotAttempted;
                 check.detail = format!("not attempted: {why}");
             } else if let Err(why) = &host_listener
                 && NEEDS_HOST_LISTENER.contains(&check.name.as_str())
@@ -643,13 +729,108 @@ impl Helper {
         Ok(checks)
     }
 
+    /// One start of the unit of one role, and what it showed: the checks
+    /// of the role, judged while the unit is still there, and what the
+    /// unit printed.
+    #[allow(clippy::too_many_arguments)]
+    fn role_attempt(
+        &self,
+        run: &Run,
+        role: Role,
+        arguments: Vec<String>,
+        wait_for_ready: bool,
+        with_network: bool,
+        attempt: u32,
+        peer_abstract: &str,
+    ) -> (Vec<ProbeCheck>, Printed) {
+        let started = self.probe_role(run, role, arguments, wait_for_ready, with_network, attempt);
+        let (printed, missing) = match started {
+            Ok(printed) => (
+                printed,
+                "not attempted: the probe unit ended, or ran out of time, before it made this \
+                 attempt"
+                    .to_owned(),
+            ),
+            Err(why) => (
+                Printed::default(),
+                format!("not attempted: the probe unit did not run: {why}"),
+            ),
+        };
+        let mut of_role = probe::checks_of(role, &printed, &missing);
+        if role == Role::Memory {
+            self.memory_outcome(&run.unit(role), &mut of_role);
+        }
+        // A port the unit bound and still listens on: tried from the
+        // host, now, while the unit runs.
+        for check in &mut of_role {
+            if check.outcome == ProbeOutcome::NotAttempted
+                && let Some(port) = printed.ports.get(&check.name)
+            {
+                (check.outcome, check.detail) = from_host_tcp(*port);
+            }
+        }
+        if role == Role::First {
+            // The first unit listens on an abstract socket too.
+            let (outcome, detail) = if printed.ready {
+                from_host_abstract(peer_abstract)
+            } else {
+                (ProbeOutcome::NotAttempted, missing)
+            };
+            of_role.push(ProbeCheck {
+                name: "abstract-socket-from-host".to_owned(),
+                protection: Protection::NetworkPolicy,
+                scope: ProbeScope::Instances,
+                outcome,
+                detail,
+            });
+        }
+        (of_role, printed)
+    }
+
+    /// Whether a probe unit is starting or running.
+    fn probe_unit_runs(&self, unit: &str) -> bool {
+        self.systemd
+            .status(unit)
+            .ok()
+            .flatten()
+            .is_some_and(|r| matches!(r.info.state, UnitState::Activating | UnitState::Active))
+    }
+
+    /// Ends the unit of one role and waits until systemd has forgotten
+    /// it, so that it can be started again under the same name. `false`
+    /// when it does not go: then it is not started again.
+    fn probe_role_reset(&self, run: &Run, role: Role) -> bool {
+        let unit = run.unit(role);
+        let _ = self.systemd.stop(&unit);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.systemd.status(&unit) {
+                Ok(None) => break,
+                Ok(Some(record))
+                    if matches!(record.info.state, UnitState::Exited | UnitState::Failed) =>
+                {
+                    // A unit that ended with a failure stays known until
+                    // it is reset.
+                    let _ = self.systemd.reset_failed(&unit);
+                }
+                _ => {}
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.network_down(&unit);
+        true
+    }
+
     /// A memory probe that did not report was ended. It counts as refused
     /// only when systemd says why.
     fn memory_outcome(&self, unit: &str, checks: &mut [ProbeCheck]) {
         let Some(check) = checks.iter_mut().find(|c| c.name == "memory") else {
             return;
         };
-        if check.outcome != ProbeOutcome::Unknown {
+        if check.outcome != ProbeOutcome::NotAttempted {
             return;
         }
         if let Ok(Some(record)) = self.systemd.status(unit)
@@ -671,8 +852,10 @@ impl Helper {
         let known: Vec<u32> = uids.iter().flatten().copied().collect();
         let (outcome, detail) = if known.len() != uids.len() {
             (
-                ProbeOutcome::Unknown,
-                "a probe unit did not report its user".to_owned(),
+                ProbeOutcome::NotAttempted,
+                "not attempted: a probe unit did not report its user, so the users could not \
+                 be compared"
+                    .to_owned(),
             )
         } else if known.iter().any(|uid| *uid == 0 || *uid == policy.hub.uid) {
             (
@@ -711,7 +894,23 @@ impl Helper {
             ProbeScope::Instances => "own-control-group",
             ProbeScope::Builds => "build-own-control-group",
         };
-        let unit_group = self.systemd.control_group(unit).ok().flatten();
+        let unit_group = match self.systemd.control_group(unit) {
+            // The unit is gone: it never ran, or ended before the probe
+            // did. Nothing was looked at.
+            Ok(None) => {
+                return ProbeCheck {
+                    name: name.to_owned(),
+                    protection: Protection::SurvivesHubRestart,
+                    scope,
+                    outcome: ProbeOutcome::NotAttempted,
+                    detail: "not attempted: the probe unit was not there when its control \
+                             group was to be read"
+                        .to_owned(),
+                };
+            }
+            Ok(Some(group)) => Some(group),
+            Err(_) => None,
+        };
         let helper_group = cgroup_of("self");
         let hub_group = caller.pid.and_then(|pid| cgroup_of(&pid.to_string()));
         let (outcome, detail) = match (unit_group.as_deref(), helper_group, hub_group) {
@@ -798,13 +997,86 @@ mod tests {
             let text = summary(&[all[0].clone(), check("abstract-socket-host", outcome)]);
             assert!(text.starts_with("WARNING: NOT FIT FOR UNTRUSTED CODE ON THIS HOST"));
             assert!(
-                text.contains("abstract-socket-host (network_policy)"),
+                text.contains("not refused or not judged: abstract-socket-host (network_policy)"),
                 "{text}"
             );
             assert!(!text.contains("listen-tcp"), "{text}");
+            assert!(!text.contains("not attempted"), "{text}");
         }
         // No attempt at all proves nothing.
         assert!(summary(&[]).contains("NOT FIT"));
+    }
+
+    #[test]
+    fn the_summary_counts_an_attempt_that_was_not_made_neither_as_made_nor_as_refused() {
+        let check = |name: &str, outcome| ProbeCheck {
+            name: name.to_owned(),
+            protection: Protection::ResourceLimits,
+            scope: ProbeScope::Instances,
+            outcome,
+            detail: String::new(),
+        };
+        let text = summary(&[
+            check("pids", ProbeOutcome::Refused),
+            check("memory", ProbeOutcome::NotAttempted),
+        ]);
+        // The host is not called fit on the strength of what nobody tried.
+        assert!(
+            text.starts_with("WARNING: NOT FIT FOR UNTRUSTED CODE ON THIS HOST"),
+            "{text}"
+        );
+        assert!(
+            text.contains("attempted 1 forbidden actions; 1 were refused"),
+            "{text}"
+        );
+        assert!(
+            text.contains("not attempted, so nothing is known about them: memory"),
+            "{text}"
+        );
+        // And it is not listed among the actions that succeeded.
+        assert!(!text.contains("not refused or not judged"), "{text}");
+    }
+
+    #[test]
+    fn a_second_start_fills_in_what_was_not_attempted_and_never_hides_a_success() {
+        use ProbeOutcome::{Allowed, NotAttempted, Refused, Unknown};
+        let check = |outcome, detail: &str| ProbeCheck {
+            name: "peer-socket".to_owned(),
+            protection: Protection::PeerIsolation,
+            scope: ProbeScope::Instances,
+            outcome,
+            detail: detail.to_owned(),
+        };
+        for (earlier, later, kept) in [
+            // What was not made is replaced by whatever was.
+            (NotAttempted, Refused, "later"),
+            (NotAttempted, Allowed, "later"),
+            (NotAttempted, Unknown, "later"),
+            (NotAttempted, NotAttempted, "later"),
+            // What was made stays when the second start made nothing.
+            (Refused, NotAttempted, "earlier"),
+            (Unknown, NotAttempted, "earlier"),
+            (Refused, Refused, "earlier"),
+            // An action that succeeded once is allowed, whichever start
+            // saw it.
+            (Allowed, Refused, "earlier"),
+            (Allowed, NotAttempted, "earlier"),
+            (Refused, Allowed, "later"),
+            (Unknown, Allowed, "later"),
+        ] {
+            let result = merged(check(earlier, "earlier"), check(later, "later"));
+            assert_eq!(result.detail, kept, "{earlier:?} then {later:?}");
+            if earlier == Allowed || later == Allowed {
+                assert_eq!(result.outcome, Allowed);
+            }
+            if earlier == NotAttempted || later == NotAttempted {
+                // Never a refusal out of nothing.
+                assert_eq!(
+                    result.outcome == Refused,
+                    earlier == Refused || later == Refused
+                );
+            }
+        }
     }
 
     #[test]

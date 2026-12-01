@@ -127,10 +127,18 @@ pub fn stop_with_grace(
     Ok(())
 }
 
-/// The state of a service from systemd's `ActiveState` and `SubState`.
-pub fn unit_state(active: &str, sub: &str) -> UnitState {
+/// The state of a service from systemd's `ActiveState` and `SubState`,
+/// and whether systemd holds a job for the unit (its `Job` property).
+///
+/// `StartTransientUnit` only queues the start, and systemd runs queued
+/// jobs when it has nothing else to do. Asked before that, it calls the
+/// unit `inactive`, exactly as it calls one that has ended. Only the
+/// queued job tells the two apart: a unit that waits for its start has
+/// not run yet, and is starting.
+pub fn unit_state(active: &str, sub: &str, job_queued: bool) -> UnitState {
     match (active, sub) {
         ("activating", _) => UnitState::Activating,
+        ("inactive", _) if job_queued => UnitState::Activating,
         // `RemainAfterExit` keeps a unit active after its program ended.
         ("active", "exited") | ("inactive", _) => UnitState::Exited,
         ("failed", _) => UnitState::Failed,
@@ -142,16 +150,17 @@ pub fn unit_state(active: &str, sub: &str) -> UnitState {
 
 /// What the helper reports about a service, from its properties.
 /// `main_code` is systemd's `ExecMainCode`: 1 when the program exited, 2
-/// or 3 when a signal ended it.
+/// or 3 when a signal ended it. `job_queued`: see `unit_state`.
 pub fn unit_info(
     unit: &str,
     active: &str,
     sub: &str,
+    job_queued: bool,
     result: &str,
     main_code: i32,
     main_status: i32,
 ) -> UnitInfo {
-    let state = unit_state(active, sub);
+    let state = unit_state(active, sub, job_queued);
     let ended = matches!(state, UnitState::Exited | UnitState::Failed);
     UnitInfo {
         unit: unit.to_owned(),
@@ -234,6 +243,7 @@ impl Bus {
                 unit,
                 &general.text("ActiveState"),
                 &general.text("SubState"),
+                general.job_queued(),
                 &service.text("Result"),
                 service.number("ExecMainCode"),
                 service.number("ExecMainStatus"),
@@ -347,6 +357,17 @@ impl Props {
         match self.0.get(name).map(|v| &**v) {
             Some(Value::Str(text)) => text.to_string(),
             _ => String::new(),
+        }
+    }
+
+    /// Whether the unit's `Job` property, a job's number and path, names
+    /// a job. systemd gives number 0 when there is none.
+    fn job_queued(&self) -> bool {
+        match self.0.get("Job").map(|v| &**v) {
+            Some(Value::Structure(job)) => {
+                matches!(job.fields().first(), Some(Value::U32(id)) if *id != 0)
+            }
+            _ => false,
         }
     }
 
@@ -838,27 +859,47 @@ mod tests {
             ("inactive", "dead", UnitState::Exited),
             ("maintenance", "", UnitState::Active),
         ] {
-            assert_eq!(unit_state(active, sub), state, "{active}/{sub}");
+            assert_eq!(unit_state(active, sub, false), state, "{active}/{sub}");
         }
     }
 
     #[test]
+    fn a_unit_whose_start_is_still_queued_is_starting_and_has_not_ended() {
+        // What systemd answers between `StartTransientUnit` and the
+        // moment it runs the job: the words of a unit that has ended.
+        assert_eq!(unit_state("inactive", "dead", true), UnitState::Activating);
+        let waiting = unit_info(UNIT, "inactive", "dead", true, "success", 0, 0);
+        assert_eq!(waiting.state, UnitState::Activating);
+        assert_eq!((waiting.exit_code, waiting.signal), (None, None));
+        // Without a job the same words mean that it ended.
+        assert_eq!(unit_state("inactive", "dead", false), UnitState::Exited);
+        // A job does not hide what systemd says outright: a unit that is
+        // being stopped runs, and one that failed has failed.
+        assert_eq!(
+            unit_state("deactivating", "stop-sigterm", true),
+            UnitState::Active
+        );
+        assert_eq!(unit_state("failed", "failed", true), UnitState::Failed);
+        assert_eq!(unit_state("active", "exited", true), UnitState::Exited);
+    }
+
+    #[test]
     fn the_exit_code_the_signal_and_an_oom_kill_are_reported() {
-        let exited = unit_info(UNIT, "failed", "failed", "exit-code", 1, 3);
+        let exited = unit_info(UNIT, "failed", "failed", false, "exit-code", 1, 3);
         assert_eq!(
             (exited.exit_code, exited.signal, exited.oom_killed),
             (Some(3), None, false)
         );
-        let killed = unit_info(UNIT, "failed", "failed", "oom-kill", 2, 9);
+        let killed = unit_info(UNIT, "failed", "failed", false, "oom-kill", 2, 9);
         assert_eq!(
             (killed.exit_code, killed.signal, killed.oom_killed),
             (None, Some(9), true)
         );
-        let done = unit_info(UNIT, "active", "exited", "success", 1, 0);
+        let done = unit_info(UNIT, "active", "exited", false, "success", 1, 0);
         assert_eq!((done.state, done.exit_code), (UnitState::Exited, Some(0)));
         // A running unit has no exit code, whatever a property still holds
         // from an earlier command.
-        let running = unit_info(UNIT, "active", "running", "success", 1, 0);
+        let running = unit_info(UNIT, "active", "running", false, "success", 1, 0);
         assert_eq!((running.exit_code, running.signal), (None, None));
     }
 }

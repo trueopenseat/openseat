@@ -2,9 +2,10 @@
 //! without starting the server.
 
 use crate::api::admin::tool_version;
-use crate::state::{established_text, has_protection, warnings};
+use crate::state::{BackendHandle, established_text, has_protection, warnings};
 use crate::{config, listener, startup};
 use openseat_types::config::{HubConfig, Interpreter, Protection};
+use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -133,14 +134,18 @@ pub fn r_repository_problem(config: &HubConfig) -> Option<String> {
 /// Checks a configuration that parsed. Returns the report and whether
 /// the Hub would serve deployments with it.
 pub async fn report(config: &HubConfig) -> (String, bool) {
+    let handle = startup::backend(config, &config::layout(config));
+    report_with(config, &handle).await
+}
+
+/// `report` for a backend that is already made.
+async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, bool) {
     let mut out = String::new();
     let mut problems = 0u32;
-    let layout = config::layout(config);
     let backend_config = config.default_backend();
-    let handle = startup::backend(config, &layout);
     // On the systemd backend the helper now attempts each forbidden action
     // in probe units; nothing is taken from a setting.
-    let probed = startup::establish(&handle).await;
+    let probed = startup::establish(handle).await;
     let backend = handle.dynamic();
     let caps = backend.capabilities();
 
@@ -247,17 +252,26 @@ pub async fn report(config: &HubConfig) -> (String, bool) {
     );
     match &probed {
         Some(Ok(checks)) => {
-            let refused = checks
-                .iter()
-                .filter(|c| c.outcome == openseat_types::helper_protocol::ProbeOutcome::Refused)
-                .count();
+            let count = |outcome| checks.iter().filter(|c| c.outcome == outcome).count();
+            let not_attempted = count(ProbeOutcome::NotAttempted);
             let _ = writeln!(
                 out,
                 "  probed now: the helper attempted {} forbidden actions in probe units; {} \
                  were refused",
-                checks.len(),
-                refused
+                checks.len() - not_attempted,
+                count(ProbeOutcome::Refused)
             );
+            if not_attempted > 0 {
+                // Neither a protection nor a sign that one is absent.
+                problems += 1;
+                let _ = writeln!(
+                    out,
+                    "  PROBLEM: {not_attempted} more were NOT ATTEMPTED, so this check is \
+                     incomplete: nothing is known about them, and none is counted as refused. \
+                     They are listed below with the reason; where that is a busy machine, run \
+                     `openseat-hub check` again"
+                );
+            }
         }
         Some(Err(why)) => {
             let _ = writeln!(out, "  NOT PROBED: {why}");
@@ -292,24 +306,36 @@ pub async fn report(config: &HubConfig) -> (String, bool) {
     }
 
     // Each attempt that did not end refused, by name: what an operator
-    // must look at, and what a protection above was judged from.
+    // must look at, and what a protection above was judged from. Those
+    // that were made and those that were not are different findings, and
+    // are listed apart.
     if let Some(Ok(checks)) = &probed {
-        let open: Vec<_> = checks
-            .iter()
-            .filter(|c| c.outcome != openseat_types::helper_protocol::ProbeOutcome::Refused)
-            .collect();
-        if !open.is_empty() {
-            let _ = writeln!(out, "attempts that were not refused:");
-        }
-        for check in open {
-            let _ = writeln!(
-                out,
-                "  {} ({}, {:?}): {}",
-                check.name,
-                check.protection.as_str(),
-                check.scope,
-                check.detail
-            );
+        let made =
+            |c: &&ProbeCheck| matches!(c.outcome, ProbeOutcome::Allowed | ProbeOutcome::Unknown);
+        let not_made = |c: &&ProbeCheck| c.outcome == ProbeOutcome::NotAttempted;
+        for (title, list) in [
+            (
+                "attempts that were not refused:",
+                checks.iter().filter(made).collect::<Vec<_>>(),
+            ),
+            (
+                "not attempted (nothing is known; not counted as refused):",
+                checks.iter().filter(not_made).collect(),
+            ),
+        ] {
+            if !list.is_empty() {
+                let _ = writeln!(out, "{title}");
+            }
+            for check in list {
+                let _ = writeln!(
+                    out,
+                    "  {} ({}, {:?}): {}",
+                    check.name,
+                    check.protection.as_str(),
+                    check.scope,
+                    check.detail
+                );
+            }
         }
     }
 
@@ -418,6 +444,126 @@ mod tests {
             text.contains("repository: https://cran.example/cran/latest (platform `noble`)"),
             "{text}"
         );
+    }
+
+    /// A helper that answers one `probe` with `checks`, on a socket in
+    /// `dir`, and the systemd backend that asks it.
+    fn backend_with_probe_answer(
+        dir: &Path,
+        checks: Vec<ProbeCheck>,
+    ) -> (HubConfig, BackendHandle) {
+        use openseat_types::helper_protocol::{
+            Outcome, Reply, Request, Response, read_frame, write_frame,
+        };
+        let socket = dir.join("helper.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            let request: Request = read_frame(&mut connection).unwrap();
+            assert_eq!(request.operation.name(), "probe");
+            let response = Response {
+                version: request.version,
+                id: request.id,
+                outcome: Outcome::Ok {
+                    reply: Reply::Probes { checks },
+                },
+            };
+            write_frame(&mut connection, &response).unwrap();
+        });
+        let config = HubConfig::parse(&format!(
+            "[server]\nhub_host = \"hub.example.com\"\nlisten = \"127.0.0.1:8080\"\n\
+             data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\n\
+             [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+             [isolation]\nuid_range = [61184, 61999]\n\
+             [tools]\nuv = \"{0}/no-uv\"\n\
+             [[interpreters.python]]\nversion = \"3.1\"\npath = \"/nonexistent/python3\"\n",
+            dir.display()
+        ))
+        .unwrap();
+        let backend = openseat_exec::systemd::SystemdBackend::new(
+            config::layout(&config),
+            openseat_exec::systemd::helper_client::HelperClient::new(socket),
+            config::build_settings(&config),
+        );
+        (config, BackendHandle::Systemd(std::sync::Arc::new(backend)))
+    }
+
+    /// A probe's answer in which every protection is refused for
+    /// instances and for builds, except that `memory` has `outcome`.
+    fn probe_answer(outcome: ProbeOutcome) -> Vec<ProbeCheck> {
+        use openseat_types::helper_protocol::ProbeScope;
+        let mut checks = Vec::new();
+        for protection in Protection::ALL {
+            for scope in [ProbeScope::Instances, ProbeScope::Builds] {
+                checks.push(ProbeCheck {
+                    name: format!("{protection}-{scope:?}").to_lowercase(),
+                    protection,
+                    scope,
+                    outcome: ProbeOutcome::Refused,
+                    detail: "refused".to_owned(),
+                });
+            }
+        }
+        checks.push(ProbeCheck {
+            name: "memory".to_owned(),
+            protection: Protection::ResourceLimits,
+            scope: ProbeScope::Instances,
+            outcome,
+            detail: "not attempted: the probe unit ended before it made this attempt".to_owned(),
+        });
+        checks
+    }
+
+    #[tokio::test]
+    async fn an_attempt_that_was_not_made_is_said_so_plainly_and_the_check_does_not_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, handle) =
+            backend_with_probe_answer(dir.path(), probe_answer(ProbeOutcome::NotAttempted));
+        let (text, ok) = report_with(&config, &handle).await;
+        assert!(!ok, "{text}");
+        // Counted neither as attempted nor as refused.
+        assert!(
+            text.contains("attempted 12 forbidden actions in probe units; 12 were refused"),
+            "{text}"
+        );
+        assert!(text.contains("1 more were NOT ATTEMPTED"), "{text}");
+        let listed = text
+            .split("not attempted (nothing is known; not counted as refused):")
+            .nth(1)
+            .unwrap_or_else(|| panic!("no list of what was not attempted:\n{text}"));
+        assert!(
+            listed.contains("memory (resource_limits, Instances): not attempted: the probe unit"),
+            "{text}"
+        );
+        // It is not listed as an action that succeeded.
+        assert!(!text.contains("attempts that were not refused:"), "{text}");
+        // The protection it tests is not called present, and the others are.
+        let line = |name: &str| {
+            text.lines()
+                .find(|l| l.trim_start().starts_with(&format!("{name}:")))
+                .unwrap_or_else(|| panic!("{name} is not reported:\n{text}"))
+                .to_owned()
+        };
+        let limits = line("resource_limits");
+        assert!(limits.contains("instances PARTIAL"), "{limits}");
+        assert!(limits.contains("`memory` was not attempted"), "{limits}");
+        assert!(line("fs_isolation").contains("instances present (tested)"));
+    }
+
+    #[tokio::test]
+    async fn a_probe_in_which_every_attempt_was_made_and_refused_has_no_such_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, handle) =
+            backend_with_probe_answer(dir.path(), probe_answer(ProbeOutcome::Refused));
+        let (text, _) = report_with(&config, &handle).await;
+        assert!(
+            text.contains("attempted 13 forbidden actions in probe units; 13 were refused"),
+            "{text}"
+        );
+        assert!(!text.to_lowercase().contains("not attempted"), "{text}");
+        // Nothing of the six protections is a problem; what is left is
+        // this test's configuration, whose interpreter and uv do not exist.
+        assert!(!text.contains("REQUIRED by isolation.require"), "{text}");
     }
 
     #[tokio::test]

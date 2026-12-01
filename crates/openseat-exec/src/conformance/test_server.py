@@ -5,6 +5,7 @@ Standard library only. Usage: test_server.py <socket> [flags]
   --exit <code>     print a line and exit at once with this code
   --delay <seconds> wait before listening
   --ignore-term     ignore SIGTERM, so that only SIGKILL ends it
+  --litter          leave a private directory with a file beside the socket
 """
 
 import http.server
@@ -101,6 +102,14 @@ def main():
     else:
         signal.signal(signal.SIGTERM, lambda *_: (print("stopping on SIGTERM", flush=True), os._exit(0)))
     time.sleep(float(flag("--delay", "0")))
+    if "--litter" in sys.argv:
+        # What an application may leave beside its socket: a directory
+        # that only its own user can enter, with something inside.
+        litter = os.path.join(os.path.dirname(path), "litter")
+        os.makedirs(os.path.join(litter, "deep"), mode=0o700)
+        with open(os.path.join(litter, "deep", "file"), "w") as f:
+            f.write("left behind\n")
+        os.chmod(litter, 0o700)
     with Server(path, Handler) as server:
         print("listening", flush=True)
         server.serve_forever()

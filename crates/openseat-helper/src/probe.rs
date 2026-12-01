@@ -9,8 +9,9 @@
 //!     forbidden actions and prints one line for each.
 //! *   `EXPECTED`, `parse` and `checks_of` are what the helper outside
 //!     uses to read those lines. Only names of the fixed table are read;
-//!     an expected line that is missing counts as `unknown`, never as a
-//!     protection.
+//!     an expected line that is missing counts as `not_attempted`: the
+//!     unit did not get to it. That is never a protection, and no sign
+//!     that one is absent either; `probe_run` starts such a unit again.
 //!
 //! "Refused" always means: the action was really attempted and did not
 //! succeed. Nothing here reads a setting and believes it.
@@ -220,7 +221,8 @@ pub fn parse(output: &[u8]) -> Printed {
 }
 
 /// The checks of one role from what its unit printed. A check the unit
-/// did not report is `unknown` with `missing` as its detail.
+/// did not report was not attempted, as far as anyone can tell; `missing`
+/// is its detail.
 pub fn checks_of(role: Role, printed: &Printed, missing: &str) -> Vec<ProbeCheck> {
     EXPECTED
         .iter()
@@ -230,7 +232,7 @@ pub fn checks_of(role: Role, printed: &Printed, missing: &str) -> Vec<ProbeCheck
                 .checks
                 .get(*name)
                 .cloned()
-                .unwrap_or((ProbeOutcome::Unknown, missing.to_owned()));
+                .unwrap_or((ProbeOutcome::NotAttempted, missing.to_owned()));
             ProbeCheck {
                 name: (*name).to_owned(),
                 protection: *protection,
@@ -526,6 +528,12 @@ fn first(args: &BTreeMap<String, String>, out: &Out) -> Result<(), String> {
         write_marker(&Path::new("/tmp").join(MARKER), 0o666)?;
         write_marker(&Path::new("/dev/shm").join(MARKER), 0o666)?;
         let socket = Path::new(&run).join("s");
+        // Left by this unit when it was started before and did not get to
+        // its attempts. The directory is sticky; the socket is its own.
+        match std::fs::remove_file(&socket) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         let listener = UnixListener::bind(&socket)?;
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666))?;
         let name = UnixAddr::from_abstract_name(get("abstract"))?;
@@ -763,7 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn a_check_the_probe_did_not_report_is_unknown_not_refused() {
+    fn a_check_the_probe_did_not_report_was_not_attempted_and_is_never_refused() {
         let printed = parse(b"check peer-socket refused No such file or directory\ndone\n");
         let checks = checks_of(Role::Second, &printed, "the probe ended early");
         assert_eq!(checks.len(), 7);
@@ -771,15 +779,30 @@ mod tests {
         assert_eq!(checks[0].outcome, ProbeOutcome::Refused);
         assert_eq!(checks[0].protection, Protection::PeerIsolation);
         for check in &checks[1..] {
-            assert_eq!(check.outcome, ProbeOutcome::Unknown, "{}", check.name);
+            assert_eq!(check.outcome, ProbeOutcome::NotAttempted, "{}", check.name);
             assert_eq!(check.detail, "the probe ended early");
         }
+        // A unit that printed nothing at all made no attempt.
+        for role in Role::ALL {
+            let checks = checks_of(role, &parse(b""), "nothing was printed");
+            assert!(!checks.is_empty());
+            for check in checks {
+                assert_eq!(check.outcome, ProbeOutcome::NotAttempted, "{}", check.name);
+            }
+        }
+        // An attempt the unit made and could not judge is not one it did
+        // not make.
+        let printed = parse(b"check memory unknown cannot tell\n");
+        assert_eq!(
+            checks_of(Role::Memory, &printed, "m")[0].outcome,
+            ProbeOutcome::Unknown
+        );
         // A name the table does not hold is not passed on.
         let printed = parse(b"check invented refused x\n");
         assert!(
             checks_of(Role::Memory, &printed, "m")
                 .iter()
-                .all(|c| c.name == "memory" && c.outcome == ProbeOutcome::Unknown)
+                .all(|c| c.name == "memory" && c.outcome == ProbeOutcome::NotAttempted)
         );
     }
 

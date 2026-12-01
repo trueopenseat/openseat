@@ -1,7 +1,8 @@
 #!/bin/sh
 # Before removal: stop the Hub and the helper. Instances are units of
 # their own; on removal they are stopped too, on upgrade they keep
-# running. Data in /var/lib/openseat and keys in /etc/openseat are kept.
+# running. What they had in /run/openseat goes with them. Data in
+# /var/lib/openseat and keys in /etc/openseat are kept.
 #
 # Run by tests/e2e/install.sh, so far only in a rehearsal in a systemd in
 # private namespaces, not by dpkg. See packaging/README.md.
@@ -26,6 +27,18 @@ remove | deconfigure)
             rm -f "$record" "/run/userdb/$id"
         done
     fi
+    # The runtime directories of the instances, builds and probes that
+    # were just stopped: /run/openseat/i/<instance> and the like. The Hub
+    # removes an instance's directory when it stops the instance, with the
+    # helper's help for what the instance's own user left there; both are
+    # gone now. Only what is inside goes: the three directories are made
+    # by tmpfiles. `find` does not follow links, so a link that an
+    # instance left is removed, not what it points to.
+    for dir in /run/openseat/i /run/openseat/b /run/openseat/p; do
+        if [ -d "$dir" ] && [ ! -L "$dir" ]; then
+            find "$dir" -xdev -mindepth 1 -delete || true
+        fi
+    done
     ;;
 upgrade | failed-upgrade) ;;
 *)
