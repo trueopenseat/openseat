@@ -110,6 +110,57 @@ pub fn space_of_host(host: &str, content_domain: &str) -> Result<SpaceName, Host
     label.parse().map_err(|_| HostError::NoSuchSpace)
 }
 
+/// Why a path does not name a space, in `same-origin` mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathError {
+    /// The path is not under `/s/<something>`: it belongs to the Hub.
+    NotSpacePath,
+    /// The path is under `/s/`, but its first segment cannot be the name
+    /// of a space. Answer `404`.
+    NoSuchSpace,
+}
+
+/// A path under `/s/<space>` taken apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpacePath {
+    pub name: SpaceName,
+    /// The prefix the space is served under: `/s/<space>`.
+    pub base: String,
+    /// What follows the prefix: empty, or a path that begins with `/`.
+    /// This is the path the instance is asked for.
+    pub rest: String,
+}
+
+/// The space a path names in `same-origin` mode: the segment after `/s/`.
+/// The name is compared as it is written: no percent-decoding and no
+/// folding of case, because a browser scopes cookies by the written path.
+pub fn space_of_path(path: &str) -> Result<SpacePath, PathError> {
+    let prefix = openseat_types::api::meta::SAME_ORIGIN_PREFIX;
+    let after = path
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .ok_or(PathError::NotSpacePath)?;
+    let (segment, rest) = match after.find('/') {
+        Some(at) => after.split_at(at),
+        None => (after, ""),
+    };
+    if segment.is_empty() {
+        return Err(PathError::NotSpacePath);
+    }
+    let name: SpaceName = segment.parse().map_err(|_| PathError::NoSuchSpace)?;
+    Ok(SpacePath {
+        base: format!("{prefix}/{segment}"),
+        name,
+        rest: rest.to_owned(),
+    })
+}
+
+/// Whether a path of the Hub's host is given to the proxy in
+/// `same-origin` mode: everything under `/s/<something>`.
+pub fn is_space_path(path: &str) -> bool {
+    !matches!(space_of_path(path), Err(PathError::NotSpacePath))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,6 +228,68 @@ mod tests {
             &format!("{}.apps.example.com", "a".repeat(64)),
         ] {
             assert_eq!(name(host), Err(HostError::NoSuchSpace), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn the_segment_after_the_prefix_is_the_space_and_the_rest_is_its_path() {
+        let found = space_of_path("/s/sales/report/2").unwrap();
+        assert_eq!(found.name.as_str(), "sales");
+        assert_eq!(found.base, "/s/sales");
+        assert_eq!(found.rest, "/report/2");
+        assert_eq!(space_of_path("/s/sales/").unwrap().rest, "/");
+        assert_eq!(space_of_path("/s/sales").unwrap().rest, "");
+        // What follows is the application's, whatever it looks like.
+        assert_eq!(space_of_path("/s/a/s/b/").unwrap().rest, "/s/b/");
+        assert_eq!(space_of_path("/s/a//x").unwrap().rest, "//x");
+    }
+
+    #[test]
+    fn a_path_outside_the_prefix_belongs_to_the_hub() {
+        for path in [
+            "/",
+            "/s",
+            "/s/",
+            "/s//a/",
+            "/sales/",
+            "/sx/sales/",
+            "/api/v1/meta",
+            "/auth/signin",
+            "s/sales/",
+            "//s/sales/",
+            "/S/sales/",
+            "",
+        ] {
+            assert_eq!(
+                space_of_path(path).unwrap_err(),
+                PathError::NotSpacePath,
+                "{path:?}"
+            );
+            assert!(!is_space_path(path), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_segment_that_is_not_a_space_name_as_written_is_no_space() {
+        for path in [
+            "/s/Sales/",
+            "/s/%73ales/",
+            "/s/sales%2Fx/",
+            "/s/../api/v1/meta",
+            "/s/./x",
+            "/s/.openseat/callback",
+            "/s/1abc/",
+            "/s/a b/",
+            "/s/sales;x/",
+            "/s/sales\\x/",
+        ] {
+            assert_eq!(
+                space_of_path(path).unwrap_err(),
+                PathError::NoSuchSpace,
+                "{path:?}"
+            );
+            // Still the proxy's to answer, with `404`: never the Hub's API.
+            assert!(is_space_path(path), "{path:?}");
         }
     }
 

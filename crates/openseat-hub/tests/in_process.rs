@@ -856,7 +856,10 @@ async fn roles_scopes_revisions_and_limits_are_enforced() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["fastapi", "shiny-python", "streamlit"]);
+    assert_eq!(
+        names,
+        ["fastapi", "plumber", "shiny-python", "shiny-r", "streamlit"]
+    );
 
     // --- settings of a space that is not deployed apply at once ---
     let carols = send(

@@ -1,6 +1,31 @@
-# Policy for `cargo deny check`.
+# Policy for `cargo deny check`. CI runs it; see docs/dependencies.md for
+# what was found the last time the lists were reviewed.
+
+[graph]
+# The platforms the project builds for: the Hub on Linux, the CLI on
+# Linux, macOS and Windows, each on x86_64 and aarch64. A dependency that
+# only another platform pulls in is never compiled and is not checked.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "x86_64-pc-windows-gnu",
+    "aarch64-pc-windows-msvc",
+]
+
+[advisories]
+# Every advisory fails the check unless it is listed here with the reason
+# it does not apply, or does not yet have a fix that can be taken.
+ignore = [
+    { id = "RUSTSEC-2026-0459", reason = "SQLite before 3.54.0 can return stale memory when it opens a database beside a crafted -wal file. The Hub opens one database, its own, in a directory only its user can write (0700), so nobody less trusted than the Hub can plant such a pair. The fix needs libsqlite3-sys 0.39, which sqlx 0.8 cannot use; it comes with the move to sqlx 0.9. To be done before a release." },
+]
 
 [licenses]
+# Permissive licences only, all approved by the OSI and compatible with
+# Apache-2.0. This is the list the dependency tree needs, no more: a new
+# licence must be added here on purpose.
 allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
@@ -10,6 +35,7 @@ allow = [
     "ISC",
     "Unicode-3.0",
     "Zlib",
+    "BSL-1.0",
 ]
 
 [bans]

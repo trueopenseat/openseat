@@ -1,0 +1,302 @@
+{
+  "machine": {
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+    "cores": 4,
+    "memory_gib": 15.7,
+    "os": "Ubuntu 24.04.5 LTS",
+    "kernel": "6.18.44-fc-v1045",
+    "python": "3.13.18",
+    "uv": "uv 0.11.32 (x86_64-unknown-linux-gnu)",
+    "oha": "oha 1.17.0",
+    "load_average_at_start": [
+      1.216796875,
+      2.3837890625,
+      2.13232421875
+    ],
+    "load_average_at_end": [
+      9.27490234375,
+      4.21728515625,
+      2.822265625
+    ]
+  },
+  "hub_version": "openseat-hub 0.1.0",
+  "backend": "process (testing only)",
+  "overhead": {
+    "fixture": "fastapi",
+    "seconds_per_run": 20,
+    "runs": [
+      {
+        "connections": 1,
+        "requests_per_s_asked": 100,
+        "direct_keepalive": {
+          "requests_per_s": 100.0,
+          "success_rate": 1.0,
+          "status_codes": {
+            "200": 2000
+          },
+          "p50_ms": 0.756,
+          "p90_ms": 1.083,
+          "p99_ms": 1.944
+        },
+        "direct_new_connection_each": {
+          "requests_per_s": 100.0,
+          "success_rate": 1.0,
+          "status_codes": {
+            "200": 2000
+          },
+          "p50_ms": 0.965,
+          "p90_ms": 1.451,
+          "p99_ms": 3.948
+        },
+        "through_proxy": {
+          "requests_per_s": 100.0,
+          "success_rate": 1.0,
+          "status_codes": {
+            "200": 2000
+          },
+          "p50_ms": 1.126,
+          "p90_ms": 1.496,
+          "p99_ms": 3.06
+        },
+        "overhead_p50_ms": 0.37,
+        "overhead_p99_ms": 1.116,
+        "overhead_vs_new_connection_p50_ms": 0.161,
+        "overhead_vs_new_connection_p99_ms": -0.888
+      },
+      {
+        "connections": 8,
+        "requests_per_s_asked": 400,
+        "direct_keepalive": {
+          "requests_per_s": 399.9,
+          "success_rate": 1.0,
+          "status_codes": {
+            "200": 8000
+          },
+          "p50_ms": 0.639,
+          "p90_ms": 1.012,
+          "p99_ms": 3.006
+        },
+        "direct_new_connection_each": {
+          "requests_per_s": 400.0,
+          "success_rate": 1.0,
+          "status_codes": {
+            "200": 8000
+          },
+          "p50_ms": 0.851,
+          "p90_ms": 1.648,
+          "p99_ms": 5.106
+        },
+        "through_proxy": {
+          "requests_per_s": 399.9,
+          "success_rate": 1.0,
+          "status_codes": {
+            "200": 8000
+          },
+          "p50_ms": 0.997,
+          "p90_ms": 1.542,
+          "p99_ms": 4.159
+        },
+        "overhead_p50_ms": 0.358,
+        "overhead_p99_ms": 1.153,
+        "overhead_vs_new_connection_p50_ms": 0.146,
+        "overhead_vs_new_connection_p99_ms": -0.947
+      }
+    ],
+    "unthrottled_32_connections": {
+      "direct_keepalive": {
+        "requests_per_s": 2969.2,
+        "success_rate": 1.0,
+        "status_codes": {
+          "200": 59418
+        },
+        "p50_ms": 10.056,
+        "p90_ms": 14.366,
+        "p99_ms": 22.332
+      },
+      "through_proxy": {
+        "requests_per_s": 2190.5,
+        "success_rate": 1.0,
+        "status_codes": {
+          "200": 43835
+        },
+        "p50_ms": 13.714,
+        "p90_ms": 18.816,
+        "p99_ms": 28.71
+      }
+    }
+  },
+  "websocket": {
+    "messages_per_connection": 200,
+    "shiny_one_session": {
+      "direct": {
+        "n": 400,
+        "p50_ms": 1.117,
+        "p90_ms": 1.926,
+        "p99_ms": 3.086,
+        "max_ms": 3.738
+      },
+      "through_proxy": {
+        "n": 400,
+        "p50_ms": 0.913,
+        "p90_ms": 1.947,
+        "p99_ms": 3.324,
+        "max_ms": 3.659
+      },
+      "added_p50_ms": -0.204,
+      "added_p99_ms": 0.238
+    },
+    "shiny_ten_sessions_at_once": {
+      "direct": {
+        "n": 4000,
+        "p50_ms": 4.801,
+        "p90_ms": 8.706,
+        "p99_ms": 19.038,
+        "max_ms": 51.268
+      },
+      "through_proxy": {
+        "n": 4000,
+        "p50_ms": 5.166,
+        "p90_ms": 7.49,
+        "p99_ms": 11.993,
+        "max_ms": 80.115
+      },
+      "added_p50_ms": 0.365,
+      "added_p99_ms": -7.045
+    },
+    "echo_one_connection": {
+      "direct": {
+        "n": 2000,
+        "p50_ms": 0.12,
+        "p90_ms": 0.175,
+        "p99_ms": 0.307,
+        "max_ms": 1.894
+      },
+      "through_proxy": {
+        "n": 2000,
+        "p50_ms": 0.176,
+        "p90_ms": 0.306,
+        "p99_ms": 0.5,
+        "max_ms": 2.519
+      },
+      "added_p50_ms": 0.056,
+      "added_p99_ms": 0.193
+    }
+  },
+  "cold_start": {
+    "idle_timeout_s": 5,
+    "rounds": 5,
+    "fastapi": {
+      "first_request_after_scale_to_zero": {
+        "n": 5,
+        "p50_ms": 518.291,
+        "p90_ms": 526.112,
+        "p99_ms": 526.435,
+        "max_ms": 526.435
+      },
+      "cold_ms_each": [
+        517,
+        517,
+        518,
+        526,
+        526
+      ],
+      "warm_request": {
+        "n": 100,
+        "p50_ms": 1.281,
+        "p90_ms": 1.782,
+        "p99_ms": 2.037,
+        "max_ms": 2.153
+      },
+      "instance_gone_after_idle_timeout_plus_s": [
+        0.05,
+        0.01,
+        0.04,
+        0.02,
+        0.03
+      ]
+    },
+    "scale_fixture": {
+      "first_request_after_scale_to_zero": {
+        "n": 5,
+        "p50_ms": 507.201,
+        "p90_ms": 539.391,
+        "p99_ms": 543.792,
+        "max_ms": 543.792
+      },
+      "cold_ms_each": [
+        507,
+        505,
+        539,
+        544,
+        507
+      ],
+      "warm_request": {
+        "n": 100,
+        "p50_ms": 0.853,
+        "p90_ms": 1.259,
+        "p99_ms": 1.798,
+        "max_ms": 3.403
+      },
+      "instance_gone_after_idle_timeout_plus_s": [
+        0.03,
+        0.01,
+        0.03,
+        0.03,
+        0.01
+      ]
+    }
+  },
+  "deploy_reusing_environment": {
+    "rounds": 5,
+    "whole_deploy_s": [
+      0.53,
+      0.67,
+      0.65,
+      0.7,
+      0.65
+    ],
+    "first_output_line_s": [
+      0.008,
+      0.008,
+      0.009,
+      0.009,
+      0.011
+    ]
+  },
+  "scale": {
+    "spaces": 4,
+    "instances_per_space": 50,
+    "instances": 200,
+    "hub_rss_mib_before": 59.4,
+    "seconds_to_start_all": 10.3,
+    "hub_rss_mib_with_instances": 59.5,
+    "websockets": {
+      "asked": 5000,
+      "open": 5000,
+      "failed": 0,
+      "seconds_to_open": 5.1,
+      "echo_while_all_open": {
+        "n": 500,
+        "p50_ms": 0.651,
+        "p90_ms": 1.267,
+        "p99_ms": 3.062,
+        "max_ms": 4.482
+      },
+      "instances_holding_connections": 200
+    },
+    "hub_rss_mib_with_instances_and_websockets": 185.0,
+    "hub_open_file_descriptors": 10233,
+    "restart": {
+      "api_answers_after_s": 0.436,
+      "first_space_routed_after_s": 0.439,
+      "every_space_routed_after_s": 0.449,
+      "spaces_not_routed": [],
+      "instances_before": 200,
+      "instances_adopted": 200,
+      "instances_after": 200,
+      "instances_reached_through_proxy_after_restart": 200,
+      "seconds_to_reach_them": 0.93,
+      "hub_rss_mib_after_restart": 32.5
+    }
+  }
+}

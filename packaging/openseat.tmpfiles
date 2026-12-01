@@ -19,3 +19,7 @@ d     /var/lib/openseat/logs/deployments 0700 openseat openseat -
 # to their own directory, read by nobody but the Hub.
 d     /run/openseat                      0711 openseat openseat -
 d     /run/openseat/i                    0711 openseat openseat -
+# Accounts of unit users, written by the helper (see openseat-helper.service).
+# The directory is systemd's; it is listed so that it exists before the
+# helper starts with a read-only view of everything else.
+d     /run/userdb                        0755 root     root     -

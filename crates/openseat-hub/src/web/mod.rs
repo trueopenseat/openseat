@@ -51,19 +51,30 @@ pub fn escape(text: &str) -> String {
 /// The policy of every page: nothing is loaded, nothing runs, only the
 /// page's own style applies, forms post to the Hub only, and the page
 /// cannot be framed.
-pub fn content_security_policy() -> &'static str {
-    static POLICY: OnceLock<String> = OnceLock::new();
-    POLICY.get_or_init(|| {
+///
+/// `space_hosts` is the source expression for the hosts of spaces, such
+/// as `https://*.example-apps.com`, or empty where spaces are on the
+/// Hub's own host. It is allowed as a form target because Chromium also
+/// applies `form-action` to the redirects that follow a form: without
+/// it, the way from the sign-in form back to the space is blocked.
+pub fn content_security_policy(space_hosts: &str) -> String {
+    static STYLE_HASH: OnceLock<String> = OnceLock::new();
+    let hash = STYLE_HASH.get_or_init(|| {
         let style = TEMPLATE
             .split_once("<style>")
             .and_then(|(_, rest)| rest.split_once("</style>"))
             .map_or("", |(style, _)| style);
-        let hash = STANDARD.encode(Sha256::digest(style.as_bytes()));
-        format!(
-            "default-src 'none'; style-src 'sha256-{hash}'; form-action 'self'; \
-             frame-ancestors 'none'; base-uri 'none'"
-        )
-    })
+        STANDARD.encode(Sha256::digest(style.as_bytes()))
+    });
+    let targets = if space_hosts.is_empty() {
+        "'self'".to_owned()
+    } else {
+        format!("'self' {space_hosts}")
+    };
+    format!(
+        "default-src 'none'; style-src 'sha256-{hash}'; form-action {targets}; \
+         frame-ancestors 'none'; base-uri 'none'"
+    )
 }
 
 /// What a page says besides its form.
@@ -109,10 +120,10 @@ pub fn page(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(content_security_policy()),
-    );
+    let policy = content_security_policy(&crate::config::space_host_sources(&app.config));
+    if let Ok(policy) = HeaderValue::from_str(&policy) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, policy);
+    }
     response
 }
 
@@ -141,10 +152,21 @@ mod tests {
             !TEMPLATE.contains(" style="),
             "inline styles need a looser policy"
         );
-        let policy = content_security_policy();
+        let policy = content_security_policy("");
         assert!(policy.starts_with("default-src 'none'; style-src 'sha256-"));
         assert!(!policy.contains("unsafe"));
-        assert!(policy.contains("form-action 'self'"));
+        assert!(policy.contains("form-action 'self';"));
+        assert!(policy.contains("frame-ancestors 'none'"));
+    }
+
+    #[test]
+    fn a_form_may_be_followed_to_the_hosts_of_spaces_and_nowhere_else() {
+        let policy = content_security_policy("https://*.example-apps.com");
+        assert!(
+            policy.contains("; form-action 'self' https://*.example-apps.com; "),
+            "{policy}"
+        );
+        assert!(policy.contains("default-src 'none'"));
         assert!(policy.contains("frame-ancestors 'none'"));
     }
 

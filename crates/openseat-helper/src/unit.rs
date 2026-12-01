@@ -1,37 +1,39 @@
 //! The unit templates for instances, builds and probes: the sandbox, in
 //! one place.
 //!
-//! NOT VERIFIED. The specification leaves the unit template open (stage 1,
-//! section 6, question Q8) until experiments E1 to E11 have been run on an
-//! Ubuntu 24.04 host. This machine has no systemd, so no unit built here
-//! has ever been started. Every property below is a first attempt that
-//! those experiments must confirm or change; none of it is an established
-//! security boundary. What is tested here is only that a request yields
-//! exactly the intended list of properties and that each renders to the
-//! D-Bus type systemd documents for it.
+//! Each group of properties was run against systemd 255 of Ubuntu 24.04
+//! (experiments E1 to E7, E11; `docs/research/experiments-systemd.md` in
+//! the specification repository). That systemd ran in private PID and
+//! mount namespaces of a virtual machine whose control groups have no
+//! memory, pids or cpu controller. So the limits below were accepted by
+//! systemd and were NOT seen to be enforced (E5), and nothing here has
+//! run on a normally booted host. `request::Helper::probe` measures on
+//! each host what really holds.
 //!
-//! The intent of each group of properties, and the experiment that must
-//! settle it:
-//!
-//! *   Identity: a numeric user and group chosen by the helper (E6).
+//! *   Identity: a numeric user and group chosen by the helper, with an
+//!     account written by `users` (E6). Verified.
 //! *   Filesystem: an empty root (`TemporaryFileSystem=/`) plus the listed
 //!     paths, so `/run/dbus` and the data directory are absent (E2).
+//!     Verified.
 //! *   Environment: not a property at all. The unit's standard input is
 //!     the Hub's environment file, opened by the helper without following
 //!     a link, and the unit's first program is this helper's `launch`
 //!     command, which reads it and then runs the application (E1).
+//!     Verified.
 //! *   Socket: the instance's runtime directory is the only writable path
 //!     outside its data and temporary directories; a default access list
-//!     there plus `UMask=0007` lets the Hub open the socket (E3). Measured
-//!     on this machine: with umask 022 the list alone does not.
-//! *   Network: a private network namespace for `network = deny`; else
-//!     address rules that deny loopback, link-local and the host's own
-//!     addresses, and a rule that denies binding any port (E4). With
-//!     `network = allow` an instance shares the host's namespace of
-//!     abstract Unix sockets: a known gap E4 must measure.
-//! *   Limits: cgroup CPU, memory and process limits (E5).
-//! *   System calls: the `@system-service` allow-list (E7).
-//! *   Output: appended to a log file the helper opened (E11 for rotation).
+//!     there plus `UMask=0007` lets the Hub open the socket (E3). Verified.
+//! *   Network: a private network namespace for `network = deny`
+//!     (verified); else address rules that deny loopback, link-local and
+//!     the host's own addresses (verified). With `network = allow` a unit
+//!     can still listen on a TCP port and reach abstract Unix sockets:
+//!     NOT solved, see `instance_network` (E4).
+//! *   Limits: cgroup CPU, memory and process limits (E5). NOT verified.
+//! *   System calls: the `@system-service` allow-list (E7). Verified with
+//!     FastAPI, numpy, pandas and Shiny for Python.
+//! *   Output: appended to a log file the helper opened; the Hub can
+//!     rotate it by copying and truncating (E11).
+//! *   Temporary files: private, memory-backed, size-limited (E11).
 
 use crate::files::Owner;
 use openseat_types::helper_protocol::Procedure;
@@ -187,6 +189,45 @@ pub struct Host {
     pub launcher: PathBuf,
     /// The host's own addresses, which no instance may connect to.
     pub addresses: Vec<Net>,
+    /// Variables of the helper's own environment that builds get too:
+    /// what an operator sets on the helper's service at a site whose
+    /// network inspects TLS. See `build_variables`.
+    pub build_env: Vec<(String, String)>,
+}
+
+/// The variables a build takes from the helper's environment. The same
+/// three the Hub passes to builds on the `process` backend.
+pub const BUILD_ENV_FROM_HELPER: [&str; 3] = ["SSL_CERT_FILE", "UV_NATIVE_TLS", "UV_SYSTEM_CERTS"];
+
+/// Picks the build variables out of an environment. `SSL_CERT_FILE` is
+/// kept only when it is a plain absolute path, because the file is made
+/// visible inside every build unit.
+pub fn build_variables(
+    environment: impl Iterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = environment
+        .filter(|(name, value)| {
+            BUILD_ENV_FROM_HELPER.contains(&name.as_str())
+                && !value.is_empty()
+                && !value.contains('\0')
+                && (name != "SSL_CERT_FILE" || plain_absolute(Path::new(value)))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Whether a path is absolute and has no `.` or `..` part. Judged on the
+/// text, because the path is later given to systemd as text.
+fn plain_absolute(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    text.starts_with('/')
+        && text
+            .split('/')
+            .skip(1)
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 /// System paths every unit sees, read-only. Everything else of the host is
@@ -247,11 +288,48 @@ const LINK_LOCAL_V6: Net = Net::new(
 const ANY_V4: Net = Net::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0);
 const ANY_V6: Net = Net::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0);
 
+/// The smallest and largest size of a unit's temporary directories.
+const TMP_MIN: u64 = 16 * 1024 * 1024;
+const TMP_MAX: u64 = 1024 * 1024 * 1024;
+
+/// The size of a unit's `/tmp` (shared with `/var/tmp`) and of its
+/// `/dev/shm`: half its memory limit, within fixed bounds. They are
+/// memory-backed, so what is written there counts against the memory limit
+/// where the kernel enforces one.
+pub fn tmp_size(memory_bytes: u64) -> u64 {
+    (memory_bytes / 2).clamp(TMP_MIN, TMP_MAX)
+}
+
+/// The filesystems made for every unit: an empty read-only root, and
+/// private, size-limited temporary directories.
+///
+/// Found by experiment (E2, E11): `PrivateTmp` puts `/tmp` on the host's
+/// disk without a size limit, and `PrivateDevices` leaves `/dev/shm` the
+/// host's own, shared by every unit. Both are replaced here, and
+/// `/dev/hugepages` is covered by an empty directory.
+fn filesystems(tmp_bytes: u64) -> Vec<(String, String)> {
+    let tmp = format!("rw,nosuid,nodev,size={tmp_bytes},mode=1777");
+    let shm = format!("rw,nosuid,nodev,noexec,size={tmp_bytes},mode=1777");
+    vec![
+        ("/".to_owned(), "ro".to_owned()),
+        ("/tmp".to_owned(), tmp.clone()),
+        ("/var/tmp".to_owned(), tmp),
+        ("/dev/shm".to_owned(), shm),
+        ("/dev/hugepages".to_owned(), "ro,size=0".to_owned()),
+    ]
+}
+
 /// The properties every unit has, whatever it runs.
-fn sandbox(user: Owner, read_only: Vec<Bind>, writable: Vec<Bind>) -> Vec<Property> {
+fn sandbox(
+    user: Owner,
+    read_only: Vec<Bind>,
+    writable: Vec<Bind>,
+    tmp_bytes: u64,
+) -> Vec<Property> {
     use Value::{Bool, U32, U64};
     vec![
-        // Identity. Numeric, chosen by the helper; no account is needed.
+        // Identity. Numeric, chosen by the helper. systemd needs an
+        // account for the id; see `users`.
         prop("User", s(user.uid.to_string())),
         prop("Group", s(user.gid.to_string())),
         prop("NoNewPrivileges", Bool(true)),
@@ -263,14 +341,19 @@ fn sandbox(user: Owner, read_only: Vec<Bind>, writable: Vec<Bind>) -> Vec<Proper
         // group is the space's own, so this opens nothing to anyone else.
         prop("UMask", U32(0o007)),
         // Filesystem: an empty root, then only what is listed.
-        prop(
-            "TemporaryFileSystem",
-            Value::TmpFs(vec![("/".to_owned(), "ro".to_owned())]),
-        ),
+        prop("TemporaryFileSystem", Value::TmpFs(filesystems(tmp_bytes))),
         prop("BindReadOnlyPaths", Value::Binds(read_only)),
         prop("BindPaths", Value::Binds(writable)),
         prop("MountAPIVFS", Bool(true)),
-        prop("PrivateTmp", Bool(true)),
+        // The control-group tree names every other unit, and with it every
+        // other instance. A temporary filesystem over it is not applied
+        // by systemd 255 (tried); making it inaccessible is.
+        prop(
+            "InaccessiblePaths",
+            Value::List(vec!["/sys/fs/cgroup".to_owned()]),
+        ),
+        // systemd would otherwise bind the unit's own pressure file there.
+        prop("MemoryPressureWatch", s("off")),
         prop("PrivateDevices", Bool(true)),
         prop("PrivateIPC", Bool(true)),
         prop("RemoveIPC", Bool(true)),
@@ -301,7 +384,10 @@ fn sandbox(user: Owner, read_only: Vec<Bind>, writable: Vec<Bind>) -> Vec<Proper
         ),
         // EPERM, so that a refused call is an error and not a kill.
         prop("SystemCallErrorNumber", Value::I32(1)),
-        // No port can be bound: every listener is a Unix socket.
+        // Meant to stop a unit from binding a port. Found by experiment
+        // (E4): Ubuntu 24.04 builds systemd without the BPF framework, so
+        // this is accepted and has NO effect there. It stays for hosts
+        // where it works; the probe measures what really holds.
         prop("SocketBindDeny", Value::BindRules(vec![(0, 0, 0, 0)])),
         // Output goes to a file, never to a pipe someone must keep open.
         prop("StandardOutputFileDescriptor", Value::Fd(Handle::Log)),
@@ -399,19 +485,40 @@ pub fn instance(host: &Host, p: &InstanceParams<'_>) -> Unit {
             Value::Fd(Handle::Environment),
         ),
     ];
-    properties.extend(sandbox(p.user, read_only_binds(&extra), writable));
+    properties.extend(sandbox(
+        p.user,
+        read_only_binds(&extra),
+        writable,
+        tmp_size(p.limits.memory.as_bytes()),
+    ));
     properties.extend(limits(
         p.limits.cpu,
         p.limits.memory.as_bytes(),
         Some(p.limits.pids),
     ));
-    match p.network {
-        Network::Deny => {
-            // A network namespace of its own: no route anywhere, and no
-            // other unit's abstract sockets.
-            properties.push(prop("PrivateNetwork", Value::Bool(true)));
-            properties.push(families(&["AF_UNIX"]));
-        }
+    properties.extend(instance_network(host, p.network));
+    Unit {
+        name: instance_unit(p.instance_id),
+        properties,
+    }
+}
+
+/// The network properties of an instance.
+///
+/// KNOWN GAPS with `network = allow`, measured in experiment E4 on Ubuntu
+/// 24.04: the unit shares the host's network namespace, so it can listen
+/// on a TCP port (`SocketBindDeny` has no effect there) and can reach the
+/// abstract Unix sockets of the host and of other such units. The probe
+/// reports both, and the Hub then does not count `network_policy` and
+/// `peer_isolation` as present.
+fn instance_network(host: &Host, network: Network) -> Vec<Property> {
+    match network {
+        // A network namespace of its own: no route anywhere, and no
+        // other unit's abstract sockets.
+        Network::Deny => vec![
+            prop("PrivateNetwork", Value::Bool(true)),
+            families(&["AF_UNIX"]),
+        ],
         Network::Allow => {
             let mut denied = vec![LOOPBACK_V4, LOOPBACK_V6, LINK_LOCAL_V4, LINK_LOCAL_V6];
             for net in &host.addresses {
@@ -419,15 +526,30 @@ pub fn instance(host: &Host, p: &InstanceParams<'_>) -> Unit {
                     denied.push(*net);
                 }
             }
-            properties.push(prop("PrivateNetwork", Value::Bool(false)));
-            properties.push(families(&["AF_UNIX", "AF_INET", "AF_INET6"]));
-            properties.push(prop("IPAddressDeny", Value::Nets(denied)));
+            vec![
+                prop("PrivateNetwork", Value::Bool(false)),
+                families(&["AF_UNIX", "AF_INET", "AF_INET6"]),
+                prop("IPAddressDeny", Value::Nets(denied)),
+            ]
         }
     }
-    Unit {
-        name: instance_unit(p.instance_id),
-        properties,
-    }
+}
+
+/// The network properties of a build: its proxy on the loopback address
+/// and nothing else.
+///
+/// KNOWN GAP: systemd's address rules have no port, so a build can connect
+/// to every loopback port of the host, not only to its proxy (E4).
+fn build_network() -> Vec<Property> {
+    vec![
+        prop("PrivateNetwork", Value::Bool(false)),
+        families(&["AF_UNIX", "AF_INET", "AF_INET6"]),
+        prop("IPAddressDeny", Value::Nets(vec![ANY_V4, ANY_V6])),
+        prop(
+            "IPAddressAllow",
+            Value::Nets(vec![Net::host(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))]),
+        ),
+    ]
 }
 
 /// The values of a build's unit. Limits and tools come from the helper's
@@ -602,13 +724,31 @@ fn build_environment(p: &BuildParams<'_>) -> Vec<String> {
 /// connect to every loopback port of the host, not only to its proxy.
 /// Experiment E4 must find a way to narrow it (for example a network
 /// namespace with one forwarded port) before this is a boundary.
-pub fn build(_host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
+pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
     let commands = build_commands(p)?;
     let root = interpreter_root(p.interpreter);
     let mut extra: Vec<&Path> = vec![p.uv];
     if let Some(root) = &root {
         extra.push(root);
     }
+    // The operator's certificate file must be readable where it is named.
+    let certificates = host
+        .build_env
+        .iter()
+        .find(|(name, _)| name == "SSL_CERT_FILE")
+        .map(|(_, value)| PathBuf::from(value));
+    if let Some(file) = &certificates
+        && !file.starts_with("/etc/ssl")
+        && !file.starts_with("/etc/ca-certificates")
+    {
+        extra.push(file);
+    }
+    let mut environment = build_environment(p);
+    environment.extend(
+        host.build_env
+            .iter()
+            .map(|(name, value)| format!("{name}={value}")),
+    );
     let writable = vec![Bind::same(p.build_dir), Bind::same(p.environment)];
     let timeout = u64::try_from(p.timeout.as_micros()).unwrap_or(u64::MAX);
     let mut properties = vec![
@@ -623,109 +763,92 @@ pub fn build(_host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
             "WorkingDirectory",
             s(path_text(&p.build_dir.join("project"))),
         ),
-        prop("Environment", Value::List(build_environment(p))),
+        prop("Environment", Value::List(environment)),
         prop("StandardInputFileDescriptor", Value::Fd(Handle::Null)),
         // For a oneshot unit the commands run while it starts.
         prop("TimeoutStartUSec", Value::U64(timeout)),
     ];
-    properties.extend(sandbox(p.user, read_only_binds(&extra), writable));
-    properties.extend(limits(p.cpu, p.memory_bytes, None));
-    properties.push(prop("PrivateNetwork", Value::Bool(false)));
-    properties.push(families(&["AF_UNIX", "AF_INET", "AF_INET6"]));
-    properties.push(prop("IPAddressDeny", Value::Nets(vec![ANY_V4, ANY_V6])));
-    properties.push(prop(
-        "IPAddressAllow",
-        Value::Nets(vec![Net::host(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))]),
+    properties.extend(sandbox(
+        p.user,
+        read_only_binds(&extra),
+        writable,
+        tmp_size(p.memory_bytes),
     ));
+    properties.extend(limits(p.cpu, p.memory_bytes, None));
+    properties.extend(build_network());
     Ok(Unit {
         name: build_unit(p.build_id),
         properties,
     })
 }
 
-/// A forbidden action a probe unit attempts. The probe passes when the
-/// action fails.
-///
-/// DRAFT: the request format has no operation that starts a probe yet, so
-/// nothing reaches this template. It is here because the sandbox belongs
-/// in one place and `openseat-hub check` will need it.
+/// Which sandbox a probe unit gets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Probe {
-    /// Read the Hub's database.
-    ReadDatabase,
-    /// See the system bus socket.
-    SystemBus,
-    /// Connect to the host's loopback address.
-    ConnectLoopback,
-    /// See a process that is not the probe's own.
-    ListProcesses,
+pub enum ProbeProfile {
+    /// An instance with this network setting.
+    Instance(Network),
+    /// An environment build.
+    Build,
 }
 
-impl Probe {
-    pub const ALL: [Probe; 4] = [
-        Probe::ReadDatabase,
-        Probe::SystemBus,
-        Probe::ConnectLoopback,
-        Probe::ListProcesses,
-    ];
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Probe::ReadDatabase => "read-database",
-            Probe::SystemBus => "system-bus",
-            Probe::ConnectLoopback => "connect-loopback",
-            Probe::ListProcesses => "list-processes",
-        }
-    }
-
-    /// A shell command that succeeds when the forbidden action succeeded.
-    fn attempt(self, database: &Path) -> String {
-        match self {
-            // The path is the helper's own, from its configuration.
-            Probe::ReadDatabase => format!("test -e '{}'", path_text(database)),
-            Probe::SystemBus => "test -e /run/dbus/system_bus_socket".to_owned(),
-            Probe::ConnectLoopback => "exec 3<>/dev/tcp/127.0.0.1/22".to_owned(),
-            Probe::ListProcesses => "test -e /proc/1/cmdline".to_owned(),
-        }
-    }
+/// The values of a probe's unit.
+#[derive(Clone, Debug)]
+pub struct ProbeParams<'a> {
+    /// The unit's name, `openseat-p-<run>-<role>.service`.
+    pub name: String,
+    pub profile: ProbeProfile,
+    pub user: Owner,
+    /// Paths the probe may write to, as an instance may write to its data
+    /// and runtime directories and a build to its two directories.
+    pub writable: &'a [&'a Path],
+    /// Further paths the probe sees read-only, as an instance sees its
+    /// bundle and environment.
+    pub read_only: &'a [&'a Path],
+    /// The arguments of the helper's `probe-inside` command.
+    pub arguments: &'a [String],
+    pub cpu: f64,
+    pub memory_bytes: u64,
+    pub pids: Option<u32>,
 }
 
-/// The unit of a probe: the sandbox of an instance with `network = allow`,
-/// no bundle, and one fixed command. `database` must not contain a quote.
-pub fn probe(host: &Host, probe: Probe, user: Owner, database: &Path, scratch: &Path) -> Unit {
-    let attempt = probe.attempt(database);
-    // Exit 0 when the action was refused.
-    let script = format!("if ( {attempt} ) 2>/dev/null; then exit 1; else exit 0; fi");
+/// The unit of a probe: exactly the sandbox of an instance or of a build,
+/// running the helper's own `probe-inside` command, which attempts the
+/// forbidden actions and prints what happened. Nothing of a request is in
+/// it.
+pub fn probe(host: &Host, p: &ProbeParams<'_>) -> Unit {
+    let launcher = path_text(&host.launcher);
+    let mut argv = vec![launcher.clone(), "probe-inside".to_owned()];
+    argv.extend(p.arguments.iter().cloned());
+    let mut extra: Vec<&Path> = vec![&host.launcher];
+    extra.extend(p.read_only);
     let mut properties = vec![
-        prop(
-            "Description",
-            s(format!("True Open Seat probe {}", probe.name())),
-        ),
-        prop("Type", s("oneshot")),
+        prop("Description", s("True Open Seat isolation probe")),
+        prop("Type", s("exec")),
         prop(
             "ExecStartEx",
             Value::Exec(vec![Exec {
-                path: "/bin/bash".to_owned(),
-                argv: vec!["/bin/bash".to_owned(), "-c".to_owned(), script],
+                path: launcher,
+                argv,
                 flags: vec!["no-env-expand".to_owned()],
             }]),
         ),
         prop("StandardInputFileDescriptor", Value::Fd(Handle::Null)),
-        prop("TimeoutStartUSec", Value::U64(10_000_000)),
+        // A probe that hangs is ended.
+        prop("RuntimeMaxUSec", Value::U64(60_000_000)),
     ];
     properties.extend(sandbox(
-        user,
-        read_only_binds(&[]),
-        vec![Bind::same(scratch)],
+        p.user,
+        read_only_binds(&extra),
+        p.writable.iter().map(|path| Bind::same(path)).collect(),
+        tmp_size(p.memory_bytes),
     ));
-    properties.extend(limits(0.5, 64 * 1024 * 1024, Some(16)));
-    let mut denied = vec![LOOPBACK_V4, LOOPBACK_V6, LINK_LOCAL_V4, LINK_LOCAL_V6];
-    denied.extend(host.addresses.iter().copied());
-    properties.push(prop("PrivateNetwork", Value::Bool(false)));
-    properties.push(families(&["AF_UNIX", "AF_INET", "AF_INET6"]));
-    properties.push(prop("IPAddressDeny", Value::Nets(denied)));
+    properties.extend(limits(p.cpu, p.memory_bytes, p.pids));
+    properties.extend(match p.profile {
+        ProbeProfile::Instance(network) => instance_network(host, network),
+        ProbeProfile::Build => build_network(),
+    });
     Unit {
-        name: format!("openseat-p-{}.service", probe.name()),
+        name: p.name.clone(),
         properties,
     }
 }
@@ -808,6 +931,7 @@ mod tests {
         Host {
             launcher: "/usr/lib/openseat/openseat-helper".into(),
             addresses: vec![Net::host("192.0.2.10".parse().unwrap())],
+            build_env: Vec::new(),
         }
     }
 
@@ -883,7 +1007,8 @@ mod tests {
                 "BindReadOnlyPaths",
                 "BindPaths",
                 "MountAPIVFS",
-                "PrivateTmp",
+                "InaccessiblePaths",
+                "MemoryPressureWatch",
                 "PrivateDevices",
                 "PrivateIPC",
                 "RemoveIPC",
@@ -922,10 +1047,35 @@ mod tests {
         assert_eq!(unit.get("Group"), Some(&Value::Str("61200".into())));
         assert_eq!(unit.get("NoNewPrivileges"), Some(&Value::Bool(true)));
         assert_eq!(unit.get("CapabilityBoundingSet"), Some(&Value::U64(0)));
-        assert_eq!(unit.get("PrivateTmp"), Some(&Value::Bool(true)));
+        // The host's /tmp and /dev/shm are never used: both would be
+        // shared or unlimited.
+        assert_eq!(unit.get("PrivateTmp"), None);
+        let Some(Value::TmpFs(mounts)) = unit.get("TemporaryFileSystem") else {
+            panic!()
+        };
+        let size = 1 << 30;
         assert_eq!(
-            unit.get("TemporaryFileSystem"),
-            Some(&Value::TmpFs(vec![("/".into(), "ro".into())]))
+            *mounts,
+            [
+                ("/".to_owned(), "ro".to_owned()),
+                (
+                    "/tmp".to_owned(),
+                    format!("rw,nosuid,nodev,size={size},mode=1777")
+                ),
+                (
+                    "/var/tmp".to_owned(),
+                    format!("rw,nosuid,nodev,size={size},mode=1777")
+                ),
+                (
+                    "/dev/shm".to_owned(),
+                    format!("rw,nosuid,nodev,noexec,size={size},mode=1777")
+                ),
+                ("/dev/hugepages".to_owned(), "ro,size=0".to_owned()),
+            ]
+        );
+        assert_eq!(
+            unit.get("InaccessiblePaths"),
+            Some(&Value::List(vec!["/sys/fs/cgroup".into()]))
         );
         assert_eq!(unit.get("CPUQuotaPerSecUSec"), Some(&Value::U64(1_500_000)));
         assert_eq!(unit.get("MemoryMax"), Some(&Value::U64(2 << 30)));
@@ -1173,24 +1323,143 @@ mod tests {
         assert!(binds(&unit, "BindReadOnlyPaths").contains(&"/opt/R/4.4.1".to_owned()));
     }
 
-    #[test]
-    fn a_probe_runs_one_fixed_command_in_the_same_sandbox() {
-        for kind in Probe::ALL {
-            let unit = probe(
-                &host(),
-                kind,
-                Owner {
+    fn probe_unit(profile: ProbeProfile, pids: Option<u32>) -> Unit {
+        let arguments = vec!["first".to_owned(), "uid=61400".to_owned()];
+        probe(
+            &host(),
+            &ProbeParams {
+                name: "openseat-p-abc-first.service".to_owned(),
+                profile,
+                user: Owner {
                     uid: 61400,
                     gid: 61400,
                 },
-                Path::new("/var/lib/openseat/hub.db"),
-                Path::new("/var/lib/openseat/probes/x"),
-            );
-            assert_eq!(unit.name, format!("openseat-p-{}.service", kind.name()));
-            assert_eq!(unit.get("NoNewPrivileges"), Some(&Value::Bool(true)));
-            assert_eq!(unit.get("User"), Some(&Value::Str("61400".into())));
-            assert!(unit.get("TemporaryFileSystem").is_some());
+                writable: &[Path::new("/var/lib/openseat/probes/abc/a")],
+                read_only: &[Path::new("/var/lib/openseat/probes/abc/ro")],
+                arguments: &arguments,
+                cpu: 0.2,
+                memory_bytes: 64 << 20,
+                pids,
+            },
+        )
+    }
+
+    /// The properties that make the sandbox, without those that name the
+    /// unit's own paths, command and limits.
+    fn sandbox_of(unit: &Unit) -> Vec<Property> {
+        unit.properties
+            .iter()
+            .filter(|p| {
+                ![
+                    "Description",
+                    "Type",
+                    "ExecStartEx",
+                    "WorkingDirectory",
+                    "StandardInputFileDescriptor",
+                    "RuntimeMaxUSec",
+                    "TimeoutStartUSec",
+                    "Environment",
+                    "User",
+                    "Group",
+                    "BindReadOnlyPaths",
+                    "BindPaths",
+                    "TemporaryFileSystem",
+                    "CPUQuotaPerSecUSec",
+                    "MemoryMax",
+                    "TasksMax",
+                ]
+                .contains(&p.name)
+            })
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn a_probe_has_exactly_the_sandbox_of_what_it_stands_for() {
+        let fixture = Fixture::new();
+        for network in [Network::Allow, Network::Deny] {
+            let probe = probe_unit(ProbeProfile::Instance(network), Some(24));
+            let instance = fixture.unit(network, "/usr/bin/python3.12");
+            assert_eq!(sandbox_of(&probe), sandbox_of(&instance), "{network:?}");
+            assert_eq!(probe.get("User"), Some(&Value::Str("61400".into())));
+            assert_eq!(probe.get("TasksMax"), Some(&Value::U64(24)));
+            assert_eq!(probe.get("MemoryMax"), Some(&Value::U64(64 << 20)));
         }
+        let probe = probe_unit(ProbeProfile::Build, None);
+        let build = build(&host(), &build_params(Procedure::PythonUvLock, None)).unwrap();
+        assert_eq!(sandbox_of(&probe), sandbox_of(&build));
+        assert_eq!(probe.get("TasksMax"), None);
+        // The command is the helper's own and takes nothing from a request.
+        assert_eq!(
+            probe.get("ExecStartEx"),
+            Some(&Value::Exec(vec![Exec {
+                path: "/usr/lib/openseat/openseat-helper".into(),
+                argv: vec![
+                    "/usr/lib/openseat/openseat-helper".into(),
+                    "probe-inside".into(),
+                    "first".into(),
+                    "uid=61400".into(),
+                ],
+                flags: vec!["no-env-expand".into()],
+            }]))
+        );
+        assert_eq!(
+            binds(&probe, "BindPaths"),
+            ["/var/lib/openseat/probes/abc/a"]
+        );
+        assert!(
+            binds(&probe, "BindReadOnlyPaths")
+                .contains(&"/var/lib/openseat/probes/abc/ro".to_owned())
+        );
+    }
+
+    #[test]
+    fn temporary_directories_are_half_the_memory_limit_within_bounds() {
+        assert_eq!(tmp_size(2 << 30), 1 << 30);
+        assert_eq!(tmp_size(256 << 20), 128 << 20);
+        assert_eq!(tmp_size(1 << 20), 16 << 20);
+        assert_eq!(tmp_size(u64::MAX), 1 << 30);
+    }
+
+    #[test]
+    fn only_the_three_tls_variables_pass_from_the_helper_to_builds() {
+        let found = build_variables(
+            [
+                ("SSL_CERT_FILE", "/etc/site/ca.pem"),
+                ("UV_NATIVE_TLS", "true"),
+                ("UV_SYSTEM_CERTS", ""),
+                ("HOME", "/root"),
+                ("AWS_SECRET_ACCESS_KEY", "s3cret"),
+                ("LD_PRELOAD", "/tmp/evil.so"),
+            ]
+            .into_iter()
+            .map(|(n, v)| (n.to_owned(), v.to_owned())),
+        );
+        assert_eq!(
+            found,
+            [
+                ("SSL_CERT_FILE".to_owned(), "/etc/site/ca.pem".to_owned()),
+                ("UV_NATIVE_TLS".to_owned(), "true".to_owned()),
+            ]
+        );
+        // A certificate path that is not plain is dropped, not bound.
+        for bad in ["ca.pem", "/etc/../root/ca.pem", "/etc/./ca.pem"] {
+            let found = build_variables([("SSL_CERT_FILE".to_owned(), bad.to_owned())].into_iter());
+            assert!(found.is_empty(), "{bad}");
+        }
+
+        let mut host = host();
+        host.build_env = vec![
+            ("SSL_CERT_FILE".to_owned(), "/opt/site/ca.pem".to_owned()),
+            ("UV_NATIVE_TLS".to_owned(), "true".to_owned()),
+        ];
+        let unit = build(&host, &build_params(Procedure::PythonUvLock, None)).unwrap();
+        let Some(Value::List(env)) = unit.get("Environment") else {
+            panic!()
+        };
+        assert!(env.contains(&"SSL_CERT_FILE=/opt/site/ca.pem".to_owned()));
+        assert!(env.contains(&"UV_NATIVE_TLS=true".to_owned()));
+        assert!(binds(&unit, "BindReadOnlyPaths").contains(&"/opt/site/ca.pem".to_owned()));
     }
 
     #[test]
@@ -1225,6 +1494,8 @@ mod tests {
             ("TimeoutStopUSec", "t"),
             ("SystemCallErrorNumber", "i"),
             ("SystemCallArchitectures", "as"),
+            ("InaccessiblePaths", "as"),
+            ("MemoryPressureWatch", "s"),
             ("Environment", "as"),
             ("SystemCallFilter", "(bas)"),
             ("RestrictAddressFamilies", "(bas)"),

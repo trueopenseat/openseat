@@ -1,7 +1,7 @@
 //! The configuration file, and what each crate takes from it.
 
 use openseat_auth::{AuthConfig, SpaceOrigins};
-use openseat_content::{BuiltinOptions, Limits, Registry};
+use openseat_content::{BuiltinOptions, Limits, Registry, ScriptLanguage};
 use openseat_deploy::{AddressRule, DeployConfig};
 use openseat_exec::Interpreter;
 use openseat_exec::env::BuildSettings;
@@ -84,16 +84,37 @@ pub fn hub_origin(config: &HubConfig) -> String {
 }
 
 pub fn auth_config(config: &HubConfig) -> AuthConfig {
+    let same_origin = config.content.mode == ContentMode::SameOrigin;
     let space_origins = SpaceOrigins {
         scheme: scheme(config).to_owned(),
-        domain: config.content.domain.clone().unwrap_or_default(),
+        domain: if same_origin {
+            config.server.hub_host.clone()
+        } else {
+            config.content.domain.clone().unwrap_or_default()
+        },
         port: public_port(config),
+        same_origin,
     };
     let mut auth = AuthConfig::new(hub_origin(config), space_origins);
     auth.allow_insecure_cookies = config.server.allow_insecure_cookies;
     auth.cache_ttl = config.access.cache_ttl.as_std();
     auth.max_stale = config.access.max_stale.as_std();
     auth
+}
+
+/// The hosts of spaces as a source expression of a content security
+/// policy: `<scheme>://*.<content domain>`, with the port of a
+/// development listener. Empty in `same-origin` mode, where spaces are
+/// on the Hub's own host.
+pub fn space_host_sources(config: &HubConfig) -> String {
+    match (config.content.mode, config.content.domain.as_deref()) {
+        (ContentMode::Subdomain, Some(domain)) => format!(
+            "{}://*.{}",
+            scheme(config),
+            with_port(domain, public_port(config))
+        ),
+        _ => String::new(),
+    }
 }
 
 pub fn deploy_config(config: &HubConfig) -> DeployConfig {
@@ -128,6 +149,13 @@ pub fn build_settings(config: &HubConfig) -> BuildSettings {
         BackendKind::Systemd => "systemd",
         BackendKind::Process => "process",
     };
+    let scripts = |language: ScriptLanguage| {
+        openseat_content::RUNTIME_SCRIPTS
+            .iter()
+            .filter(|script| script.language == language)
+            .map(|script| (script.file_name.to_owned(), script.text.to_owned()))
+            .collect()
+    };
     BuildSettings {
         uv: config.tools.uv.clone(),
         renv_version: config.tools.renv_version.clone(),
@@ -142,20 +170,18 @@ pub fn build_settings(config: &HubConfig) -> BuildSettings {
             .iter()
             .filter_map(|name| Some(((*name).to_owned(), std::env::var(name).ok()?)))
             .collect(),
-        // Every Python environment gets the launch scripts as it is built:
+        // Every environment gets the launch scripts of its language as it is built:
         // an environment is shared by its lockfile, whatever type the
         // space that built it has.
-        python_scripts: openseat_content::RUNTIME_SCRIPTS
-            .iter()
-            .map(|script| (script.file_name.to_owned(), script.text.to_owned()))
-            .collect(),
+        python_scripts: scripts(ScriptLanguage::Python),
+        r_scripts: scripts(ScriptLanguage::R),
+        r_platform: config.repositories.r_platform.clone(),
     }
 }
 
 /// The content types of this release, with the configured limits.
 pub fn registry(config: &HubConfig) -> openseat_types::Result<Registry> {
     Registry::builtin_with(BuiltinOptions {
-        include_unverified_r: false,
         limits: Limits {
             eval_timeout: config.content_types.eval_timeout.as_std(),
             eval_memory: config.content_types.eval_memory.as_bytes(),
@@ -193,6 +219,7 @@ mod tests {
             deploy_config(&c).address.address("sales").url,
             "https://sales.apps.example.com/"
         );
+        assert_eq!(space_host_sources(&c), "https://*.apps.example.com");
     }
 
     #[test]
@@ -208,7 +235,33 @@ mod tests {
             auth.space_origins.origin(&"sales".parse().unwrap()),
             "http://sales.apps.example.com:8080"
         );
+        assert_eq!(space_host_sources(&c), "http://*.apps.example.com:8080");
         assert!(auth.allow_insecure_cookies);
+    }
+
+    #[test]
+    fn in_same_origin_mode_a_space_is_a_path_on_the_hub_s_own_host() {
+        let c = HubConfig::parse(
+            "[server]\nhub_host = \"dev.example.com\"\nlisten = \"127.0.0.1:8080\"\n\
+             allow_insecure_cookies = true\n[content]\nmode = \"same-origin\"\n\
+             allow_insecure_same_origin = true\n[[interpreters.python]]\n\
+             version = \"3.13\"\npath = \"/usr/bin/python3\"\n",
+        )
+        .unwrap();
+        let address = deploy_config(&c).address.address("sales");
+        assert_eq!(address.url, "http://dev.example.com:8080/s/sales/");
+        assert_eq!(address.base_path, "/s/sales");
+        let auth = auth_config(&c);
+        let sales = "sales".parse().unwrap();
+        assert_eq!(
+            auth.space_origins.origin(&sales),
+            "http://dev.example.com:8080"
+        );
+        assert_eq!(
+            auth.space_origins.base(&sales),
+            "http://dev.example.com:8080/s/sales"
+        );
+        assert_eq!(space_host_sources(&c), "");
     }
 
     #[test]

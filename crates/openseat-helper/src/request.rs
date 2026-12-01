@@ -35,6 +35,7 @@ use crate::launch;
 use crate::log::{Event, Log, Record};
 use crate::systemd::{Systemd, SystemdError, stop_with_grace};
 use crate::unit::{self, BuildParams, Handles, Host, InstanceParams};
+use crate::users;
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::{
     ENV_FILE_NAME, HelperErrorCode, Operation, Outcome, PROTOCOL_VERSION, Procedure, Reply,
@@ -70,6 +71,11 @@ pub struct Policy {
     pub r_repository: Option<String>,
     pub renv_version: String,
     pub host: Host,
+    /// Where the accounts of unit users are written; see `users`.
+    pub userdb: PathBuf,
+    /// The Hub's key directory, which no unit may see. Only the probe
+    /// uses it, as something to try to list.
+    pub keys_dir: PathBuf,
 }
 
 impl Policy {
@@ -144,10 +150,12 @@ impl Policy {
             r_repository: config.repositories.r.clone(),
             renv_version: config.tools.renv_version.clone(),
             host,
+            userdb: users::default_dir(),
+            keys_dir: config.server.keys_dir.clone(),
         })
     }
 
-    fn in_range(&self, id: u32) -> bool {
+    pub(crate) fn in_range(&self, id: u32) -> bool {
         id != 0 && (self.uid_range.0..=self.uid_range.1).contains(&id)
     }
 
@@ -168,7 +176,7 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    fn new(code: HelperErrorCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: HelperErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -179,11 +187,11 @@ impl Refusal {
         Self::new(HelperErrorCode::Invalid, message)
     }
 
-    fn refused(message: impl Into<String>) -> Self {
+    pub(crate) fn refused(message: impl Into<String>) -> Self {
         Self::new(HelperErrorCode::Refused, message)
     }
 
-    fn failed(message: impl Into<String>) -> Self {
+    pub(crate) fn failed(message: impl Into<String>) -> Self {
         Self::new(HelperErrorCode::Failed, message)
     }
 }
@@ -207,7 +215,7 @@ impl From<SystemdError> for Refusal {
     }
 }
 
-type Done<T> = Result<T, Refusal>;
+pub(crate) type Done<T> = Result<T, Refusal>;
 
 /// Who sent a request, as the socket says.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -218,9 +226,9 @@ pub struct Caller {
 
 /// The helper: its policy, systemd, and its log.
 pub struct Helper {
-    policy: Policy,
-    systemd: Box<dyn Systemd>,
-    log: Log,
+    pub(crate) policy: Policy,
+    pub(crate) systemd: Box<dyn Systemd>,
+    pub(crate) log: Log,
     /// Held while directories are created, handed over or removed and
     /// while a user id is chosen, so that two requests cannot choose the
     /// same id.
@@ -253,7 +261,7 @@ fn subject(operation: &Operation) -> Option<String> {
         Operation::PrepareSpace { space_id } | Operation::RemoveSpace { space_id } => {
             format!("space {space_id}")
         }
-        Operation::List => return None,
+        Operation::List | Operation::Probe {} => return None,
     })
 }
 
@@ -291,7 +299,7 @@ impl Helper {
     pub fn handle(&self, request: &Request, caller: Caller) -> Response {
         let operation = &request.operation;
         let result = if request.version == PROTOCOL_VERSION {
-            self.perform(operation)
+            self.perform(operation, caller)
         } else {
             Err(Refusal::new(
                 HelperErrorCode::UnsupportedVersion,
@@ -328,7 +336,7 @@ impl Helper {
         }
     }
 
-    fn perform(&self, operation: &Operation) -> Done<Reply> {
+    fn perform(&self, operation: &Operation, caller: Caller) -> Done<Reply> {
         operation
             .validate(&self.policy.validation())
             .map_err(Refusal::invalid)?;
@@ -367,18 +375,19 @@ impl Helper {
                 build_id,
                 environment_key,
             } => self.finish_build(*build_id, environment_key),
+            Operation::Probe {} => self.probe(caller),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
         self.files.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn data_root(&self) -> Done<OwnedFd> {
+    pub(crate) fn data_root(&self) -> Done<OwnedFd> {
         Ok(files::open_root(self.policy.layout.data_dir())?)
     }
 
-    fn null() -> Done<std::fs::File> {
+    pub(crate) fn null() -> Done<std::fs::File> {
         std::fs::File::open("/dev/null")
             .map_err(|e| Refusal::failed(format!("cannot open /dev/null: {e}")))
     }
@@ -407,6 +416,11 @@ impl Helper {
             )));
         }
         Ok(())
+    }
+
+    /// systemd starts a unit only as a user that has an account.
+    pub(crate) fn account(&self, user: Owner) -> Done<()> {
+        users::ensure_account(&self.policy.userdb, user.uid).map_err(Refusal::failed)
     }
 
     fn open_log(&self, data: &OwnedFd, directory: &str, name: String) -> Done<OwnedFd> {
@@ -478,6 +492,7 @@ impl Helper {
             e => e.into(),
         })?;
         let user = self.user_of(&space, "the space's data directory")?;
+        self.account(user)?;
 
         // The runtime directory and the environment file in it.
         let run_root = files::open_root(&policy.run_dir)?;
@@ -583,6 +598,7 @@ impl Helper {
             }
         }
 
+        self.account(user)?;
         let log = self.open_log(&data, "logs/builds", format!("{build_id}.log"))?;
         let environment_path = layout.environment(environment_key);
         let unit = unit::build(
@@ -700,30 +716,47 @@ impl Helper {
                 }
             }
         }
+        // The users of a probe that is running.
+        if let Ok(probes) = files::open_dir(data, OsStr::new("probes")) {
+            for (name, _) in files::entries(&probes)? {
+                if let Ok(run) = files::open_dir(&probes, &name) {
+                    used.extend(files::entries(&run)?.into_iter().map(|(_, s)| s.st_uid));
+                }
+            }
+        }
         used.extend(self.systemd.list()?.into_iter().filter_map(|r| r.uid));
         Ok(used)
+    }
+
+    /// Chooses `count` different ids of the range that nothing uses. Call
+    /// with the lock held.
+    pub(crate) fn free_ids(&self, data: &OwnedFd, seed: &str, count: usize) -> Done<Vec<Owner>> {
+        let used = self.used_ids(data)?;
+        let (first, last) = self.policy.uid_range;
+        let size = u64::from(last - first) + 1;
+        let start = spread(seed) % size;
+        let found: Vec<Owner> = (0..size)
+            .map(|step| first + ((start + step) % size) as u32)
+            .filter(|id| self.policy.in_range(*id) && !used.contains(id))
+            .take(count)
+            .map(|id| Owner { uid: id, gid: id })
+            .collect();
+        if found.len() < count {
+            return Err(Refusal::failed(
+                "every id of `isolation.uid_range` is in use; widen the range or remove \
+                 spaces",
+            ));
+        }
+        Ok(found)
     }
 
     /// Chooses an id of the range that nothing uses. Call with the lock
     /// held.
     fn free_id(&self, data: &OwnedFd, seed: &str) -> Done<Owner> {
-        let used = self.used_ids(data)?;
-        let (first, last) = self.policy.uid_range;
-        let size = u64::from(last - first) + 1;
-        let start = spread(seed) % size;
-        (0..size)
-            .map(|step| first + ((start + step) % size) as u32)
-            .find(|id| self.policy.in_range(*id) && !used.contains(id))
-            .map(|id| Owner { uid: id, gid: id })
-            .ok_or_else(|| {
-                Refusal::failed(
-                    "every id of `isolation.uid_range` is in use; widen the range or remove \
-                     spaces",
-                )
-            })
+        Ok(self.free_ids(data, seed, 1)?[0])
     }
 
-    const ROOT: Owner = Owner { uid: 0, gid: 0 };
+    pub(crate) const ROOT: Owner = Owner { uid: 0, gid: 0 };
 
     fn prepare_space(&self, space: SpaceId) -> Done<Reply> {
         let _guard = self.lock();
@@ -782,8 +815,17 @@ impl Helper {
                 ));
             }
         }
+        // The account of the space's user goes with its directory.
+        let user = files::open_dir(&spaces, OsStr::new(&name))
+            .ok()
+            .and_then(|home| files::stat_at(&home, OsStr::new("data")).ok().flatten())
+            .map(|stat| stat.st_uid)
+            .filter(|uid| self.policy.in_range(*uid));
         match files::remove_tree(&spaces, OsStr::new(&name))? {
             Some(removal) => {
+                if let Some(uid) = user {
+                    users::remove_account(&self.policy.userdb, uid);
+                }
                 self.note_removal(&format!("space {space}"), &removal);
                 Ok(Reply::Done)
             }
@@ -851,6 +893,12 @@ impl Helper {
         let mut found = self.remove_unfinished(&data, key, &subject)?;
         match files::open_dir(&data, OsStr::new("builds")) {
             Ok(builds) => {
+                // The account of the build's user goes with its directory.
+                if let Some(stat) = files::stat_at(&builds, OsStr::new(&build.to_string()))?
+                    && self.policy.in_range(stat.st_uid)
+                {
+                    users::remove_account(&self.policy.userdb, stat.st_uid);
+                }
                 if let Some(removal) = files::remove_tree(&builds, OsStr::new(&build.to_string()))?
                 {
                     self.note_removal(&subject, &removal);
@@ -911,6 +959,7 @@ impl Helper {
         if let Some(removal) = files::remove_tree(&builds, OsStr::new(&name))? {
             self.note_removal(&subject, &removal);
         }
+        users::remove_account(&self.policy.userdb, user.uid);
         Ok(Reply::Done)
     }
 }

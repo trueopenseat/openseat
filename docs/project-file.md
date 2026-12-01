@@ -94,6 +94,7 @@ name the same variable, the higher one wins.
 The type settings. The content type declares which keys exist, and every
 value is text. See [content-types.md](./content-types.md) for the keys of
 each type. Write a version in quotes: `python = "3.13"`, not `python = 3.13`.
+The R types take `r = "4.3"` in the same way.
 
 ## `[capacity]`
 

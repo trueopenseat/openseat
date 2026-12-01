@@ -88,6 +88,7 @@ pub fn config() -> AuthConfig {
             scheme: "https".into(),
             domain: "example-apps.com".into(),
             port: None,
+            same_origin: false,
         },
     );
     // The real cost would make the tests take minutes.

@@ -100,6 +100,10 @@ fn kind_env(plan: &EnvironmentPlan, env_path: &Path, interpreter: &Path) -> (Env
         }
         EnvironmentPlan::RRenv { .. } => {
             fixed.insert("R_LIBS".into(), format!("{env}/library"));
+            // The host's site library and the user's are hidden: the
+            // restored library is all an instance has.
+            fixed.insert("R_LIBS_SITE".into(), format!("{env}/library"));
+            fixed.insert("R_LIBS_USER".into(), format!("{env}/library"));
             fixed.insert(
                 "PATH".into(),
                 match r_bin(interpreter) {

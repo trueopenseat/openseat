@@ -1,0 +1,6 @@
+[project]
+name = "perf-fixture-scale"
+version = "0.1.0"
+requires-python = ">=3.11"
+# No framework. `websockets` is what uvicorn speaks WebSocket with.
+dependencies = ["uvicorn", "websockets"]

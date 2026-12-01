@@ -3,8 +3,10 @@
 # and stopping the Hub's units, and creating, handing over and removing
 # directories owned by instance users.
 #
-# UNVERIFIED: the sandbox this helper builds has not been validated by the
-# experiments the specification requires. See packaging/README.md.
+# NOT YET FIT FOR UNTRUSTED CODE. The sandbox this helper builds was run
+# against systemd 255 in namespaces of a virtual machine, without resource
+# limits; THIS UNIT FILE, with its hardening, has not been started anywhere.
+# See packaging/README.md.
 
 [Unit]
 Description=True Open Seat helper (root)
@@ -35,7 +37,10 @@ CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
 RestrictAddressFamilies=AF_UNIX
 IPAddressDeny=any
 ProtectSystem=strict
-ReadWritePaths=/var/lib/openseat /run/openseat
+# /run/userdb: the accounts of unit users. systemd starts a unit only as a
+# user that has an account; the helper writes one record per unit user
+# there, which libnss-systemd makes visible.
+ReadWritePaths=/var/lib/openseat /run/openseat /run/userdb
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

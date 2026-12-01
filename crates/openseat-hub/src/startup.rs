@@ -85,6 +85,49 @@ pub fn ensure_layout(layout: &Layout) -> Result<(), String> {
     }
 }
 
+/// Has the systemd backend test, through the helper's probe units, which
+/// protections this host really provides. Until that has succeeded the
+/// backend declares every protection missing. Returns the single attempts,
+/// or why the host could not be probed. A `process` backend has nothing
+/// to establish.
+pub async fn establish(
+    handle: &BackendHandle,
+) -> Option<Result<Vec<openseat_types::helper_protocol::ProbeCheck>, String>> {
+    match handle {
+        BackendHandle::Systemd(backend) => Some(backend.establish().await.map_err(|e| e.message)),
+        BackendHandle::Process(_) => None,
+    }
+}
+
+/// How often the probe is tried again while the helper does not answer.
+const ESTABLISH_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Probes the host as the Hub starts. A helper that is not running yet
+/// does not keep the Hub from serving its API: deployments are refused
+/// meanwhile, and the probe is tried again until it has run once.
+async fn establish_at_start(handle: &BackendHandle) {
+    let Some(Err(why)) = establish(handle).await else {
+        return;
+    };
+    tracing::error!(
+        "the host's protections could not be established: {why}. Every deployment is refused \
+         until they are; trying again every {} seconds.",
+        ESTABLISH_RETRY.as_secs()
+    );
+    if let BackendHandle::Systemd(backend) = handle {
+        let backend = Arc::clone(backend);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(ESTABLISH_RETRY).await;
+                if backend.establish().await.is_ok() {
+                    tracing::info!("the host's protections have been established");
+                    return;
+                }
+            }
+        });
+    }
+}
+
 /// The backend the configuration names.
 pub fn backend(config: &HubConfig, layout: &Layout) -> BackendHandle {
     let builds = config::build_settings(config);
@@ -118,6 +161,7 @@ pub async fn build(config: HubConfig, metrics: Option<Metrics>) -> Result<Arc<Ap
             .map_err(|e| format!("the content types cannot be loaded: {}", e.message))?,
     );
     let backend_handle = backend(&config, &layout);
+    establish_at_start(&backend_handle).await;
     let backend: Arc<dyn DynBackend> = backend_handle.dynamic();
     let events = EventWriter::start(store.clone());
     let sink: Arc<dyn EventSink> = Arc::new(events.clone());
@@ -354,7 +398,13 @@ fn announce(app: &App) {
             .protections
             .iter()
             .find(|r| r.protection.as_str() == missing.as_str())
-            .map(|r| established_text(&r.instances))
+            .map(|r| {
+                if r.instances.is_present() {
+                    format!("for builds: {}", established_text(&r.builds))
+                } else {
+                    established_text(&r.instances)
+                }
+            })
             .unwrap_or_default();
         tracing::error!(
             "the required protection `{missing}` is missing ({reason}). The Hub serves its API, \

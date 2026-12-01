@@ -421,7 +421,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         // The code and the state are base64url with a dot: safe in a query.
         Ok(Authorized::Redirect(RedirectUrl::new(format!(
             "{}{CALLBACK_PATH}?code={code}&state={}",
-            self.inner.config.space_origins.origin(&space.name),
+            self.inner.config.space_origins.base(&space.name),
             state.expose()
         ))))
     }

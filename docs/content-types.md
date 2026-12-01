@@ -6,12 +6,14 @@ fits a project. `plan` returns how a bundle is restored, launched and
 checked. A definition reads only the bundle and the type settings, and
 changes nothing.
 
-This release loads three built-in types:
+This release loads five built-in types:
 
 | Type | Version of the definition | Slot unit | Default `slots_per_instance` |
 | --- | --- | --- | --- |
 | `fastapi` | 1.0.0 | request | 50 |
+| `plumber` | 0.1.0 | request | 1 |
 | `shiny-python` | 1.0.0 | session | 20 |
+| `shiny-r` | 1.0.0 | session | 20 |
 | `streamlit` | 0.1.0 | session | 10 |
 
 List what a server has:
@@ -23,7 +25,7 @@ openseat content-types list
 Operator content types, installed beside the built-in ones, are not part of
 this release.
 
-## What all three have in common
+## What the three Python types have in common
 
 *   **Lockfile.** The bundle must hold `uv.lock` or `pylock.toml` at its
     root. If both exist, `uv.lock` is used. A `requirements.txt` is not a
@@ -39,6 +41,8 @@ this release.
 *   **Listening.** The instance listens on a Unix socket that the Hub names.
     The application does not choose a port.
 *   **WebSocket.** All three types allow WebSocket connections.
+
+The two R types are described under [R types](#r-types).
 
 In a launch command, `{env}` is the environment's directory, `{socket}` the
 instance's socket, and `{base_path}` the path prefix of the space, which is
@@ -132,26 +136,101 @@ that function, the instance stops at start with the message
 
 **Slots**: one slot is one browser session.
 
-## R types: present, not loaded
+## R types
 
-`crates/openseat-content/builtin/` also holds `shiny-r.star` and
-`plumber.star`. The Hub does not load them, and `openseat content-types
-list` does not show them. A project file with `type = "shiny-r"` or
-`type = "plumber"` fails with `plan.unknown_type`.
+`shiny-r` and `plumber` have this in common:
 
-They are not verified:
+*   **Lockfile.** The bundle must hold `renv.lock` at its root, written with
+    `renv::snapshot()`. Without it the deployment fails with
+    `plan.lockfile_missing`. Only packages from a repository are restored;
+    a package from GitHub or a local file fails with
+    `restore.unsupported_source`.
+*   **Environment.** The Hub installs renv, in the version
+    `tools.renv_version` names, into a library of the build, and runs
+    `renv::restore(lockfile = "renv.lock", library = "{env}/library",
+    prompt = FALSE, clean = TRUE)`. Packages come from `repositories.r`,
+    whatever repository the lockfile names. The cache is private to the
+    build and the library holds real files, no links. Packages installed on
+    the host are hidden from the build and from the instance. Two versions
+    with the same lockfile and interpreter share one environment.
+*   **Repository.** `repositories.r` has no default. Until the operator sets
+    it, an R deployment fails with `restore.repository_denied`. See
+    [configuration.md](./configuration.md#repositories).
+*   **Interpreter.** The type setting `r` chooses it; `openseat init` writes
+    the version `renv.lock` records. `Rscript` must be in the same directory
+    as the `R` the operator listed.
+*   **Start.** R is started with `--vanilla`: the bundle's `.Rprofile`,
+    `.Renviron`, `.RData` and `renv/activate.R` are not read. Code that
+    relied on them must move into the application.
+*   **Listening.** The instance listens on a Unix socket that the Hub names.
 
-*   Their launch commands are placeholders. They name the scripts
-    `run-shiny.R` and `run-plumber.R`, which do not exist.
-*   How Shiny for R and Plumber listen on a Unix socket is an open question
-    of the specification (Q7, Q11).
-*   The text of `plumber.star` is not from the specification, which has none.
-*   The procedure that restores an R environment with renv is written and
-    has never been run: no machine it was developed on had R.
+They were confirmed with R 4.3.3, shiny 1.8.0, plumber 1.2.1, httpuv 1.6.14
+and renv 1.0.3, the versions Ubuntu 24.04 ships. Other versions have not
+been run.
 
-`openseat init` still recognises an R project from a Connect `manifest.json`
-and can write `type = "shiny-r"` or `type = "plumber"` with `--type`. Such a
-file cannot be deployed to this release.
+### `shiny-r`
+
+**Detects**: `renv.lock` with `app.R`, or with `ui.R` and `server.R`, at the
+bundle's root. Priority 1.
+
+**Needs in the lockfile**: `shiny`. Without it the deployment fails with
+`plan.missing_package`.
+
+**Type settings**:
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `appdir` | path | `"."` | The directory that holds `app.R`, or `ui.R` and `server.R`. |
+| `r` | version | unset | The R version. |
+
+**Launch**:
+
+```text
+{r}/Rscript --vanilla {env}/openseat/run-shiny.R <appdir> {socket}
+```
+
+`run-shiny.R` is a script of the Hub, written into every R environment it
+builds. It calls `shiny::runApp` with the socket's path as the port, which
+is how Shiny is told to listen on a Unix socket.
+
+**Readiness**: `GET /` every second until the answer is 200.
+
+**Slots**: one slot is one browser session. A session stays on its instance.
+A browser whose WebSocket drops gets a new session when it connects again:
+Shiny does not resume the old one, and what the session held is gone.
+
+### `plumber`
+
+**Detects**: `plumber.R` at the bundle's root and a `renv.lock` that lists
+the `plumber` package. Priority 0.
+
+**Needs in the lockfile**: `plumber`. The entrypoint file must be in the
+bundle; if it is absent the deployment fails with
+`plan.invalid_project_file`.
+
+**Type settings**:
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `entrypoint` | path | `"plumber.R"` | The file that defines the API. |
+| `r` | version | unset | The R version. |
+
+**Launch**:
+
+```text
+{r}/Rscript --vanilla {env}/openseat/run-plumber.R <entrypoint> {socket}
+```
+
+`run-plumber.R` is a script of the Hub. Plumber's own `run` listens on TCP
+only, so the script hands the router to httpuv, which listens on the socket.
+The documentation pages that `run` adds (`/__docs__/`, `/openapi.json`) are
+not served. The working directory is the directory of the entrypoint.
+
+**Readiness**: `GET /` every second until the answer is 200 or 404.
+
+**Slots**: one slot is one request in progress, and the default is one slot
+per instance, because R serves one request at a time. WebSocket connections
+are not allowed.
 
 ## What the application sees
 

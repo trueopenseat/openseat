@@ -12,8 +12,8 @@ or `rsconnect`. This page maps the terms and settings, and says what
 | FastAPI (`python-fastapi`) | `fastapi` | available |
 | Shiny for Python (`python-shiny`) | `shiny-python` | available |
 | Streamlit (`python-streamlit`) | `streamlit` | available |
-| Shiny for R (`shiny`) | `shiny-r` | not available; the definition is not loaded |
-| Plumber (`api`) | `plumber` | not available; the definition is not loaded |
+| Shiny for R (`shiny`) | `shiny-r` | available where the operator has set up R; a bundle's `.Rprofile` is not run |
+| Plumber (`api`) | `plumber` | available where the operator has set up R; the documentation pages are not served |
 | Anything else: R Markdown, Quarto, Dash, Flask, Bokeh, notebooks, scheduled reports | none | not available |
 
 Read the status in [install.md](./install.md#read-this-first) first. This
@@ -92,8 +92,8 @@ App modes that are recognised:
 | `python-fastapi` | `fastapi` |
 | `python-shiny` | `shiny-python` |
 | `python-streamlit` | `streamlit` |
-| `shiny` | `shiny-r` (not deployable in this release) |
-| `api` | `plumber` (not deployable in this release) |
+| `shiny` | `shiny-r` |
+| `api` | `plumber` |
 
 Any other app mode is noted and gives no type.
 

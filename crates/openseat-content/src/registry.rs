@@ -45,11 +45,6 @@ impl DefinitionSource {
 /// Which built-in definitions a registry holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BuiltinOptions {
-    /// Also load `shiny-r` and `plumber`. Their launch commands are
-    /// placeholders: the experiments that decide how R listens on a Unix
-    /// socket have not been run. Both are listed with `verified = false`.
-    /// For development and tests only.
-    pub include_unverified_r: bool,
     pub limits: Limits,
 }
 
@@ -216,19 +211,15 @@ impl Registry {
         Ok(Registry { limits, types })
     }
 
-    /// The confirmed built-in types, `fastapi`, `shiny-python` and
-    /// `streamlit`, with the default limits.
+    /// The built-in types, `fastapi`, `plumber`, `shiny-python`, `shiny-r`
+    /// and `streamlit`, with the default limits.
     pub fn builtin() -> Result<Registry> {
         Self::builtin_with(BuiltinOptions::default())
     }
 
     /// The built-in types an operator's configuration asks for.
     pub fn builtin_with(options: BuiltinOptions) -> Result<Registry> {
-        let mut definitions = crate::confirmed_definitions();
-        if options.include_unverified_r {
-            definitions.extend(crate::unverified_r_definitions());
-        }
-        Self::load(&definitions, options.limits)
+        Self::load(&crate::confirmed_definitions(), options.limits)
     }
 
     pub fn limits(&self) -> &Limits {

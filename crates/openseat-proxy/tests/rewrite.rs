@@ -6,8 +6,8 @@ use common::TestSigner;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use openseat_proxy::forward::Forwarded;
 use openseat_proxy::rewrite::{
-    Outgoing, bearer, identity_token, is_hub_cookie, request_headers, response_headers,
-    rewrite_set_cookie, strip_hub_cookies,
+    Outgoing, bearer, confine_set_cookie, confine_to_prefix, identity_token, is_hub_cookie,
+    request_headers, response_headers, rewrite_set_cookie, strip_hub_cookies,
 };
 use openseat_types::id::{ContentSessionId, SpaceId, TokenId, UserId};
 use openseat_types::ports::{Credential, SignPurpose, Signer, Viewer};
@@ -60,6 +60,7 @@ fn rewritten(
             space_id: SpaceId::new(),
             signer: &TestSigner,
             forwarded: &forwarded,
+            prefix: "",
             request_id: "req-1",
             websocket: ws,
             now_s: 1_800_000_000,
@@ -335,6 +336,7 @@ fn the_viewer_is_named_in_headers_and_in_a_signed_token() {
             space_id: space,
             signer: &TestSigner,
             forwarded: &forwarded,
+            prefix: "",
             request_id: "req-1",
             websocket: false,
             now_s: 1_800_000_000,
@@ -550,4 +552,85 @@ fn a_header_spelled_with_an_underscore_never_reaches_an_instance() {
             "identity headers: {identity}"
         );
     }
+}
+
+#[test]
+fn under_a_path_prefix_the_instance_is_told_the_prefix_and_a_client_cannot_say_it() {
+    let mut map = headers(&[("x-forwarded-prefix", "/admin"), ("accept", "*/*")]);
+    let forwarded = forwarded();
+    let outgoing = |prefix| Outgoing {
+        viewer: None,
+        identity_headers: false,
+        space_id: SpaceId::new(),
+        signer: &TestSigner,
+        forwarded: &forwarded,
+        prefix,
+        request_id: "req-1",
+        websocket: false,
+        now_s: 1_800_000_000,
+    };
+    request_headers(&mut map, &outgoing("/s/sales"));
+    let sent: Vec<&str> = map
+        .get_all("x-forwarded-prefix")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(sent, ["/s/sales"]);
+    // At the root of a host there is no prefix, and the client's is gone.
+    let mut map = headers(&[("x-forwarded-prefix", "/admin")]);
+    request_headers(&mut map, &outgoing(""));
+    assert!(!map.contains_key("x-forwarded-prefix"));
+}
+
+#[test]
+fn under_a_path_prefix_an_application_s_cookies_stay_inside_the_prefix() {
+    let confine = |value: &str| {
+        String::from_utf8(confine_set_cookie(value.as_bytes(), "/s/sales")).unwrap()
+    };
+    // The application names its own root, or a path below it.
+    assert_eq!(confine("sid=1; Path=/"), "sid=1; Path=/s/sales/");
+    assert_eq!(
+        confine("sid=1; HttpOnly; path=/admin; Secure"),
+        "sid=1; HttpOnly; Path=/s/sales/admin; Secure"
+    );
+    // A path it already wrote with the prefix is kept.
+    assert_eq!(confine("sid=1; Path=/s/sales"), "sid=1; Path=/s/sales");
+    assert_eq!(confine("sid=1; Path=/s/sales/x"), "sid=1; Path=/s/sales/x");
+    // Another space's path, the Hub's, and lookalikes are not inside.
+    assert_eq!(
+        confine("sid=1; Path=/s/other/"),
+        "sid=1; Path=/s/sales/s/other/"
+    );
+    assert_eq!(
+        confine("sid=1; Path=/s/salesx"),
+        "sid=1; Path=/s/sales/s/salesx"
+    );
+    assert_eq!(confine("sid=1; Path=/auth"), "sid=1; Path=/s/sales/auth");
+    assert_eq!(confine("sid=1; Path="), "sid=1; Path=/s/sales/");
+    assert_eq!(confine("sid=1; Path=x"), "sid=1; Path=/s/sales/");
+    // Every `Path` is rewritten: a browser uses the last one.
+    assert_eq!(
+        confine("sid=1; Path=/s/sales/; Path=/"),
+        "sid=1; Path=/s/sales/; Path=/s/sales/"
+    );
+    // Without a `Path` the browser's default is already inside.
+    assert_eq!(confine("sid=1; Max-Age=5"), "sid=1; Max-Age=5");
+    assert_eq!(confine("pathological=Path=/"), "pathological=Path=/");
+
+    let mut map = headers(&[
+        ("set-cookie", "app=1; Domain=example.com; Path=/"),
+        ("set-cookie", "__Secure-openseat_content=stolen; Path=/"),
+        ("service-worker-allowed", "/"),
+        ("content-type", "text/html"),
+    ]);
+    confine_to_prefix(&mut map, "/s/sales");
+    response_headers(&mut map, "req-9", &[], false);
+    let cookies: Vec<&str> = map
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(cookies, ["app=1; Path=/s/sales/"]);
+    assert!(!map.contains_key("service-worker-allowed"));
+    assert_eq!(get(&map, "content-type"), Some("text/html"));
 }

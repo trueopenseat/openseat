@@ -46,12 +46,21 @@ pub use registry::{
     SpaceInfo, TypeInfo,
 };
 
+/// The language of the environment a launch script is written into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptLanguage {
+    Python,
+    R,
+}
+
 /// A file the Hub installs into an environment for a content type's launch
 /// command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuntimeScript {
     /// The content type whose plans name the script.
     pub content_type: &'static str,
+    /// Environments of this language get the script as they are built.
+    pub language: ScriptLanguage,
     /// The file's name. A plan refers to it as
     /// `{env}/<ENV_SCRIPT_DIR>/<file_name>`.
     pub file_name: &'static str,
@@ -66,38 +75,51 @@ pub const ENV_SCRIPT_DIR: &str = "openseat";
 /// does not fit.
 pub const RUN_STREAMLIT: RuntimeScript = RuntimeScript {
     content_type: "streamlit",
+    language: ScriptLanguage::Python,
     file_name: "run-streamlit.py",
     text: include_str!("../runtime/run-streamlit.py"),
 };
 
-/// Every launch script the built-in types need. The procedure that restores
-/// a Python environment writes them into it.
-pub const RUNTIME_SCRIPTS: &[RuntimeScript] = &[RUN_STREAMLIT];
+/// Starts a Shiny for R application on the instance's Unix socket.
+/// Confirmed for shiny 1.8.0 with httpuv 1.6.14 on R 4.3.3.
+pub const RUN_SHINY_R: RuntimeScript = RuntimeScript {
+    content_type: "shiny-r",
+    language: ScriptLanguage::R,
+    file_name: "run-shiny.R",
+    text: include_str!("../runtime/run-shiny.R"),
+};
 
-/// The definitions confirmed for launching on a Unix socket.
+/// Starts a Plumber API on the instance's Unix socket. Confirmed for
+/// plumber 1.2.1 with httpuv 1.6.14 on R 4.3.3.
+pub const RUN_PLUMBER: RuntimeScript = RuntimeScript {
+    content_type: "plumber",
+    language: ScriptLanguage::R,
+    file_name: "run-plumber.R",
+    text: include_str!("../runtime/run-plumber.R"),
+};
+
+/// Every launch script the built-in types need. The procedure that restores
+/// an environment writes the scripts of its language into it.
+pub const RUNTIME_SCRIPTS: &[RuntimeScript] = &[RUN_STREAMLIT, RUN_SHINY_R, RUN_PLUMBER];
+
+/// The built-in definitions. Each is confirmed for launching on a Unix
+/// socket.
 ///
-/// Their text is the specification's, with one change: `streamlit.star`
+/// Their text is the specification's, with these changes: `streamlit.star`
 /// fails with `plan.invalid_project_file` when its entrypoint is absent,
 /// because the code the specification's text uses there,
-/// `plan.entrypoint_missing`, is not an error code.
+/// `plan.entrypoint_missing`, is not an error code; `shiny-r.star` has the
+/// launch command the experiments found and asks for the shiny package in
+/// the lockfile; `plumber.star` has no text in the specification.
 pub fn confirmed_definitions() -> Vec<DefinitionSource> {
     vec![
         DefinitionSource::new("fastapi.star", include_str!("../builtin/fastapi.star")),
+        DefinitionSource::new("plumber.star", include_str!("../builtin/plumber.star")),
         DefinitionSource::new(
             "shiny-python.star",
             include_str!("../builtin/shiny-python.star"),
         ),
+        DefinitionSource::new("shiny-r.star", include_str!("../builtin/shiny-r.star")),
         DefinitionSource::new("streamlit.star", include_str!("../builtin/streamlit.star")),
-    ]
-}
-
-/// The R definitions. Not confirmed: their launch commands are placeholders,
-/// and the launch scripts they name (`run-shiny.R`, `run-plumber.R`) do not
-/// exist. The text of `plumber.star` is not from the specification, which
-/// has none.
-pub fn unverified_r_definitions() -> Vec<DefinitionSource> {
-    vec![
-        DefinitionSource::new("shiny-r.star", include_str!("../builtin/shiny-r.star")).unverified(),
-        DefinitionSource::new("plumber.star", include_str!("../builtin/plumber.star")).unverified(),
     ]
 }

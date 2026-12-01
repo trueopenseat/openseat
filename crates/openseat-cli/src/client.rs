@@ -72,8 +72,13 @@ pub struct Client {
 }
 
 fn agent(long: bool) -> ureq::Agent {
+    // The provider is named here: ureq is built without one of its own,
+    // so that it brings no list of root certificates with it.
     let tls = ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .unversioned_rustls_crypto_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
         .build();
     let builder = ureq::Agent::config_builder()
         .tls_config(tls)

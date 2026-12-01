@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# Builds the release artefacts of stage 1:
+#
+#   openseat-hub_<version>_amd64.deb
+#       The Debian package for Ubuntu 24.04, x86_64: the Hub, the helper,
+#       the client, the units, the sysusers and tmpfiles entries, the
+#       example configuration, and a pinned uv binary.
+#   openseat-<version>-x86_64-unknown-linux-gnu.tar.gz
+#       The client alone.
+#
+# Each gets a SHA-256 checksum file beside it. With --sign each also gets
+# a detached signature.
+#
+# Usage: scripts/build-release.sh [--sign] [--skip-build] [--out <dir>]
+#
+#   --sign        Sign the artefacts with the GnuPG key named by
+#                 OPENSEAT_SIGNING_KEY. Fails at once if it is unset.
+#   --skip-build  Use the binaries already in target/release.
+#   --out <dir>   Where the artefacts go. Default: target/dist.
+#
+# Run it on Ubuntu 24.04, x86_64: the binaries link the C library of the
+# machine that builds them. Needs cargo, dpkg-deb, curl, sha256sum, tar,
+# gzip and strip.
+set -euo pipefail
+
+# The uv the Hub was tested with. The checksum is the one published with
+# the release, in uv-x86_64-unknown-linux-gnu.tar.gz.sha256. To move to
+# another uv: change both, run the end-to-end tests, then release.
+UV_VERSION="0.11.32"
+UV_ARCHIVE="uv-x86_64-unknown-linux-gnu.tar.gz"
+UV_SHA256="aab924fd522efd06f1c5f3b93a243864fc453132c94b2dc49f1371b528a4b967"
+UV_URL="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${UV_ARCHIVE}"
+
+TARGET="x86_64-unknown-linux-gnu"
+DEB_ARCH="amd64"
+
+die() {
+    echo "build-release: $*" >&2
+    exit 1
+}
+
+sign=0
+skip_build=0
+out=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --sign) sign=1 ;;
+    --skip-build) skip_build=1 ;;
+    --out)
+        [ $# -ge 2 ] || die "--out needs a directory"
+        out="$2"
+        shift
+        ;;
+    -h | --help)
+        sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+        exit 0
+        ;;
+    *) die "unknown argument '$1'; see --help" ;;
+    esac
+    shift
+done
+
+# ---------------------------------------------------------------------------
+# SIGNING. Asked for and impossible is an error before any work is done:
+# a release must not come out unsigned because a variable was forgotten.
+# This step has never been run with a real release key; none exists yet.
+if [ "$sign" -eq 1 ]; then
+    [ -n "${OPENSEAT_SIGNING_KEY:-}" ] ||
+        die "--sign was given but OPENSEAT_SIGNING_KEY is not set. Set it to the id of the GnuPG key to sign with, or leave out --sign."
+    command -v gpg >/dev/null || die "--sign needs gpg"
+    gpg --batch --list-secret-keys "$OPENSEAT_SIGNING_KEY" >/dev/null 2>&1 ||
+        die "gpg has no secret key '$OPENSEAT_SIGNING_KEY'"
+fi
+# ---------------------------------------------------------------------------
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+for tool in cargo dpkg-deb curl sha256sum tar gzip strip; do
+    command -v "$tool" >/dev/null || die "'$tool' is needed and was not found"
+done
+[ "$(uname -m)" = "x86_64" ] || die "this script builds for x86_64 only; this machine is $(uname -m)"
+
+# The one version of the workspace.
+version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"
+[ -n "$version" ] || die "no version found in [workspace.package] of Cargo.toml"
+control_version="$(sed -n 's/^Version: *//p' packaging/deb/control)"
+[ "$control_version" = "$version" ] ||
+    die "packaging/deb/control says version $control_version, Cargo.toml says $version"
+
+out="${out:-$root/target/dist}"
+work="$root/target/release-work"
+downloads="$root/target/release-downloads"
+rm -rf "$work"
+mkdir -p "$out" "$work" "$downloads"
+out="$(cd "$out" && pwd)"
+
+# Files in the archives carry one time, so that two builds of one commit
+# differ only in what the compiler made different.
+epoch="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || date +%s)}"
+
+# --- 1. binaries -----------------------------------------------------------
+if [ "$skip_build" -eq 0 ]; then
+    cargo build --release --locked -p openseat-hub -p openseat-helper -p openseat-cli
+fi
+bin="$root/target/release"
+for name in openseat-hub openseat-helper openseat; do
+    [ -x "$bin/$name" ] || die "$bin/$name is missing; build without --skip-build"
+done
+reported="$("$bin/openseat" --version | awk '{print $NF}')"
+[ "$reported" = "$version" ] ||
+    die "target/release/openseat reports version $reported, not $version; it is stale"
+
+# --- 2. the pinned uv ------------------------------------------------------
+uv_archive="$downloads/uv-${UV_VERSION}-${UV_ARCHIVE}"
+check_uv() {
+    echo "${UV_SHA256}  ${uv_archive}" | sha256sum --check --status
+}
+if [ ! -f "$uv_archive" ] || ! check_uv; then
+    rm -f "$uv_archive"
+    curl --fail --location --silent --show-error --retry 3 -o "$uv_archive.part" "$UV_URL"
+    mv "$uv_archive.part" "$uv_archive"
+fi
+check_uv || die "the downloaded $UV_ARCHIVE does not have the pinned SHA-256 $UV_SHA256; nothing was packaged"
+mkdir -p "$work/uv"
+tar -xzf "$uv_archive" -C "$work/uv" --strip-components=1 --no-same-owner
+[ "$("$work/uv/uv" --version | awk '{print $2}')" = "$UV_VERSION" ] ||
+    die "the unpacked uv does not report version $UV_VERSION"
+
+# --- 3. the Debian package -------------------------------------------------
+pkg="$work/deb"
+put() { # put <mode> <source> <path in the package>
+    install -D -m "$1" "$2" "$pkg/$3"
+}
+put 0755 "$bin/openseat-hub" usr/bin/openseat-hub
+put 0755 "$bin/openseat" usr/bin/openseat
+# The helper stays under /usr/lib/openseat: its unit and every instance
+# unit name it there.
+put 0755 "$bin/openseat-helper" usr/lib/openseat/openseat-helper
+put 0755 "$work/uv/uv" usr/lib/openseat/uv
+strip --strip-unneeded "$pkg/usr/bin/openseat-hub" "$pkg/usr/bin/openseat" \
+    "$pkg/usr/lib/openseat/openseat-helper"
+put 0644 packaging/openseat-hub.service usr/lib/systemd/system/openseat-hub.service
+put 0644 packaging/openseat-helper.service usr/lib/systemd/system/openseat-helper.service
+put 0644 packaging/openseat-helper.socket usr/lib/systemd/system/openseat-helper.socket
+put 0644 packaging/openseat.sysusers usr/lib/sysusers.d/openseat.conf
+put 0644 packaging/openseat.tmpfiles usr/lib/tmpfiles.d/openseat.conf
+doc="usr/share/doc/openseat-hub"
+# Not under /usr/share/doc: the post-installation script copies it, and
+# an installation may be set to leave documentation out.
+put 0644 packaging/hub.toml.example usr/share/openseat/hub.toml.example
+put 0644 NOTICE "$doc/NOTICE"
+gzip -9 -n -c CHANGELOG.md >"$work/changelog.gz"
+put 0644 "$work/changelog.gz" "$doc/changelog.gz"
+cat >"$work/copyright" <<COPYRIGHT
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: True Open Seat Hub
+Source: https://github.com/trueopenseat/openseat
+
+Files: *
+Copyright: 2026 trueseat (https://github.com/trueseat) and contributors
+License: Apache-2.0
+ On Debian systems the full text of the Apache License, Version 2.0 is in
+ /usr/share/common-licenses/Apache-2.0.
+ .
+ The binaries are linked with the Rust crates listed in Cargo.lock of the
+ source, each under a permissive licence; see deny.toml there.
+
+Files: usr/lib/openseat/uv
+Copyright: 2026 Astral Software Inc.
+License: Apache-2.0 or MIT
+ uv ${UV_VERSION}, unchanged, from
+ ${UV_URL}
+ (SHA-256 of the archive: ${UV_SHA256}).
+COPYRIGHT
+put 0644 "$work/copyright" "$doc/copyright"
+
+mkdir -p "$pkg/DEBIAN"
+installed_kib="$(du -sk --exclude=DEBIAN "$pkg" | cut -f1)"
+awk -v size="$installed_kib" '
+    { print }
+    /^Architecture:/ { print "Installed-Size: " size }
+' packaging/deb/control >"$pkg/DEBIAN/control"
+install -m 0755 packaging/deb/postinst "$pkg/DEBIAN/postinst"
+install -m 0755 packaging/deb/prerm "$pkg/DEBIAN/prerm"
+find "$pkg" -exec touch -h -d "@$epoch" {} +
+
+deb="$out/openseat-hub_${version}_${DEB_ARCH}.deb"
+rm -f "$deb"
+SOURCE_DATE_EPOCH="$epoch" dpkg-deb --root-owner-group -Zxz --build "$pkg" "$deb" >/dev/null
+
+# --- 4. the client archive -------------------------------------------------
+cli_name="openseat-${version}-${TARGET}"
+cli_dir="$work/$cli_name"
+install -D -m 0755 "$pkg/usr/bin/openseat" "$cli_dir/openseat"
+install -m 0644 LICENSE NOTICE README.md "$cli_dir/"
+cli="$out/$cli_name.tar.gz"
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
+    -C "$work" -cf - "$cli_name" | gzip -9 -n >"$cli"
+
+# --- 5. checksums, and signatures if asked ---------------------------------
+artefacts=("$(basename "$deb")" "$(basename "$cli")")
+cd "$out"
+for file in "${artefacts[@]}"; do
+    sha256sum "$file" >"$file.sha256"
+    rm -f "$file.asc"
+    if [ "$sign" -eq 1 ]; then
+        # SIGNING, second part. See the note at the top of this script.
+        gpg --batch --yes --local-user "$OPENSEAT_SIGNING_KEY" \
+            --armor --detach-sign --output "$file.asc" "$file"
+        gpg --batch --verify "$file.asc" "$file" 2>/dev/null ||
+            die "the signature of $file does not verify"
+    fi
+done
+
+echo "Release artefacts in $out:"
+for file in "${artefacts[@]}"; do
+    echo "  $file"
+    echo "  $file.sha256"
+    if [ "$sign" -eq 1 ]; then echo "  $file.asc"; fi
+done
+if [ "$sign" -eq 0 ]; then echo "Not signed: run again with --sign and OPENSEAT_SIGNING_KEY for a release."; fi

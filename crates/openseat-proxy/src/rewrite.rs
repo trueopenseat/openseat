@@ -32,6 +32,7 @@ pub const REQUEST_ID: HeaderName = HeaderName::from_static("x-openseat-request-i
 pub const FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 pub const FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 pub const FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+pub const FORWARDED_PREFIX: HeaderName = HeaderName::from_static("x-forwarded-prefix");
 
 /// Headers that belong to one connection and are never passed on.
 const HOP_BY_HOP: [&str; 9] = [
@@ -192,6 +193,10 @@ pub struct Outgoing<'a> {
     pub space_id: SpaceId,
     pub signer: &'a dyn Signer,
     pub forwarded: &'a Forwarded,
+    /// The path prefix the proxy removed from the request's path, such as
+    /// `/s/sales`; empty for a space at the root of a host. It is sent as
+    /// `X-Forwarded-Prefix`.
+    pub prefix: &'a str,
     pub request_id: &'a str,
     /// A WebSocket upgrade: the upgrade headers are put back.
     pub websocket: bool,
@@ -261,9 +266,71 @@ pub fn request_headers(headers: &mut HeaderMap, out: &Outgoing<'_>) {
         }
     }
 
+    if !out.prefix.is_empty()
+        && let Ok(value) = HeaderValue::from_str(out.prefix)
+    {
+        headers.insert(FORWARDED_PREFIX, value);
+    }
+
     if out.websocket {
         headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
         headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+    }
+}
+
+/// A `Set-Cookie` value of an application limited to the space's path
+/// prefix `base`, such as `/s/sales`. A `Path` inside the prefix is kept.
+/// Any other absolute path is what the application sees of its own
+/// address, so the prefix is put in front of it. A cookie without a
+/// `Path` is left alone: the browser limits it to the directory of the
+/// request's path, which is inside the prefix.
+pub fn confine_set_cookie(value: &[u8], base: &str) -> Vec<u8> {
+    let mut parts = value.split(|&b| b == b';');
+    let mut out = parts.next().unwrap_or_default().to_vec();
+    for attribute in parts {
+        let mut halves = attribute.splitn(2, |&b| b == b'=');
+        let key = halves.next().unwrap_or_default().trim_ascii();
+        out.push(b';');
+        if !key.eq_ignore_ascii_case(b"path") {
+            out.extend_from_slice(attribute);
+            continue;
+        }
+        let path = halves.next().unwrap_or_default().trim_ascii();
+        let inside = path
+            .strip_prefix(base.as_bytes())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"));
+        out.extend_from_slice(b" Path=");
+        if inside {
+            out.extend_from_slice(path);
+        } else {
+            out.extend_from_slice(base.as_bytes());
+            if path.starts_with(b"/") {
+                out.extend_from_slice(path);
+            } else {
+                out.push(b'/');
+            }
+        }
+    }
+    out
+}
+
+/// What is done to an instance's answer where spaces share a host, as the
+/// core specification has it for its `host` mode: cookies are limited to
+/// the space's path, and `Service-Worker-Allowed` is removed so that a
+/// space cannot register a worker over other paths of the host. Call it
+/// before [`response_headers`].
+pub fn confine_to_prefix(headers: &mut HeaderMap, base: &str) {
+    headers.remove("service-worker-allowed");
+    let cookies: Vec<HeaderValue> = headers
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|value| {
+            HeaderValue::from_bytes(&confine_set_cookie(value.as_bytes(), base)).ok()
+        })
+        .collect();
+    headers.remove(SET_COOKIE);
+    for cookie in cookies {
+        headers.append(SET_COOKIE, cookie);
     }
 }
 

@@ -634,6 +634,65 @@ async fn the_content_session_flow_completes_and_returns_to_the_page_asked_for() 
 }
 
 #[tokio::test]
+async fn in_same_origin_mode_the_flow_returns_under_the_space_s_path_on_the_hub_host() {
+    let mut config = config();
+    config.space_origins = crate::SpaceOrigins {
+        scheme: "http".into(),
+        domain: "hub.example.com".into(),
+        port: Some(8080),
+        same_origin: true,
+    };
+    let hub = hub_with(config).await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let space = hub.space("sales", &alice, Visibility::Private).await;
+    let other = hub.space("other", &alice, Visibility::Private).await;
+    let signed_in = hub.sign_in("alice").await;
+    let decider = hub.auth.decider();
+
+    let path = ReturnPath::new("/s/sales/report?tab=2").unwrap();
+    let start = decider.begin_content_session(space.id, &path).await;
+    let outcome = hub
+        .auth
+        .authorize(Some(&signed_in.value), space.id, &start.state)
+        .await
+        .unwrap();
+    let Authorized::Redirect(url) = outcome else {
+        panic!("{outcome:?}");
+    };
+    let (address, query) = url.as_str().split_once('?').unwrap();
+    assert_eq!(
+        address,
+        "http://hub.example.com:8080/s/sales/.openseat/callback"
+    );
+    let code = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("code="))
+        .unwrap();
+    let code = AuthCode::new(code);
+
+    // One host for every space does not make a code good for another.
+    let stolen = decider
+        .finish_content_session(other.id, &code, &start.state)
+        .await
+        .unwrap_err();
+    assert_eq!(stolen.code, ErrorCode::AuthForbidden);
+    // The attempt used the code up, as any presentation does.
+    let (state, code) = hub
+        .code_for(&signed_in, &space, "/s/sales/report?tab=2")
+        .await;
+    let grant = decider
+        .finish_content_session(space.id, &code, &state)
+        .await
+        .unwrap();
+    assert_eq!(grant.return_path.as_str(), "/s/sales/report?tab=2");
+    let viewer = decider.session(&grant.session).await.unwrap();
+    assert_eq!(
+        decider.may_open(Visitor::Viewer(&viewer), other.id).await,
+        AccessDecision::Deny
+    );
+}
+
+#[tokio::test]
 async fn a_callback_whose_state_does_not_match_is_refused() {
     let hub = hub().await;
     let alice = hub.user("alice", ServerRole::Publisher).await;

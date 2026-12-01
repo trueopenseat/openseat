@@ -221,6 +221,11 @@ pub struct BuildSettings {
     /// the build because the finished tree is read-only, and on a backend
     /// with separate users is not the Hub's to change afterwards.
     pub python_scripts: Vec<(String, String)>,
+    /// The same for every R environment.
+    pub r_scripts: Vec<(String, String)>,
+    /// `repositories.r_platform`: the distribution name a Package Manager
+    /// repository serves pre-built packages under, such as `noble`.
+    pub r_platform: String,
 }
 
 impl Default for BuildSettings {
@@ -229,7 +234,8 @@ impl Default for BuildSettings {
             uv: PathBuf::from("/usr/lib/openseat/uv"),
             renv_version: "1.1.4".to_owned(),
             allowed_hosts: vec!["pypi.org".to_owned(), "files.pythonhosted.org".to_owned()],
-            r_repository: "https://packagemanager.posit.co/cran/latest".to_owned(),
+            // No default: the operator names the repository.
+            r_repository: String::new(),
             python: Vec::new(),
             r: Vec::new(),
             timeout: Duration::from_secs(30 * 60),
@@ -237,6 +243,8 @@ impl Default for BuildSettings {
             backend: "process".to_owned(),
             extra_env: BTreeMap::new(),
             python_scripts: Vec::new(),
+            r_scripts: Vec::new(),
+            r_platform: "noble".to_owned(),
         }
     }
 }
@@ -466,6 +474,14 @@ impl EnvBuilder {
         info.check(&self.settings.allowed_hosts)?;
 
         let (language, installed, recorded, tool_version) = if expect_r {
+            if self.settings.r_repository.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::RestoreRepositoryDenied,
+                    "this server has no R package repository: `repositories.r` is not set, \
+                     and it has no default. The operator sets it to the https URL of a \
+                     CRAN-like repository and adds its host to `repositories.allowed_hosts`",
+                ));
+            }
             let r_host = lock_hosts::host_of(&self.settings.r_repository).map_err(|why| {
                 Error::new(
                     ErrorCode::RestoreRepositoryDenied,
@@ -728,12 +744,13 @@ impl EnvBuilder {
                 return Err(classify_failure(step, code, &tail, &report));
             }
         }
-        if spec.kind == EnvKind::RRenv {
-            r_renv::finish(env_dir).map_err(|e| fs_error("cannot write the launch script", e))?;
+        let scripts = if spec.kind == EnvKind::RRenv {
+            &self.settings.r_scripts
         } else {
-            write_scripts(env_dir, &self.settings.python_scripts)
-                .map_err(|e| fs_error("cannot write the launch scripts", e))?;
-        }
+            &self.settings.python_scripts
+        };
+        write_scripts(env_dir, scripts)
+            .map_err(|e| fs_error("cannot write the launch scripts", e))?;
         let record = EnvRecord {
             key: spec.key.clone(),
             kind: spec.kind,
@@ -1414,12 +1431,13 @@ mod tests {
             let env = dir.path().join(format!("env-{kind:?}"));
             std::fs::create_dir(&env).unwrap();
             std::os::unix::fs::symlink(&outside, env.join(SCRIPT_DIR)).unwrap();
-            let written = if kind == EnvKind::RRenv {
-                r_renv::finish(&env)
+            let name = if kind == EnvKind::RRenv {
+                "run-x.R"
             } else {
-                let scripts = vec![("run-x.py".to_owned(), "print('x')\n".to_owned())];
-                write_scripts(&env, &scripts)
+                "run-x.py"
             };
+            let scripts = vec![(name.to_owned(), "x\n".to_owned())];
+            let written = write_scripts(&env, &scripts);
             let err = written.unwrap_err();
             assert!(err.to_string().contains("link"), "{err}");
         }
@@ -1444,7 +1462,8 @@ mod tests {
         ] {
             std::os::unix::fs::symlink(&file, planted).unwrap();
         }
-        r_renv::finish(&env).unwrap();
+        let scripts = vec![("run-shiny.R".to_owned(), "shiny::runApp()\n".to_owned())];
+        write_scripts(&env, &scripts).unwrap();
         write_in_env(&env, None, RECORD_FILE, b"{}").unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "untouched");
         assert!(

@@ -35,6 +35,11 @@ pub fn cli_binary() -> PathBuf {
     static BUILT: OnceLock<PathBuf> = OnceLock::new();
     BUILT
         .get_or_init(|| {
+            // Host tests run as a user that cannot write to the build
+            // directory; their runner builds the CLI first and names it.
+            if let Some(built) = std::env::var_os("OPENSEAT_CLI_BINARY") {
+                return PathBuf::from(built);
+            }
             let hub = hub_binary();
             let dir = hub.parent().expect("the binary is in a directory");
             let release = dir.ends_with("release");
@@ -331,6 +336,13 @@ pub struct Hub {
 impl Hub {
     /// Writes the configuration. Nothing runs yet.
     pub fn new() -> Hub {
+        Self::with_content(&format!(
+            "mode = \"subdomain\"\ndomain = \"{CONTENT_DOMAIN}\"\n"
+        ))
+    }
+
+    /// The same Hub with another `[content]` table.
+    pub fn with_content(content: &str) -> Hub {
         // A short path: instance sockets live below it, and a socket's
         // path has little room.
         let dir = tempfile::Builder::new()
@@ -343,7 +355,7 @@ impl Hub {
             "[server]\nhub_host = \"{HUB_HOST}\"\nlisten = \"127.0.0.1:{port}\"\n\
              data_dir = \"{root}/data\"\nkeys_dir = \"{root}/keys\"\n\
              allow_insecure_cookies = true\n\n\
-             [content]\nmode = \"subdomain\"\ndomain = \"{CONTENT_DOMAIN}\"\n\n\
+             [content]\n{content}\n\
              [tools]\nuv = \"{}\"\n\n\
              [[interpreters.python]]\nversion = \"{}\"\npath = \"{PYTHON}\"\n\n\
              [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n",
@@ -351,6 +363,22 @@ impl Hub {
             python_version(),
         );
         std::fs::write(dir.path().join("hub.toml"), config).unwrap();
+        Hub {
+            dir,
+            port,
+            child: None,
+        }
+    }
+
+    /// A Hub whose whole configuration the test writes itself, from the
+    /// Hub's directory and port. Nothing runs yet.
+    pub fn with_config(config: impl FnOnce(&Path, u16) -> String) -> Hub {
+        let dir = tempfile::Builder::new()
+            .prefix("osh")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let port = free_port();
+        std::fs::write(dir.path().join("hub.toml"), config(dir.path(), port)).unwrap();
         Hub {
             dir,
             port,

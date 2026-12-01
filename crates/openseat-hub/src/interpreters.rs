@@ -140,11 +140,28 @@ pub fn run_command() -> String {
                 # path = \"/usr/bin/python3.13\"\n"
             .to_owned();
     }
-    format!(
+    let mut out = format!(
         "# Paste into hub.toml, and remove what publishers should not use.\n\n{}",
         to_toml(&python, &r)
-    )
+    );
+    if !r.is_empty() {
+        out.push_str(R_REPOSITORY_NOTE);
+    }
+    out
 }
+
+/// Printed when R is found: R content also needs a repository, and that
+/// setting has no default.
+pub const R_REPOSITORY_NOTE: &str = "\
+# R content also needs a package repository, which has no default. Set it,
+# and allow its host, for example:
+#
+# [repositories]
+# r = \"https://<a CRAN-like repository>\"
+# allowed_hosts = [\"pypi.org\", \"files.pythonhosted.org\", \"<its host>\"]
+#
+# `Rscript` must be in the same directory as each `R` listed above.
+";
 
 #[cfg(test)]
 mod tests {
@@ -202,6 +219,14 @@ mod tests {
             PathBuf::from("/opt/py \"x\"/bin/python3")
         );
         assert_eq!(config.interpreters.r[0].path, PathBuf::from("/usr/bin/R"));
+    }
+
+    #[test]
+    fn the_note_about_the_r_repository_is_only_comments() {
+        assert!(R_REPOSITORY_NOTE.lines().all(|line| line.starts_with('#')));
+        assert!(R_REPOSITORY_NOTE.contains("no default"));
+        let parsed: toml::Table = R_REPOSITORY_NOTE.parse().unwrap();
+        assert!(parsed.is_empty());
     }
 
     #[test]

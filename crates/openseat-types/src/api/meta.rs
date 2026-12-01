@@ -17,6 +17,17 @@ pub enum ContentMode {
     SameOrigin,
 }
 
+/// In `same-origin` mode a space is served under this path of the Hub's
+/// own host, followed by `/<space>/`. The same form as the `host` mode of
+/// the core specification, so that an application sees one kind of prefix.
+pub const SAME_ORIGIN_PREFIX: &str = "/s";
+
+/// The path prefix of a space in `same-origin` mode, without a trailing
+/// `/`: `/s/<space>`.
+pub fn same_origin_base_path(space: &str) -> String {
+    format!("{SAME_ORIGIN_PREFIX}/{space}")
+}
+
 /// The answer of `GET /meta`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Meta {

@@ -102,6 +102,34 @@ async fn check_interpreters(
     }
 }
 
+/// Why R environments cannot be built with this configuration, if they
+/// cannot. `repositories.r` has no default: the operator chooses where R
+/// packages come from.
+pub fn r_repository_problem(config: &HubConfig) -> Option<String> {
+    let Some(url) = config.repositories.r.as_deref().filter(|u| !u.is_empty()) else {
+        return Some(
+            "`repositories.r` is not set, so no R environment can be built. Set it to the \
+             https URL of a CRAN-like repository, for example a Package Manager snapshot, \
+             and add its host to `repositories.allowed_hosts`"
+                .to_owned(),
+        );
+    };
+    match openseat_exec::env::lock_hosts::host_of(url) {
+        Err(why) => Some(format!(
+            "`repositories.r` is `{url}`, which {why}; set it to an https URL"
+        )),
+        Ok(host) => {
+            let allowed = config.repositories.allowed_hosts.iter();
+            (!allowed.map(|h| h.to_ascii_lowercase()).any(|h| h == host)).then(|| {
+                format!(
+                    "`repositories.r` names the host `{host}`, which is not in \
+                     `repositories.allowed_hosts`; add it there"
+                )
+            })
+        }
+    }
+}
+
 /// Checks a configuration that parsed. Returns the report and whether
 /// the Hub would serve deployments with it.
 pub async fn report(config: &HubConfig) -> (String, bool) {
@@ -109,7 +137,11 @@ pub async fn report(config: &HubConfig) -> (String, bool) {
     let mut problems = 0u32;
     let layout = config::layout(config);
     let backend_config = config.default_backend();
-    let backend = startup::backend(config, &layout).dynamic();
+    let handle = startup::backend(config, &layout);
+    // On the systemd backend the helper now attempts each forbidden action
+    // in probe units; nothing is taken from a setting.
+    let probed = startup::establish(&handle).await;
+    let backend = handle.dynamic();
     let caps = backend.capabilities();
 
     // The standing warning of a testing-only backend is the first line.
@@ -176,12 +208,62 @@ pub async fn report(config: &HubConfig) -> (String, bool) {
         }
     }
 
+    if !config.interpreters.r.is_empty() {
+        let _ = writeln!(out, "R packages:");
+        for interpreter in &config.interpreters.r {
+            let rscript = interpreter.path.with_file_name("Rscript");
+            if !rscript.is_file() {
+                problems += 1;
+                let _ = writeln!(
+                    out,
+                    "  PROBLEM: {} is missing; the Hub runs `Rscript` from the directory \
+                     of the `R` that [[interpreters.r]] lists",
+                    rscript.display()
+                );
+            }
+        }
+        match r_repository_problem(config) {
+            None => {
+                let _ = writeln!(
+                    out,
+                    "  repository: {} (platform `{}`), renv {}",
+                    config.repositories.r.as_deref().unwrap_or_default(),
+                    config.repositories.r_platform,
+                    config.tools.renv_version
+                );
+            }
+            Some(problem) => {
+                problems += 1;
+                let _ = writeln!(out, "  PROBLEM: {problem}");
+            }
+        }
+    }
+
     let required = config.required_protections(backend_config);
     let _ = writeln!(
         out,
         "backend `{}` ({:?}): the six protections",
         backend_config.name, backend_config.kind
     );
+    match &probed {
+        Some(Ok(checks)) => {
+            let refused = checks
+                .iter()
+                .filter(|c| c.outcome == openseat_types::helper_protocol::ProbeOutcome::Refused)
+                .count();
+            let _ = writeln!(
+                out,
+                "  probed now: the helper attempted {} forbidden actions in probe units; {} \
+                 were refused",
+                checks.len(),
+                refused
+            );
+        }
+        Some(Err(why)) => {
+            let _ = writeln!(out, "  NOT PROBED: {why}");
+        }
+        None => {}
+    }
     for report in &caps.protections {
         let name = report.protection.as_str();
         let protection = Protection::ALL.into_iter().find(|p| p.as_str() == name);
@@ -206,6 +288,28 @@ pub async fn report(config: &HubConfig) -> (String, bool) {
                      `isolation.protection_missing` until it is present"
                 );
             }
+        }
+    }
+
+    // Each attempt that did not end refused, by name: what an operator
+    // must look at, and what a protection above was judged from.
+    if let Some(Ok(checks)) = &probed {
+        let open: Vec<_> = checks
+            .iter()
+            .filter(|c| c.outcome != openseat_types::helper_protocol::ProbeOutcome::Refused)
+            .collect();
+        if !open.is_empty() {
+            let _ = writeln!(out, "attempts that were not refused:");
+        }
+        for check in open {
+            let _ = writeln!(
+                out,
+                "  {} ({}, {:?}): {}",
+                check.name,
+                check.protection.as_str(),
+                check.scope,
+                check.detail
+            );
         }
     }
 
@@ -272,6 +376,48 @@ mod tests {
         assert!(text.contains("uv: NOT FOUND"), "{text}");
         assert!(!ok);
         assert!(text.trim_end().ends_with("problem(s) to fix"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_r_interpreter_without_a_repository_is_a_problem_that_names_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = process_config(dir.path(), "/nonexistent/python3");
+        // Without R, nothing is said about R packages.
+        assert!(r_repository_problem(&base).is_some());
+        let (text, _) = report(&base).await;
+        assert!(!text.contains("R packages:"), "{text}");
+
+        let with_r = |repository: &str| {
+            let mut config = base.clone();
+            config.interpreters.r.push(Interpreter {
+                version: "4.3.3".into(),
+                path: "/nonexistent/bin/R".into(),
+            });
+            config.repositories.r = (!repository.is_empty()).then(|| repository.to_owned());
+            config
+        };
+        let (text, ok) = report(&with_r("")).await;
+        assert!(!ok);
+        assert!(text.contains("`repositories.r` is not set"), "{text}");
+        assert!(
+            text.contains("/nonexistent/bin/Rscript is missing"),
+            "{text}"
+        );
+
+        let problem = r_repository_problem(&with_r("http://cran.example/")).unwrap();
+        assert!(problem.contains("is not an https URL"), "{problem}");
+        let problem = r_repository_problem(&with_r("https://CRAN.example/cran/latest")).unwrap();
+        assert!(problem.contains("`cran.example`"), "{problem}");
+        assert!(problem.contains("repositories.allowed_hosts"), "{problem}");
+
+        let mut good = with_r("https://cran.example/cran/latest");
+        good.repositories.allowed_hosts.push("Cran.Example".into());
+        assert_eq!(r_repository_problem(&good), None);
+        let (text, _) = report(&good).await;
+        assert!(
+            text.contains("repository: https://cran.example/cran/latest (platform `noble`)"),
+            "{text}"
+        );
     }
 
     #[tokio::test]

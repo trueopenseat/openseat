@@ -22,16 +22,45 @@ jobs:
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      # The R end-to-end tests fail on a machine without R, so that R
+      # content is never silently untested. The libraries are what the
+      # fixtures' packages need where the repository has no pre-built one.
+      - name: Install R
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends r-base-core r-base-dev \
+            libuv1-dev zlib1g-dev libsodium-dev libicu-dev libcurl4-openssl-dev
+      # The browser tests (acceptance test G-5) fail on a machine without
+      # Node, Playwright and its Chromium, so that they are never silently
+      # skipped. This step has not been run on a hosted runner yet.
+      - name: Install Playwright
+        run: |
+          npm install --global playwright@1.63.0
+          echo "NODE_PATH=$(npm root --global)" >> "$GITHUB_ENV"
+          sudo env "PATH=$PATH" npx playwright install --with-deps chromium
       - name: Format
         run: cargo fmt --all --check
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Dependency rule
         run: cargo xtask check-deps
+      # Licences, security advisories, banned crates and sources, by the
+      # policy in deny.toml. The binary is pinned by version and checksum.
+      - name: Licences and advisories
+        env:
+          DENY_VERSION: "0.22.2"
+          DENY_SHA256: "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf"
+        run: |
+          name="cargo-deny-${DENY_VERSION}-x86_64-unknown-linux-musl"
+          curl -LsSf -o "$RUNNER_TEMP/$name.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${DENY_VERSION}/$name.tar.gz"
+          echo "${DENY_SHA256}  $RUNNER_TEMP/$name.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$name/cargo-deny" check
       - name: Build
         run: cargo build --workspace --locked
       # The tests create files owned by other users and start processes in
-      # their own groups, so they run as root. They build real Python
+      # their own groups, so they run as root. They build real Python and R
       # environments and need the network.
       - name: Test
-        run: sudo --preserve-env=OPENSEAT_SKIP_HOST_TESTS,PATH env "PATH=$PATH" "$(which cargo)" test --workspace --locked
+        run: sudo --preserve-env=OPENSEAT_SKIP_HOST_TESTS,NODE_PATH,PATH env "PATH=$PATH" "$(which cargo)" test --workspace --locked

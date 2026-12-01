@@ -21,10 +21,9 @@ pub fn bundle(case: &str) -> MemoryBundle {
     MemoryBundle::from_json(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-/// Every built-in type, the unconfirmed R types included.
+/// Every built-in type.
 pub fn all_types() -> Registry {
     Registry::builtin_with(BuiltinOptions {
-        include_unverified_r: true,
         limits: Limits::default(),
     })
     .unwrap()

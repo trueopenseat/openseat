@@ -5,11 +5,10 @@
 //! implements it over D-Bus, calling `org.freedesktop.systemd1.Manager`
 //! directly. `fake::FakeSystemd` records what it is asked, for tests.
 //!
-//! NOT RUN: `Bus` has never talked to a systemd. This machine has none.
-//! Its method names, argument types and property names are taken from
-//! systemd's D-Bus documentation and must be confirmed by experiments E1
-//! to E6 on an Ubuntu 24.04 host. What is tested here is the stop
-//! sequence and the reading of unit states, against the fake.
+//! `Bus` was run against systemd 255 (Ubuntu 24.04): every call below is
+//! used by `tests/host_systemd.rs`. Found there and fixed here:
+//! `StartTransientUnit` only queues a start, so `Bus::start` waits until
+//! the unit's first program runs or systemd failed to set the unit up.
 
 use crate::unit::{Handles, Unit, render};
 use openseat_types::helper_protocol::{UnitInfo, UnitState, is_hub_unit};
@@ -63,6 +62,9 @@ pub trait Systemd: Send + Sync {
     fn status(&self, unit: &str) -> Result<Option<UnitRecord>>;
     /// The Hub's units, and no other.
     fn list(&self) -> Result<Vec<UnitRecord>>;
+    /// The control group of a unit, or `None` when systemd does not know
+    /// the unit.
+    fn control_group(&self, unit: &str) -> Result<Option<String>>;
 }
 
 fn running(state: UnitState) -> bool {
@@ -157,6 +159,21 @@ pub fn unit_info(
     }
 }
 
+/// The control group of a service. systemd reports none once the unit's
+/// last process ended; the group it had then follows from its slice, when
+/// that is a top-level slice such as `system.slice`.
+pub fn control_group_of(unit: &str, reported: &str, slice: &str) -> String {
+    if !reported.is_empty() {
+        return reported.to_owned();
+    }
+    let top_level = slice.ends_with(".slice") && !slice.contains(['-', '/']);
+    if top_level {
+        format!("/{slice}/{unit}")
+    } else {
+        String::new()
+    }
+}
+
 const DESTINATION: &str = "org.freedesktop.systemd1";
 const MANAGER_PATH: &str = "/org/freedesktop/systemd1";
 const MANAGER: &str = "org.freedesktop.systemd1.Manager";
@@ -223,6 +240,72 @@ impl Bus {
     }
 }
 
+/// How long systemd is given to set a unit's sandbox up and run its first
+/// program.
+const START_WAIT: Duration = Duration::from_secs(20);
+
+/// What systemd's exit statuses from 200 on mean: the step of setting the
+/// unit up that failed, before any program of the unit ran.
+pub fn setup_failure(status: i32) -> Option<&'static str> {
+    if !(200..=243).contains(&status) {
+        return None;
+    }
+    Some(match status {
+        200 => "changing to the working directory",
+        203 => "running the program",
+        208 | 209 => "opening standard input or output",
+        214 | 216 | 217 => {
+            "changing to the unit's user or group; the account of the unit user could not \
+             be looked up. Check that `libnss-systemd` is installed and that `systemd` is \
+             listed for `passwd` and `group` in /etc/nsswitch.conf"
+        }
+        218 => "dropping capabilities",
+        219 => "attaching to the control group",
+        225 => "opening the network namespace",
+        226 => "making the filesystem view",
+        227 => "setting no-new-privileges",
+        228 => "installing the system-call filter",
+        _ => "setting the unit up",
+    })
+}
+
+impl Bus {
+    /// Waits until a `Type=exec` unit has left `activating`: its first
+    /// program runs, or systemd failed to set the unit up. `StartTransientUnit`
+    /// only queues the start, so without this a unit whose sandbox cannot
+    /// be made would be reported as started.
+    fn wait_until_executed(&self, unit: &str) -> Result<()> {
+        let deadline = Instant::now() + START_WAIT;
+        loop {
+            let Some(record) = self.status(unit)? else {
+                // Gone already: it ran and was collected.
+                return Ok(());
+            };
+            match record.info.state {
+                UnitState::Activating => {}
+                UnitState::Failed => {
+                    if let Some(step) = record.info.exit_code.and_then(setup_failure) {
+                        let _ = self.stop(unit);
+                        let _ = self.reset_failed(unit);
+                        return Err(SystemdError::Failed(format!(
+                            "systemd could not start `{unit}`: it failed at {step} (status {})",
+                            record.info.exit_code.unwrap_or_default()
+                        )));
+                    }
+                    return Ok(());
+                }
+                UnitState::Active | UnitState::Exited => return Ok(()),
+            }
+            if Instant::now() >= deadline {
+                return Err(SystemdError::Failed(format!(
+                    "`{unit}` was still being set up after {START_WAIT:?}"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 struct Props(HashMap<String, OwnedValue>);
 
 impl Props {
@@ -281,6 +364,9 @@ impl Systemd for Bus {
             "StartTransientUnit",
             &(unit.name.as_str(), "fail", properties, aux),
         )?;
+        if unit.get("Type") == Some(&crate::unit::Value::Str("exec".to_owned())) {
+            self.wait_until_executed(&unit.name)?;
+        }
         Ok(())
     }
 
@@ -310,6 +396,24 @@ impl Systemd for Bus {
             .deserialize()
             .map_err(|e| SystemdError::Failed(format!("systemd's answer cannot be read: {e}")))?;
         self.record(unit, &path).map(Some)
+    }
+
+    fn control_group(&self, unit: &str) -> Result<Option<String>> {
+        let reply = match self.call("GetUnit", &(unit,)) {
+            Ok(reply) => reply,
+            Err(SystemdError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let path: OwnedObjectPath = reply
+            .body()
+            .deserialize()
+            .map_err(|e| SystemdError::Failed(format!("systemd's answer cannot be read: {e}")))?;
+        let service = self.properties(&path, "org.freedesktop.systemd1.Service")?;
+        Ok(Some(control_group_of(
+            unit,
+            &service.text("ControlGroup"),
+            &service.text("Slice"),
+        )))
     }
 
     fn list(&self) -> Result<Vec<UnitRecord>> {
@@ -514,6 +618,14 @@ pub mod fake {
         fn list(&self) -> Result<Vec<UnitRecord>> {
             Ok(self.state().units.values().cloned().collect())
         }
+
+        fn control_group(&self, unit: &str) -> Result<Option<String>> {
+            Ok(self
+                .state()
+                .units
+                .contains_key(unit)
+                .then(|| format!("/system.slice/{unit}")))
+        }
     }
 }
 
@@ -595,6 +707,32 @@ mod tests {
             Err(SystemdError::NotFound(_))
         ));
         assert!(fake.calls().is_empty());
+    }
+
+    #[test]
+    fn the_control_group_of_an_ended_unit_follows_from_a_top_level_slice() {
+        assert_eq!(
+            control_group_of(UNIT, "/system.slice/x.service", "system.slice"),
+            "/system.slice/x.service"
+        );
+        assert_eq!(
+            control_group_of(UNIT, "", "system.slice"),
+            format!("/system.slice/{UNIT}")
+        );
+        // A nested slice has a path this does not guess.
+        assert_eq!(control_group_of(UNIT, "", "apps-web.slice"), "");
+        assert_eq!(control_group_of(UNIT, "", ""), "");
+    }
+
+    #[test]
+    fn a_status_from_200_on_is_systemds_own_failure_to_set_the_unit_up() {
+        assert!(setup_failure(217).unwrap().contains("libnss-systemd"));
+        assert!(setup_failure(226).unwrap().contains("filesystem view"));
+        assert!(setup_failure(203).is_some());
+        // What a program of the unit itself may return is not such a failure.
+        for status in [0, 1, 2, 7, 126, 127, 199, 244, 255] {
+            assert_eq!(setup_failure(status), None, "{status}");
+        }
     }
 
     #[test]

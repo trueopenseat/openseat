@@ -1,0 +1,43 @@
+name: release
+
+# Builds the release artefacts when a version tag is pushed, and keeps
+# them with the run. It does not publish anything.
+#
+# NOT RUN YET: this workflow was written without a repository to run it
+# in. Read its first run with care.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  artefacts:
+    # The binaries link this system's C library; the package is for it.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag is the version of the workspace
+        run: |
+          version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"
+          test "v$version" = "$GITHUB_REF_NAME" || {
+            echo "The tag $GITHUB_REF_NAME does not match version $version of Cargo.toml." >&2
+            exit 1
+          }
+      # Signing needs a key that does not exist yet. When there is one:
+      # import it here from a secret, set OPENSEAT_SIGNING_KEY to its id,
+      # and add --sign below. The script refuses --sign without the key.
+      - name: Build the package and the client archive
+        run: scripts/build-release.sh --out dist
+      - name: Check the package
+        run: |
+          dpkg-deb --info dist/openseat-hub_*_amd64.deb
+          dpkg-deb --contents dist/openseat-hub_*_amd64.deb
+          (cd dist && sha256sum --check ./*.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openseat-release
+          path: dist/
+          if-no-files-found: error

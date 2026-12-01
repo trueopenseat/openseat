@@ -4,12 +4,14 @@
 //! ```text
 //! openseat-helper [--config FILE] [--socket PATH] [--hub-user NAME] [--run-dir DIR]
 //! openseat-helper launch -- COMMAND [ARGUMENT]...
+//! openseat-helper probe-inside ROLE [KEY=VALUE]...
 //! ```
 //!
 //! The first form serves the Hub's requests. The socket comes from
 //! `openseat-helper.socket` (socket activation); `--socket` binds a path
-//! instead, for experiments. The second form is the first program of an
-//! instance's unit; see `launch`.
+//! instead, for tests. The second form is the first program of an
+//! instance's unit; see `launch`. The third is the program of a probe
+//! unit; see `probe`. The helper starts both itself, never a user.
 
 use openseat_helper::host::{self, Accounts};
 use openseat_helper::launch;
@@ -30,13 +32,18 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 /// Printed at every start, and said again in `packaging/README.md`.
-const UNVERIFIED: &str = "openseat-helper: WARNING: this helper and the sandbox it builds are \
-     UNVERIFIED. The unit template has not been validated by the experiments the \
-     specification requires (stage 1, section 6, question Q8; experiments E1 to E12 on \
-     Ubuntu 24.04). Do not rely on it as a security boundary.";
+const UNVERIFIED: &str = "openseat-helper: WARNING: NOT YET FIT FOR UNTRUSTED CODE. The sandbox \
+     this helper builds is verified in part only (specification stage 1, section 6, question \
+     Q8). Verified on systemd 255 of Ubuntu 24.04, in namespaces of a virtual machine: the \
+     filesystem view, separate users, the environment hand-over, the socket arrangement, the \
+     denied network, the system-call filter. NOT verified anywhere: resource limits (memory, \
+     CPU, processes), and anything on a normally booted host. NOT solved: with `network = \
+     allow` an instance can listen on a TCP port and reach abstract Unix sockets; a build can \
+     reach every loopback port. `openseat-hub check` probes what this host really provides.";
 
 const USAGE: &str = "usage: openseat-helper [--config FILE] [--socket PATH] [--hub-user NAME] \
-     [--run-dir DIR]\n       openseat-helper launch -- COMMAND [ARGUMENT]...";
+     [--run-dir DIR]\n       openseat-helper launch -- COMMAND [ARGUMENT]...\n       \
+     openseat-helper probe-inside ROLE [KEY=VALUE]...";
 
 struct Options {
     config: PathBuf,
@@ -128,6 +135,7 @@ fn serve(options: &Options, log: &Log) -> Result<(), String> {
         Host {
             launcher,
             addresses,
+            build_env: openseat_helper::unit::build_variables(std::env::vars()),
         },
     )?;
     let listener = listener(options, policy.hub)?;
@@ -184,6 +192,11 @@ fn main() -> ExitCode {
         // The message goes to the instance's log file.
         eprintln!("openseat-helper: {}", launch_application(&argv));
         return ExitCode::from(126);
+    }
+    if args.peek().is_some_and(|a| a == "probe-inside") {
+        args.next();
+        let arguments: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+        return ExitCode::from(openseat_helper::probe::run_inside(&arguments));
     }
     eprintln!("{UNVERIFIED}");
     let log = Log::stderr();

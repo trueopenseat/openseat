@@ -74,6 +74,9 @@ impl Systemd for Shared {
     fn list(&self) -> SystemdResult<Vec<UnitRecord>> {
         self.0.list()
     }
+    fn control_group(&self, unit: &str) -> SystemdResult<Option<String>> {
+        self.0.control_group(unit)
+    }
 }
 
 /// A file outside the Hub's directories that nothing may change.
@@ -160,6 +163,7 @@ fn host() -> Host {
     Host {
         launcher: "/usr/lib/openseat/openseat-helper".into(),
         addresses: Vec::new(),
+        build_env: Vec::new(),
     }
 }
 
@@ -189,7 +193,10 @@ impl World {
             }
         }
         let config = HubConfig::parse(&CONFIG.replace("DATA", data.to_str().unwrap())).unwrap();
-        let policy = Policy::from_config(&config, &run, &accounts(), "openseat", host()).unwrap();
+        let mut policy =
+            Policy::from_config(&config, &run, &accounts(), "openseat", host()).unwrap();
+        // Accounts of unit users go to the test's directory, not to `/run`.
+        policy.userdb = dir.path().join("userdb");
         let systemd = Arc::new(FakeSystemd::new());
         let (log, records) = Log::memory();
         let helper = Helper::new(policy, Box::new(Shared(Arc::clone(&systemd))), log);

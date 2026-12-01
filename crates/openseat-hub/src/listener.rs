@@ -168,7 +168,11 @@ fn set(headers: &mut HeaderMap, name: HeaderName, value: &'static str) {
 fn secure(headers: &mut HeaderMap, https: bool) {
     set(headers, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     set(headers, header::X_FRAME_OPTIONS, "DENY");
-    set(headers, header::REFERRER_POLICY, "no-referrer");
+    // `same-origin`, not `no-referrer`: under `no-referrer` a browser
+    // sends `Origin: null` with the form of the sign-in page, and the
+    // origin rule would refuse the Hub's own form. This value still tells
+    // no other site where the viewer came from.
+    set(headers, header::REFERRER_POLICY, "same-origin");
     set(headers, header::CACHE_CONTROL, "no-store");
     set(
         headers,
@@ -209,6 +213,11 @@ impl Server {
         let raw_host = forwarded_host.unwrap_or(host_header);
         let host = normalize_host(&raw_host);
         if host.as_deref() == Some(self.hub_host()) {
+            // In the development mode `same-origin` the spaces are on this
+            // host too, under `/s/<space>/`. Everything else is the Hub's.
+            if self.proxy.is_space_path(request.uri().path()) {
+                return self.proxy.handle(request, conn).await.map(Body::new);
+            }
             return self.hub(request, &conn, client, https, &raw_host).await;
         }
         if self.app.config.content.mode == ContentMode::Subdomain
@@ -510,7 +519,7 @@ mod tests {
         secure(&mut h, true);
         assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
         assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
-        assert_eq!(h[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(h[header::REFERRER_POLICY], "same-origin");
         assert_eq!(h[header::CACHE_CONTROL], "no-store");
         assert!(
             h[header::CONTENT_SECURITY_POLICY]

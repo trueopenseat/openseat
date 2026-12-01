@@ -9,7 +9,8 @@
 //! helper's check and the start.
 //!
 //! This code runs inside the sandbox, as the instance's user, with no
-//! privilege. NOT VERIFIED under systemd (experiment E1).
+//! privilege. Verified under systemd 255 (experiment E1, and
+//! `tests/host_systemd.rs`).
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;

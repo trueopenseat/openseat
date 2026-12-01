@@ -1,12 +1,14 @@
 //! The systemd backend: each instance is a transient service unit started
 //! by the root helper. This module is the Hub's side of it.
 //!
-//! NOT RUN AGAINST SYSTEMD. The machine this was written on has no systemd
-//! and no helper. What is tested is the request format, its validation, and
-//! this client against a stand-in helper socket. The unit template, and
-//! with it every protection, is the helper's and is unresolved in the
-//! specification; until `openseat-hub check` has established them, this
-//! backend declares every protection missing.
+//! Run against systemd 255 and the real helper by the host tests
+//! (`tests/systemd_conformance.rs`, `tests/g3_isolation.rs`; see
+//! `scripts/host-tests.sh`). The tests in this file use a stand-in helper
+//! socket and need no host.
+//!
+//! This backend declares every protection missing until `establish` has
+//! asked the helper to attempt the forbidden actions in probe units. What
+//! the probe did not see refused is never declared present.
 
 pub mod helper_client;
 pub mod protocol;
@@ -14,8 +16,8 @@ pub mod runtime_dir;
 
 use crate::backend::{
     Backend, Capabilities, Check, EnvKind, EnvironmentRef, EnvironmentSpec, Established,
-    ExitReason, InstanceRef, ListedInstance, LogSink, ProbeResult, ProtectionReport, Status,
-    io_error, unknown_instance,
+    ExitReason, InstanceRef, ListedInstance, LogSink, ProbeResult, Protection, ProtectionReport,
+    Status, io_error, unknown_instance,
 };
 use crate::env::{BuildJob, BuildOutcome, BuildRunner, BuildSettings, EnvBuilder};
 use crate::logs::{self, LogStream};
@@ -25,11 +27,20 @@ use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{InstanceId, SpaceId};
 use openseat_types::paths::{Layout, build_unit, instance_unit};
 use openseat_types::spec::InstanceSpec;
-use protocol::{ENV_FILE_NAME, Operation, Procedure, UnitInfo, UnitState};
+use protocol::{
+    ENV_FILE_NAME, Operation, ProbeCheck, ProbeOutcome, ProbeScope, Procedure, UnitInfo, UnitState,
+};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
+
+/// Shown wherever the backend's state is shown, until every protection
+/// has been seen to hold on a normally booted host.
+pub const NOT_YET_FIT: &str = "NOT YET FIT FOR UNTRUSTED CODE: the systemd sandbox is verified \
+     in part only. Resource limits have never been seen enforced, and with `network = allow` \
+     an instance can listen on a TCP port and reach abstract Unix sockets. \
+     `openseat-hub check` shows what this host provides.";
 
 /// The backend over the helper.
 #[derive(Debug)]
@@ -54,10 +65,28 @@ impl SystemdBackend {
         }
     }
 
-    /// Records what `check` established. Until this is called, every
+    /// Records what a probe established. Until this is called, every
     /// protection is declared missing.
     pub fn set_protections(&self, protections: Vec<ProtectionReport>) {
         *self.protections.write().unwrap_or_else(|e| e.into_inner()) = protections;
+    }
+
+    /// Has the helper attempt every forbidden action in probe units,
+    /// records which protections held, and returns the single checks.
+    /// When the helper cannot be asked, every protection is recorded as
+    /// missing with the reason.
+    pub async fn establish(&self) -> Result<Vec<ProbeCheck>> {
+        match self.client.probe().await {
+            Ok(checks) => {
+                self.set_protections(protections_from(&checks));
+                Ok(checks)
+            }
+            Err(e) => {
+                let reason = Established::missing(format!("the host could not be probed: {e}"));
+                self.set_protections(Capabilities::uniform("systemd", &reason).protections);
+                Err(e.into())
+            }
+        }
     }
 
     pub fn env_builder(&self) -> &EnvBuilder {
@@ -83,6 +112,63 @@ impl SystemdBackend {
     }
 }
 
+/// What a set of probe checks establishes for one protection in one
+/// scope. Only attempts that were made and refused count:
+///
+/// *   no check at all, or none refused: missing;
+/// *   every check refused: present;
+/// *   some refused and some not: partial, which does not meet a
+///     requirement. The limit names each attempt that was not refused.
+fn established(protection: Protection, scope: ProbeScope, checks: &[ProbeCheck]) -> Established {
+    let mine: Vec<&ProbeCheck> = checks
+        .iter()
+        .filter(|c| c.protection.as_str() == protection.as_str() && c.scope == scope)
+        .collect();
+    if mine.is_empty() {
+        return Established::missing("the helper made no attempt that tests it");
+    }
+    let open: Vec<String> = mine
+        .iter()
+        .filter(|c| c.outcome != ProbeOutcome::Refused)
+        .map(|c| {
+            let how = match c.outcome {
+                ProbeOutcome::Allowed => "succeeded",
+                _ => "could not be judged",
+            };
+            format!("`{}` {how}: {}", c.name, c.detail)
+        })
+        .collect();
+    if open.is_empty() {
+        return if protection == Protection::SurvivesHubRestart {
+            // Not attempted by ending the Hub; it follows from where
+            // systemd keeps the unit.
+            Established::Derived {
+                from: mine[0].detail.clone(),
+            }
+        } else {
+            Established::Tested
+        };
+    }
+    let text = open.join("; ");
+    if open.len() == mine.len() {
+        Established::Missing { reason: text }
+    } else {
+        Established::Partial { limit: text }
+    }
+}
+
+/// The six protections as a probe established them.
+pub fn protections_from(checks: &[ProbeCheck]) -> Vec<ProtectionReport> {
+    Protection::ALL
+        .into_iter()
+        .map(|protection| ProtectionReport {
+            protection,
+            instances: established(protection, ProbeScope::Instances, checks),
+            builds: established(protection, ProbeScope::Builds, checks),
+        })
+        .collect()
+}
+
 /// The id of the instance a unit name belongs to.
 fn instance_of_unit(unit: &str) -> Option<InstanceId> {
     let id: InstanceId = unit
@@ -101,6 +187,7 @@ impl Backend for SystemdBackend {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        caps.warning = Some(NOT_YET_FIT.to_owned());
         caps
     }
 
@@ -121,6 +208,10 @@ impl Backend for SystemdBackend {
                  must give one",
             ));
         }
+        // The unit runs as the owner of the space's data directory, which
+        // only the helper can make. Asking again for one that exists
+        // changes nothing.
+        Backend::prepare_space(self, spec.space_id).await?;
         // The secrets go into a file of the Hub, never into the request for
         // a unit, whose properties any local process can read.
         let run_dir = runtime_dir::create(&self.layout, &spec.metadata, &spec.env)
@@ -355,11 +446,30 @@ impl BuildRunner for HelperRunner {
                 }))
                 .await
                 .map_err(Error::from)?;
+            // The helper hands the tree over read-only. It is the Hub's
+            // now, and the Hub still has to add its launch scripts and the
+            // environment's record before it makes the tree read-only
+            // again; that needs the top directory writable by its owner.
+            let environment = self.layout.environment(&job.environment_key);
+            allow_owner_to_write(&environment).map_err(|e| {
+                io_error("cannot open the handed-over environment for its record", &e)
+            })?;
         } else {
             cleanup().await;
         }
         Ok(outcome)
     }
+}
+
+/// Gives the owner write access to one directory. Fails on a link.
+fn allow_owner_to_write(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::other("it is not a directory"));
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o200))
 }
 
 fn explain_lost_build(err: HelperError) -> Error {
@@ -374,7 +484,6 @@ mod tests {
     use super::helper_client::fake_helper::FakeHelper;
     use super::protocol::{HelperErrorCode, Outcome, Reply, Request};
     use super::*;
-    use crate::backend::Protection;
     use crate::conformance::test_spec;
     use crate::env::{BuildStep, LocalRunner};
     use openseat_types::id::BuildId;
@@ -465,6 +574,21 @@ mod tests {
                         path: data.space_data(*space_id),
                     },
                 },
+                Operation::Probe {} => Outcome::Ok {
+                    reply: Reply::Probes {
+                        checks: probe_answer(),
+                    },
+                },
+                Operation::FinishBuild {
+                    environment_key, ..
+                } => {
+                    // As the helper leaves it: the Hub's, and read-only.
+                    use std::os::unix::fs::PermissionsExt;
+                    let env = data.environment(environment_key);
+                    std::fs::create_dir_all(&env).unwrap();
+                    std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o555)).unwrap();
+                    done
+                }
                 _ => done,
             }
         }));
@@ -482,6 +606,153 @@ mod tests {
         }
     }
 
+    fn check(
+        name: &str,
+        protection: openseat_types::config::Protection,
+        scope: ProbeScope,
+        outcome: ProbeOutcome,
+    ) -> ProbeCheck {
+        ProbeCheck {
+            name: name.to_owned(),
+            protection,
+            scope,
+            outcome,
+            detail: format!("detail of {name}"),
+        }
+    }
+
+    /// What the stand-in helper answers to `probe`: a host where the
+    /// filesystem view holds, limits are not enforced, the network policy
+    /// holds in part, and one attempt could not be judged.
+    fn probe_answer() -> Vec<ProbeCheck> {
+        use ProbeOutcome::{Allowed, Refused, Unknown};
+        use ProbeScope::{Builds, Instances};
+        use openseat_types::config::Protection as P;
+        vec![
+            check("read-hub-file", P::FsIsolation, Instances, Refused),
+            check("system-bus", P::FsIsolation, Instances, Refused),
+            check("build-read-hub-file", P::FsIsolation, Builds, Refused),
+            check("distinct-users", P::DistinctIdentity, Instances, Refused),
+            check("no-privilege", P::DistinctIdentity, Instances, Unknown),
+            check("pids", P::ResourceLimits, Instances, Allowed),
+            check("memory", P::ResourceLimits, Instances, Allowed),
+            check("connect-loopback", P::NetworkPolicy, Instances, Refused),
+            check("listen-tcp", P::NetworkPolicy, Instances, Allowed),
+            check(
+                "own-control-group",
+                P::SurvivesHubRestart,
+                Instances,
+                Refused,
+            ),
+            check(
+                "build-own-control-group",
+                P::SurvivesHubRestart,
+                Builds,
+                Refused,
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_probe_establishes_only_what_was_attempted_and_refused() {
+        let f = fixture(UnitState::Exited);
+        let checks = f.backend.establish().await.unwrap();
+        assert_eq!(checks.len(), 11);
+        assert_eq!(f.helper.operations(), ["probe"]);
+        let caps = f.backend.capabilities();
+        let report = |p| caps.report(p).unwrap().clone();
+
+        // Every attempt refused: present, for instances and for builds.
+        let fs = report(Protection::FsIsolation);
+        assert_eq!(fs.instances, Established::Tested);
+        assert_eq!(fs.builds, Established::Tested);
+        assert!(caps.has(Protection::FsIsolation));
+
+        // An attempt that could not be judged is not a protection.
+        let identity = report(Protection::DistinctIdentity);
+        match &identity.instances {
+            Established::Partial { limit } => {
+                assert!(
+                    limit.contains("`no-privilege` could not be judged"),
+                    "{limit}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // No build check for it at all: missing, not assumed.
+        assert!(matches!(identity.builds, Established::Missing { .. }));
+        assert!(!caps.has(Protection::DistinctIdentity));
+
+        // Every attempt succeeded: missing, with each named.
+        match &report(Protection::ResourceLimits).instances {
+            Established::Missing { reason } => {
+                assert!(reason.contains("`pids` succeeded"), "{reason}");
+                assert!(reason.contains("`memory` succeeded"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // One of two succeeded: partial, which does not meet a requirement.
+        match &report(Protection::NetworkPolicy).instances {
+            Established::Partial { limit } => {
+                assert!(limit.contains("`listen-tcp` succeeded"), "{limit}");
+                assert!(!limit.contains("connect-loopback"), "{limit}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!caps.has(Protection::NetworkPolicy));
+
+        // Nothing tests it: missing.
+        assert!(matches!(
+            report(Protection::PeerIsolation).instances,
+            Established::Missing { .. }
+        ));
+
+        // Not attempted by ending the Hub: derived, and said so.
+        assert!(matches!(
+            report(Protection::SurvivesHubRestart).instances,
+            Established::Derived { .. }
+        ));
+        assert!(caps.has(Protection::SurvivesHubRestart));
+
+        let err = caps.require(&Protection::ALL).unwrap_err();
+        assert_eq!(err.code, ErrorCode::IsolationProtectionMissing);
+        for name in [
+            "distinct_identity",
+            "resource_limits",
+            "peer_isolation",
+            "network_policy",
+        ] {
+            assert!(err.message.contains(name), "{}", err.message);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_that_cannot_be_probed_has_no_protection() {
+        let dir = tempfile::Builder::new()
+            .prefix("oss")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        let backend = SystemdBackend::new(
+            layout,
+            HelperClient::new(dir.path().join("no-helper.sock")),
+            BuildSettings::default(),
+        );
+        // As if an earlier probe had found everything present.
+        backend.set_protections(Capabilities::uniform("systemd", &Established::Tested).protections);
+        let err = backend.establish().await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::IsolationProtectionMissing);
+        let caps = backend.capabilities();
+        assert_eq!(caps.missing(&Protection::ALL).len(), 6);
+        match &caps.report(Protection::FsIsolation).unwrap().instances {
+            Established::Missing { reason } => {
+                assert!(reason.contains("could not be probed"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn spec() -> InstanceSpec {
         let mut env = BTreeMap::new();
         env.insert("API_KEY".to_owned(), "s3cret-value".to_owned());
@@ -494,6 +765,12 @@ mod tests {
         let caps = f.backend.capabilities();
         assert_eq!(caps.kind, "systemd");
         assert_eq!(caps.missing(&Protection::ALL).len(), 6);
+        // The standing warning does not go away with a probe.
+        let warning = caps.warning.clone().expect("a standing warning");
+        assert!(
+            warning.starts_with("NOT YET FIT FOR UNTRUSTED CODE"),
+            "{warning}"
+        );
         let err = caps.require(&[Protection::FsIsolation]).unwrap_err();
         assert_eq!(err.code, ErrorCode::IsolationProtectionMissing);
 
@@ -517,14 +794,21 @@ mod tests {
         assert!(String::from_utf8_lossy(&env_file).contains("API_KEY=s3cret-value"));
 
         let requests = f.helper.requests.lock().unwrap().clone();
-        assert_eq!(requests.len(), 1);
-        let sent = serde_json::to_string(&requests[0]).unwrap();
+        assert_eq!(requests.len(), 2);
+        // The space's directory, and with it the unit's user, comes first.
+        assert_eq!(
+            requests[0].operation,
+            Operation::PrepareSpace {
+                space_id: spec.space_id
+            }
+        );
+        let sent = serde_json::to_string(&requests).unwrap();
         assert!(
             !sent.contains("s3cret-value"),
             "the secret went over the socket: {sent}"
         );
         assert!(!sent.contains("API_KEY"));
-        match &requests[0].operation {
+        match &requests[1].operation {
             Operation::StartInstance {
                 env_file, command, ..
             } => {
@@ -551,6 +835,7 @@ mod tests {
         assert_eq!(
             f.helper.operations(),
             [
+                "prepare_space",
                 "start_instance",
                 "unit_status",
                 "unit_status",
@@ -584,7 +869,7 @@ mod tests {
         assert_eq!(err.code, ErrorCode::InstanceExitedAtStart);
         assert_eq!(
             f.helper.operations(),
-            ["start_instance"],
+            ["prepare_space", "start_instance"],
             "an empty command is not sent"
         );
     }
@@ -746,6 +1031,13 @@ mod tests {
         // The commands of the job are not what the helper is sent.
         let sent = serde_json::to_string(&requests).unwrap();
         assert!(!sent.contains("/bin/false"));
+        // The handed-over tree is the Hub's to finish: its top directory
+        // can take the launch scripts and the record.
+        use std::os::unix::fs::PermissionsExt;
+        let env = f.layout.environment(&job.environment_key);
+        let mode = std::fs::metadata(&env).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        std::fs::write(env.join("record"), "x").unwrap();
     }
 
     #[tokio::test]

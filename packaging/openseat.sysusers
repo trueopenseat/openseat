@@ -1,5 +1,7 @@
 # The Hub's user. Install as /usr/lib/sysusers.d/openseat.conf.
 # The ids of `isolation.uid_range` (61184 to 65519 by default) get no
-# accounts: the helper gives them to units by number.
+# accounts here. The helper gives them to units by number and writes a
+# record for each to /run/userdb while it is in use, because systemd does
+# not start a unit as an id without an account.
 #Type Name     ID  GECOS                 Home              Shell
 u     openseat -   "True Open Seat Hub"  /var/lib/openseat /usr/sbin/nologin

@@ -5,7 +5,7 @@ Priority: optional
 Architecture: amd64
 Maintainer: trueseat <packages@trueopenseat.invalid>
 Homepage: https://github.com/trueopenseat/openseat
-Depends: systemd (>= 255), libc6 (>= 2.39), ca-certificates, adduser
+Depends: systemd (>= 255), libnss-systemd, libc6 (>= 2.39), ca-certificates, adduser
 Recommends: acl
 Description: True Open Seat Hub: a server for data applications
  Runs R Shiny, Python Shiny, FastAPI and Streamlit applications on one

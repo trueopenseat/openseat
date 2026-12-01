@@ -10,7 +10,8 @@ mod common;
 
 use common::{Recording, all_types, bundle, fixtures, plan, platform, runtime, space};
 use openseat_content::{
-    BuiltinOptions, Limits, MemoryBundle, RUN_STREAMLIT, RUNTIME_SCRIPTS, Registry,
+    BuiltinOptions, Limits, MemoryBundle, RUN_PLUMBER, RUN_SHINY_R, RUN_STREAMLIT, RUNTIME_SCRIPTS,
+    Registry, ScriptLanguage,
 };
 use openseat_types::ErrorCode;
 use openseat_types::plan::{EnvironmentPlan, Placeholders, Plan, SlotUnit};
@@ -135,14 +136,22 @@ fn a_streamlit_project_is_planned_with_the_launch_script_the_crate_ships() {
         )
     );
     assert_eq!(&command[2..], ["app.py", "/run/openseat/i/abc/s"]);
-    assert_eq!(RUNTIME_SCRIPTS, [RUN_STREAMLIT]);
+    assert_eq!(RUNTIME_SCRIPTS, [RUN_STREAMLIT, RUN_SHINY_R, RUN_PLUMBER]);
+    assert_eq!(RUN_STREAMLIT.language, ScriptLanguage::Python);
     assert_eq!(RUN_STREAMLIT.content_type, "streamlit");
     assert!(RUN_STREAMLIT.text.contains("server._bind_socket = _bind"));
     assert!(RUN_STREAMLIT.text.contains("socket.AF_UNIX"));
 }
 
+fn r_placeholders() -> Placeholders {
+    Placeholders {
+        r: Some("/opt/R/4.5.1/bin".to_owned()),
+        ..placeholders()
+    }
+}
+
 #[test]
-fn a_shiny_for_r_project_is_detected_and_planned_by_the_unconfirmed_type() {
+fn a_shiny_for_r_project_is_planned_with_the_launch_script_the_crate_ships() {
     let plan = check("shiny-r", "shiny-r", &[]);
     assert_eq!(
         plan.environment,
@@ -151,15 +160,81 @@ fn a_shiny_for_r_project_is_detected_and_planned_by_the_unconfirmed_type() {
             r: None
         }
     );
-    let values = Placeholders {
-        r: Some("/opt/R/4.5.1/bin".to_owned()),
-        ..placeholders()
-    };
-    assert_eq!(command(&plan, &values)[0], "/opt/R/4.5.1/bin/Rscript");
+    assert_eq!(plan.slot_unit, SlotUnit::Session);
+    assert!(plan.routing.websocket);
+    assert_eq!(
+        command(&plan, &r_placeholders()),
+        [
+            "/opt/R/4.5.1/bin/Rscript",
+            // Nothing of the bundle runs as R starts.
+            "--vanilla",
+            "/var/lib/openseat/envs/e1/openseat/run-shiny.R",
+            ".",
+            "/run/openseat/i/abc/s"
+        ]
+    );
+    assert_eq!(RUN_SHINY_R.content_type, "shiny-r");
+    assert_eq!(RUN_SHINY_R.language, ScriptLanguage::R);
+    assert_eq!(RUN_SHINY_R.file_name, "run-shiny.R");
+    // A path with a mask is how Shiny is told to listen on a socket.
+    assert!(RUN_SHINY_R.text.contains("mask = Sys.umask(NA)"));
+    assert!(
+        RUN_SHINY_R
+            .text
+            .contains("shiny::runApp(args[[1]], port = port")
+    );
 }
 
 #[test]
-fn a_plumber_project_is_detected_and_planned_by_the_unconfirmed_type() {
+fn a_shiny_for_r_project_in_two_files_or_in_a_subdirectory_is_planned() {
+    let lock = {
+        use openseat_types::ports::BundleFacts;
+        String::from_utf8(bundle("shiny-r").read("renv.lock", 1 << 20).unwrap()).unwrap()
+    };
+    let two_files = MemoryBundle::new()
+        .with_file("ui.R", "")
+        .with_file("server.R", "")
+        .with_file("renv.lock", lock.clone());
+    let registry = all_types();
+    assert_eq!(registry.detect(&two_files)[0].content_type, "shiny-r");
+    let only_ui = MemoryBundle::new()
+        .with_file("ui.R", "")
+        .with_file("renv.lock", lock.clone());
+    assert!(registry.detect(&only_ui).is_empty());
+    let plan = plan(&registry, "shiny-r", &two_files, &[("appdir", "apps/one")]).unwrap();
+    assert_eq!(command(&plan, &r_placeholders())[3], "apps/one");
+    // A path that leaves the bundle is not a setting value.
+    let e = common::plan(&registry, "shiny-r", &two_files, &[("appdir", "../x")]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile, "{}", e.message);
+}
+
+#[test]
+fn an_r_lockfile_without_the_types_package_is_refused_with_the_package_named() {
+    let registry = all_types();
+    let facts = MemoryBundle::new()
+        .with_file("app.R", "")
+        .with_file("plumber.R", "")
+        .with_file(
+            "renv.lock",
+            r#"{"R": {"Version": "4.5.1"}, "Packages": {"R6": {"Package": "R6"}}}"#,
+        );
+    // Detection of Shiny does not read the lockfile: the publisher learns
+    // what is missing when they deploy. Plumber is told from Shiny by it.
+    let names: Vec<String> = registry
+        .detect(&facts)
+        .into_iter()
+        .map(|m| m.content_type)
+        .collect();
+    assert_eq!(names, ["shiny-r"]);
+    for (content_type, package) in [("shiny-r", "shiny"), ("plumber", "plumber")] {
+        let e = plan(&registry, content_type, &facts, &[]).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanMissingPackage, "{content_type}");
+        assert!(e.message.contains(package), "{}", e.message);
+    }
+}
+
+#[test]
+fn a_plumber_project_is_planned_with_the_launch_script_the_crate_ships() {
     let plan = check("plumber", "plumber", &[("r", "4.5")]);
     assert_eq!(plan.slot_unit, SlotUnit::Request);
     assert_eq!(plan.defaults.capacity.slots_per_instance, Some(1));
@@ -170,6 +245,32 @@ fn a_plumber_project_is_detected_and_planned_by_the_unconfirmed_type() {
             r: Some("4.5".to_owned())
         }
     );
+    assert_eq!(
+        command(&plan, &r_placeholders()),
+        [
+            "/opt/R/4.5.1/bin/Rscript",
+            "--vanilla",
+            "/var/lib/openseat/envs/e1/openseat/run-plumber.R",
+            "plumber.R",
+            "/run/openseat/i/abc/s"
+        ]
+    );
+    assert_eq!(RUN_PLUMBER.content_type, "plumber");
+    assert_eq!(RUN_PLUMBER.language, ScriptLanguage::R);
+    assert!(RUN_PLUMBER.text.contains("httpuv::startPipeServer"));
+}
+
+#[test]
+fn a_plumber_entrypoint_that_is_not_in_the_bundle_is_refused() {
+    let e = plan(
+        &all_types(),
+        "plumber",
+        &bundle("plumber"),
+        &[("entrypoint", "api/main.R")],
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
+    assert!(e.message.contains("api/main.R"), "{}", e.message);
 }
 
 #[test]
@@ -222,32 +323,24 @@ fn equal_priorities_are_ordered_by_name() {
 }
 
 #[test]
-fn the_default_registry_holds_only_the_confirmed_types() {
+fn the_default_registry_holds_every_built_in_type_and_each_is_confirmed() {
     let registry = Registry::builtin().unwrap();
     let names: Vec<String> = registry.list().into_iter().map(|t| t.name).collect();
-    assert_eq!(names, ["fastapi", "shiny-python", "streamlit"]);
+    assert_eq!(
+        names,
+        ["fastapi", "plumber", "shiny-python", "shiny-r", "streamlit"]
+    );
     assert!(registry.list().iter().all(|t| t.verified));
-    assert!(registry.get("shiny-r").is_none());
-    // An R project is not offered a type the server cannot run.
-    assert!(registry.detect(&bundle("shiny-r")).is_empty());
-    let e = plan(&registry, "shiny-r", &bundle("shiny-r"), &[]).unwrap_err();
+    assert_eq!(
+        registry.detect(&bundle("shiny-r"))[0].content_type,
+        "shiny-r"
+    );
+    assert_eq!(
+        registry.detect(&bundle("plumber"))[0].content_type,
+        "plumber"
+    );
+    let e = plan(&registry, "shiny-server", &bundle("shiny-r"), &[]).unwrap_err();
     assert_eq!(e.code, ErrorCode::PlanUnknownType);
-}
-
-#[test]
-fn the_r_types_are_loaded_only_on_request_and_marked_unverified() {
-    let registry = Registry::builtin_with(BuiltinOptions {
-        include_unverified_r: true,
-        limits: Limits::default(),
-    })
-    .unwrap();
-    let unverified: Vec<String> = registry
-        .list()
-        .into_iter()
-        .filter(|t| !t.verified)
-        .map(|t| t.name)
-        .collect();
-    assert_eq!(unverified, ["plumber", "shiny-r"]);
 }
 
 #[test]
@@ -353,7 +446,6 @@ fn a_lockfile_larger_than_the_limit_reads_as_absent() {
 
     // With a higher limit the same bundle is planned.
     let roomy = Registry::builtin_with(BuiltinOptions {
-        include_unverified_r: false,
         limits: Limits {
             max_file: 4 * 1024 * 1024,
             ..Limits::default()
@@ -400,7 +492,10 @@ fn an_unknown_type_is_refused_with_the_known_ones_listed() {
     for name in ["django", "", "FastAPI", "fastapi ", "fast\napi"] {
         let e = plan(&registry, name, &bundle("fastapi"), &[]).unwrap_err();
         assert_eq!(e.code, ErrorCode::PlanUnknownType, "{name:?}");
-        assert!(e.message.contains("`fastapi`, `shiny-python`, `streamlit`"));
+        assert!(
+            e.message
+                .contains("`fastapi`, `plumber`, `shiny-python`, `shiny-r`, `streamlit`")
+        );
         assert!(!e.message.contains('\n'));
     }
 }

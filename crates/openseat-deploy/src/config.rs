@@ -35,10 +35,13 @@ impl AddressRule {
                 url: format!("{scheme}://{space}.{domain}/"),
                 base_path: String::new(),
             },
-            AddressRule::SameOrigin { origin } => SpaceAddress {
-                url: format!("{origin}/s/{space}/"),
-                base_path: format!("/s/{space}"),
-            },
+            AddressRule::SameOrigin { origin } => {
+                let base_path = openseat_types::api::meta::same_origin_base_path(space);
+                SpaceAddress {
+                    url: format!("{origin}{base_path}/"),
+                    base_path,
+                }
+            }
         }
     }
 }

@@ -1014,7 +1014,7 @@ impl HubConfig {
         let mut warnings = Vec::new();
         if self.content.mode == ContentMode::SameOrigin {
             warnings.push(
-                "content.mode is \"same-origin\": spaces share the Hub's origin. For development only."
+                "content.mode is \"same-origin\": NOT FOR PRODUCTION. Every space is served on the Hub's own host under /s/<space>/, so the page of any space runs in the same browser origin as the Hub's sign-in pages and as every other space. A hostile application can read other spaces as the viewer who opens it, and can drive the sign-in pages. Use it on a development machine only, where every publisher is trusted; in production use \"subdomain\"."
                     .to_owned(),
             );
         }

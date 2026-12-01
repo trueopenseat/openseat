@@ -230,9 +230,7 @@ want it.
 HTTP none. Fault: bundle.
 
 `[space] type` names a content type this server does not have. `openseat
-content-types list` shows the installed types. `shiny-r` and `plumber` are
-not available in this release; see
-[content-types.md](./content-types.md#r-types-present-not-loaded).
+content-types list` shows the installed types.
 
 ### `plan.invalid_project_file`
 

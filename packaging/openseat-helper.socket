@@ -3,7 +3,8 @@
 # root and the group `openseat` only. The helper checks the caller's user
 # id again for every connection.
 #
-# NOT INSTALLED OR STARTED ANYWHERE YET. See packaging/README.md.
+# THIS UNIT FILE HAS NOT BEEN INSTALLED OR STARTED ANYWHERE YET. The helper
+# itself was run with a socket it bound itself. See packaging/README.md.
 
 [Unit]
 Description=True Open Seat helper socket

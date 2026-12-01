@@ -10,18 +10,27 @@ development on a machine where every publisher is trusted.
     isolation between applications, and none between an application and the
     Hub. An application can read the Hub's database, its keys, and the files
     and secrets of every space. It is the only backend that has been run.
-*   **The `systemd` backend has never been run under systemd.** The backend
-    and its root helper, `openseat-helper`, are written and their logic is
-    tested against stand-ins. No unit has been started by a real systemd. The
-    host experiments the specification requires (E1 to E12) have not been
-    done. Do not use it to run untrusted code until they have.
-*   **R Shiny and Plumber are not available.** Their content types are in the
-    source tree but are not loaded.
-*   **No release packages exist.** There is no `.deb` and no published binary.
-    The files in `packaging/` have not been installed anywhere. You build
-    from source.
-*   `content.mode = "same-origin"` is accepted by the configuration but
-    spaces are not served in that mode. Use `"subdomain"`.
+*   **The `systemd` backend is verified in part and is not yet fit for
+    untrusted code.** The backend and its root helper, `openseat-helper`,
+    were run against systemd 255 of Ubuntu 24.04 in private namespaces of
+    a virtual machine, not on a normally booted host. The filesystem view,
+    separate users, the hand-over of secrets, the socket and the denied
+    network were shown there. Resource limits were shown nowhere, and with
+    `network = "allow"` an instance can still listen on a TCP port. Not
+    all six protections were shown: do not use it to run untrusted code.
+*   **R Shiny and Plumber were run with Ubuntu 24.04's R packages only.**
+    See [content-types.md](./content-types.md#r-types) for the versions.
+    R content needs R on the host and `repositories.r` set; see
+    [R content](#r-content).
+*   **No release has been published.** `scripts/build-release.sh` builds a
+    `.deb` for Ubuntu 24.04 and an archive of the client. The package was
+    unpacked into a scratch directory and its files and modes checked. It
+    has not been installed on a host, and its units have not been started.
+    You build from source.
+*   `content.mode = "same-origin"` serves spaces under `/s/<space>/` on the
+    Hub's own host. It is for a development machine only: every space then
+    shares a browser origin with the Hub. See
+    [configuration.md](./configuration.md#same-origin-mode).
 *   The listener speaks HTTP/1.1 only.
 
 The full list is in the "Known limitations" section of the
@@ -348,8 +357,15 @@ curl -H "Authorization: Bearer $TOKEN" http://hello.apps.localhost:8080/
 This variant was checked with curl only: the Hub answered on
 `hub.localhost` and the space on `hello.apps.localhost`. The machine's
 resolver did not know `hub.localhost`, so the client was not run against
-that name, and the `/etc/hosts` line was not tried. The sign-in pages were
-not opened in a browser.
+that name, and the `/etc/hosts` line was not tried.
+
+The sign-in flow itself is tested in a headless Chromium, with other names
+(`localhost` for the Hub, `*.apps.test` mapped to the loopback address for
+the spaces): `crates/openseat-hub/tests/e2e_browser.rs`.
+
+Without any second name, a development machine can use
+[same-origin mode](./configuration.md#same-origin-mode): the space is then at
+`http://localhost:8080/s/hello/`. Read its warning first.
 
 ### If something fails
 
@@ -377,12 +393,24 @@ source:
     entries, the example configuration, and the package control files.
 *   `openseat-helper` is the root helper that starts instance units.
 
-None of it has been installed or started. There is no script that builds the
-package. `packaging/README.md` lists what was tried and what was not.
+`scripts/build-release.sh` builds the package from them, with a pinned uv
+binary. The package has been unpacked into a scratch root, where the user,
+the directories and the configuration file came out with the owners and modes
+of the specification. It has not been installed on a host: its
+post-installation script and its units have not been run.
+`packaging/README.md` lists what was tried and what was not.
 
-Until the host experiments are done, do not put publishers' code behind the
-`systemd` backend, and do not use the `process` backend with anyone you do
-not fully trust.
+The host experiments have been done in part: on systemd 255 in the
+namespaces of a virtual machine, without resource limits, and not with the
+installed units. `openseat-hub check` now asks the helper to attempt each
+forbidden action in probe units and lists what this host really provides;
+a deployment that requires a protection the probe did not see hold is
+refused with `isolation.protection_missing`. The helper needs
+`libnss-systemd` on the host.
+
+Until all six protections have been shown on a normally booted host, do not
+put publishers' code behind the `systemd` backend, and do not use the
+`process` backend with anyone you do not fully trust.
 
 What can be said today for an evaluation that several people reach:
 
@@ -401,6 +429,42 @@ What can be said today for an evaluation that several people reach:
 
 `openseat-hub detect-interpreters` prints the Python and R installations it
 finds, as `[[interpreters.*]]` entries to paste into the configuration.
+
+### R content
+
+R content is optional. A Hub without `[[interpreters.r]]` serves Python
+content only. For R:
+
+*   Install R with `Rscript` beside it, and what R needs to build packages
+    from source. On Ubuntu 24.04: `apt-get install r-base-core r-base-dev`.
+    A package with compiled code may need more system libraries.
+*   List the installation:
+
+    ```toml
+    [[interpreters.r]]
+    version = "4.3.3"
+    path = "/usr/bin/R"
+    ```
+
+*   Name the repository R packages come from, and allow its host. There is
+    no default. The URL must be `https` on port 443.
+
+    ```toml
+    [repositories]
+    r = "https://packages.example.com/cran/latest"
+    allowed_hosts = ["pypi.org", "files.pythonhosted.org", "packages.example.com"]
+    ```
+
+    The repository must hold renv in the version `tools.renv_version` names,
+    among its current packages or in its archive.
+*   For a Posit Package Manager repository, renv asks for the packages
+    pre-built for the distribution `repositories.r_platform` names. That
+    path has not been run; only its address was checked.
+*   At a site whose network inspects TLS, set `SSL_CERT_FILE` on the Hub's
+    service. R builds get the same file as `CURL_CA_BUNDLE`.
+
+`openseat-hub check` reports a listed R without `Rscript`, and a missing or
+refused `repositories.r`.
 
 See [configuration.md](./configuration.md) for every key and
 [upgrade.md](./upgrade.md) for backup and restore.

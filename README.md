@@ -23,14 +23,24 @@ machine where every publisher is trusted.
     application, and every package installation, runs as the Hub's own user
     and can read the Hub's database, its keys, and every space's files and
     secrets. It is the only backend that has actually been run.
-*   **The `systemd` backend has never been run under systemd.** It and its
-    root helper are written, and their logic is tested against stand-ins.
-    The host experiments the specification requires (E1 to E12) are not
-    done. It must not be used to run untrusted code until they are.
-*   **Three content types work: FastAPI, Shiny for Python and Streamlit.**
-    R Shiny and Plumber are not available yet.
-*   **Nothing has been released.** There are no packages and no published
-    binaries. You build from source.
+*   **The `systemd` backend is verified in part and is not yet fit for
+    untrusted code.** It and its root helper were run against systemd 255
+    of Ubuntu 24.04, in private namespaces of a virtual machine, not on a
+    normally booted host. Shown there, and kept as tests: the filesystem
+    view, separate users, the environment hand-over, the socket, the
+    denied network, real builds, a FastAPI deployment through the Hub.
+    **Not shown anywhere: resource limits** (that machine's control groups
+    have no memory, pids or cpu controller). **Not solved:** with
+    `network = "allow"` an instance can listen on a TCP port and reach
+    abstract Unix sockets. Not all six protections were shown, so it must
+    not be used to run untrusted code. See
+    [packaging/README.md](./packaging/README.md).
+*   **Five content types work: FastAPI, Shiny for Python, Streamlit, Shiny
+    for R and Plumber.** The two R types were run with the R packages of
+    Ubuntu 24.04 only, and never against a public R repository.
+*   **Nothing has been released.** `scripts/build-release.sh` builds a
+    Debian package and an archive of the client, and neither has been
+    published, signed or installed on a host. You build from source.
 
 More in [Known limitations](#known-limitations).
 
@@ -52,6 +62,7 @@ deploy a FastAPI application, on one Linux machine with Rust and uv.
 | [docs/content-types.md](./docs/content-types.md) | The content types: what each detects, needs and starts. |
 | [docs/troubleshooting.md](./docs/troubleshooting.md) | One entry for each error code. |
 | [docs/from-connect.md](./docs/from-connect.md) | For people who know Posit Connect. |
+| [docs/performance.md](./docs/performance.md) | The performance targets, as measured. |
 
 The design is in the specification repository,
 [openseat-apps-server-spec](https://github.com/trueopenseat/openseat-apps-server-spec).
@@ -71,30 +82,46 @@ Isolation and the host:
     restarted Hub adopts it, but nothing guarantees that it outlives the
     Hub.
 *   The `systemd` backend reports every protection as missing until the
-    host has been checked, so with the default `isolation.require` it
-    refuses every deployment.
-*   `openseat-helper` prints a warning at every start that it is
-    unverified. No transient unit, no unit property and no D-Bus call of it
-    has been accepted by a real systemd. Its hardening directives have not
-    been run.
-*   Known gaps of the sandbox design, to be settled by the experiments: a
-    build can connect to every loopback port of the host; with
-    `network = "allow"` an instance shares the host's abstract Unix sockets;
-    the Hub's user could swap a directory for a link between the helper's
-    check and the mount; there is no size limit on data, temporary
-    directories or logs; the helper sees accounts in `/etc/passwd` and
-    `/etc/group` only, not those of LDAP or SSSD.
-*   The helper's request format has no operation for the probe units of
-    `openseat-hub check`, so `check` cannot test protections on a host.
-*   The files in `packaging/` have not been installed and no unit in them
-    has been started. There is no script that builds the package, and
-    nothing fetches the uv binary that the default `tools.uv` path expects.
+    helper's probe has run. The probe starts short-lived units in the
+    sandbox of an instance and of a build and attempts each forbidden
+    action; `openseat-hub check` and the Hub's start use it. A protection
+    counts only when every attempt on it was refused. On the one machine
+    that has run it, three of six were established, so with the default
+    `isolation.require` the Hub refuses every deployment there.
+*   Resource limits (memory, CPU, processes) have never been seen
+    enforced, and the path that reports an out-of-memory kill has run only
+    against stand-ins.
+*   `openseat-helper` prints a warning at every start that it is not yet
+    fit for untrusted code. Its unit files, with their hardening
+    directives, have not been started anywhere.
+*   Known gaps of the sandbox: with `network = "allow"` an instance can
+    listen on a TCP port and reach abstract Unix sockets (`SocketBindDeny`
+    has no effect on Ubuntu 24.04's systemd); a build can connect to every
+    loopback port of the host; the Hub's user could swap a directory for a
+    link between the helper's check and the mount; there is no size limit
+    on data directories or logs; the helper sees accounts in `/etc/passwd`
+    and `/etc/group` only, not those of LDAP or SSSD. The first two are
+    decisions for the specification's author; see
+    `docs/research/experiments-systemd.md` there.
+*   The helper needs `libnss-systemd` on the host: systemd does not start
+    a unit as a user id without an account, and the helper writes the
+    accounts of unit users to `/run/userdb`.
+*   The package that `scripts/build-release.sh` builds from `packaging/`
+    was unpacked into a scratch directory only. Its post-installation
+    script has not been run and no unit in it has been started. It cannot
+    be signed yet: there is no release key.
     See [packaging/README.md](./packaging/README.md).
+*   The client is built and packaged for Linux on x86_64 only. For the
+    other platforms the specification names, see
+    [docs/install.md](./docs/install.md#the-client-on-other-platforms).
 
 Serving:
 
-*   `content.mode = "same-origin"` is accepted by the configuration and not
-    served. Only `"subdomain"` works, which needs a wildcard DNS record and
+*   `content.mode = "same-origin"` serves every space under `/s/<space>/`
+    on the Hub's own host. It is for a development machine only: a space's
+    page then shares a browser origin with the Hub and with every other
+    space. The R types and Streamlit have not been tried in it. Every real
+    installation needs `"subdomain"`, with a wildcard DNS record and
     certificate for the content domain.
 *   HTTP/1.1 only, towards clients and towards instances. No HTTP/2.
 *   On a Hub with the `process` backend a space cannot be made `public`.
@@ -105,10 +132,12 @@ Serving:
 
 Content:
 
-*   The R content types `shiny-r` and `plumber` are in the source tree and
-    are not loaded. Their launch commands are placeholders and the scripts
-    they name do not exist. The procedure that restores an R environment
-    with renv has never been run.
+*   The R content types `shiny-r` and `plumber` were confirmed with R
+    4.3.3, shiny 1.8.0, plumber 1.2.1, httpuv 1.6.14 and renv 1.0.3, the
+    versions Ubuntu 24.04 ships, from a repository on the test machine.
+    Newer versions, and a restore from CRAN or Posit Package Manager, have
+    not been run. `repositories.r` has no default: the operator sets it.
+    A Plumber space does not serve Plumber's documentation pages.
 *   `streamlit` starts through a script that replaces an internal function
     of Streamlit. It was confirmed with Streamlit 1.67.0 on Python 3.13
     only.
@@ -131,7 +160,13 @@ The project:
 *   There is no end-to-end test crate as the specification plans it (`e2e/`).
     The end-to-end tests are in `crates/openseat-hub/tests/` and
     `crates/openseat-deploy/tests/`, and use the `process` backend.
-*   The performance figures of the specification have not been measured.
+*   The performance figures of the specification were measured once, on
+    a small shared machine with the `process` backend only:
+    [docs/performance.md](./docs/performance.md). Nothing was measured with
+    the `systemd` backend or on the reference host.
+*   One security advisory is accepted in `deny.toml` with its reason: the
+    bundled SQLite (RUSTSEC-2026-0459). The fix needs a newer major
+    version of the database library.
 
 ## The crates
 
@@ -174,14 +209,31 @@ The tests need:
 *   **the network**: the tests of environment builds and the end-to-end
     tests install packages from `pypi.org` with the real uv.
 *   **uv** on the `PATH` and **Python** at `/usr/local/bin/python3`.
+*   **R** with `Rscript` and compilers, for the R end-to-end tests
+    (`crates/openseat-hub/tests/e2e_r.rs`). They take packages from Posit
+    Public Package Manager, or from the https repository
+    `OPENSEAT_TEST_R_REPOSITORY` names (with `OPENSEAT_TEST_RENV_VERSION`
+    for the renv version it holds). Without R they fail;
+    `OPENSEAT_SKIP_R_TESTS=1` skips them and says so.
 
-`OPENSEAT_SKIP_HOST_TESTS` exists for one test, the conformance suite of the
-`systemd` backend. It needs a host with systemd as the service manager and a
-running `openseat-helper`. On a machine without them the test fails. It does
-not skip itself, because a security test that is silently skipped looks like
-one that passed. Setting the variable to `1` says by name that the suite is
-not run; the test then reports that it was skipped. No machine has yet run
-it without the variable.
+`OPENSEAT_SKIP_HOST_TESTS` exists for the host tests: the tests that need
+systemd as the service manager and a running `openseat-helper`. They are
+`tests/host_systemd.rs` of the helper, `tests/systemd_conformance.rs` and
+`tests/g3_isolation.rs` of `openseat-exec` (the hostile fixture of
+acceptance test G-3 is in `tests/fixtures/hostile/`), and
+`tests/e2e_systemd.rs` of `openseat-hub`. On a machine without systemd they
+fail. They do not skip themselves, because a security test that is silently
+skipped looks like one that passed. Setting the variable to `1` says by
+name that they are not run; each then reports that it was skipped.
+
+`scripts/host-tests.sh` runs them, as root. Without an argument it boots
+systemd in private PID and mount namespaces (`scripts/boot-systemd-ns.sh`),
+for machines whose own PID 1 is not systemd; with `--on-host` it uses a
+normally booted test host. Where the kernel's list of control-group
+controllers lacks memory, pids or cpu, the tests print that limits were
+not verified, and do not count them as passed. They have run in the
+namespaces of one virtual machine, where limits could not be verified; no
+machine has run them with `--on-host`.
 
 The CI workflow in `.github/workflows/ci.yml` sets the variable, installs uv
 and runs the tests as root. The workflow has not run yet, so it is untested.

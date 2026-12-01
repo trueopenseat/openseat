@@ -49,23 +49,46 @@ impl Clock for SystemClock {
     }
 }
 
-/// How the addresses of spaces are formed in `subdomain` mode.
+/// How the addresses of spaces are formed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceOrigins {
     /// `https`, or `http` on a development machine.
     pub scheme: String,
-    /// The content domain: a space is served at `<space>.<domain>`.
+    /// The content domain: a space is served at `<space>.<domain>`. In
+    /// `same-origin` mode, the Hub's own host.
     pub domain: String,
     /// The port, when it is not the default of the scheme.
     pub port: Option<u16>,
+    /// `content.mode = "same-origin"`: every space is served on `domain`
+    /// itself, under `/s/<space>/`. For development only.
+    pub same_origin: bool,
 }
 
 impl SpaceOrigins {
     /// The origin of a space's primary address, without a trailing `/`.
+    /// In `same-origin` mode it is the same for every space.
     pub fn origin(&self, space: &SpaceName) -> String {
+        let host = if self.same_origin {
+            self.domain.clone()
+        } else {
+            format!("{space}.{}", self.domain)
+        };
         match self.port {
-            Some(port) => format!("{}://{space}.{}:{port}", self.scheme, self.domain),
-            None => format!("{}://{space}.{}", self.scheme, self.domain),
+            Some(port) => format!("{}://{host}:{port}", self.scheme),
+            None => format!("{}://{host}", self.scheme),
+        }
+    }
+
+    /// The space's primary address without a trailing `/`: its origin,
+    /// and in `same-origin` mode its path prefix. The reserved path of the
+    /// content-session flow is directly under it.
+    pub fn base(&self, space: &SpaceName) -> String {
+        let origin = self.origin(space);
+        if self.same_origin {
+            let path = openseat_types::api::meta::same_origin_base_path(space.as_str());
+            format!("{origin}{path}")
+        } else {
+            origin
         }
     }
 }

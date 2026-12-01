@@ -1,5 +1,6 @@
 //! The files in `packaging/` agree with the code. Nothing here installs or
-//! starts anything: this machine has no systemd to start it with.
+//! starts anything; the unit files themselves have not been started
+//! anywhere yet.
 
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::HELPER_SOCKET;
@@ -62,6 +63,45 @@ fn the_hub_runs_unprivileged_with_one_capability_and_the_helper_under_usr() {
     assert!(command.starts_with("/usr/lib/openseat/openseat-helper "));
     // The helper opens no network socket.
     assert_eq!(values(&helper, "RestrictAddressFamilies"), ["AF_UNIX"]);
+}
+
+#[test]
+fn the_helper_can_write_the_accounts_of_unit_users_and_the_name_service_can_read_them() {
+    // Found on systemd 255: a unit does not start as an id without an
+    // account. The helper writes accounts to this directory, so its own
+    // unit must be allowed to, and the package must bring the module that
+    // makes them visible.
+    let userdb = openseat_helper::users::DEFAULT_USERDB_DIR;
+    assert_eq!(userdb, "/run/userdb");
+    let helper = packaged("openseat-helper.service");
+    let writable = values(&helper, "ReadWritePaths").join(" ");
+    for path in ["/var/lib/openseat", "/run/openseat", userdb] {
+        assert!(
+            writable.split_whitespace().any(|p| p == path),
+            "the helper's unit cannot write {path}: {writable}"
+        );
+    }
+    let tmpfiles = packaged("openseat.tmpfiles");
+    assert!(
+        tmpfiles
+            .lines()
+            .any(|l| l.split_whitespace().nth(1) == Some(userdb)),
+        "{userdb} is not created before the helper starts"
+    );
+    let control = packaged("deb/control");
+    let depends = values_colon(&control, "Depends");
+    assert!(
+        depends.split(',').any(|d| d.trim() == "libnss-systemd"),
+        "the package does not depend on libnss-systemd: {depends}"
+    );
+}
+
+/// The value of a `Key: value` line of a control file.
+fn values_colon<'a>(text: &'a str, key: &str) -> &'a str {
+    text.lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))
+        .map(str::trim)
+        .unwrap_or_else(|| panic!("no `{key}` line"))
 }
 
 #[test]

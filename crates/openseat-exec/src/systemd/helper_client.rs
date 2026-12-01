@@ -2,8 +2,8 @@
 //! response.
 
 use super::protocol::{
-    FrameError, HELPER_SOCKET, HelperErrorCode, Operation, Outcome, PROTOCOL_VERSION, Reply,
-    Request, Response, UnitInfo, decode_body, decode_len, encode_frame,
+    FrameError, HELPER_SOCKET, HelperErrorCode, Operation, Outcome, PROTOCOL_VERSION, ProbeCheck,
+    Reply, Request, Response, UnitInfo, decode_body, decode_len, encode_frame,
 };
 use openseat_types::error::{Error, ErrorCode};
 use std::path::{Path, PathBuf};
@@ -218,6 +218,17 @@ impl HelperClient {
         }
     }
 
+    /// Has the helper attempt every forbidden action in probe units and
+    /// returns what happened. This starts and stops several units, so it
+    /// is given more time than other requests.
+    pub async fn probe(&self) -> std::result::Result<Vec<ProbeCheck>, HelperError> {
+        let limit = self.timeout.max(Duration::from_secs(120));
+        match self.call_within(Operation::Probe {}, limit).await? {
+            Reply::Probes { checks } => Ok(checks),
+            other => Err(unexpected("probe", &other)),
+        }
+    }
+
     /// Runs an operation whose reply is only that it was done.
     pub async fn perform(&self, operation: Operation) -> std::result::Result<(), HelperError> {
         self.done(operation).await
@@ -230,6 +241,7 @@ fn unexpected(name: &str, reply: &Reply) -> HelperError {
         Reply::Units { .. } => "a list of units",
         Reply::Unit { .. } => "a unit",
         Reply::Path { .. } => "a path",
+        Reply::Probes { .. } => "the results of a probe",
     };
     HelperError::Protocol(format!("`{name}` was answered with {kind}"))
 }

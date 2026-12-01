@@ -15,6 +15,7 @@
 //! layout says it must. The helper must also check what is on the disk
 //! (ownership, links, modes), which is not done here.
 
+use crate::config::Protection;
 use crate::id::{BuildId, InstanceId, SpaceId};
 use crate::paths::{Layout, build_unit, instance_unit};
 use crate::settings::Network;
@@ -112,6 +113,45 @@ pub enum Operation {
         build_id: BuildId,
         environment_key: String,
     },
+    /// Establish which protections this host really provides: the helper
+    /// starts short-lived probe units, in the sandbox of an instance and
+    /// of a build, that attempt the forbidden actions. Takes no value: it
+    /// is written with braces so that a message with any field is refused.
+    Probe {},
+}
+
+/// What a probe was the sandbox of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeScope {
+    Instances,
+    Builds,
+}
+
+/// How a forbidden action ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeOutcome {
+    /// The action was attempted and did not succeed: the protection held.
+    Refused,
+    /// The action succeeded: the protection does not hold.
+    Allowed,
+    /// The attempt could not be made or its result could not be read.
+    /// Never counts as a protection.
+    Unknown,
+}
+
+/// One forbidden action a probe unit attempted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeCheck {
+    /// A short fixed name, such as `connect-loopback`.
+    pub name: String,
+    pub protection: Protection,
+    pub scope: ProbeScope,
+    pub outcome: ProbeOutcome,
+    /// What happened, for the operator.
+    pub detail: String,
 }
 
 /// The state of a unit.
@@ -145,9 +185,19 @@ pub struct UnitInfo {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
     Done,
-    Units { units: Vec<UnitInfo> },
-    Unit { unit: UnitInfo },
-    Path { path: PathBuf },
+    Units {
+        units: Vec<UnitInfo>,
+    },
+    Unit {
+        unit: UnitInfo,
+    },
+    Path {
+        path: PathBuf,
+    },
+    /// The answer to `probe`: every forbidden action that was attempted.
+    Probes {
+        checks: Vec<ProbeCheck>,
+    },
 }
 
 /// Why the helper did not do what was asked.
@@ -325,6 +375,7 @@ impl Operation {
             Operation::PrepareBuild { .. } => "prepare_build",
             Operation::RemoveBuild { .. } => "remove_build",
             Operation::FinishBuild { .. } => "finish_build",
+            Operation::Probe {} => "probe",
         }
     }
 
@@ -446,9 +497,10 @@ impl Operation {
                 environment_key, ..
             } => key(environment_key),
             // Ids are checked by their types when the message is read.
-            Operation::List | Operation::PrepareSpace { .. } | Operation::RemoveSpace { .. } => {
-                Ok(())
-            }
+            Operation::List
+            | Operation::Probe {}
+            | Operation::PrepareSpace { .. }
+            | Operation::RemoveSpace { .. } => Ok(()),
         }
     }
 }
@@ -571,10 +623,42 @@ mod tests {
             r#"{"version":1,"id":2,"outcome":{"status":"error","code":"refused","message":"no"}}"#
         );
         // Every operation's name is its tag.
-        for operation in [Operation::List, Start::new().operation()] {
+        for operation in [
+            Operation::List,
+            Operation::Probe {},
+            Start::new().operation(),
+        ] {
             let value = serde_json::to_value(&operation).unwrap();
             assert_eq!(value["op"], operation.name());
         }
+    }
+
+    #[test]
+    fn a_probe_takes_no_value_and_answers_with_named_checks() {
+        assert_eq!(
+            serde_json::to_string(&Operation::Probe {}).unwrap(),
+            r#"{"op":"probe"}"#
+        );
+        // Nothing can be smuggled into a probe: it has no fields.
+        assert!(serde_json::from_str::<Operation>(r#"{"op":"probe","user":"root"}"#).is_err());
+        assert!(serde_json::from_str::<Operation>(r#"{"op":"probe","command":["id"]}"#).is_err());
+        let reply = Reply::Probes {
+            checks: vec![ProbeCheck {
+                name: "connect-loopback".into(),
+                protection: Protection::NetworkPolicy,
+                scope: ProbeScope::Instances,
+                outcome: ProbeOutcome::Refused,
+                detail: "timed out".into(),
+            }],
+        };
+        let text = serde_json::to_string(&reply).unwrap();
+        assert_eq!(
+            text,
+            r#"{"kind":"probes","checks":[{"name":"connect-loopback","protection":"network_policy","scope":"instances","outcome":"refused","detail":"timed out"}]}"#
+        );
+        assert_eq!(serde_json::from_str::<Reply>(&text).unwrap(), reply);
+        // An outcome the Hub does not know is not read as a protection.
+        assert!(serde_json::from_str::<Reply>(&text.replace("refused", "fine")).is_err());
     }
 
     #[test]

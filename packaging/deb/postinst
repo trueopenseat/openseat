@@ -12,10 +12,11 @@ configure)
     systemd-tmpfiles --create /usr/lib/tmpfiles.d/openseat.conf
 
     # The configuration is root's, readable by the Hub. An existing file
-    # is the operator's and is left alone.
+    # is the operator's and is left alone. The example is not read from
+    # /usr/share/doc: an installation may leave that directory out.
     if [ ! -e /etc/openseat/hub.toml ]; then
         install -o root -g openseat -m 0640 \
-            /usr/share/doc/openseat-hub/hub.toml.example /etc/openseat/hub.toml
+            /usr/share/openseat/hub.toml.example /etc/openseat/hub.toml
     fi
 
     if [ -d /run/systemd/system ]; then

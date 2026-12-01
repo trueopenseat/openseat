@@ -59,23 +59,55 @@ impl CookieKind {
 /// `Secure`. Over plain HTTP no cookie is used, unless
 /// `server.allow_insecure_cookies` is true; then it has neither, because a
 /// browser refuses a `__Host-` cookie that is not `Secure`.
+///
+/// In `same-origin` mode every space is on the Hub's host, so a cookie is
+/// limited to the space's path instead, with [`Cookies::under`]. A
+/// `__Host-` cookie must have `Path=/`, so such a cookie has the
+/// `__Secure-` prefix. The path keeps one space's cookies out of the
+/// requests for another; it does not protect them from another space's
+/// page, which shares the origin. That is what the mode gives up.
 #[derive(Clone, Copy, Debug)]
-pub struct Cookies {
+pub struct Cookies<'a> {
     allow_insecure: bool,
+    /// The path prefix of the space; empty at the root of a host.
+    base: &'a str,
 }
 
-impl Cookies {
+impl Cookies<'static> {
     pub fn new(allow_insecure_cookies: bool) -> Self {
         Self {
             allow_insecure: allow_insecure_cookies,
+            base: "",
         }
+    }
+}
+
+impl<'a> Cookies<'a> {
+    /// The same rules for a space served under the path prefix `base`,
+    /// such as `/s/sales`. An empty `base` is the root of a host.
+    #[must_use]
+    pub fn under(self, base: &str) -> Cookies<'_> {
+        Cookies {
+            allow_insecure: self.allow_insecure,
+            base,
+        }
+    }
+
+    /// The path prefix these cookies are limited to; empty at the root.
+    pub fn base(&self) -> &'a str {
+        self.base
     }
 
     /// The cookie's name on such a request; `None` when no cookie may be
     /// used on it.
     pub fn name(&self, kind: CookieKind, https: bool) -> Option<String> {
         if https {
-            Some(format!("__Host-{}", kind.base_name()))
+            let prefix = if self.base.is_empty() {
+                "__Host-"
+            } else {
+                "__Secure-"
+            };
+            Some(format!("{prefix}{}", kind.base_name()))
         } else if self.allow_insecure {
             Some(kind.base_name().to_owned())
         } else {
@@ -83,12 +115,9 @@ impl Cookies {
         }
     }
 
-    fn attributes(https: bool) -> &'static str {
-        if https {
-            "HttpOnly; Secure; SameSite=Lax; Path=/"
-        } else {
-            "HttpOnly; SameSite=Lax; Path=/"
-        }
+    fn attributes(&self, https: bool) -> String {
+        let secure = if https { " Secure;" } else { "" };
+        format!("HttpOnly;{secure} SameSite=Lax; Path={}/", self.base)
     }
 
     /// The `Set-Cookie` value that sets the cookie. `None` when no cookie
@@ -102,7 +131,7 @@ impl Cookies {
         if !plain {
             return None;
         }
-        let attributes = Self::attributes(https);
+        let attributes = self.attributes(https);
         Some(match kind {
             CookieKind::State => format!("{name}={value}; {attributes}; Max-Age={STATE_LIFE_S}"),
             _ => format!("{name}={value}; {attributes}"),
@@ -112,7 +141,7 @@ impl Cookies {
     /// The `Set-Cookie` value that removes the cookie.
     pub fn clear(&self, kind: CookieKind, https: bool) -> Option<String> {
         let name = self.name(kind, https)?;
-        Some(format!("{name}=; {}; Max-Age=0", Self::attributes(https)))
+        Some(format!("{name}=; {}; Max-Age=0", self.attributes(https)))
     }
 
     /// The cookie's value in a request. `None` when it is absent, empty,
@@ -208,7 +237,7 @@ fn no_cookies() -> Error {
 /// `path_and_query` is where the browser was going.
 pub async fn begin(
     access: &dyn AccessDecider,
-    cookies: Cookies,
+    cookies: Cookies<'_>,
     space_id: SpaceId,
     path_and_query: &str,
     https: bool,
@@ -238,7 +267,7 @@ pub async fn begin(
 /// cleared by the caller with [`clear_state`].
 pub async fn finish(
     access: &dyn AccessDecider,
-    cookies: Cookies,
+    cookies: Cookies<'_>,
     space_id: SpaceId,
     headers: &HeaderMap,
     query: &str,
@@ -270,15 +299,42 @@ pub async fn finish(
     let session = cookies
         .set(CookieKind::Content, grant.session.expose(), https)
         .ok_or_else(refused)?;
-    // `ReturnPath` is a path on this host by construction.
-    let mut response = redirect(grant.return_path.as_str()).ok_or_else(refused)?;
+    // `ReturnPath` is a path on this host by construction. Where spaces
+    // share a host it must also be inside this space; anything else goes
+    // to the space's front page.
+    let front = format!("{}/", cookies.base());
+    let wanted = grant.return_path.as_str();
+    let landing = if stays_under(wanted, &front) {
+        wanted
+    } else {
+        &front
+    };
+    let mut response = redirect(landing).ok_or_else(refused)?;
     add_cookie(&mut response, &session);
     clear_state(&mut response, cookies, https);
     Ok(response)
 }
 
+/// Whether a browser sent to `target` arrives under `front`, the space's
+/// own path ending in `/`. A browser resolves `..` segments, written
+/// plainly or percent-encoded, before it asks, so a target with one is
+/// refused wherever spaces share a host.
+fn stays_under(target: &str, front: &str) -> bool {
+    if !target.starts_with(front) {
+        return false;
+    }
+    if front == "/" {
+        return true;
+    }
+    let path = target.split(['?', '#']).next().unwrap_or(target);
+    !path.split('/').any(|segment| {
+        let plain = segment.to_ascii_lowercase().replace("%2e", ".");
+        plain == ".."
+    })
+}
+
 /// Removes the state cookie with a response.
-pub fn clear_state(response: &mut Response<ProxyBody>, cookies: Cookies, https: bool) {
+pub fn clear_state(response: &mut Response<ProxyBody>, cookies: Cookies<'_>, https: bool) {
     if let Some(clear) = cookies.clear(CookieKind::State, https) {
         add_cookie(response, &clear);
     }
@@ -334,6 +390,72 @@ mod tests {
             cookies.clear(CookieKind::State, true).unwrap(),
             "__Host-openseat_state=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0"
         );
+    }
+
+    #[test]
+    fn under_a_path_prefix_cookies_are_limited_to_the_space_s_path() {
+        let all = Cookies::new(true);
+        let cookies = all.under("/s/sales");
+        // `__Host-` demands `Path=/`; a browser would drop the cookie.
+        assert_eq!(
+            cookies.set(CookieKind::Content, "abc", true).unwrap(),
+            "__Secure-openseat_content=abc; HttpOnly; Secure; SameSite=Lax; Path=/s/sales/"
+        );
+        assert_eq!(
+            cookies.set(CookieKind::State, "a.b", false).unwrap(),
+            "openseat_state=a.b; HttpOnly; SameSite=Lax; Path=/s/sales/; Max-Age=600"
+        );
+        assert_eq!(
+            cookies.clear(CookieKind::Route, true).unwrap(),
+            "__Secure-openseat_route=; HttpOnly; Secure; SameSite=Lax; Path=/s/sales/; Max-Age=0"
+        );
+        assert_eq!(
+            cookies
+                .read(
+                    &cookie_header("__Secure-openseat_content=xyz"),
+                    CookieKind::Content,
+                    true
+                )
+                .as_deref(),
+            Some("xyz")
+        );
+        // The name of the other mode is not this mode's cookie.
+        assert_eq!(
+            cookies.read(
+                &cookie_header("__Host-openseat_content=xyz"),
+                CookieKind::Content,
+                true
+            ),
+            None
+        );
+        assert_eq!(Cookies::new(false).under("/s/a").name(CookieKind::Content, false), None);
+    }
+
+    #[test]
+    fn a_return_path_must_stay_inside_the_space_where_spaces_share_a_host() {
+        for (target, front) in [
+            ("/", "/"),
+            ("/a/../b?x=..", "/"),
+            ("/s/sales/", "/s/sales/"),
+            ("/s/sales/report?next=/s/other/../x", "/s/sales/"),
+            ("/s/sales/a..b/", "/s/sales/"),
+        ] {
+            assert!(stays_under(target, front), "{target}");
+        }
+        for target in [
+            "/",
+            "/s/sales",
+            "/s/other/",
+            "/s/salesx/",
+            "/auth/signin",
+            "/s/sales/../other/",
+            "/s/sales/x/../../other/",
+            "/s/sales/%2e%2e/other/",
+            "/s/sales/.%2E/other/",
+            "/s/sales/..",
+        ] {
+            assert!(!stays_under(target, "/s/sales/"), "{target}");
+        }
     }
 
     #[test]

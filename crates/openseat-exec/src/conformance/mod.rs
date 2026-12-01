@@ -62,6 +62,7 @@ pub struct Harness {
     python: PathBuf,
     bundle: PathBuf,
     space: SpaceId,
+    env_path: PathBuf,
 }
 
 impl Harness {
@@ -77,7 +78,18 @@ impl Harness {
             python: python.into(),
             bundle,
             space,
+            env_path: PathBuf::from("/"),
         })
+    }
+
+    /// Names the environment directory of every spec. The test server
+    /// needs no packages, so any finished environment will do; a backend
+    /// that checks the path, as the systemd backend's helper does, needs
+    /// a real one.
+    #[must_use]
+    pub fn with_env_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.env_path = path.into();
+        self
     }
 
     pub fn layout(&self) -> &Layout {
@@ -98,21 +110,31 @@ impl Harness {
     pub fn spec_in(&self, space: SpaceId, flags: &[&str]) -> InstanceSpec {
         let mut spec = test_spec(Vec::new(), BTreeMap::new());
         let socket = self.layout.instance_socket(&spec.instance_id);
+        // A bundle belongs to one space; a backend may refuse to run one
+        // space's bundle for another, as the systemd backend's helper
+        // does. So another space gets its own copy.
+        let bundle = if space == self.space {
+            self.bundle.clone()
+        } else {
+            let bundle = self.layout.bundle(space, BundleId::new());
+            std::fs::create_dir_all(&bundle).expect("the bundles directory is writable");
+            std::fs::write(bundle.join("test_server.py"), TEST_SERVER)
+                .expect("the bundle is writable");
+            bundle
+        };
         let mut command = vec![
             self.python.to_string_lossy().into_owned(),
-            self.bundle
-                .join("test_server.py")
-                .to_string_lossy()
-                .into_owned(),
+            bundle.join("test_server.py").to_string_lossy().into_owned(),
             socket.to_string_lossy().into_owned(),
         ];
         command.extend(flags.iter().map(|f| (*f).to_owned()));
         spec.command = command;
         spec.env
             .insert("CONFORMANCE_MARK".to_owned(), "from the spec".to_owned());
-        spec.workdir = self.bundle.clone();
-        spec.bundle_path = self.bundle.clone();
+        spec.workdir = bundle.clone();
+        spec.bundle_path = bundle;
         spec.interpreter_path = self.python.clone();
+        spec.env_path = self.env_path.clone();
         spec.space_data_path = self.layout.space_data(space);
         spec.space_id = space;
         spec.metadata.space_id = space;

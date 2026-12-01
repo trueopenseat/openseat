@@ -56,11 +56,45 @@ How the Hub decides its public address:
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `mode` | `"subdomain"` or `"same-origin"` | none, required | How spaces are addressed. Only `"subdomain"` is served. `"same-origin"` passes the check of the file, with `allow_insecure_same_origin = true`, but the listener does not route any request to a space in that mode. |
+| `mode` | `"subdomain"` or `"same-origin"` | none, required | How spaces are addressed. `"subdomain"`: each space at `<space>.<domain>`; the mode for every real installation. `"same-origin"`: each space under `/s/<space>/` on `server.hub_host`; for a development machine only, see [below](#same-origin-mode). |
 | `domain` | text | unset; required in `subdomain` mode | Spaces are served at `<space>.<domain>`. It must differ from `server.hub_host` and must not be a name under it, so that a space never shares an origin with the Hub. `server.hub_host` in turn must not be `domain` or a name under it. The Hub warns when the two share a parent domain, because a space could then set cookies that reach the Hub; use a separate domain for content. |
 | `tls_cert` | path | unset | A wildcard certificate for the content domain. Give it with `tls_key`, or neither. |
 | `tls_key` | path | unset | The key of `tls_cert`. |
 | `allow_insecure_same_origin` | true or false | `false` | Must be `true` for `mode = "same-origin"` to be accepted. |
+
+### Same-origin mode
+
+`mode = "same-origin"` with `allow_insecure_same_origin = true` serves every
+space on the Hub's own host, at `<hub origin>/s/<space>/`. It needs no
+wildcard DNS record and no second certificate, which is why it exists: to
+try the Hub on a laptop. `content.domain` is not used.
+
+**It is not a production mode.** The page of any space runs in the same
+browser origin as the Hub's sign-in pages and as every other space. A hostile
+application can read every space its viewer may open, and can drive the
+sign-in pages in the viewer's name. Use it only where every publisher is
+trusted. The Hub says so at every start, in `openseat-hub check` and in
+`openseat admin status`.
+
+What the Hub does in this mode:
+
+*   A request for `/s/<space>/...` on the Hub's host goes to the space. The
+    application is asked for the path without the prefix, and receives the
+    prefix in the `X-Forwarded-Prefix` header, in `OPENSEAT_BASE_PATH`, and
+    as `{base_path}` in its launch command. `/s/<space>` redirects to
+    `/s/<space>/`. Every other path is the Hub's. No other host is served.
+*   The reserved path of a space is `/s/<space>/.openseat/`.
+*   The Hub's cookies for a space (content session, routing, sign-in state)
+    have `Path=/s/<space>/`, so a browser does not send them to another
+    space. Over HTTPS their names begin with `__Secure-` instead of
+    `__Host-`, because a `__Host-` cookie cannot have such a path. The path
+    is no protection against another space's page.
+*   `Set-Cookie` of an application: a `Path` outside `/s/<space>` gets the
+    prefix put in front. `Service-Worker-Allowed` is removed. `Location`
+    headers are not changed: an application must build its redirects with
+    its base path, or relative.
+*   An application that sets a cookie with the `__Host-` prefix loses it:
+    the browser refuses such a cookie with a path.
 
 ## `[isolation]`
 
@@ -140,8 +174,8 @@ The `process` backend does not enforce `cpu` and `memory`.
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `allowed_hosts` | list of host names | `["pypi.org", "files.pythonhosted.org"]` | The hosts a build may reach. A lockfile that names another host fails with `restore.repository_denied`. |
-| `r` | URL | unset | The R package repository. Without it an R build fails with `restore.repository_denied`. R types are not loaded in this release. |
-| `r_platform` | text | `"noble"` | The platform part of a binary repository path. One path segment. |
+| `r` | URL | unset | The R package repository. No default: without it an R build fails with `restore.repository_denied`. An `https` URL on port 443 whose host is in `allowed_hosts`. A lockfile's own repositories are not used. |
+| `r_platform` | text | `"noble"` | The platform part of a binary repository path. One path segment. It is given to renv, which uses it only for a Posit Package Manager repository. |
 
 With the `process` backend a build is asked to use the Hub's build proxy, but
 nothing forces it to: the build uses the host's network.
