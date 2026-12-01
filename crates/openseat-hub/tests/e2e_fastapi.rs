@@ -571,10 +571,10 @@ fn a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart() {
         None,
     );
     assert_eq!(no_origin.json()["code"], "auth.origin_refused");
-    // The session itself is good: the same request from the Hub's own
-    // origin is accepted.
+    // The API does not take the session cookie at all, even from the
+    // Hub's own origin: it takes a token and nothing else.
     let origin = hub.hub_origin();
-    let same = http(
+    let by_cookie = http(
         hub.port,
         "GET",
         &hub.hub_host(),
@@ -582,8 +582,19 @@ fn a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart() {
         &[("Cookie", &session), ("Origin", &origin)],
         None,
     );
+    assert_eq!(by_cookie.status, 401);
+    assert_eq!(by_cookie.json()["code"], "auth.invalid_credentials");
+    // The session itself is good: the Hub's own page knows who it is.
+    let same = http(
+        hub.port,
+        "GET",
+        &hub.hub_host(),
+        "/",
+        &[("Cookie", &session), ("Origin", &origin)],
+        None,
+    );
     assert_eq!(same.status, 200);
-    assert_eq!(same.json()["name"], "alice");
+    assert!(same.text().contains("alice"), "{}", same.text());
     assert_eq!(same.header("x-content-type-options"), Some("nosniff"));
     assert_eq!(same.header("x-frame-options"), Some("DENY"));
     // A host that is neither the Hub's nor a space's is not served.

@@ -57,7 +57,7 @@ How the Hub decides its public address:
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `mode` | `"subdomain"` or `"same-origin"` | none, required | How spaces are addressed. Only `"subdomain"` is served. `"same-origin"` passes the check of the file, with `allow_insecure_same_origin = true`, but the listener does not route any request to a space in that mode. |
-| `domain` | text | unset; required in `subdomain` mode | Spaces are served at `<space>.<domain>`. It must differ from `server.hub_host` and must not be a name under it, so that a space never shares an origin with the Hub. |
+| `domain` | text | unset; required in `subdomain` mode | Spaces are served at `<space>.<domain>`. It must differ from `server.hub_host` and must not be a name under it, so that a space never shares an origin with the Hub. `server.hub_host` in turn must not be `domain` or a name under it. The Hub warns when the two share a parent domain, because a space could then set cookies that reach the Hub; use a separate domain for content. |
 | `tls_cert` | path | unset | A wildcard certificate for the content domain. Give it with `tls_key`, or neither. |
 | `tls_key` | path | unset | The key of `tls_cert`. |
 | `allow_insecure_same_origin` | true or false | `false` | Must be `true` for `mode = "same-origin"` to be accepted. |

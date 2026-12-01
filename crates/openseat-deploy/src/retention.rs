@@ -238,7 +238,12 @@ impl<S: Store + 'static> Deployer<S> {
         part!(
             login_attempts,
             "login attempts",
-            store.delete_passed_login_attempts(now).await
+            // Kept for an hour after the delay has passed, as the sign-in
+            // code keeps them: deleting a count at once would reset the
+            // growing delay of a client that keeps guessing.
+            store
+                .delete_passed_login_attempts(now.saturating_sub(3_600_000))
+                .await
         );
         let events_cutoff = now.saturating_sub(millis(inner.config.retention.events));
         part!(

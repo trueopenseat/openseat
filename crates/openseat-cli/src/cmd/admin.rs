@@ -233,6 +233,7 @@ fn print_user(user: &User) {
 
 fn users(ctx: &Ctx, command: UsersCommand) -> Result<()> {
     let client = ctx.client()?;
+    let mut was_reset = false;
     let user: User = match command {
         UsersCommand::List { q } => {
             let page: Page<User> = client.list_all(|after| {
@@ -302,6 +303,7 @@ fn users(ctx: &Ctx, command: UsersCommand) -> Result<()> {
                     "nothing to change; give --role, --email, --no-email, --disable, --enable or --reset-password",
                 ));
             }
+            was_reset = reset_password;
             update(
                 &client,
                 Method::Patch,
@@ -315,7 +317,15 @@ fn users(ctx: &Ctx, command: UsersCommand) -> Result<()> {
             return delete(ctx, &client, &user_path(&name), &format!("user {name}"));
         }
     };
-    ctx.out.emit(&user, || print_user(&user));
+    ctx.out.emit(&user, || {
+        print_user(&user);
+        if was_reset {
+            println!(
+                "The user's sessions have ended and the user's tokens are revoked. After choosing \
+                 a new password the user runs `openseat login` again where a token was used."
+            );
+        }
+    });
     Ok(())
 }
 

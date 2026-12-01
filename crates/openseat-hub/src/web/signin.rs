@@ -233,7 +233,10 @@ pub async fn change(
             &ctx,
             StatusCode::OK,
             "Sign in",
-            Note::Info("The password is changed. Sign in with it."),
+            Note::Info(
+                "The password is changed. Sign in with it. Tokens made before the change are \
+                 revoked: run `openseat login` again where one was used.",
+            ),
             &signin_form(&form.username, &return_to),
         ),
         // The policy refused the password: the token is still good.

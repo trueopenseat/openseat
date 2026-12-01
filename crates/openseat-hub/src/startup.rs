@@ -174,6 +174,7 @@ pub async fn build(config: HubConfig, metrics: Option<Metrics>) -> Result<Arc<Ap
         resolver,
         metrics,
         signer,
+        follows: Arc::default(),
     }))
 }
 

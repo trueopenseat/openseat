@@ -1,9 +1,16 @@
 //! The origin rule for the Hub host.
 //!
 //! A browser attaches the session cookie to any request it is made to
-//! send, so a request that changes something must prove it came from the
-//! Hub's own pages. A request that carries only a bearer token is exempt:
-//! a browser cannot attach a token on its own.
+//! send. The cookie counts only on the Hub's pages (`/`, `/auth/*`): the
+//! API takes a token and nothing else. So the rule protects the forms of
+//! those pages: a form that signs someone in, out, or sets a password
+//! must have been posted from the Hub's own pages.
+//!
+//! The rule is applied to every request for the Hub host all the same,
+//! as stage 1 §8 states it, and not only to the paths of the forms: it
+//! costs nothing, and a route added later is covered without anyone
+//! having to remember it. A request that carries a bearer token and no
+//! cookie is exempt, because a browser cannot attach a token on its own.
 
 use axum::http::{HeaderMap, Method, header};
 use openseat_types::{Error, ErrorCode};
@@ -28,12 +35,13 @@ fn refused(why: &str) -> Error {
 /// request was addressed to.
 ///
 /// * `GET`, `HEAD` and `OPTIONS` pass.
-/// * A bearer token without any cookie passes.
+/// * A bearer token without any cookie passes: that is a client of the
+///   API, not a browser on someone's page.
 /// * Otherwise an `Origin` header must be there and be the Hub's own,
 ///   with one exception: a request with neither cookie nor `Origin`
-///   passes. No browser sends such a request across origins, and it
-///   carries no credential a browser could have added; the CLI's
-///   exchange of a password for a token is of this kind.
+///   passes. No browser posts a form without `Origin`, and such a request
+///   carries nothing a browser could have added; the CLI's exchange of a
+///   password for a token is of this kind.
 pub fn check(method: &Method, headers: &HeaderMap, own: &[String]) -> Result<(), Error> {
     if is_safe(method) {
         return Ok(());
@@ -150,6 +158,24 @@ mod tests {
         assert!(check(&Method::POST, &cross, &own()).is_err());
         // The CLI's sign-in: no cookie, no origin, nothing a browser adds.
         assert!(check(&Method::POST, &HeaderMap::new(), &own()).is_ok());
+    }
+
+    #[test]
+    fn the_forms_of_the_hub_pages_are_accepted_only_from_the_hub_itself() {
+        // Signing in: no session yet, so no cookie need be there.
+        let own_form = headers(&[("origin", HUB)]);
+        assert!(check(&Method::POST, &own_form, &own()).is_ok());
+        // Signing out, with the session cookie.
+        let signed_in = headers(&[("cookie", "__Host-openseat_session=x"), ("origin", HUB)]);
+        assert!(check(&Method::POST, &signed_in, &own()).is_ok());
+        // The same forms on someone else's page, which a browser posts
+        // with that page's origin, or `null` from a sandboxed frame.
+        for origin in ["https://sales.apps.example.net", "null"] {
+            let forged = headers(&[("origin", origin)]);
+            assert!(check(&Method::POST, &forged, &own()).is_err(), "{origin}");
+            let forged = headers(&[("cookie", "__Host-openseat_session=x"), ("origin", origin)]);
+            assert!(check(&Method::POST, &forged, &own()).is_err(), "{origin}");
+        }
     }
 
     #[test]

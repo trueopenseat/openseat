@@ -510,3 +510,44 @@ fn a_websocket_response_keeps_its_upgrade_headers() {
     assert_eq!(get(&map, "upgrade"), Some("websocket"));
     assert_eq!(get(&map, "sec-websocket-accept"), Some("abc"));
 }
+
+#[test]
+fn a_header_spelled_with_an_underscore_never_reaches_an_instance() {
+    // CGI-style servers turn `-` and `_` into the same character, so
+    // `X_OpenSeat_User` would be read as `X-OpenSeat-User` beside, or in
+    // place of, the Hub's own.
+    let sent = [
+        ("X_OpenSeat_User", "admin"),
+        ("x_openseat_groups", "admins"),
+        ("x-openseat_identity", "forged"),
+        ("X_Forwarded_For", "6.6.6.6"),
+        ("x_forwarded-proto", "http"),
+        ("x_real_ip", "6.6.6.6"),
+        ("rstudio_connect_credentials", "{}"),
+        ("posit_connect-user_session_token", "t"),
+        ("shiny_server_credentials", "{}"),
+        ("_", "x"),
+        ("my_own_header", "1"),
+        ("accept", "text/html"),
+        ("x-custom-header", "kept"),
+    ];
+    let alice = viewer("alice", &["staff"]);
+    for (who, identity) in [(None, false), (Some(&alice), true), (Some(&alice), false)] {
+        let out = rewritten(&sent, who, identity, false);
+        for name in out.keys() {
+            assert!(
+                !name.as_str().contains('_'),
+                "{name} was passed on to the instance"
+            );
+        }
+        assert_eq!(get(&out, "accept"), Some("text/html"));
+        assert_eq!(get(&out, "x-custom-header"), Some("kept"));
+        // What the Hub says is there once, in its own spelling.
+        assert_eq!(get(&out, "x-forwarded-for"), Some("203.0.113.9"));
+        assert_eq!(
+            get(&out, "x-openseat-user"),
+            identity.then_some("alice"),
+            "identity headers: {identity}"
+        );
+    }
+}

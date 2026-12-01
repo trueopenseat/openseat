@@ -947,15 +947,73 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
+/// Writes the file `name` into an environment, or into the directory
+/// `subdir` of it, without following a link.
+///
+/// The tree was filled by a build, which runs code of the bundle and may
+/// have left a link where the Hub writes next: a link in place of the
+/// directory would send the file elsewhere, and one in place of the file
+/// would have the Hub overwrite what the link names. So the directories
+/// are opened without following links, the text goes into a new file,
+/// and that file is renamed into place, which replaces a link and never
+/// goes through it.
+pub(crate) fn write_in_env(
+    env_dir: &Path,
+    subdir: Option<&str>,
+    name: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, CWD, Mode, OFlags, mkdirat, openat, renameat, unlinkat};
+    use rustix::io::Errno;
+    use std::io::Write;
+
+    let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir = openat(CWD, env_dir, directory, Mode::empty())?;
+    if let Some(subdir) = subdir {
+        match mkdirat(&dir, subdir, Mode::from_raw_mode(0o777)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(e) => return Err(e.into()),
+        }
+        dir = openat(&dir, subdir, directory, Mode::empty()).map_err(|e| {
+            std::io::Error::new(
+                std::io::Error::from(e).kind(),
+                format!(
+                    "`{subdir}` in the environment is not a directory: the build left a link \
+                     or a file under the name ({e})"
+                ),
+            )
+        })?;
+    }
+    let tmp = format!(".{name}.tmp");
+    // Whatever has this name is not the Hub's. Removing does not follow a
+    // link either.
+    match unlinkat(&dir, &tmp, AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let create = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW;
+    let fd = openat(
+        &dir,
+        &tmp,
+        create | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o666),
+    )?;
+    let mut file = std::fs::File::from(fd);
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    renameat(&dir, &tmp, &dir, name)?;
+    Ok(())
+}
+
 /// Writes the Hub's launch scripts into an environment that is about to
-/// be finished. A name that is not a plain file name is refused: nothing
-/// is written outside `<env>/openseat/`.
+/// be finished. A name that is not a plain file name is refused, and no
+/// link a build left is followed: nothing is written outside
+/// `<env>/openseat/`.
 fn write_scripts(env_dir: &Path, scripts: &[(String, String)]) -> std::io::Result<()> {
     if scripts.is_empty() {
         return Ok(());
     }
-    let dir = env_dir.join(SCRIPT_DIR);
-    std::fs::create_dir_all(&dir)?;
     for (name, text) in scripts {
         let plain =
             !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0']);
@@ -965,21 +1023,17 @@ fn write_scripts(env_dir: &Path, scripts: &[(String, String)]) -> std::io::Resul
                 format!("`{name}` is not a file name"),
             ));
         }
-        std::fs::write(dir.join(name), text)?;
+        write_in_env(env_dir, Some(SCRIPT_DIR), name, text.as_bytes())?;
     }
     Ok(())
 }
 
 /// Marks an environment as finished: writes its record under a temporary
-/// name, renames it into place, and makes the tree read-only.
+/// name, renames it into place without following a link, and makes the
+/// tree read-only.
 fn finish(env_dir: &Path, record: &EnvRecord) -> std::io::Result<()> {
-    use std::io::Write;
-    let tmp = env_dir.join(format!("{RECORD_FILE}.tmp"));
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(&serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, env_dir.join(RECORD_FILE))?;
+    let text = serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?;
+    write_in_env(env_dir, None, RECORD_FILE, &text)?;
     make_read_only(env_dir)
 }
 
@@ -1313,5 +1367,94 @@ mod tests {
             assert!(write_scripts(&env, &scripts).is_err(), "{hostile:?}");
         }
         assert!(!dir.path().join("escape.py").exists());
+    }
+
+    /// A directory outside the environment with a file a build wants
+    /// overwritten.
+    fn victim(dir: &Path) -> (PathBuf, PathBuf) {
+        let outside = dir.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let file = outside.join("victim");
+        std::fs::write(&file, "untouched").unwrap();
+        (outside, file)
+    }
+
+    #[test]
+    fn a_launch_script_replaces_a_link_a_build_left_under_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("env");
+        std::fs::create_dir_all(env.join(SCRIPT_DIR)).unwrap();
+        let (_, file) = victim(dir.path());
+        let planted = env.join(SCRIPT_DIR).join("run-x.py");
+        std::os::unix::fs::symlink(&file, &planted).unwrap();
+        // The name the Hub writes under first is taken as well.
+        std::os::unix::fs::symlink(&file, env.join(SCRIPT_DIR).join(".run-x.py.tmp")).unwrap();
+
+        let scripts = vec![("run-x.py".to_owned(), "print('x')\n".to_owned())];
+        write_scripts(&env, &scripts).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "untouched");
+        assert!(
+            std::fs::symlink_metadata(&planted).unwrap().is_file(),
+            "the script is a file of its own, not a link"
+        );
+        assert_eq!(std::fs::read_to_string(&planted).unwrap(), "print('x')\n");
+        let left: Vec<_> = std::fs::read_dir(env.join(SCRIPT_DIR))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["run-x.py"], "nothing else is left behind");
+    }
+
+    #[test]
+    fn launch_scripts_are_not_written_through_a_linked_script_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (outside, _) = victim(dir.path());
+        for kind in [EnvKind::PythonUvLock, EnvKind::RRenv] {
+            let env = dir.path().join(format!("env-{kind:?}"));
+            std::fs::create_dir(&env).unwrap();
+            std::os::unix::fs::symlink(&outside, env.join(SCRIPT_DIR)).unwrap();
+            let written = if kind == EnvKind::RRenv {
+                r_renv::finish(&env)
+            } else {
+                let scripts = vec![("run-x.py".to_owned(), "print('x')\n".to_owned())];
+                write_scripts(&env, &scripts)
+            };
+            let err = written.unwrap_err();
+            assert!(err.to_string().contains("link"), "{err}");
+        }
+        let left: Vec<_> = std::fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["victim"], "nothing was written outside");
+    }
+
+    #[test]
+    fn the_r_launch_script_and_the_record_replace_links_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("env");
+        std::fs::create_dir_all(env.join(SCRIPT_DIR)).unwrap();
+        let (_, file) = victim(dir.path());
+        for planted in [
+            env.join(SCRIPT_DIR).join("run-shiny.R"),
+            env.join(RECORD_FILE),
+            env.join(format!("{RECORD_FILE}.tmp")),
+            env.join(format!(".{RECORD_FILE}.tmp")),
+        ] {
+            std::os::unix::fs::symlink(&file, planted).unwrap();
+        }
+        r_renv::finish(&env).unwrap();
+        write_in_env(&env, None, RECORD_FILE, b"{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "untouched");
+        assert!(
+            std::fs::read_to_string(env.join("openseat/run-shiny.R"))
+                .unwrap()
+                .contains("shiny::runApp")
+        );
+        assert_eq!(
+            std::fs::read_to_string(env.join(RECORD_FILE)).unwrap(),
+            "{}"
+        );
     }
 }

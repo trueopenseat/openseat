@@ -24,6 +24,9 @@ allow_insecure_cookies = false
 # "subdomain" or "same-origin". Required.
 mode = "subdomain"
 # Spaces are served at <space>.<domain>. Required in "subdomain" mode.
+# Use a registered domain of its own, not one that server.hub_host is under
+# (refused) and not a sibling of it such as apps.example.com (warned about):
+# a space could set cookies that browsers also send to the Hub.
 domain = "example-apps.com"
 # Wildcard certificate for the content domain.
 # tls_cert = "/etc/openseat/tls/apps.crt"

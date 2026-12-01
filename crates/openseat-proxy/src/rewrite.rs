@@ -203,7 +203,14 @@ pub struct Outgoing<'a> {
 pub fn request_headers(headers: &mut HeaderMap, out: &Outgoing<'_>) {
     strip_hop_by_hop(headers);
     remove_where(headers, |name| {
-        IDENTITY_PREFIXES.iter().any(|p| name.starts_with(p)) || CLIENT_HEADERS.contains(&name)
+        // Many servers and frameworks read `_` and `-` in a header name as
+        // the same character (CGI and WSGI turn both into `_`), so
+        // `X_OpenSeat_User` would pass for the Hub's header. No name with
+        // an underscore is passed on, as nginx does by default; standard
+        // headers have none.
+        name.contains('_')
+            || IDENTITY_PREFIXES.iter().any(|p| name.starts_with(p))
+            || CLIENT_HEADERS.contains(&name)
     });
 
     // The Hub's cookies never reach application code.

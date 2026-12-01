@@ -9,6 +9,7 @@ pub mod bundles;
 pub mod changes;
 pub mod content_types;
 pub mod deployments;
+pub mod follow;
 pub mod groups;
 pub mod instances;
 pub mod logs;
@@ -154,10 +155,13 @@ pub fn forbidden(message: impl Into<String>) -> ApiError {
     Error::new(ErrorCode::AuthForbidden, message).into()
 }
 
-/// Who makes the request: the principal of its token or session cookie.
+/// Who makes the request: the principal of its token.
 pub struct Caller {
     pub p: Principal,
     pub ctx: Ctx,
+    /// The token the request came with, for a stream that outlives the
+    /// request to check again. It goes nowhere else.
+    token: String,
 }
 
 impl Caller {
@@ -193,7 +197,8 @@ pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty()).then(|| token.trim())
 }
 
-/// The value of the sign-in session cookie.
+/// The value of the sign-in session cookie. For the pages of the Hub host
+/// only: the API does not take it.
 pub fn session_cookie<'a>(app: &App, headers: &'a HeaderMap, https: bool) -> Option<&'a str> {
     let cookies = app.auth.cookies();
     // Cookies may come in several headers; a value sent twice is refused.
@@ -213,25 +218,35 @@ pub fn session_cookie<'a>(app: &App, headers: &'a HeaderMap, https: bool) -> Opt
     found
 }
 
-/// Authenticates a request: a bearer token first, then the session cookie.
+/// Authenticates a request of the API, by the token in its
+/// `Authorization` header and by nothing else.
+///
+/// The session cookie is not accepted here (core §10). A browser attaches
+/// it to any request it is made to send, and a session carries no scopes:
+/// it is for the Hub's pages, which do what the signed-in user asks for in
+/// a form, and for opening spaces.
 pub async fn authenticate(app: &App, headers: &HeaderMap, ctx: &Ctx) -> ApiResult<Principal> {
-    if let Some(token) = bearer(headers) {
-        return Ok(app
-            .auth
-            .authenticate_bearer(token, Some(ctx.client))
-            .await?);
-    }
-    if let Some(value) = session_cookie(app, headers, ctx.https) {
-        return Ok(app
-            .auth
-            .authenticate_session(value, Some(ctx.client))
-            .await?);
-    }
-    Err(Error::new(
-        ErrorCode::AuthInvalidCredentials,
-        "The request carries no token and no session. Sign in with `openseat login`.",
-    )
-    .into())
+    Ok(authenticated(app, headers, ctx).await?.0)
+}
+
+async fn authenticated<'a>(
+    app: &App,
+    headers: &'a HeaderMap,
+    ctx: &Ctx,
+) -> ApiResult<(Principal, &'a str)> {
+    let Some(token) = bearer(headers) else {
+        return Err(Error::new(
+            ErrorCode::AuthInvalidCredentials,
+            "The request carries no token. The API takes a token in the `Authorization` header \
+             and nothing else; sign in with `openseat login`.",
+        )
+        .into());
+    };
+    let p = app
+        .auth
+        .authenticate_bearer(token, Some(ctx.client))
+        .await?;
+    Ok((p, token))
 }
 
 impl FromRequestParts<Arc<App>> for Caller {
@@ -239,8 +254,9 @@ impl FromRequestParts<Arc<App>> for Caller {
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> ApiResult<Self> {
         let ctx = ctx_of(parts);
-        let p = authenticate(app, &parts.headers, &ctx).await?;
-        Ok(Caller { p, ctx })
+        let (p, token) = authenticated(app, &parts.headers, &ctx).await?;
+        let token = token.to_owned();
+        Ok(Caller { p, ctx, token })
     }
 }
 

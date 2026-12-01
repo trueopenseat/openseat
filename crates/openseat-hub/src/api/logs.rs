@@ -1,5 +1,6 @@
 //! A space's instance logs and its events, read or followed.
 
+use super::follow;
 use super::sse::{self, Sender};
 use super::{ApiResult, Caller, Query, Role, invalid, not_found, ok, space_for, user_name};
 use crate::state::{App, now_ms};
@@ -7,7 +8,7 @@ use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use openseat_exec::InstanceRef;
-use openseat_exec::logs::instance_log;
+use openseat_exec::logs::{instance_log, tail_start};
 use openseat_types::api::logs::{EventsQuery, LogLine, LogLines, LogsQuery, SpaceEvent};
 use openseat_types::api::tokens::Needed;
 use openseat_types::api::{LogStream, MAX_LIMIT, Page, Timestamp, page_limit};
@@ -41,17 +42,22 @@ fn last_written(app: &App, instance: &InstanceId) -> Option<i64> {
     i64::try_from(since_epoch.as_millis()).ok()
 }
 
-/// The lines an instance has written so far, and where its log ends.
-async fn read_all(app: &App, instance: &InstanceId) -> (Vec<String>, u64) {
+/// The newest `limit` lines an instance has written, and where its log
+/// ends. The log is read from its end: its size does not matter.
+async fn newest(app: &App, instance: &InstanceId, limit: usize) -> (Vec<String>, u64) {
+    // A backend that keeps no file has its lines in memory, from 0.
+    let start = tail_start(&instance_log(&app.layout, instance), limit)
+        .await
+        .unwrap_or(0);
     let Ok(stream) = app
         .backend
-        .logs(&InstanceRef::new(instance.clone()), 0, false)
+        .logs(&InstanceRef::new(instance.clone()), start, false)
         .await
     else {
         return (Vec::new(), 0);
     };
     let lines = stream.collect().await;
-    let end = lines.last().map_or(0, |line| line.next_offset);
+    let end = lines.last().map_or(start, |line| line.next_offset);
     (lines.into_iter().map(|line| line.text).collect(), end)
 }
 
@@ -72,7 +78,7 @@ async fn tail(
     since: Option<Timestamp>,
     limit: usize,
 ) -> (Vec<LogLine>, u64) {
-    let (texts, end) = read_all(app, instance).await;
+    let (texts, end) = newest(app, instance, limit).await;
     let at = last_written(app, instance).unwrap_or_else(now_ms);
     if since.is_some_and(|since| at < since.as_millis()) {
         return (Vec::new(), end);
@@ -152,33 +158,39 @@ pub async fn logs(
         return Ok(ok(&LogLines { items }));
     }
     let since = query.since;
-    Ok(sse::stream(move |sender: Sender| async move {
-        let mut followed: HashSet<InstanceId> = HashSet::new();
-        let mut first = true;
-        loop {
-            for instance in chosen(instances_of(&app, space)) {
-                if followed.insert(instance.clone()) {
-                    // An instance that starts later is followed from its
-                    // first line.
-                    let begin = first.then_some((since, limit));
-                    tokio::spawn(follow_instance(
-                        Arc::clone(&app),
-                        sender.clone(),
-                        instance,
-                        begin,
-                    ));
+    let streaming = Arc::clone(&app);
+    follow::stream(
+        &streaming,
+        &caller,
+        space,
+        move |sender: Sender| async move {
+            let mut followed: HashSet<InstanceId> = HashSet::new();
+            let mut first = true;
+            loop {
+                for instance in chosen(instances_of(&app, space)) {
+                    if followed.insert(instance.clone()) {
+                        // An instance that starts later is followed from its
+                        // first line.
+                        let begin = first.then_some((since, limit));
+                        tokio::spawn(follow_instance(
+                            Arc::clone(&app),
+                            sender.clone(),
+                            instance,
+                            begin,
+                        ));
+                    }
+                }
+                first = false;
+                if sender
+                    .until_closed(tokio::time::sleep(POLL))
+                    .await
+                    .is_none()
+                {
+                    return;
                 }
             }
-            first = false;
-            if sender
-                .until_closed(tokio::time::sleep(POLL))
-                .await
-                .is_none()
-            {
-                return;
-            }
-        }
-    }))
+        },
+    )
 }
 
 /// Turns stored events into what the API shows. The address a request
@@ -253,32 +265,38 @@ pub async fn events(
         Some(id) => Some(parse(id)?),
         None => None,
     };
-    Ok(sse::stream(move |sender: Sender| async move {
-        loop {
-            let Ok(rows) = app
-                .store
-                .list_events_after(space, after, since, MAX_LIMIT)
-                .await
-            else {
-                // The database is away; the client connects again.
-                return;
-            };
-            let full = rows.len() == MAX_LIMIT as usize;
-            for row in rows {
-                after = Some(row.id);
-                let event = view.out(&app, row).await;
-                if !sender.send(&event.to_frame()).await {
+    let streaming = Arc::clone(&app);
+    follow::stream(
+        &streaming,
+        &caller,
+        space,
+        move |sender: Sender| async move {
+            loop {
+                let Ok(rows) = app
+                    .store
+                    .list_events_after(space, after, since, MAX_LIMIT)
+                    .await
+                else {
+                    // The database is away; the client connects again.
+                    return;
+                };
+                let full = rows.len() == MAX_LIMIT as usize;
+                for row in rows {
+                    after = Some(row.id);
+                    let event = view.out(&app, row).await;
+                    if !sender.send(&event.to_frame()).await {
+                        return;
+                    }
+                }
+                if !full
+                    && sender
+                        .until_closed(tokio::time::sleep(POLL))
+                        .await
+                        .is_none()
+                {
                     return;
                 }
             }
-            if !full
-                && sender
-                    .until_closed(tokio::time::sleep(POLL))
-                    .await
-                    .is_none()
-            {
-                return;
-            }
-        }
-    }))
+        },
+    )
 }

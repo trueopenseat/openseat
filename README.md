@@ -183,9 +183,13 @@ one that passed. Setting the variable to `1` says by name that the suite is
 not run; the test then reports that it was skipped. No machine has yet run
 it without the variable.
 
-The CI workflow in `.github/workflows/ci.yml` runs `cargo test --workspace`
-without setting the variable. As it stands, that step fails on a runner
-without the helper.
+The CI workflow in `.github/workflows/ci.yml` sets the variable, installs uv
+and runs the tests as root. The workflow has not run yet, so it is untested.
+
+An independent security review of the code that runs today found no critical
+or high defect. Its six medium and low findings are fixed, each with a
+regression test. The review did not exercise the proxy against a deployed
+application, the environment build path, or the key handling in depth.
 
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings

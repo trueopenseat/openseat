@@ -79,8 +79,50 @@ where
     F: FnOnce(Sender) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let (tx, rx) = mpsc::channel(64);
+    stream_until(std::future::pending(), (), produce)
+}
+
+/// What a stream says last when it is ended by the Hub and not by its
+/// producer. A comment: a client shows nothing and sees the stream end.
+const ENDED_BY_HUB: &str = ": the stream was ended: sign in again or ask for access\n\n";
+
+/// As [`stream`], and the stream also ends when `stop` completes, whatever
+/// its producer and the tasks the producer started are doing: they find
+/// the client gone. `held` is dropped when the stream is over, however it
+/// ends.
+pub fn stream_until<F, Fut, S, H>(stop: S, held: H, produce: F) -> Response
+where
+    F: FnOnce(Sender) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+    S: Future<Output = ()> + Send + 'static,
+    H: Send + 'static,
+{
+    let (tx, mut produced) = mpsc::channel(64);
+    let (out, rx) = mpsc::channel::<Result<Bytes, Infallible>>(1);
     tokio::spawn(produce(Sender { tx }));
+    // Everything passes through here, so that ending the stream needs no
+    // cooperation from whoever writes to it.
+    tokio::spawn(async move {
+        let _held = held;
+        tokio::pin!(stop);
+        loop {
+            tokio::select! {
+                frame = produced.recv() => match frame {
+                    Some(frame) => {
+                        if out.send(frame).await.is_err() {
+                            return;
+                        }
+                    }
+                    None => return,
+                },
+                () = &mut stop => {
+                    let _ = out.send(Ok(Bytes::from_static(ENDED_BY_HUB.as_bytes()))).await;
+                    return;
+                }
+                () = out.closed() => return,
+            }
+        }
+    });
     response(Body::from_stream(ReceiverStream::new(rx)))
 }
 
@@ -115,6 +157,45 @@ mod tests {
         });
         drop(response);
         assert!(heard.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_stream_ends_when_it_is_told_to_and_its_writers_find_the_client_gone() {
+        struct Held(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                let _ = self.0.take().map(|tx| tx.send(()));
+            }
+        }
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (told, heard) = tokio::sync::oneshot::channel();
+        let (dropped, was_dropped) = tokio::sync::oneshot::channel();
+        let response = stream_until(
+            async move {
+                let _ = stopped.await;
+            },
+            Held(Some(dropped)),
+            |sender| async move {
+                assert!(sender.send(&SseFrame::json("line", &1)).await);
+                // A producer that would go on for ever.
+                let gone = sender.until_closed(std::future::pending::<()>()).await;
+                let _ = told.send(gone.is_none());
+            },
+        );
+        let mut body = response.into_body();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(SseDecoder::new().push(&first).unwrap().len(), 1);
+
+        stop.send(()).unwrap();
+        let rest = tokio::time::timeout(Duration::from_secs(5), body.collect())
+            .await
+            .expect("the stream ends")
+            .unwrap()
+            .to_bytes();
+        // What is left is a comment, not an event.
+        assert!(SseDecoder::new().push(&rest).unwrap().is_empty());
+        assert!(heard.await.unwrap(), "the producer saw the client go");
+        was_dropped.await.unwrap();
     }
 
     #[test]

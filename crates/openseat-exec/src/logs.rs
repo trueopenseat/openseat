@@ -184,6 +184,57 @@ async fn emit(
     }
 }
 
+/// The most bytes [`tail_start`] looks at, counted back from the end.
+pub const TAIL_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The offset at which the newest `lines` lines of a log file begin.
+///
+/// The file is read backwards from its end, never as a whole: a log of any
+/// size costs at most [`TAIL_MAX_BYTES`] of reading and one small buffer.
+/// When so many lines do not fit in that much, the offset is where the
+/// first whole line within it begins. A file that does not exist begins
+/// at 0.
+pub async fn tail_start(path: &Path, lines: usize) -> io::Result<u64> {
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata().await?.len();
+    if lines == 0 || len == 0 {
+        return Ok(len);
+    }
+    let floor = len.saturating_sub(TAIL_MAX_BYTES);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut pos = len;
+    let mut found = 0usize;
+    // Where the earliest line seen so far begins.
+    let mut earliest = None;
+    while pos > floor {
+        let take = usize::try_from(pos - floor).map_or(buf.len(), |n| n.min(buf.len()));
+        pos -= take as u64;
+        file.seek(io::SeekFrom::Start(pos)).await?;
+        file.read_exact(&mut buf[..take]).await?;
+        for at in (0..take).rev() {
+            let here = pos + at as u64;
+            // The line ending of the last line ends it and begins nothing.
+            if buf[at] != b'\n' || here + 1 == len {
+                continue;
+            }
+            earliest = Some(here + 1);
+            found += 1;
+            if found == lines {
+                return Ok(here + 1);
+            }
+        }
+    }
+    if floor == 0 {
+        // The whole file has no more lines than were asked for.
+        return Ok(0);
+    }
+    Ok(earliest.unwrap_or(floor))
+}
+
 /// Keeps a log file under `max_bytes` by size-based rotation, keeping
 /// `keep` older generations (`<file>.1` is the newest of them).
 ///
@@ -244,6 +295,92 @@ mod tests {
 
     fn texts(lines: &[LogLine]) -> Vec<&str> {
         lines.iter().map(|l| l.text.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn the_newest_lines_are_found_from_the_end_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.log");
+        assert_eq!(tail_start(&path, 3).await.unwrap(), 0, "no file yet");
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(tail_start(&path, 3).await.unwrap(), 0);
+
+        for (text, ending) in [
+            ("one\ntwo\nthree\nfour\n", "\n"),
+            ("one\ntwo\nthree\nfour", ""),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            for (want, expected) in [
+                (1, vec!["four"]),
+                (2, vec!["three", "four"]),
+                (4, vec!["one", "two", "three", "four"]),
+                (9, vec!["one", "two", "three", "four"]),
+            ] {
+                let start = tail_start(&path, want).await.unwrap();
+                let lines = read(&path, start, false).collect().await;
+                assert_eq!(
+                    texts(&lines),
+                    expected,
+                    "{want} of a file ending {ending:?}"
+                );
+                assert_eq!(lines.last().unwrap().next_offset, text.len() as u64);
+            }
+            assert_eq!(tail_start(&path, 0).await.unwrap(), text.len() as u64);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tail_of_a_huge_log_is_found_without_reading_all_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.log");
+        // 12 MiB of numbered lines: three times what a tail may look at.
+        let mut file = std::fs::File::create(&path).unwrap();
+        let mut count = 0u64;
+        let mut written = 0u64;
+        let mut block = String::new();
+        while written < 3 * TAIL_MAX_BYTES {
+            block.clear();
+            for _ in 0..1000 {
+                block.push_str(&format!("line {count:012} of the log of a busy instance\n"));
+                count += 1;
+            }
+            file.write_all(block.as_bytes()).unwrap();
+            written += block.len() as u64;
+        }
+        drop(file);
+
+        let start = tail_start(&path, 50).await.unwrap();
+        assert!(written - start < 64 * 1024, "the tail starts near the end");
+        let lines = read(&path, start, false).collect().await;
+        assert_eq!(lines.len(), 50);
+        assert!(
+            lines[49]
+                .text
+                .starts_with(&format!("line {:012}", count - 1))
+        );
+        assert!(
+            lines[0]
+                .text
+                .starts_with(&format!("line {:012}", count - 50))
+        );
+
+        // More lines than fit in what a tail may look at: the newest whole
+        // lines of that much, and never the 12 MiB.
+        let start = tail_start(&path, usize::MAX).await.unwrap();
+        assert!(written - start <= TAIL_MAX_BYTES);
+        assert!(written - start > TAIL_MAX_BYTES - 1024);
+        let mut stream = read(&path, start, false);
+        let first = stream.next().await.unwrap();
+        assert!(first.text.starts_with("line ") && first.text.ends_with("instance"));
+    }
+
+    #[tokio::test]
+    async fn the_tail_of_one_endless_line_starts_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("line.log");
+        let len = TAIL_MAX_BYTES + 4096;
+        std::fs::write(&path, vec![b'x'; usize::try_from(len).unwrap()]).unwrap();
+        assert_eq!(tail_start(&path, 5).await.unwrap(), 4096);
     }
 
     #[tokio::test]

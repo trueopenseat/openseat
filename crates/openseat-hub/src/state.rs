@@ -73,6 +73,8 @@ pub struct App {
     pub signer: Arc<dyn Signer>,
     /// The Hub's own origin, as browsers see it.
     pub hub_origin: String,
+    /// The streams users follow, to bound them.
+    pub follows: Arc<crate::api::follow::Follows>,
 }
 
 impl App {

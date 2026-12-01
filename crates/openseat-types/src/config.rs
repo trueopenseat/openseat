@@ -689,6 +689,15 @@ impl HubConfig {
                     !domain.ends_with(&format!(".{}", self.server.hub_host)),
                     "content.domain",
                     "must not be a name under server.hub_host",
+                )?;
+                // Nor may the Hub sit under the content domain: every
+                // space would be a sibling of the Hub that can set a
+                // cookie for the content domain, and a browser sends such
+                // a cookie to the Hub too.
+                ensure(
+                    !self.server.hub_host.ends_with(&format!(".{domain}")),
+                    "content.domain",
+                    "must not be a parent of server.hub_host: any space could then set a cookie for the content domain that browsers also send to the Hub. Give spaces a domain of their own, for example hub_host = \"hub.example.com\" with domain = \"example-apps.com\"",
                 )
             }
             ContentMode::SameOrigin => ensure(
@@ -1015,6 +1024,11 @@ impl HubConfig {
                     .to_owned(),
             );
         }
+        if let Some(parent) = self.shared_parent_domain() {
+            warnings.push(format!(
+                "server.hub_host and content.domain are both under `{parent}`: unless `{parent}` is a public suffix, a space can set a cookie for `{parent}` that browsers also send to the Hub, and browsers treat spaces and the Hub as one site. Use a content domain under another registered domain, for example \"hub.example.com\" with \"example-apps.com\"."
+            ));
+        }
         for backend in &self.backends {
             if backend.kind.testing_only() {
                 warnings.push(format!(
@@ -1036,6 +1050,24 @@ impl HubConfig {
             }
         }
         warnings
+    }
+
+    /// The domain of two labels that the Hub's host and the content domain
+    /// both end in, if there is one. A plain test and no list of public
+    /// suffixes: `example.co.uk` and `other.co.uk` are named too, so this
+    /// only warns.
+    fn shared_parent_domain(&self) -> Option<String> {
+        fn last_two(name: &str) -> Option<&str> {
+            let (rest, _tld) = name.rsplit_once('.')?;
+            let start = rest.rfind('.').map_or(0, |dot| dot + 1);
+            Some(&name[start..])
+        }
+        if self.content.mode != ContentMode::Subdomain {
+            return None;
+        }
+        let hub = last_two(&self.server.hub_host)?;
+        let content = last_two(self.content.domain.as_deref()?)?;
+        (hub == content).then(|| hub.to_owned())
     }
 
     /// The most a space may ask for, as the settings rules take it.
@@ -1376,10 +1408,57 @@ path = "/usr/bin/python3.12"
             let text = MINIMAL.replace("\"example-apps.com\"", &format!("\"{bad}\""));
             refused(&text, "content.domain", "domain name");
         }
-        // The Hub under the content domain is allowed: `hub` is a reserved
-        // space name.
-        let text = MINIMAL.replace("example-apps.com", "example.com");
-        HubConfig::parse(&text).unwrap();
+    }
+
+    #[test]
+    fn the_hub_may_not_sit_under_the_content_domain() {
+        // Every space of `example.com` could set a cookie for
+        // `example.com`, which a browser sends to `hub.example.com` too.
+        let parent = MINIMAL.replace("example-apps.com", "example.com");
+        refused(&parent, "content.domain", "parent of server.hub_host");
+        let err = error_of(&parent);
+        assert!(err.contains("cookie"), "{err}");
+        assert!(
+            err.contains("example-apps.com"),
+            "the message shows a way out: {err}"
+        );
+        // However deep the Hub sits under it.
+        let deep = MINIMAL
+            .replace("hub.example.com", "hub.internal.example.com")
+            .replace("example-apps.com", "example.com");
+        refused(&deep, "content.domain", "parent of server.hub_host");
+        // A name that only ends in the same letters is not under it.
+        let lookalike = MINIMAL.replace("example-apps.com", "ample.com");
+        assert!(HubConfig::parse(&lookalike).unwrap().warnings().is_empty());
+    }
+
+    #[test]
+    fn siblings_under_one_registered_domain_are_allowed_with_a_warning() {
+        let siblings = MINIMAL.replace("example-apps.com", "apps.example.com");
+        let config = HubConfig::parse(&siblings).unwrap();
+        let warnings = config.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("both under `example.com`"),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("cookie"), "{warnings:?}");
+        assert!(warnings[0].contains("example-apps.com"), "{warnings:?}");
+
+        // Different registered domains, and names without a parent: quiet.
+        for (hub, content) in [
+            ("hub.example.com", "example-apps.com"),
+            ("hub.example.com", "apps.example.net"),
+            ("localhost", "apps.test"),
+            ("hub.localhost", "apps.localhost"),
+            ("hub", "apps"),
+        ] {
+            let text = MINIMAL
+                .replace("hub.example.com", hub)
+                .replace("example-apps.com", content);
+            let config = HubConfig::parse(&text).unwrap();
+            assert!(config.warnings().is_empty(), "{hub} with {content}");
+        }
     }
 
     #[test]

@@ -210,11 +210,12 @@ pub async fn log(
         return Ok(sse::finished(frames));
     }
     let mut follower = app.deployer.logs().follow(id, after);
-    Ok(sse::stream(move |sender: Sender| async move {
+    let space = deployment.space_id;
+    super::follow::stream(&app, &caller, space, move |sender: Sender| async move {
         while let Some(record) = sender.until_closed(follower.next()).await.flatten() {
             if !sender.send(&record.to_frame()).await {
                 break;
             }
         }
-    }))
+    })
 }

@@ -1223,3 +1223,314 @@ async fn the_listener_picks_the_certificate_by_server_name_and_routes_by_host() 
     // Nothing accepts any more.
     assert!(tokio::net::TcpStream::connect(address).await.is_err());
 }
+
+// ------------------------------------------------ the API takes tokens only ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_api_refuses_the_session_cookie_which_only_the_pages_take() {
+    let fixture = fixture().await;
+    let client: IpAddr = [127, 0, 0, 1].into();
+    let signed_in = fixture
+        .app
+        .auth
+        .sign_in("admin", PASSWORD, client)
+        .await
+        .unwrap();
+    let cookie = fixture
+        .app
+        .auth
+        .cookies()
+        .set(
+            openseat_auth::session::CookieKind::Session,
+            &signed_in.value,
+            false,
+        )
+        .unwrap();
+    let cookie = cookie.split(';').next().unwrap().to_owned();
+    let origin = fixture.app.hub_origin.clone();
+
+    // The session is good: the Hub's own page says who is signed in.
+    let page = send(
+        &fixture,
+        "GET",
+        "/",
+        None,
+        &[("cookie", &cookie)],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&page.body).contains("<strong>admin</strong>"));
+
+    // No route of the API takes it, with or without the Hub's own origin.
+    for route in ROUTES {
+        let open = [
+            openseat_types::api::meta::GET.path,
+            openseat_types::api::auth::TOKEN.path,
+        ]
+        .contains(&route.path);
+        if open {
+            continue;
+        }
+        let path = concrete(route.path);
+        let body = if route.method == Method::Get {
+            ""
+        } else {
+            "{}"
+        };
+        for with_origin in [false, true] {
+            let mut headers = vec![
+                ("cookie", cookie.as_str()),
+                ("content-type", "application/json"),
+                ("if-match", "1"),
+            ];
+            if with_origin {
+                headers.push(("origin", origin.as_str()));
+            }
+            let answer = send(&fixture, route.method.as_str(), &path, None, &headers, body).await;
+            assert_eq!(
+                (answer.status, answer.error.as_deref()),
+                (StatusCode::UNAUTHORIZED, Some("auth.invalid_credentials")),
+                "{} {} with only the session cookie",
+                route.method,
+                route.path
+            );
+        }
+    }
+    // The cookie beside a token adds nothing and takes nothing away.
+    let me = send(
+        &fixture,
+        "GET",
+        "/api/v1/users/me",
+        Some(&fixture.admin),
+        &[("cookie", &cookie)],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(me.status, StatusCode::OK);
+    assert_eq!(me.json()["name"], "admin");
+}
+
+// ------------------------------------------------------- followed streams ----
+
+/// A Hub that looks at its open streams five times a second.
+async fn quick_fixture() -> Fixture {
+    fixture_with(
+        "allow_insecure_cookies = true\n[access]\ncache_ttl = \"200ms\"\nmax_stale = \"5s\"",
+    )
+    .await
+}
+
+async fn open_stream(fixture: &Fixture, path: &str, token: &str) -> axum::response::Response {
+    let request = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    fixture.router.clone().oneshot(request).await.unwrap()
+}
+
+/// Whether the stream ends by itself within `within`.
+async fn ends(response: axum::response::Response, within: Duration) -> bool {
+    let mut body = response.into_body();
+    tokio::time::timeout(within, async {
+        while let Some(frame) = body.frame().await {
+            frame.unwrap();
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// Another token of the administrator: its value and its id.
+async fn second_token(fixture: &Fixture) -> (String, String) {
+    let made = json(
+        fixture,
+        "POST",
+        "/api/v1/tokens",
+        &fixture.admin,
+        serde_json::json!({"label": "watcher", "scopes": ["read", "deploy"]}),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    let made = made.json();
+    (
+        made["value"].as_str().unwrap().to_owned(),
+        made["id"].as_str().unwrap().to_owned(),
+    )
+}
+
+async fn make_space(fixture: &Fixture, name: &str) {
+    let made = json(
+        fixture,
+        "POST",
+        "/api/v1/spaces",
+        &fixture.admin,
+        serde_json::json!({"name": name, "type": "fastapi"}),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_followed_stream_ends_soon_after_its_token_is_revoked() {
+    let fixture = quick_fixture().await;
+    make_space(&fixture, "watched").await;
+    for path in [
+        "/api/v1/spaces/watched/events?follow=true",
+        "/api/v1/spaces/watched/logs?follow=true",
+    ] {
+        let (token, id) = second_token(&fixture).await;
+        let stream = open_stream(&fixture, path, &token).await;
+        assert_eq!(stream.status(), StatusCode::OK, "{path}");
+        let kept = open_stream(&fixture, path, &fixture.admin).await;
+
+        let revoked = send(
+            &fixture,
+            "DELETE",
+            &format!("/api/v1/tokens/{id}"),
+            Some(&fixture.admin),
+            &[],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(revoked.status, StatusCode::NO_CONTENT, "{path}");
+        assert!(
+            ends(stream, Duration::from_secs(5)).await,
+            "{path} goes on after its token was revoked"
+        );
+        // A stream whose token is good stays open through many checks.
+        assert!(
+            !ends(kept, Duration::from_secs(1)).await,
+            "{path} ended though its token is good"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_followed_stream_ends_soon_after_its_user_loses_access_to_the_space() {
+    let fixture = quick_fixture().await;
+    make_space(&fixture, "watched").await;
+    let made = json(
+        &fixture,
+        "POST",
+        "/api/v1/users",
+        &fixture.admin,
+        serde_json::json!({"name": "carol", "role": "publisher"}),
+    )
+    .await;
+    let otp = made.json()["one_time_password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let carol = token_for(&fixture.app, "carol", &otp, false).await;
+
+    let access = |rules: serde_json::Value| {
+        let fixture = &fixture;
+        async move {
+            let now = send(
+                fixture,
+                "GET",
+                "/api/v1/spaces/watched/access",
+                Some(&fixture.admin),
+                &[],
+                Body::empty(),
+            )
+            .await
+            .json();
+            let revision = now["revision"].to_string();
+            let put = send(
+                fixture,
+                "PUT",
+                "/api/v1/spaces/watched/access",
+                Some(&fixture.admin),
+                &[("if-match", &revision)],
+                serde_json::json!({"visibility": "private", "rules": rules}).to_string(),
+            )
+            .await;
+            assert_eq!(put.status, StatusCode::OK, "{:?}", put.json());
+        }
+    };
+    access(serde_json::json!([
+        {"principal_kind": "user", "principal": "carol", "role": "collaborator"}
+    ]))
+    .await;
+
+    let path = "/api/v1/spaces/watched/events?follow=true";
+    let stream = open_stream(&fixture, path, &carol).await;
+    assert_eq!(stream.status(), StatusCode::OK);
+    // Demoted to a viewer, who may not read the events of a space.
+    access(serde_json::json!([
+        {"principal_kind": "user", "principal": "carol", "role": "viewer"}
+    ]))
+    .await;
+    assert!(
+        ends(stream, Duration::from_secs(5)).await,
+        "the stream goes on for someone who is no longer a collaborator"
+    );
+    // And she cannot open it again.
+    let again = open_stream(&fixture, path, &carol).await;
+    assert_eq!(again.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_follows_a_bounded_number_of_streams_at_once() {
+    let fixture = quick_fixture().await;
+    make_space(&fixture, "watched").await;
+    let path = "/api/v1/spaces/watched/events?follow=true";
+    let most = openseat_hub::api::follow::MAX_FOLLOWS_PER_USER;
+    let mut open = Vec::new();
+    for n in 0..most {
+        // Logs and events count together.
+        let path = if n % 2 == 0 {
+            path
+        } else {
+            "/api/v1/spaces/watched/logs?follow=true"
+        };
+        let stream = open_stream(&fixture, path, &fixture.admin).await;
+        assert_eq!(stream.status(), StatusCode::OK, "stream {n}");
+        open.push(stream);
+    }
+    let one_more = send(
+        &fixture,
+        "GET",
+        path,
+        Some(&fixture.admin),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(one_more.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(one_more.error.as_deref(), Some("auth.throttled"));
+    assert!(
+        one_more.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("Close one")
+    );
+    // What is not followed is not counted.
+    let read = send(
+        &fixture,
+        "GET",
+        "/api/v1/spaces/watched/events",
+        Some(&fixture.admin),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(read.status, StatusCode::OK);
+
+    // A client that hangs up gives its place back.
+    open.pop();
+    let mut reopened = None;
+    for _ in 0..50 {
+        let stream = open_stream(&fixture, path, &fixture.admin).await;
+        if stream.status() == StatusCode::OK {
+            reopened = Some(stream);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(reopened.is_some(), "the place of a closed stream is free");
+}

@@ -121,11 +121,15 @@ pub fn env(inputs: &BuildInputs<'_>) -> std::collections::BTreeMap<String, Strin
     env
 }
 
-/// What the Hub adds to a restored library: the launch script.
+/// What the Hub adds to a restored library: the launch script. A link a
+/// build left in its place is not followed.
 pub fn finish(env_dir: &Path) -> std::io::Result<()> {
-    let dir = env_dir.join("openseat");
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("run-shiny.R"), RUN_SHINY)
+    super::write_in_env(
+        env_dir,
+        Some(super::SCRIPT_DIR),
+        "run-shiny.R",
+        RUN_SHINY.as_bytes(),
+    )
 }
 
 #[cfg(test)]
