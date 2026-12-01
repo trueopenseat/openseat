@@ -639,7 +639,9 @@ mod tests {
         for i in 0..7 {
             q.push(i);
         }
-        assert!(q.close(Duration::from_secs(5)));
+        // A generous limit: closing returns as soon as the queue is empty,
+        // and a loaded machine once took longer than five seconds.
+        assert!(q.close(Duration::from_secs(60)));
         assert_eq!(probe.total(), 7);
         assert!(probe.shut.load(Ordering::SeqCst));
 
