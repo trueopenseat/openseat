@@ -136,11 +136,18 @@ fn configure_repository(hub: &Hub) {
         .next()
         .unwrap()
         .to_owned();
+    // Posit Package Manager answers some downloads with a redirect to this
+    // second host; a build may reach only hosts that are listed.
+    let also = if host == "packagemanager.posit.co" {
+        ", \"rspm-sync.rstudio.com\""
+    } else {
+        ""
+    };
     append_config(
         hub,
         &format!(
             "\n[repositories]\nr = \"{repository}\"\nr_platform = \"{}\"\n\
-             allowed_hosts = [\"pypi.org\", \"files.pythonhosted.org\", \"{host}\"]\n",
+             allowed_hosts = [\"pypi.org\", \"files.pythonhosted.org\", \"{host}\"{also}]\n",
             platform()
         ),
     );

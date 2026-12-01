@@ -173,7 +173,7 @@ The `process` backend does not enforce `cpu` and `memory`.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `allowed_hosts` | list of host names | `["pypi.org", "files.pythonhosted.org"]` | The hosts a build may reach. A lockfile that names another host fails with `restore.repository_denied`. |
+| `allowed_hosts` | list of host names | `["pypi.org", "files.pythonhosted.org"]` | The hosts a build may reach. A lockfile that names another host fails with `restore.repository_denied`. A repository may answer with a redirect to a second host, which must be listed too: Posit Package Manager (`packagemanager.posit.co`) redirects some downloads to `rspm-sync.rstudio.com`. |
 | `r` | URL | unset | The R package repository. No default: without it an R build fails with `restore.repository_denied`. An `https` URL on port 443 whose host is in `allowed_hosts`. A lockfile's own repositories are not used. |
 | `r_platform` | text | `"noble"` | The platform part of a binary repository path. One path segment. It is given to renv, which uses it only for a Posit Package Manager repository. |
 

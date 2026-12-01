@@ -103,6 +103,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libnss-systemd
+      # The tests run as the user openseat, which must be able to reach the
+      # programs in the checkout.
+      - name: Let other users into the checkout
+        run: chmod o+rx "$HOME" "$HOME/work" "$HOME/work/openseat" "$GITHUB_WORKSPACE"
       - name: Host tests
         run: sudo --preserve-env=PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" scripts/host-tests.sh --on-host
       - name: Helper logs
