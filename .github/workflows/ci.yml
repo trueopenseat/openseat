@@ -2,8 +2,9 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, "claude/**"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -112,3 +113,19 @@ jobs:
       - name: Helper logs
         if: failure()
         run: sudo sh -c 'tail -n 200 target/host-tests/run-*/*.log' || true
+
+  # The CLI on the other platforms publishers use: it builds and starts.
+  cli:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the CLI
+        run: cargo build --locked -p openseat-cli
+      - name: Run it
+        run: cargo run --locked -p openseat-cli -- --version
+      - name: Unit tests
+        run: cargo test --locked -p openseat-cli --lib --bins
