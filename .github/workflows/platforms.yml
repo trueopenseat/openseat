@@ -5,7 +5,7 @@ name: platforms
 # these say how far the other platforms get, and do not gate a change.
 on:
   push:
-    branches: [main, "claude/**"]
+    branches: [main]
   workflow_dispatch:
 
 permissions:

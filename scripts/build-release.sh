@@ -8,19 +8,31 @@
 #   openseat-<version>-x86_64-unknown-linux-gnu.tar.gz
 #       The client alone.
 #
-# Each gets a SHA-256 checksum file beside it. With --sign each also gets
-# a detached signature.
+# Each gets a SHA-256 checksum file beside it, <file>.sha256, and both are
+# listed in one file, SHA256SUMS. With --sign the two artefacts and
+# SHA256SUMS each get a detached OpenPGP signature, <file>.asc.
+# scripts/verify-release.sh checks a download against them.
 #
 # Usage: scripts/build-release.sh [--sign] [--skip-build] [--out <dir>]
 #
-#   --sign        Sign the artefacts with the GnuPG key named by
-#                 OPENSEAT_SIGNING_KEY. Fails at once if it is unset.
+#   --sign        Sign with the GnuPG secret key named by
+#                 OPENSEAT_SIGNING_KEY (a fingerprint or key id), from the
+#                 keyring of GNUPGHOME. Fails at once if it is unset or
+#                 there is no such secret key.
 #   --skip-build  Use the binaries already in target/release.
 #   --out <dir>   Where the artefacts go. Default: target/dist.
 #
+# Environment:
+#   OPENSEAT_RELEASE_VERSION  Build under this version instead of the one in
+#                 Cargo.toml: the package's version, the file names, and
+#                 what `openseat-hub --version`, `openseat --version` and
+#                 the API report. For tests/e2e/upgrade.sh, which needs a
+#                 second package to upgrade to. Not for a release: a
+#                 release has the version of its tag.
+#
 # Run it on Ubuntu 24.04, x86_64: the binaries link the C library of the
 # machine that builds them. Needs cargo, dpkg-deb, curl, sha256sum, tar,
-# gzip and strip.
+# gzip and strip; with --sign also gpg and gpgv.
 set -euo pipefail
 
 # The uv the Hub was tested with. The checksum is the one published with
@@ -52,7 +64,7 @@ while [ $# -gt 0 ]; do
         shift
         ;;
     -h | --help)
-        sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
     *) die "unknown argument '$1'; see --help" ;;
@@ -63,11 +75,14 @@ done
 # ---------------------------------------------------------------------------
 # SIGNING. Asked for and impossible is an error before any work is done:
 # a release must not come out unsigned because a variable was forgotten.
-# This step has never been run with a real release key; none exists yet.
+# tests/e2e/signing.sh runs this with a key made for the test. It has
+# never been run with a release key of the project: none exists yet
+# (docs/install.md, "Checking a download").
 if [ "$sign" -eq 1 ]; then
     [ -n "${OPENSEAT_SIGNING_KEY:-}" ] ||
-        die "--sign was given but OPENSEAT_SIGNING_KEY is not set. Set it to the id of the GnuPG key to sign with, or leave out --sign."
+        die "--sign was given but OPENSEAT_SIGNING_KEY is not set. Set it to the fingerprint of the GnuPG key to sign with, or leave out --sign."
     command -v gpg >/dev/null || die "--sign needs gpg"
+    command -v gpgv >/dev/null || die "--sign needs gpgv, to check the signatures as a user will"
     gpg --batch --list-secret-keys "$OPENSEAT_SIGNING_KEY" >/dev/null 2>&1 ||
         die "gpg has no secret key '$OPENSEAT_SIGNING_KEY'"
 fi
@@ -86,6 +101,16 @@ version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' 
 control_version="$(sed -n 's/^Version: *//p' packaging/deb/control)"
 [ "$control_version" = "$version" ] ||
     die "packaging/deb/control says version $control_version, Cargo.toml says $version"
+# Another version for this build only. The source keeps its own.
+if [ -n "${OPENSEAT_RELEASE_VERSION:-}" ]; then
+    [[ "$OPENSEAT_RELEASE_VERSION" =~ ^[0-9][A-Za-z0-9.+~]*$ ]] ||
+        die "OPENSEAT_RELEASE_VERSION '$OPENSEAT_RELEASE_VERSION' is not a version a Debian package can have without an epoch or a revision"
+    version="$OPENSEAT_RELEASE_VERSION"
+    # The programs take it from this variable when they are compiled.
+    export OPENSEAT_RELEASE_VERSION
+else
+    unset OPENSEAT_RELEASE_VERSION
+fi
 
 out="${out:-$root/target/dist}"
 work="$root/target/release-work"
@@ -108,7 +133,10 @@ for name in openseat-hub openseat-helper openseat; do
 done
 reported="$("$bin/openseat" --version | awk '{print $NF}')"
 [ "$reported" = "$version" ] ||
-    die "target/release/openseat reports version $reported, not $version; it is stale"
+    die "target/release/openseat reports version $reported, not $version; it is stale or was built for another version. Build without --skip-build"
+reported="$("$bin/openseat-hub" --version | awk '{print $NF}')"
+[ "$reported" = "$version" ] ||
+    die "target/release/openseat-hub reports version $reported, not $version; it is stale or was built for another version. Build without --skip-build"
 
 # --- 2. the pinned uv ------------------------------------------------------
 uv_archive="$downloads/uv-${UV_VERSION}-${UV_ARCHIVE}"
@@ -176,7 +204,8 @@ put 0644 "$work/copyright" "$doc/copyright"
 
 mkdir -p "$pkg/DEBIAN"
 installed_kib="$(du -sk --exclude=DEBIAN "$pkg" | cut -f1)"
-awk -v size="$installed_kib" '
+awk -v size="$installed_kib" -v version="$version" '
+    /^Version:/ { print "Version: " version; next }
     { print }
     /^Architecture:/ { print "Installed-Size: " size }
 ' packaging/deb/control >"$pkg/DEBIAN/control"
@@ -201,17 +230,26 @@ tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
 # --- 5. checksums, and signatures if asked ---------------------------------
 artefacts=("$(basename "$deb")" "$(basename "$cli")")
 cd "$out"
+rm -f SHA256SUMS SHA256SUMS.asc
 for file in "${artefacts[@]}"; do
     sha256sum "$file" >"$file.sha256"
+    cat "$file.sha256" >>SHA256SUMS
     rm -f "$file.asc"
-    if [ "$sign" -eq 1 ]; then
-        # SIGNING, second part. See the note at the top of this script.
-        gpg --batch --yes --local-user "$OPENSEAT_SIGNING_KEY" \
-            --armor --detach-sign --output "$file.asc" "$file"
-        gpg --batch --verify "$file.asc" "$file" 2>/dev/null ||
-            die "the signature of $file does not verify"
-    fi
 done
+signed=("${artefacts[@]}" SHA256SUMS)
+if [ "$sign" -eq 1 ]; then
+    # SIGNING, second part. See the note at the top of this script.
+    for file in "${signed[@]}"; do
+        gpg --batch --yes --local-user "$OPENSEAT_SIGNING_KEY" --digest-algo SHA256 \
+            --armor --detach-sign --output "$file.asc" "$file"
+    done
+    # Checked as a user checks them: with gpgv and the public key alone.
+    gpg --batch --armor --export "$OPENSEAT_SIGNING_KEY" >"$work/signing-key.asc"
+    "$root/scripts/verify-release.sh" --key "$work/signing-key.asc" "$out" >"$work/verify.log" 2>&1 || {
+        cat "$work/verify.log" >&2
+        die "the signatures just made do not verify"
+    }
+fi
 
 echo "Release artefacts in $out:"
 for file in "${artefacts[@]}"; do
@@ -219,4 +257,10 @@ for file in "${artefacts[@]}"; do
     echo "  $file.sha256"
     if [ "$sign" -eq 1 ]; then echo "  $file.asc"; fi
 done
-if [ "$sign" -eq 0 ]; then echo "Not signed: run again with --sign and OPENSEAT_SIGNING_KEY for a release."; fi
+echo "  SHA256SUMS"
+if [ "$sign" -eq 1 ]; then
+    echo "  SHA256SUMS.asc"
+    echo "Signed by: $(gpg --batch --with-colons --fingerprint "$OPENSEAT_SIGNING_KEY" | awk -F: '$1 == "fpr" { print $10; exit }')"
+else
+    echo "Not signed: run again with --sign and OPENSEAT_SIGNING_KEY for a release."
+fi
