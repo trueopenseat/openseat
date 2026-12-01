@@ -40,12 +40,9 @@ from source, or build the package yourself.
     for R and Plumber.** The host tests deploy each of them through the
     `systemd` backend: the environment is built in a build unit that
     reaches only the Hub's build proxy, and the application is served
-    from a sandboxed unit in a network namespace of its own. That was run
-    in a systemd booted in private namespaces of a virtual machine, with
-    R 4.3 from Ubuntu and a repository on that machine. On a normally
-    booted host, and against Posit Package Manager, the four types other
-    than FastAPI have run on the `process` backend only; the CI host job
-    runs them on `systemd` once it installs R and a Python 3.13.
+    from a sandboxed unit in a network namespace of its own. CI runs this
+    on a normally booted Ubuntu 24.04, with R 4.3 from Ubuntu and the
+    packages of Posit Package Manager.
 
 Before it is used for code you do not trust, know what has **not** been
 done: nobody but its authors has read the helper and the proxy; it has run
