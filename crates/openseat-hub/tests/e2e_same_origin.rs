@@ -226,6 +226,20 @@ fn a_fastapi_space_is_deployed_and_served_under_its_path_on_the_hub_s_host() {
 
     // A code is for one space and one browser: replaying the callback
     // gives no second session.
+    // The refusal is a redirect to a page without the code in its
+    // address.
     let replay = get(&hub, callback, &[html, ("Cookie", &cookie)]);
-    assert!(matches!(replay.status, 400 | 403), "{}", replay.status);
+    assert_eq!(replay.status, 302, "{}", replay.text());
+    let refused = format!("{base}/.openseat/refused");
+    assert_eq!(replay.header("location"), Some(refused.as_str()));
+    assert!(
+        !replay
+            .headers
+            .iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case("set-cookie")
+                && v.starts_with("openseat_content=")
+                && !v.starts_with("openseat_content=;")),
+        "no second session"
+    );
+    assert_eq!(get(&hub, &refused, &[html]).status, 403);
 }

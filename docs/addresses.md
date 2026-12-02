@@ -73,7 +73,8 @@ everything else the browser keeps for a host, such as local storage and a
 registered service worker. The next holder of the alias receives those
 cookies and can read that storage, and a service worker of the earlier
 holder runs until the browser replaces it. The Hub's own content session
-for the address is not handed over: it ended when the alias was removed.
+for the address is not handed over: a session made for the removed alias
+is not accepted at the new one.
 Do not reuse an alias of a space whose application kept secrets in the
 browser for a space of another publisher.
 
