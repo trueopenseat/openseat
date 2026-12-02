@@ -341,12 +341,18 @@ with two arenas:
 The unit now sets all three. In both runs about 12 % of the requests were
 refused with `space.at_capacity`: at this speed the load opens more
 sessions for one user than the space allows. A run of hours with the three
-settings has not been made.
+settings followed.
+
+**A run of 3 hours 30 minutes with the three settings**, at the ordinary
+load, on the development machine, `process` backend: **passed**, every
+rule. 62,111 requests and sessions, none failed outside the restarts.
+Memory slope +0.43 MB an hour over the 129 minutes after the last restart
+(allowed 1.3 MB); level 25.3 MB at first, 26.0 MB at last (+2.6 %).
 
 **What is not shown.** The five-hour run has not been made again with the
 fix: the hosted machines stopped taking jobs the same day (a billing limit
-of the account). Whether the Hub's memory is level after more than two
-hours is not shown. The effect of the setting on throughput was not measured.
+of the account), so the settings have not run in the installed unit under
+load, nor for longer than 3 hours 30 minutes. The effect of the setting on throughput was not measured.
 A Hub started by hand, without the unit, does not have the setting unless
 it is given in the environment.
 

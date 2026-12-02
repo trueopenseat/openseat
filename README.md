@@ -51,8 +51,8 @@ also pass on aarch64 and with the systemd of Debian 13 and RHEL 9, see
 [docs/platforms.md](./docs/platforms.md)); the IPv6 of instances was tested on a test
 network, not on a host with public IPv6; the
 longest run under load was 5 hours 20 minutes, not the 24 hours a release
-needs; it found the Hub's memory rising, and the fix has not been run for
-that long yet
+needs; it found the Hub's memory rising, and the fix has passed a run of
+3 hours 30 minutes, not yet one that long
 ([docs/performance.md](./docs/performance.md)); nothing is signed, because
 the project has no release key yet. Two independent readings by an
 automated reviewer, one of the running code and one of the helper and the

@@ -136,8 +136,8 @@ See the status and the known limitations in the [README](./README.md).
   packaged unit now sets `MALLOC_ARENA_MAX=2`, which made the rise about a
   third as large in a run of 3 hours 30 minutes (1.8 MB an hour, flattening);
   that the rise ends is not shown. The unit also fixes the C library's trim
-  and mmap thresholds at 128 kB, which made the rise smaller again in a
-  short run at twenty times the load. See `docs/performance.md`.
+  and mmap thresholds at 128 kB, with which a run of 3 hours
+  30 minutes passed every rule (0.43 MB an hour, `process` backend). See `docs/performance.md`.
 
 ### Not in this state
 
