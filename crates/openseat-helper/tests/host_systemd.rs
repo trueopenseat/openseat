@@ -2229,12 +2229,14 @@ fn a_process_that_holds_the_output_open_cannot_change_what_was_handed_over() {
         .collect();
     assert_eq!(names, ["index.html", "sub", "sub/data.txt"], "{said}");
     assert_eq!(after[0].1.as_deref(), Some(&b"<p>page</p>\n"[..]));
-    // Nothing of the run's own tree is left beside the output.
-    let beside: Vec<_> = std::fs::read_dir(&run.scratch)
+    // Nothing of the run's own tree is left beside the output: only the
+    // helper's record of the start, until the run is removed.
+    let mut beside: Vec<_> = std::fs::read_dir(&run.scratch)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
-    assert_eq!(beside, ["output"], "{said}");
+    beside.sort();
+    assert_eq!(beside, ["output", "started"], "{said}");
     run.remove(&world);
 
     // --- it acts while the output is handed over ---
