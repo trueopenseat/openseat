@@ -193,6 +193,9 @@ pub struct Registry {
     set: RwLock<Arc<Set>>,
     /// Held for the length of a reload: one at a time.
     pub(crate) reloading: Mutex<()>,
+    /// Where `detect` and `plan` of the operator's definitions are
+    /// evaluated, if not in this process. See `outside`.
+    outside: RwLock<Option<Arc<dyn crate::outside::Outside>>>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -269,6 +272,7 @@ impl Registry {
                 files: Vec::new(),
             })),
             reloading: Mutex::new(()),
+            outside: RwLock::new(None),
         })
     }
 
@@ -324,6 +328,7 @@ impl Registry {
                 files: Vec::new(),
             })),
             reloading: Mutex::new(()),
+            outside: RwLock::new(None),
         }
     }
 
@@ -340,6 +345,25 @@ impl Registry {
 
     pub fn limits(&self) -> &Limits {
         &self.limits
+    }
+
+    /// From now on `detect` and `plan` of the operator's definitions are
+    /// evaluated by `outside`, and not in this process. The built-in
+    /// definitions stay here.
+    pub fn evaluate_operator_types_outside(&self, outside: Arc<dyn crate::outside::Outside>) {
+        *self.outside.write().unwrap_or_else(|e| e.into_inner()) = Some(outside);
+    }
+
+    /// The place for a call of this definition, if it is not this
+    /// process.
+    fn outside_for(&self, definition: &Definition) -> Option<Arc<dyn crate::outside::Outside>> {
+        if definition.origin != Origin::Operator {
+            return None;
+        }
+        self.outside
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// One type by name.
@@ -363,13 +387,26 @@ impl Registry {
         let mut detection = Detection::default();
         for (name, definition) in &self.snapshot().types {
             let subject = format!("the content type `{name}`");
-            let outcome = engine::detect(&definition.module, listing.clone(), facts, &self.limits)
-                .map_err(|failed| definition_error(&subject, failed.failure))
-                .and_then(|returned| {
-                    match_from(&returned).map_err(|message| {
-                        Error::new(ErrorCode::PlanScriptError, format!("{subject}: {message}"))
+            let outcome = if let Some(outside) = self.outside_for(definition) {
+                let call = crate::outside::OutsideCall {
+                    file_name: definition.file_name.clone(),
+                    source: definition.text.clone(),
+                    work: crate::outside::OutsideWork::Detect,
+                };
+                match outside.call(&call, facts, &self.limits) {
+                    Ok(crate::outside::OutsideAnswer::Detect(found)) => found,
+                    Ok(_) => Err(crate::outside::mismatched()),
+                    Err(error) => Err(error),
+                }
+            } else {
+                engine::detect(&definition.module, listing.clone(), facts, &self.limits)
+                    .map_err(|failed| definition_error(&subject, failed.failure))
+                    .and_then(|returned| {
+                        match_from(&returned).map_err(|message| {
+                            Error::new(ErrorCode::PlanScriptError, format!("{subject}: {message}"))
+                        })
                     })
-                });
+            };
             match outcome {
                 Ok(Some((reason, priority))) => detection.matches.push(Match {
                     content_type: name.clone(),
@@ -437,6 +474,21 @@ impl Registry {
                 ),
             ));
         };
+        if let Some(outside) = self.outside_for(definition) {
+            let call = crate::outside::OutsideCall {
+                file_name: definition.file_name.clone(),
+                source: definition.text.clone(),
+                work: crate::outside::OutsideWork::Plan {
+                    runtime: runtime.clone(),
+                    space: space.clone(),
+                    platform: platform.clone(),
+                },
+            };
+            return match outside.call(&call, facts, &self.limits)? {
+                crate::outside::OutsideAnswer::Plan(planned) => planned,
+                crate::outside::OutsideAnswer::Detect(_) => Err(crate::outside::mismatched()),
+            };
+        }
         let subject = format!("the content type `{content_type}`");
         let input = PlanInput {
             settings: definition.declaration.resolve_settings(runtime)?,

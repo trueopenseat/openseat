@@ -590,6 +590,10 @@ impl BundleFacts for UnpackedBundle {
         &self.files
     }
 
+    fn directory(&self) -> Option<&Path> {
+        Some(&self.root)
+    }
+
     fn read(&self, path: &str, max_bytes: u64) -> Option<Vec<u8>> {
         // Only what was listed: a listed path has no link in it.
         let at = self

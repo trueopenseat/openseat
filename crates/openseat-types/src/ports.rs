@@ -22,6 +22,13 @@ pub trait BundleFacts: Send + Sync {
     /// The content of a file, or `None` if it is absent, larger than
     /// `max_bytes`, or was not sent.
     fn read(&self, path: &str, max_bytes: u64) -> Option<Vec<u8>>;
+
+    /// The directory the facts are read from, where they are those of an
+    /// unpacked bundle on disk. Another process of the Hub can then read
+    /// the same facts itself. `None` for facts that exist in memory only.
+    fn directory(&self) -> Option<&std::path::Path> {
+        None
+    }
 }
 
 /// Signs and verifies short texts with the Hub's signing key: routing values

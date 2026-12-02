@@ -37,6 +37,7 @@ mod convert;
 mod engine;
 mod memory;
 mod operator;
+mod outside;
 mod registry;
 mod shape;
 mod unstable;
@@ -44,6 +45,7 @@ mod values;
 
 pub use convert::{API_VERSION, SettingInfo, SettingType};
 pub use engine::Limits;
+pub use outside::{Outside, OutsideAnswer, OutsideCall, OutsideWork, answer as answer_outside};
 pub use memory::{BundleListing, ListedFile, MemoryBundle};
 pub use operator::{
     CheckInput, FileOutcome, FileResult, MAX_OPERATOR_DEFINITIONS, OperatorFile, check, load_error,
