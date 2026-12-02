@@ -6,7 +6,7 @@
 
 use crate::convert::{Declaration, SettingInfo, match_from, plan_from};
 use crate::engine::{self, Failed, Failure, Limits, Listing, PlanInput};
-use openseat_types::plan::{Plan, SlotUnit};
+use openseat_types::plan::{SlotUnit, VersionPlan};
 use openseat_types::ports::BundleFacts;
 use openseat_types::project::RuntimeTable;
 use openseat_types::{Error, ErrorCode, Result};
@@ -68,6 +68,9 @@ pub struct Platform {
     pub python_versions: Vec<String>,
     /// The versions of the installed R interpreters.
     pub r_versions: Vec<String>,
+    /// The names of the tools the operator lists, such as `quarto`.
+    #[serde(default)]
+    pub tools: Vec<String>,
 }
 
 /// A content type that fits a bundle.
@@ -104,8 +107,10 @@ pub struct TypeInfo {
     pub api_version: u32,
     pub definition_version: String,
     /// Always `service` in this release.
+    /// `service` or `job`.
     pub kind: String,
-    pub slot_unit: SlotUnit,
+    /// Absent for a job type.
+    pub slot_unit: Option<SlotUnit>,
     /// Sorted by name.
     pub settings: Vec<SettingInfo>,
     /// False for a definition whose launch is not confirmed.
@@ -124,7 +129,7 @@ impl Definition {
             name: self.declaration.name.clone(),
             api_version: self.declaration.api_version,
             definition_version: self.declaration.definition_version.clone(),
-            kind: "service".to_owned(),
+            kind: self.declaration.kind.as_str().to_owned(),
             slot_unit: self.declaration.slot_unit,
             settings: self.declaration.settings.clone(),
             verified: self.verified,
@@ -292,7 +297,7 @@ impl Registry {
         runtime: &RuntimeTable,
         space: &SpaceInfo,
         platform: &Platform,
-    ) -> Result<Plan> {
+    ) -> Result<VersionPlan> {
         let Some(definition) = self.types.get(content_type) else {
             let known: Vec<String> = self.types.keys().map(|n| format!("`{n}`")).collect();
             return Err(Error::new(
@@ -320,12 +325,28 @@ impl Registry {
             &self.limits,
         )
         .map_err(|failed| self.plan_error(&subject, failed))?;
-        plan_from(&definition.declaration, &returned, &listing).map_err(|mut error| {
-            if error.code == ErrorCode::PlanScriptError {
-                error.message = format!("{subject}: {}", error.message);
+        let plan =
+            plan_from(&definition.declaration, &returned, &listing).map_err(|mut error| {
+                if error.code == ErrorCode::PlanScriptError {
+                    error.message = format!("{subject}: {}", error.message);
+                }
+                error
+            })?;
+        if let VersionPlan::Job(job) = &plan {
+            for tool in job.tools() {
+                if !platform.tools.contains(&tool) {
+                    return Err(Error::new(
+                        ErrorCode::PlanToolUnavailable,
+                        format!(
+                            "{subject} needs the tool `{tool}`, which this server does not \
+                             list; the operator installs it and names it in a \
+                             `[[tools.installed]]` table of the configuration"
+                        ),
+                    ));
+                }
             }
-            error
-        })
+        }
+        Ok(plan)
     }
 
     fn plan_error(&self, subject: &str, failed: Failed) -> Error {

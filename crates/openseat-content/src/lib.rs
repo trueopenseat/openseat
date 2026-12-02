@@ -27,7 +27,8 @@
 //!         &SpaceInfo { name: "api".into(), base_path: String::new() },
 //!         &Platform::default(),
 //!     )
-//!     .unwrap();
+//!     .unwrap()
+//!     .into_service();
 //! assert_eq!(plan.launch.command[0], "{env}/bin/uvicorn");
 //! ```
 
@@ -98,9 +99,20 @@ pub const RUN_PLUMBER: RuntimeScript = RuntimeScript {
     text: include_str!("../runtime/run-plumber.R"),
 };
 
+/// Renders an R Markdown document beside its source and copies the page
+/// and what it refers to into the run's output directory. Confirmed for
+/// rmarkdown 2.32 on R 4.3.3 with pandoc 3.9 (experiment E14 of stage 2a).
+pub const RENDER_RMD: RuntimeScript = RuntimeScript {
+    content_type: "rmarkdown",
+    language: ScriptLanguage::R,
+    file_name: "render-rmd.R",
+    text: include_str!("../runtime/render-rmd.R"),
+};
+
 /// Every launch script the built-in types need. The procedure that restores
 /// an environment writes the scripts of its language into it.
-pub const RUNTIME_SCRIPTS: &[RuntimeScript] = &[RUN_STREAMLIT, RUN_SHINY_R, RUN_PLUMBER];
+pub const RUNTIME_SCRIPTS: &[RuntimeScript] =
+    &[RUN_STREAMLIT, RUN_SHINY_R, RUN_PLUMBER, RENDER_RMD];
 
 /// The built-in definitions. Each is confirmed for launching on a Unix
 /// socket.
@@ -115,6 +127,17 @@ pub fn confirmed_definitions() -> Vec<DefinitionSource> {
     vec![
         DefinitionSource::new("fastapi.star", include_str!("../builtin/fastapi.star")),
         DefinitionSource::new("plumber.star", include_str!("../builtin/plumber.star")),
+        DefinitionSource::new("quarto.star", include_str!("../builtin/quarto.star")),
+        DefinitionSource::new("rmarkdown.star", include_str!("../builtin/rmarkdown.star")),
+        DefinitionSource::new(
+            "script-bash.star",
+            include_str!("../builtin/script-bash.star"),
+        ),
+        DefinitionSource::new(
+            "script-python.star",
+            include_str!("../builtin/script-python.star"),
+        ),
+        DefinitionSource::new("script-r.star", include_str!("../builtin/script-r.star")),
         DefinitionSource::new(
             "shiny-python.star",
             include_str!("../builtin/shiny-python.star"),

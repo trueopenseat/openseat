@@ -401,7 +401,8 @@ mod tests {
 
     #[test]
     fn a_refused_tree_is_not_changed() {
-        let cases: Vec<(&str, Box<dyn Fn(&Path)>)> = vec![
+        type Plant = Box<dyn Fn(&Path)>;
+        let cases: Vec<(&str, Plant)> = vec![
             (
                 "a symbolic link",
                 Box::new(|top| symlink("/etc/passwd", top.join("site_libs/passwd")).unwrap()),

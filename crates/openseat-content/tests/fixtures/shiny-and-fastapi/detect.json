@@ -8,5 +8,10 @@
     "content_type": "fastapi",
     "priority": 0,
     "reason": "lockfile lists the fastapi package"
+  },
+  {
+    "content_type": "script-python",
+    "priority": -10,
+    "reason": "a Python lockfile and main.py"
   }
 ]

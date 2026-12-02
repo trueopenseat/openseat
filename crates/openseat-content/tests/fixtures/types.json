@@ -46,6 +46,116 @@
   {
     "api_version": 1,
     "definition_version": "1.0.0",
+    "kind": "job",
+    "name": "quarto",
+    "settings": [
+      {
+        "default": null,
+        "doc": "the document to render; not needed for a project or a single document",
+        "name": "input",
+        "type": "path"
+      },
+      {
+        "default": null,
+        "doc": null,
+        "name": "python",
+        "type": "version"
+      },
+      {
+        "default": null,
+        "doc": null,
+        "name": "r",
+        "type": "version"
+      }
+    ],
+    "slot_unit": null,
+    "verified": true
+  },
+  {
+    "api_version": 1,
+    "definition_version": "1.0.0",
+    "kind": "job",
+    "name": "rmarkdown",
+    "settings": [
+      {
+        "default": null,
+        "doc": "the document to render; not needed for a single document",
+        "name": "input",
+        "type": "path"
+      },
+      {
+        "default": null,
+        "doc": null,
+        "name": "r",
+        "type": "version"
+      }
+    ],
+    "slot_unit": null,
+    "verified": true
+  },
+  {
+    "api_version": 1,
+    "definition_version": "1.0.0",
+    "kind": "job",
+    "name": "script-bash",
+    "settings": [
+      {
+        "default": "main.sh",
+        "doc": "the script to run",
+        "name": "entrypoint",
+        "type": "path"
+      }
+    ],
+    "slot_unit": null,
+    "verified": true
+  },
+  {
+    "api_version": 1,
+    "definition_version": "1.0.0",
+    "kind": "job",
+    "name": "script-python",
+    "settings": [
+      {
+        "default": "main.py",
+        "doc": "the script to run",
+        "name": "entrypoint",
+        "type": "path"
+      },
+      {
+        "default": null,
+        "doc": null,
+        "name": "python",
+        "type": "version"
+      }
+    ],
+    "slot_unit": null,
+    "verified": true
+  },
+  {
+    "api_version": 1,
+    "definition_version": "1.0.0",
+    "kind": "job",
+    "name": "script-r",
+    "settings": [
+      {
+        "default": "main.R",
+        "doc": "the script to run",
+        "name": "entrypoint",
+        "type": "path"
+      },
+      {
+        "default": null,
+        "doc": null,
+        "name": "r",
+        "type": "version"
+      }
+    ],
+    "slot_unit": null,
+    "verified": true
+  },
+  {
+    "api_version": 1,
+    "definition_version": "1.0.0",
     "kind": "service",
     "name": "shiny-python",
     "settings": [

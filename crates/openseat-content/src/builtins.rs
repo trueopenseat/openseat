@@ -158,14 +158,8 @@ fn interface(builder: &mut GlobalsBuilder) {
             eval.heap(),
             "content_type",
             &kwargs,
-            &[
-                "name",
-                "api_version",
-                "definition_version",
-                "kind",
-                "slot_unit",
-            ],
-            &["settings"],
+            &["name", "api_version", "definition_version", "kind"],
+            &["slot_unit", "settings"],
         )?;
         want("content_type", &kwargs, "name", "a string", is_text)?;
         want("content_type", &kwargs, "api_version", "an integer", is_int)?;
@@ -177,7 +171,13 @@ fn interface(builder: &mut GlobalsBuilder) {
             is_text,
         )?;
         want("content_type", &kwargs, "kind", "a string", is_text)?;
-        want("content_type", &kwargs, "slot_unit", "a string", is_text)?;
+        want(
+            "content_type",
+            &kwargs,
+            "slot_unit",
+            "a string",
+            is_text_or_none,
+        )?;
         want(
             "content_type",
             &kwargs,
@@ -390,6 +390,101 @@ fn interface(builder: &mut GlobalsBuilder) {
         construct(heap, "routing", &kwargs, &["websocket"], &[])
     }
 
+    /// What `plan` returns for a job: how one run is started and what
+    /// becomes of what it writes.
+    fn job_plan<'v>(
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        for (name, kinds, optional) in [
+            (
+                "environment",
+                &["python_uv", "r_renv", "no_environment"][..],
+                false,
+            ),
+            ("run", &["run"][..], false),
+            ("outputs", &["outputs"][..], true),
+            ("defaults", &["capacity"][..], true),
+        ] {
+            let Some(value) = kwargs.get(name) else {
+                continue;
+            };
+            if optional && value.is_none() {
+                continue;
+            }
+            let kind = kind_of(*value);
+            if !kind.as_deref().is_some_and(|k| kinds.contains(&k)) {
+                let made_by: Vec<String> = kinds.iter().map(|k| format!("{k}(...)")).collect();
+                return ScriptFault::err(format!(
+                    "job_plan(): `{name}` must be made by {}, not {} of type {}",
+                    made_by.join(" or "),
+                    value.to_repr(),
+                    value.get_type()
+                ));
+            }
+        }
+        want("job_plan", &kwargs, "run_on_deploy", "True or False", |v| {
+            v.is_none() || v.unpack_bool().is_some()
+        })?;
+        construct(
+            heap,
+            "job_plan",
+            &kwargs,
+            &["environment", "run"],
+            &["outputs", "run_on_deploy", "defaults"],
+        )
+    }
+
+    /// A job that needs no restored environment.
+    fn no_environment<'v>(heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+        construct(heap, "no_environment", &SmallMap::new(), &[], &[])
+    }
+
+    /// How one run is started. `workdir` is `"bundle"` (read-only, the
+    /// default) or `"copy"` (a writable copy of the bundle for the run).
+    /// `loopback` gives the run a loopback interface of its own; it is an
+    /// unstable part of the interface.
+    fn run<'v>(
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        want("run", &kwargs, "command", "a list of strings", |v| {
+            ListRef::from_value(v).is_some_and(|list| list.iter().all(is_text))
+        })?;
+        want("run", &kwargs, "env", "a dict of strings to strings", |v| {
+            v.is_none()
+                || DictRef::from_value(v)
+                    .is_some_and(|dict| dict.iter().all(|(k, v)| is_text(k) && is_text(v)))
+        })?;
+        want(
+            "run",
+            &kwargs,
+            "workdir",
+            "\"bundle\" or \"copy\"",
+            is_text_or_none,
+        )?;
+        want("run", &kwargs, "loopback", "True or False", |v| {
+            v.is_none() || v.unpack_bool().is_some()
+        })?;
+        construct(
+            heap,
+            "run",
+            &kwargs,
+            &["command"],
+            &["env", "workdir", "loopback"],
+        )
+    }
+
+    /// That what a run writes to `{output}` is published. `index` names
+    /// the file a directory path serves.
+    fn outputs<'v>(
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        want("outputs", &kwargs, "index", "a string", is_text_or_none)?;
+        construct(heap, "outputs", &kwargs, &[], &["index"])
+    }
+
     /// The type's defaults for `[capacity]` and `[session]` settings.
     fn capacity<'v>(
         #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
@@ -447,19 +542,23 @@ mod tests {
             "hash",
             "http_get",
             "int",
+            "job_plan",
             "launch",
             "len",
             "list",
             "match",
             "max",
             "min",
+            "no_environment",
             "ord",
+            "outputs",
             "python_uv",
             "r_renv",
             "range",
             "repr",
             "reversed",
             "routing",
+            "run",
             "service_plan",
             "setting",
             "sorted",

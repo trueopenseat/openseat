@@ -43,6 +43,7 @@ pub fn platform() -> Platform {
         arch: "x86_64".to_owned(),
         python_versions: vec!["3.12.11".to_owned(), "3.13.5".to_owned()],
         r_versions: vec!["4.5.1".to_owned()],
+        tools: vec!["quarto".to_owned(), "pandoc".to_owned()],
     }
 }
 
@@ -59,6 +60,16 @@ pub fn plan(
     facts: &dyn BundleFacts,
     settings: &[(&str, &str)],
 ) -> openseat_types::Result<Plan> {
+    plan_any(registry, content_type, facts, settings).map(|plan| plan.into_service())
+}
+
+/// The plan of a type of either kind.
+pub fn plan_any(
+    registry: &Registry,
+    content_type: &str,
+    facts: &dyn BundleFacts,
+    settings: &[(&str, &str)],
+) -> openseat_types::Result<openseat_types::plan::VersionPlan> {
     registry.plan(
         content_type,
         facts,

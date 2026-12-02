@@ -5,7 +5,8 @@
 use crate::builtins::{CAPACITY_SETTINGS, KIND, SESSION_SETTINGS};
 use crate::engine::Listing;
 use openseat_types::plan::{
-    EnvironmentPlan, LaunchPlan, Listen, PLAN_VERSION, Plan, Readiness, Routing, SlotUnit,
+    EnvironmentPlan, JobMark, JobPlan, LaunchPlan, Listen, OutputsPlan, PLAN_VERSION, Plan,
+    Readiness, Routing, RunPlan, SlotUnit, VersionPlan, Workdir,
 };
 use openseat_types::project::RuntimeTable;
 use openseat_types::settings::{CapacitySettings, SessionSettings, SpaceSettings};
@@ -103,12 +104,30 @@ pub struct SettingInfo {
 }
 
 /// What `content_type(...)` declared.
+/// What a type's spaces are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TypeKind {
+    Service,
+    Job,
+}
+
+impl TypeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TypeKind::Service => "service",
+            TypeKind::Job => "job",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Declaration {
     pub name: String,
     pub api_version: u32,
     pub definition_version: String,
-    pub slot_unit: SlotUnit,
+    pub kind: TypeKind,
+    /// Set for a service, absent for a job.
+    pub slot_unit: Option<SlotUnit>,
     /// Sorted by name.
     pub settings: Vec<SettingInfo>,
 }
@@ -187,21 +206,33 @@ impl Declaration {
                 "content_type(): `definition_version` is `{definition_version}`; write a version such as `1.0.0`"
             ));
         }
-        match text(object, "content_type", "kind")? {
-            "service" => {}
+        let kind = match text(object, "content_type", "kind")? {
+            "service" => TypeKind::Service,
+            "job" => TypeKind::Job,
             other => {
                 return Err(format!(
-                    "content_type(): `kind` is `{other}`; this server supports only `service`"
+                    "content_type(): `kind` is `{other}`; it must be `service` or `job`"
                 ));
             }
-        }
-        let slot_unit = match text(object, "content_type", "slot_unit")? {
-            "session" => SlotUnit::Session,
-            "request" => SlotUnit::Request,
-            other => {
+        };
+        let slot_unit = match (kind, optional_text(object, "content_type", "slot_unit")?) {
+            (TypeKind::Service, Some("session")) => Some(SlotUnit::Session),
+            (TypeKind::Service, Some("request")) => Some(SlotUnit::Request),
+            (TypeKind::Service, Some(other)) => {
                 return Err(format!(
                     "content_type(): `slot_unit` is `{other}`; it must be `session` or `request`"
                 ));
+            }
+            (TypeKind::Service, None) => {
+                return Err("content_type(): `slot_unit` must be a string".to_owned());
+            }
+            (TypeKind::Job, None) => None,
+            (TypeKind::Job, Some(_)) => {
+                return Err(
+                    "content_type(): a type of kind `job` has no `slot_unit`: a run serves no \
+                     requests"
+                        .to_owned(),
+                );
             }
         };
         let mut settings = Vec::new();
@@ -221,6 +252,7 @@ impl Declaration {
             name: name.to_owned(),
             api_version: API_VERSION,
             definition_version: definition_version.to_owned(),
+            kind,
             slot_unit,
             settings,
         })
@@ -399,6 +431,141 @@ fn environment(object: &Object, listing: &Listing) -> Result<EnvironmentPlan, Er
     })
 }
 
+fn variables(object: &Object, function: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut env = BTreeMap::new();
+    match object.get("env") {
+        None | Some(Json::Null) => {}
+        Some(Json::Object(variables)) => {
+            if variables.len() > MAX_ARGUMENTS {
+                return Err(format!(
+                    "{function}(): `env` has more than {MAX_ARGUMENTS} variables"
+                ));
+            }
+            for (name, value) in variables {
+                let mut chars = name.chars();
+                let named = chars
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && name.len() <= 255;
+                if !named {
+                    return Err(format!(
+                        "{function}(): `{}` is not a name for an environment variable",
+                        name.escape_default()
+                    ));
+                }
+                let value = value.as_str().ok_or_else(|| {
+                    format!("{function}(): `env` must be a dict of strings to strings")
+                })?;
+                env.insert(
+                    name.clone(),
+                    launch_text(&format!("{function}(): the value of `{name}`"), value)?,
+                );
+            }
+        }
+        Some(_) => {
+            return Err(format!(
+                "{function}(): `env` must be a dict of strings to strings"
+            ));
+        }
+    }
+    Ok(env)
+}
+
+fn command(object: &Object, function: &str) -> Result<Vec<String>, String> {
+    let wrong = || format!("{function}(): `command` must be a list of strings");
+    let command = object
+        .get("command")
+        .and_then(Json::as_array)
+        .ok_or_else(wrong)?;
+    if command.len() > MAX_ARGUMENTS {
+        return Err(format!(
+            "{function}(): `command` has more than {MAX_ARGUMENTS} arguments"
+        ));
+    }
+    command
+        .iter()
+        .map(|argument| {
+            let argument = argument.as_str().ok_or_else(wrong)?;
+            launch_text(&format!("{function}(): an argument of `command`"), argument)
+        })
+        .collect()
+}
+
+fn run(object: &Object) -> Result<RunPlan, String> {
+    let workdir = match optional_text(object, "run", "workdir")? {
+        None | Some("bundle") => Workdir::Bundle,
+        Some("copy") => Workdir::Copy,
+        Some(other) => {
+            return Err(format!(
+                "run(): `workdir` is `{}`; it must be `bundle` or `copy`",
+                other.escape_default()
+            ));
+        }
+    };
+    let loopback = match object.get("loopback") {
+        None | Some(Json::Null) => false,
+        Some(Json::Bool(value)) => *value,
+        Some(_) => return Err("run(): `loopback` must be True or False".to_owned()),
+    };
+    Ok(RunPlan {
+        command: command(object, "run")?,
+        env: variables(object, "run")?,
+        workdir,
+        loopback,
+    })
+}
+
+fn job_plan_from(value: &Json, listing: &Listing) -> Result<JobPlan, Error> {
+    let script = |message: String| Error::new(ErrorCode::PlanScriptError, message);
+    let object = made_by(Some(value), &["job_plan"], "result")
+        .map_err(|_| script("`plan` of a job type must return job_plan(...)".to_owned()))?;
+    let in_plan = |e: String| script(format!("job_plan(): {e}"));
+    let environment_object = made_by(
+        object.get("environment"),
+        &["python_uv", "r_renv", "no_environment"],
+        "environment",
+    )
+    .map_err(in_plan)?;
+    let environment = match environment_object.get(KIND).and_then(Json::as_str) {
+        Some("no_environment") => None,
+        _ => Some(environment(environment_object, listing)?),
+    };
+    let run = run(made_by(object.get("run"), &["run"], "run").map_err(in_plan)?).map_err(script)?;
+    let outputs = match object.get("outputs") {
+        None | Some(Json::Null) => None,
+        some => {
+            let outputs = made_by(some, &["outputs"], "outputs").map_err(in_plan)?;
+            Some(OutputsPlan {
+                index: optional_text(outputs, "outputs", "index")
+                    .map_err(script)?
+                    .map(str::to_owned),
+            })
+        }
+    };
+    let run_on_deploy = match object.get("run_on_deploy") {
+        None | Some(Json::Null) => false,
+        Some(Json::Bool(value)) => *value,
+        Some(_) => {
+            return Err(script(
+                "job_plan(): `run_on_deploy` must be True or False".to_owned(),
+            ));
+        }
+    };
+    let defaults = defaults(object.get("defaults")).map_err(script)?;
+    let plan = JobPlan {
+        kind: JobMark::Job,
+        plan_version: PLAN_VERSION,
+        environment,
+        run,
+        outputs,
+        run_on_deploy,
+        defaults,
+    };
+    plan.validate()?;
+    Ok(plan)
+}
+
 fn launch(object: &Object) -> Result<LaunchPlan, String> {
     let command = object
         .get("command")
@@ -420,39 +587,7 @@ fn launch(object: &Object) -> Result<LaunchPlan, String> {
         .collect::<Result<Vec<_>, String>>()?;
     made_by(object.get("listen"), &["unix_socket"], "listen")
         .map_err(|e| format!("launch(): {e}"))?;
-    let mut env = BTreeMap::new();
-    match object.get("env") {
-        None | Some(Json::Null) => {}
-        Some(Json::Object(variables)) => {
-            if variables.len() > MAX_ARGUMENTS {
-                return Err(format!(
-                    "launch(): `env` has more than {MAX_ARGUMENTS} variables"
-                ));
-            }
-            for (name, value) in variables {
-                let mut chars = name.chars();
-                let named = chars
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                    && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-                    && name.len() <= 255;
-                if !named {
-                    return Err(format!(
-                        "launch(): `{}` is not a name for an environment variable",
-                        name.escape_default()
-                    ));
-                }
-                let value = value
-                    .as_str()
-                    .ok_or("launch(): `env` must be a dict of strings to strings")?;
-                env.insert(
-                    name.clone(),
-                    launch_text(&format!("launch(): the value of `{name}`"), value)?,
-                );
-            }
-        }
-        Some(_) => return Err("launch(): `env` must be a dict of strings to strings".to_owned()),
-    }
+    let env = variables(object, "launch")?;
     let workdir = optional_text(object, "launch", "workdir")?.unwrap_or("{bundle}");
     if workdir.is_empty() {
         return Err("launch(): `workdir` must not be empty".to_owned());
@@ -541,7 +676,14 @@ pub(crate) fn plan_from(
     declaration: &Declaration,
     value: &Json,
     listing: &Listing,
-) -> Result<Plan, Error> {
+) -> Result<VersionPlan, Error> {
+    let Some(slot_unit) = declaration.slot_unit else {
+        return job_plan_from(value, listing).map(VersionPlan::Job);
+    };
+    service_plan_from(slot_unit, value, listing).map(VersionPlan::Service)
+}
+
+fn service_plan_from(slot_unit: SlotUnit, value: &Json, listing: &Listing) -> Result<Plan, Error> {
     let script = |message: String| Error::new(ErrorCode::PlanScriptError, message);
     let object = made_by(Some(value), &["service_plan"], "result")
         .map_err(|_| script("`plan` must return service_plan(...)".to_owned()))?;
@@ -567,7 +709,7 @@ pub(crate) fn plan_from(
 
     let plan = Plan {
         plan_version: PLAN_VERSION,
-        slot_unit: declaration.slot_unit,
+        slot_unit,
         environment,
         launch,
         readiness,

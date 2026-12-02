@@ -62,6 +62,7 @@ pub(crate) fn ctx_value<'v>(heap: Heap<'v>, bundle: Value<'v>, input: &PlanInput
         ("arch", heap.alloc(input.platform.arch.as_str())),
         ("python_versions", versions(&input.platform.python_versions)),
         ("r_versions", versions(&input.platform.r_versions)),
+        ("tools", versions(&input.platform.tools)),
     ]));
     heap.alloc(AllocStruct([
         ("bundle", bundle),

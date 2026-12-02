@@ -67,12 +67,13 @@ fn check(case: &str, content_type: &str, settings: &[(&str, &str)]) -> Plan {
 
 fn placeholders() -> Placeholders {
     Placeholders {
-        socket: "/run/openseat/i/abc/s".to_owned(),
+        socket: Some("/run/openseat/i/abc/s".to_owned()),
         base_path: String::new(),
         env: "/var/lib/openseat/envs/e1".to_owned(),
         bundle: "/var/lib/openseat/bundles/b1".to_owned(),
         space_data: "/var/lib/openseat/spaces/s1/data".to_owned(),
         r: None,
+        ..Placeholders::default()
     }
 }
 
@@ -136,7 +137,15 @@ fn a_streamlit_project_is_planned_with_the_launch_script_the_crate_ships() {
         )
     );
     assert_eq!(&command[2..], ["app.py", "/run/openseat/i/abc/s"]);
-    assert_eq!(RUNTIME_SCRIPTS, [RUN_STREAMLIT, RUN_SHINY_R, RUN_PLUMBER]);
+    assert_eq!(
+        RUNTIME_SCRIPTS,
+        [
+            RUN_STREAMLIT,
+            RUN_SHINY_R,
+            RUN_PLUMBER,
+            openseat_content::RENDER_RMD
+        ]
+    );
     assert_eq!(RUN_STREAMLIT.language, ScriptLanguage::Python);
     assert_eq!(RUN_STREAMLIT.content_type, "streamlit");
     assert!(RUN_STREAMLIT.text.contains("server._bind_socket = _bind"));
@@ -300,7 +309,10 @@ fn a_project_that_fits_two_types_offers_the_higher_priority_first() {
         .iter()
         .map(|m| (m.content_type.as_str(), m.priority))
         .collect();
-    assert_eq!(names, [("shiny-python", 1), ("fastapi", 0)]);
+    assert_eq!(
+        names,
+        [("shiny-python", 1), ("fastapi", 0), ("script-python", -10)]
+    );
     assert!(matches[0].reason.contains("shiny"));
 }
 
@@ -328,7 +340,18 @@ fn the_default_registry_holds_every_built_in_type_and_each_is_confirmed() {
     let names: Vec<String> = registry.list().into_iter().map(|t| t.name).collect();
     assert_eq!(
         names,
-        ["fastapi", "plumber", "shiny-python", "shiny-r", "streamlit"]
+        [
+            "fastapi",
+            "plumber",
+            "quarto",
+            "rmarkdown",
+            "script-bash",
+            "script-python",
+            "script-r",
+            "shiny-python",
+            "shiny-r",
+            "streamlit"
+        ]
     );
     assert!(registry.list().iter().all(|t| t.verified));
     assert_eq!(
@@ -389,7 +412,9 @@ fn a_lockfile_without_uvicorn_is_refused_with_the_package_named() {
     let facts = bundle("no-uvicorn");
     // Detection does not need uvicorn: the publisher learns what is missing
     // when they deploy.
-    assert_eq!(registry.detect(&facts).len(), 2);
+    // The third match is the script type, which any Python project with a
+    // `main.py` fits.
+    assert_eq!(registry.detect(&facts).len(), 3);
     for content_type in ["fastapi", "shiny-python"] {
         let e = plan(&registry, content_type, &facts, &[]).unwrap_err();
         assert_eq!(e.code, ErrorCode::PlanMissingPackage, "{content_type}");
@@ -402,7 +427,13 @@ fn a_lockfile_without_uvicorn_is_refused_with_the_package_named() {
 fn a_lockfile_listed_as_too_large_is_never_asked_for() {
     let registry = all_types();
     let facts = Recording::new(bundle("oversized-lockfile"));
-    assert!(registry.detect(&facts).is_empty());
+    // No service is detected: no lockfile could be read. The script type
+    // asks only that the lockfile is there.
+    let detected = registry.detect(&facts);
+    assert!(
+        detected.iter().all(|m| m.content_type == "script-python"),
+        "{detected:?}"
+    );
     let e = plan(&registry, "fastapi", &facts, &[]).unwrap_err();
     assert_eq!(facts.asked(), Vec::<String>::new());
     // The definition sees no packages and says so; the message adds why.
@@ -439,7 +470,13 @@ fn a_lockfile_larger_than_the_limit_reads_as_absent() {
         .with_file("uv.lock", lock.clone());
 
     let registry = Registry::builtin().unwrap();
-    assert!(registry.detect(&facts).is_empty());
+    // No service is detected: no lockfile could be read. The script type
+    // asks only that the lockfile is there.
+    let detected = registry.detect(&facts);
+    assert!(
+        detected.iter().all(|m| m.content_type == "script-python"),
+        "{detected:?}"
+    );
     let e = plan(&registry, "fastapi", &facts, &[]).unwrap_err();
     assert_eq!(e.code, ErrorCode::PlanMissingPackage);
     assert!(e.message.contains("larger than 1024 KiB"), "{}", e.message);
@@ -492,10 +529,10 @@ fn an_unknown_type_is_refused_with_the_known_ones_listed() {
     for name in ["django", "", "FastAPI", "fastapi ", "fast\napi"] {
         let e = plan(&registry, name, &bundle("fastapi"), &[]).unwrap_err();
         assert_eq!(e.code, ErrorCode::PlanUnknownType, "{name:?}");
-        assert!(
-            e.message
-                .contains("`fastapi`, `plumber`, `shiny-python`, `shiny-r`, `streamlit`")
-        );
+        assert!(e.message.contains(
+            "`fastapi`, `plumber`, `quarto`, `rmarkdown`, `script-bash`, `script-python`, \
+                 `script-r`, `shiny-python`, `shiny-r`, `streamlit`"
+        ));
         assert!(!e.message.contains('\n'));
     }
 }
@@ -647,7 +684,8 @@ fn planning_twice_gives_the_same_plan() {
         let first = plan(&registry, content_type, &facts, &[]).unwrap();
         let second = registry
             .plan(content_type, &facts, &runtime(&[]), &space(), &platform())
-            .unwrap();
+            .unwrap()
+            .into_service();
         assert_eq!(first, second);
     }
 }

@@ -60,12 +60,13 @@ fn observe(facts: &dyn BundleFacts, expressions: &[(&str, &str)]) -> BTreeMap<St
     );
     let body = format!("    b = ctx.bundle\n{}", plan_with("launch", &launch));
     let values = Placeholders {
-        socket: String::new(),
+        socket: Some(String::new()),
         base_path: String::new(),
         env: String::new(),
         bundle: String::new(),
         space_data: String::new(),
         r: None,
+        ..Placeholders::default()
     };
     plan(&probe_plan(&body), "probe", facts, &[])
         .unwrap()
@@ -203,7 +204,9 @@ fn a_runaway_detect_is_skipped_and_the_other_types_still_answer() {
         .iter()
         .map(|m| m.content_type.as_str())
         .collect();
-    assert_eq!(matched, ["shiny-python", "fastapi"]);
+    // The script type matches any Python project with a `main.py`, below
+    // every service.
+    assert_eq!(matched, ["shiny-python", "fastapi", "script-python"]);
     let skipped: Vec<(&str, ErrorCode)> = report
         .skipped
         .iter()
@@ -220,7 +223,7 @@ fn a_runaway_detect_is_skipped_and_the_other_types_still_answer() {
     // The short form gives the matches alone.
     assert_eq!(
         registry.detect(&common::bundle("shiny-and-fastapi")).len(),
-        2
+        3
     );
 }
 
@@ -405,7 +408,15 @@ fn a_malformed_declaration_is_refused_with_the_reason() {
         (format!("name = \"t\", api_version = 1, {base}, colour = \"red\""), "no argument `colour`"),
         (
             "name = \"t\", api_version = 1, definition_version = \"1\", kind = \"job\", slot_unit = \"session\"".to_owned(),
-            "supports only `service`",
+            "a type of kind `job` has no `slot_unit`",
+        ),
+        (
+            "name = \"t\", api_version = 1, definition_version = \"1\", kind = \"cron\"".to_owned(),
+            "it must be `service` or `job`",
+        ),
+        (
+            "name = \"t\", api_version = 1, definition_version = \"1\", kind = \"service\"".to_owned(),
+            "`slot_unit` must be a string",
         ),
         (
             "name = \"t\", api_version = 1, definition_version = \"1\", kind = \"service\", slot_unit = \"user\"".to_owned(),
@@ -1237,7 +1248,11 @@ fn a_bundle_with_many_files_is_handled() {
     }
     let registry = Registry::builtin().unwrap();
     let started = Instant::now();
-    assert!(registry.detect(&facts).is_empty());
+    let matched = registry.detect(&facts);
+    assert!(
+        matched.iter().all(|m| m.content_type == "script-python"),
+        "{matched:?}"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(6),
         "{:?}",
