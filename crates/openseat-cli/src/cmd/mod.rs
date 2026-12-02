@@ -1,5 +1,6 @@
 //! The commands, and what they share.
 
+pub mod addresses;
 pub mod admin;
 pub mod content_types;
 pub mod deploy;

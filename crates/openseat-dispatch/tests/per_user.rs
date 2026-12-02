@@ -673,7 +673,8 @@ async fn nothing_a_template_says_can_name_the_user_of_an_instance() {
     let mut anna = Person::new("anna");
     anna.groups.clear();
     open_session(&h, &app, &anna).await;
-    let started = &h.fake.specs()[0];
+    let anna_s = h.fake.specs();
+    let started = &anna_s[0];
     assert_eq!(started.env["OPENSEAT_USER"], "anna");
     assert_eq!(started.env["OPENSEAT_GROUPS"], "");
 
@@ -691,7 +692,13 @@ async fn nothing_a_template_says_can_name_the_user_of_an_instance() {
     let change = h.d.set_spec(shared.space, spec, Gate::Deploy);
     h.settle().await;
     change.wait().await.unwrap();
-    let started = h.fake.specs().pop().unwrap();
+    // The fake lists what it started in no particular order.
+    let started = h
+        .fake
+        .specs()
+        .into_iter()
+        .find(|spec| spec.space_id == shared.space)
+        .expect("the shared instance was started");
     assert!(!started.env.contains_key("OPENSEAT_USER"));
     assert_eq!(started.metadata.user_id, None);
 }

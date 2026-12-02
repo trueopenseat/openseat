@@ -2398,3 +2398,132 @@ mod browser_sign_in {
         );
     }
 }
+
+#[test]
+fn addresses_are_listed_added_removed_and_made_primary() {
+    use openseat_types::api::addresses::{AddAddress, Address, AddressKind};
+    let id = ChangeId::new();
+    let alias = || Address {
+        value: "shop".into(),
+        kind: AddressKind::Alias,
+        primary: false,
+        url: "https://shop.apps.example.com/".into(),
+    };
+    let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/spaces/demo/addresses") {
+            let generated = Address {
+                value: "demo".into(),
+                kind: AddressKind::Generated,
+                primary: true,
+                url: URL.into(),
+            };
+            return json(200, &vec![generated, alias()]);
+        }
+        if r.is("POST", "/api/v1/spaces/demo/addresses") {
+            let request: AddAddress = r.json();
+            if request.value == "taken" {
+                return error(
+                    ErrorCode::ConflictAddressTaken,
+                    "`taken` is the name of another space.",
+                );
+            }
+            assert_eq!(request.value, "shop");
+            return json(201, &alias());
+        }
+        if r.is("DELETE", "/api/v1/spaces/demo/addresses/shop") {
+            return Some(Reply::Empty(204));
+        }
+        if r.is("POST", "/api/v1/spaces/demo/addresses/shop/primary") {
+            return json(202, &change(id, ChangeKind::Address, ChangeState::Starting));
+        }
+        if r.is("GET", &format!("/api/v1/changes/{id}")) {
+            return json(
+                200,
+                &change(id, ChangeKind::Address, ChangeState::Succeeded),
+            );
+        }
+        None
+    });
+    let home = Home::new();
+
+    let ran = run(
+        home.signed_in(&mock).args(["addresses", "list", "demo"]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("ADDRESS"), "{ran:#?}");
+    assert!(ran.stdout.contains("generated"), "{ran:#?}");
+    assert!(
+        ran.stdout.contains("https://shop.apps.example.com/"),
+        "{ran:#?}"
+    );
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["addresses", "list", "demo", "--json"]),
+        "",
+    )
+    .expect(0);
+    let listed: Vec<Address> = ran.parse();
+    assert_eq!(listed.len(), 2);
+    assert!(listed[0].primary);
+
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["addresses", "add", "demo", "shop"]),
+        "",
+    )
+    .expect(0);
+    assert!(
+        ran.stdout
+            .contains("also served at https://shop.apps.example.com/"),
+        "{ran:#?}"
+    );
+    // The server's refusal is shown with its code.
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["addresses", "add", "demo", "taken"]),
+        "",
+    );
+    assert_ne!(ran.code, 0);
+    assert!(ran.all().contains("conflict.address_taken"), "{ran:#?}");
+
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["addresses", "remove", "demo", "shop"]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("no longer an address"), "{ran:#?}");
+    assert_eq!(
+        mock.calls("DELETE", "/api/v1/spaces/demo/addresses/shop")
+            .len(),
+        1
+    );
+
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["addresses", "set-primary", "demo", "shop"]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("primary address"), "{ran:#?}");
+    assert_eq!(mock.calls("GET", &format!("/api/v1/changes/{id}")).len(), 1);
+
+    // What cannot be an address never reaches the server.
+    let before = mock.requests().len();
+    for bad in ["Shop", "a/b", "..", "-x-"] {
+        run(
+            home.signed_in(&mock)
+                .args(["addresses", "add", "demo", "--", bad]),
+            "",
+        )
+        .expect(2);
+        run(
+            home.signed_in(&mock)
+                .args(["addresses", "remove", "demo", "--", bad]),
+            "",
+        )
+        .expect(2);
+    }
+    assert_eq!(mock.requests().len(), before);
+}

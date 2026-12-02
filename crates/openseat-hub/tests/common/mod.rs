@@ -694,6 +694,57 @@ impl Hub {
         (last, jar)
     }
 
+    /// Walks the content-session flow as a browser with the Hub cookies
+    /// `hub_jar` would, for any address: `host` is the host the address
+    /// is served on (with the port) and `path` the page asked for. `jar`
+    /// holds the cookies the browser has for that host and takes the new
+    /// ones. Returns the last answer.
+    pub fn open_at(&self, host: &str, path: &str, hub_jar: &Jar, jar: &mut Jar) -> Reply {
+        let get = |path: &str, jar: &Jar| {
+            let cookie = jar.header();
+            let mut headers = vec![("Accept", "text/html")];
+            if !cookie.is_empty() {
+                headers.push(("Cookie", &cookie));
+            }
+            http(self.port, "GET", host, path, &headers, None)
+        };
+        let first = get(path, jar);
+        if first.status != 302 {
+            return first;
+        }
+        jar.take(&first);
+        let to_hub = first.header("location").unwrap().to_owned();
+        let hub_path = to_hub
+            .strip_prefix(&self.hub_origin())
+            .unwrap_or_else(|| panic!("the redirect leaves the Hub: {to_hub}"));
+        let hub_cookie = hub_jar.header();
+        let second = http(
+            self.port,
+            "GET",
+            &self.hub_host(),
+            hub_path,
+            &[("Accept", "text/html"), ("Cookie", &hub_cookie)],
+            None,
+        );
+        if second.status != 302 {
+            return second;
+        }
+        let back = second.header("location").unwrap().to_owned();
+        let Some(callback) = back.strip_prefix(&format!("http://{host}")) else {
+            return second;
+        };
+        assert!(callback.contains("/.openseat/callback?"), "{back}");
+        let third = get(callback, jar);
+        if third.status != 302 {
+            return third;
+        }
+        jar.take(&third);
+        let landing = third.header("location").unwrap().to_owned();
+        let last = get(&landing, jar);
+        jar.take(&last);
+        last
+    }
+
     /// Polls until `check` returns a value or the time is up.
     pub fn wait_for<T>(
         &self,
@@ -750,7 +801,14 @@ pub fn project(hub: &Hub, fixture_name: &str, name: &str) -> PathBuf {
 /// computed for the input `n`. The fixtures for Python and for R speak the
 /// same protocol.
 pub fn computed_by_shiny(hub: &Hub, space: &str, jar: &Jar, n: u32) -> String {
-    let host = hub.space_host(space);
+    computed_by_shiny_at(hub, &hub.space_host(space), "", jar, n)
+}
+
+/// As [`computed_by_shiny`], for an application served on `host` under
+/// the path prefix `base` (empty at the root of a host).
+pub fn computed_by_shiny_at(hub: &Hub, host: &str, base: &str, jar: &Jar, n: u32) -> String {
+    let host = host.to_owned();
+    let base = base.to_owned();
     let port = hub.port;
     let cookie = jar.header();
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -758,7 +816,7 @@ pub fn computed_by_shiny(hub: &Hub, space: &str, jar: &Jar, n: u32) -> String {
         let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
-        let mut request = format!("ws://{host}/websocket/")
+        let mut request = format!("ws://{host}{base}/websocket/")
             .into_client_request()
             .unwrap();
         request
