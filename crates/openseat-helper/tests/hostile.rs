@@ -2858,7 +2858,7 @@ fn the_two_ids_of_a_run_must_be_the_ones_it_was_started_with() {
             instance_id: never,
         },
         HelperErrorCode::Refused,
-        "this run was started under another instance id",
+        "this instance id was not started for this run",
     );
 
     // Nothing changed: the first run's result was not taken for the
@@ -2884,6 +2884,107 @@ fn the_two_ids_of_a_run_must_be_the_ones_it_was_started_with() {
     assert!(matches!(output, OutputTree::Accepted { .. }), "{output:?}");
     assert_eq!(world.done(first.remove()), Reply::Done);
     assert_eq!(world.done(second.remove()), Reply::Done);
+    world.victim.assert_untouched();
+}
+
+/// After a restart of the host there is no unit and nothing in `/run`:
+/// the result directory, with the run's id in it, is gone. The run's
+/// directory on the disk still says under which instance id it was
+/// started, so the run can be finished, as lost, and removed, and a
+/// request with another instance id is still refused.
+#[test]
+fn a_run_that_was_going_when_the_host_restarted_is_finished_as_lost_and_removed() {
+    let world = run_world();
+    let run = Run::new(&world);
+    world.done(run.start());
+    let user = world.uid_of(&run.data_dir);
+    let started = run.scratch.join("started");
+    assert_eq!(owner_and_mode(&started), (0, 0o644));
+    assert_eq!(
+        std::fs::read_to_string(&started).unwrap(),
+        run.instance.as_str()
+    );
+    std::fs::write(run.scratch.join("output/index.html"), b"<p>half</p>").unwrap();
+    chown(
+        &run.scratch.join("output/index.html"),
+        Owner {
+            uid: user,
+            gid: user,
+        },
+    );
+    assert_eq!(world.uid_of(&run.scratch.join("work")), user);
+
+    // The restart: the unit is gone, and so is everything below `/run`.
+    world.systemd.stop(&run.unit()).unwrap();
+    std::fs::remove_dir_all(&run.run_dir).unwrap();
+
+    // Another instance id does not get at the run's directories.
+    let other = InstanceId::new();
+    for operation in [
+        Operation::RunStatus {
+            run_id: run.id,
+            instance_id: other.clone(),
+        },
+        Operation::FinishRun {
+            run_id: run.id,
+            instance_id: other.clone(),
+            keep_output: true,
+        },
+        Operation::RemoveRun {
+            run_id: run.id,
+            instance_id: other.clone(),
+        },
+    ] {
+        world.refused(
+            operation,
+            HelperErrorCode::Refused,
+            "this instance id was not started for this run",
+        );
+    }
+    assert!(run.scratch.join("work").exists());
+
+    assert_eq!(run.status(&world), RunStatus::Lost);
+    let (status, output) = run.finish(&world, true);
+    assert_eq!(status, RunStatus::Lost);
+    assert_eq!(output, OutputTree::None, "a lost run publishes nothing");
+    assert!(!run.scratch.join("work").exists());
+    assert!(!run.scratch.join("output").exists());
+    // Finishing again, and removing, also when it is asked twice.
+    assert_eq!(run.finish(&world, true).0, RunStatus::Lost);
+    assert_eq!(world.done(run.remove()), Reply::Done);
+    assert!(!started.exists());
+    assert_eq!(world.done(run.remove()), Reply::Done);
+    // Nothing is left that the Hub's user cannot remove.
+    assert_eq!(std::fs::read_dir(&run.scratch).unwrap().count(), 0);
+
+    // Removed without being finished first, as the Hub does when it
+    // cannot finish a run.
+    let run = Run::new(&world);
+    world.done(run.start());
+    world.systemd.stop(&run.unit()).unwrap();
+    std::fs::remove_dir_all(&run.run_dir).unwrap();
+    assert_eq!(world.done(run.remove()), Reply::Done);
+    assert_eq!(std::fs::read_dir(&run.scratch).unwrap().count(), 0);
+
+    // The record of the start is root's: one the Hub's user wrote is not
+    // believed.
+    let run = Run::new(&world);
+    world.done(run.start());
+    world.systemd.stop(&run.unit()).unwrap();
+    std::fs::remove_dir_all(&run.run_dir).unwrap();
+    let forged = run.scratch.join("started");
+    std::fs::remove_file(&forged).unwrap();
+    std::fs::write(&forged, other.as_str()).unwrap();
+    chown(&forged, HUB);
+    world.refused(
+        Operation::RemoveRun {
+            run_id: run.id,
+            instance_id: other,
+        },
+        HelperErrorCode::Refused,
+        "",
+    );
+    assert!(run.scratch.join("work").exists());
     world.victim.assert_untouched();
 }
 

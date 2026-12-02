@@ -171,6 +171,12 @@ impl Layout {
 
 /// Names inside a run's scratch and runtime directories.
 pub const RUN_WORK_NAME: &str = "work";
+
+/// In a run's directory on the `systemd` backend: a file of root that
+/// holds the instance id the run's unit was started under. It is written
+/// before anything in the directory is given to the space's user, and it
+/// is on the disk, so it is still there after a restart of the host.
+pub const RUN_STARTED_FILE_NAME: &str = "started";
 pub const RUN_OUTPUT_NAME: &str = "output";
 pub const RUN_RESULT_DIR_NAME: &str = "result";
 /// The file a run's unit leaves when it ends.
