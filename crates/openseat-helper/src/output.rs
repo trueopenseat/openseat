@@ -444,8 +444,7 @@ pub fn copy(
 pub fn put_in_place(parent: impl AsFd, name: &OsStr) -> Verdict<()> {
     let parent = parent.as_fd();
     let replaced = replaced_name(name);
-    crate::files::remove_tree(parent, &replaced)
-        .map_err(|e| system("remove an old output", e))?;
+    crate::files::remove_tree(parent, &replaced).map_err(|e| system("remove an old output", e))?;
     match rustix::fs::renameat(parent, name, parent, &replaced) {
         Ok(()) | Err(Errno::NOENT) => {}
         Err(e) => return Err(system("move the run's output aside", e)),
@@ -744,5 +743,127 @@ mod tests {
             !error.contains('\n') && !error.contains('\u{1b}'),
             "{error}"
         );
+    }
+
+    #[test]
+    fn what_was_open_in_the_runs_tree_cannot_change_the_tree_handed_over() {
+        use std::io::Write;
+        let tree = tree();
+        let before = std::fs::metadata(tree.top.join("index.html"))
+            .unwrap()
+            .ino();
+        // Held from before the hand-over, as a second run of the same
+        // space could hold them.
+        let top = crate::files::open_root(&tree.top).unwrap();
+        let below = crate::files::open_root(&tree.top.join("site_libs")).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(tree.top.join("index.html"))
+            .unwrap();
+        run(&tree).unwrap();
+
+        // Every one of these works: the old tree is still the run's.
+        file.write_all(&vec![b'x'; 3_000_000]).unwrap();
+        for dir in [&top, &below] {
+            rustix::fs::mkdirat(dir, "made", Mode::from_bits_truncate(0o777)).unwrap();
+            rustix::fs::symlinkat("/etc/passwd", dir, "link").unwrap();
+        }
+
+        // None of it is in the tree that was handed over: that tree is
+        // made of other files and other directories.
+        let handed = std::fs::metadata(tree.top.join("index.html")).unwrap();
+        assert_ne!(handed.ino(), before);
+        assert_eq!(
+            std::fs::read_to_string(tree.top.join("index.html")).unwrap(),
+            "<p>hello</p>"
+        );
+        let mut names: Vec<_> = walkdir(&tree.top);
+        names.sort();
+        assert_eq!(names, ["index.html", "site_libs", "site_libs/a.js"]);
+        assert_eq!(mode(&tree.top), TOP_MODE);
+        assert_eq!(mode(&tree.top.join("site_libs")), DIR_MODE);
+        // The run's own tree waits under the other name for its removal.
+        let old = tree.top.with_file_name("output.replaced");
+        assert!(old.join("made").is_dir());
+        assert_eq!(
+            std::fs::metadata(old.join("index.html")).unwrap().ino(),
+            before
+        );
+    }
+
+    fn walkdir(top: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut todo = vec![top.to_path_buf()];
+        while let Some(dir) = todo.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                found.push(path.strip_prefix(top).unwrap().to_str().unwrap().to_owned());
+                if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                    todo.push(path);
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn the_limits_hold_for_what_is_copied_not_for_what_was_measured() {
+        // The copy counts again, by the bytes it reads: a tree that grew
+        // after it was checked is stopped at the limit.
+        let tree = tree();
+        check(&tree.parent, OsStr::new("output"), me().uid, LIMITS).unwrap();
+        std::fs::write(tree.top.join("grown"), vec![b'x'; 600_000]).unwrap();
+        std::fs::write(tree.top.join("site_libs/grown"), vec![b'x'; 600_000]).unwrap();
+        let error = copy(&tree.parent, OsStr::new("output"), me().uid, me(), LIMITS).unwrap_err();
+        assert!(
+            matches!(&error, OutputError::TooLarge(m) if m.contains("output_size")),
+            "{error}"
+        );
+        // The source is as it was, and the unfinished copy does not count
+        // as one.
+        assert!(tree.top.join("index.html").exists());
+        assert_ne!(mode(&tree.top), TOP_MODE);
+        let few = OutputLimits {
+            files: 3,
+            bytes: 10_000_000,
+        };
+        let error = copy(&tree.parent, OsStr::new("output"), me().uid, me(), few).unwrap_err();
+        assert!(
+            matches!(&error, OutputError::TooLarge(m) if m.contains("output_files")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn what_an_earlier_attempt_left_is_not_part_of_the_copy() {
+        let tree = tree();
+        let stale = tree.top.with_file_name("output.handed");
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::write(stale.join("stale.txt"), "old").unwrap();
+        run(&tree).unwrap();
+        assert!(!tree.top.join("stale.txt").exists());
+        assert!(!stale.exists());
+        let mut names = walkdir(&tree.top);
+        names.sort();
+        assert_eq!(names, ["index.html", "site_libs", "site_libs/a.js"]);
+    }
+
+    #[test]
+    fn a_finished_copy_is_put_in_place_later() {
+        let tree = tree();
+        let name = OsStr::new("output");
+        // Nothing waits before a copy was made.
+        assert!(!finished_copy_waits(&tree.parent, name, me()));
+        copy(&tree.parent, name, me().uid, me(), LIMITS).unwrap();
+        assert!(finished_copy_waits(&tree.parent, name, me()));
+        put_in_place(&tree.parent, name).unwrap();
+        assert!(!finished_copy_waits(&tree.parent, name, me()));
+        assert_eq!(mode(&tree.top), TOP_MODE);
+        assert_eq!(mode(&tree.top.join("site_libs/a.js")), FILE_MODE);
+        // Once more, with the run's tree already gone.
+        std::fs::rename(&tree.top, tree.top.with_file_name("output.handed")).unwrap();
+        put_in_place(&tree.parent, name).unwrap();
+        assert_eq!(mode(&tree.top), TOP_MODE);
     }
 }
