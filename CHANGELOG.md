@@ -203,6 +203,33 @@ See `docs/jobs.md`, which also lists what was and was not tested.
   place; plans stored by stage 1 still start.
 - `openseat init` detects the job types. `openseat status` shows a job's
   state, its served output and its last run.
+
+Changed after a review of this milestone:
+
+- On the `systemd` backend the helper hands a run's output over as a copy
+  that root makes, not by changing the owner of the run's files. Every run
+  of a space has the same user, so a second run could hold the first run's
+  files open and change them after the hand-over. The limits now count the
+  bytes that are copied. For a short time an output is on the disk twice.
+- The Hub removes trees through open directories and never follows a link
+  below the top, also when a directory is swapped for a link meanwhile.
+- The helper refuses a request that pairs a run's id with the instance id
+  of another run.
+- Cancelling the run of a deployment or a rollback needs the `deploy`
+  scope. A token with only `run` is refused.
+- A run's log holds at most 64 MiB. A run that writes more is stopped and
+  fails; the log is cut and says so in its last line.
+- `runs_kept` is at most 1000 and `outputs_kept` at most 100.
+- The index a content type names with `outputs(index = ...)` is one file
+  name, without `/`.
+- The job types put `./` before the script or document they run, so that a
+  file name that begins with `-` is not read as an option.
+- The deployment log takes a render's output without line ends in pieces
+  of 64 KiB instead of keeping it in memory.
+- Deleting an account that a run still refers to is refused with a message
+  that says so and names `--disable`.
+- The helper no longer holds its one lock while it walks, copies or
+  removes a run's files.
 - `scripts/host-tests.sh` takes `OPENSEAT_TEST_QUARTO` and
   `OPENSEAT_TEST_PANDOC`, and builds where `CARGO_TARGET_DIR` says. CI
   installs Quarto 1.11.9 and pandoc 3.9, each pinned by checksum.

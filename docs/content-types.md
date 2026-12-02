@@ -308,7 +308,7 @@ named `main.py`.
 
 *   **Detects:** `uv.lock` or `pylock.toml`, and `main.py`.
 *   **Needs:** the lockfile. Without it: `plan.lockfile_missing`.
-*   **Runs:** `{env}/bin/python <entrypoint>` in the bundle's directory,
+*   **Runs:** `{env}/bin/python ./<entrypoint>` in the bundle's directory,
     with the environment uv built from the lockfile.
 *   **Settings in `[runtime]`:** `entrypoint` (default `main.py`),
     `python`.
@@ -318,7 +318,7 @@ named `main.py`.
 *   **Detects:** `renv.lock` and `main.R`.
 *   **Needs:** `renv.lock`, an R interpreter and `repositories.r`, as the
     [R types](#r-types) do.
-*   **Runs:** `Rscript <entrypoint>` with the library renv restored.
+*   **Runs:** `Rscript ./<entrypoint>` with the library renv restored.
 *   **Settings in `[runtime]`:** `entrypoint` (default `main.R`), `r`.
 
 ### `script-bash`
@@ -326,7 +326,7 @@ named `main.py`.
 *   **Detects:** `main.sh`, and no lockfile.
 *   **Needs:** nothing. It has no environment: the script sees the base
     system the sandbox shows, `/usr` and little else.
-*   **Runs:** `/bin/bash <entrypoint>`.
+*   **Runs:** `/bin/bash ./<entrypoint>`.
 *   **Settings in `[runtime]`:** `entrypoint` (default `main.sh`).
 
 ### `quarto`
@@ -338,7 +338,7 @@ named `main.py`.
     chunks: `uv.lock` or `pylock.toml` with `ipykernel` (the package
     `jupyter` brings it). A bundle with both lockfiles is refused. A
     document without code needs no lockfile and gets no environment.
-*   **Runs:** `quarto render [input] --output-dir {output}` in a writable
+*   **Runs:** `quarto render [./input] --output-dir {output}` in a writable
     copy of the bundle. With a `_quarto.yml` the whole project is rendered;
     without one, the single `.qmd` file, or the one `input` names.
 *   **Settings in `[runtime]`:** `input`, `python`, `r`.

@@ -183,7 +183,7 @@ List the runs of a space, newest first, or act on one run.
 | `openseat runs [SPACE]` | List runs. `-n`, `--limit <N>` sets how many. |
 | `openseat runs show <ID>` | One run: state, version, trigger, attempt, exit code, reason, times. |
 | `openseat runs log <ID>` | What the run wrote. With `-f`, `--follow`: until it ends, and exit as `run --follow` does. |
-| `openseat runs cancel <ID>` | End a queued or running run. A run that has ended stays as it is. |
+| `openseat runs cancel <ID>` | End a queued or running run. A run that has ended stays as it is. The run of a deployment or a rollback needs the `deploy` scope. |
 | `openseat runs outputs [SPACE]` | The outputs a document space keeps, and which one is served. |
 
 ### `openseat status`
@@ -347,7 +347,7 @@ Administration. Needs the admin role and a token from `openseat login
 | `admin users show <NAME>` | Show one account. |
 | `admin users create <NAME> --role <ROLE> [--email <EMAIL>]` | Create an account. The role is `viewer`, `publisher` or `admin`. The one-time password is printed once. |
 | `admin users update <NAME>` | Change an account. Options: `--role <ROLE>`, `--email <EMAIL>`, `--no-email`, `--disable` (this ends its sessions), `--enable`, `--reset-password` (prints a new one-time password). |
-| `admin users delete <NAME> [-y]` | Delete an account. |
+| `admin users delete <NAME> [-y]` | Delete an account. Refused while a space it owns, or a deployment, a change or a run it asked for, refers to it; disable the account instead. |
 | `admin users link <NAME> --provider <ID> --subject <SUBJECT> [--remove-password]` | Link an identity at a sign-in provider to an account: the person the provider reports under the subject signs in as it. The subject is the provider's unchanging identifier, not the email address. `--remove-password` removes the account's local password as well. |
 | `admin users unlink <NAME> --provider <ID> --subject <SUBJECT>` | Remove such a link. |
 | `admin users identities <NAME>` | List the identities linked to an account. |

@@ -103,6 +103,22 @@ shows it.
 
 Pressing Ctrl-C while following stops the following, not the run.
 
+The run that a deployment or a rollback makes (the render of a document) is
+a step of that deployment. To cancel it takes what a deployment takes: the
+`deploy` scope and the right to deploy to the space. A token with only the
+`run` scope is refused with `auth.forbidden`. Runs asked for with
+`openseat run`, and their retries, are cancelled with the `run` scope.
+
+### The log of a run
+
+A run's log holds at most 64 MiB. This is fixed; it is not a setting. The
+Hub looks at the size about twice a second. A run whose log is over the
+limit is stopped and ends as `failed` with `run.failed` and a message that
+says so; its output is not published. The log is then cut at 64 MiB and
+ends with a line that says that it was cut. Between two looks a run can
+write more than the limit to the disk; that part is removed with the cut.
+A program that writes much should write to a file in the data directory.
+
 ### What a run sees
 
 A run has the sandbox of an instance, with these differences:
@@ -188,9 +204,23 @@ its top. Without one it is refused.
 
 A refused output is removed. The space keeps serving what it served.
 
-On the `systemd` backend the root helper makes the check, on the files as
-they are after the run's unit has ended, and then gives them to the Hub's
-user, read-only.
+On the `systemd` backend the root helper makes the check after the run's
+unit has ended, and hands the output over as a copy:
+
+*   The helper reads every file and directory of the run's output without
+    following a link, checks each again as it opens it, and writes a new
+    tree. The new tree is made by root in a directory the space's user
+    cannot enter, and is given to the Hub's user, read-only.
+*   The limits count the bytes and files that are copied. A file that grows
+    while it is read stops the copy at `limits.output_size`.
+*   The run's own files are then removed. They are never served.
+
+The reason for the copy: every run of a space has the same user. A second
+run of the space that is still going can hold the first run's files and
+directories open. With a copy, nothing it holds is part of what is served.
+
+The copy needs disk space: for a short time an output is on the disk twice,
+so up to twice `limits.output_size` for each run that is being finished.
 
 ### Which output is served
 
@@ -236,8 +266,12 @@ on that host, as applications are.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `runs_kept` | integer | `50` | Run records, with their logs, kept for the space. |
-| `outputs_kept` | integer | `5` | Published outputs kept for the space. |
+| `runs_kept` | integer | `50` | Run records, with their logs, kept for the space. From 1 to 1000. |
+| `outputs_kept` | integer | `5` | Published outputs kept for the space. From 1 to 100. |
+
+A value outside the range is refused with `settings.invalid`. The disk a
+space can use for outputs is `outputs_kept` times `limits.output_size`, and
+for run logs `runs_kept` times 64 MiB.
 
 The output that is served and the one before it are never removed. An
 output that was replaced stays for at least ten minutes, for requests that
@@ -298,7 +332,8 @@ an instance.
 ## Tokens for a scheduler
 
 A token with the scope `run:<space>` may start and cancel runs of that
-space and read them. It may not deploy and may not change settings.
+space and read them. It may not deploy and may not change settings. It may
+not cancel the run of a deployment or a rollback; see above.
 
 ```bash
 openseat tokens create --label nightly --scope run:nightly
@@ -318,7 +353,12 @@ and the host tests:
 *   on a real systemd: a run to its end, its exit code read after the Hub
     was stopped, the time limit while the Hub was stopped, a Quarto
     document without code rendered in the sandbox, and hostile output
-    refused.
+    refused;
+*   on a real systemd: a process of the run's user that holds the output
+    directory and a file of it open, for writing, changes nothing in what
+    was handed over, neither after the hand-over nor while it goes on;
+*   the removal of a tree by the Hub does not follow a directory that is
+    swapped for a link while the removal runs.
 
 Not tested, or not seen:
 
