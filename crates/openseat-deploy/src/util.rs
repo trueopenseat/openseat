@@ -3,7 +3,6 @@
 use openseat_types::error::{Error, ErrorCode};
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 /// An error of the Hub's own host, such as a file that cannot be written.
@@ -26,23 +25,11 @@ pub(crate) fn internal(message: impl Into<String>) -> Error {
 }
 
 /// Removes a tree that may hold read-only directories. Links are removed,
-/// never followed. Succeeds when nothing is there.
+/// never followed, also when a directory is swapped for a link while this
+/// runs: below `path` every step is made from an open directory. Succeeds
+/// when nothing is there.
 pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    if !meta.is_dir() {
-        return fs::remove_file(path);
-    }
-    // A directory must be writable for its entries to be removed.
-    let mode = meta.permissions().mode();
-    fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))?;
-    for entry in fs::read_dir(path)? {
-        remove_tree(&entry?.path())?;
-    }
-    fs::remove_dir(path)
+    openseat_exec::runs::remove_tree(path)
 }
 
 /// The bytes of the files under a tree. Links are not followed.
