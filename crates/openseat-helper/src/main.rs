@@ -296,6 +296,24 @@ fn main() -> ExitCode {
         let arguments: Vec<OsString> = args.collect();
         return ExitCode::from(openseat_helper::relay::run(&arguments));
     }
+    if args
+        .peek()
+        .is_some_and(|a| a == openseat_helper::run::ENDED_COMMAND)
+    {
+        args.next();
+        // The last program of a run's unit: systemd runs it, as root.
+        let (Some(dir), None) = (args.next(), args.next()) else {
+            eprintln!("openseat-helper: `run-ended` takes the result directory\n{USAGE}");
+            return ExitCode::from(2);
+        };
+        return match openseat_helper::run::ended(std::path::Path::new(&dir)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(why) => {
+                eprintln!("openseat-helper: {why}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.peek().is_some_and(|a| a == "probe-inside") {
         args.next();
         let arguments: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();

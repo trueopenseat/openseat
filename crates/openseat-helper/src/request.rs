@@ -44,7 +44,7 @@ use openseat_types::helper_protocol::{
 };
 use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId};
 use openseat_types::paths::{
-    BUILD_PROXY_SOCKET_NAME, Layout, SOCKET_NAME, build_unit, instance_unit,
+    BUILD_PROXY_SOCKET_NAME, Layout, SOCKET_NAME, build_unit, instance_unit, run_unit,
 };
 use openseat_types::spec::Limits;
 use std::collections::{BTreeSet, HashMap};
@@ -74,6 +74,12 @@ pub struct Policy {
     pub r_repository: Option<String>,
     pub r_platform: String,
     pub renv_version: String,
+    /// The directories of the configured tools.
+    pub tools: Vec<PathBuf>,
+    /// The longest a run may be given.
+    pub max_run_timeout: openseat_types::units::Duration,
+    /// The largest output accepted.
+    pub output_limits: crate::output::OutputLimits,
     pub host: Host,
     /// Where the accounts of unit users are written; see `users`.
     pub userdb: PathBuf,
@@ -154,6 +160,17 @@ impl Policy {
             r_repository: config.repositories.r.clone(),
             r_platform: config.repositories.r_platform.clone(),
             renv_version: config.tools.renv_version.clone(),
+            tools: config
+                .tools
+                .installed
+                .iter()
+                .map(|t| t.path.clone())
+                .collect(),
+            max_run_timeout: config.limits.run_timeout,
+            output_limits: crate::output::OutputLimits {
+                files: u64::from(config.limits.output_files),
+                bytes: config.limits.output_size.as_bytes(),
+            },
             host,
             userdb: users::default_dir(),
             keys_dir: config.server.keys_dir.clone(),
@@ -164,11 +181,15 @@ impl Policy {
         id != 0 && (self.uid_range.0..=self.uid_range.1).contains(&id)
     }
 
-    fn validation(&self) -> ValidationContext {
+    pub(crate) fn validation(&self) -> ValidationContext {
         ValidationContext {
             layout: self.layout.clone(),
             interpreters: self.interpreters.clone(),
             max_limits: self.max_limits.clone(),
+            tools: self.tools.clone(),
+            max_run_timeout: self.max_run_timeout,
+            output_size: openseat_types::units::ByteSize::from_bytes(self.output_limits.bytes),
+            output_files: self.output_limits.files,
         }
     }
 }
@@ -188,7 +209,7 @@ impl Refusal {
         }
     }
 
-    fn invalid(message: impl Into<String>) -> Self {
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
         Self::new(HelperErrorCode::Invalid, message)
     }
 
@@ -275,6 +296,10 @@ fn subject(operation: &Operation) -> Option<String> {
         Operation::PrepareSpace { space_id } | Operation::RemoveSpace { space_id } => {
             format!("space {space_id}")
         }
+        Operation::StartRun { instance_id, .. }
+        | Operation::RunStatus { instance_id }
+        | Operation::FinishRun { instance_id, .. }
+        | Operation::RemoveRun { instance_id, .. } => run_unit(instance_id),
         Operation::List | Operation::Probe {} => return None,
     })
 }
@@ -391,6 +416,19 @@ impl Helper {
                 environment_key,
             } => self.finish_build(*build_id, environment_key),
             Operation::Probe {} => self.probe(caller),
+            Operation::StartRun { .. } => self.start_run(operation),
+            Operation::RunStatus { instance_id } => Ok(Reply::Run {
+                status: self.run_status(instance_id)?,
+            }),
+            Operation::FinishRun {
+                run_id,
+                instance_id,
+                keep_output,
+            } => self.finish_run(*run_id, instance_id, *keep_output),
+            Operation::RemoveRun {
+                run_id,
+                instance_id,
+            } => self.remove_run(*run_id, instance_id),
         }
     }
 
@@ -409,7 +447,7 @@ impl Helper {
 
     /// The user a directory was given to by the helper: its owner, which
     /// must lie in the id range and have the group of the same number.
-    fn user_of(&self, dir: impl AsFd, what: &str) -> Done<Owner> {
+    pub(crate) fn user_of(&self, dir: impl AsFd, what: &str) -> Done<Owner> {
         let stat = files::stat_fd(dir)?;
         if !self.policy.in_range(stat.st_uid) || stat.st_gid != stat.st_uid {
             return Err(Refusal::refused(format!(
@@ -424,7 +462,7 @@ impl Helper {
     }
 
     /// Fails unless the directory belongs to the Hub's user.
-    fn hub_owned(&self, dir: impl AsFd, what: &str) -> Done<()> {
+    pub(crate) fn hub_owned(&self, dir: impl AsFd, what: &str) -> Done<()> {
         if files::stat_fd(dir)?.st_uid != self.policy.hub.uid {
             return Err(Refusal::refused(format!(
                 "{what} does not belong to the Hub's user"
@@ -438,7 +476,7 @@ impl Helper {
         users::ensure_account(&self.policy.userdb, user.uid).map_err(Refusal::failed)
     }
 
-    fn open_log(&self, data: &OwnedFd, directory: &str, name: String) -> Done<OwnedFd> {
+    pub(crate) fn open_log(&self, data: &OwnedFd, directory: &str, name: String) -> Done<OwnedFd> {
         let logs = files::open_beneath(data, Path::new(directory)).map_err(|e| match e {
             FileError::NotFound(_) => Refusal::failed(format!(
                 "the log directory `{directory}` is missing from the data directory; \
@@ -747,7 +785,7 @@ impl Helper {
         }
     }
 
-    fn release(&self, unit: &str) {
+    pub(crate) fn release(&self, unit: &str) {
         self.held().remove(unit);
     }
 
@@ -796,7 +834,7 @@ impl Helper {
         Ok(Reply::Done)
     }
 
-    fn is_known(&self, unit: &str) -> bool {
+    pub(crate) fn is_known(&self, unit: &str) -> bool {
         !matches!(self.systemd.status(unit), Ok(None))
     }
 
@@ -815,7 +853,7 @@ impl Helper {
         Ok(())
     }
 
-    fn note_removal(&self, subject: &str, removal: &files::Removal) {
+    pub(crate) fn note_removal(&self, subject: &str, removal: &files::Removal) {
         if removal.suspicious() {
             self.log.write(&Record {
                 subject: Some(subject.to_owned()),

@@ -1,0 +1,267 @@
+//! Runs of a job-kind space, and the outputs they publish.
+
+use super::deployments::LineEvent;
+use super::{Method, Route, SseFrame, Timestamp, path};
+use crate::error::ErrorCode;
+use crate::id::{OutputId, RunId, SpaceName};
+use serde::{Deserialize, Serialize};
+
+/// `POST /spaces/{name}/runs`. `collaborator`, scope `run`. No body;
+/// answers `202` with [`Run`], `409` `run.already_active` or `429`
+/// `run.queue_full`.
+pub const CREATE: Route = Route::new(Method::Post, "/api/v1/spaces/{name}/runs");
+
+/// `GET /spaces/{name}/runs`. `collaborator`, scope `read`. Query
+/// [`super::PageQuery`]; answers `200` with a page of [`Run`], newest first.
+pub const LIST: Route = Route::new(Method::Get, "/api/v1/spaces/{name}/runs");
+
+/// `GET /runs/{id}`. `collaborator`, scope `read`. Answers `200` with
+/// [`Run`].
+pub const GET: Route = Route::new(Method::Get, "/api/v1/runs/{id}");
+
+/// `POST /runs/{id}/cancel`. `collaborator`, scope `run`. Answers `202`
+/// with [`Run`].
+pub const CANCEL: Route = Route::new(Method::Post, "/api/v1/runs/{id}/cancel");
+
+/// `GET /runs/{id}/log`. `collaborator`, scope `read`. Query
+/// [`super::deployments::DeploymentLogQuery`] (`follow`); answers `200`
+/// with an event stream of [`RunLogEvent`].
+pub const LOG: Route = Route::new(Method::Get, "/api/v1/runs/{id}/log");
+
+/// `GET /spaces/{name}/outputs`. `collaborator`, scope `read`. Answers
+/// `200` with a page of [`Output`], newest first.
+pub const OUTPUTS: Route = Route::new(Method::Get, "/api/v1/spaces/{name}/outputs");
+
+pub fn runs_path(space: &SpaceName) -> String {
+    path(&LIST, &[space.as_str()])
+}
+
+pub fn run_path(id: RunId) -> String {
+    path(&GET, &[&id.to_string()])
+}
+
+pub fn cancel_path(id: RunId) -> String {
+    path(&CANCEL, &[&id.to_string()])
+}
+
+pub fn log_path(id: RunId) -> String {
+    path(&LOG, &[&id.to_string()])
+}
+
+pub fn outputs_path(space: &SpaceName) -> String {
+    path(&OUTPUTS, &[space.as_str()])
+}
+
+/// The states of a run (core §4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    TimedOut,
+    Cancelled,
+    Lost,
+}
+
+impl RunState {
+    pub const ALL: [RunState; 7] = [
+        RunState::Queued,
+        RunState::Running,
+        RunState::Succeeded,
+        RunState::Failed,
+        RunState::TimedOut,
+        RunState::Cancelled,
+        RunState::Lost,
+    ];
+
+    pub const fn is_terminal(self) -> bool {
+        !matches!(self, RunState::Queued | RunState::Running)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RunState::Queued => "queued",
+            RunState::Running => "running",
+            RunState::Succeeded => "succeeded",
+            RunState::Failed => "failed",
+            RunState::TimedOut => "timed_out",
+            RunState::Cancelled => "cancelled",
+            RunState::Lost => "lost",
+        }
+    }
+}
+
+/// What asked for a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunTrigger {
+    Api,
+    Deploy,
+    Rollback,
+    Retry,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Run {
+    pub id: RunId,
+    pub space: SpaceName,
+    /// The number of the version it runs. Absent only for the render of a
+    /// deployment that has not made its version yet.
+    pub version: Option<u32>,
+    pub trigger: RunTrigger,
+    /// The run this one repeats.
+    pub retry_of: Option<RunId>,
+    /// Counted from 1.
+    pub attempt: u32,
+    /// The name of the user who asked for it.
+    pub requested_by: Option<String>,
+    pub state: RunState,
+    pub exit_code: Option<i32>,
+    /// Why it did not succeed: a `run.*` code.
+    pub reason: Option<ErrorCode>,
+    /// One sentence for a person, when there is a reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// The output it published.
+    pub output_id: Option<OutputId>,
+    pub created_at: Timestamp,
+    pub started_at: Option<Timestamp>,
+    pub finished_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Output {
+    pub id: OutputId,
+    pub run_id: RunId,
+    pub version: u32,
+    /// Bytes.
+    pub size: u64,
+    pub file_count: u64,
+    pub index_file: String,
+    /// Whether it is what the space serves.
+    pub current: bool,
+    pub created_at: Timestamp,
+}
+
+/// The data of a `result` event, the last of a run's log stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunResultEvent {
+    pub state: RunState,
+    pub reason: Option<ErrorCode>,
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// One event of a run's log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunLogEvent {
+    Line(LineEvent),
+    Result(RunResultEvent),
+}
+
+impl RunLogEvent {
+    pub const LINE: &'static str = "line";
+    pub const RESULT: &'static str = "result";
+
+    pub fn to_frame(&self) -> SseFrame {
+        match self {
+            RunLogEvent::Line(e) => SseFrame::json(Self::LINE, e),
+            RunLogEvent::Result(e) => SseFrame::json(Self::RESULT, e),
+        }
+    }
+
+    /// Reads a frame. `Ok(None)` for an event type this release does not
+    /// know, which a client skips.
+    pub fn from_frame(frame: &SseFrame) -> Result<Option<Self>, serde_json::Error> {
+        Ok(Some(match frame.event.as_str() {
+            Self::LINE => RunLogEvent::Line(frame.parse()?),
+            Self::RESULT => RunLogEvent::Result(frame.parse()?),
+            _ => return Ok(None),
+        }))
+    }
+}
+
+/// The exit code of `openseat run --wait` and `--follow`: the run's exit
+/// code, or 1 if it did not end by exiting.
+pub fn cli_exit_code(state: RunState, exit_code: Option<i32>) -> i32 {
+    match (state, exit_code) {
+        (RunState::Succeeded, _) => 0,
+        (_, Some(code)) if code != 0 => code,
+        _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_run_has_the_shape_of_the_specification() {
+        let id = RunId::new();
+        let run = Run {
+            id,
+            space: "weekly-report".parse().unwrap(),
+            version: Some(7),
+            trigger: RunTrigger::Api,
+            retry_of: None,
+            attempt: 1,
+            requested_by: Some("alice".into()),
+            state: RunState::Running,
+            exit_code: None,
+            reason: None,
+            message: None,
+            output_id: None,
+            created_at: Timestamp::from_millis(0),
+            started_at: Some(Timestamp::from_millis(0)),
+            finished_at: None,
+        };
+        let value = serde_json::to_value(&run).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "id": id.to_string(), "space": "weekly-report", "version": 7,
+                "trigger": "api", "retry_of": null, "attempt": 1,
+                "requested_by": "alice", "state": "running",
+                "exit_code": null, "reason": null, "output_id": null,
+                "created_at": "1970-01-01T00:00:00.000Z",
+                "started_at": "1970-01-01T00:00:00.000Z", "finished_at": null
+            })
+        );
+        assert_eq!(serde_json::from_value::<Run>(value).unwrap(), run);
+        for state in RunState::ALL {
+            assert_eq!(serde_json::to_value(state).unwrap(), state.as_str());
+        }
+    }
+
+    #[test]
+    fn a_failed_run_names_its_reason() {
+        let event = RunResultEvent {
+            state: RunState::Failed,
+            reason: Some(ErrorCode::RunOutputRefused),
+            exit_code: Some(0),
+            message: None,
+        };
+        let frame = RunLogEvent::Result(event.clone()).to_frame();
+        assert_eq!(frame.event, "result");
+        assert_eq!(
+            RunLogEvent::from_frame(&frame).unwrap(),
+            Some(RunLogEvent::Result(event))
+        );
+        assert!(frame.data.contains("run.output_refused"));
+    }
+
+    #[test]
+    fn the_cli_exits_with_the_runs_code_or_one() {
+        assert_eq!(cli_exit_code(RunState::Succeeded, Some(0)), 0);
+        assert_eq!(cli_exit_code(RunState::Failed, Some(3)), 3);
+        // Exited 0 and the output was refused: not a success.
+        assert_eq!(cli_exit_code(RunState::Failed, Some(0)), 1);
+        assert_eq!(cli_exit_code(RunState::TimedOut, None), 1);
+        assert_eq!(cli_exit_code(RunState::Cancelled, None), 1);
+        assert_eq!(cli_exit_code(RunState::Lost, None), 1);
+    }
+}

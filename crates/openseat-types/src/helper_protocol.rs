@@ -16,10 +16,11 @@
 //! (ownership, links, modes), which is not done here.
 
 use crate::config::Protection;
-use crate::id::{BuildId, InstanceId, SpaceId};
-use crate::paths::{Layout, build_unit, instance_unit};
+use crate::id::{BuildId, InstanceId, RunId, SpaceId};
+use crate::paths::{Layout, build_unit, instance_unit, run_unit};
 use crate::settings::Network;
-use crate::spec::Limits;
+use crate::spec::{Limits, RunFinished, RunStatus};
+use crate::units::{ByteSize, Duration};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -118,6 +119,51 @@ pub enum Operation {
         build_id: BuildId,
         environment_key: String,
     },
+    /// Start the unit of a run. The helper makes the run's result
+    /// directory, hands the run's working copy and output directory (the
+    /// Hub made them, at the places the layout fixes) to the space's user,
+    /// and starts the unit with the time limit as a property of the unit.
+    StartRun {
+        run_id: RunId,
+        instance_id: InstanceId,
+        space_id: SpaceId,
+        bundle_path: PathBuf,
+        #[serde(default)]
+        env_path: Option<PathBuf>,
+        #[serde(default)]
+        interpreter_path: Option<PathBuf>,
+        /// Directories of configured tools.
+        tool_paths: Vec<PathBuf>,
+        command: Vec<String>,
+        workdir: PathBuf,
+        limits: Limits,
+        network: Network,
+        loopback: bool,
+        /// The time limit, in milliseconds.
+        timeout_ms: u64,
+        /// Whether the run has a writable copy of the bundle.
+        copy: bool,
+        /// Whether the run has an output directory.
+        output: bool,
+        env_file: PathBuf,
+    },
+    /// What is known about a run: its result file, or its unit.
+    RunStatus { instance_id: InstanceId },
+    /// End a run's time on the host: wait until its unit is gone, read
+    /// the result, check and hand over the output if it is to be kept,
+    /// and remove the working copy and the runtime directory.
+    FinishRun {
+        run_id: RunId,
+        instance_id: InstanceId,
+        keep_output: bool,
+    },
+    /// Remove what is left of a run on the host: its result, and its
+    /// working copy and output directory if they are still there. The Hub
+    /// asks for it once the run's end is in its database.
+    RemoveRun {
+        run_id: RunId,
+        instance_id: InstanceId,
+    },
     /// Establish which protections this host really provides: the helper
     /// starts short-lived probe units, in the sandbox of an instance and
     /// of a build, that attempt the forbidden actions. Takes no value: it
@@ -207,6 +253,14 @@ pub enum Reply {
     /// The answer to `probe`: every forbidden action that was attempted.
     Probes {
         checks: Vec<ProbeCheck>,
+    },
+    /// The answer to `run_status`.
+    Run {
+        status: RunStatus,
+    },
+    /// The answer to `finish_run`.
+    RunFinished {
+        finished: RunFinished,
     },
 }
 
@@ -328,11 +382,20 @@ pub struct ValidationContext {
     pub interpreters: Vec<PathBuf>,
     /// The operator's upper limits for an instance.
     pub max_limits: Limits,
+    /// The directories of the configured tools (`[[tools.installed]]`).
+    pub tools: Vec<PathBuf>,
+    /// `limits.run_timeout`: the longest a run may be given.
+    pub max_run_timeout: Duration,
+    /// `limits.output_size` and `limits.output_files`.
+    pub output_size: ByteSize,
+    pub output_files: u64,
 }
 
 /// The longest argument list and argument accepted.
 const MAX_ARGS: usize = 256;
 const MAX_ARG_BYTES: usize = 8 * 1024;
+/// The most tool paths one run may name.
+const MAX_TOOLS: usize = 32;
 
 fn is_environment_key(text: &str) -> bool {
     text.len() == 64
@@ -356,8 +419,20 @@ fn is_within(path: &Path, dir: &Path) -> bool {
     is_plain(path) && path.starts_with(dir)
 }
 
-/// Whether a unit name is one of the Hub's: an instance's or a build's.
+/// Whether a unit name is that of a run.
+pub fn is_run_unit(unit: &str) -> bool {
+    unit.strip_prefix("openseat-r-")
+        .and_then(|rest| rest.strip_suffix(".service"))
+        .and_then(|id| id.parse::<InstanceId>().ok())
+        .is_some_and(|id| run_unit(&id) == unit)
+}
+
+/// Whether a unit name is one of the Hub's: an instance's, a build's or a
+/// run's.
 pub fn is_hub_unit(unit: &str) -> bool {
+    if is_run_unit(unit) {
+        return true;
+    }
     let instance = unit
         .strip_prefix("openseat-i-")
         .and_then(|rest| rest.strip_suffix(".service"))
@@ -369,6 +444,34 @@ pub fn is_hub_unit(unit: &str) -> bool {
         .and_then(|id| id.parse::<BuildId>().ok())
         .is_some_and(|id| build_unit(id) == unit);
     instance || build
+}
+
+fn check_command(command: &[String]) -> Result<(), String> {
+    if command.is_empty() || command.len() > MAX_ARGS {
+        return Err(format!(
+            "the command has {} parts; 1 to {MAX_ARGS} are allowed",
+            command.len()
+        ));
+    }
+    if command
+        .iter()
+        .any(|a| a.len() > MAX_ARG_BYTES || a.contains('\0'))
+    {
+        return Err("a part of the command is too long or holds a NUL".to_owned());
+    }
+    Ok(())
+}
+
+fn check_limits(limits: &Limits, max: &Limits) -> Result<(), String> {
+    let cpu_ok = limits.cpu.is_finite() && limits.cpu > 0.0 && limits.cpu <= max.cpu;
+    let memory_ok =
+        limits.memory.as_bytes() > 0 && limits.memory.as_bytes() <= max.memory.as_bytes();
+    let pids_ok = limits.pids > 0 && limits.pids <= max.pids;
+    if cpu_ok && memory_ok && pids_ok {
+        Ok(())
+    } else {
+        Err("the limits are not within the operator's `[limits]`".to_owned())
+    }
 }
 
 impl Operation {
@@ -386,6 +489,10 @@ impl Operation {
             Operation::RemoveBuild { .. } => "remove_build",
             Operation::FinishBuild { .. } => "finish_build",
             Operation::Probe {} => "probe",
+            Operation::StartRun { .. } => "start_run",
+            Operation::RunStatus { .. } => "run_status",
+            Operation::FinishRun { .. } => "finish_run",
+            Operation::RemoveRun { .. } => "remove_run",
         }
     }
 
@@ -441,27 +548,8 @@ impl Operation {
                             .to_owned(),
                     );
                 }
-                if command.is_empty() || command.len() > MAX_ARGS {
-                    return Err(format!(
-                        "the command has {} parts; 1 to {MAX_ARGS} are allowed",
-                        command.len()
-                    ));
-                }
-                if command
-                    .iter()
-                    .any(|a| a.len() > MAX_ARG_BYTES || a.contains('\0'))
-                {
-                    return Err("a part of the command is too long or holds a NUL".to_owned());
-                }
-                let max = &ctx.max_limits;
-                let cpu_ok = limits.cpu.is_finite() && limits.cpu > 0.0 && limits.cpu <= max.cpu;
-                let memory_ok = limits.memory.as_bytes() > 0
-                    && limits.memory.as_bytes() <= max.memory.as_bytes();
-                let pids_ok = limits.pids > 0 && limits.pids <= max.pids;
-                if !(cpu_ok && memory_ok && pids_ok) {
-                    return Err("the limits are not within the operator's `[limits]`".to_owned());
-                }
-                Ok(())
+                check_command(command)?;
+                check_limits(limits, &ctx.max_limits)
             }
             Operation::StartBuild {
                 build_id,
@@ -506,7 +594,77 @@ impl Operation {
             | Operation::FinishBuild {
                 environment_key, ..
             } => key(environment_key),
+            Operation::StartRun {
+                run_id,
+                instance_id,
+                space_id,
+                bundle_path,
+                env_path,
+                interpreter_path,
+                tool_paths,
+                command,
+                workdir,
+                limits,
+                network: _,
+                loopback: _,
+                timeout_ms,
+                copy,
+                output: _,
+                env_file,
+            } => {
+                let bundles = layout.data_dir().join("bundles").join(space_id.to_string());
+                if !is_within(bundle_path, &bundles) || bundle_path == &bundles {
+                    return Err("the bundle path is not a bundle of this space".to_owned());
+                }
+                if let Some(env_path) = env_path {
+                    let env_key = env_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if !is_environment_key(env_key) || *env_path != layout.environment(env_key) {
+                        return Err(
+                            "the environment path is not an environment directory".to_owned()
+                        );
+                    }
+                }
+                if let Some(path) = interpreter_path {
+                    interpreter(path)?;
+                }
+                if interpreter_path.is_some() != env_path.is_some() {
+                    return Err("an interpreter and an environment path go together".to_owned());
+                }
+                if tool_paths.len() > MAX_TOOLS {
+                    return Err(format!("more than {MAX_TOOLS} tool paths"));
+                }
+                for tool in tool_paths {
+                    if !is_plain(tool) || !ctx.tools.iter().any(|t| t == tool) {
+                        return Err(format!("`{}` is not a configured tool", tool.display()));
+                    }
+                }
+                let work = layout.run_work(*run_id);
+                let inside = if *copy { &work } else { bundle_path };
+                if !is_within(workdir, inside) {
+                    return Err(if *copy {
+                        "the working directory is not inside the run's working copy".to_owned()
+                    } else {
+                        "the working directory is not inside the bundle".to_owned()
+                    });
+                }
+                if *env_file != layout.run_run_dir(instance_id).join(ENV_FILE_NAME) {
+                    return Err(
+                        "the environment file is not in the run's runtime directory".to_owned()
+                    );
+                }
+                if *timeout_ms == 0 || *timeout_ms > ctx.max_run_timeout.as_millis() {
+                    return Err(
+                        "the time limit is not within the operator's `limits.run_timeout`"
+                            .to_owned(),
+                    );
+                }
+                check_command(command)?;
+                check_limits(limits, &ctx.max_limits)
+            }
             // Ids are checked by their types when the message is read.
+            Operation::RunStatus { .. }
+            | Operation::FinishRun { .. }
+            | Operation::RemoveRun { .. } => Ok(()),
             Operation::List
             | Operation::Probe {}
             | Operation::PrepareSpace { .. }
@@ -529,6 +687,10 @@ mod tests {
                 memory: ByteSize::from_gib(8),
                 pids: 512,
             },
+            tools: vec!["/opt/quarto/1.11.9/bin".into()],
+            max_run_timeout: Duration::from_mins(360),
+            output_size: ByteSize::from_gib(1),
+            output_files: 50_000,
         }
     }
 
@@ -906,5 +1068,172 @@ mod tests {
             environment_key: "Z".repeat(64),
         };
         assert!(finish.validate(&ctx()).is_err());
+    }
+
+    type RunChange = Box<dyn Fn(&mut Operation)>;
+
+    fn start_run(copy: bool) -> Operation {
+        let run_id = RunId::new();
+        let space = SpaceId::new();
+        let bundle = PathBuf::from(format!("/var/lib/openseat/bundles/{space}/b1"));
+        Operation::StartRun {
+            run_id,
+            instance_id: "abcdefghijkl".parse().unwrap(),
+            space_id: space,
+            workdir: if copy {
+                format!("/var/lib/openseat/runs/{run_id}/work").into()
+            } else {
+                bundle.clone()
+            },
+            bundle_path: bundle,
+            env_path: Some(format!("/var/lib/openseat/envs/{}", "a".repeat(64)).into()),
+            interpreter_path: Some("/opt/python/3.13.1/bin/python3".into()),
+            tool_paths: vec!["/opt/quarto/1.11.9/bin".into()],
+            command: vec!["quarto".into(), "render".into()],
+            limits: Limits {
+                cpu: 1.0,
+                memory: ByteSize::from_gib(1),
+                pids: 64,
+            },
+            network: Network::Deny,
+            loopback: true,
+            timeout_ms: 3_600_000,
+            copy,
+            output: true,
+            env_file: "/run/openseat/r/abcdefghijkl/env".into(),
+        }
+    }
+
+    #[test]
+    fn a_well_formed_run_is_valid() {
+        for copy in [false, true] {
+            let op = start_run(copy);
+            op.validate(&ctx()).unwrap();
+            assert_eq!(serde_json::to_value(&op).unwrap()["op"], "start_run");
+        }
+        // A run without an environment names neither path.
+        let mut op = start_run(false);
+        if let Operation::StartRun {
+            env_path,
+            interpreter_path,
+            ..
+        } = &mut op
+        {
+            *env_path = None;
+            *interpreter_path = None;
+        }
+        op.validate(&ctx()).unwrap();
+        let finish = Operation::FinishRun {
+            run_id: RunId::new(),
+            instance_id: "abcdefghijkl".parse().unwrap(),
+            keep_output: true,
+        };
+        finish.validate(&ctx()).unwrap();
+        assert_eq!(serde_json::to_value(&finish).unwrap()["op"], "finish_run");
+    }
+
+    #[test]
+    fn a_run_with_a_value_outside_its_place_is_invalid() {
+        macro_rules! set {
+            ($field:ident, $value:expr) => {
+                Box::new(|op: &mut Operation| {
+                    if let Operation::StartRun { $field, .. } = op {
+                        *$field = $value;
+                    }
+                }) as RunChange
+            };
+        }
+        let cases: Vec<(&str, bool, RunChange)> = vec![
+            ("tool", false, set!(tool_paths, vec!["/usr/bin".into()])),
+            ("tool", false, set!(tool_paths, vec!["/".into()])),
+            (
+                "tool",
+                false,
+                set!(tool_paths, vec!["/opt/quarto/1.11.9/bin/../../..".into()]),
+            ),
+            (
+                "tool",
+                false,
+                set!(tool_paths, vec!["/opt/quarto/1.11.9/bin".into(); 100]),
+            ),
+            ("time limit", false, set!(timeout_ms, 0)),
+            ("time limit", false, set!(timeout_ms, 6 * 3_600_000 + 1)),
+            ("time limit", false, set!(timeout_ms, u64::MAX)),
+            ("bundle", false, set!(bundle_path, "/etc".into())),
+            ("working directory", false, set!(workdir, "/".into())),
+            // With a copy, the bundle is no longer the place to work in.
+            (
+                "working copy",
+                true,
+                set!(workdir, "/var/lib/openseat/bundles".into()),
+            ),
+            (
+                "working copy",
+                true,
+                set!(
+                    workdir,
+                    format!("/var/lib/openseat/runs/{}/work", RunId::new()).into()
+                ),
+            ),
+            (
+                "environment path",
+                false,
+                set!(env_path, Some("/tmp/e".into())),
+            ),
+            ("go together", false, set!(env_path, None)),
+            (
+                "interpreter",
+                false,
+                set!(interpreter_path, Some("/bin/sh".into())),
+            ),
+            (
+                "environment file",
+                false,
+                set!(env_file, "/run/openseat/i/abcdefghijkl/env".into()),
+            ),
+            (
+                "environment file",
+                false,
+                set!(env_file, "/etc/shadow".into()),
+            ),
+            ("command", false, set!(command, Vec::new())),
+            (
+                "limits",
+                false,
+                set!(
+                    limits,
+                    Limits {
+                        cpu: 64.0,
+                        memory: ByteSize::from_gib(1),
+                        pids: 64
+                    }
+                ),
+            ),
+        ];
+        for (n, (word, copy, change)) in cases.iter().enumerate() {
+            let mut op = start_run(*copy);
+            change(&mut op);
+            let err = op.validate(&ctx()).unwrap_err();
+            assert!(err.contains(word), "case {n}: {err}");
+        }
+        // Nothing but the listed values can be sent.
+        let mut value = serde_json::to_value(start_run(false)).unwrap();
+        value["User"] = "root".into();
+        assert!(serde_json::from_value::<Operation>(value).is_err());
+        assert!(
+            serde_json::from_str::<Operation>(
+                r#"{"op":"finish_run","run_id":"../x","instance_id":"abcdefghijkl","keep_output":true}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_run_unit_is_one_of_the_hubs() {
+        assert!(is_hub_unit("openseat-r-abcdefghijkl.service"));
+        assert!(is_run_unit("openseat-r-abcdefghijkl.service"));
+        assert!(!is_run_unit("openseat-i-abcdefghijkl.service"));
+        assert!(!is_hub_unit("openseat-r-ABC.service"));
+        assert!(!is_hub_unit("openseat-r-../etc/x.service"));
     }
 }

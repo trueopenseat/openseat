@@ -13,8 +13,8 @@ remove | deconfigure)
     if [ -d /run/systemd/system ]; then
         systemctl disable --now openseat-hub.service openseat-helper.socket || true
         systemctl stop openseat-helper.service || true
-        # Nothing is left to supervise them: instances, builds and probes.
-        systemctl stop 'openseat-i-*.service' 'openseat-b-*.service' 'openseat-p-*.service' || true
+        # Nothing is left to supervise them: instances, builds, probes and runs.
+        systemctl stop 'openseat-i-*.service' 'openseat-b-*.service' 'openseat-p-*.service' 'openseat-r-*.service' || true
         # Then the units that hold the network namespaces of instances, one
         # `pasta` process each. Stopping an instance does not stop its
         # network unit; that is the helper's work, and the helper is gone.
@@ -34,7 +34,7 @@ remove | deconfigure)
     # gone now. Only what is inside goes: the three directories are made
     # by tmpfiles. `find` does not follow links, so a link that an
     # instance left is removed, not what it points to.
-    for dir in /run/openseat/i /run/openseat/b /run/openseat/p; do
+    for dir in /run/openseat/i /run/openseat/b /run/openseat/p /run/openseat/r; do
         if [ -d "$dir" ] && [ ! -L "$dir" ]; then
             find "$dir" -xdev -mindepth 1 -delete || true
         fi

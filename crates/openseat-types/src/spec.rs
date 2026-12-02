@@ -1,10 +1,10 @@
 //! The spec an instance is started from, and the hash that decides when
 //! running instances are replaced.
 
-use crate::id::{InstanceId, SpaceId, VersionId};
+use crate::id::{InstanceId, RunId, SpaceId, VersionId};
 use crate::plan::Plan;
 use crate::settings::{Identity, Network};
-use crate::units::ByteSize;
+use crate::units::{ByteSize, Duration};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -48,6 +48,100 @@ pub struct InstanceSpec {
     pub limits: Limits,
     pub network: Network,
     pub metadata: InstanceMetadata,
+}
+
+/// Everything a backend needs to start one run of a job. Placeholders are
+/// already replaced. A run has an instance id of its own: its unit, its
+/// runtime directory and its log are named by it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunSpec {
+    pub run_id: RunId,
+    pub instance_id: InstanceId,
+    pub space_id: SpaceId,
+    pub version_id: VersionId,
+    pub command: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    /// The bundle, or a directory of the working copy.
+    pub workdir: PathBuf,
+    pub bundle_path: PathBuf,
+    /// Absent for a type without an environment.
+    pub env_path: Option<PathBuf>,
+    pub interpreter_path: Option<PathBuf>,
+    pub space_data_path: PathBuf,
+    /// The writable copy of the bundle, filled by the Hub, if the type
+    /// asks for one.
+    pub work_path: Option<PathBuf>,
+    /// The output directory, if the plan declares output.
+    pub output_path: Option<PathBuf>,
+    /// The directories of the tools the plan names. Each is made visible,
+    /// read-only, to the run.
+    pub tool_paths: Vec<PathBuf>,
+    pub limits: Limits,
+    pub network: Network,
+    /// A loopback interface of the run's own, for a type that declares
+    /// `loopback`. Nothing outside the run can reach it.
+    pub loopback: bool,
+    /// Given to the unit itself, so it holds while the Hub is not running.
+    pub timeout: Duration,
+}
+
+/// How a run's process ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunEnd {
+    /// It exited with code 0.
+    Success,
+    /// It exited with another code, or was ended by a signal.
+    Failed,
+    TimedOut,
+    OomKilled,
+}
+
+/// What a backend knows about a run. The four answers of S2A-15.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RunStatus {
+    /// No result yet, and the run's unit is there.
+    Running,
+    /// The result was recorded when the unit ended.
+    Ended {
+        end: RunEnd,
+        #[serde(default)]
+        exit_code: Option<i32>,
+    },
+    /// The unit failed before the run's program was started.
+    SetupFailed { message: String },
+    /// Neither a result nor a unit: the run was lost, for example to a
+    /// restart of the host.
+    Lost,
+}
+
+/// What became of a run's output directory when the run was finished.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "output", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OutputTree {
+    /// There was none, or it was not to be kept. It is removed.
+    None,
+    /// It passed the hand-over check and is now owned by the Hub's user
+    /// and read-only.
+    Accepted {
+        path: PathBuf,
+        size: u64,
+        files: u64,
+    },
+    /// It held something an output may not hold. It is removed.
+    Refused { reason: String },
+    /// It was larger than `limits.output_size` or `limits.output_files`.
+    /// It is removed.
+    TooLarge { reason: String },
+}
+
+/// The answer to `finish_run`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunFinished {
+    pub status: RunStatus,
+    pub output: OutputTree,
 }
 
 /// What the spec hash covers: everything whose change means running

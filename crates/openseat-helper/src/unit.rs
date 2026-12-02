@@ -50,7 +50,7 @@
 use crate::files::Owner;
 use openseat_types::helper_protocol::Procedure;
 use openseat_types::id::{BuildId, InstanceId};
-use openseat_types::paths::{build_unit, instance_unit};
+use openseat_types::paths::{build_unit, instance_unit, run_unit};
 use openseat_types::settings::Network;
 use openseat_types::spec::Limits;
 use std::net::IpAddr;
@@ -1058,6 +1058,147 @@ pub fn instance(host: &Host, p: &InstanceParams<'_>) -> Unit {
         Some(p.limits.pids),
     ));
     properties.extend(instance_network(host, p.network, &name));
+    Unit { name, properties }
+}
+
+/// The values of a run's unit. All of them were checked by the caller.
+#[derive(Clone, Debug)]
+pub struct RunParams<'a> {
+    pub instance_id: &'a InstanceId,
+    pub user: Owner,
+    pub bundle: Checked<'a>,
+    pub environment: Option<Checked<'a>>,
+    pub interpreter: Option<&'a Path>,
+    pub data: Checked<'a>,
+    /// The writable copy of the bundle, if the run has one.
+    pub work: Option<Checked<'a>>,
+    /// The output directory, if the run has one.
+    pub output: Option<Checked<'a>>,
+    /// The directories of configured tools.
+    pub tools: &'a [PathBuf],
+    /// Where the unit leaves its result. Owned by root.
+    pub result_dir: &'a Path,
+    pub workdir: &'a Path,
+    pub command: &'a [String],
+    pub limits: &'a Limits,
+    pub network: Network,
+    pub loopback: bool,
+    pub timeout: std::time::Duration,
+}
+
+/// The unit of a run: the sandbox of an instance, with what experiment
+/// E13 of stage 2a found a run needs.
+///
+/// *   `RemainAfterExit=no`: a unit that has ended is gone, and a result
+///     file says how it ended. `ExecStopPost`, as root, writes that file
+///     into a directory the run's own user cannot write to. systemd runs
+///     it however the unit ended: exit, signal, time limit, out of memory.
+/// *   `RuntimeMaxUSec`: the time limit holds while neither the Hub nor
+///     the helper is running.
+pub fn run(host: &Host, p: &RunParams<'_>) -> Unit {
+    let mut roots: Vec<PathBuf> = p
+        .interpreter
+        .and_then(interpreter_root)
+        .into_iter()
+        .collect();
+    for tool in p.tools {
+        if let Some(root) = openseat_types::config::tool_root(tool) {
+            // As for an interpreter: never the root directory or one of
+            // its direct children.
+            if root.components().count() > 2 && !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+    }
+    let mut extra: Vec<&Path> = vec![&host.launcher];
+    extra.extend(roots.iter().map(PathBuf::as_path));
+    extra.push(p.bundle.path);
+    if let Some(environment) = &p.environment {
+        extra.push(environment.path);
+    }
+    let mut writable = vec![Bind::same(p.data.path), Bind::same(p.result_dir)];
+    let mut checked = vec![p.bundle];
+    checked.extend(p.environment);
+    checked.push(p.data);
+    for dir in [p.work, p.output].into_iter().flatten() {
+        writable.push(Bind::same(dir.path));
+        checked.push(dir);
+    }
+
+    let name = run_unit(p.instance_id);
+    let resolv_conf = (p.network == Network::Allow).then(|| host.resolv_conf());
+    let mut launch = vec!["launch".to_owned(), "--".to_owned()];
+    launch.extend(p.command.iter().cloned());
+    let argv = checked_program(host, &checked, launch);
+    let launcher = path_text(&host.launcher);
+
+    let mut properties = vec![
+        prop(
+            "Description",
+            s(format!("True Open Seat run {}", p.instance_id)),
+        ),
+        prop("Type", s("exec")),
+        prop(
+            "ExecStartEx",
+            Value::Exec(vec![Exec {
+                path: launcher.clone(),
+                argv,
+                flags: vec!["no-env-expand".to_owned()],
+            }]),
+        ),
+        prop(
+            "ExecStopPostEx",
+            Value::Exec(vec![Exec {
+                path: launcher.clone(),
+                argv: vec![
+                    launcher,
+                    crate::run::ENDED_COMMAND.to_owned(),
+                    path_text(p.result_dir),
+                ],
+                // As root, outside the limits of the run's user; the
+                // result directory is root's.
+                flags: vec!["privileged".to_owned(), "no-env-expand".to_owned()],
+            }]),
+        ),
+        prop(
+            "RuntimeMaxUSec",
+            Value::U64(u64::try_from(p.timeout.as_micros()).unwrap_or(u64::MAX)),
+        ),
+        prop("WorkingDirectory", s(path_text(p.workdir))),
+        prop(
+            "StandardInputFileDescriptor",
+            Value::Fd(Handle::Environment),
+        ),
+    ];
+    properties.extend(
+        sandbox(
+            p.user,
+            read_only_binds(&extra, resolv_conf.as_deref()),
+            writable,
+            tmp_size(p.limits.memory.as_bytes()),
+        )
+        .into_iter()
+        .filter(|property| property.name != "RemainAfterExit"),
+    );
+    properties.push(prop("RemainAfterExit", Value::Bool(false)));
+    properties.extend(limits(
+        p.limits.cpu,
+        p.limits.memory.as_bytes(),
+        Some(p.limits.pids),
+    ));
+    if p.network == Network::Deny && p.loopback {
+        // A loopback interface of the run's own, in an otherwise empty
+        // network namespace (E14): Quarto talks to its Python kernel over
+        // TCP on 127.0.0.1. Nothing outside the unit can reach it.
+        properties.extend([
+            prop("PrivateNetwork", Value::Bool(true)),
+            families(&["AF_UNIX", "AF_INET", "AF_INET6", "AF_NETLINK"]),
+            prop("IPAddressDeny", Value::Nets(vec![ANY_V4, ANY_V6])),
+            prop("IPAddressAllow", Value::Nets(vec![LOOPBACK_V4])),
+        ]);
+    } else {
+        properties.extend(instance_network(host, p.network, &name));
+    }
     Unit { name, properties }
 }
 

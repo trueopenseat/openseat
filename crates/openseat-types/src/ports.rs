@@ -278,6 +278,35 @@ pub trait AccessDecider: Send + Sync {
     ) -> PortFuture<'a, Result<ContentSessionGrant>>;
 }
 
+/// A space's current output, as the proxy needs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputDir {
+    /// The top directory of the output tree.
+    pub path: std::path::PathBuf,
+    /// The file served for a directory path, relative to a directory.
+    pub index_file: String,
+    /// Changes whenever the space's current output changes. Part of
+    /// every `ETag`, so that a new output is never taken for the old one.
+    pub generation: String,
+}
+
+/// What a space serves instead of an application.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StaticContent {
+    /// The space is a service: there is nothing static about it.
+    NotAJob,
+    /// A job-kind space with no published output.
+    NoOutput,
+    Output(OutputDir),
+}
+
+/// Finds the current output of a job-kind space. Implemented by
+/// `openseat-deploy`, used by `openseat-proxy`. It is asked on every
+/// request to such a space and must answer from memory.
+pub trait OutputLocator: Send + Sync {
+    fn current(&self, space: SpaceId) -> StaticContent;
+}
+
 #[cfg(test)]
 mod access_tests {
     use super::*;

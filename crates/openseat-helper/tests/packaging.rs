@@ -58,10 +58,10 @@ fn the_helpers_socket_is_where_the_hub_looks_and_only_the_hubs_user_can_open_it(
 
 #[test]
 fn removing_the_package_stops_every_kind_of_unit_the_helper_starts() {
-    // Instances, builds, probes, and the network units of instances,
+    // Instances, builds, probes, runs, and the network units of instances,
     // which nothing else stops once the helper is gone.
     let prerm = packaged("deb/prerm");
-    for kind in ["i", "b", "p", "n"] {
+    for kind in ["i", "b", "p", "r", "n"] {
         assert!(
             prerm.contains(&format!("'openseat-{kind}-*.service'")),
             "prerm does not stop openseat-{kind}-* units"

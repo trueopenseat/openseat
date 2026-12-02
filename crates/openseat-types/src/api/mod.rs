@@ -16,6 +16,7 @@ pub mod groups;
 pub mod instances;
 pub mod logs;
 pub mod meta;
+pub mod runs;
 pub mod secrets;
 pub mod spaces;
 pub mod tokens;
@@ -743,6 +744,12 @@ pub const ROUTES: &[Route] = &[
     deployments::LOG,
     versions::LIST,
     versions::ACTIVATE,
+    runs::CREATE,
+    runs::LIST,
+    runs::GET,
+    runs::CANCEL,
+    runs::LOG,
+    runs::OUTPUTS,
     changes::GET,
     instances::LIST,
     instances::RESTART,
@@ -814,7 +821,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 43);
+        assert_eq!(ROUTES.len(), 49);
     }
 
     #[test]

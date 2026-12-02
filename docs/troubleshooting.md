@@ -288,6 +288,15 @@ HTTP none. Fault: hub.
 The content type's definition failed or returned something that is not a
 valid plan. The publisher cannot correct this. Report it with the message.
 
+### `plan.tool_unavailable`
+
+HTTP none. Fault: operator.
+
+The content type needs a tool, such as `quarto` or `pandoc`, that the server
+does not list. The operator installs the tool and names it in a
+`[[tools.installed]]` table of `hub.toml`, then restarts the Hub.
+`openseat-hub check` lists the tools it found. See [Jobs](jobs.md).
+
 ## The restore phase
 
 The log that `openseat deploy` prints during `restore` is the output of the
@@ -397,6 +406,81 @@ The Hub found that an instance it believed to be running is gone, for
 example after a restart of the Hub or of the host. The Hub starts a new
 instance when a request needs one. Sessions on the lost instance ended. If
 it happens without a restart, the operator looks at the Hub's log.
+
+## Runs
+
+A run is one execution of a script or one render of a document.
+`openseat runs <space>` lists them and `openseat runs log <id>` shows what a
+run printed. See [Jobs](jobs.md).
+
+### `run.already_active`
+
+HTTP 409. Fault: caller.
+
+A run of the space is queued or running and the space's `[job]` setting
+`concurrency` is `skip`. Wait for the run to end, cancel it with
+`openseat runs cancel <id>`, or set `concurrency = "queue"`.
+
+### `run.queue_full`
+
+HTTP 429. Fault: caller.
+
+As many runs of the space wait as `limits.run_queue` allows. Try again when
+some have run.
+
+### `run.failed`
+
+HTTP none. Fault: bundle.
+
+The program exited with a code other than 0 or was ended by a signal. The
+run's log shows what it printed. A run with `retries` set is tried again.
+
+### `run.oom_killed`
+
+HTTP none. Fault: bundle.
+
+The run used more memory than its limit and the kernel ended it. Raise
+`resources.memory` or make the program use less. It is not tried again.
+
+### `run.output_refused`
+
+HTTP none. Fault: bundle.
+
+The program exited with code 0 and its output was not accepted. An output
+may hold only regular files and directories. A symbolic link, a device, a
+socket, a named pipe, a file with a set-user-id or set-group-id bit, a file
+with more than one hard link, or a tree more than 128 directories deep is
+refused. So is an output without an index file: a document space needs an
+`index.html`, or exactly one HTML file at the top. The message names the
+entry. The output is removed and the space keeps what it served before.
+
+### `run.output_too_large`
+
+HTTP none. Fault: bundle.
+
+The output holds more bytes than `limits.output_size` or more files than
+`limits.output_files`. Write less, or ask the operator to raise the limit.
+
+### `run.timed_out`
+
+HTTP none. Fault: caller.
+
+The run took longer than `run_timeout` of the space's `[job]` settings and
+was ended. Raise the setting, up to the operator's `limits.run_timeout`.
+
+### `run.cancelled`
+
+HTTP none. Fault: caller.
+
+Someone cancelled the run, or the deployment it belonged to.
+
+### `run.lost`
+
+HTTP none. Fault: hub.
+
+The Hub found neither a result nor a unit for the run. This happens when the
+host restarts while a run is going. A run with `retries` set is tried again;
+otherwise start it again with `openseat run <space>`.
 
 ## Serving
 

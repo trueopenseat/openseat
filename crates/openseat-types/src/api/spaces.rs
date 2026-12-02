@@ -1,9 +1,10 @@
 //! Spaces: create, list, read, change settings, delete.
 
 use super::changes::Change;
+use super::runs::RunState;
 use super::{Method, QueryBuilder, Route, Timestamp, path};
 use crate::error::{Error, ErrorCode};
-use crate::id::{SpaceId, SpaceName};
+use crate::id::{RunId, SpaceId, SpaceName};
 use crate::project::Visibility;
 use crate::settings::{SpaceSettings, check_env_name};
 use serde::{Deserialize, Serialize};
@@ -34,11 +35,13 @@ pub fn space_path(name: &SpaceName) -> String {
     path(&GET, &[name.as_str()])
 }
 
-/// What a space serves. Stage 1 has services only.
+/// What a space serves: an application that is started on demand, or the
+/// output of a job that runs to completion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpaceKind {
     Service,
+    Job,
 }
 
 /// What a space is doing.
@@ -58,6 +61,28 @@ pub enum SpaceState {
     CrashLoop,
     /// Its environment was built for another platform; deploy it again.
     PlatformChanged,
+    /// A job-kind space that is deployed and has published nothing.
+    NoOutput,
+    /// A job-kind space with output to serve.
+    Ready,
+    /// A job-kind space with a run queued or running.
+    Running,
+}
+
+/// The output a job-kind space serves.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurrentOutput {
+    pub run_id: RunId,
+    /// The number of the version that produced it.
+    pub version: u32,
+}
+
+/// The most recent run of a job-kind space.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastRun {
+    pub id: RunId,
+    pub state: RunState,
+    pub reason: Option<ErrorCode>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -79,6 +104,12 @@ pub struct Space {
     pub next_probe_at: Option<Timestamp>,
     /// The number of the active version.
     pub active_version: Option<u32>,
+    /// For a job-kind space: the output it serves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_output: Option<CurrentOutput>,
+    /// For a job-kind space: its most recent run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<LastRun>,
     /// What was set for the space; defaults are not filled in.
     pub settings: SpaceSettings,
     pub revision: i64,
@@ -269,6 +300,8 @@ mod tests {
             state: SpaceState::Serving,
             next_probe_at: None,
             active_version: Some(4),
+            current_output: None,
+            last_run: None,
             settings,
             revision: 12,
             created_at: ts("2026-11-01T08:00:00Z"),

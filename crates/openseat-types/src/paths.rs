@@ -1,7 +1,7 @@
 //! Where things are on the host. One definition, used by the Hub and the
 //! helper, so that the two cannot disagree.
 
-use crate::id::{BuildId, BundleId, InstanceId, SpaceId};
+use crate::id::{BuildId, BundleId, InstanceId, OutputId, RunId, SpaceId};
 use std::path::{Path, PathBuf};
 
 /// The data-directory layout version this release writes and accepts.
@@ -123,6 +123,62 @@ impl Layout {
     pub fn build_proxy_socket(&self, build: BuildId) -> PathBuf {
         self.build_run_dir(build).join(BUILD_PROXY_SOCKET_NAME)
     }
+
+    /// The directory of one run while it is going: its writable copy of
+    /// the bundle and the output it writes. Removed when the run is
+    /// finished.
+    pub fn run_scratch(&self, run: RunId) -> PathBuf {
+        self.data_dir.join("runs").join(run.to_string())
+    }
+
+    /// A run's writable copy of its bundle, for a type that asks for one.
+    pub fn run_work(&self, run: RunId) -> PathBuf {
+        self.run_scratch(run).join(RUN_WORK_NAME)
+    }
+
+    /// Where a run writes its output: the `{output}` placeholder.
+    pub fn run_output(&self, run: RunId) -> PathBuf {
+        self.run_scratch(run).join(RUN_OUTPUT_NAME)
+    }
+
+    /// The published outputs of a space.
+    pub fn outputs(&self, space: SpaceId) -> PathBuf {
+        self.data_dir.join("outputs").join(space.to_string())
+    }
+
+    /// One published output. Read-only, owned by the Hub's user. An
+    /// output's id is the id of the run that produced it.
+    pub fn output(&self, space: SpaceId, output: OutputId) -> PathBuf {
+        self.outputs(space).join(output.to_string())
+    }
+
+    pub fn run_logs(&self) -> PathBuf {
+        self.data_dir.join("logs/runs")
+    }
+
+    /// A run's runtime directory: its environment file and the directory
+    /// its result is written to. A run has an instance id of its own.
+    pub fn run_run_dir(&self, instance: &InstanceId) -> PathBuf {
+        self.run_dir.join("r").join(instance.as_str())
+    }
+
+    /// The directory a run's unit writes its result file to when it ends.
+    /// Owned by root; the run's own processes cannot write to it.
+    pub fn run_result_dir(&self, instance: &InstanceId) -> PathBuf {
+        self.run_run_dir(instance).join(RUN_RESULT_DIR_NAME)
+    }
+}
+
+/// Names inside a run's scratch and runtime directories.
+pub const RUN_WORK_NAME: &str = "work";
+pub const RUN_OUTPUT_NAME: &str = "output";
+pub const RUN_RESULT_DIR_NAME: &str = "result";
+/// The file a run's unit leaves when it ends.
+pub const RUN_RESULT_FILE_NAME: &str = "result";
+
+/// The systemd unit of a run.
+pub fn run_unit(instance: &InstanceId) -> String {
+    format!("openseat-r-{instance}.service")
 }
 
 /// The systemd unit of an instance.
@@ -174,6 +230,33 @@ mod tests {
         assert_eq!(socket, PathBuf::from(format!("/run/openseat/i/{id}/s")));
         assert!(socket.as_os_str().len() < 107);
         assert_eq!(instance_unit(&id), format!("openseat-i-{id}.service"));
+    }
+
+    #[test]
+    fn the_paths_of_a_run_are_fixed() {
+        let l = Layout::default();
+        let run = RunId::new();
+        let space = SpaceId::new();
+        let id = InstanceId::new();
+        assert_eq!(
+            l.run_work(run),
+            PathBuf::from(format!("/var/lib/openseat/runs/{run}/work"))
+        );
+        assert_eq!(
+            l.run_output(run),
+            PathBuf::from(format!("/var/lib/openseat/runs/{run}/output"))
+        );
+        let output: OutputId = run.to_string().parse().unwrap();
+        assert_eq!(
+            l.output(space, output),
+            PathBuf::from(format!("/var/lib/openseat/outputs/{space}/{run}"))
+        );
+        assert_eq!(
+            l.run_result_dir(&id),
+            PathBuf::from(format!("/run/openseat/r/{id}/result"))
+        );
+        assert_eq!(run_unit(&id), format!("openseat-r-{id}.service"));
+        assert_eq!(l.run_logs(), Path::new("/var/lib/openseat/logs/runs"));
     }
 
     #[test]

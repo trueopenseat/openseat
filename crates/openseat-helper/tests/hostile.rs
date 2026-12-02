@@ -2502,3 +2502,634 @@ fn the_first_program_of_a_unit_runs_nothing_where_a_directory_is_not_the_one_che
         .unwrap();
     assert_eq!(other_program.status.code(), Some(2), "{other_program:?}");
 }
+
+// ---------------------------------------------------------------------
+// Runs (stage 2a).
+// ---------------------------------------------------------------------
+
+use openseat_types::id::RunId;
+use openseat_types::paths::run_unit;
+use openseat_types::spec::{OutputTree, RunEnd, RunStatus};
+
+const TOOL: &str = "/opt/quarto/1.11.9/bin";
+
+struct Run {
+    id: RunId,
+    instance: InstanceId,
+    space: SpaceId,
+    bundle: PathBuf,
+    env: PathBuf,
+    data_dir: PathBuf,
+    scratch: PathBuf,
+    run_dir: PathBuf,
+}
+
+fn run_world() -> World {
+    run_world_with(|_| {})
+}
+
+fn run_world_with(change: impl FnOnce(&mut Policy)) -> World {
+    let world = World::with(|policy| {
+        policy.tools = vec![TOOL.into()];
+        change(policy);
+    });
+    for dir in [
+        world.data.join("runs"),
+        world.data.join("logs/runs"),
+        world.run.join("r"),
+    ] {
+        std::fs::create_dir_all(&dir).unwrap();
+        chown(&dir, HUB);
+    }
+    world
+}
+
+impl Run {
+    fn new(world: &World) -> Self {
+        let space = SpaceId::new();
+        let data_dir = world.prepare_space(space);
+        let id = RunId::new();
+        let instance = InstanceId::new();
+        let bundle = world
+            .data
+            .join("bundles")
+            .join(space.to_string())
+            .join(BundleId::new().to_string());
+        std::fs::create_dir_all(bundle.join("doc")).unwrap();
+        std::fs::write(bundle.join("doc/report.qmd"), b"# Report\n").unwrap();
+        let env = world.data.join("envs").join("b".repeat(64));
+        std::fs::create_dir_all(env.join("bin")).unwrap();
+        let scratch = world.data.join("runs").join(id.to_string());
+        std::fs::create_dir_all(scratch.join("work/doc")).unwrap();
+        std::fs::write(scratch.join("work/doc/report.qmd"), b"# Report\n").unwrap();
+        std::fs::create_dir(scratch.join("output")).unwrap();
+        let run_dir = world.run.join("r").join(instance.as_str());
+        std::fs::create_dir(&run_dir).unwrap();
+        chmod(&run_dir, 0o700);
+        std::fs::write(run_dir.join("env"), b"HOME=/tmp/home\0").unwrap();
+        chmod(&run_dir.join("env"), 0o600);
+        for top in [bundle.parent().unwrap(), &env, &scratch, &run_dir] {
+            for entry in walk(top) {
+                chown(&entry, HUB);
+            }
+        }
+        Self {
+            id,
+            instance,
+            space,
+            bundle,
+            env,
+            data_dir,
+            scratch,
+            run_dir,
+        }
+    }
+
+    fn start(&self) -> Operation {
+        Operation::StartRun {
+            run_id: self.id,
+            instance_id: self.instance.clone(),
+            space_id: self.space,
+            bundle_path: self.bundle.clone(),
+            env_path: Some(self.env.clone()),
+            interpreter_path: Some(INTERPRETER.into()),
+            tool_paths: vec![TOOL.into()],
+            command: vec!["quarto".into(), "render".into()],
+            workdir: self.scratch.join("work/doc"),
+            limits: Limits {
+                cpu: 1.0,
+                memory: ByteSize::from_gib(1),
+                pids: 64,
+            },
+            network: Network::Deny,
+            loopback: true,
+            timeout_ms: 90_000,
+            copy: true,
+            output: true,
+            env_file: self.run_dir.join("env"),
+        }
+    }
+
+    fn unit(&self) -> String {
+        run_unit(&self.instance)
+    }
+
+    /// What the unit's last program does when the run ends.
+    fn end(&self, world: &World, result: &str, code: &str, status: &str) {
+        let dir = self.run_dir.join("result");
+        std::fs::write(
+            dir.join("result"),
+            openseat_helper::run::result_text(result, code, status),
+        )
+        .unwrap();
+        world.systemd.stop(&self.unit()).unwrap();
+    }
+
+    fn status(&self, world: &World) -> RunStatus {
+        match world.done(Operation::RunStatus {
+            instance_id: self.instance.clone(),
+        }) {
+            Reply::Run { status } => status,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn finish(&self, world: &World, keep_output: bool) -> (RunStatus, OutputTree) {
+        match world.done(Operation::FinishRun {
+            run_id: self.id,
+            instance_id: self.instance.clone(),
+            keep_output,
+        }) {
+            Reply::RunFinished { finished } => (finished.status, finished.output),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn remove(&self) -> Operation {
+        Operation::RemoveRun {
+            run_id: self.id,
+            instance_id: self.instance.clone(),
+        }
+    }
+}
+
+fn owner_and_mode(path: &Path) -> (u32, u32) {
+    let meta = std::fs::symlink_metadata(path).unwrap();
+    (meta.uid(), meta.mode() & 0o7777)
+}
+
+#[test]
+fn a_run_is_a_unit_of_the_spaces_user_with_a_time_limit_and_a_result_only_root_can_write() {
+    let world = run_world();
+    let run = Run::new(&world);
+    let user = world.uid_of(&run.data_dir);
+    assert_eq!(world.done(run.start()), Reply::Done);
+
+    let started = world.started();
+    let unit = &started[0].unit;
+    assert_eq!(unit.name, run.unit());
+    assert_eq!(unit.get("User"), Some(&Value::Str(user.to_string())));
+    assert_eq!(unit.get("NoNewPrivileges"), Some(&Value::Bool(true)));
+    // The time limit is the unit's own, and a unit that ended is gone.
+    assert_eq!(unit.get("RuntimeMaxUSec"), Some(&Value::U64(90_000_000)));
+    assert_eq!(unit.get("RemainAfterExit"), Some(&Value::Bool(false)));
+    assert_eq!(unit.get("PrivateNetwork"), Some(&Value::Bool(true)));
+    // The result is written by a program of the helper, as root.
+    let Some(Value::Exec(post)) = unit.get("ExecStopPostEx") else {
+        panic!()
+    };
+    let result_dir = run.run_dir.join("result");
+    assert_eq!(
+        post[0].argv[1..],
+        [
+            "run-ended".to_owned(),
+            result_dir.to_str().unwrap().to_owned()
+        ]
+    );
+    assert!(post[0].flags.contains(&"privileged".to_owned()));
+    assert_eq!(owner_and_mode(&result_dir), (0, 0o700));
+    // The run's user got the working copy and the output directory, and
+    // nothing else of the Hub's.
+    assert_eq!(world.uid_of(&run.scratch.join("work")), user);
+    assert_eq!(world.uid_of(&run.scratch.join("work/doc/report.qmd")), user);
+    assert_eq!(world.uid_of(&run.scratch.join("output")), user);
+    assert_eq!(world.uid_of(&run.scratch), HUB.uid);
+    assert_eq!(world.uid_of(&run.bundle), HUB.uid);
+    let Some(Value::Binds(writable)) = unit.get("BindPaths") else {
+        panic!()
+    };
+    let writable: Vec<&str> = writable.iter().map(|b| b.source.as_str()).collect();
+    for path in [
+        &run.data_dir,
+        &result_dir,
+        &run.scratch.join("work"),
+        &run.scratch.join("output"),
+    ] {
+        assert!(writable.contains(&path.to_str().unwrap()), "{path:?}");
+    }
+    assert_eq!(writable.len(), 4);
+    let Some(Value::Binds(read_only)) = unit.get("BindReadOnlyPaths") else {
+        panic!()
+    };
+    assert!(read_only.iter().any(|b| b.source == "/opt/quarto/1.11.9"));
+    // The bundle is read-only for the run.
+    assert!(read_only.iter().any(|b| Path::new(&b.source) == run.bundle));
+    let log = world.data.join(format!("logs/runs/{}.log", run.id));
+    assert_eq!(owner_and_mode(&log), (HUB.uid, 0o600));
+    // A run is started once.
+    world.refused(run.start(), HelperErrorCode::Refused, "exists already");
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn the_status_of_a_run_has_four_answers() {
+    let world = run_world();
+    let run = Run::new(&world);
+    // Never started: neither a result nor a unit.
+    assert_eq!(run.status(&world), RunStatus::Lost);
+    world.done(run.start());
+    assert_eq!(run.status(&world), RunStatus::Running);
+    // The unit failed before it left a result.
+    world
+        .systemd
+        .set_state(&run.unit(), UnitState::Failed, None);
+    assert!(matches!(run.status(&world), RunStatus::SetupFailed { .. }));
+    // The result file wins over whatever systemd still says.
+    run.end(&world, "exit-code", "exited", "3");
+    assert_eq!(
+        run.status(&world),
+        RunStatus::Ended {
+            end: RunEnd::Failed,
+            exit_code: Some(3)
+        }
+    );
+    // Removing the run removes the result; the Hub can remove the rest.
+    assert_eq!(world.done(run.remove()), Reply::Done);
+    assert!(!run.run_dir.join("result").exists());
+    assert!(!run.scratch.join("work").exists());
+    assert!(!run.scratch.join("output").exists());
+    assert_eq!(run.status(&world), RunStatus::Lost);
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn a_run_cannot_forge_its_result() {
+    let world = run_world();
+    let run = Run::new(&world);
+    world.done(run.start());
+    let user = world.uid_of(&run.data_dir);
+    // A result directory that is not root's is not believed: here the
+    // Hub's user, or a run, replaced it.
+    let dir = run.run_dir.join("result");
+    std::fs::remove_dir(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("result"),
+        openseat_helper::run::result_text("success", "exited", "0"),
+    )
+    .unwrap();
+    chown(
+        &dir,
+        Owner {
+            uid: user,
+            gid: user,
+        },
+    );
+    world.refused(
+        Operation::RunStatus {
+            instance_id: run.instance.clone(),
+        },
+        HelperErrorCode::Refused,
+        "does not belong to root",
+    );
+    // A result file that is a link to another file is not read.
+    chown(&dir, Owner { uid: 0, gid: 0 });
+    std::fs::remove_file(dir.join("result")).unwrap();
+    symlink(&world.victim.file, dir.join("result")).unwrap();
+    world.refused(
+        Operation::RunStatus {
+            instance_id: run.instance.clone(),
+        },
+        HelperErrorCode::Refused,
+        "",
+    );
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn a_successful_run_hands_its_output_to_the_hub_read_only() {
+    let world = run_world();
+    let run = Run::new(&world);
+    world.done(run.start());
+    let user = world.uid_of(&run.data_dir);
+    let output = run.scratch.join("output");
+    std::fs::create_dir(output.join("site_libs")).unwrap();
+    std::fs::write(output.join("index.html"), b"<p>report</p>").unwrap();
+    std::fs::write(output.join("site_libs/q.js"), b"1;").unwrap();
+    for entry in walk(&output) {
+        chown(
+            &entry,
+            Owner {
+                uid: user,
+                gid: user,
+            },
+        );
+    }
+    chmod(&output.join("index.html"), 0o777);
+    run.end(&world, "success", "exited", "0");
+
+    let (status, tree) = run.finish(&world, true);
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            exit_code: Some(0)
+        }
+    );
+    assert_eq!(
+        tree,
+        OutputTree::Accepted {
+            path: output.clone(),
+            size: 15,
+            files: 2
+        }
+    );
+    assert_eq!(owner_and_mode(&output), (HUB.uid, 0o700));
+    assert_eq!(owner_and_mode(&output.join("index.html")), (HUB.uid, 0o400));
+    assert_eq!(owner_and_mode(&output.join("site_libs")), (HUB.uid, 0o500));
+    // The working copy is gone.
+    assert!(!run.scratch.join("work").exists());
+    // Asked again, after an answer the Hub did not hear: the same answer.
+    let (_, again) = run.finish(&world, true);
+    assert_eq!(again, tree);
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn an_output_that_holds_anything_but_files_and_directories_is_refused_and_removed() {
+    type Plant = Box<dyn Fn(&Path, &Victim)>;
+    let cases: Vec<(&str, Plant)> = vec![
+        (
+            "a symbolic link",
+            Box::new(|out, victim| symlink(&victim.file, out.join("shadow.html")).unwrap()),
+        ),
+        (
+            "a symbolic link",
+            Box::new(|out, victim| symlink(&victim.dir, out.join("assets")).unwrap()),
+        ),
+        (
+            "hard link",
+            Box::new(|out, victim| std::fs::hard_link(&victim.file, out.join("shadow")).unwrap()),
+        ),
+        (
+            "set-user-id",
+            Box::new(|out, _| {
+                std::fs::write(out.join("sh"), b"#!/bin/sh\n").unwrap();
+                chmod(&out.join("sh"), 0o4755);
+            }),
+        ),
+        (
+            "a named pipe",
+            Box::new(|out, _| {
+                rustix::fs::mknodat(
+                    rustix::fs::CWD,
+                    out.join("pipe"),
+                    rustix::fs::FileType::Fifo,
+                    rustix::fs::Mode::from_bits_truncate(0o644),
+                    0,
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "a socket",
+            Box::new(|out, _| {
+                std::os::unix::net::UnixListener::bind(out.join("s")).unwrap();
+            }),
+        ),
+        (
+            "belongs to user",
+            Box::new(|out, _| std::fs::write(out.join("roots.html"), b"x").unwrap()),
+        ),
+    ];
+    for (n, (word, plant)) in cases.iter().enumerate() {
+        let world = run_world();
+        let run = Run::new(&world);
+        world.done(run.start());
+        let user = world.uid_of(&run.data_dir);
+        let output = run.scratch.join("output");
+        std::fs::write(output.join("index.html"), b"<p>report</p>").unwrap();
+        chown(
+            &output.join("index.html"),
+            Owner {
+                uid: user,
+                gid: user,
+            },
+        );
+        plant(&output, &world.victim);
+        // The planted entry belongs to the run's user, as if the run
+        // had made it; the last case stays root's.
+        if *word != "belongs to user" {
+            for entry in walk(&output).into_iter().skip(1) {
+                if entry.file_name().is_some_and(|n| n != "shadow") {
+                    chown(
+                        &entry,
+                        Owner {
+                            uid: user,
+                            gid: user,
+                        },
+                    );
+                }
+            }
+        }
+        // Changing the owner clears the bit: set it as the run would.
+        if output.join("sh").exists() {
+            chmod(&output.join("sh"), 0o4755);
+        }
+        run.end(&world, "success", "exited", "0");
+        let (_, tree) = run.finish(&world, true);
+        match &tree {
+            OutputTree::Refused { reason } => {
+                assert!(reason.contains(word), "case {n}: {reason}");
+            }
+            other => panic!("case {n}: {other:?}"),
+        }
+        assert!(
+            !output.exists(),
+            "case {n}: the refused output is still there"
+        );
+        // A hard link to the victim raised its link count while it
+        // existed; nothing else about it may have changed.
+        world.victim.assert_untouched();
+    }
+}
+
+#[test]
+fn an_output_over_the_operators_limit_is_too_large_and_removed() {
+    let world = run_world_with(|policy| {
+        policy.output_limits = openseat_helper::output::OutputLimits {
+            files: 3,
+            bytes: 100,
+        };
+    });
+    for (word, files, bytes) in [("output_files", 5, 1), ("output_size", 1, 500)] {
+        let run = Run::new(&world);
+        world.done(run.start());
+        let user = world.uid_of(&run.data_dir);
+        let output = run.scratch.join("output");
+        for n in 0..files {
+            let file = output.join(format!("{n}.html"));
+            std::fs::write(&file, vec![b'x'; bytes]).unwrap();
+            chown(
+                &file,
+                Owner {
+                    uid: user,
+                    gid: user,
+                },
+            );
+        }
+        run.end(&world, "success", "exited", "0");
+        let (_, tree) = run.finish(&world, true);
+        assert!(
+            matches!(&tree, OutputTree::TooLarge { reason } if reason.contains(word)),
+            "{tree:?}"
+        );
+        assert!(!output.exists());
+    }
+}
+
+#[test]
+fn the_output_of_a_run_that_did_not_succeed_is_removed() {
+    let world = run_world();
+    for (result, keep) in [("exit-code", true), ("timeout", true), ("success", false)] {
+        let run = Run::new(&world);
+        world.done(run.start());
+        let user = world.uid_of(&run.data_dir);
+        let file = run.scratch.join("output/index.html");
+        std::fs::write(&file, b"half").unwrap();
+        chown(
+            &file,
+            Owner {
+                uid: user,
+                gid: user,
+            },
+        );
+        let status = if result == "success" { "0" } else { "1" };
+        run.end(&world, result, "exited", status);
+        let (_, tree) = run.finish(&world, keep);
+        assert_eq!(tree, OutputTree::None, "{result}");
+        assert!(!run.scratch.join("output").exists());
+        assert!(!run.scratch.join("work").exists());
+    }
+}
+
+#[test]
+fn a_run_with_a_value_the_helper_did_not_prepare_is_refused() {
+    type Change = Box<dyn Fn(&World, &Run, &mut Operation)>;
+    macro_rules! set {
+        ($field:ident, $value:expr) => {
+            Box::new(|world: &World, run: &Run, op: &mut Operation| {
+                let _ = (world, run);
+                if let Operation::StartRun { $field, .. } = op {
+                    *$field = $value(world, run);
+                }
+            }) as Change
+        };
+    }
+    let cases: Vec<(HelperErrorCode, &str, Change)> = vec![
+        (
+            HelperErrorCode::Invalid,
+            "not a configured tool",
+            set!(tool_paths, |_: &World, _: &Run| vec!["/usr/bin".into()]),
+        ),
+        (
+            HelperErrorCode::Invalid,
+            "not a configured tool",
+            set!(tool_paths, |w: &World, _: &Run| vec![w.victim.dir.clone()]),
+        ),
+        (
+            HelperErrorCode::Invalid,
+            "time limit",
+            set!(timeout_ms, |_: &World, _: &Run| 7 * 3_600_000),
+        ),
+        (
+            HelperErrorCode::Invalid,
+            "working copy",
+            set!(workdir, |w: &World, _: &Run| w.victim.dir.clone()),
+        ),
+        (
+            HelperErrorCode::Invalid,
+            "bundle",
+            set!(bundle_path, |w: &World, _: &Run| w.victim.dir.clone()),
+        ),
+        (
+            HelperErrorCode::Invalid,
+            "environment file",
+            set!(env_file, |w: &World, _: &Run| w.victim.file.clone()),
+        ),
+        // The working copy was swapped for a link to another directory.
+        (
+            HelperErrorCode::Refused,
+            "link",
+            Box::new(|world, run, _| {
+                std::fs::remove_dir_all(run.scratch.join("work")).unwrap();
+                symlink(&world.victim.dir, run.scratch.join("work")).unwrap();
+            }),
+        ),
+        // The output directory was swapped for a link.
+        (
+            HelperErrorCode::Refused,
+            "link",
+            Box::new(|world, run, _| {
+                std::fs::remove_dir(run.scratch.join("output")).unwrap();
+                symlink(&world.victim.dir, run.scratch.join("output")).unwrap();
+            }),
+        ),
+        // A file inside the working copy is a hard link to a root file.
+        (
+            HelperErrorCode::Refused,
+            "hard link",
+            Box::new(|world, run, _| {
+                std::fs::hard_link(&world.victim.file, run.scratch.join("work/doc/x")).unwrap();
+            }),
+        ),
+        // The output directory already holds something.
+        (
+            HelperErrorCode::Refused,
+            "not empty",
+            Box::new(|_, run, _| {
+                std::fs::write(run.scratch.join("output/index.html"), b"old").unwrap();
+                chown(&run.scratch.join("output/index.html"), HUB);
+            }),
+        ),
+        // The result directory was made by someone else.
+        (
+            HelperErrorCode::Refused,
+            "result directory",
+            Box::new(|_, run, _| {
+                std::fs::create_dir(run.run_dir.join("result")).unwrap();
+                chown(&run.run_dir.join("result"), HUB);
+            }),
+        ),
+        // The runtime directory is a link.
+        (
+            HelperErrorCode::Refused,
+            "link",
+            Box::new(|world, run, _| {
+                std::fs::remove_dir_all(&run.run_dir).unwrap();
+                symlink(&world.victim.dir, &run.run_dir).unwrap();
+            }),
+        ),
+    ];
+    for (n, (code, word, change)) in cases.iter().enumerate() {
+        let world = run_world();
+        let run = Run::new(&world);
+        let mut operation = run.start();
+        change(&world, &run, &mut operation);
+        match world.call(operation) {
+            Outcome::Ok { reply } => panic!("case {n} was done: {reply:?}"),
+            Outcome::Error { code: got, message } => {
+                assert_eq!(got, *code, "case {n}: {message}");
+                assert!(message.contains(word), "case {n}: {message}");
+            }
+        }
+        assert!(world.started().is_empty(), "case {n}: a unit was started");
+        world.victim.assert_untouched();
+    }
+}
+
+#[test]
+fn a_run_that_is_still_going_is_not_removed() {
+    let world = run_world();
+    let run = Run::new(&world);
+    world.done(run.start());
+    world.refused(run.remove(), HelperErrorCode::Refused, "still running");
+    assert!(run.scratch.join("work").exists());
+    // Stopping it is the ordinary `stop`, by the run's unit name.
+    world.done(Operation::Stop {
+        unit: run.unit(),
+        grace_ms: 0,
+    });
+    assert_eq!(world.done(run.remove()), Reply::Done);
+    assert!(!run.scratch.join("work").exists());
+}

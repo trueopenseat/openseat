@@ -17,7 +17,7 @@ fn type_out(info: TypeInfo) -> ContentType {
     ContentType {
         name: info.name,
         kind: SpaceKind::Service,
-        slot_unit: info.slot_unit,
+        slot_unit: Some(info.slot_unit),
         api_version: info.api_version,
         definition_version: info.definition_version,
         settings: info

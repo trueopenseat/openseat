@@ -1,7 +1,7 @@
 //! Deployments and their log.
 
 use super::{ErrorBody, LogStream, Method, Phase, QueryBuilder, Route, SseFrame, Timestamp, path};
-use crate::id::{BundleId, DeploymentId, SpaceName};
+use crate::id::{BundleId, DeploymentId, RunId, SpaceName};
 use serde::{Deserialize, Serialize};
 
 /// `POST /spaces/{name}/deployments`. `collaborator`, scope `deploy`. Body
@@ -117,6 +117,9 @@ pub struct Deployment {
     pub phase: Option<Phase>,
     /// The number of the version it made, once there is one.
     pub version: Option<u32>,
+    /// The run its start phase made, for a type that renders on deploy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
     pub error: Option<ErrorBody>,
     /// The name of the user who started it.
     pub user: String,
@@ -247,6 +250,7 @@ mod tests {
                 state: DeploymentState::Restoring,
                 phase: Some(Phase::Restore),
                 version: None,
+                run_id: None,
                 error: None,
                 user: "alice".into(),
                 created_at: ts("2026-11-29T12:00:00Z"),
@@ -277,6 +281,7 @@ mod tests {
                 state: DeploymentState::Failed,
                 phase: Some(Phase::Restore),
                 version: None,
+                run_id: None,
                 error: Some(error),
                 user: "alice".into(),
                 created_at: ts("2026-11-29T12:00:00Z"),

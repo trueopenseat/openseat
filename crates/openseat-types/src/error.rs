@@ -84,6 +84,7 @@ codes! {
     PlanLimitExceeded => "plan.limit_exceeded", None, Operator;
     PlanScriptLimit => "plan.script_limit", None, Hub;
     PlanScriptError => "plan.script_error", None, Hub;
+    PlanToolUnavailable => "plan.tool_unavailable", None, Operator;
     RestorePackageBuildFailed => "restore.package_build_failed", None, Bundle;
     RestoreUnsupportedSource => "restore.unsupported_source", None, Bundle;
     RestoreInterpreterUnavailable => "restore.interpreter_unavailable", None, Operator;
@@ -95,6 +96,15 @@ codes! {
     InstanceOomKilled => "instance.oom_killed", None, Bundle;
     InstanceStopped => "instance.stopped", None, Hub;
     InstanceLost => "instance.lost", None, Hub;
+    RunAlreadyActive => "run.already_active", Some(409), Caller;
+    RunQueueFull => "run.queue_full", Some(429), Caller;
+    RunFailed => "run.failed", None, Bundle;
+    RunOomKilled => "run.oom_killed", None, Bundle;
+    RunOutputRefused => "run.output_refused", None, Bundle;
+    RunOutputTooLarge => "run.output_too_large", None, Bundle;
+    RunTimedOut => "run.timed_out", None, Caller;
+    RunCancelled => "run.cancelled", None, Caller;
+    RunLost => "run.lost", None, Hub;
     SettingsNewSpecNotReady => "settings.new_spec_not_ready", None, Bundle;
     SpaceNotDeployed => "space.not_deployed", Some(404), Caller;
     SpaceAtCapacity => "space.at_capacity", Some(503), Operator;
@@ -185,7 +195,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 43);
+        assert_eq!(seen.len(), 53);
     }
 
     #[test]

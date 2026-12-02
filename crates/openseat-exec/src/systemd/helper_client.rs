@@ -242,6 +242,8 @@ fn unexpected(name: &str, reply: &Reply) -> HelperError {
         Reply::Unit { .. } => "a unit",
         Reply::Path { .. } => "a path",
         Reply::Probes { .. } => "the results of a probe",
+        Reply::Run { .. } => "the status of a run",
+        Reply::RunFinished { .. } => "the end of a run",
     };
     HelperError::Protocol(format!("`{name}` was answered with {kind}"))
 }

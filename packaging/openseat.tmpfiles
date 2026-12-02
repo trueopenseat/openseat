@@ -15,6 +15,11 @@ d     /var/lib/openseat/logs             0700 openseat openseat -
 d     /var/lib/openseat/logs/instances   0700 openseat openseat -
 d     /var/lib/openseat/logs/builds      0700 openseat openseat -
 d     /var/lib/openseat/logs/deployments 0700 openseat openseat -
+d     /var/lib/openseat/logs/runs        0700 openseat openseat -
+# Runs of jobs: a directory per run while it is going, and the published
+# outputs of each space.
+d     /var/lib/openseat/runs             0700 openseat openseat -
+d     /var/lib/openseat/outputs          0700 openseat openseat -
 # The directory of the helper's socket. openseat-helper.socket would make it
 # itself, but as root:root (SocketUser= and SocketGroup= are for the socket,
 # not for its directory), and the Hub's user could not enter it. Made here
@@ -26,6 +31,9 @@ d     /run/openseat                      0711 openseat openseat -
 d     /run/openseat/i                    0711 openseat openseat -
 # Runtime directories of builds: each holds the socket of one build's proxy.
 d     /run/openseat/b                    0711 openseat openseat -
+# Runtime directories of runs: each holds the run's environment file and,
+# in a directory of root's, the result its unit leaves when it ends.
+d     /run/openseat/r                    0711 openseat openseat -
 # Network namespaces of instances with network access, bound here by the
 # units the helper starts, and the resolver file those instances see.
 # Root's: a unit joins whatever namespace is at the path it is given.

@@ -70,6 +70,8 @@ pub async fn space_out(app: &App, space: model::Space) -> ApiResult<Space> {
     let (state, next_probe_at) = state_of(app, &space).await;
     Ok(Space {
         id: space.id,
+        current_output: None,
+        last_run: None,
         url: url_of(app, &space),
         content_type: space.content_type.clone(),
         kind: SpaceKind::Service,

@@ -3,8 +3,8 @@
 use crate::error::{Error, ErrorCode, Result};
 use crate::id::SpaceName;
 use crate::settings::{
-    CapacitySettings, LaunchSettings, ResourceSettings, RetentionSettings, SessionSettings,
-    SpaceSettings,
+    CapacitySettings, JobSettings, LaunchSettings, ResourceSettings, RetentionSettings,
+    SessionSettings, SpaceSettings,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -69,6 +69,9 @@ pub struct ProjectFile {
     pub resources: ResourceSettings,
     #[serde(default, skip_serializing_if = "is_default")]
     pub retention: RetentionSettings,
+    /// Settings of a job-kind space: scripts and documents.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub job: JobSettings,
     #[serde(default, skip_serializing_if = "is_default")]
     pub access: AccessTable,
 }
@@ -131,6 +134,7 @@ impl ProjectFile {
             launch: self.launch.clone(),
             resources: self.resources.clone(),
             retention: self.retention.clone(),
+            job: self.job.clone(),
         }
     }
 }

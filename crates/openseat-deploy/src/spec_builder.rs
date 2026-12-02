@@ -157,12 +157,13 @@ pub fn effective_settings(
     )?;
     if let Some(command) = &effective.command {
         let probe = Placeholders {
-            socket: String::new(),
+            socket: Some(String::new()),
             base_path: String::new(),
             env: String::new(),
             bundle: String::new(),
             space_data: String::new(),
             r: Some(String::new()),
+            ..Placeholders::default()
         };
         for part in command {
             probe.substitute(part).map_err(|e| {
@@ -202,12 +203,13 @@ impl SpecTemplate for Template {
     fn instance_spec(&self, instance: &InstanceId) -> Result<InstanceSpec> {
         let text = |path: &Path| path.to_string_lossy().into_owned();
         let values = Placeholders {
-            socket: text(&self.layout.instance_socket(instance)),
+            socket: Some(text(&self.layout.instance_socket(instance))),
             base_path: self.base_path.clone(),
             env: text(&self.env_path),
             bundle: text(&self.bundle_path),
             space_data: text(&self.space_data_path),
             r: self.r.clone(),
+            ..Placeholders::default()
         };
         let command = self
             .command

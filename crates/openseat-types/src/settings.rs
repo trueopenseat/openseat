@@ -116,6 +116,43 @@ pub struct ResourceSettings {
 pub struct RetentionSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub versions_kept: Option<u32>,
+    /// Run records, with their logs, kept for a job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_kept: Option<u32>,
+    /// Published outputs kept for a job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs_kept: Option<u32>,
+}
+
+/// What happens to a request for a run while a run of the space is queued
+/// or running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Concurrency {
+    /// The request is refused.
+    Skip,
+    /// The request waits.
+    Queue,
+    /// Runs overlap, up to the server's `limits.runs_per_space`.
+    Allow,
+}
+
+/// The `[job]` table: settings of a job-kind space.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobSettings {
+    /// The longest a run may take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_timeout: Option<Duration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<Concurrency>,
+    /// How often a run that failed or was lost is tried again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u32>,
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 /// Space settings as one source gives them: the project file, a later
@@ -133,6 +170,10 @@ pub struct SpaceSettings {
     pub resources: ResourceSettings,
     #[serde(default)]
     pub retention: RetentionSettings,
+    /// Left out when nothing in it is set, so that the stored settings and
+    /// the spec hash of a service are what they were before jobs existed.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub job: JobSettings,
 }
 
 macro_rules! fill {
@@ -162,7 +203,8 @@ impl SpaceSettings {
                 .or_insert_with(|| value.clone());
         }
         fill!(self.resources, lower.resources; cpu, memory, pids, network);
-        fill!(self.retention, lower.retention; versions_kept);
+        fill!(self.retention, lower.retention; versions_kept, runs_kept, outputs_kept);
+        fill!(self.job, lower.job; run_timeout, concurrency, retries);
         self
     }
 }
@@ -197,6 +239,8 @@ pub struct OperatorLimits {
     pub memory: ByteSize,
     pub pids: u32,
     pub allow_launch_override: bool,
+    /// The longest `[job] run_timeout` a space may set.
+    pub run_timeout: Duration,
 }
 
 impl Default for OperatorLimits {
@@ -208,6 +252,7 @@ impl Default for OperatorLimits {
             memory: ByteSize::from_gib(16),
             pids: 512,
             allow_launch_override: true,
+            run_timeout: Duration::from_mins(360),
         }
     }
 }
@@ -241,6 +286,44 @@ pub struct EffectiveSettings {
     pub pids: u32,
     pub network: Network,
     pub versions_kept: u32,
+    #[serde(default = "default_run_timeout")]
+    pub run_timeout: Duration,
+    #[serde(default = "default_concurrency")]
+    pub concurrency: Concurrency,
+    #[serde(default)]
+    pub retries: u32,
+    #[serde(default = "default_runs_kept")]
+    pub runs_kept: u32,
+    #[serde(default = "default_outputs_kept")]
+    pub outputs_kept: u32,
+}
+
+/// The most retries a space may ask for.
+pub const MAX_RETRIES: u32 = 10;
+
+fn default_run_timeout() -> Duration {
+    Duration::from_mins(60)
+}
+
+const fn default_concurrency() -> Concurrency {
+    Concurrency::Skip
+}
+
+const fn default_runs_kept() -> u32 {
+    50
+}
+
+const fn default_outputs_kept() -> u32 {
+    5
+}
+
+/// What kind of space the settings are decided for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsFor {
+    Service,
+    /// A job has no instances that serve and no slots: the capacity and
+    /// session settings do not apply to it.
+    Job,
 }
 
 /// Decides every setting: the space's own value, then the content type's
@@ -256,11 +339,35 @@ pub fn resolve(
     server: &ServerDefaults,
     limits: &OperatorLimits,
 ) -> Result<EffectiveSettings> {
+    resolve_for(SettingsFor::Service, space, type_defaults, server, limits)
+}
+
+/// As [`resolve`], for a service or for a job. A job needs no
+/// `slots_per_instance`, and may not set `identity = "start"`.
+pub fn resolve_for(
+    kind: SettingsFor,
+    space: &SpaceSettings,
+    type_defaults: &SpaceSettings,
+    server: &ServerDefaults,
+    limits: &OperatorLimits,
+) -> Result<EffectiveSettings> {
     let s = space.clone().or(type_defaults);
     let c = &s.capacity;
-    let slots_per_instance = c.slots_per_instance.ok_or_else(|| {
-        invalid("`slots_per_instance` is not set and the content type gives no default")
-    })?;
+    let slots_per_instance = match (c.slots_per_instance, kind) {
+        (Some(slots), _) => slots,
+        (None, SettingsFor::Job) => 1,
+        (None, SettingsFor::Service) => {
+            return Err(invalid(
+                "`slots_per_instance` is not set and the content type gives no default",
+            ));
+        }
+    };
+    if kind == SettingsFor::Service && s.job != JobSettings::default() {
+        return Err(invalid(
+            "`[job]` is set, but the space is a service; `[job]` applies to scripts and \
+             documents only",
+        ));
+    }
     let e = EffectiveSettings {
         min_instances: c.min_instances.unwrap_or(0),
         max_instances: c.max_instances.unwrap_or(3),
@@ -293,6 +400,11 @@ pub fn resolve(
         pids: s.resources.pids.unwrap_or(server.pids),
         network: s.resources.network.unwrap_or(server.network),
         versions_kept: s.retention.versions_kept.unwrap_or(5),
+        run_timeout: s.job.run_timeout.unwrap_or_else(default_run_timeout),
+        concurrency: s.job.concurrency.unwrap_or(default_concurrency()),
+        retries: s.job.retries.unwrap_or(0),
+        runs_kept: s.retention.runs_kept.unwrap_or(default_runs_kept()),
+        outputs_kept: s.retention.outputs_kept.unwrap_or(default_outputs_kept()),
     };
     check_rules(&e)?;
     check_limits(&e, space, limits)?;
@@ -324,6 +436,21 @@ fn check_rules(e: &EffectiveSettings) -> Result<()> {
     }
     if e.versions_kept == 0 {
         return Err(invalid("`versions_kept` must be at least 1"));
+    }
+    if e.runs_kept == 0 {
+        return Err(invalid("`runs_kept` must be at least 1"));
+    }
+    if e.outputs_kept == 0 {
+        return Err(invalid("`outputs_kept` must be at least 1"));
+    }
+    if e.run_timeout.as_millis() == 0 {
+        return Err(invalid("`run_timeout` must be greater than zero"));
+    }
+    if e.retries > MAX_RETRIES {
+        return Err(invalid(format!(
+            "`retries` is {}; at most {MAX_RETRIES} are allowed",
+            e.retries
+        )));
     }
     for (name, value) in [
         ("startup_timeout", e.startup_timeout),
@@ -403,6 +530,13 @@ fn check_limits(
     }
     if e.pids > limits.pids {
         return Err(over("pids", e.pids.to_string(), limits.pids.to_string()));
+    }
+    if e.run_timeout > limits.run_timeout {
+        return Err(over(
+            "run_timeout",
+            e.run_timeout.to_string(),
+            limits.run_timeout.to_string(),
+        ));
     }
     // Only the publisher's own override is limited, not a content type's.
     if space.launch.command.is_some() && !limits.allow_launch_override {

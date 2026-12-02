@@ -45,7 +45,9 @@ pub struct TypeSetting {
 pub struct ContentType {
     pub name: String,
     pub kind: SpaceKind,
-    pub slot_unit: SlotUnit,
+    /// Absent for a job type, which has no slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_unit: Option<SlotUnit>,
     pub api_version: u32,
     pub definition_version: String,
     pub settings: BTreeMap<String, TypeSetting>,
@@ -179,7 +181,7 @@ mod tests {
         let fastapi = ContentType {
             name: "fastapi".into(),
             kind: SpaceKind::Service,
-            slot_unit: SlotUnit::Request,
+            slot_unit: Some(SlotUnit::Request),
             api_version: 1,
             definition_version: "1.0.0".into(),
             settings: BTreeMap::from([

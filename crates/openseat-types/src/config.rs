@@ -207,6 +207,18 @@ pub struct LimitsConfig {
     pub host_memory: Option<ByteSize>,
     pub bundle_size: ByteSize,
     pub bundle_files: u32,
+    /// Runs of jobs across the server at once.
+    pub concurrent_runs: u32,
+    /// Runs of one space at once.
+    pub runs_per_space: u32,
+    /// Runs of one space that may wait.
+    pub run_queue: u32,
+    /// The longest `[job] run_timeout` a space may set.
+    pub run_timeout: Duration,
+    /// The largest output of a run that is accepted.
+    pub output_size: ByteSize,
+    /// The most files in the output of a run.
+    pub output_files: u32,
 }
 
 impl Default for LimitsConfig {
@@ -223,6 +235,12 @@ impl Default for LimitsConfig {
             host_memory: None,
             bundle_size: ByteSize::from_gib(1),
             bundle_files: 50_000,
+            concurrent_runs: 4,
+            runs_per_space: 2,
+            run_queue: 10,
+            run_timeout: limits.run_timeout,
+            output_size: ByteSize::from_gib(1),
+            output_files: 50_000,
         }
     }
 }
@@ -331,6 +349,45 @@ pub struct ToolsConfig {
     pub uv: PathBuf,
     /// The renv version installed into build libraries.
     pub renv_version: String,
+    /// Tools the operator installed for jobs, such as Quarto and pandoc.
+    /// A run sees each read-only; a content type names one with
+    /// `{tool:<name>}`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub installed: Vec<Tool>,
+}
+
+/// One installed tool: an entry of `[[tools.installed]]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tool {
+    /// How content types name it, for example `quarto`.
+    pub name: String,
+    /// For example `1.11.9`. Shown to content types; not checked.
+    pub version: String,
+    /// The directory that holds the tool's program, for example
+    /// `/opt/quarto/bin`.
+    pub path: PathBuf,
+}
+
+impl Tool {
+    /// The directory a run must see for the tool to work: the directory
+    /// above `bin` where the path ends in `bin`, otherwise the path. `None`
+    /// for a tool beneath `/usr`, which every run sees anyway.
+    pub fn root(&self) -> Option<PathBuf> {
+        tool_root(&self.path)
+    }
+}
+
+/// See [`Tool::root`].
+pub fn tool_root(path: &Path) -> Option<PathBuf> {
+    if path.starts_with("/usr") {
+        return None;
+    }
+    let root = match path.parent() {
+        Some(parent) if path.file_name().is_some_and(|n| n == "bin") => parent,
+        _ => path,
+    };
+    Some(root.to_path_buf())
 }
 
 impl Default for ToolsConfig {
@@ -338,6 +395,7 @@ impl Default for ToolsConfig {
         Self {
             uv: PathBuf::from("/usr/lib/openseat/uv"),
             renv_version: DEFAULT_RENV_VERSION.to_owned(),
+            installed: Vec::new(),
         }
     }
 }
@@ -780,6 +838,31 @@ impl HubConfig {
             "limits.bundle_files",
             "must be at least 1",
         )?;
+        ensure(
+            l.concurrent_runs >= 1,
+            "limits.concurrent_runs",
+            "must be at least 1",
+        )?;
+        ensure(
+            l.runs_per_space >= 1,
+            "limits.runs_per_space",
+            "must be at least 1",
+        )?;
+        ensure(
+            l.run_timeout.as_millis() >= 1000,
+            "limits.run_timeout",
+            "must be at least 1s",
+        )?;
+        ensure(
+            l.output_size.as_bytes() > 0,
+            "limits.output_size",
+            "must be greater than 0",
+        )?;
+        ensure(
+            l.output_files >= 1,
+            "limits.output_files",
+            "must be at least 1",
+        )?;
 
         let d = &self.defaults.resources;
         positive_cpu("defaults.resources.cpu", d.cpu)?;
@@ -835,6 +918,70 @@ impl HubConfig {
             "tools.renv_version",
             "must be a version number, for example \"1.1.5\"",
         )?;
+        let mut names = std::collections::BTreeSet::new();
+        for tool in &self.tools.installed {
+            let key = "tools.installed";
+            ensure(
+                crate::plan::is_tool_name(&tool.name),
+                key,
+                &format!(
+                    "the name `{}` must start with a lower-case letter and hold only \
+                     lower-case letters, digits and `-`, at most 32 characters",
+                    tool.name.escape_default()
+                ),
+            )?;
+            ensure(
+                names.insert(tool.name.as_str()),
+                key,
+                &format!("the tool `{}` is listed twice", tool.name),
+            )?;
+            ensure(
+                !tool.version.is_empty()
+                    && tool.version.len() <= 64
+                    && tool
+                        .version
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+')),
+                key,
+                &format!(
+                    "the version of `{}` must be a version such as \"1.11.9\"",
+                    tool.name
+                ),
+            )?;
+            // The path is given to systemd as text and compared part by
+            // part: it must be plain, and it must not open the whole host.
+            let plain = tool.path.is_absolute()
+                && tool.path.to_str().is_some_and(|text| {
+                    text.len() > 1
+                        && !text.ends_with('/')
+                        && text
+                            .split('/')
+                            .skip(1)
+                            .all(|part| !part.is_empty() && part != "." && part != "..")
+                });
+            ensure(
+                plain,
+                key,
+                &format!(
+                    "the path of `{}`, `{}`, must be an absolute path without `.`, `..` or a \
+                     trailing `/`: the directory that holds the tool's program",
+                    tool.name,
+                    tool.path.display()
+                ),
+            )?;
+            ensure(
+                tool.root().is_none_or(|root| root.components().count() > 2),
+                key,
+                &format!(
+                    "the path of `{}`, `{}`, is too near the root: a run would see everything \
+                     beside the tool. Install the tool in a directory of its own, for example \
+                     `/opt/{}/bin`",
+                    tool.name,
+                    tool.path.display(),
+                    tool.name
+                ),
+            )?;
+        }
         for host in &self.repositories.allowed_hosts {
             ensure(
                 is_host_name(host),
@@ -1079,6 +1226,7 @@ impl HubConfig {
             memory: self.limits.memory,
             pids: self.limits.pids,
             allow_launch_override: self.limits.allow_launch_override,
+            run_timeout: self.limits.run_timeout,
         }
     }
 
@@ -1946,6 +2094,7 @@ path = "/usr/bin/python3.12"
                 memory: ByteSize::from_gib(4),
                 pids: 300,
                 allow_launch_override: false,
+                run_timeout: Duration::from_mins(360),
             }
         );
         assert_eq!(
