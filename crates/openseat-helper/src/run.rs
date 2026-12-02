@@ -679,7 +679,16 @@ impl Helper {
                     },
                     Err(error) => {
                         // A tree that was refused is not trusted: it goes.
-                        self.remove_in(&scratch, RUN_OUTPUT_NAME, &unit)?;
+                        // It is moved aside first, which cannot fail
+                        // because of what is in it: a process of the
+                        // space's user that still adds to the tree can
+                        // hold up its removal, and `remove_run` removes
+                        // what is left then.
+                        let aside = output::replaced_name(name);
+                        let _ = files::remove_tree(&scratch, &aside);
+                        if rustix::fs::renameat(&scratch, name, &scratch, &aside).is_err() {
+                            self.remove_in(&scratch, RUN_OUTPUT_NAME, &unit)?;
+                        }
                         match error {
                             OutputError::Refused(reason) => OutputTree::Refused { reason },
                             OutputError::TooLarge(reason) => OutputTree::TooLarge { reason },
