@@ -298,6 +298,13 @@ HTTP none. Fault: bundle.
 `[space] type` names a content type this server does not have. `openseat
 content-types list` shows the installed types.
 
+For a space that was deployed before: the operator removed the type's
+definition, or its file no longer loads. The space goes on serving the
+version it has. An administrator runs `openseat content-types reload`,
+which names each file that was skipped and why, puts the definition back
+and reloads; then deploy again. See
+[content-type-authoring.md](./content-type-authoring.md).
+
 ### `plan.invalid_project_file`
 
 HTTP none. Fault: bundle.

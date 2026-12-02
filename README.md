@@ -93,6 +93,7 @@ deploy a FastAPI application, on one Linux machine with Rust and uv.
 | [docs/project-file.md](./docs/project-file.md) | Every table and setting of `openseat.toml`. |
 | [docs/cli.md](./docs/cli.md) | The commands of `openseat` and `openseat-hub`. |
 | [docs/content-types.md](./docs/content-types.md) | The content types: what each detects, needs and starts. |
+| [docs/content-type-authoring.md](./docs/content-type-authoring.md) | Content types of the operator: where the files go, check and reload, the rules, and what the interface promises. |
 | [docs/jobs.md](./docs/jobs.md) | Scripts and documents: runs, their settings, published output, and the tools the operator installs. |
 | [docs/troubleshooting.md](./docs/troubleshooting.md) | One entry for each error code. |
 | [docs/from-connect.md](./docs/from-connect.md) | For people who know Posit Connect. |
@@ -192,8 +193,10 @@ Content:
 *   `streamlit` starts through a script that replaces an internal function
     of Streamlit. It was confirmed with Streamlit 1.67.0 on Python 3.13
     only.
-*   Operator content types cannot be installed. Only the built-in ones
-    exist.
+*   Operator content types: `build` steps, `health`, `warmup` and
+    `routing(base_path_header)`, unstable parts of the interface, are not
+    provided; a definition that uses one is refused. A service must listen
+    on a Unix socket. Only the Flask fixture was run as an operator type.
 *   Jobs: nothing starts a run on a schedule. The `quarto` and `rmarkdown`
     types need Quarto and pandoc, which the operator installs; they were
     confirmed with Quarto 1.11.9 and pandoc 3.9 only. `openseat-hub backup`

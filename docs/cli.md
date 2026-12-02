@@ -310,7 +310,31 @@ Delete a space with its versions, settings and secrets.
 ### `openseat content-types list`
 
 List the installed content types with the settings each reads from
-`[runtime]`.
+`[runtime]`. The column `ORIGIN` says `builtin` or `operator`. Below the
+table are the unstable parts of the interface a type uses, and the files of
+the operator's directory that were not loaded, with the reason.
+
+### `openseat content-types check <FILE>`
+
+Check a definition before installing it. Needs the `admin` role. The server
+evaluates the file's text in a separate process and installs nothing.
+
+| Option | Meaning |
+| --- | --- |
+| `--project <DIR>` | Also run `detect` and `plan` on this project directory and print the plan. |
+
+Errors are printed as `<file>:<line>: <message>`, and the command ends with
+status 1. Without errors it prints the declaration and the unstable parts
+the definition uses. See
+[content-type-authoring.md](./content-type-authoring.md).
+
+### `openseat content-types reload`
+
+Read the operator's directory of content types again, without restarting
+the Hub. Needs the `admin` role. Prints one line per file: `loaded`,
+`unchanged`, `skipped` with the reason, or `removed`. A skipped file leaves
+the definition loaded from it before in use. Ends with status 1 when a file
+was skipped. Running spaces are not touched.
 
 ### `openseat tokens`
 

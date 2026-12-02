@@ -264,7 +264,7 @@ Checked on the files here without starting anything:
 | `openseat-helper.socket` | `/usr/lib/systemd/system/` | `/run/openseat-helper/helper.sock`, owner `openseat`, mode 0600. |
 | `openseat-helper.service` | `/usr/lib/systemd/system/` | Root; no network but TCP on the loopback address, for the probe. The binary is `/usr/lib/openseat/openseat-helper` and must stay under `/usr`: it is also the first program of every instance unit and of every probe unit, and the relay of every build unit. May write the data directory, `/run/openseat`, `/run/userdb` and `/run/openseat-netns`. |
 | `openseat.sysusers` | `/usr/lib/sysusers.d/openseat.conf` | The user `openseat`. |
-| `openseat.tmpfiles` | `/usr/lib/tmpfiles.d/openseat.conf` | Directories and modes of stage 1, section 1, and `/run/openseat-helper` (`root:openseat`, 0750), `/run/userdb`, `/run/openseat/b`, `/run/openseat-netns`. |
+| `openseat.tmpfiles` | `/usr/lib/tmpfiles.d/openseat.conf` | Directories and modes of stage 1, section 1, and `/run/openseat-helper` (`root:openseat`, 0750), `/run/userdb`, `/run/openseat/b`, `/run/openseat-netns`, and `/etc/openseat/content-types` (`root:root`, 0755) for the operator's content types. |
 | `hub.toml.example` | `/usr/share/openseat/` | Copied to `/etc/openseat/hub.toml` (`root:openseat`, 0640) at first installation. Not under `/usr/share/doc`, which an installation may leave out (container images do). |
 | `deb/control`, `deb/postinst`, `deb/prerm`, `deb/postrm` | package metadata | `postinst` enables both units and starts the socket, not the Hub. `prerm` stops the Hub, the helper and every unit they started. `postrm` reloads systemd. Data, keys, configuration and the user are kept, on purge too. |
 

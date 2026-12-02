@@ -67,6 +67,28 @@ See the status and the known limitations in the [README](./README.md).
   by a starting helper. The probe also attempts to see the control-group
   tree. The helper warns when `/etc/nsswitch.conf` does not list `systemd`.
   What was run on which platform is in `docs/platforms.md`.
+- Operator content types (milestone 2a.4). The Hub loads definitions from
+  the directory `content_types.dir` (new key; default
+  `/etc/openseat/content-types`) at start and on `openseat content-types
+  reload`, without a restart and without touching running spaces. `openseat
+  content-types check <file> [--project <dir>]` evaluates a definition in a
+  separate process of the Hub with limits of time and memory, and installs
+  nothing. Both need the `admin` role; the routes are `POST
+  /api/v1/content-types/check` and `POST /api/v1/content-types/reload`.
+  A file is refused when it names a built-in type, shares its type's name
+  with another file, has an unsupported `api_version`, or changes the kind
+  of a type that has spaces; a file with an error leaves the definition
+  loaded from it before in use. The directory and its files must belong to
+  root or the Hub's user and be writable by nobody else. `api_version = 1`
+  is now a compatibility promise for its stable part; of the unstable part,
+  `setting(type = "int" | "bool")` and `run(loopback)` are provided, and
+  `build`, `health`, `warmup` and `routing(base_path_header)` are refused
+  by name. `content-types list` shows the origin of each type, and
+  `openseat status` says when a space's type is no longer installed.
+  Tested with a Flask fixture (`tests/fixtures/flask`) deployed as an
+  operator type on the `process` backend and in a sandboxed unit on the
+  `systemd` backend. Measured: a reload of 50 definitions takes 0.22 s.
+  See `docs/content-type-authoring.md`.
 - The documentation in `docs/`, and a test that fails when an error code
   has no entry in `docs/troubleshooting.md`.
 - `content.mode = "same-origin"`, the development mode: every space under

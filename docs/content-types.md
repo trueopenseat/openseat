@@ -34,8 +34,9 @@ List what a server has:
 openseat content-types list
 ```
 
-Operator content types, installed beside the built-in ones, are not part of
-this release.
+An operator can install further types beside these; the list then shows
+them with the origin `operator`. See
+[content-type-authoring.md](./content-type-authoring.md).
 
 ## What the three Python types have in common
 

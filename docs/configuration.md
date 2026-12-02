@@ -330,13 +330,19 @@ source is not used: the Hub starts without it and logs a warning.
 
 ## `[content_types]`
 
-Limits for evaluating a content type's definition.
+The directory of the operator's content types, and the limits for
+evaluating a content type's definition.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
+| `dir` | path | `"/etc/openseat/content-types"` | The directory of the operator's definitions, one `<name>.star` file per type. An absolute path. The directory and its files must belong to root or to the Hub's user and be writable by nobody else. A directory that does not exist means no operator types. Read at start and by `openseat content-types reload`. See [content-type-authoring.md](./content-type-authoring.md). |
 | `eval_timeout` | duration | `"2s"` | The longest one evaluation may take. Beyond it: `plan.script_limit`. |
 | `eval_memory` | size | `"64MiB"` | The most memory one evaluation may use. |
 | `max_file` | size | `"1MiB"` | The largest file of a bundle a definition may read. |
+
+`openseat content-types check` evaluates a definition in a process of its
+own with these limits. That process is ended after four times
+`eval_timeout` plus five seconds, whatever it does.
 
 ## `[retention]`
 
