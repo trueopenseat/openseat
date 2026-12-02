@@ -1108,7 +1108,7 @@ fn files_that_would_end_the_evaluating_process_are_reported_at_start_at_reload_a
 /// that does not.
 #[test]
 fn a_bundle_that_makes_plan_end_its_process_fails_its_deployment_and_the_hub_and_the_type_go_on() {
-    let mut site = Site::start("", |_| {});
+    let site = Site::start("", |_| {});
     let star = flask_star().replace(
         "def plan(ctx):\n",
         "def _nest():\n    x = []\n    for i in range(200000):\n        x = [x]\n    return x\n\n\

@@ -22,6 +22,8 @@ use serde::{Deserialize, Serialize};
 /// beside the bundle.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+// A value of this type is made once per call and sent to a process.
+#[allow(clippy::large_enum_variant)]
 pub enum OutsideWork {
     Detect,
     Plan {
@@ -45,6 +47,8 @@ pub struct OutsideCall {
 /// What the call gave.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+// A value of this type is made once per call and read from a process.
+#[allow(clippy::large_enum_variant)]
 pub enum OutsideAnswer {
     /// The reason and the priority of a match, or that the type does not
     /// fit.
