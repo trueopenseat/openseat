@@ -114,6 +114,15 @@ fn hub_config(host: &HubConfig, port: u16, require: Option<&[&str]>) -> String {
             interpreter.path.display()
         ));
     }
+    // The tools the helper lets a run see are the ones the Hub names.
+    for tool in &host.tools.installed {
+        r.push_str(&format!(
+            "\n[[tools.installed]]\nname = \"{}\"\nversion = \"{}\"\npath = \"{}\"\n",
+            tool.name,
+            tool.version,
+            tool.path.display()
+        ));
+    }
     let repositories = &host.repositories;
     let repository = match &repositories.r {
         Some(url) => format!("r = \"{url}\"\n"),
@@ -1005,6 +1014,252 @@ fn a_plumber_space_is_restored_in_a_build_unit_and_answers_with_json_from_a_unit
     assert_eq!(socket.mode() & 0o007, 0, "{:o}", socket.mode());
     assert_r_environment(&host, "plumber", &["httpuv", "jsonlite"]);
     delete_space(&hub, PLUMBER, &instance);
+}
+
+// ------------------------------------------------------------- jobs
+
+/// A fixture of the repository's `tests/fixtures`, copied whole into a
+/// project directory named after the space.
+fn job_project(hub: &Hub, fixture: &str, space: &str) -> PathBuf {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    let dir = hub.dir.path().join("projects").join(space);
+    copy(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures")
+            .join(fixture),
+        &dir,
+    );
+    dir
+}
+
+/// Sets `[table] key = value` in the project file.
+fn set_in_project(dir: &Path, table: &str, key: &str, value: impl Into<toml::Value>) {
+    let path = dir.join("openseat.toml");
+    let mut file: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    file.entry(table.to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .unwrap()
+        .insert(key.to_owned(), value.into());
+    std::fs::write(&path, file.to_string()).unwrap();
+}
+
+fn admin_api(hub: &Hub, method: &str, path: &str) -> common::Reply {
+    hub.api(method, path, Some(&hub.token("admin")), None)
+}
+
+fn run_record(hub: &Hub, id: &str) -> serde_json::Value {
+    let reply = admin_api(hub, "GET", &format!("/api/v1/runs/{id}"));
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    reply.json()
+}
+
+/// Asks for a run and waits until its unit runs.
+fn start_run(hub: &Hub, space: &str) -> String {
+    let reply = admin_api(hub, "POST", &format!("/api/v1/spaces/{space}/runs"));
+    assert_eq!(reply.status, 202, "{}", reply.text());
+    let id = reply.json()["id"].as_str().unwrap().to_owned();
+    hub.wait_for("the run to start", Duration::from_secs(60), || {
+        (run_record(hub, &id)["state"] == "running").then_some(())
+    });
+    id
+}
+
+fn run_over(hub: &Hub, id: &str) -> serde_json::Value {
+    hub.wait_for("the run to end", Duration::from_secs(120), || {
+        let run = run_record(hub, id);
+        (!matches!(run["state"].as_str(), Some("queued" | "running"))).then_some(run)
+    })
+}
+
+fn delete_job_space(hub: &Hub, space: &str) {
+    hub.cli("admin", None, &["delete", "--space", space, "--yes"], None)
+        .ok();
+}
+
+#[test]
+fn a_script_runs_in_a_unit_and_its_end_is_recorded_also_when_the_hub_was_stopped() {
+    let Some(host) = host_or_skip() else {
+        return;
+    };
+    let mut hub = serving_hub(&host);
+    let space = "script-on-systemd";
+    let dir = hub.dir.path().join("projects").join(space);
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |text: &str| std::fs::write(dir.join("main.sh"), text).unwrap();
+
+    // --- a run in a unit of the space's user ---
+    write("echo \"MARK as $(id -u) home $HOME\"\nls /home 2>&1 | head -3\n");
+    let ran = hub.cli("admin", Some(&dir), &["init"], None).ok();
+    let project_file = std::fs::read_to_string(dir.join("openseat.toml")).unwrap();
+    assert!(
+        project_file.contains("type = \"script-bash\""),
+        "{project_file}\n{}",
+        ran.all()
+    );
+    deploy(&hub, &dir);
+    let ran = hub
+        .cli("admin", Some(&dir), &["run", "--follow"], None)
+        .ok();
+    let line = ran
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("MARK as "))
+        .unwrap_or_else(|| panic!("{}", ran.all()));
+    let uid: u32 = line.split_whitespace().nth(2).unwrap().parse().unwrap();
+    assert!(
+        (host.isolation.uid_range[0]..=host.isolation.uid_range[1]).contains(&uid),
+        "the run was user {uid}"
+    );
+    assert_ne!(uid, my_user_id());
+    assert!(line.ends_with("home /tmp/home"), "{line}");
+
+    // --- G-3: the Hub is stopped during a run and started after it ended ---
+    write("echo going\nsleep 5\necho gone\nexit 3\n");
+    deploy(&hub, &dir);
+    let id = start_run(&hub, space);
+    hub.stop();
+    std::thread::sleep(Duration::from_secs(9));
+    hub.start();
+    let run = run_over(&hub, &id);
+    assert_eq!(run["state"], "failed", "{run}");
+    assert_eq!(run["exit_code"], 3, "{run}");
+    assert_eq!(run["reason"], "run.failed", "{run}");
+    let log = hub.cli("admin", None, &["runs", "log", &id], None).ok();
+    assert!(log.stdout.contains("gone"), "{}", log.stdout);
+
+    // --- G-3: the time limit holds while the Hub is stopped ---
+    write("echo going\nsleep 300\n");
+    set_in_project(&dir, "job", "run_timeout", "4s");
+    deploy(&hub, &dir);
+    let id = start_run(&hub, space);
+    hub.stop();
+    std::thread::sleep(Duration::from_secs(8));
+    // systemd ended the unit; nobody was there to ask it to.
+    let units = systemctl(&[
+        "list-units",
+        "--no-legend",
+        "--state=active",
+        "openseat-r-*",
+    ]);
+    assert!(units.trim().is_empty(), "{units}");
+    hub.start();
+    let run = run_over(&hub, &id);
+    assert_eq!(run["state"], "timed_out", "{run}");
+    assert_eq!(run["reason"], "run.timed_out", "{run}");
+
+    delete_job_space(&hub, space);
+}
+
+#[test]
+fn a_document_is_rendered_in_a_unit_and_served_and_hostile_output_is_refused() {
+    let Some(host) = host_or_skip() else {
+        return;
+    };
+    if !host
+        .tools
+        .installed
+        .iter()
+        .any(|tool| tool.name == "quarto")
+    {
+        eprintln!(
+            "SKIPPED: the document test on systemd did not run: the helper's configuration \
+             lists no tool `quarto`. Set OPENSEAT_TEST_QUARTO for scripts/host-tests.sh."
+        );
+        return;
+    }
+    let hub = serving_hub(&host);
+    let bearer = format!("Bearer {}", hub.token("admin"));
+    let get =
+        |space: &str, path: &str| hub.space(space, "GET", path, &[("Authorization", &bearer)]);
+
+    // --- G-4: rendered by the deployment, in the run sandbox, and served ---
+    let space = "document-on-systemd";
+    let dir = job_project(&hub, "quarto-markdown", space);
+    hub.cli("admin", Some(&dir), &["init"], None).ok();
+    deploy(&hub, &dir);
+    let page = get(space, "/");
+    assert_eq!(page.status, 200, "{}", page.text());
+    assert!(page.text().contains("OPENSEAT_FIXTURE quarto-markdown"));
+    assert_eq!(page.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(page.header("cache-control"), Some("private, no-cache"));
+    assert_eq!(get(space, "/extra/").status, 200);
+    for path in ["/../../etc/passwd", "/%2e%2e/%2e%2e/etc/passwd"] {
+        let reply = get(space, path);
+        assert!(
+            matches!(reply.status, 400 | 404),
+            "{path}: {}",
+            reply.status
+        );
+        assert!(!reply.text().contains("root:"));
+    }
+    // The published files are the Hub's and nobody writes them.
+    let output = admin_api(&hub, "GET", &format!("/api/v1/spaces/{space}/outputs")).json();
+    let id = output["items"][0]["id"].as_str().unwrap().to_owned();
+    let mut found = Vec::new();
+    fn find(dir: &Path, name: &str, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy() == name {
+                found.push(entry.path());
+            } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                find(&entry.path(), name, found);
+            }
+        }
+    }
+    find(&host.server.data_dir.join("spaces"), &id, &mut found);
+    let tree = found.first().expect("the output is on disk");
+    let report = std::fs::metadata(tree.join("report.html")).unwrap();
+    assert_eq!(report.uid(), my_user_id());
+    assert_eq!(report.mode() & 0o222, 0, "{:o}", report.mode());
+
+    // --- G-5: hostile output ---
+    let hostile = "hostile-on-systemd";
+    let hostile_dir = job_project(&hub, "hostile-output", hostile);
+    hub.cli("admin", Some(&hostile_dir), &["init"], None).ok();
+    let plant = |what: &str| {
+        let mut env = toml::Table::new();
+        env.insert("HOSTILE".to_owned(), what.into());
+        set_in_project(&hostile_dir, "launch", "env", env);
+    };
+    plant("nothing");
+    deploy(&hub, &hostile_dir);
+    assert!(
+        get(hostile, "/")
+            .text()
+            .contains("OPENSEAT_FIXTURE hostile-output")
+    );
+    let passwd = std::fs::read("/etc/passwd").unwrap();
+    for what in ["link", "pipe"] {
+        plant(what);
+        let failed = hub.cli("admin", Some(&hostile_dir), &["deploy"], None);
+        assert_eq!(failed.code, 1, "{what}: {}", failed.all());
+        let runs = admin_api(&hub, "GET", &format!("/api/v1/spaces/{hostile}/runs")).json();
+        let run = &runs["items"][0];
+        assert_eq!(run["state"], "failed", "{what}: {run}");
+        assert_eq!(run["reason"], "run.output_refused", "{what}: {run}");
+        assert_eq!(get(hostile, "/passwd").status, 404);
+        assert_eq!(get(hostile, "/pipe").status, 404);
+    }
+    assert!(
+        get(hostile, "/")
+            .text()
+            .contains("OPENSEAT_FIXTURE hostile-output")
+    );
+    assert_eq!(std::fs::read("/etc/passwd").unwrap(), passwd);
+
+    delete_job_space(&hub, hostile);
+    delete_job_space(&hub, space);
 }
 
 #[test]

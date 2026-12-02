@@ -18,7 +18,9 @@
 //! unless `OPENSEAT_SKIP_R_TESTS=1`, and R packages come from
 //! `OPENSEAT_TEST_R_REPOSITORY` or Posit Public Package Manager.
 //!
-//! One line of G-3 is not tested here: a run that ends while the Hub is
+//! One line of G-4 is tested elsewhere: an output beyond `outputs_kept` is
+//! removed ten minutes after it was replaced, which `openseat-deploy`
+//! tests with a clock it moves. One line of G-3 is not tested here: a run that ends while the Hub is
 //! stopped keeps its exit code only on a backend whose runs outlive the
 //! Hub. The `process` backend loses it. `e2e_systemd.rs` tests that line
 //! on the systemd backend, and `openseat-deploy` tests it on the fake one.
@@ -174,7 +176,10 @@ fn configure_r(hub: &Hub, r: &R) {
         .unwrap_or_default()
         .lines()
         .find_map(|line| line.strip_prefix("VERSION_CODENAME="))
-        .map_or_else(|| "noble".to_owned(), |name| name.trim_matches('"').to_owned());
+        .map_or_else(
+            || "noble".to_owned(),
+            |name| name.trim_matches('"').to_owned(),
+        );
     append_config(
         hub,
         &format!(
@@ -414,7 +419,7 @@ fn the_bash_fixture_is_detected_deployed_and_its_run_is_followed_to_exit_0() {
     assert_eq!(all.len(), 1);
     assert_eq!(all[0]["state"], "succeeded");
     assert_eq!(all[0]["exit_code"], 0);
-    assert_eq!(all[0]["trigger"], "manual");
+    assert_eq!(all[0]["trigger"], "api");
     assert_eq!(all[0]["requested_by"], "admin");
     assert_eq!(all[0]["version"], 1);
 
@@ -517,7 +522,10 @@ fn a_run_longer_than_its_time_limit_is_ended_also_when_the_hub_is_stopped_during
     let left = String::from_utf8_lossy(&left.stdout);
     for pid in left.lines() {
         let command = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        assert!(!command.contains("main.sh"), "the script still runs: {command}");
+        assert!(
+            !command.contains("main.sh"),
+            "the script still runs: {command}"
+        );
     }
 }
 
@@ -537,7 +545,11 @@ fn skip_refuses_a_second_request_and_queue_runs_it_later_with_the_version_it_ask
     assert_eq!(refused.json()["code"], "run.already_active");
     let by_cli = admin(&hub, None, &["run", "skipping"]);
     assert_eq!(by_cli.code, 1);
-    assert!(by_cli.stderr.contains("run.already_active"), "{}", by_cli.all());
+    assert!(
+        by_cli.stderr.contains("run.already_active"),
+        "{}",
+        by_cli.all()
+    );
     std::fs::write(&skip_gate, "").unwrap();
     assert_eq!(wait_over(&hub, &id_of(&first))["state"], "succeeded");
 
@@ -631,7 +643,12 @@ fn a_failed_run_is_tried_once_more_and_a_timed_out_run_is_not() {
         "sleep 300\n",
         &[("retries", 1.into()), ("run_timeout", "2s".into())],
     );
-    bash_space(&hub, "retried", "echo no luck\nexit 1\n", &[("retries", 1.into())]);
+    bash_space(
+        &hub,
+        "retried",
+        "echo no luck\nexit 1\n",
+        &[("retries", 1.into())],
+    );
     let slow = request_run(&hub, "slow-retried");
     let first = request_run(&hub, "retried");
     assert_eq!(wait_over(&hub, &id_of(&first))["state"], "failed");
@@ -698,7 +715,10 @@ fn a_token_with_only_the_run_scope_starts_a_run_and_is_refused_a_deployment() {
         )),
     );
     assert!(matches!(made.status, 200 | 201), "{}", made.text());
-    let token = made.json()["token"].as_str().expect("shown once").to_owned();
+    let token = made.json()["value"]
+        .as_str()
+        .expect("shown once")
+        .to_owned();
 
     let with_token = |cwd: Option<&Path>, args: &[&str]| {
         let mut command = cli_command(&hub.dir.path().join("cli").join("nobody"), args);
@@ -720,8 +740,7 @@ fn a_token_with_only_the_run_scope_starts_a_run_and_is_refused_a_deployment() {
     assert_ne!(refused.code, 0, "{}", refused.all());
     assert!(refused.stderr.contains("auth."), "{}", refused.all());
     assert_eq!(
-        api(&hub, "GET", &format!("/api/v1/spaces/{space}"))
-            .json()["active_version"],
+        api(&hub, "GET", &format!("/api/v1/spaces/{space}")).json()["active_version"],
         1,
         "nothing was deployed"
     );
@@ -859,7 +878,11 @@ fn a_quarto_document_is_rendered_by_its_deployment_and_served_with_the_static_ru
     );
     assert_eq!(denied.status, 403);
     let anonymous = hub.space(space, "GET", "/", &[("If-None-Match", &etag)]);
-    assert!(matches!(anonymous.status, 401 | 403), "{}", anonymous.status);
+    assert!(
+        matches!(anonymous.status, 401 | 403),
+        "{}",
+        anonymous.status
+    );
 
     // --- files, a directory's index, and what is not there ---
     let notes = get(&hub, space, "/notes.txt", &[]);
@@ -879,16 +902,15 @@ fn a_quarto_document_is_rendered_by_its_deployment_and_served_with_the_static_ru
     let redirect = get(&hub, space, "/extra", &[]);
     assert_eq!(redirect.status, 307);
     assert!(
-        redirect.header("location").is_some_and(|l| l.ends_with("/extra/")),
+        redirect
+            .header("location")
+            .is_some_and(|l| l.ends_with("/extra/")),
         "{:?}",
         redirect.headers
     );
     let unknown = get(&hub, space, "/no-such-page.html", &[]);
     assert_eq!(unknown.status, 404);
-    assert_eq!(
-        get(&hub, space, "/extra/no-such-file", &[]).status,
-        404
-    );
+    assert_eq!(get(&hub, space, "/extra/no-such-file", &[]).status, 404);
 
     // --- the Hub host serves no output ---
     for path in ["/notes.txt", "/report.html", "/extra/"] {
@@ -907,7 +929,11 @@ fn a_quarto_document_is_rendered_by_its_deployment_and_served_with_the_static_ru
         "/%2E%2E/%2E%2E/etc/passwd",
     ] {
         let reply = get(&hub, space, path, &[]);
-        assert!(matches!(reply.status, 400 | 404), "{path}: {}", reply.status);
+        assert!(
+            matches!(reply.status, 400 | 404),
+            "{path}: {}",
+            reply.status
+        );
         assert!(!reply.text().contains("root:"), "{path}: {}", reply.text());
     }
 
@@ -951,7 +977,7 @@ fn write_version(dir: &Path, word: &str) {
 }
 
 #[test]
-fn a_run_publishes_new_output_and_outputs_beyond_those_kept_are_removed() {
+fn a_run_publishes_new_output_and_the_two_newest_outputs_are_always_kept() {
     let Some(quarto) = quarto_or_skip("the test of published outputs") else {
         return;
     };
@@ -964,7 +990,10 @@ fn a_run_publishes_new_output_and_outputs_beyond_those_kept_are_removed() {
     assert_eq!(first.len(), 1);
     assert_eq!(first[0]["current"], true);
     assert_eq!(first[0]["version"], 1);
-    let etag = get(&hub, space, "/", &[]).header("etag").unwrap().to_owned();
+    let etag = get(&hub, space, "/", &[])
+        .header("etag")
+        .unwrap()
+        .to_owned();
 
     // --- `openseat run` publishes; the earlier output is listed ---
     let ran = admin(&hub, Some(&dir), &["run", "--wait"]).ok();
@@ -986,18 +1015,18 @@ fn a_run_publishes_new_output_and_outputs_beyond_those_kept_are_removed() {
     );
 
     // --- beyond `outputs_kept`: never the current or the one before ---
+    // An output that was replaced stays for ten minutes, for the requests
+    // that still read it, so its removal is not seen in the time of this
+    // test: `openseat-deploy` tests it with a clock it moves
+    // (`outputs_beyond_what_is_kept_are_deleted_but_never_the_last_two`).
+    // Here: one output is kept by the setting, and the two newest are
+    // there whatever it says.
     admin(&hub, Some(&dir), &["run", "--wait"]).ok();
-    let third = hub.wait_for("the oldest output to be removed", LONG, || {
-        let all = outputs(&hub, space);
-        (all.len() == 2).then_some(all)
-    });
+    let third = outputs(&hub, space);
+    assert!(third.len() >= 2, "{third:?}");
     assert_eq!(third[0]["current"], true);
     assert_eq!(third[1]["id"], second[0]["id"], "the one before stays");
-    let removed = first[0]["id"].as_str().unwrap();
-    let mut left = Vec::new();
-    files_named(&hub.data_dir().join("spaces"), removed, &mut left);
-    files_named(&hub.data_dir().join("outputs"), removed, &mut left);
-    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(third.iter().filter(|o| o["current"] == true).count(), 1);
     assert!(page(&hub, space).contains("VERSION-ONE"));
 }
 
@@ -1037,7 +1066,8 @@ fn a_late_run_of_an_old_version_does_not_replace_the_output_and_rollback_serves_
     assert_eq!(current.len(), 1);
     assert_eq!(current[0]["version"], 2);
     assert!(
-        all.iter().any(|o| o["run_id"] == late["id"] && o["current"] == false),
+        all.iter()
+            .any(|o| o["run_id"] == late["id"] && o["current"] == false),
         "its output is kept, not served: {all:?}"
     );
 
@@ -1126,7 +1156,10 @@ fn a_failing_render_over_a_space_with_output_fails_the_deployment_and_changes_no
     deploy(&hub, &dir);
     let marker = "OPENSEAT_FIXTURE quarto-markdown";
     assert!(page(&hub, space).contains(marker));
-    let etag = get(&hub, space, "/", &[]).header("etag").unwrap().to_owned();
+    let etag = get(&hub, space, "/", &[])
+        .header("etag")
+        .unwrap()
+        .to_owned();
 
     std::fs::copy(
         repo_fixture("failing-render").join("report.qmd"),
@@ -1139,7 +1172,11 @@ fn a_failing_render_over_a_space_with_output_fails_the_deployment_and_changes_no
     assert!(failed.stderr.contains("run.failed"), "{}", failed.all());
     assert!(failed.stderr.contains("fault: bundle"), "{}", failed.all());
     // Quarto's own words are in the log the publisher is shown.
-    assert!(failed.all().contains("missing-part.qmd"), "{}", failed.all());
+    assert!(
+        failed.all().contains("missing-part.qmd"),
+        "{}",
+        failed.all()
+    );
 
     let described = api(&hub, "GET", &format!("/api/v1/spaces/{space}")).json();
     assert_eq!(described["active_version"], 1, "{described}");
@@ -1170,7 +1207,11 @@ fn plant(hub: &Hub, dir: &Path, space: &str, what: &str, more: &[(&str, &str)]) 
     set(dir, "launch", "env", env);
     let failed = admin(hub, Some(dir), &["deploy"]);
     assert_eq!(failed.code, 1, "{what}: {}", failed.all());
-    assert!(failed.stderr.contains("phase: start"), "{what}: {}", failed.all());
+    assert!(
+        failed.stderr.contains("phase: start"),
+        "{what}: {}",
+        failed.all()
+    );
     let all = runs(hub, space);
     assert_eq!(all[0]["state"], "failed", "{what}: {}", all[0]);
     assert!(all[0]["output_id"].is_null(), "{what}: {}", all[0]);
@@ -1212,12 +1253,14 @@ fn hostile_output_is_refused_and_nothing_outside_the_tree_changes() {
     files_named(&hub.data_dir(), "notes.txt", &mut found);
     let victim_file = found
         .into_iter()
-        .find(|path| !path.starts_with(hub.data_dir().join("bundles")) && {
-            // The published copy, not the bundle's.
-            path.components().any(|c| {
-                let name = c.as_os_str().to_string_lossy();
-                name == "outputs" || name == "current"
-            })
+        .find(|path| {
+            !path.starts_with(hub.data_dir().join("bundles")) && {
+                // The published copy, not the bundle's.
+                path.components().any(|c| {
+                    let name = c.as_os_str().to_string_lossy();
+                    name == "outputs" || name == "current"
+                })
+            }
         })
         .expect("the other space's output is on disk");
     let victim_before = std::fs::read(&victim_file).unwrap();
@@ -1231,12 +1274,18 @@ fn hostile_output_is_refused_and_nothing_outside_the_tree_changes() {
 
     let space = "hostile";
     let dir = hostile_space(&hub, space);
-    let etag = get(&hub, space, "/", &[]).header("etag").unwrap().to_owned();
+    let etag = get(&hub, space, "/", &[])
+        .header("etag")
+        .unwrap()
+        .to_owned();
     let victim_path = victim_file.display().to_string();
     let outside_path = outside.display().to_string();
     for (what, more) in [
         ("link", vec![]),
-        ("link-to-space", vec![("HOSTILE_TARGET", victim_path.as_str())]),
+        (
+            "link-to-space",
+            vec![("HOSTILE_TARGET", victim_path.as_str())],
+        ),
         ("pipe", vec![]),
         ("setuid", vec![]),
         ("hardlink", vec![("HOSTILE_TARGET", outside_path.as_str())]),

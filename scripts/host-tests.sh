@@ -62,11 +62,18 @@
 #   OPENSEAT_TEST_RENV_VERSION   the renv version that repository holds, where
 #                        it is not the Hub's default.
 #   OPENSEAT_SKIP_R_TESTS=1      skip the R tests, and say so.
+#   OPENSEAT_TEST_QUARTO         the path of the `quarto` program (1.11.9).
+#   OPENSEAT_TEST_PANDOC         the path of the `pandoc` program (3.9).
+#                        Each is listed as a tool of the test configuration.
+#                        Without one, the tests that need it are skipped and
+#                        say so.
 #   SSL_CERT_FILE, UV_NATIVE_TLS, UV_SYSTEM_CERTS   given to the helper, and by
 #                        it to builds, as at a site whose network inspects TLS.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
+# Where cargo builds: the helper and the CLI are run from there.
+target=${CARGO_TARGET_DIR:-$repo/target}
 work=${OPENSEAT_HOST_WORK:-$repo/target/host-tests}
 ns_dir=${OPENSEAT_NS_DIR:-$work}
 mode=namespace
@@ -150,12 +157,29 @@ if [ -n "$inner" ]; then
     say "NOTE: there is no R on the PATH: the R tests fail, or are skipped with OPENSEAT_SKIP_R_TESTS=1"
   fi
 
+  # Quarto and pandoc, when the variables name them. The tests that
+  # render documents are skipped, and say so, without them.
+  tools_config=
+  tool() { # name, variable
+    local program=${!2:-}
+    [ -n "$program" ] || { say "NOTE: $2 is not set: the tests that need $1 are skipped"; return 0; }
+    [ -x "$program" ] || die "$2 names $program, which cannot be run"
+    program=$(readlink -f "$program")
+    local tool_version
+    tool_version=$("$program" --version | awk 'NR == 1 { print $NF }')
+    [ -n "$tool_version" ] || die "cannot read the version of $program"
+    tools_config+=$(printf '\n[[tools.installed]]\nname = "%s"\nversion = "%s"\npath = "%s"\n' "$1" "$tool_version" "$(dirname "$program")")
+    say "$1 $tool_version at $program"
+  }
+  tool quarto OPENSEAT_TEST_QUARTO
+  tool pandoc OPENSEAT_TEST_PANDOC
+
   install -d -m 0755 "$state" "$state/bin"
   install -m 0755 "$uv" "$state/bin/uv"
   install -m 0755 "$repo/tests/fixtures/hostile/build/build-step.py" "$state/bin/hostile-build-step"
   for data in data hostile-data; do
     install -d -o openseat -g openseat -m 0700 "$state/$data"
-    for d in bundles envs builds spaces logs logs/instances logs/builds logs/deployments; do
+    for d in bundles envs builds spaces runs logs logs/instances logs/builds logs/deployments logs/runs; do
       install -d -o openseat -g openseat -m 0700 "$state/$data/$d"
     done
   done
@@ -204,6 +228,7 @@ $r_platform_line
 [tools]
 uv = "$3"
 $renv_line
+$tools_config
 
 [[backends]]
 name = "systemd"
@@ -218,7 +243,7 @@ TOML
 
   stop_all() {
     systemctl stop openseat-test-helper.service openseat-test-hostile-helper.service 2>/dev/null || true
-    systemctl stop 'openseat-i-*.service' 'openseat-b-*.service' 'openseat-p-*.service' 2>/dev/null || true
+    systemctl stop 'openseat-i-*.service' 'openseat-b-*.service' 'openseat-p-*.service' 'openseat-r-*.service' 2>/dev/null || true
     # The network units of instances; each removes its namespace as it stops.
     systemctl stop 'openseat-n-*.service' 2>/dev/null || true
     systemctl reset-failed 'openseat-*' 2>/dev/null || true
@@ -231,7 +256,7 @@ TOML
   install -d -o openseat -g openseat -m 0711 /run/openseat /run/openseat/i /run/openseat-hostile /run/openseat-hostile/i
   install -d -o root -g openseat -m 0750 /run/openseat-helper
 
-  helper=$repo/target/debug/openseat-helper
+  helper=$target/debug/openseat-helper
   # What an operator behind a TLS-inspecting network sets on the helper's unit.
   pass=()
   for name in SSL_CERT_FILE UV_NATIVE_TLS UV_SYSTEM_CERTS; do
@@ -262,7 +287,7 @@ TOML
   export OPENSEAT_HOST_HOSTILE_CONFIG="$state/hostile-build.toml"
   export OPENSEAT_HOST_HOSTILE_SOCKET=/run/openseat-helper/hostile-build.sock
   export OPENSEAT_HOST_HOSTILE_RUN_DIR=/run/openseat-hostile
-  export OPENSEAT_CLI_BINARY="$repo/target/debug/openseat"
+  export OPENSEAT_CLI_BINARY="$target/debug/openseat"
   unset OPENSEAT_SKIP_HOST_TESTS
 
   failed=0; ran=0

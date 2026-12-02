@@ -5,6 +5,9 @@
 //! What must hold everywhere:
 //!
 //! *   the lifecycle cases, and adoption by a second backend object;
+//! *   the cases of runs: a result with its exit code, the time limit,
+//!     a stop, the output handed over or refused, and a run that ends
+//!     while no backend object is there;
 //! *   the helper's probe runs and no protection it declares present is
 //!     violated by the suite's own attempt;
 //! *   the suite's attempts on the filesystem view, the users, the socket
@@ -24,7 +27,7 @@ mod host;
 use host::{Host, host_tests_can_run, missing_controllers, should_run};
 use openseat_exec::backend::{Backend, Protection};
 use openseat_exec::conformance::protections::{self, Outcome};
-use openseat_exec::conformance::{Harness, lifecycle};
+use openseat_exec::conformance::{Harness, lifecycle, runs};
 use openseat_exec::systemd::protocol::ProbeOutcome;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -40,6 +43,12 @@ async fn the_systemd_backend_passes_the_conformance_suite() {
     let first = host.backend();
     lifecycle::run_all(&first, &harness).await;
     lifecycle::adopts_after_restart(|| host.backend(), &harness).await;
+
+    // Runs: to completion with their result, at the time limit, stopped,
+    // with output handed over or refused, and outliving a backend object
+    // as they outlive a Hub.
+    runs::run_all(&first, &harness).await;
+    runs::outlives_the_backend_object(|| host.backend(), &harness).await;
 
     // Before a probe nothing is declared.
     assert_eq!(first.capabilities().missing(&Protection::ALL).len(), 6);
