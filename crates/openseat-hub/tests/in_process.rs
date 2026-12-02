@@ -180,7 +180,8 @@ fn concrete(template: &str) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_route_of_the_api_is_mounted() {
     let fixture = fixture().await;
-    assert_eq!(ROUTES.len(), 48);
+    // 48 of stage 1 and sign-in, and the six of runs and outputs.
+    assert_eq!(ROUTES.len(), 54);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];
@@ -862,7 +863,18 @@ async fn roles_scopes_revisions_and_limits_are_enforced() {
         .collect();
     assert_eq!(
         names,
-        ["fastapi", "plumber", "shiny-python", "shiny-r", "streamlit"]
+        [
+            "fastapi",
+            "plumber",
+            "quarto",
+            "rmarkdown",
+            "script-bash",
+            "script-python",
+            "script-r",
+            "shiny-python",
+            "shiny-r",
+            "streamlit"
+        ]
     );
 
     // --- settings of a space that is not deployed apply at once ---

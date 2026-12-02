@@ -2081,6 +2081,7 @@ path = "/usr/bin/python3.12"
                 || setting.starts_with("tls_")
                 || setting.starts_with("version")
                 || setting.starts_with("path")
+                || setting.starts_with("name")
             {
                 continue;
             }
@@ -2099,9 +2100,18 @@ path = "/usr/bin/python3.12"
             .replace("# tls_cert", "tls_cert")
             .replace("# tls_key", "tls_key")
             .replace("# [[interpreters.r]]", "[[interpreters.r]]")
+            .replace("# [[tools.installed]]", "[[tools.installed]]")
+            .replace("# name", "name")
             .replace("# version", "version")
             .replace("# path", "path");
         let config = HubConfig::parse(&both).unwrap();
+        let tools: Vec<(&str, &str)> = config
+            .tools
+            .installed
+            .iter()
+            .map(|tool| (tool.name.as_str(), tool.version.as_str()))
+            .collect();
+        assert_eq!(tools, [("quarto", "1.11.9"), ("pandoc", "3.9")]);
         assert_eq!(
             config.content.tls_key.as_deref(),
             Some(Path::new("/etc/openseat/tls/apps.key"))
