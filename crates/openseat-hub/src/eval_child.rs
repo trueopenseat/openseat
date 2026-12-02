@@ -429,12 +429,15 @@ impl Checker {
                     .await;
                 said
             };
-            let ((), output, said) = tokio::join!(write, read, diagnose);
+            let ((), output) = tokio::join!(write, read);
             let output = output?;
             if output.len() as u64 > MAX_MESSAGE_BYTES {
                 // It would wait for ever for its output to be read.
                 return Ok(None);
             }
+            // What the Rust runtime says before it gives up is a line or
+            // two, written after the output was closed or instead of it.
+            let said = diagnose.await;
             let status = child.wait().await?;
             Ok::<_, std::io::Error>(Some((status, output, said)))
         };
@@ -698,6 +701,167 @@ mod tests {
             "{:?}",
             result.errors
         );
+    }
+
+    fn setting() -> CheckSetting {
+        CheckSetting {
+            builtin: Vec::new(),
+            space_kinds: BTreeMap::new(),
+            platform: Platform::default(),
+            limits: Limits::default(),
+        }
+    }
+
+    fn request() -> CheckRequest {
+        CheckRequest {
+            source: "x".into(),
+            file: None,
+            project: None,
+        }
+    }
+
+    #[test]
+    fn where_limits_cannot_be_set_a_check_is_refused_unless_the_configuration_allows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // The stand-in fails as a probe, and leaves a file when it is
+        // asked to evaluate.
+        let ran = dir.path().join("evaluated");
+        let program = script(
+            dir.path(),
+            &format!(
+                "if [ \"$2\" = --probe ]; then exit 1; fi\n/usr/bin/touch {}\necho '{{\"errors\":[]}}'",
+                ran.display()
+            ),
+        );
+        let checker = Checker::new(program);
+        let runtime = runtime();
+        assert!(!runtime.block_on(checker.limits_available()));
+        let refused = runtime.block_on(checker.check(request(), setting(), false));
+        assert!(
+            refused.errors[0].message.contains("the check is refused"),
+            "{:?}",
+            refused.errors
+        );
+        assert!(
+            refused.errors[0]
+                .message
+                .contains("content_types.check_without_limits"),
+            "{:?}",
+            refused.errors
+        );
+        assert!(!ran.exists(), "nothing was evaluated");
+        let allowed = runtime.block_on(checker.check(request(), setting(), true));
+        assert!(allowed.errors.is_empty(), "{:?}", allowed.errors);
+        assert!(ran.exists());
+        // The operator's own files are still tried in a child.
+        assert_eq!(
+            runtime.block_on(checker.vet("a.star", "x", &Limits::default())),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_probe_that_could_not_be_started_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let checker = Checker::new(dir.path().join("child.sh"));
+        let runtime = runtime();
+        assert!(!runtime.block_on(checker.limits_available()));
+        // The program appears: what the first attempt found is not kept.
+        script(dir.path(), "exit 0");
+        assert!(runtime.block_on(checker.limits_available()));
+        // An answer, once given, is kept.
+        script(dir.path(), "exit 1");
+        assert!(runtime.block_on(checker.limits_available()));
+    }
+
+    #[test]
+    fn a_child_that_writes_more_than_a_result_may_be_is_stopped_and_said_to_be_too_large() {
+        let dir = tempfile::tempdir().unwrap();
+        let checker = Checker::new(script(dir.path(), "exec /usr/bin/yes"));
+        let started = std::time::Instant::now();
+        let outcome = runtime().block_on(checker.run_child(b"{}", Duration::from_secs(60)));
+        assert_eq!(outcome, Err(ChildFailure::TooLarge));
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(
+            ChildFailure::TooLarge
+                .message(Duration::from_secs(1))
+                .contains("larger than 16 MiB")
+        );
+    }
+
+    #[test]
+    fn how_a_child_ended_decides_what_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let cases: [(&str, ChildFailure); 4] = [
+            (
+                "echo \"thread 'x' has overflowed its stack\" >&2; kill -ABRT $$",
+                ChildFailure::Stack,
+            ),
+            ("kill -SEGV $$", ChildFailure::Stack),
+            (
+                "echo 'memory allocation of 16000000000 bytes failed' >&2; kill -ABRT $$",
+                ChildFailure::Memory,
+            ),
+            ("kill -KILL $$", ChildFailure::Memory),
+        ];
+        for (body, expected) in cases {
+            let checker = Checker::new(script(dir.path(), body));
+            let outcome = runtime.block_on(checker.run_child(b"{}", Duration::from_secs(10)));
+            assert_eq!(outcome, Err(expected), "{body}");
+        }
+        let stack = ChildFailure::Stack.message(Duration::from_secs(1));
+        assert!(
+            stack.contains("used up its stack") && !stack.contains("memory"),
+            "{stack}"
+        );
+        let memory = ChildFailure::Memory.message(Duration::from_secs(1));
+        assert!(memory.contains("larger than the memory"), "{memory}");
+    }
+
+    #[test]
+    fn few_checks_wait_for_their_turn_and_a_further_one_is_told_to_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        // Each check takes a second.
+        let program = script(
+            dir.path(),
+            "if [ \"$2\" = --probe ]; then exit 0; fi\n/bin/sleep 1\necho '{\"errors\":[]}'",
+        );
+        let checker = std::sync::Arc::new(Checker::new(program));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let results = runtime.block_on(async {
+            assert!(checker.limits_available().await);
+            let mut tasks = Vec::new();
+            for _ in 0..(MAX_WAITING + 6) {
+                let checker = std::sync::Arc::clone(&checker);
+                tasks.push(tokio::spawn(async move {
+                    checker.check(request(), setting(), false).await
+                }));
+            }
+            let mut results = Vec::new();
+            for task in tasks {
+                results.push(task.await.unwrap());
+            }
+            results
+        });
+        let refused = results
+            .iter()
+            .filter(|r| {
+                r.errors
+                    .first()
+                    .is_some_and(|e| e.message.contains("try again in a minute"))
+            })
+            .count();
+        let done = results.iter().filter(|r| r.errors.is_empty()).count();
+        // One runs and at most `MAX_WAITING` wait; the others are sent
+        // away at once, and each that was let in gets its result.
+        assert_eq!(done + refused, results.len(), "{results:?}");
+        assert!(refused >= 5, "{refused} of {} were refused", results.len());
+        assert!(done >= 1 && done <= MAX_WAITING + 1, "{done} were done");
     }
 
     #[test]

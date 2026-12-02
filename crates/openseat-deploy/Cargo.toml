@@ -23,6 +23,9 @@ serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true
 tokio.workspace = true
+# The full diagnostic of a fault in an operator's definition goes to the
+# Hub's log and not to the publisher.
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

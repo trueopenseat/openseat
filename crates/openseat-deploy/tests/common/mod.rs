@@ -321,6 +321,8 @@ pub struct Hub {
     pub dispatcher: Dispatcher,
     pub envs: Arc<EnvBuilder>,
     pub deployer: Deployer<SqliteStore>,
+    /// The content types the deployer plans with.
+    pub registry: Arc<Registry>,
     pub user: UserId,
 }
 
@@ -388,12 +390,13 @@ impl Hub {
             build_settings(),
             platform(),
         ));
+        let registry = Arc::new(Registry::builtin().unwrap());
         let deployer = Deployer::new(Parts {
             store: host.store.clone(),
             backend: Arc::new(host.backend.clone()),
             environments: envs.clone(),
             dispatcher: dispatcher.clone(),
-            registry: Arc::new(Registry::builtin().unwrap()),
+            registry: registry.clone(),
             sealer: host.keys.sealer(),
             events: events.clone(),
             clock: Arc::new(host.clock.clone()),
@@ -413,6 +416,7 @@ impl Hub {
             dispatcher,
             envs,
             deployer,
+            registry,
         }
     }
 

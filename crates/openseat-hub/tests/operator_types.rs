@@ -101,6 +101,11 @@ async fn fixture(before: impl FnOnce(&Path)) -> Fixture {
     Arc::get_mut(&mut app)
         .expect("nothing else holds the Hub's state yet")
         .checker = Checker::new(env!("CARGO_BIN_EXE_openseat-hub"));
+    // What `before` put into the directory is loaded now: at the start
+    // above, the child was this test program, which is no Hub. That a
+    // Hub loads its directory when it starts is shown with the real
+    // program, in `e2e_operator_types.rs`.
+    openseat_hub::content_dir::load(&app).await.unwrap();
     let otp = app.auth.init_admin("admin", None).await.unwrap().password;
     let admin = token_for(&app, &otp, true).await;
     Fixture {
@@ -164,7 +169,7 @@ fn names(list: &serde_json::Value) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_definition_in_the_directory_is_loaded_when_the_hub_starts() {
+async fn a_definition_in_the_directory_is_loaded_and_listed() {
     let fixture = fixture(|types| {
         std::fs::write(types.join("flask.star"), flask_star()).unwrap();
         std::fs::write(types.join("notes.txt"), "not a definition").unwrap();
@@ -372,4 +377,268 @@ async fn check_and_reload_need_a_credential_and_refuse_an_unknown_field() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], "request.invalid");
+}
+
+/// A token of the administrator's without the `admin` scope: its holder
+/// reads and deploys, and administers nothing.
+async fn plain_token(fixture: &Fixture) -> String {
+    fixture
+        .app
+        .auth
+        .exchange_password(
+            &TokenRequest {
+                username: "admin".to_owned(),
+                password: PASSWORD.to_owned(),
+                label: "plain".to_owned(),
+                admin: false,
+            },
+            [127, 0, 0, 1].into(),
+        )
+        .await
+        .unwrap()
+        .token
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_names_files_and_their_errors_to_administrators_only() {
+    let fixture = fixture(|types| {
+        std::fs::write(types.join("flask.star"), flask_star()).unwrap();
+        std::fs::write(types.join("broken.star"), "def (").unwrap();
+    })
+    .await;
+    // The installed file gets an error: its earlier definition is kept,
+    // with the error beside it.
+    std::fs::write(fixture.types().join("flask.star"), "secret = 1\ndef (").unwrap();
+    reload(&fixture).await;
+
+    let (_, for_admin) = send(
+        &fixture,
+        "GET",
+        "/api/v1/content-types",
+        Some(&fixture.admin),
+        None,
+    )
+    .await;
+    let flask = |list: &serde_json::Value| {
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "flask")
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(flask(&for_admin)["file"], "flask.star");
+    assert!(flask(&for_admin)["load_error"].is_string(), "{for_admin}");
+    assert_eq!(for_admin["skipped"][0]["file"], "broken.star");
+
+    let plain = plain_token(&fixture).await;
+    let (status, for_others) =
+        send(&fixture, "GET", "/api/v1/content-types", Some(&plain), None).await;
+    assert_eq!(status, StatusCode::OK);
+    // The type is listed, as a type of the operator's, and nothing of
+    // the server's files.
+    assert_eq!(flask(&for_others)["origin"], "operator");
+    assert!(flask(&for_others).get("file").is_none(), "{for_others}");
+    assert!(
+        flask(&for_others).get("load_error").is_none(),
+        "{for_others}"
+    );
+    assert!(for_others.get("skipped").is_none(), "{for_others}");
+    let text = for_others.to_string();
+    assert!(!text.contains(".star"), "{text}");
+    assert_eq!(names(&for_others), names(&for_admin));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_who_may_not_check_or_detect_is_refused_before_the_body_is_read() {
+    let fixture = fixture(|_| {}).await;
+    let plain = plain_token(&fixture).await;
+    // A body larger than either route takes. Were it read first, the
+    // answer would be about the body.
+    let huge = Body::from(vec![b'x'; 8 * 1024 * 1024]);
+    let ask = |path: &'static str, token: Option<String>, body: Body| {
+        let router = fixture.router.clone();
+        async move {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json");
+            if let Some(token) = token {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            let mut request = request.body(body).unwrap();
+            request.extensions_mut().insert(Ctx {
+                request_id: "test-request".to_owned(),
+                client: [127, 0, 0, 1].into(),
+                https: false,
+            });
+            router.oneshot(request).await.unwrap().status()
+        }
+    };
+    assert_eq!(
+        ask("/api/v1/content-types/check", None, huge).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let huge = || Body::from(vec![b'x'; 8 * 1024 * 1024]);
+    assert_eq!(
+        ask("/api/v1/content-types/check", Some(plain), huge()).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        ask("/api/v1/content-types/detect", None, huge()).await,
+        StatusCode::UNAUTHORIZED
+    );
+    // An administrator's body of that size is refused for its size.
+    assert_eq!(
+        ask(
+            "/api/v1/content-types/check",
+            Some(fixture.admin.clone()),
+            huge()
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_file_name_of_a_check_is_a_plain_name() {
+    let fixture = fixture(|_| {}).await;
+    for name in [
+        "../../etc/passwd",
+        "a b.star",
+        "x\u{1b}[31m.star",
+        "-rf.star",
+    ] {
+        let (status, body) = send(
+            &fixture,
+            "POST",
+            "/api/v1/content-types/check",
+            Some(&fixture.admin),
+            Some(serde_json::json!({"source": flask_star(), "file": name})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {body}");
+        assert_eq!(body["code"], "request.invalid");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_reloads_at_once_the_later_file_is_the_one_in_use() {
+    let fixture = fixture(|_| {}).await;
+    let version = |fixture: &Fixture| {
+        fixture
+            .app
+            .registry
+            .get("flask")
+            .map(|t| t.definition_version)
+    };
+    for round in 0..5 {
+        let first = format!("1.{round}.0");
+        let second = format!("1.{round}.1");
+        std::fs::write(
+            fixture.types().join("flask.star"),
+            flask_star().replace("1.0.0", &first),
+        )
+        .unwrap();
+        // The first reload is on its way, with the first text read or
+        // about to be, when the file changes and a second one starts.
+        let earlier = openseat_hub::content_dir::load(&fixture.app);
+        let later = async {
+            tokio::task::yield_now().await;
+            std::fs::write(
+                fixture.types().join("flask.star"),
+                flask_star().replace("1.0.0", &second),
+            )
+            .unwrap();
+            openseat_hub::content_dir::load(&fixture.app).await
+        };
+        let (earlier, later) = tokio::join!(earlier, later);
+        earlier.unwrap();
+        later.unwrap();
+        assert_eq!(version(&fixture).as_deref(), Some(second.as_str()));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hub_s_check_lists_the_operator_s_types_and_judges_owners_by_the_hub_s_user() {
+    use openseat_hub::check::check_content_types;
+    let fixture = fixture(|types| {
+        std::fs::write(types.join("flask.star"), flask_star()).unwrap();
+        std::fs::write(types.join("broken.star"), "x = 1\ndef (").unwrap();
+        std::fs::write(
+            types.join("deep.star"),
+            format!("x = {}1{}\n", "(".repeat(100_000), ")".repeat(100_000)),
+        )
+        .unwrap();
+    })
+    .await;
+    let checker = &fixture.app.checker;
+    let config = &fixture.app.config;
+    let (mut text, mut problems) = (String::new(), 0);
+    check_content_types(&mut text, config, checker, &mut problems).await;
+    assert!(text.contains("  flask.star: type `flask`"), "{text}");
+    assert!(text.contains("PROBLEM: broken.star: line 2: "), "{text}");
+    assert!(text.contains("PROBLEM: deep.star: line 1: "), "{text}");
+    assert!(text.contains("levels deep"), "{text}");
+    assert_eq!(problems, 2);
+
+    // A directory any user can write is a problem as a whole.
+    std::fs::set_permissions(fixture.types(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let (mut text, mut problems) = (String::new(), 0);
+    check_content_types(&mut text, config, checker, &mut problems).await;
+    assert!(text.contains("PROBLEM: "), "{text}");
+    assert!(!text.contains("flask.star"), "{text}");
+    assert_eq!(problems, 1);
+
+    // No directory: no operator types, and no problem.
+    let mut absent = config.clone();
+    absent.content_types.dir = fixture.types().join("absent");
+    std::fs::set_permissions(fixture.types(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (mut text, mut problems) = (String::new(), 0);
+    check_content_types(&mut text, &absent, checker, &mut problems).await;
+    assert!(text.contains("  none"), "{text}");
+    assert_eq!(problems, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_of_a_running_hub_inherits_nothing_but_its_three_pipes() {
+    let fixture = fixture(|_| {}).await;
+    // The Hub of this fixture has its database, its keys and its log
+    // files open. A stand-in for the child writes down what it was
+    // given.
+    let seen = fixture.dir.path().join("descriptors");
+    let script = fixture.dir.path().join("child.sh");
+    // The shell becomes `ls`, which lists what it has open: what the
+    // shell was given, its output in the place of one pipe, and the
+    // directory it is listing.
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nexec /bin/ls -l /proc/self/fd > {}\n",
+            seen.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let checker = Checker::new(&script);
+    let _ = checker
+        .vet("a.star", "x = 1", fixture.app.registry.limits())
+        .await;
+    let listed = std::fs::read_to_string(&seen).unwrap();
+    let mut pipes = 0;
+    for line in listed.lines().filter(|line| line.contains(" -> ")) {
+        let (before, target) = line.rsplit_once(" -> ").unwrap();
+        let number: u32 = before.rsplit(' ').next().unwrap().parse().unwrap();
+        if number <= 2 && target.starts_with("pipe:") {
+            pipes += 1;
+            continue;
+        }
+        let its_own = target.ends_with("descriptors") || target.starts_with("/proc/");
+        assert!(
+            its_own,
+            "the child was given descriptor {number}: {target}\n{listed}"
+        );
+    }
+    assert_eq!(pipes, 2, "{listed}");
 }

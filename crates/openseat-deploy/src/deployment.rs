@@ -165,7 +165,9 @@ impl<S: Store + 'static> Deployer<S> {
                 }
                 return Ok((space, false));
             }
-            if self.inner.registry.get(content_type).is_none() {
+            // Read once: the set of types may be replaced at any moment,
+            // and the space gets the kind of the type that was found.
+            let Some(defined) = self.inner.registry.get(content_type) else {
                 return Err(Error::new(
                     ErrorCode::PlanUnknownType,
                     format!(
@@ -174,7 +176,7 @@ impl<S: Store + 'static> Deployer<S> {
                         content_type.escape_default()
                     ),
                 ));
-            }
+            };
             let now = self.now();
             let space = Space {
                 id: SpaceId::new(),
@@ -183,9 +185,10 @@ impl<S: Store + 'static> Deployer<S> {
                 revision: 1,
                 name: name.clone(),
                 content_type: content_type.to_owned(),
-                kind: match self.inner.registry.get(content_type) {
-                    Some(info) if info.kind == "job" => SpaceKind::Job,
-                    _ => SpaceKind::Service,
+                kind: if defined.kind == "job" {
+                    SpaceKind::Job
+                } else {
+                    SpaceKind::Service
                 },
                 title: title.clone(),
                 owner_id: owner,
@@ -636,6 +639,36 @@ impl<S: Store + 'static> Deployer<S> {
         activated
     }
 
+    /// What a publisher is told when the definition of an operator's
+    /// type is at fault. The evaluator's full diagnostic quotes lines of
+    /// the definition, a file of the server that a publisher cannot
+    /// read; it goes to the Hub's log, and the publisher gets the first
+    /// line. An administrator sees the whole with
+    /// `openseat content-types check <file> --project <dir>`.
+    fn without_operator_source(&self, space: &Space, mut error: Error) -> Error {
+        let of_the_definition = matches!(
+            error.code,
+            ErrorCode::PlanScriptError | ErrorCode::PlanScriptLimit
+        );
+        let operator = self
+            .inner
+            .registry
+            .get(&space.content_type)
+            .is_some_and(|info| info.origin == openseat_content::Origin::Operator);
+        if of_the_definition && operator && error.detail.is_some() {
+            tracing::warn!(
+                space = %space.name,
+                content_type = %space.content_type,
+                detail = ?error.detail,
+                "the operator's content type `{}` failed to plan: {}",
+                space.content_type,
+                error.message
+            );
+            error.detail = None;
+        }
+        error
+    }
+
     /// The plan phase: the project file, the content type's plan, and the
     /// settings checked against the operator's limits.
     async fn plan(
@@ -670,7 +703,36 @@ impl<S: Store + 'static> Deployer<S> {
             registry.plan(&content_type, &facts, &runtime, &info, &platform)
         })
         .await
-        .map_err(|e| Error::new(ErrorCode::PlanScriptError, format!("planning failed: {e}")))??;
+        .map_err(|e| Error::new(ErrorCode::PlanScriptError, format!("planning failed: {e}")))?
+        .map_err(|error| self.without_operator_source(space, error))?;
+        // A space is a service or a job for good: its address, its
+        // instances or its runs depend on it. The set of types can be
+        // replaced between the creation of a space and its plan, so the
+        // rule that a type keeps its kind is held here, where a plan is
+        // accepted, and not only when definitions are loaded.
+        let planned_kind = match &plan {
+            VersionPlan::Service(_) => SpaceKind::Service,
+            VersionPlan::Job(_) => SpaceKind::Job,
+        };
+        if planned_kind != space.kind {
+            let word = |kind: SpaceKind| match kind {
+                SpaceKind::Service => "service",
+                SpaceKind::Job => "job",
+            };
+            return Err(Error::new(
+                ErrorCode::PlanScriptError,
+                format!(
+                    "the content type `{}` now plans a {}, but the space `{}` is a {}, and a \
+                     space cannot change its kind. The type's definition was replaced after the \
+                     space was made. An administrator can put the earlier definition back; \
+                     otherwise delete the space and deploy again",
+                    space.content_type.escape_default(),
+                    word(planned_kind),
+                    space.name,
+                    word(space.kind),
+                ),
+            ));
+        }
 
         let definition = inner
             .registry

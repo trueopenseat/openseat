@@ -1308,3 +1308,107 @@ async fn deleting_a_job_space_ends_its_runs_and_removes_its_outputs() {
     assert_eq!(hub.store.run(run.id).await.unwrap(), None);
     assert_eq!(served(&hub, space.id), StaticContent::NotAJob);
 }
+
+/// An operator's definition of the type `nightly`, as a service or as a
+/// job.
+fn nightly_definition(kind: &str) -> String {
+    let (declared, plan) = if kind == "job" {
+        (
+            "kind = \"job\"",
+            "job_plan(environment = no_environment(), run = run(command = [\"/bin/true\"]))",
+        )
+    } else {
+        (
+            "kind = \"service\", slot_unit = \"request\"",
+            "service_plan(environment = python_uv(lockfile = \"uv.lock\", python = None), \
+             launch = launch(command = [\"{env}/bin/python\"], listen = unix_socket()), \
+             readiness = http_get(path = \"/\"))",
+        )
+    };
+    format!(
+        "content_type(name = \"nightly\", api_version = 1, definition_version = \"1\", {declared})\n\
+         def detect(bundle):\n    return None\n\
+         def plan(ctx):\n    return {plan}\n"
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plan_of_another_kind_than_the_space_has_is_refused_when_the_type_was_replaced_meanwhile()
+{
+    use openseat_content::{FileOutcome, OperatorFile};
+    let hub = Hub::new().await;
+    let no_spaces = std::collections::BTreeMap::new();
+    let loaded = hub.registry.replace(
+        &[OperatorFile::new(
+            "nightly.star",
+            nightly_definition("service"),
+        )],
+        &no_spaces,
+    );
+    assert_eq!(loaded[0].outcome, FileOutcome::Loaded, "{loaded:?}");
+    let space = job_space(&hub, "nightly", "nightly").await;
+    assert_eq!(space.kind, openseat_store::model::SpaceKind::Service);
+
+    // A reload that looked for spaces of the type before this one was
+    // made: it knows of none, and lets the type become a job's.
+    let loaded = hub.registry.replace(
+        &[OperatorFile::new("nightly.star", nightly_definition("job"))],
+        &no_spaces,
+    );
+    assert_eq!(loaded[0].outcome, FileOutcome::Loaded, "{loaded:?}");
+
+    let project = job_project("nightly", "nightly", "");
+    let begun = hub.begin(space.id, &[("openseat.toml", &project)]).await;
+    let ended = hub.finish(begun.id).await;
+    let error = hub
+        .assert_failed(
+            &ended,
+            openseat_types::ErrorCode::PlanScriptError,
+            openseat_types::api::Phase::Plan,
+        )
+        .await;
+    assert!(
+        error.message.contains("now plans a job") && error.message.contains("is a service"),
+        "{}",
+        error.message
+    );
+    // Nothing of a job was made of the service.
+    assert_eq!(hub.reload(space.id).await.kind, space.kind);
+    assert!(hub.fake.run_specs().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_in_an_operator_s_definition_reaches_the_publisher_without_lines_of_the_definition()
+{
+    use openseat_content::{FileOutcome, OperatorFile};
+    let hub = Hub::new().await;
+    // The definition loads; its `plan` fails when it is called, on a
+    // line that holds something of the operator's.
+    let definition = "content_type(name = \"nightly\", api_version = 1, \
+         definition_version = \"1\", kind = \"job\")\n\
+         def detect(bundle):\n    return None\n\
+         def plan(ctx):\n    return 1 + \"registry.internal.example\"\n";
+    let loaded = hub.registry.replace(
+        &[OperatorFile::new("nightly.star", definition)],
+        &std::collections::BTreeMap::new(),
+    );
+    assert_eq!(loaded[0].outcome, FileOutcome::Loaded, "{loaded:?}");
+    let space = job_space(&hub, "nightly", "nightly").await;
+    let project = job_project("nightly", "nightly", "");
+    let begun = hub.begin(space.id, &[("openseat.toml", &project)]).await;
+    let ended = hub.finish(begun.id).await;
+    let error = hub
+        .assert_failed(
+            &ended,
+            openseat_types::ErrorCode::PlanScriptError,
+            openseat_types::api::Phase::Plan,
+        )
+        .await;
+    let shown = serde_json::to_string(&error).unwrap();
+    assert!(!shown.contains("registry.internal.example"), "{shown}");
+    assert!(!shown.contains("\"detail\""), "{shown}");
+    assert!(error.message.contains("`nightly`"), "{}", error.message);
+    // The log of the deployment, which the publisher reads, has no more.
+    let log = hub.log_lines(begun.id).join("\n");
+    assert!(!log.contains("registry.internal.example"), "{log}");
+}
