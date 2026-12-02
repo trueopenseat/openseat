@@ -183,6 +183,13 @@ pub struct RunLimits {
     /// The most a run may write to its log, in bytes. A run that writes
     /// more is stopped and its log is cut at this length.
     pub log_limit: u64,
+    /// How often the removal of a run's directories is tried again after
+    /// it failed, and how long the first of those waits; each later one
+    /// waits twice as long.
+    pub remove_retries: u32,
+    pub remove_backoff: Duration,
+    /// The most directories of runs one sweep removes.
+    pub sweep_batch: usize,
 }
 
 impl Default for RunLimits {
@@ -196,6 +203,9 @@ impl Default for RunLimits {
             stop_grace: Duration::from_secs(10),
             output_grace: Duration::from_secs(10 * 60),
             log_limit: 64 * 1024 * 1024,
+            remove_retries: 6,
+            remove_backoff: Duration::from_secs(2),
+            sweep_batch: 100,
         }
     }
 }

@@ -104,6 +104,23 @@ pub struct ResumeReport {
     pub waiting: usize,
 }
 
+/// What a sweep of the runs directory did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepReport {
+    /// Directories of runs that are over, or that the database does not
+    /// know, which were removed.
+    pub removed: Vec<RunId>,
+    /// Those that could not be removed, with why. The next sweep tries
+    /// again.
+    pub failed: Vec<(RunId, String)>,
+    /// Directories left for a later sweep because this one had removed
+    /// as many as one sweep removes.
+    pub postponed: usize,
+    /// Entries of the runs directory that are not named by a run's id.
+    /// They are left alone.
+    pub unknown: usize,
+}
+
 /// Everything a run is made from.
 #[derive(Clone)]
 struct Context {
@@ -484,6 +501,90 @@ impl<S: Store + 'static> Deployer<S> {
         }))
     }
 
+    /// Removes what the backend holds of a run that is over. A removal
+    /// that fails is tried again in the background, each time after twice
+    /// as long: the helper refuses while another request works on the
+    /// run, and a hand-over can outlast the request that asked for it.
+    /// What is still there after the last try is left to
+    /// [`Deployer::sweep_runs`].
+    async fn remove_run(&self, target: &RunRef) {
+        let inner = &self.inner;
+        if inner.backend.remove_run(target).await.is_ok() {
+            return;
+        }
+        let (deployer, target) = (self.clone(), target.clone());
+        tokio::spawn(async move {
+            let inner = &deployer.inner;
+            let mut wait = inner.config.runs.remove_backoff;
+            for _ in 0..inner.config.runs.remove_retries {
+                inner.clock.sleep(wait).await;
+                if inner.jobs.released.load(Ordering::SeqCst)
+                    || inner.backend.remove_run(&target).await.is_ok()
+                {
+                    return;
+                }
+                wait = wait.saturating_mul(2);
+            }
+        });
+    }
+
+    /// Removes the directories of runs that are over or that the database
+    /// does not know: what a removal that failed, or a Hub that was
+    /// stopped at the wrong moment, left in `runs/`. The backend removes
+    /// them, so on `systemd` the helper removes what belongs to a space's
+    /// user. At most `sweep_batch` directories in one call.
+    ///
+    /// Call it at start, after [`Deployer::resume_runs`], and from time
+    /// to time.
+    pub async fn sweep_runs(&self) -> Result<SweepReport> {
+        let inner = &self.inner;
+        let layout = inner.layout.clone();
+        let (found, unknown) =
+            tokio::task::spawn_blocking(move || openseat_exec::runs::scratch_directories(&layout))
+                .await
+                .map_err(|e| internal(format!("the sweep of the runs directory failed: {e}")))?
+                .map_err(|e| crate::util::io_error("cannot read the runs directory", &e))?;
+        let mut report = SweepReport {
+            unknown,
+            ..SweepReport::default()
+        };
+        for id in found {
+            // A run this process looks after is removed by its task.
+            if locked(&inner.jobs.watched).contains(&id) {
+                continue;
+            }
+            let row = inner.store.run(id).await?;
+            if row.as_ref().is_some_and(|row| !row.state.is_terminal()) {
+                continue;
+            }
+            if report.removed.len() + report.failed.len() >= inner.config.runs.sweep_batch {
+                report.postponed += 1;
+                continue;
+            }
+            // The instance id names the run's unit. The run's record has
+            // it; without a record, the file the helper left has it. A
+            // run with neither was never started, and any id will do.
+            let instance_id = row
+                .and_then(|row| row.instance_id)
+                .or_else(|| openseat_exec::runs::started_instance(&inner.layout, id))
+                .unwrap_or_else(InstanceId::new);
+            let target = RunRef {
+                run_id: id,
+                instance_id,
+            };
+            let removed = match inner.backend.remove_run(&target).await {
+                Ok(()) => openseat_exec::runs::remove_scratch(&inner.layout, id)
+                    .map_err(|e| e.to_string()),
+                Err(error) => Err(error.message),
+            };
+            match removed {
+                Ok(()) => report.removed.push(id),
+                Err(why) => report.failed.push((id, why)),
+            }
+        }
+        Ok(report)
+    }
+
     /// Starts the task that starts waiting runs. Call it once, after
     /// [`Deployer::resume_runs`]. Later calls do nothing.
     pub fn start_runner(&self) {
@@ -539,7 +640,7 @@ impl<S: Store + 'static> Deployer<S> {
                     };
                     let _ = inner.backend.stop_run(&target, Duration::ZERO).await;
                     let _ = inner.backend.finish_run(&target, false).await;
-                    let _ = inner.backend.remove_run(&target).await;
+                    self.remove_run(&target).await;
                 }
                 self.record_end(
                     run.id,
@@ -744,7 +845,7 @@ impl<S: Store + 'static> Deployer<S> {
             Err(error) => {
                 let _ = inner.backend.stop_run(&target, Duration::ZERO).await;
                 let _ = inner.backend.finish_run(&target, false).await;
-                let _ = inner.backend.remove_run(&target).await;
+                self.remove_run(&target).await;
                 let _ = self
                     .record_end(run.id, Ending::failed(ErrorCode::RunLost, error.message))
                     .await;
@@ -752,7 +853,7 @@ impl<S: Store + 'static> Deployer<S> {
             }
         };
         if fresh && let Err(error) = self.launch(&run, &target, &context).await {
-            let _ = inner.backend.remove_run(&target).await;
+            self.remove_run(&target).await;
             // What the Hub or the host got wrong is not the bundle's
             // failure.
             let reason = match error.code {
@@ -847,7 +948,7 @@ impl<S: Store + 'static> Deployer<S> {
                 }
             }
         };
-        let _ = inner.backend.remove_run(&target).await;
+        self.remove_run(&target).await;
         self.conclude(&run, &context, ending, output).await;
     }
 

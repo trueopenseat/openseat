@@ -209,6 +209,7 @@ struct Inner {
     queued_runs: VecDeque<RunBehaviour>,
     runs: BTreeMap<RunId, FakeRun>,
     removed_runs: Vec<RunId>,
+    failing_removals: u32,
     started_runs: Vec<RunSpec>,
 }
 
@@ -251,6 +252,7 @@ impl FakeBackend {
                 queued_runs: VecDeque::new(),
                 runs: BTreeMap::new(),
                 removed_runs: Vec::new(),
+                failing_removals: 0,
                 started_runs: Vec::new(),
             })),
         }
@@ -358,6 +360,12 @@ impl FakeBackend {
     }
 
     /// How runs go when nothing is queued.
+    /// The next `count` removals of a run fail, as they do while the
+    /// helper still works on the run.
+    pub fn fail_run_removals(&self, count: u32) {
+        self.lock().failing_removals = count;
+    }
+
     pub fn set_run_behaviour(&self, behaviour: RunBehaviour) {
         self.lock().run_behaviour = behaviour;
     }
@@ -753,6 +761,13 @@ impl Backend for FakeBackend {
             return Err(Error::new(
                 ErrorCode::RunLost,
                 format!("run `{run}` is still running; stop it first"),
+            ));
+        }
+        if inner.failing_removals > 0 {
+            inner.failing_removals -= 1;
+            return Err(Error::new(
+                ErrorCode::RunLost,
+                "another request is working on this run; ask again when it is done",
             ));
         }
         if inner.runs.remove(&run.run_id).is_some() {

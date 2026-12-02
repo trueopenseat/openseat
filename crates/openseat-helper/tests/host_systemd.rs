@@ -104,6 +104,18 @@ impl World {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let data = dir.path().join("data");
         // Short: an instance's socket path has little room.
+        // The tests of this program run at the same time, and each world
+        // removes and makes directories named by its range. Two worlds
+        // with one range would remove each other's.
+        static TAKEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        {
+            let mut taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !taken.contains(&first_id),
+                "the range that starts at {first_id} is used by another test of this program"
+            );
+            taken.push(first_id);
+        }
         let run = PathBuf::from(format!("/run/openseat-ht-{first_id}"));
         let _ = std::fs::remove_dir_all(&run);
         for sub in [
@@ -2057,6 +2069,25 @@ fn a_run_goes_to_its_end_in_a_unit_of_the_spaces_user_and_its_output_is_handed_o
     stopped.finish(&world, false);
     stopped.remove(&world);
 
+    // --- what a restart of the host leaves: no unit, nothing in /run ---
+    let cut_off = HostRun::new(
+        &world,
+        "echo x > \"$OUT/index.html\"\necho written > beside.txt\n",
+    );
+    cut_off.start(&world, Duration::from_secs(60));
+    assert_eq!(cut_off.ended(&world), SUCCESS);
+    let _ = std::process::Command::new("systemctl")
+        .args(["reset-failed", &run_unit(&cut_off.instance)])
+        .status();
+    std::fs::remove_dir_all(&cut_off.run_dir).unwrap();
+    assert_eq!(cut_off.status(&world), RunStatus::Lost);
+    assert!(cut_off.scratch.join("work/beside.txt").exists());
+    let (status, output) = cut_off.finish(&world, true);
+    assert_eq!(status, RunStatus::Lost);
+    assert_eq!(output, OutputTree::None);
+    cut_off.remove(&world);
+    assert_eq!(std::fs::read_dir(&cut_off.scratch).unwrap().count(), 0);
+
     // --- a run nobody started ---
     let never = Operation::RunStatus {
         run_id: RunId::new(),
@@ -2087,7 +2118,7 @@ impl Holder {
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
         let meta = std::fs::metadata(output).unwrap();
-        assert!((61200..61300).contains(&meta.uid()), "{}", meta.uid());
+        assert!((61400..61500).contains(&meta.uid()), "{}", meta.uid());
         let dir = std::fs::File::open(output).unwrap();
         let mut child = Command::new("/bin/sh")
             .arg("-c")
@@ -2160,7 +2191,7 @@ fn a_process_that_holds_the_output_open_cannot_change_what_was_handed_over() {
     if !should_run() {
         return;
     }
-    let world = World::new(61200, None, Vec::new());
+    let world = World::new(61400, None, Vec::new());
     let script = "mkdir \"$OUT/sub\"\necho '<p>page</p>' > \"$OUT/index.html\"\n\
                   echo data > \"$OUT/sub/data.txt\"\n";
 
@@ -2198,12 +2229,14 @@ fn a_process_that_holds_the_output_open_cannot_change_what_was_handed_over() {
         .collect();
     assert_eq!(names, ["index.html", "sub", "sub/data.txt"], "{said}");
     assert_eq!(after[0].1.as_deref(), Some(&b"<p>page</p>\n"[..]));
-    // Nothing of the run's own tree is left beside the output.
-    let beside: Vec<_> = std::fs::read_dir(&run.scratch)
+    // Nothing of the run's own tree is left beside the output: only the
+    // helper's record of the start, until the run is removed.
+    let mut beside: Vec<_> = std::fs::read_dir(&run.scratch)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
-    assert_eq!(beside, ["output"], "{said}");
+    beside.sort();
+    assert_eq!(beside, ["output", "started"], "{said}");
     run.remove(&world);
 
     // --- it acts while the output is handed over ---
