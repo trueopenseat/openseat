@@ -44,6 +44,13 @@ from source, or build the package yourself.
     on a normally booted Ubuntu 24.04, with R 4.3 from Ubuntu and the
     packages of Posit Package Manager.
 
+*   **Sign-in through a provider exists; the rest of stage 2a does not.**
+    People can sign in through an OpenID Connect or OAuth 2.0 provider, and
+    `openseat login` then works through the browser
+    ([docs/sign-in.md](./docs/sign-in.md)). This is the first milestone of
+    stage 2a. It is tested against a test provider inside the tests, not
+    against a real identity provider. Jobs and documents do not exist.
+
 Before it is used for code you do not trust, know what has **not** been
 done: no person but its authors has read the helper and the proxy; it is
 installed and fully tested on Ubuntu 24.04 x86_64 only (the helper's tests
@@ -76,6 +83,7 @@ deploy a FastAPI application, on one Linux machine with Rust and uv.
 | [docs/upgrade.md](./docs/upgrade.md) | Backup, restore and upgrade. |
 | [docs/platforms.md](./docs/platforms.md) | What was run on which platform (Ubuntu 24.04, aarch64, Debian 13, Rocky Linux 9), what that shows, and the minimum systemd version. |
 | [docs/configuration.md](./docs/configuration.md) | Every key of `hub.toml`. |
+| [docs/sign-in.md](./docs/sign-in.md) | Sign-in through an identity provider: configuration, accounts, groups, and the limits. |
 | [docs/project-file.md](./docs/project-file.md) | Every table and setting of `openseat.toml`. |
 | [docs/cli.md](./docs/cli.md) | The commands of `openseat` and `openseat-hub`. |
 | [docs/content-types.md](./docs/content-types.md) | The content types: what each detects, needs and starts. |
@@ -86,7 +94,7 @@ deploy a FastAPI application, on one Linux machine with Rust and uv.
 
 The design is in the specification repository,
 [openseat-apps-server-spec](https://github.com/trueopenseat/openseat-apps-server-spec).
-This repository implements its stage 1. The documents here describe what the
+This repository implements its stage 1, and sign-in from stage 2a. The documents here describe what the
 code does, which in places is less than the specification plans.
 
 ## Known limitations
@@ -184,7 +192,17 @@ Content:
 
 Accounts and storage:
 
-*   Local accounts with passwords only. No OIDC, SAML, LDAP or PAM.
+*   Sign-in is by local password or through an OIDC or OAuth 2.0 provider.
+    No SAML, LDAP or PAM. Sign-in through a provider was tested against a
+    test provider inside the tests only, which signs with ES256; no real
+    identity provider was used.
+*   The Hub learns a user's groups at the provider only when the user signs
+    in. A person removed there keeps access until their session or token
+    ends, unless the account is disabled
+    ([docs/sign-in.md](./docs/sign-in.md#the-limit-membership-can-be-out-of-date)).
+*   A user can be talked into approving another person's `openseat login`
+    in the browser. The approval page shows what is asking; the risk is
+    not eliminated.
 *   SQLite only, and one Hub on one host.
 *   The Hub's web pages are the sign-in pages. There is no dashboard;
     everything else is done with the `openseat` client or the API.

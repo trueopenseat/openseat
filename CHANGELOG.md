@@ -104,6 +104,55 @@ See the status and the known limitations in the [README](./README.md).
   Hub's memory and on what it leaves on the host; `.github/workflows/soak.yml`
   runs it for hours on the installed package. See `docs/performance.md`.
 
+### Sign-in through a provider (stage 2a, milestone 2a.1)
+
+The first milestone of stage 2a of the specification. Jobs, documents and
+the other parts of that stage do not exist yet.
+
+- Sign-in through an identity provider: OpenID Connect (authorization code
+  flow with PKCE, `state` and `nonce`; the ID token's signature, issuer,
+  audience, expiry and nonce are checked), or plain OAuth 2.0 with a
+  user-info address. Any number of providers, in `[[auth.providers]]` of
+  `hub.toml`. Local passwords keep working beside them. See
+  `docs/sign-in.md`.
+- An identity is linked to an account by provider id and subject only,
+  never by email address or user name. Accounts are created at first
+  sign-in where `create_accounts` allows it, with the role `default_role`
+  and without a password. A taken user name fails with
+  `auth.username_taken`.
+- Groups from the provider: `group_map` names provider groups and the Hub
+  group each becomes; a user's membership of them is replaced at every
+  sign-in. A group now has a source, and a provider's group cannot be
+  edited by an administrator.
+- `openseat login` through the browser, with the device authorization grant
+  (RFC 8628), when the server has a provider. `--password` keeps the old
+  way. The `admin` scope needs the `admin` role and a fresh proof of
+  presence on the approval page.
+- `openseat admin users link`, `unlink` and `identities`, to let existing
+  accounts sign in through a provider.
+- `auth.local = "admin_only"`: local passwords for administrators only.
+  `auth.session_max`: the longest a sign-in session lasts (default 7 days).
+- The token scope `run` and `run:<space>`. Nothing needs it yet. A token
+  from `openseat login` now has `read`, `deploy` and `run`.
+- New error codes: `auth.provider_unavailable`,
+  `auth.provider_misconfigured`, `auth.provider_error`, `auth.no_account`,
+  `auth.username_taken`, `auth.account_disabled`.
+- `openseat-hub check` reports each provider: the redirect address to
+  register, and whether the provider is usable.
+- The second migration of the database. A stage 1 database is upgraded in
+  place when the Hub starts; a test does this with a database of the first
+  layout. Take a backup first (`docs/upgrade.md`): there is no way back
+  but the backup. Migrations now run with a check that no row is left
+  referring to nothing.
+- New dependencies of `openseat-auth`: `reqwest` (over rustls, with ring)
+  for requests to providers, and `jsonwebtoken` 9 to check ID tokens.
+
+Tested against a test provider that runs inside the tests
+(`crates/openseat-hub/tests/sign_in.rs`, `tests/common/idp.rs`), not
+against dex as the design planned, because the tests must run without a
+container runtime. Not tested against any real identity provider. The test
+provider signs with ES256 only.
+
 ### Fixed
 
 - Streamlit and the R types did not start under the packaged Hub: it runs
@@ -141,6 +190,9 @@ See the status and the known limitations in the [README](./README.md).
 
 ### Not in this state
 
+- Stage 2a beyond sign-in: jobs, documents, schedules, outputs and
+  per-user instances.
+- A sign-in test against a real identity provider.
 - HTTP/2.
 - A published or signed release: the project has no release key.
 - Packages for Debian 13, RHEL 9 and aarch64. The helper's host tests pass

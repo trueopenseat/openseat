@@ -1,0 +1,296 @@
+# Sign-in through a provider
+
+The Hub can let people sign in with the account they already have at an
+identity provider: a service that speaks OpenID Connect (OIDC), or a service
+that speaks plain OAuth 2.0 and has an address that reports the signed-in
+user. Local passwords keep working beside it. The Hub is never a provider
+itself.
+
+This guide is for the operator. It covers how to configure a provider, how
+accounts come to exist, how groups follow the provider, what the Hub cannot
+know, and how `openseat login` works once a provider exists.
+
+**What was tested.** Every statement of behaviour in this guide is covered
+by an automated test against a small test provider that runs inside the
+test (`crates/openseat-hub/tests/sign_in.rs`). No real identity provider
+was used: not dex, not Keycloak, not a hosted service. The test provider
+signs its tokens with ES256 only. Expect to find differences with a real
+provider, and report them.
+
+## Configure a provider
+
+1.  Choose an id for the provider, such as `corp`: lower-case letters,
+    digits and `-`, starting with a letter. The id is part of the redirect
+    address and is recorded with every identity. **Never reuse an id for
+    another provider**, see [The id and the issuer](#the-id-and-the-issuer).
+
+2.  Register the Hub at the provider as a confidential client (a "web
+    application") with the authorization code flow. Give this redirect
+    address:
+
+    ```text
+    https://<hub_host>/auth/callback/<id>
+    ```
+
+    `openseat-hub check` prints the address for each configured provider.
+
+3.  Write the client secret to a file that only the Hub's user can read:
+
+    ```bash
+    sudo install -m 0600 -o openseat -g openseat /dev/null /etc/openseat/provider-corp.secret
+    sudoedit /etc/openseat/provider-corp.secret
+    ```
+
+    The Hub does not use a secret file that its group or others can read;
+    it starts without that provider and says why.
+
+4.  Add the provider to `hub.toml`:
+
+    ```toml
+    [[auth.providers]]
+    id = "corp"
+    name = "Example Corp"
+    type = "oidc"
+    issuer = "https://login.example.com"
+    client_id = "openseat"
+    client_secret_file = "/etc/openseat/provider-corp.secret"
+    create_accounts = ["data-team"]
+    default_role = "viewer"
+
+    [auth.providers.group_map]
+    "data-team" = "analysts"
+    ```
+
+    Every key is in [configuration.md](./configuration.md#auth).
+
+5.  Run `openseat-hub check`. For each provider it reads the secret,
+    compares the configuration with the database, and fetches the
+    provider's configuration. Then restart the Hub. The sign-in page shows
+    a link "Sign in with Example Corp".
+
+A provider that cannot be used does not stop the Hub. The Hub starts
+without it, logs a warning, and a sign-in through it shows
+`auth.provider_misconfigured`. Local sign-in keeps working.
+
+### What the Hub does at sign-in
+
+For `type = "oidc"` the Hub uses the authorization code flow with PKCE
+(S256), a `state` and a `nonce`. It authenticates to the token address with
+the client id and secret in the `Authorization` header
+(`client_secret_basic`). It checks the ID token's signature against the
+provider's published keys, and its issuer, audience, expiry and nonce, with
+60 seconds of tolerance for the clocks. It accepts RS256, RS384, PS256,
+PS384, ES256, ES384 and EdDSA. It reads the claims from the ID token only;
+it does not ask the user-info address. If your provider puts groups only in
+the user-info answer, the Hub does not see them.
+
+When a token is signed with a key the Hub has not seen, the Hub fetches the
+provider's keys again, at most once a minute.
+
+For `type = "oauth2"` there is no signed token. The Hub exchanges the code
+and asks `userinfo_url` who signed in, with the access token. `subject_claim`
+must name a value in that answer that never changes for a user, such as a
+numeric id. The names `email`, `login`, `name`, `nickname`,
+`preferred_username` and the like are refused: they can change or pass to
+another person.
+
+The provider's addresses must be `https`. `http` is accepted for a loopback
+address only, for tests.
+
+## How accounts come to exist
+
+A person who signs in at a provider is known to the Hub by the pair
+(provider id, subject). The Hub signs them in as the account that pair is
+linked to. **Nothing else links an identity to an account**: not the email
+address, not the user name. A provider account with the email address of an
+administrator is a stranger until an administrator links it.
+
+When the pair is not linked, `create_accounts` decides:
+
+| Value | Meaning |
+| --- | --- |
+| `"never"` (default) | No account is created. The sign-in fails with `auth.no_account`. An administrator creates the account and links it. |
+| `["data-team", ...]` | An account is created for a person in at least one of these provider groups. Others get `auth.no_account`. |
+| `"always"` | An account is created for everyone the provider signs in. Not allowed with `type = "oauth2"`. |
+
+A created account has the role `default_role` (`viewer` or `publisher`,
+never `admin`), no local password, and the email address the provider
+reports. Its user name comes from `username_claim`: lower case, every
+character outside letters, digits, `.`, `_` and `-` replaced by `-`, cut to
+64 characters.
+
+If that user name is taken, the sign-in fails with `auth.username_taken`.
+The Hub never signs the person in as the existing account and never invents
+another name. An administrator decides: link the identity to the existing
+account, if it is the same person, or create an account with another name
+and link that.
+
+A disabled account is refused with `auth.account_disabled`, whatever the
+provider says.
+
+### Moving stage 1 accounts
+
+Accounts made before a provider existed have a local password and no
+identity. To let such a person sign in through the provider as the same
+account, with their spaces and access rules, link the identity:
+
+```bash
+openseat admin users link alice --provider corp --subject 8f2c1d7e
+```
+
+`--subject` is the value of the subject claim at the provider (`sub` for
+OIDC). Find it in the provider's administration pages. It is not the user
+name and not the email address.
+
+With `--remove-password` the account's local password is removed in the same
+step, so the provider is the only way in. This does not end the account's
+sessions or revoke its tokens.
+
+`openseat admin users identities alice` lists what is linked.
+`openseat admin users unlink alice --provider corp --subject 8f2c1d7e`
+removes a link. One identity is linked to one account at most.
+
+When every person has moved, set `auth.local = "admin_only"`. Then only an
+account with the `admin` role can sign in with a local password; for every
+other account a password is refused with `auth.invalid_credentials`,
+whether it is right or not. Keep at least one administrator with a local
+password: it is the way in when the provider is down.
+
+## Groups
+
+`group_map` names the provider groups the Hub cares about and the Hub group
+each becomes. At every sign-in through the provider, the user's membership
+of that provider's Hub groups is replaced with what the provider reports
+just then:
+
+*   A provider group in the map: the user is in the Hub group. The Hub group
+    is created when it is first needed.
+*   A provider group that is not in the map: ignored.
+*   The user is no longer in a provider group: removed from the Hub group at
+    the next sign-in.
+*   The provider sends an empty list: removed from all of that provider's
+    groups.
+*   The provider sends no groups claim at all: **nothing changes**, and the
+    event `sign_in.groups_unchanged` is recorded. A provider that stops
+    sending the claim after a configuration change therefore does not empty
+    every group.
+
+A Hub group belongs to one source: one provider, or the administrators
+(`local`). An administrator cannot add members to a provider's group, remove
+them or rename it, and a provider never touches a local group. The Hub does
+not use a provider whose `group_map` names a Hub group that is local or
+belongs to another provider. Groups of a provider that was removed from the
+configuration stay, with their members, until an administrator deletes them.
+
+### The limit: membership can be out of date
+
+The Hub learns about groups only when a person signs in. Between sign-ins
+it knows nothing. A person removed from a group at the provider keeps the
+access that group gave:
+
+*   in the browser, until their sign-in session ends: at most
+    `auth.session_max` (default 7 days) after they signed in;
+*   with a token, until the token expires or is revoked: up to 30 days for
+    a token from `openseat login`, longer for a token created with a later
+    expiry.
+
+The same holds for a person who was removed at the provider altogether.
+There is no back-channel from the provider to the Hub in this stage.
+
+To cut someone off now, disable the account:
+
+```bash
+openseat admin users update alice --disable
+```
+
+That ends the account's sessions, and tokens stop working within
+`access.cache_ttl` (default 30 seconds). Lower `auth.session_max` if a
+shorter window matters more than signing in less often.
+
+## `openseat login` with a provider
+
+A CLI cannot take part in a browser redirect, so it uses the device
+authorization grant (RFC 8628). When the server has a provider,
+`openseat login` prints an address and a code:
+
+```text
+To sign in, open this page in a browser and sign in there:
+
+    https://hub.example.com/auth/device
+
+Then type this code:
+
+    KDPX-7M2R
+```
+
+The person opens the page, signs in if they are not signed in, types the
+code, sees what is asking, and chooses Approve or Deny. The CLI does not
+open a browser itself. The CLI then gets a
+token for that person that lasts 30 days, with the scopes `read`, `deploy`
+and `run`. `openseat login --password` uses a local password instead.
+
+What the Hub does about the weak points of this grant:
+
+*   The code lasts 10 minutes and works once.
+*   The page never takes a code from a link. It is typed.
+*   Typing the code grants nothing. The page then shows the label the CLI
+    gave (marked as supplied by the requester), the address the request came
+    from, the scopes asked for, and the account that would be granted.
+    Only the Approve button grants.
+*   Five wrong codes delay the person's next try, as failed passwords do.
+*   One address can start 10 sign-ins in 10 minutes.
+*   The `admin` scope (`openseat login --admin`) can be approved only by an
+    account with the `admin` role, and only after proving presence again:
+    by typing the local password, or by a new sign-in at the provider that
+    the provider says happened within the last 5 minutes. A provider of
+    type `oauth2` cannot say when a sign-in happened, so the `admin` scope
+    cannot be approved through one.
+
+### The risk that remains
+
+**A person can be talked into approving someone else's sign-in.** An
+attacker runs `openseat login`, sends the code to a user ("please enter
+this code to fix your access"), and the user types it and presses Approve.
+The attacker then holds a token as that user for 30 days. The label on the
+page is chosen by the attacker. Nothing in the protocol prevents this; the
+measures above make it harder and limit what an ordinary user can give
+away. It is not eliminated.
+
+Tell users: approve a code only when you started `openseat login` yourself,
+just now. `openseat tokens list` shows a user's tokens, and `openseat
+tokens revoke <ID>` removes one. The events `device.approved`,
+`device.denied` and `device.wrong_code` record who did what from which
+address.
+
+## When the provider is down
+
+A sign-in through the provider fails with `auth.provider_unavailable` and a
+page that names the provider. Sessions and tokens that exist keep working:
+the Hub does not ask the provider about them. Accounts with a local
+password can sign in, under the rule of `auth.local`.
+
+## The id and the issuer
+
+An identity is stored as (provider id, subject). Subjects are unique only
+within one provider. If the id `corp` pointed at another provider tomorrow,
+a person there with the same subject would sign in as an existing account.
+
+So the Hub records the issuer of each provider id when it first sees it
+(for `oauth2`, the token address). When the configuration later names
+another issuer under the same id, the Hub does not use the provider:
+sign-ins through it fail with `auth.provider_misconfigured`, and
+`openseat-hub check` reports it with the recorded issuer. Restore the
+address, or give the new provider a new id and link the accounts again.
+
+## Errors
+
+| Code | Meaning |
+| --- | --- |
+| `auth.provider_unavailable` | The provider did not answer, or answered with a server error. |
+| `auth.provider_misconfigured` | The Hub's configuration of the provider is wrong: the secret, the issuer, the client, the group map. |
+| `auth.provider_error` | The sign-in was not completed: the provider reported an error, or the answer did not pass the Hub's checks. Start again. |
+| `auth.no_account` | The person has no account and none is created for them. |
+| `auth.username_taken` | An account would be created, but its name belongs to another account. |
+| `auth.account_disabled` | The account is disabled. |
+
+Each has an entry in [troubleshooting.md](./troubleshooting.md).

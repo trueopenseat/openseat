@@ -50,21 +50,35 @@ An error is printed with its code, such as `plan.lockfile_missing`. See
 
 ### `openseat login`
 
-Sign in with a user name and password, and store a token.
+Sign in and store a token.
 
 ```bash
-openseat login --server https://hub.example.com --username alice
+openseat login --server https://hub.example.com
 ```
+
+When the server has a sign-in provider, the command prints the address of a
+page and a code. Open the page in a browser, sign in there, type the code
+and approve. The command waits until you approve or deny, or until the code
+expires after 10 minutes. It does not open a browser itself. If you deny,
+it fails and names `access_denied`.
+
+When the server has no provider, or with `--password`, `--password-stdin`,
+the command asks for a user name and password instead.
 
 | Option | Meaning |
 | --- | --- |
-| `-u`, `--username <USERNAME>` | The user name. Asked for when absent. |
-| `--password-stdin` | Read the password from the first line of standard input instead of asking. If the account has a one-time password, the second line is the new password. |
-| `--admin` | Ask for the admin scope as well. For users with the admin role. Needed for `openseat admin`. |
-| `--label <LABEL>` | What the token is for, shown in the list of tokens. |
+| `-u`, `--username <USERNAME>` | The user name, for sign-in with a password. Asked for when absent. |
+| `--password` | Sign in with a user name and password even where the server offers sign-in through the browser. For local accounts. |
+| `--password-stdin` | Read the password from the first line of standard input instead of asking. If the account has a one-time password, the second line is the new password. Needs `--username`. |
+| `--admin` | Ask for the admin scope as well. For users with the admin role. Needed for `openseat admin`. Through the browser, the page asks you to type your password again or to sign in again at the provider. |
+| `--label <LABEL>` | What the token is for, shown in the list of tokens and on the approval page. |
 
 An account with a one-time password must set a new one of at least 12
-characters at its first sign-in. The stored token expires after 30 days.
+characters at its first sign-in. The stored token expires after 30 days and
+has the scopes `read`, `deploy` and `run`.
+
+Approve a code only when you started `openseat login` yourself. See
+[sign-in.md](./sign-in.md#the-risk-that-remains).
 
 ### `openseat logout`
 
@@ -266,7 +280,9 @@ Your own tokens.
 | `tokens create --label <LABEL> --scope <SCOPE>` | Create a token. Its value is printed once. |
 | `tokens revoke <ID>` | Revoke a token by its id. |
 
-`--scope` is `read`, `deploy` or `deploy:<space>`, and may be repeated.
+`--scope` is `read`, `deploy`, `deploy:<space>`, `run` or `run:<space>`, and
+may be repeated. `run` is for starting runs of jobs and documents, which a
+later milestone adds; nothing needs it yet.
 `--expires <TIME>` sets when the token expires, like `2027-01-31T00:00:00Z`;
 by default in 30 days.
 
@@ -286,14 +302,17 @@ Administration. Needs the admin role and a token from `openseat login
 | `admin users create <NAME> --role <ROLE> [--email <EMAIL>]` | Create an account. The role is `viewer`, `publisher` or `admin`. The one-time password is printed once. |
 | `admin users update <NAME>` | Change an account. Options: `--role <ROLE>`, `--email <EMAIL>`, `--no-email`, `--disable` (this ends its sessions), `--enable`, `--reset-password` (prints a new one-time password). |
 | `admin users delete <NAME> [-y]` | Delete an account. |
+| `admin users link <NAME> --provider <ID> --subject <SUBJECT> [--remove-password]` | Link an identity at a sign-in provider to an account: the person the provider reports under the subject signs in as it. The subject is the provider's unchanging identifier, not the email address. `--remove-password` removes the account's local password as well. |
+| `admin users unlink <NAME> --provider <ID> --subject <SUBJECT>` | Remove such a link. |
+| `admin users identities <NAME>` | List the identities linked to an account. |
 | `admin groups list` | List the groups. |
 | `admin groups show <NAME>` | Show one group. |
 | `admin groups create <NAME> [--member <USER>]...` | Create a group. |
-| `admin groups add <NAME> <USER>...` | Add users to a group. |
+| `admin groups add <NAME> <USER>...` | Add users to a group. Not for a group that belongs to a sign-in provider; nor is `remove`. |
 | `admin groups remove <NAME> <USER>...` | Remove users from a group. |
 | `admin groups delete <NAME>` | Delete a group. |
 | `admin tokens list [--user <NAME>]` | List tokens: your own, or another user's. |
-| `admin tokens create --label <LABEL> --scope <SCOPE> [--user <NAME>] [--expires <TIME>]` | Create a token, for yourself or another user. The scope is `read`, `deploy`, `deploy:<space>` or `admin`, and may be repeated. The value is printed once. |
+| `admin tokens create --label <LABEL> --scope <SCOPE> [--user <NAME>] [--expires <TIME>]` | Create a token, for yourself or another user. The scope is `read`, `deploy`, `deploy:<space>`, `run`, `run:<space>` or `admin`, and may be repeated. The value is printed once. |
 | `admin tokens revoke <ID>` | Revoke a token by its id. |
 | `admin status` | The node, backend, protections, database, versions and host budget. |
 
@@ -339,6 +358,13 @@ units. Attempts that succeeded or could not be judged are listed under
 too busy for the probe or without `pasta`, are listed apart under "not
 attempted": nothing is known about them, none is counted as refused, and
 the exit status is 1, because the check is incomplete. Run it again.
+
+Under "sign-in" it prints who may use a local password and, for each
+provider, the redirect address to register and whether the provider is
+usable: the secret file is read, the configuration is compared with the
+database, and the provider's configuration is fetched. A provider that is
+misconfigured counts as a problem. A provider that only cannot be reached
+just now does not.
 
 ### `openseat-hub init-admin`
 
