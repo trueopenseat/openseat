@@ -26,6 +26,10 @@ fn flask_star() -> String {
 
 struct Fixture {
     dir: tempfile::TempDir,
+    /// The directory of content types. Not under `/tmp`, which every
+    /// user of the host may write: the Hub refuses a directory of types
+    /// below such a directory.
+    types: tempfile::TempDir,
     app: Arc<App>,
     router: axum::Router,
     admin: String,
@@ -33,19 +37,20 @@ struct Fixture {
 
 impl Fixture {
     fn types(&self) -> PathBuf {
-        self.dir.path().join("types")
+        self.types.path().to_path_buf()
     }
 }
 
-fn config(dir: &Path) -> HubConfig {
+fn config(dir: &Path, types: &Path) -> HubConfig {
     HubConfig::parse(&format!(
         "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8443\"\n\
          data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
          [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
-         [content_types]\ndir = \"{0}/types\"\n\
+         [content_types]\ndir = \"{1}\"\n\
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
          [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n",
         dir.display(),
+        types.display(),
     ))
     .unwrap()
 }
@@ -82,11 +87,16 @@ async fn fixture(before: impl FnOnce(&Path)) -> Fixture {
         .prefix("osh")
         .tempdir_in("/tmp")
         .unwrap();
-    let types = dir.path().join("types");
-    std::fs::create_dir(&types).unwrap();
+    let holder = tempfile::Builder::new()
+        .prefix("types")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let types = holder.path().to_path_buf();
     std::fs::set_permissions(&types, std::fs::Permissions::from_mode(0o755)).unwrap();
     before(&types);
-    let mut app = startup::build(config(dir.path()), None).await.unwrap();
+    let mut app = startup::build(config(dir.path(), &types), None)
+        .await
+        .unwrap();
     // This process is the test program; the child of a check is the Hub's.
     Arc::get_mut(&mut app)
         .expect("nothing else holds the Hub's state yet")
@@ -98,6 +108,7 @@ async fn fixture(before: impl FnOnce(&Path)) -> Fixture {
         app,
         admin,
         dir,
+        types: holder,
     }
 }
 

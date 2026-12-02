@@ -55,12 +55,26 @@ fn type_out(info: TypeInfo) -> ContentType {
 
 pub async fn list(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
     caller.p.require(Needed::Read, None)?;
-    Ok(ok(&ContentTypeList {
-        items: app.registry.list().into_iter().map(type_out).collect(),
-        // A skipped file whose earlier definition is in use is shown with
-        // that type, as its `load_error`.
-        skipped: app
-            .registry
+    // The names of the operator's files and what is wrong with them are
+    // for administrators: an error quotes lines of a definition.
+    let admin = caller.require_admin().is_ok();
+    let items = app
+        .registry
+        .list()
+        .into_iter()
+        .map(type_out)
+        .map(|mut item| {
+            if !admin {
+                item.file = None;
+                item.load_error = None;
+            }
+            item
+        })
+        .collect();
+    // A skipped file whose earlier definition is in use is shown with
+    // that type, as its `load_error`.
+    let skipped = if admin {
+        app.registry
             .files()
             .into_iter()
             .filter(|f| f.outcome == FileOutcome::Skipped && f.content_type.is_none())
@@ -68,16 +82,19 @@ pub async fn list(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Resp
                 file: f.file_name,
                 error: f.error.unwrap_or_default(),
             })
-            .collect(),
-    }))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(ok(&ContentTypeList { items, skipped }))
 }
 
 pub async fn detect(
     State(app): State<Arc<App>>,
-    caller: Caller,
+    // Before the body, which is read only for a caller who may read.
+    super::operator_types::ReadingCaller(_caller): super::operator_types::ReadingCaller,
     Json(request): Json<DetectRequest>,
 ) -> ApiResult<Response> {
-    caller.p.require(Needed::Read, None)?;
     if !request.within_limits() {
         return Err(invalid(format!(
             "A detect request lists at most {MAX_DETECT_FILES} files and carries at most \

@@ -2,6 +2,7 @@
 //! without starting the server.
 
 use crate::api::admin::tool_version;
+use crate::eval_child::Checker;
 use crate::state::{BackendHandle, established_text, has_protection, warnings};
 use crate::{config, listener, startup};
 use openseat_types::config::{HubConfig, Interpreter, Protection};
@@ -279,14 +280,48 @@ pub async fn report(config: &HubConfig) -> (String, bool) {
     report_with(config, &handle).await
 }
 
+/// The uid the Hub runs as, for the judgement of who may own a
+/// definition: the owner of the Hub's data directory, which only the
+/// Hub's user holds. `check` is often run by root, who is not the Hub.
+/// Before the directory exists, the user who runs the check.
+fn hub_uid(config: &HubConfig) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(&config.server.data_dir)
+        .map(|meta| meta.uid())
+        .unwrap_or_else(|_| rustix::process::geteuid().as_raw())
+}
+
 /// The operator's content types: each file of the directory is loaded as
-/// the Hub would load it at start. The store is not opened here, so the
-/// rule that a type keeps the kind its spaces have is not checked.
-fn check_content_types(out: &mut String, config: &HubConfig, problems: &mut u32) {
+/// the Hub would load it at start, first in a process of its own. The
+/// store is not opened here, so the rule that a type keeps the kind its
+/// spaces have is not checked.
+pub async fn check_content_types(
+    out: &mut String,
+    config: &HubConfig,
+    checker: &Checker,
+    problems: &mut u32,
+) {
     use openseat_content::FileOutcome;
     let dir = &config.content_types.dir;
     let _ = writeln!(out, "content types of the operator ({}):", dir.display());
-    let files = match crate::content_dir::read(dir) {
+    if !checker.limits_available().await {
+        if config.content_types.check_without_limits {
+            let _ = writeln!(
+                out,
+                "  warning: a process of the Hub cannot lower its limits of memory and \
+                 processor time here; `content-types check` evaluates definitions without \
+                 them, as `content_types.check_without_limits` allows"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  warning: a process of the Hub cannot lower its limits of memory and \
+                 processor time here; `content-types check` is refused \
+                 (`content_types.check_without_limits` is false)"
+            );
+        }
+    }
+    let files = match crate::content_dir::read_as(dir, hub_uid(config)) {
         Ok(files) => files,
         Err(why) => {
             *problems += 1;
@@ -306,6 +341,7 @@ fn check_content_types(out: &mut String, config: &HubConfig, problems: &mut u32)
             return;
         }
     };
+    let files = crate::content_dir::vet(checker, &registry, files).await;
     for file in registry.replace(&files, &std::collections::BTreeMap::new()) {
         let name = file.content_type.as_deref().unwrap_or("?");
         match file.outcome {
@@ -538,7 +574,7 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
         }
     }
 
-    check_content_types(&mut out, config, &mut problems);
+    check_content_types(&mut out, config, &Checker::of_this_program(), &mut problems).await;
 
     check_sign_in(&mut out, config, &mut problems).await;
 
@@ -605,45 +641,6 @@ mod tests {
         assert!(text.contains("uv: NOT FOUND"), "{text}");
         assert!(!ok);
         assert!(text.trim_end().ends_with("problem(s) to fix"), "{text}");
-    }
-
-    #[test]
-    fn the_operator_s_content_types_are_listed_and_a_file_that_does_not_load_is_a_problem() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let types = dir.path().join("types");
-        let mut config = process_config(dir.path(), "/nonexistent/python3");
-        config.content_types.dir = types.clone();
-
-        // No directory: no operator types, and no problem.
-        let (mut text, mut problems) = (String::new(), 0);
-        check_content_types(&mut text, &config, &mut problems);
-        assert!(text.contains("  none"), "{text}");
-        assert_eq!(problems, 0);
-
-        std::fs::create_dir(&types).unwrap();
-        std::fs::set_permissions(&types, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let flask =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/flask/flask.star");
-        std::fs::copy(flask, types.join("flask.star")).unwrap();
-        std::fs::write(types.join("broken.star"), "x = 1\ndef (").unwrap();
-        for name in ["flask.star", "broken.star"] {
-            std::fs::set_permissions(types.join(name), std::fs::Permissions::from_mode(0o644))
-                .unwrap();
-        }
-        let (mut text, mut problems) = (String::new(), 0);
-        check_content_types(&mut text, &config, &mut problems);
-        assert!(text.contains("  flask.star: type `flask`"), "{text}");
-        assert!(text.contains("PROBLEM: broken.star: line 2: "), "{text}");
-        assert_eq!(problems, 1);
-
-        // A directory any user can write is a problem as a whole.
-        std::fs::set_permissions(&types, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let (mut text, mut problems) = (String::new(), 0);
-        check_content_types(&mut text, &config, &mut problems);
-        assert!(text.contains("PROBLEM: "), "{text}");
-        assert!(!text.contains("flask.star"), "{text}");
-        assert_eq!(problems, 1);
     }
 
     #[tokio::test]

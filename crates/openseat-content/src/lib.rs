@@ -46,7 +46,7 @@ pub use convert::{API_VERSION, SettingInfo, SettingType};
 pub use engine::Limits;
 pub use memory::{BundleListing, ListedFile, MemoryBundle};
 pub use operator::{
-    CheckInput, FileOutcome, FileResult, MAX_OPERATOR_DEFINITIONS, OperatorFile, check,
+    CheckInput, FileOutcome, FileResult, MAX_OPERATOR_DEFINITIONS, OperatorFile, check, load_error,
 };
 pub use registry::{
     BuiltinOptions, DefinitionSource, Detection, FAIL_CODES, Match, Origin, Platform, Registry,

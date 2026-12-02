@@ -35,8 +35,11 @@ pub const MAX_OPERATOR_DEFINITIONS: usize = 200;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OperatorFile {
     pub file_name: String,
-    /// The text, or why the Hub did not read the file.
+    /// The text, or why the Hub did not read the file or does not hand
+    /// its text on.
     pub text: Result<String, String>,
+    /// The line the reason names, where it names one.
+    pub line: Option<u32>,
 }
 
 impl OperatorFile {
@@ -44,6 +47,7 @@ impl OperatorFile {
         Self {
             file_name: file_name.into(),
             text: Ok(text.into()),
+            line: None,
         }
     }
 
@@ -51,6 +55,21 @@ impl OperatorFile {
         Self {
             file_name: file_name.into(),
             text: Err(why.into()),
+            line: None,
+        }
+    }
+
+    /// A file whose text the Hub read and does not hand on, because the
+    /// text failed where the Hub tried it first: in a process of its own.
+    pub fn refused(
+        file_name: impl Into<String>,
+        why: impl Into<String>,
+        line: Option<u32>,
+    ) -> Self {
+        Self {
+            file_name: file_name.into(),
+            text: Err(why.into()),
+            line,
         }
     }
 }
@@ -141,10 +160,22 @@ fn name_refused(
     space_kinds: &BTreeMap<String, String>,
 ) -> Option<String> {
     if builtin.contains(&info.name) {
+        // After an upgrade that brought a built-in type of this name, the
+        // spaces the operator's type had are the built-in type's.
+        let spaces = if space_kinds.contains_key(&info.name) {
+            format!(
+                ". This server has spaces of the type `{}`: they are deployed with the \
+                 built-in definition, not with this file. If this file defined the type before \
+                 the Hub was upgraded, see docs/upgrade.md",
+                info.name
+            )
+        } else {
+            String::new()
+        };
         return Some(format!(
             "it declares the content type `{0}`, which is a built-in type of the Hub. An \
              operator's definition cannot replace a built-in one; give it a name of its own, \
-             such as `{0}-custom`",
+             such as `{0}-custom`{spaces}",
             info.name
         ));
     }
@@ -371,7 +402,12 @@ impl Registry {
     ) -> Step {
         let text = match &file.text {
             Ok(text) => text,
-            Err(why) => return Step::Refused(Refused::new(why.clone())),
+            Err(why) => {
+                return Step::Refused(Refused {
+                    error: why.clone(),
+                    line: file.line,
+                });
+            }
         };
         if let Some(earlier) = earlier
             && earlier.text == *text
@@ -395,6 +431,17 @@ impl Registry {
                 }
             }
         }
+    }
+
+    /// Whether `text` is what is in use for the file `file_name`: loaded
+    /// from it without an error. Such a text need not be tried again.
+    pub fn is_loaded(&self, file_name: &str, text: &str) -> bool {
+        self.snapshot().types.values().any(|d| {
+            d.origin == Origin::Operator
+                && d.file_name == file_name
+                && d.text == text
+                && d.load_error.is_none()
+        })
     }
 
     /// What became of each file of the operator's directory when the set
@@ -485,6 +532,21 @@ fn runtime_of(
             file.space.content_type.escape_default()
         ))
     }
+}
+
+/// Why the text of a definition does not load, with the line where one
+/// is known; `None` for a text that loads. Nothing is kept.
+///
+/// The Hub calls this in a process of its own before it evaluates the
+/// text of an operator's file in its own process.
+pub fn load_error(file_name: &str, source: &str, limits: &Limits) -> Option<(String, Option<u32>)> {
+    if let Some(why) = too_large(source.len()) {
+        return Some((why, None));
+    }
+    let source = DefinitionSource::new(file_name, source);
+    Registry::evaluate(&source, Origin::Operator, limits)
+        .err()
+        .map(|error| (error.message.clone(), line_of(&error)))
 }
 
 /// Checks a definition without installing it: whether it loads and may

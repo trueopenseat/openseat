@@ -37,6 +37,11 @@ RestartSec=2s
 # group, so stopping or restarting the Hub does not touch them.
 KillMode=control-group
 TimeoutStopSec=30s
+# The Hub evaluates a content-type definition that is new to it in a child
+# process, which the kernel is told to end first when memory runs out
+# (oom_score_adj). The default policy would then stop the whole unit, the
+# Hub with it, because one process of its control group was ended.
+OOMPolicy=continue
 UMask=0077
 LimitNOFILE=65536
 

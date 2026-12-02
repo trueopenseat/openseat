@@ -450,6 +450,10 @@ pub struct ContentTypesConfig {
     /// The directory whose `*.star` files define the operator's content
     /// types. A directory that does not exist holds none.
     pub dir: PathBuf,
+    /// Whether `content-types check` may evaluate a definition from a
+    /// request in a process whose memory and processor time the Hub
+    /// could not limit.
+    pub check_without_limits: bool,
 }
 
 impl Default for ContentTypesConfig {
@@ -459,6 +463,7 @@ impl Default for ContentTypesConfig {
             eval_memory: ByteSize::from_mib(64),
             max_file: ByteSize::from_mib(1),
             dir: PathBuf::from(crate::paths::DEFAULT_CONTENT_TYPES_DIR),
+            check_without_limits: false,
         }
     }
 }

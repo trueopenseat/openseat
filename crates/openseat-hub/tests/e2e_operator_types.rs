@@ -47,6 +47,8 @@ fn definition(name: &str, kind: &str) -> String {
 struct Site {
     hub: Hub,
     types: PathBuf,
+    /// Removes the directory of types when the test ends.
+    _types: tempfile::TempDir,
 }
 
 impl Site {
@@ -54,8 +56,18 @@ impl Site {
     /// may put files into the directory before the Hub starts.
     fn start(content_types: &str, before: impl FnOnce(&Path)) -> Site {
         let mut hub = Hub::new();
-        let types = hub.dir.path().join("content-types");
-        std::fs::create_dir(&types).unwrap();
+        // Not under `/tmp`, which every user of the host may write: the
+        // Hub refuses a directory of types below such a directory.
+        let holder = tempfile::Builder::new()
+            .prefix("types")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .unwrap();
+        let types = holder.path().to_path_buf();
+        std::fs::set_permissions(
+            &types,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+        )
+        .unwrap();
         let mut config = std::fs::read_to_string(hub.config_path()).unwrap();
         config.push_str(&format!(
             "\n[content_types]\ndir = \"{}\"\n{content_types}\n",
@@ -87,7 +99,11 @@ impl Site {
         let otp = user["one_time_password"].as_str().unwrap();
         hub.login("alice", "alice", otp, Some(ALICE_PASSWORD), false)
             .ok();
-        Site { hub, types }
+        Site {
+            hub,
+            types,
+            _types: holder,
+        }
     }
 
     fn install(&self, file: &str, text: &str) {
@@ -179,6 +195,18 @@ fn draft(site: &Site, name: &str, text: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, text).unwrap();
     path
+}
+
+/// The ids of the processes whose command line holds `pattern`.
+fn pids(pattern: &str) -> Vec<String> {
+    let found = std::process::Command::new("pgrep")
+        .args(["-f", pattern])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&found.stdout)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
 }
 
 fn item<'a>(answer: &'a serde_json::Value, file: &str) -> &'a serde_json::Value {
@@ -466,16 +494,6 @@ fn a_definition_that_loops_forever_in_check_is_stopped_by_the_time_limit_and_the
         .ok();
     assert!(site.listed("fastapi").is_some());
     // No evaluating process of this Hub is left behind.
-    let pids = |pattern: &str| -> Vec<String> {
-        let found = std::process::Command::new("pgrep")
-            .args(["-f", pattern])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&found.stdout)
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect()
-    };
     let hubs = pids(&format!(
         "serve --config {}",
         site.hub.config_path().display()
@@ -954,4 +972,131 @@ fn removing_the_definition_leaves_the_space_serving_and_makes_a_new_deployment_f
     site.deploy(&dir).ok();
     site.serves_the_marker("flask-gone");
     assert_eq!(site.get("flask-gone", "/info").json()["version"], "2");
+}
+
+// --- Definitions that would end the process that evaluates them --------
+
+/// A definition that is valid but for `top`, a statement at its top
+/// level.
+fn with_statement(name: &str, top: &str) -> String {
+    format!("{}\n{top}\n", definition(name, "service"))
+}
+
+/// Texts that end the process evaluating them, by file name, with a part
+/// of what the Hub must say about each.
+fn fatal_definitions() -> Vec<(&'static str, String, &'static str)> {
+    vec![
+        // Refused before the parser sees them.
+        (
+            "brackets.star",
+            with_statement(
+                "brackets",
+                &format!("_x = {}1{}", "[".repeat(100_000), "]".repeat(100_000)),
+            ),
+            "levels deep",
+        ),
+        (
+            "chain.star",
+            with_statement("chain", &format!("_x = 1{}", "+1".repeat(100_000))),
+            "levels deep",
+        ),
+        // Not to be seen in the text: a value built inside itself. The
+        // process that keeps it uses up its stack.
+        (
+            "inside.star",
+            with_statement(
+                "inside",
+                "def _nest():\n    x = []\n    for i in range(200000):\n        x = [x]\n    \
+                 return x\n_x = _nest()",
+            ),
+            "used up its stack",
+        ),
+        // One expression that asks for 16 GiB.
+        (
+            "huge.star",
+            with_statement("huge", "_x = [0] * 2000000000"),
+            "larger than the memory",
+        ),
+    ]
+}
+
+#[test]
+fn files_that_would_end_the_evaluating_process_are_reported_at_start_at_reload_and_by_the_checks_and_the_hub_stays_up()
+ {
+    let fatal = fatal_definitions();
+    // --- at start ---
+    let site = Site::start("", |types| {
+        std::fs::write(types.join("flask.star"), flask_star()).unwrap();
+        for (file, text, _) in &fatal {
+            std::fs::write(types.join(file), text).unwrap();
+        }
+    });
+    if site.hub.log().contains("may not lower its resource limits") {
+        // `huge.star` would be ended by the kernel only after it had
+        // filled this machine's memory.
+        eprintln!("SKIPPED: a process may not lower its resource limits here");
+        return;
+    }
+    let serving = format!("serve --config {}", site.hub.config_path().display());
+    let hub_at_start = pids(&serving);
+    assert_eq!(hub_at_start.len(), 1, "{hub_at_start:?}");
+    assert_eq!(site.listed("flask").unwrap()["origin"], "operator");
+    let list = site.types_json();
+    let skipped = list["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), fatal.len(), "{list}");
+    for (file, _, says) in &fatal {
+        let entry = skipped
+            .iter()
+            .find(|s| s["file"] == *file)
+            .unwrap_or_else(|| panic!("{file} is not reported: {list}"));
+        let why = entry["error"].as_str().unwrap();
+        assert!(why.contains(says), "{file}: {why}");
+    }
+
+    // --- at a reload: the same, and the type that was fine is kept ---
+    let answer = site.reload_json();
+    for (file, _, says) in &fatal {
+        let entry = item(&answer, file);
+        assert_eq!(entry["result"], "skipped", "{entry}");
+        assert!(entry["error"].as_str().unwrap().contains(says), "{entry}");
+    }
+    assert_eq!(item(&answer, "flask.star")["result"], "unchanged");
+    // The two the text shows have their line.
+    assert_eq!(item(&answer, "brackets.star")["line"], 60, "{answer}");
+
+    // An installed definition is replaced by such a text: the earlier
+    // definition stays in use.
+    site.install(
+        "flask.star",
+        &with_statement("flask", "_x = [0] * 2000000000"),
+    );
+    let answer = site.reload_json();
+    let entry = item(&answer, "flask.star");
+    assert_eq!(entry["result"], "skipped", "{entry}");
+    assert_eq!(entry["type"], "flask");
+    assert!(site.listed("flask").unwrap()["load_error"].is_string());
+
+    // --- `content-types check`, through the API ---
+    for (file, text, says) in &fatal {
+        let draft = draft(&site, file, text);
+        let ran = site.admin(&["content-types", "check", draft.to_str().unwrap()]);
+        assert_eq!(ran.code, 1, "{file}: {}", ran.all());
+        assert!(ran.all().contains(says), "{file}: {}", ran.all());
+    }
+
+    // --- `openseat-hub check`, beside the running Hub ---
+    let check = site.hub.operator(&["check"]);
+    assert_ne!(check.code, 0, "{}", check.all());
+    for (file, _, says) in &fatal {
+        let line = check
+            .stdout
+            .lines()
+            .find(|l| l.contains(&format!("PROBLEM: {file}")))
+            .unwrap_or_else(|| panic!("{file} is not a problem of the check:\n{}", check.all()));
+        assert!(line.contains(says), "{line}");
+    }
+
+    // The Hub is the process that was started, and it answers.
+    assert_eq!(pids(&serving), hub_at_start, "{}", site.hub.log());
+    assert_eq!(site.listed("flask").unwrap()["origin"], "operator");
 }

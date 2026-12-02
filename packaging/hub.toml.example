@@ -138,6 +138,11 @@ crash_window = "5m"
 # that does not exist means no operator types. After a change run
 # `openseat content-types reload`; see docs/content-type-authoring.md.
 dir = "/etc/openseat/content-types"
+# `openseat content-types check` evaluates a definition in a process of
+# its own, with limits of memory and processor time. Where the Hub cannot
+# set those limits (the packaged service can), the check is refused unless
+# this is true.
+check_without_limits = false
 eval_timeout = "2s"
 eval_memory = "64MiB"
 max_file = "1MiB"
