@@ -93,6 +93,10 @@ jobs:
           npm install --global playwright@1.63.0
           echo "NODE_PATH=$(npm root --global)" >> "$GITHUB_ENV"
           sudo env "PATH=$PATH" npx playwright install --with-deps chromium
+      # Some tests act as another user, which must be able to reach the
+      # programs in the checkout.
+      - name: Let other users into the checkout
+        run: chmod o+rx "$HOME" "$HOME/work" "$HOME/work/openseat" "$GITHUB_WORKSPACE"
       # Built as the runner's user, so that the cache of compiled
       # dependencies can be saved; run as root below.
       - name: Build the tests
