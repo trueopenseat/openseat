@@ -9,6 +9,8 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # By hand, to rehearse: everything but the check of the tag.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: The tag is the version of the workspace
+        if: github.event_name == 'push'
         run: |
           version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"
           test "v$version" = "$GITHUB_REF_NAME" || {
@@ -42,5 +45,62 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: openseat-release
+          path: dist/
+          if-no-files-found: error
+
+  # The client alone, for the other platforms of the specification's P4.
+  # x86_64 Linux comes from the job above, built with the package.
+  clients:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04-arm
+          - windows-latest
+          - windows-11-arm
+          - macos-15
+          - macos-15-intel
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          command -v cargo >/dev/null 2>&1 || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          }
+      - name: Build, run and pack the client
+        run: scripts/build-cli-archive.sh --out dist-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openseat-client-${{ matrix.os }}
+          path: dist-cli/
+          if-no-files-found: error
+
+  # Everything in one directory, with one SHA256SUMS over all of it. The
+  # maintainer signs these files (docs/install.md, "Checking a download").
+  assemble:
+    needs: [artefacts, clients]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: parts
+      - name: One directory, one list of checksums
+        run: |
+          mkdir dist
+          find parts -type f ! -name SHA256SUMS -exec cp {} dist/ \;
+          cd dist
+          sha256sum --check ./*.sha256
+          cat ./*.sha256 > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          ls -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openseat-release-all
           path: dist/
           if-no-files-found: error
