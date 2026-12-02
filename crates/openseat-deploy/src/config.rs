@@ -10,14 +10,37 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// How a space's primary address is made from its name.
+/// How an address of a space is written as a URL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AddressRule {
-    /// `<scheme>://<space>.<domain>/`.
+    /// `<scheme>://<address>.<domain>/`.
     Subdomain { scheme: String, domain: String },
-    /// `<origin>/s/<space>/`, for the development mode in which spaces
+    /// `<origin>/s/<address>/`, for the development mode in which spaces
     /// share the Hub's own host.
     SameOrigin { origin: String },
+    /// `content.mode = "host"`: `<origin>/s/<space>/` for the address made
+    /// from a space's name and `<origin>/<alias>/` for an alias, where
+    /// `origin` is the content host's.
+    Host { origin: String },
+}
+
+/// The address of a space that its instances are told: the one in
+/// `OPENSEAT_URL`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrimaryAddress {
+    /// The address's value: the space's name, or an alias.
+    pub value: String,
+    pub alias: bool,
+}
+
+impl PrimaryAddress {
+    /// The address made from the space's name.
+    pub fn generated(name: &str) -> Self {
+        Self {
+            value: name.to_owned(),
+            alias: false,
+        }
+    }
 }
 
 /// A space's primary address.
@@ -30,20 +53,44 @@ pub struct SpaceAddress {
 }
 
 impl AddressRule {
-    pub fn address(&self, space: &str) -> SpaceAddress {
-        match self {
-            AddressRule::Subdomain { scheme, domain } => SpaceAddress {
-                url: format!("{scheme}://{space}.{domain}/"),
-                base_path: String::new(),
-            },
-            AddressRule::SameOrigin { origin } => {
-                let base_path = openseat_types::api::meta::same_origin_base_path(space);
-                SpaceAddress {
-                    url: format!("{origin}{base_path}/"),
-                    base_path,
-                }
+    pub fn address(&self, address: &PrimaryAddress) -> SpaceAddress {
+        let value = address.value.as_str();
+        let (origin, base_path) = match self {
+            AddressRule::Subdomain { scheme, domain } => {
+                return SpaceAddress {
+                    url: format!("{scheme}://{value}.{domain}/"),
+                    base_path: String::new(),
+                };
             }
+            AddressRule::SameOrigin { origin } => (
+                origin,
+                openseat_types::api::meta::same_origin_base_path(value),
+            ),
+            AddressRule::Host { origin } if address.alias => (origin, format!("/{value}")),
+            AddressRule::Host { origin } => (
+                origin,
+                openseat_types::api::meta::same_origin_base_path(value),
+            ),
+        };
+        SpaceAddress {
+            url: format!("{origin}{base_path}/"),
+            base_path,
         }
+    }
+
+    /// The URL of any address of a space, as the API shows it.
+    pub fn url(&self, value: &str, alias: bool) -> String {
+        self.address(&PrimaryAddress {
+            value: value.to_owned(),
+            alias,
+        })
+        .url
+    }
+
+    /// Whether spaces are served under a path prefix of a host they
+    /// share.
+    pub const fn under_prefix(&self) -> bool {
+        !matches!(self, AddressRule::Subdomain { .. })
     }
 }
 
@@ -111,6 +158,8 @@ pub struct DeployConfig {
     /// directory that holds the program.
     pub tools: BTreeMap<String, PathBuf>,
     pub runs: RunLimits,
+    /// `limits.aliases_per_space`: aliases one space may have.
+    pub aliases_per_space: u32,
 }
 
 /// The server's limits on runs of jobs, and the times the runner keeps.
@@ -181,6 +230,16 @@ impl DeployConfig {
             ContentMode::SameOrigin => AddressRule::SameOrigin {
                 origin: format!("{scheme}://{}", config.server.hub_host),
             },
+            ContentMode::Host => AddressRule::Host {
+                origin: format!(
+                    "{scheme}://{}",
+                    config
+                        .content
+                        .host
+                        .clone()
+                        .unwrap_or_else(|| config.server.hub_host.clone())
+                ),
+            },
         };
         let host = openseat_exec::env::Platform::detect();
         let required = config.required_protections(config.default_backend());
@@ -247,6 +306,7 @@ impl DeployConfig {
                 queue: config.limits.run_queue,
                 ..RunLimits::default()
             },
+            aliases_per_space: config.limits.aliases_per_space,
         }
     }
 }
@@ -261,8 +321,38 @@ mod tests {
             scheme: "https".into(),
             domain: "apps.example.com".into(),
         };
+        let sales = PrimaryAddress::generated("sales");
+        let shop = PrimaryAddress {
+            value: "shop".into(),
+            alias: true,
+        };
+        assert_eq!(sub.address(&shop).url, "https://shop.apps.example.com/");
+        assert!(!sub.under_prefix());
+        let host = AddressRule::Host {
+            origin: "https://apps.example-apps.com".into(),
+        };
         assert_eq!(
-            sub.address("sales"),
+            host.address(&sales),
+            SpaceAddress {
+                url: "https://apps.example-apps.com/s/sales/".into(),
+                base_path: "/s/sales".into(),
+            }
+        );
+        // An alias is directly under the root of the content host.
+        assert_eq!(
+            host.address(&shop),
+            SpaceAddress {
+                url: "https://apps.example-apps.com/shop/".into(),
+                base_path: "/shop".into(),
+            }
+        );
+        assert_eq!(
+            host.url("shop", true),
+            "https://apps.example-apps.com/shop/"
+        );
+        assert!(host.under_prefix());
+        assert_eq!(
+            sub.address(&sales),
             SpaceAddress {
                 url: "https://sales.apps.example.com/".into(),
                 base_path: String::new(),
@@ -271,8 +361,10 @@ mod tests {
         let same = AddressRule::SameOrigin {
             origin: "http://localhost:8080".into(),
         };
+        assert!(same.under_prefix());
+        assert_eq!(same.address(&shop).base_path, "/s/shop");
         assert_eq!(
-            same.address("sales"),
+            same.address(&sales),
             SpaceAddress {
                 url: "http://localhost:8080/s/sales/".into(),
                 base_path: "/s/sales".into(),
@@ -293,9 +385,10 @@ mod tests {
         assert_eq!(config.bundle_limits.archive_bytes, 1 << 30);
         assert_eq!(config.default_env["HTTPS_PROXY"], "http://proxy:3128");
         assert_eq!(
-            config.address.address("a").url,
+            config.address.url("a", false),
             "https://a.apps.example.com/"
         );
+        assert_eq!(config.aliases_per_space, 5);
         // The default backend is systemd, which requires what
         // `isolation.require` lists.
         assert_eq!(

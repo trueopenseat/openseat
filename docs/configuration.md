@@ -19,7 +19,7 @@ openseat-hub check --config /etc/openseat/hub.toml
 *   An unknown key or table is an error. The message names the line.
 *   Three things are required: `server.hub_host`, `content.mode`, and at
     least one interpreter. In `subdomain` mode `content.domain` is required
-    too.
+    too, and in `host` mode `content.host`.
 *   An error names the key and says what to change.
 
 Value types used below:
@@ -56,11 +56,30 @@ How the Hub decides its public address:
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `mode` | `"subdomain"` or `"same-origin"` | none, required | How spaces are addressed. `"subdomain"`: each space at `<space>.<domain>`; the mode for every real installation. `"same-origin"`: each space under `/s/<space>/` on `server.hub_host`; for a development machine only, see [below](#same-origin-mode). |
+| `mode` | `"subdomain"`, `"host"` or `"same-origin"` | none, required | How spaces are addressed. `"subdomain"`: each space at `<space>.<domain>`; the mode that protects spaces from each other. `"host"`: each space under `/s/<space>/` on the one host `content.host`; spaces are not protected from each other, see [below](#host-mode). `"same-origin"`: each space under `/s/<space>/` on `server.hub_host`; for a development machine only, see [below](#same-origin-mode). |
 | `domain` | text | unset; required in `subdomain` mode | Spaces are served at `<space>.<domain>`. It must differ from `server.hub_host` and must not be a name under it, so that a space never shares an origin with the Hub. `server.hub_host` in turn must not be `domain` or a name under it. The Hub warns when the two share a parent domain, because a space could then set cookies that reach the Hub; use a separate domain for content. |
-| `tls_cert` | path | unset | A wildcard certificate for the content domain. Give it with `tls_key`, or neither. |
+| `host` | text | unset; required in `host` mode | The one host of all spaces in `host` mode. It must differ from `server.hub_host`, must not be a name under it, and `server.hub_host` must not be a name under it. Not accepted in the other modes. |
+| `tls_cert` | path | unset | A wildcard certificate for the content domain; in `host` mode, the certificate of `content.host`. Give it with `tls_key`, or neither. |
 | `tls_key` | path | unset | The key of `tls_cert`. |
 | `allow_insecure_same_origin` | true or false | `false` | Must be `true` for `mode = "same-origin"` to be accepted. |
+
+### Host mode
+
+`mode = "host"` with `host = "<name>"` serves every space on one content
+host: a space at `https://<host>/s/<space>/` and an alias at
+`https://<host>/<alias>/`. It needs one DNS name and one ordinary
+certificate for content. `content.domain` is not used.
+
+**Spaces are not protected from each other.** They share one browser
+origin: a page of one space can read and change, as its viewer, every space
+that viewer may open, and can set cookies for the whole host. Use it only
+where every publisher is trusted with every other publisher's viewers. The
+Hub's own host stays a separate origin and keeps its protection. The Hub
+states the warning at every start, in `openseat-hub check` and in `openseat
+admin status`.
+
+How requests, cookies and redirects are treated is described in
+[addresses.md](./addresses.md#the-host-mode).
 
 ### Same-origin mode
 
@@ -90,9 +109,9 @@ What the Hub does in this mode:
     `__Host-`, because a `__Host-` cookie cannot have such a path. The path
     is no protection against another space's page.
 *   `Set-Cookie` of an application: a `Path` outside `/s/<space>` gets the
-    prefix put in front. `Service-Worker-Allowed` is removed. `Location`
-    headers are not changed: an application must build its redirects with
-    its base path, or relative.
+    prefix put in front. `Service-Worker-Allowed` is removed. A `Location`
+    header that is a path of the application's own, not under the prefix,
+    gets the prefix put in front.
 *   An application that sets a cookie with the `__Host-` prefix loses it:
     the browser refuses such a cookie with a path.
 
@@ -132,6 +151,7 @@ The most a space may ask for, and the budget of the host.
 | `run_timeout` | duration | `"6h"` | The longest `[job] run_timeout` a space may set. |
 | `output_size` | size | `"1GiB"` | The largest output of a run that is published. Beyond it: `run.output_too_large`. |
 | `output_files` | integer | `50000` | The most files and directories in an output. |
+| `aliases_per_space` | integer | `5` | The most aliases one space may have. One more is refused with `conflict.address_limit`. See [addresses.md](./addresses.md). |
 
 A space that asks for more than a limit fails with `plan.limit_exceeded`.
 

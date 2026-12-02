@@ -50,7 +50,7 @@ pub struct WaitArg {
 }
 
 /// Reports a change: waits for its end unless asked not to.
-fn finish_change(
+pub(super) fn finish_change(
     ctx: &Ctx,
     client: &Client,
     change: Change,

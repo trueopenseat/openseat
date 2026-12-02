@@ -1,6 +1,6 @@
 //! Which space a host name means, and how the hub looks a space up.
 
-use openseat_types::id::{SpaceId, SpaceName};
+use openseat_types::id::{AddressId, SpaceId, SpaceName};
 use openseat_types::plan::SlotUnit;
 use openseat_types::ports::PortFuture;
 use openseat_types::settings::Identity;
@@ -10,9 +10,18 @@ use std::time::Duration;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceRoute {
     pub space_id: SpaceId,
+    /// The address the request came in on.
+    pub address_id: AddressId,
+    /// Whether that address is an alias, and not the one made from the
+    /// space's name. In `host` mode the two are served under different
+    /// paths.
+    pub alias: bool,
     /// The space's own name, for the `openseat.space` attribute and the
     /// pages. A request may have arrived under another name of the space.
     pub name: SpaceName,
+    /// Whether a path prefix is removed before the request is forwarded:
+    /// true unless the content type's plan says otherwise.
+    pub strip_prefix: bool,
     pub slot_unit: SlotUnit,
     /// With `Header`, the identity headers are added to each request.
     pub identity: Identity,
@@ -34,10 +43,21 @@ pub enum Resolved {
     Unavailable,
 }
 
-/// Finds a space by the label of its host name. The hub implements it over
-/// the store, with a cache so that proxying survives a database outage.
+/// Finds a space by one of its addresses: the label of a host name, or the
+/// segment of a path. The hub implements it over the store, with a cache
+/// so that proxying survives a database outage.
 pub trait SpaceResolver: Send + Sync {
-    fn resolve<'a>(&'a self, name: &'a SpaceName) -> PortFuture<'a, Resolved>;
+    fn resolve<'a>(&'a self, address: &'a SpaceName) -> PortFuture<'a, Resolved>;
+}
+
+impl SpaceRoute {
+    /// The space at the address the request came in on.
+    pub const fn place(&self) -> openseat_types::ports::Place {
+        openseat_types::ports::Place {
+            space_id: self.space_id,
+            address_id: self.address_id,
+        }
+    }
 }
 
 /// Why a host name does not name a space.
@@ -151,6 +171,83 @@ pub fn space_of_path(path: &str) -> Result<SpacePath, PathError> {
     Ok(SpacePath {
         base: format!("{prefix}/{segment}"),
         name,
+        rest: rest.to_owned(),
+    })
+}
+
+/// Why a path on the content host of `host` mode does not name an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentPathError {
+    /// The path has an encoded separator or a dot segment. Answer `400`.
+    NotNormal,
+    /// No address can be at this path. Answer `404`.
+    NoSuchSpace,
+}
+
+/// A path on the content host taken apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentPath {
+    /// The value of the address: the segment after `/s/`, or the first
+    /// segment for an alias.
+    pub address: SpaceName,
+    /// Whether the path has the form of an alias, `/<alias>/`, and not
+    /// that of a generated address, `/s/<space>/`.
+    pub alias: bool,
+    /// The prefix the address is served under: `/s/<space>` or `/<alias>`.
+    pub base: String,
+    /// What follows the prefix: empty, or a path that begins with `/`.
+    pub rest: String,
+}
+
+/// Whether a path is in the one form the proxy takes apart in `host` mode:
+/// no separator written as `%2F` or `%5C`, no backslash, and no `.` or `..`
+/// segment, written plainly or with `%2E`. A browser resolves dot segments
+/// before it asks, so an honest request has none; with one, the proxy and
+/// the browser would disagree about which space a path, and so a cookie,
+/// belongs to.
+pub fn is_normal_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") || lower.contains('\\') {
+        return false;
+    }
+    !lower.split('/').any(|segment| {
+        let plain = segment.replace("%2e", ".");
+        plain == "." || plain == ".."
+    })
+}
+
+/// The address a path names in `host` mode: `/s/<space>` for the address
+/// made from a space's name, `/<alias>` for an alias. The value is compared
+/// as it is written: no percent-decoding and no folding of case.
+pub fn address_of_content_path(path: &str) -> Result<ContentPath, ContentPathError> {
+    if !is_normal_path(path) {
+        return Err(ContentPathError::NotNormal);
+    }
+    if let Ok(found) = space_of_path(path) {
+        return Ok(ContentPath {
+            address: found.name,
+            alias: false,
+            base: found.base,
+            rest: found.rest,
+        });
+    }
+    let after = path
+        .strip_prefix('/')
+        .ok_or(ContentPathError::NoSuchSpace)?;
+    let (segment, rest) = match after.find('/') {
+        Some(at) => after.split_at(at),
+        None => (after, ""),
+    };
+    // `s` is the prefix of generated addresses and never an alias; it is a
+    // reserved name, so no address has it.
+    if segment == openseat_types::api::meta::SAME_ORIGIN_PREFIX.trim_start_matches('/') {
+        return Err(ContentPathError::NoSuchSpace);
+    }
+    let address: SpaceName = segment.parse().map_err(|_| ContentPathError::NoSuchSpace)?;
+    Ok(ContentPath {
+        base: format!("/{segment}"),
+        address,
+        alias: true,
         rest: rest.to_owned(),
     })
 }
@@ -302,5 +399,104 @@ mod tests {
         assert_eq!(host_port("a.example.com:99999"), None);
         assert_eq!(normalize_host("[::1]:8080").unwrap(), "[::1]");
         assert_eq!(normalize_host("[::1]x"), None);
+    }
+
+    #[test]
+    fn on_the_content_host_a_name_is_under_s_and_an_alias_is_under_the_root() {
+        let found = address_of_content_path("/s/sales/report/2").unwrap();
+        assert_eq!(found.address.as_str(), "sales");
+        assert!(!found.alias);
+        assert_eq!(
+            (found.base.as_str(), found.rest.as_str()),
+            ("/s/sales", "/report/2")
+        );
+        assert_eq!(address_of_content_path("/s/sales").unwrap().rest, "");
+
+        let found = address_of_content_path("/shop/cart?x=1").unwrap();
+        assert_eq!(found.address.as_str(), "shop");
+        assert!(found.alias);
+        assert_eq!(
+            (found.base.as_str(), found.rest.as_str()),
+            ("/shop", "/cart?x=1")
+        );
+        assert_eq!(address_of_content_path("/shop").unwrap().rest, "");
+        assert_eq!(address_of_content_path("/shop/").unwrap().rest, "/");
+        // What follows the prefix is the application's.
+        assert_eq!(
+            address_of_content_path("/shop/s/sales/").unwrap().rest,
+            "/s/sales/"
+        );
+    }
+
+    #[test]
+    fn a_path_that_names_no_address_on_the_content_host_is_no_space() {
+        for path in [
+            "/",
+            "",
+            "/s",
+            "/s/",
+            "/s//a/",
+            "/s/Sales/",
+            "/s/1abc/",
+            "/Shop/",
+            "/1abc/",
+            "//shop/",
+            "/.openseat/callback",
+            "/s/.openseat/callback",
+            "/a b/",
+            "/shop;x/",
+            "/%73hop/",
+            "/favicon.ico",
+            "shop/",
+        ] {
+            assert_eq!(
+                address_of_content_path(path).unwrap_err(),
+                ContentPathError::NoSuchSpace,
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_encoded_separator_or_a_dot_segment_is_refused_anywhere_in_the_path() {
+        for path in [
+            "/s/sales/../other/",
+            "/s/sales/..",
+            "/s/sales/./x",
+            "/s/sales/.",
+            "/s/../shop/",
+            "/../s/sales/",
+            "/shop/../s/sales/",
+            "/s/sales/%2e%2e/other/",
+            "/s/sales/%2E%2E/other/",
+            "/s/sales/.%2e/other/",
+            "/s/sales/%2e/x",
+            "/s/sales%2Fx/",
+            "/s/sales/a%2fb",
+            "/s%2Fsales/",
+            "/shop/a%5Cb",
+            "/shop/a%5cb",
+            "/shop\\x/",
+            "/shop/a\\..\\b",
+        ] {
+            assert!(!is_normal_path(path), "{path:?}");
+            assert_eq!(
+                address_of_content_path(path).unwrap_err(),
+                ContentPathError::NotNormal,
+                "{path:?}"
+            );
+        }
+        // Dots inside a name, and an encoded character that is neither,
+        // are the application's own business.
+        for path in [
+            "/s/sales/a..b",
+            "/s/sales/...",
+            "/s/sales/.well-known/x",
+            "/s/sales/a%20b",
+            "/shop/file.tar.gz",
+        ] {
+            assert!(is_normal_path(path), "{path:?}");
+            assert!(address_of_content_path(path).is_ok(), "{path:?}");
+        }
     }
 }

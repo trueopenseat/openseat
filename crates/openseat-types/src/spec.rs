@@ -1,7 +1,7 @@
 //! The spec an instance is started from, and the hash that decides when
 //! running instances are replaced.
 
-use crate::id::{InstanceId, RunId, SpaceId, VersionId};
+use crate::id::{InstanceId, RunId, SpaceId, UserId, VersionId};
 use crate::plan::Plan;
 use crate::settings::{Identity, Network};
 use crate::units::{ByteSize, Duration};
@@ -29,6 +29,12 @@ pub struct InstanceMetadata {
     pub spec_hash: String,
     /// Milliseconds since the Unix epoch, UTC.
     pub started_at: i64,
+    /// The user the instance was started for, where a space runs one
+    /// instance per user. A restarted Hub gives the instance back to
+    /// this user and to nobody else. Absent for every other instance, so
+    /// that the metadata of an earlier release reads as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<UserId>,
 }
 
 /// Everything a backend needs to start one instance. Placeholders are
@@ -238,7 +244,7 @@ mod tests {
                 interval: Duration::from_secs(1),
                 timeout: None,
             },
-            routing: Routing { websocket: true },
+            routing: Routing::new(true),
             defaults: SpaceSettings::default(),
         }
     }

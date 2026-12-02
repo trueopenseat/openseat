@@ -11,11 +11,12 @@ use openseat_store::model::{Principal as RulePrincipal, ServerRole, SpaceRole};
 use openseat_store::repo::{SessionRepo, SpaceRepo, TokenRepo, UserRepo};
 use openseat_types::ErrorCode;
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
+use openseat_types::api::meta::Addressing;
 use openseat_types::api::tokens::{Needed, TokenScope};
-use openseat_types::id::SpaceId;
+use openseat_types::id::{AddressId, SpaceId};
 use openseat_types::ports::{
-    AccessDecision, AuthCode, ContentSessionValue, Credential, ReturnPath, SignPurpose, StateValue,
-    TokenValue, Visitor,
+    AccessDecision, AuthCode, ContentSessionValue, Credential, Place, ReturnPath, SessionScope,
+    SignPurpose, StateValue, TokenValue, Visitor,
 };
 use openseat_types::project::Visibility;
 use std::sync::Arc;
@@ -569,7 +570,9 @@ async fn the_content_session_flow_completes_and_returns_to_the_page_asked_for() 
     let decider = hub.auth.decider();
 
     let path = ReturnPath::new("/report?tab=2&x=a%2Fb").unwrap();
-    let start = decider.begin_content_session(space.id, &path).await;
+    let start = decider
+        .begin_content_session(hub.at(&space).await, &path)
+        .await;
     assert_eq!(
         start.redirect.as_str(),
         format!(
@@ -595,7 +598,7 @@ async fn the_content_session_flow_completes_and_returns_to_the_page_asked_for() 
     let code = AuthCode::new(code.strip_prefix("code=").unwrap());
 
     let grant = decider
-        .finish_content_session(space.id, &code, &start.state)
+        .finish_content_session(hub.at(&space).await, &code, &start.state)
         .await
         .unwrap();
     assert_eq!(grant.return_path.as_str(), "/report?tab=2&x=a%2Fb");
@@ -605,16 +608,21 @@ async fn the_content_session_flow_completes_and_returns_to_the_page_asked_for() 
     assert_eq!(viewer.name, "alice");
     assert!(matches!(
         viewer.credential,
-        Credential::ContentSession { space_id, .. } if space_id == space.id
+        Credential::ContentSession { scope: SessionScope::Address(at), .. }
+            if at == hub.at(&space).await
     ));
     assert_eq!(
-        decider.may_open(Visitor::Viewer(&viewer), space.id).await,
+        decider
+            .may_open(Visitor::Viewer(&viewer), hub.at(&space).await)
+            .await,
         AccessDecision::Allow
     );
     // The content session is for this space only.
     let other = hub.space("other", &alice, Visibility::Private).await;
     assert_eq!(
-        decider.may_open(Visitor::Viewer(&viewer), other.id).await,
+        decider
+            .may_open(Visitor::Viewer(&viewer), hub.at(&other).await)
+            .await,
         AccessDecision::Deny
     );
     // Only hashes are stored.
@@ -641,9 +649,10 @@ async fn in_same_origin_mode_the_flow_returns_under_the_space_s_path_on_the_hub_
     let mut config = config();
     config.space_origins = crate::SpaceOrigins {
         scheme: "http".into(),
-        domain: "hub.example.com".into(),
+        addressing: Addressing::SameOrigin {
+            hub_host: "hub.example.com".into(),
+        },
         port: Some(8080),
-        same_origin: true,
     };
     let hub = hub_with(config).await;
     let alice = hub.user("alice", ServerRole::Publisher).await;
@@ -653,7 +662,9 @@ async fn in_same_origin_mode_the_flow_returns_under_the_space_s_path_on_the_hub_
     let decider = hub.auth.decider();
 
     let path = ReturnPath::new("/s/sales/report?tab=2").unwrap();
-    let start = decider.begin_content_session(space.id, &path).await;
+    let start = decider
+        .begin_content_session(hub.at(&space).await, &path)
+        .await;
     let outcome = hub
         .auth
         .authorize(Some(&signed_in.value), space.id, &start.state)
@@ -675,7 +686,7 @@ async fn in_same_origin_mode_the_flow_returns_under_the_space_s_path_on_the_hub_
 
     // One host for every space does not make a code good for another.
     let stolen = decider
-        .finish_content_session(other.id, &code, &start.state)
+        .finish_content_session(hub.at(&other).await, &code, &start.state)
         .await
         .unwrap_err();
     assert_eq!(stolen.code, ErrorCode::AuthForbidden);
@@ -684,13 +695,15 @@ async fn in_same_origin_mode_the_flow_returns_under_the_space_s_path_on_the_hub_
         .code_for(&signed_in, &space, "/s/sales/report?tab=2")
         .await;
     let grant = decider
-        .finish_content_session(space.id, &code, &state)
+        .finish_content_session(hub.at(&space).await, &code, &state)
         .await
         .unwrap();
     assert_eq!(grant.return_path.as_str(), "/s/sales/report?tab=2");
     let viewer = decider.session(&grant.session).await.unwrap();
     assert_eq!(
-        decider.may_open(Visitor::Viewer(&viewer), other.id).await,
+        decider
+            .may_open(Visitor::Viewer(&viewer), hub.at(&other).await)
+            .await,
         AccessDecision::Deny
     );
 }
@@ -707,11 +720,11 @@ async fn a_callback_whose_state_does_not_match_is_refused() {
     let (_, code) = hub.code_for(&signed_in, &space, "/").await;
     let foreign = hub
         .auth
-        .begin_content_session(space.id, &ReturnPath::root())
+        .begin_content_session(hub.at(&space).await, &ReturnPath::root())
         .state;
     let err = hub
         .auth
-        .finish_content_session(space.id, &code, &foreign)
+        .finish_content_session(hub.at(&space).await, &code, &foreign)
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthForbidden);
@@ -724,7 +737,7 @@ async fn a_callback_whose_state_does_not_match_is_refused() {
         let (_, code) = hub.code_for(&signed_in, &space, "/").await;
         let err = hub
             .auth
-            .finish_content_session(space.id, &code, &StateValue::new(bad))
+            .finish_content_session(hub.at(&space).await, &code, &StateValue::new(bad))
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::AuthForbidden, "{bad}");
@@ -732,16 +745,16 @@ async fn a_callback_whose_state_does_not_match_is_refused() {
     // The code of the refused attempt is used up, even with its own state.
     let (state2, code2) = hub.code_for(&signed_in, &space, "/").await;
     hub.auth
-        .finish_content_session(space.id, &code2, &foreign)
+        .finish_content_session(hub.at(&space).await, &code2, &foreign)
         .await
         .unwrap_err();
     hub.auth
-        .finish_content_session(space.id, &code2, &state2)
+        .finish_content_session(hub.at(&space).await, &code2, &state2)
         .await
         .unwrap_err();
     // An untouched flow still completes.
     hub.auth
-        .finish_content_session(space.id, &code, &state)
+        .finish_content_session(hub.at(&space).await, &code, &state)
         .await
         .unwrap();
 }
@@ -755,12 +768,12 @@ async fn a_code_works_exactly_once() {
     let (state, code) = hub.code_for(&signed_in, &space, "/").await;
 
     hub.auth
-        .finish_content_session(space.id, &code, &state)
+        .finish_content_session(hub.at(&space).await, &code, &state)
         .await
         .unwrap();
     let err = hub
         .auth
-        .finish_content_session(space.id, &code, &state)
+        .finish_content_session(hub.at(&space).await, &code, &state)
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthForbidden);
@@ -768,12 +781,11 @@ async fn a_code_works_exactly_once() {
     // Of many callbacks at once, one gets the session.
     let (state, code) = hub.code_for(&signed_in, &space, "/").await;
     let mut tasks = Vec::new();
+    let at = hub.at(&space).await;
     for _ in 0..8 {
         let (auth, state, code) = (hub.auth.clone(), state.clone(), code.clone());
         tasks.push(tokio::spawn(async move {
-            auth.finish_content_session(space.id, &code, &state)
-                .await
-                .is_ok()
+            auth.finish_content_session(at, &code, &state).await.is_ok()
         }));
     }
     let mut granted = 0;
@@ -785,7 +797,7 @@ async fn a_code_works_exactly_once() {
     for unknown in ["", "nope", &"A".repeat(43)] {
         let err = hub
             .auth
-            .finish_content_session(space.id, &AuthCode::new(unknown), &state)
+            .finish_content_session(hub.at(&space).await, &AuthCode::new(unknown), &state)
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::AuthForbidden);
@@ -804,7 +816,7 @@ async fn a_code_for_another_space_is_refused() {
     let (sales_state, code) = hub.code_for(&signed_in, &sales, "/").await;
     let err = hub
         .auth
-        .finish_content_session(other.id, &code, &sales_state)
+        .finish_content_session(hub.at(&other).await, &code, &sales_state)
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthForbidden);
@@ -812,11 +824,11 @@ async fn a_code_for_another_space_is_refused() {
     let (_, code) = hub.code_for(&signed_in, &sales, "/").await;
     let other_state = hub
         .auth
-        .begin_content_session(other.id, &ReturnPath::root())
+        .begin_content_session(hub.at(&other).await, &ReturnPath::root())
         .state;
     let err = hub
         .auth
-        .finish_content_session(other.id, &code, &other_state)
+        .finish_content_session(hub.at(&other).await, &code, &other_state)
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthForbidden);
@@ -841,7 +853,7 @@ async fn an_expired_code_is_refused() {
     hub.clock.advance(CODE_LIFE);
     let err = hub
         .auth
-        .finish_content_session(space.id, &code, &state)
+        .finish_content_session(hub.at(&space).await, &code, &state)
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthForbidden);
@@ -850,14 +862,14 @@ async fn an_expired_code_is_refused() {
     let (state, code) = hub.code_for(&signed_in, &space, "/").await;
     hub.clock.advance(CODE_LIFE - 1);
     hub.auth
-        .finish_content_session(space.id, &code, &state)
+        .finish_content_session(hub.at(&space).await, &code, &state)
         .await
         .unwrap();
 
     // A state older than its cookie's ten minutes starts nothing.
     let old = hub
         .auth
-        .begin_content_session(space.id, &ReturnPath::root());
+        .begin_content_session(hub.at(&space).await, &ReturnPath::root());
     hub.clock.advance(10 * MINUTE);
     let err = hub
         .auth
@@ -877,7 +889,7 @@ async fn a_code_dies_with_the_sign_in_session_that_asked_for_it() {
     hub.auth.sign_out(signed_in.session.id).await.unwrap();
     let err = hub
         .auth
-        .finish_content_session(space.id, &code, &state)
+        .finish_content_session(hub.at(&space).await, &code, &state)
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthForbidden);
@@ -919,7 +931,7 @@ async fn a_return_path_that_could_leave_the_space_is_refused() {
         let (_, code) = hub.code_for(&signed_in, &space, "/").await;
         let err = hub
             .auth
-            .finish_content_session(space.id, &code, &state)
+            .finish_content_session(hub.at(&space).await, &code, &state)
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::AuthForbidden, "{path:?}");
@@ -946,7 +958,7 @@ async fn a_return_path_that_could_leave_the_space_is_refused() {
         let (state, code) = hub.code_for(&signed_in, &space, path).await;
         let grant = hub
             .auth
-            .finish_content_session(space.id, &code, &state)
+            .finish_content_session(hub.at(&space).await, &code, &state)
             .await
             .unwrap();
         assert_eq!(grant.return_path.as_str(), "/");
@@ -961,7 +973,7 @@ async fn the_hub_host_issues_a_code_only_to_a_signed_in_user_with_access() {
     let space = hub.space("sales", &alice, Visibility::Private).await;
     let state = hub
         .auth
-        .begin_content_session(space.id, &ReturnPath::root())
+        .begin_content_session(hub.at(&space).await, &ReturnPath::root())
         .state;
 
     for session in [None, Some("not-a-session"), Some("")] {
@@ -980,7 +992,13 @@ async fn the_hub_host_issues_a_code_only_to_a_signed_in_user_with_access() {
     let nowhere = SpaceId::new();
     let state = hub
         .auth
-        .begin_content_session(nowhere, &ReturnPath::root())
+        .begin_content_session(
+            Place {
+                space_id: nowhere,
+                address_id: AddressId::new(),
+            },
+            &ReturnPath::root(),
+        )
         .state;
     let err = hub
         .auth
@@ -1335,11 +1353,15 @@ async fn a_token_limited_to_one_space_does_not_open_another_through_the_proxy() 
         .unwrap();
     assert!(matches!(viewer.credential, Credential::Token { id } if id == issued.token.id));
     assert_eq!(
-        decider.may_open(Visitor::Viewer(&viewer), sales.id).await,
+        decider
+            .may_open(Visitor::Viewer(&viewer), hub.at(&sales).await)
+            .await,
         AccessDecision::Allow
     );
     assert_eq!(
-        decider.may_open(Visitor::Viewer(&viewer), other.id).await,
+        decider
+            .may_open(Visitor::Viewer(&viewer), hub.at(&other).await)
+            .await,
         AccessDecision::Deny
     );
 }
@@ -1595,7 +1617,7 @@ async fn a_change_of_access_applies_at_once_and_ends_the_spaces_content_sessions
     let bob_in = hub.sign_in("bob").await;
     let state = hub
         .auth
-        .begin_content_session(space.id, &ReturnPath::root())
+        .begin_content_session(hub.at(&space).await, &ReturnPath::root())
         .state;
     let denied = hub
         .auth
@@ -1604,7 +1626,9 @@ async fn a_change_of_access_applies_at_once_and_ends_the_spaces_content_sessions
         .unwrap();
     assert_eq!(denied, Authorized::Denied);
     assert_eq!(
-        decider.may_open(Visitor::Anonymous, space.id).await,
+        decider
+            .may_open(Visitor::Anonymous, hub.at(&space).await)
+            .await,
         AccessDecision::Deny
     );
 
@@ -1640,7 +1664,9 @@ async fn a_change_of_access_applies_at_once_and_ends_the_spaces_content_sessions
     let viewer = decider.session(&content).await.unwrap();
     assert_eq!(viewer.groups, ["team"]);
     assert_eq!(
-        decider.may_open(Visitor::Viewer(&viewer), space.id).await,
+        decider
+            .may_open(Visitor::Viewer(&viewer), hub.at(&space).await)
+            .await,
         AccessDecision::Allow
     );
 
@@ -1652,7 +1678,9 @@ async fn a_change_of_access_applies_at_once_and_ends_the_spaces_content_sessions
         .unwrap();
     assert!(decider.session(&content).await.is_none());
     assert_eq!(
-        decider.may_open(Visitor::Viewer(&viewer), space.id).await,
+        decider
+            .may_open(Visitor::Viewer(&viewer), hub.at(&space).await)
+            .await,
         AccessDecision::Deny
     );
 
@@ -1663,7 +1691,9 @@ async fn a_change_of_access_applies_at_once_and_ends_the_spaces_content_sessions
         .await
         .unwrap();
     assert_eq!(
-        decider.may_open(Visitor::Anonymous, space.id).await,
+        decider
+            .may_open(Visitor::Anonymous, hub.at(&space).await)
+            .await,
         AccessDecision::Allow
     );
 
@@ -1731,7 +1761,9 @@ async fn a_fresh_entry_is_served_without_the_database_and_read_again_after_the_t
 
     let viewer = cache.session(&content).await.unwrap();
     assert_eq!(
-        cache.may_open(Visitor::Viewer(&viewer), space.id).await,
+        cache
+            .may_open(Visitor::Viewer(&viewer), hub.at(&space).await)
+            .await,
         AccessDecision::Allow
     );
     let after_first = source.reads.load(Ordering::SeqCst);
@@ -1740,7 +1772,9 @@ async fn a_fresh_entry_is_served_without_the_database_and_read_again_after_the_t
     hub.clock.advance(TTL - 1);
     for _ in 0..20 {
         cache.session(&content).await.unwrap();
-        cache.may_open(Visitor::Viewer(&viewer), space.id).await;
+        cache
+            .may_open(Visitor::Viewer(&viewer), hub.at(&space).await)
+            .await;
     }
     assert_eq!(source.reads.load(Ordering::SeqCst), after_first);
 
@@ -1761,7 +1795,11 @@ async fn a_revocation_made_elsewhere_applies_within_the_ttl_and_at_once_after_in
     let content = hub.content_session(&signed_in, &space).await;
     let (cache, _) = flaky_cache(&hub, 100);
     let viewer = cache.session(&content).await.unwrap();
-    let open = async || cache.may_open(Visitor::Viewer(&viewer), space.id).await;
+    let open = async || {
+        cache
+            .may_open(Visitor::Viewer(&viewer), hub.at(&space).await)
+            .await
+    };
     assert_eq!(open().await, AccessDecision::Allow);
 
     // The rule is removed behind the cache's back, as another node would.
@@ -1821,9 +1859,11 @@ async fn without_the_database_entries_serve_until_max_stale_and_then_nothing_is_
 
     let viewer = cache.session(&content).await.unwrap();
     let open = async |space| cache.may_open(Visitor::Viewer(&viewer), space).await;
-    assert_eq!(open(private.id).await, AccessDecision::Allow);
+    assert_eq!(open(hub.at(&private).await).await, AccessDecision::Allow);
     assert_eq!(
-        cache.may_open(Visitor::Anonymous, public.id).await,
+        cache
+            .may_open(Visitor::Anonymous, hub.at(&public).await)
+            .await,
         AccessDecision::Allow
     );
     assert!(matches!(
@@ -1835,28 +1875,36 @@ async fn without_the_database_entries_serve_until_max_stale_and_then_nothing_is_
 
     // Within the time-to-live nothing is even asked.
     hub.clock.advance(TTL - 1);
-    assert_eq!(open(private.id).await, AccessDecision::Allow);
+    assert_eq!(open(hub.at(&private).await).await, AccessDecision::Allow);
     // Past it, the stale entries serve up to the limit.
     hub.clock.advance(MAX_STALE - TTL + 1);
     assert!(cache.session(&content).await.is_some());
-    assert_eq!(open(private.id).await, AccessDecision::Allow);
+    assert_eq!(open(hub.at(&private).await).await, AccessDecision::Allow);
     assert!(matches!(
         cache.token_lookup(&token.value).await,
         TokenLookup::Found(_)
     ));
     // What was never cached cannot be vouched for.
     assert!(cache.session(&uncached).await.is_none());
-    assert_eq!(open(unseen.id).await, AccessDecision::Unavailable);
+    assert_eq!(
+        open(hub.at(&unseen).await).await,
+        AccessDecision::Unavailable
+    );
     // A visitor without a session is not sent to a sign-in that cannot work.
     assert_eq!(
-        cache.may_open(Visitor::Anonymous, private.id).await,
+        cache
+            .may_open(Visitor::Anonymous, hub.at(&private).await)
+            .await,
         AccessDecision::Unavailable
     );
 
     // One millisecond past the limit.
     hub.clock.advance(1);
     assert!(cache.session(&content).await.is_none());
-    assert_eq!(open(private.id).await, AccessDecision::Unavailable);
+    assert_eq!(
+        open(hub.at(&private).await).await,
+        AccessDecision::Unavailable
+    );
     assert_eq!(
         cache.token_lookup(&token.value).await,
         TokenLookup::Unavailable
@@ -1865,20 +1913,26 @@ async fn without_the_database_entries_serve_until_max_stale_and_then_nothing_is_
     // Public spaces keep serving, for anybody.
     hub.clock.advance(HOUR);
     assert_eq!(
-        cache.may_open(Visitor::Anonymous, public.id).await,
+        cache
+            .may_open(Visitor::Anonymous, hub.at(&public).await)
+            .await,
         AccessDecision::Allow
     );
-    assert_eq!(open(public.id).await, AccessDecision::Allow);
+    assert_eq!(open(hub.at(&public).await).await, AccessDecision::Allow);
 
     // The database returns: everything works again at the next request.
     source.down.store(false, Ordering::SeqCst);
     let viewer = cache.session(&content).await.unwrap();
     assert_eq!(
-        cache.may_open(Visitor::Viewer(&viewer), private.id).await,
+        cache
+            .may_open(Visitor::Viewer(&viewer), hub.at(&private).await)
+            .await,
         AccessDecision::Allow
     );
     assert_eq!(
-        cache.may_open(Visitor::Anonymous, private.id).await,
+        cache
+            .may_open(Visitor::Anonymous, hub.at(&private).await)
+            .await,
         AccessDecision::Deny
     );
     assert!(cache.session(&uncached).await.is_some());
@@ -1959,7 +2013,9 @@ async fn the_cache_never_holds_more_than_its_capacity() {
             .await;
         hub.clock.advance(1);
         assert_eq!(
-            cache.may_open(Visitor::Anonymous, space.id).await,
+            cache
+                .may_open(Visitor::Anonymous, hub.at(&space).await)
+                .await,
             AccessDecision::Allow
         );
         spaces.push(space);
@@ -1968,9 +2024,13 @@ async fn the_cache_never_holds_more_than_its_capacity() {
 
     // The newest stayed; the oldest made room and is read again when asked.
     let before = source.reads.load(Ordering::SeqCst);
-    cache.may_open(Visitor::Anonymous, spaces[7].id).await;
+    cache
+        .may_open(Visitor::Anonymous, hub.at(&spaces[7]).await)
+        .await;
     assert_eq!(source.reads.load(Ordering::SeqCst), before);
-    cache.may_open(Visitor::Anonymous, spaces[0].id).await;
+    cache
+        .may_open(Visitor::Anonymous, hub.at(&spaces[0]).await)
+        .await;
     assert!(source.reads.load(Ordering::SeqCst) > before);
     assert_eq!(cache.sizes().spaces, 3);
 
@@ -2580,4 +2640,383 @@ async fn only_a_session_or_a_token_that_reads_or_deploys_everywhere_manages_toke
     }
     // A run token still reads.
     assert!(with(vec![TokenScope::RUN]).allows(Needed::Read, None));
+}
+
+// ------------------------------------------------- addresses (2a.3) ----
+
+/// The address and the code of the redirect that `authorize` answers.
+async fn authorized(
+    hub: &Hub,
+    signed_in: &crate::session::SignIn,
+    space: &openseat_store::model::Space,
+    state: &StateValue,
+) -> (String, AuthCode) {
+    let outcome = hub
+        .auth
+        .authorize(Some(&signed_in.value), space.id, state)
+        .await
+        .unwrap();
+    let Authorized::Redirect(url) = outcome else {
+        panic!("{outcome:?}");
+    };
+    let (address, query) = url.as_str().split_once('?').unwrap();
+    let code = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("code="))
+        .unwrap();
+    (address.to_owned(), AuthCode::new(code))
+}
+
+#[tokio::test]
+async fn the_flow_returns_to_the_address_the_request_came_in_on() {
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let space = hub.space("sales", &alice, Visibility::Private).await;
+    let at_alias = hub.alias(&space, "shop").await;
+    let signed_in = hub.sign_in("alice").await;
+    let decider = hub.auth.decider();
+
+    let start = decider
+        .begin_content_session(at_alias, &ReturnPath::new("/report").unwrap())
+        .await;
+    let (address, code) = authorized(&hub, &signed_in, &space, &start.state).await;
+    assert_eq!(address, "https://shop.example-apps.com/.openseat/callback");
+    let grant = decider
+        .finish_content_session(at_alias, &code, &start.state)
+        .await
+        .unwrap();
+    assert_eq!(grant.return_path.as_str(), "/report");
+
+    // And a flow that began at the name returns to the name.
+    let start = decider
+        .begin_content_session(hub.at(&space).await, &ReturnPath::root())
+        .await;
+    let (address, _) = authorized(&hub, &signed_in, &space, &start.state).await;
+    assert_eq!(address, "https://sales.example-apps.com/.openseat/callback");
+}
+
+#[tokio::test]
+async fn a_content_session_for_one_address_is_not_accepted_at_another_address_of_the_space() {
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let space = hub.space("sales", &alice, Visibility::Private).await;
+    let at_name = hub.at(&space).await;
+    let at_alias = hub.alias(&space, "shop").await;
+    let signed_in = hub.sign_in("alice").await;
+    let decider = hub.auth.decider();
+
+    let start = decider
+        .begin_content_session(at_alias, &ReturnPath::root())
+        .await;
+    let (_, code) = authorized(&hub, &signed_in, &space, &start.state).await;
+    let for_alias = decider
+        .finish_content_session(at_alias, &code, &start.state)
+        .await
+        .unwrap()
+        .session;
+    let for_name = hub.content_session(&signed_in, &space).await;
+
+    let viewer = decider.session(&for_alias).await.unwrap();
+    assert_eq!(
+        viewer.credential,
+        Credential::ContentSession {
+            id: match viewer.credential {
+                Credential::ContentSession { id, .. } => id,
+                Credential::Token { .. } => unreachable!(),
+            },
+            scope: SessionScope::Address(at_alias),
+        }
+    );
+    assert_eq!(
+        decider.may_open(Visitor::Viewer(&viewer), at_alias).await,
+        AccessDecision::Allow
+    );
+    assert_eq!(
+        decider.may_open(Visitor::Viewer(&viewer), at_name).await,
+        AccessDecision::Deny
+    );
+    let viewer = decider.session(&for_name).await.unwrap();
+    assert_eq!(
+        decider.may_open(Visitor::Viewer(&viewer), at_name).await,
+        AccessDecision::Allow
+    );
+    assert_eq!(
+        decider.may_open(Visitor::Viewer(&viewer), at_alias).await,
+        AccessDecision::Deny
+    );
+}
+
+#[tokio::test]
+async fn a_code_for_one_address_is_refused_at_another_address_of_the_space() {
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let space = hub.space("sales", &alice, Visibility::Private).await;
+    let at_name = hub.at(&space).await;
+    let at_alias = hub.alias(&space, "shop").await;
+    let signed_in = hub.sign_in("alice").await;
+    let decider = hub.auth.decider();
+
+    // The state and the code of a flow at the alias, presented at the name.
+    let start = decider
+        .begin_content_session(at_alias, &ReturnPath::root())
+        .await;
+    let (_, code) = authorized(&hub, &signed_in, &space, &start.state).await;
+    let err = decider
+        .finish_content_session(at_name, &code, &start.state)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthForbidden);
+
+    // A code of a flow at the alias with the state of a flow at the name.
+    let for_name = decider
+        .begin_content_session(at_name, &ReturnPath::root())
+        .await;
+    let for_alias = decider
+        .begin_content_session(at_alias, &ReturnPath::root())
+        .await;
+    let (_, code) = authorized(&hub, &signed_in, &space, &for_alias.state).await;
+    for at in [at_name, at_alias] {
+        let err = decider
+            .finish_content_session(at, &code, &for_name.state)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::AuthForbidden);
+    }
+}
+
+#[tokio::test]
+async fn a_flow_does_not_return_to_an_address_that_left_the_space() {
+    use openseat_store::repo::AddressRepo;
+
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let space = hub.space("sales", &alice, Visibility::Private).await;
+    let other = hub.space("other", &alice, Visibility::Private).await;
+    let at_alias = hub.alias(&space, "shop").await;
+    let signed_in = hub.sign_in("alice").await;
+
+    let start = hub
+        .auth
+        .begin_content_session(at_alias, &ReturnPath::root());
+    // A state names its space: it is not good for another one.
+    let err = hub
+        .auth
+        .authorize(Some(&signed_in.value), other.id, &start.state)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RequestInvalid);
+
+    // The alias is removed and given to the other space while the browser
+    // is at the sign-in page.
+    hub.store
+        .delete_alias(space.id, "shop", hub.now())
+        .await
+        .unwrap()
+        .unwrap();
+    hub.alias(&other, "shop").await;
+    let err = hub
+        .auth
+        .authorize(Some(&signed_in.value), space.id, &start.state)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RequestInvalid);
+
+    // A state that names an address of another space is refused too.
+    let mixed = hub.auth.begin_content_session(
+        Place {
+            space_id: space.id,
+            address_id: hub.at(&other).await.address_id,
+        },
+        &ReturnPath::root(),
+    );
+    let err = hub
+        .auth
+        .authorize(Some(&signed_in.value), space.id, &mixed.state)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RequestInvalid);
+}
+
+fn host_mode() -> crate::AuthConfig {
+    let mut config = config();
+    config.space_origins = crate::SpaceOrigins {
+        scheme: "https".into(),
+        addressing: Addressing::Host {
+            content_host: "apps.example-apps.com".into(),
+        },
+        port: None,
+    };
+    config
+}
+
+#[tokio::test]
+async fn in_host_mode_the_flow_returns_under_the_prefix_of_the_address_on_the_content_host() {
+    let hub = hub_with(host_mode()).await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let space = hub.space("sales", &alice, Visibility::Private).await;
+    let at_alias = hub.alias(&space, "shop").await;
+    let signed_in = hub.sign_in("alice").await;
+
+    let start = hub
+        .auth
+        .begin_content_session(hub.at(&space).await, &ReturnPath::root());
+    let (address, _) = authorized(&hub, &signed_in, &space, &start.state).await;
+    assert_eq!(
+        address,
+        "https://apps.example-apps.com/s/sales/.openseat/callback"
+    );
+    // An alias is served directly under the root of the content host.
+    let start = hub
+        .auth
+        .begin_content_session(at_alias, &ReturnPath::root());
+    let (address, _) = authorized(&hub, &signed_in, &space, &start.state).await;
+    assert_eq!(
+        address,
+        "https://apps.example-apps.com/shop/.openseat/callback"
+    );
+}
+
+#[tokio::test]
+async fn in_host_mode_one_content_session_serves_the_host_and_access_is_decided_per_space() {
+    let hub = hub_with(host_mode()).await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let bob = hub.user("bob", ServerRole::Viewer).await;
+    let sales = hub.space("sales", &alice, Visibility::Private).await;
+    let open_to_bob = hub.space("reports", &alice, Visibility::Private).await;
+    hub.grant(&open_to_bob, RulePrincipal::User(bob.id), SpaceRole::Viewer)
+        .await;
+    let at_alias = hub.alias(&open_to_bob, "weekly").await;
+    let signed_in = hub.sign_in("bob").await;
+    let decider = hub.auth.decider();
+
+    let content = hub.content_session(&signed_in, &open_to_bob).await;
+    let viewer = decider.session(&content).await.unwrap();
+    assert!(matches!(
+        viewer.credential,
+        Credential::ContentSession {
+            scope: SessionScope::Host,
+            ..
+        }
+    ));
+    // The stored session names no space.
+    let hash = openseat_secrets::token_hash(content.expose());
+    let stored = hub
+        .store
+        .content_session_by_hash(&hash)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.at, None);
+
+    // Good at every address of a space the user may open.
+    for at in [hub.at(&open_to_bob).await, at_alias] {
+        assert_eq!(
+            decider.may_open(Visitor::Viewer(&viewer), at).await,
+            AccessDecision::Allow
+        );
+    }
+    // And never at a space the user may not open.
+    assert_eq!(
+        decider
+            .may_open(Visitor::Viewer(&viewer), hub.at(&sales).await)
+            .await,
+        AccessDecision::Deny
+    );
+    // Access that is taken away ends at once on this node, though the
+    // session stays.
+    let admin = hub.user("root", ServerRole::Admin).await;
+    let admin = hub.principal(&admin).await;
+    hub.auth
+        .set_access(
+            &admin,
+            open_to_bob.id,
+            open_to_bob.revision,
+            Visibility::Private,
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(decider.session(&content).await.is_some());
+    assert_eq!(
+        decider
+            .may_open(Visitor::Viewer(&viewer), hub.at(&open_to_bob).await)
+            .await,
+        AccessDecision::Deny
+    );
+}
+
+#[tokio::test]
+async fn a_session_of_the_whole_host_opens_nothing_outside_host_mode() {
+    let hub = hub_with(host_mode()).await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let space = hub.space("sales", &alice, Visibility::Private).await;
+    let signed_in = hub.sign_in("alice").await;
+    let content = hub.content_session(&signed_in, &space).await;
+
+    // The same database behind a server that is not in host mode, as
+    // after a change of `content.mode`.
+    let (cache, _) = flaky_cache(&hub, 100);
+    let viewer = cache.session(&content).await.unwrap();
+    assert_eq!(
+        cache
+            .may_open(Visitor::Viewer(&viewer), hub.at(&space).await)
+            .await,
+        AccessDecision::Deny
+    );
+    let cache = cache.with_host_wide_sessions(true);
+    assert_eq!(
+        cache
+            .may_open(Visitor::Viewer(&viewer), hub.at(&space).await)
+            .await,
+        AccessDecision::Allow
+    );
+}
+
+#[tokio::test]
+async fn the_user_of_an_instance_is_checked_without_a_session() {
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let bob = hub.user("bob", ServerRole::Viewer).await;
+    let carol = hub.user("carol", ServerRole::Viewer).await;
+    let space = hub.space("sales", &alice, Visibility::Private).await;
+    hub.grant(&space, RulePrincipal::User(bob.id), SpaceRole::Viewer)
+        .await;
+    let (cache, source) = flaky_cache(&hub, 100);
+
+    assert_eq!(cache.user_may_open(alice.id, space.id).await, Some(true));
+    assert_eq!(cache.user_may_open(bob.id, space.id).await, Some(true));
+    assert_eq!(cache.user_may_open(carol.id, space.id).await, Some(false));
+    // An account or a space that does not exist.
+    assert_eq!(
+        cache
+            .user_may_open(openseat_types::id::UserId::new(), space.id)
+            .await,
+        Some(false)
+    );
+    assert_eq!(
+        cache.user_may_open(bob.id, SpaceId::new()).await,
+        Some(false)
+    );
+
+    // The rule is removed, and the account disabled, behind the cache's
+    // back: the answer changes when the entries are read again.
+    use openseat_store::repo::AccessRepo;
+    hub.store
+        .delete_access_rule(space.id, RulePrincipal::User(bob.id))
+        .await
+        .unwrap();
+    let mut disabled = hub.store.user(alice.id).await.unwrap().unwrap();
+    disabled.disabled = true;
+    hub.store.update_user(&disabled).await.unwrap();
+    hub.clock.advance(TTL - 1);
+    assert_eq!(cache.user_may_open(bob.id, space.id).await, Some(true));
+    hub.clock.advance(1);
+    assert_eq!(cache.user_may_open(bob.id, space.id).await, Some(false));
+    assert_eq!(cache.user_may_open(alice.id, space.id).await, Some(false));
+
+    // Without the database, and past the time an entry is trusted, the
+    // answer is not known. Nothing is stopped on such an answer.
+    source.down.store(true, Ordering::SeqCst);
+    hub.clock.advance(MAX_STALE + 1);
+    assert_eq!(cache.user_may_open(bob.id, space.id).await, None);
 }

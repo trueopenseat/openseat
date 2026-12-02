@@ -22,7 +22,8 @@ pub enum Assignment {
 pub enum Identity {
     /// A header on each request.
     Header,
-    /// One instance per user, told at start. Not available in this release.
+    /// One instance per user: the user is told to the process at its
+    /// start, in `OPENSEAT_USER` and `OPENSEAT_GROUPS`.
     Start,
 }
 
@@ -375,6 +376,12 @@ pub fn resolve_for(
              documents only",
         ));
     }
+    if kind == SettingsFor::Job && s.session.identity == Some(Identity::Start) {
+        return Err(invalid(
+            "`identity = \"start\"` cannot be used on a script or a document: a run has no \
+             viewer, so there is no user to start it for",
+        ));
+    }
     let e = EffectiveSettings {
         min_instances: c.min_instances.unwrap_or(0),
         max_instances: c.max_instances.unwrap_or(3),
@@ -493,14 +500,12 @@ fn check_rules(e: &EffectiveSettings) -> Result<()> {
     if e.pids == 0 {
         return Err(invalid("`pids` must be at least 1"));
     }
-    if e.identity == Identity::Start {
-        if e.spare_slots != 0 || e.min_instances != 0 {
-            return Err(invalid(
-                "`identity = \"start\"` requires `spare_slots = 0` and `min_instances = 0`",
-            ));
-        }
+    // One instance per user: an instance belongs to the user it was
+    // started for, so none can be started ahead of a user.
+    if e.identity == Identity::Start && (e.spare_slots != 0 || e.min_instances != 0) {
         return Err(invalid(
-            "`identity = \"start\"` is not available in this release",
+            "`identity = \"start\"` requires `spare_slots = 0` and `min_instances = 0`: an \
+             instance is started for one user and cannot be started before that user arrives",
         ));
     }
     if e.command.as_ref().is_some_and(Vec::is_empty) {
@@ -732,12 +737,41 @@ mod tests {
     }
 
     #[test]
-    fn identity_start_is_refused() {
+    fn identity_start_is_refused_for_a_script_or_a_document() {
         let mut s = SpaceSettings::default();
         s.session.identity = Some(Identity::Start);
+        let error = resolve_for(
+            SettingsFor::Job,
+            &s,
+            &SpaceSettings::default(),
+            &ServerDefaults::default(),
+            &OperatorLimits::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::SettingsInvalid);
+        assert!(error.message.contains("no user"), "{}", error.message);
+        // The identity headers a job never gets are no error.
+        s.session.identity = Some(Identity::Header);
+        resolve_for(
+            SettingsFor::Job,
+            &s,
+            &SpaceSettings::default(),
+            &ServerDefaults::default(),
+            &OperatorLimits::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn identity_start_needs_no_instances_ahead_of_users() {
+        let mut s = SpaceSettings::default();
+        s.session.identity = Some(Identity::Start);
+        assert_eq!(resolve_with(&s).unwrap().identity, Identity::Start);
+        s.capacity.min_instances = Some(1);
         let e = resolve_with(&s).unwrap_err();
         assert_eq!(e.code, ErrorCode::SettingsInvalid);
-        assert!(e.message.contains("not available"));
+        assert!(e.message.contains("min_instances"));
+        s.capacity.min_instances = None;
         s.capacity.spare_slots = Some(1);
         assert!(
             resolve_with(&s)

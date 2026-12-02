@@ -137,7 +137,11 @@ pub struct ContentConfig {
     /// Spaces are served at `<space>.<domain>`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
-    /// Wildcard certificate for the content domain.
+    /// `host` mode: the one host every space is served on, under a path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Wildcard certificate for the content domain; in `host` mode, the
+    /// certificate of the content host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_cert: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -151,6 +155,7 @@ impl Default for ContentConfig {
         Self {
             mode: ContentMode::Subdomain,
             domain: None,
+            host: None,
             tls_cert: None,
             tls_key: None,
             allow_insecure_same_origin: false,
@@ -219,6 +224,8 @@ pub struct LimitsConfig {
     pub output_size: ByteSize,
     /// The most files in the output of a run.
     pub output_files: u32,
+    /// The most aliases one space may have.
+    pub aliases_per_space: u32,
 }
 
 impl Default for LimitsConfig {
@@ -241,6 +248,7 @@ impl Default for LimitsConfig {
             run_timeout: limits.run_timeout,
             output_size: ByteSize::from_gib(1),
             output_files: 50_000,
+            aliases_per_space: 5,
         }
     }
 }
@@ -927,7 +935,7 @@ impl HubConfig {
             (
                 "content",
                 "mode",
-                "set it to \"subdomain\", or to \"same-origin\" on a development machine",
+                "set it to \"subdomain\", to \"host\" where no wildcard DNS exists, or to \"same-origin\" on a development machine",
             ),
         ] {
             let present = table
@@ -1026,7 +1034,43 @@ impl HubConfig {
                 "content.allow_insecure_same_origin",
                 "must be true to use content.mode = \"same-origin\", which is for a development machine only; in production use \"subdomain\"",
             ),
-        }
+            ContentMode::Host => {
+                let Some(host) = &c.host else {
+                    return Err(fail(
+                        "content.host",
+                        "is required in \"host\" mode; spaces are served at <host>/s/<space>/",
+                    ));
+                };
+                ensure(
+                    is_host_name(host),
+                    "content.host",
+                    "must be a host name in lower case, without a scheme, port or path",
+                )?;
+                // The Hub's pages and API must stay an origin of their own.
+                ensure(
+                    *host != self.server.hub_host,
+                    "content.host",
+                    "must differ from server.hub_host; give spaces a host of their own",
+                )?;
+                // A page on a parent host can set a cookie that browsers
+                // also send to the hosts below it.
+                ensure(
+                    !self.server.hub_host.ends_with(&format!(".{host}")),
+                    "content.host",
+                    "must not be a parent of server.hub_host: any space could then set a cookie that browsers also send to the Hub",
+                )?;
+                ensure(
+                    !host.ends_with(&format!(".{}", self.server.hub_host)),
+                    "content.host",
+                    "must not be a name under server.hub_host",
+                )
+            }
+        }?;
+        ensure(
+            c.host.is_none() || c.mode == ContentMode::Host,
+            "content.host",
+            "is used only with content.mode = \"host\"; remove it or change the mode",
+        )
     }
 
     fn validate_isolation(&self) -> Check {
@@ -1610,6 +1654,12 @@ impl HubConfig {
                     .to_owned(),
             );
         }
+        if self.content.mode == ContentMode::Host {
+            warnings.push(
+                "content.mode is \"host\": spaces are NOT protected from each other in the browser. Every space is served on the one content host, so the page of any space can read and change, as the viewer who opens it, every other space that viewer may open, and can set cookies for the whole host. Use it only where every publisher is trusted with every other publisher's viewers; otherwise use \"subdomain\". The Hub's own host stays a separate origin."
+                    .to_owned(),
+            );
+        }
         if self.server.allow_insecure_cookies {
             warnings.push(
                 "server.allow_insecure_cookies is true: cookies are set over plain HTTP. For development only."
@@ -1618,7 +1668,7 @@ impl HubConfig {
         }
         if let Some(parent) = self.shared_parent_domain() {
             warnings.push(format!(
-                "server.hub_host and content.domain are both under `{parent}`: unless `{parent}` is a public suffix, a space can set a cookie for `{parent}` that browsers also send to the Hub, and browsers treat spaces and the Hub as one site. Use a content domain under another registered domain, for example \"hub.example.com\" with \"example-apps.com\"."
+                "server.hub_host and the host of spaces are both under `{parent}`: unless `{parent}` is a public suffix, a space can set a cookie for `{parent}` that browsers also send to the Hub, and browsers treat spaces and the Hub as one site. Serve spaces under another registered domain, for example \"hub.example.com\" with \"example-apps.com\"."
             ));
         }
         for provider in &self.auth.providers {
@@ -1674,11 +1724,13 @@ impl HubConfig {
             let start = rest.rfind('.').map_or(0, |dot| dot + 1);
             Some(&name[start..])
         }
-        if self.content.mode != ContentMode::Subdomain {
-            return None;
-        }
+        let content = match self.content.mode {
+            ContentMode::Subdomain => self.content.domain.as_deref()?,
+            ContentMode::Host => self.content.host.as_deref()?,
+            ContentMode::SameOrigin => return None,
+        };
         let hub = last_two(&self.server.hub_host)?;
-        let content = last_two(self.content.domain.as_deref()?)?;
+        let content = last_two(content)?;
         (hub == content).then(|| hub.to_owned())
     }
 
@@ -2115,6 +2167,8 @@ path = "/usr/bin/python3.12"
                 || setting.starts_with("version")
                 || setting.starts_with("path")
                 || setting.starts_with("name")
+                // `content.host` goes with `mode = "host"`; tested apart.
+                || setting.starts_with("host ")
             {
                 continue;
             }
@@ -2256,11 +2310,97 @@ path = "/usr/bin/python3.12"
     }
 
     #[test]
-    fn the_content_mode_is_required_and_has_two_values() {
+    fn the_content_mode_is_required_and_has_three_values() {
         let text = MINIMAL.replace("mode = \"subdomain\"\n", "");
         refused(&text, "content.mode", "is required");
-        let text = MINIMAL.replace("\"subdomain\"", "\"host\"");
-        refused(&text, "host", "unknown variant");
+        let text = MINIMAL.replace("\"subdomain\"", "\"path\"");
+        refused(&text, "path", "unknown variant");
+    }
+
+    const HOST_MODE: &str = r#"
+[server]
+hub_host = "hub.example.com"
+
+[content]
+mode = "host"
+host = "apps.example-apps.com"
+
+[[interpreters.python]]
+version = "3.12"
+path = "/usr/bin/python3.12"
+"#;
+
+    #[test]
+    fn host_mode_needs_a_content_host_of_its_own() {
+        let config = HubConfig::parse(HOST_MODE).unwrap();
+        assert_eq!(config.content.mode, ContentMode::Host);
+        assert_eq!(
+            config.content.host.as_deref(),
+            Some("apps.example-apps.com")
+        );
+
+        let text = HOST_MODE.replace("host = \"apps.example-apps.com\"\n", "");
+        refused(&text, "content.host", "required in \"host\" mode");
+        let same = HOST_MODE.replace("apps.example-apps.com", "hub.example.com");
+        refused(&same, "content.host", "must differ from server.hub_host");
+        let under = HOST_MODE.replace("apps.example-apps.com", "apps.hub.example.com");
+        refused(&under, "content.host", "under server.hub_host");
+        let parent = HOST_MODE.replace("apps.example-apps.com", "example.com");
+        refused(&parent, "content.host", "parent of server.hub_host");
+        for bad in [
+            "*.example-apps.com",
+            "https://apps.example-apps.com",
+            "apps.example-apps.com:443",
+            "Apps.example-apps.com",
+        ] {
+            let text = HOST_MODE.replace("\"apps.example-apps.com\"", &format!("\"{bad}\""));
+            refused(&text, "content.host", "host name");
+        }
+    }
+
+    #[test]
+    fn the_content_host_is_a_key_of_host_mode_only() {
+        let text = with("content", "host = \"apps.example-apps.com\"");
+        refused(&text, "content.host", "\"host\"");
+    }
+
+    #[test]
+    fn host_mode_is_warned_about_at_every_start() {
+        let config = HubConfig::parse(HOST_MODE).unwrap();
+        let warnings = config.warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("content.mode is \"host\"")
+                    && w.contains("NOT protected from each other")),
+            "{warnings:?}"
+        );
+        // And a host beside the Hub's under one registrable parent is named.
+        let sibling = HOST_MODE.replace("apps.example-apps.com", "apps.example.com");
+        let warnings = HubConfig::parse(&sibling).unwrap().warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("both under `example.com`")),
+            "{warnings:?}"
+        );
+        assert!(
+            !HubConfig::parse(MINIMAL)
+                .unwrap()
+                .warnings()
+                .iter()
+                .any(|w| w.contains("\"host\"")),
+        );
+    }
+
+    #[test]
+    fn a_space_may_have_five_aliases_unless_the_limit_is_set() {
+        assert_eq!(
+            HubConfig::parse(MINIMAL).unwrap().limits.aliases_per_space,
+            5
+        );
+        let text = with("limits", "aliases_per_space = 0");
+        assert_eq!(HubConfig::parse(&text).unwrap().limits.aliases_per_space, 0);
     }
 
     #[test]

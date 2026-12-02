@@ -21,8 +21,8 @@ use openseat_types::api::tokens::{Needed, TokenScope};
 use openseat_types::id::{ContentSessionId, SessionId, SpaceId, TokenId, UserId};
 use openseat_types::ports::{
     AccessDecider, AccessDecision, AuthCode, ContentSessionGrant, ContentSessionStart,
-    ContentSessionValue, Credential, PortFuture, ReturnPath, StateValue, TokenValue, Viewer,
-    Visitor,
+    ContentSessionValue, Credential, Place, PortFuture, ReturnPath, SessionScope, StateValue,
+    TokenValue, Viewer, Visitor,
 };
 use openseat_types::project::Visibility;
 use std::collections::HashMap;
@@ -182,7 +182,7 @@ enum Lookup<V> {
 struct SessionEntry {
     id: ContentSessionId,
     session_id: SessionId,
-    space_id: SpaceId,
+    scope: SessionScope,
     user_id: UserId,
     /// The earlier of the content session's end and its sign-in session's.
     expires_at: Millis,
@@ -255,6 +255,10 @@ pub struct AccessCache<D> {
     spaces: Entries<SpaceId, SpaceEntry>,
     /// Whether the last read of the database failed.
     database_down: AtomicBool,
+    /// `content.mode = "host"`: a content session that names no address
+    /// is good at every address. In the other modes there is no such
+    /// session, and one that turns up is good nowhere.
+    host_wide_sessions: bool,
 }
 
 fn millis(d: Duration) -> Millis {
@@ -284,7 +288,15 @@ impl<D: AccessSource> AccessCache<D> {
             users: Entries::new(capacity),
             spaces: Entries::new(capacity),
             database_down: AtomicBool::new(false),
+            host_wide_sessions: false,
         }
+    }
+
+    /// Says whether the server is in `host` mode, where one content
+    /// session is good on the whole content host.
+    pub fn with_host_wide_sessions(mut self, host_wide: bool) -> Self {
+        self.host_wide_sessions = host_wide;
+        self
     }
 
     /// Sets the longest a sign-in session lasts: `auth.session_max`.
@@ -363,7 +375,13 @@ impl<D: AccessSource> AccessCache<D> {
         Ok(Some(SessionEntry {
             id,
             session_id: session.id,
-            space_id: content.space_id,
+            scope: match content.at {
+                Some(at) => SessionScope::Address(Place {
+                    space_id: at.space_id,
+                    address_id: at.address_id,
+                }),
+                None => SessionScope::Host,
+            },
             user_id: session.user_id,
             expires_at: content.expires_at.min(sign_in_ends),
         }))
@@ -437,7 +455,7 @@ impl<D: AccessSource> AccessCache<D> {
             user,
             Credential::ContentSession {
                 id: entry.id,
-                space_id: entry.space_id,
+                scope: entry.scope,
             },
         ))
     }
@@ -525,8 +543,9 @@ impl<D: AccessSource> AccessCache<D> {
         self.tokens.get(&hash).map(|(entry, _)| entry.scopes)
     }
 
-    /// Whether the visitor may open the space.
-    pub async fn may_open(&self, visitor: Visitor<'_>, space_id: SpaceId) -> AccessDecision {
+    /// Whether the visitor may open the space at this address.
+    pub async fn may_open(&self, visitor: Visitor<'_>, at: Place) -> AccessDecision {
+        let space_id = at.space_id;
         let fetch = self.fetch_space(space_id);
         let entry = match self.read(&self.spaces, space_id, fetch).await {
             Lookup::Found(entry) => entry,
@@ -551,11 +570,15 @@ impl<D: AccessSource> AccessCache<D> {
             Visitor::Anonymous => return AccessDecision::Deny,
         };
         match viewer.credential {
-            Credential::ContentSession {
-                space_id: issued_for,
-                ..
-            } => {
-                if issued_for != space_id {
+            Credential::ContentSession { scope, .. } => {
+                let good_here = match scope {
+                    // Not at another space, and not at another address of
+                    // this space.
+                    SessionScope::Address(issued_for) => issued_for == at,
+                    // Only where the server has one content host.
+                    SessionScope::Host => self.host_wide_sessions,
+                };
+                if !good_here {
                     return AccessDecision::Deny;
                 }
             }
@@ -586,11 +609,39 @@ impl<D: AccessSource> AccessCache<D> {
         }
     }
 
+    /// Whether the account exists, is enabled and may open the space: the
+    /// question about the user of an instance that runs for one user.
+    /// `None` when the database does not answer and nothing young enough
+    /// is cached.
+    pub async fn user_may_open(&self, user: UserId, space_id: SpaceId) -> Option<bool> {
+        let fetch = self.fetch_space(space_id);
+        let entry = match self.read(&self.spaces, space_id, fetch).await {
+            Lookup::Found(entry) => entry,
+            Lookup::Missing => return Some(false),
+            Lookup::Unavailable(_) => return None,
+        };
+        let user = match self.enabled_user(user).await {
+            Lookup::Found(user) => user,
+            Lookup::Missing => return Some(false),
+            Lookup::Unavailable(_) => return None,
+        };
+        let subject = Subject {
+            user_id: user.user.id,
+            role: user.user.role,
+            groups: user.groups.iter().map(|g| g.id).collect(),
+        };
+        let space = SpaceAccess::of(&entry.space, &entry.rules);
+        Some(access::may_open(Who::User(&subject), &space))
+    }
+
     /// Forgets a space, its rules and the content sessions issued for it.
     /// Call it after the space's access, name or existence changed.
     pub fn invalidate(&self, space: SpaceId) {
         self.spaces.remove(&space);
-        self.sessions.retain(|entry| entry.space_id != space);
+        self.sessions.retain(|entry| match entry.scope {
+            SessionScope::Address(at) => at.space_id != space,
+            SessionScope::Host => true,
+        });
     }
 
     /// Forgets an account, its groups, its content sessions and its tokens.
@@ -665,28 +716,32 @@ impl<S: Store + Clone + 'static> AccessDecider for Decider<S> {
         Box::pin(self.auth.inner.cache.token(value))
     }
 
-    fn may_open<'a>(
-        &'a self,
-        visitor: Visitor<'a>,
-        space_id: SpaceId,
-    ) -> PortFuture<'a, AccessDecision> {
-        Box::pin(self.auth.inner.cache.may_open(visitor, space_id))
+    fn may_open<'a>(&'a self, visitor: Visitor<'a>, at: Place) -> PortFuture<'a, AccessDecision> {
+        Box::pin(self.auth.inner.cache.may_open(visitor, at))
     }
 
     fn begin_content_session<'a>(
         &'a self,
-        space_id: SpaceId,
+        at: Place,
         return_path: &'a ReturnPath,
     ) -> PortFuture<'a, ContentSessionStart> {
-        Box::pin(async move { self.auth.begin_content_session(space_id, return_path) })
+        Box::pin(async move { self.auth.begin_content_session(at, return_path) })
     }
 
     fn finish_content_session<'a>(
         &'a self,
-        space_id: SpaceId,
+        at: Place,
         code: &'a AuthCode,
         state: &'a StateValue,
     ) -> PortFuture<'a, Result<ContentSessionGrant>> {
-        Box::pin(self.auth.finish_content_session(space_id, code, state))
+        Box::pin(self.auth.finish_content_session(at, code, state))
+    }
+
+    fn user_may_open<'a>(
+        &'a self,
+        user: UserId,
+        space_id: SpaceId,
+    ) -> PortFuture<'a, Option<bool>> {
+        Box::pin(self.auth.inner.cache.user_may_open(user, space_id))
     }
 }

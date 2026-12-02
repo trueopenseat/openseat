@@ -11,11 +11,12 @@ use openseat_exec::systemd::SystemdBackend;
 use openseat_exec::{Capabilities, DynBackend, Established};
 use openseat_proxy::{BoxIo, Connector, Resolved, SpaceResolver, SpaceRoute};
 use openseat_store::model::Space;
-use openseat_store::repo::{DeploymentRepo, SpaceRepo};
+use openseat_store::repo::{AddressRepo, DeploymentRepo, SpaceRepo};
 use openseat_store::sqlite::{EventWriter, SqliteStore};
 use openseat_telemetry::Metrics;
+use openseat_types::api::addresses::AddressKind;
 use openseat_types::config::{BackendConfig, HubConfig, Protection};
-use openseat_types::id::SpaceName;
+use openseat_types::id::{SpaceId, SpaceName};
 use openseat_types::paths::Layout;
 use openseat_types::plan::SlotUnit;
 use openseat_types::ports::{PortFuture, Signer};
@@ -120,7 +121,15 @@ impl App {
     /// Forgets what is cached about a space after it changed.
     pub fn space_changed(&self, space: &Space) {
         self.resolver.invalidate(space.name.as_str());
+        self.resolver.invalidate_space(space.id);
         self.auth.cache().invalidate(space.id);
+    }
+
+    /// Forgets what is cached about one address, so that an alias serves
+    /// from the moment it is added and no longer once it is removed.
+    pub fn address_changed(&self, space: &Space, value: &str) {
+        self.resolver.invalidate(value);
+        self.space_changed(space);
     }
 }
 
@@ -169,7 +178,7 @@ struct Cached {
     at: Instant,
 }
 
-/// Finds a space by name in the store. Answers are kept for a few
+/// Finds a space by one of its addresses in the store. Answers are kept for a few
 /// seconds, and for `access.max_stale` while the database cannot be
 /// reached, so that proxying survives a database outage.
 pub struct StoreResolver {
@@ -200,16 +209,28 @@ impl StoreResolver {
         self.cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn invalidate(&self, name: &str) {
-        self.lock().remove(name);
+    /// Forgets the answer for one address.
+    pub fn invalidate(&self, address: &str) {
+        self.lock().remove(address);
+    }
+
+    /// Forgets the answers for every address of a space.
+    pub fn invalidate_space(&self, space: SpaceId) {
+        self.lock()
+            .retain(|_, cached| cached.route.as_ref().is_none_or(|r| r.space_id != space));
     }
 
     pub fn invalidate_all(&self) {
         self.lock().clear();
     }
 
-    async fn load(&self, name: &str) -> Result<Option<SpaceRoute>, ()> {
-        let Some(space) = self.store.space_by_name(name).await.map_err(drop)? else {
+    async fn load(&self, value: &str) -> Result<Option<SpaceRoute>, ()> {
+        // Every address is a row of one table, the one made from the
+        // space's name too, so a name and an alias cannot be confused.
+        let Some(address) = self.store.address_by_value(value).await.map_err(drop)? else {
+            return Ok(None);
+        };
+        let Some(space) = self.store.space(address.space_id).await.map_err(drop)? else {
             return Ok(None);
         };
         let version = match space.active_version_id {
@@ -220,7 +241,10 @@ impl StoreResolver {
         // refuses its requests, so these values are never used.
         let mut route = SpaceRoute {
             space_id: space.id,
+            address_id: address.id,
+            alias: address.kind == AddressKind::Alias,
             name: space.name.clone(),
+            strip_prefix: true,
             slot_unit: SlotUnit::Request,
             identity: Identity::Header,
             request_timeout: Duration::from_secs(60),
@@ -231,6 +255,7 @@ impl StoreResolver {
         // is served as files, and these values are not used either.
         if let Some(plan) = version.as_ref().and_then(|version| version.plan.service()) {
             route.slot_unit = plan.slot_unit;
+            route.strip_prefix = plan.routing.strip_prefix;
             if let Ok(settings) = effective_settings(&space.settings, plan, &self.deploy) {
                 route.identity = settings.identity;
                 route.request_timeout = settings.request_timeout.as_std();

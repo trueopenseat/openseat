@@ -83,6 +83,39 @@ pub enum Readiness {
 #[serde(deny_unknown_fields)]
 pub struct Routing {
     pub websocket: bool,
+    /// Whether the proxy removes the path prefix of the space's address
+    /// before it asks the application, where spaces are served under a
+    /// prefix. A plan of an earlier release has no such field and means
+    /// true; the field is left out when true, so that such a plan keeps
+    /// its spec hash.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub strip_prefix: bool,
+    /// Whether the type works under a path prefix at all. A type that
+    /// does not cannot be deployed where spaces are served under one; the
+    /// deployment fails with `plan.mode_unsupported`.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub path_prefix: bool,
+}
+
+impl Routing {
+    /// The routing of a type that works under a prefix, with the prefix
+    /// removed.
+    pub const fn new(websocket: bool) -> Self {
+        Self {
+            websocket,
+            strip_prefix: true,
+            path_prefix: true,
+        }
+    }
+}
+
+const fn yes() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// The plan of a service.
@@ -562,7 +595,7 @@ mod tests {
                 interval: Duration::from_millis(500),
                 timeout: None,
             },
-            routing: Routing { websocket: true },
+            routing: Routing::new(true),
             defaults: SpaceSettings::default(),
         }
     }

@@ -15,7 +15,7 @@ use http::header::{CACHE_CONTROL, COOKIE, HeaderValue, LOCATION, REFERRER_POLICY
 use http::{HeaderMap, Response, StatusCode};
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::id::SpaceId;
-use openseat_types::ports::{AccessDecider, AuthCode, ReturnPath, StateValue};
+use openseat_types::ports::{AccessDecider, AuthCode, Place, ReturnPath, StateValue};
 
 /// Everything under this path on a space's host belongs to the Hub and is
 /// never forwarded to an instance.
@@ -66,11 +66,19 @@ impl CookieKind {
 /// `__Secure-` prefix. The path keeps one space's cookies out of the
 /// requests for another; it does not protect them from another space's
 /// page, which shares the origin. That is what the mode gives up.
+///
+/// In `host` mode, with [`Cookies::on_content_host`], the content session
+/// and the state are cookies of the whole content host, because one
+/// content session serves every address there. Only the routing value is
+/// a space's own: its cookie is named after the space and limited to the
+/// path of the address.
 #[derive(Clone, Copy, Debug)]
 pub struct Cookies<'a> {
     allow_insecure: bool,
     /// The path prefix of the space; empty at the root of a host.
     base: &'a str,
+    /// `host` mode: the space whose address this is.
+    on_content_host: Option<SpaceId>,
 }
 
 impl Cookies<'static> {
@@ -78,6 +86,7 @@ impl Cookies<'static> {
         Self {
             allow_insecure: allow_insecure_cookies,
             base: "",
+            on_content_host: None,
         }
     }
 }
@@ -90,7 +99,25 @@ impl<'a> Cookies<'a> {
         Cookies {
             allow_insecure: self.allow_insecure,
             base,
+            on_content_host: None,
         }
+    }
+
+    /// The rules of `host` mode for the address of `space` served under
+    /// `base`, such as `/s/sales` or `/shop`.
+    #[must_use]
+    pub fn on_content_host(self, base: &str, space: SpaceId) -> Cookies<'_> {
+        Cookies {
+            allow_insecure: self.allow_insecure,
+            base,
+            on_content_host: Some(space),
+        }
+    }
+
+    /// Whether the cookie of this kind is one for the whole host, with
+    /// `Path=/`.
+    fn host_wide(&self, kind: CookieKind) -> bool {
+        self.base.is_empty() || (self.on_content_host.is_some() && kind != CookieKind::Route)
     }
 
     /// The path prefix these cookies are limited to; empty at the root.
@@ -101,23 +128,31 @@ impl<'a> Cookies<'a> {
     /// The cookie's name on such a request; `None` when no cookie may be
     /// used on it.
     pub fn name(&self, kind: CookieKind, https: bool) -> Option<String> {
+        // Where spaces share the content host, the routing cookies of two
+        // spaces must not have one name: a browser sends both to a path
+        // under both prefixes, such as an alias inside another's path.
+        let base_name = match (kind, self.on_content_host) {
+            (CookieKind::Route, Some(space)) => format!("{}_{space}", kind.base_name()),
+            _ => kind.base_name().to_owned(),
+        };
         if https {
-            let prefix = if self.base.is_empty() {
+            let prefix = if self.host_wide(kind) {
                 "__Host-"
             } else {
                 "__Secure-"
             };
-            Some(format!("{prefix}{}", kind.base_name()))
+            Some(format!("{prefix}{base_name}"))
         } else if self.allow_insecure {
-            Some(kind.base_name().to_owned())
+            Some(base_name)
         } else {
             None
         }
     }
 
-    fn attributes(&self, https: bool) -> String {
+    fn attributes(&self, kind: CookieKind, https: bool) -> String {
         let secure = if https { " Secure;" } else { "" };
-        format!("HttpOnly;{secure} SameSite=Lax; Path={}/", self.base)
+        let path = if self.host_wide(kind) { "" } else { self.base };
+        format!("HttpOnly;{secure} SameSite=Lax; Path={path}/")
     }
 
     /// The `Set-Cookie` value that sets the cookie. `None` when no cookie
@@ -131,7 +166,7 @@ impl<'a> Cookies<'a> {
         if !plain {
             return None;
         }
-        let attributes = self.attributes(https);
+        let attributes = self.attributes(kind, https);
         Some(match kind {
             CookieKind::State => format!("{name}={value}; {attributes}; Max-Age={STATE_LIFE_S}"),
             _ => format!("{name}={value}; {attributes}"),
@@ -141,7 +176,10 @@ impl<'a> Cookies<'a> {
     /// The `Set-Cookie` value that removes the cookie.
     pub fn clear(&self, kind: CookieKind, https: bool) -> Option<String> {
         let name = self.name(kind, https)?;
-        Some(format!("{name}=; {}; Max-Age=0", self.attributes(https)))
+        Some(format!(
+            "{name}=; {}; Max-Age=0",
+            self.attributes(kind, https)
+        ))
     }
 
     /// The cookie's value in a request. `None` when it is absent, empty,
@@ -238,7 +276,7 @@ fn no_cookies() -> Error {
 pub async fn begin(
     access: &dyn AccessDecider,
     cookies: Cookies<'_>,
-    space_id: SpaceId,
+    at: Place,
     path_and_query: &str,
     https: bool,
 ) -> Result<Response<ProxyBody>, Error> {
@@ -246,7 +284,7 @@ pub async fn begin(
         return Err(no_cookies());
     }
     let return_path = ReturnPath::or_root(path_and_query);
-    let start = access.begin_content_session(space_id, &return_path).await;
+    let start = access.begin_content_session(at, &return_path).await;
     let broken = || {
         Error::new(
             ErrorCode::StorageDatabaseUnavailable,
@@ -268,7 +306,7 @@ pub async fn begin(
 pub async fn finish(
     access: &dyn AccessDecider,
     cookies: Cookies<'_>,
-    space_id: SpaceId,
+    at: Place,
     headers: &HeaderMap,
     query: &str,
     https: bool,
@@ -294,7 +332,7 @@ pub async fn finish(
         return Err(refused());
     }
     let grant = access
-        .finish_content_session(space_id, &AuthCode::new(code), &StateValue::new(cookie))
+        .finish_content_session(at, &AuthCode::new(code), &StateValue::new(cookie))
         .await?;
     let session = cookies
         .set(CookieKind::Content, grant.session.expose(), https)
@@ -432,6 +470,73 @@ mod tests {
             Cookies::new(false)
                 .under("/s/a")
                 .name(CookieKind::Content, false),
+            None
+        );
+    }
+
+    #[test]
+    fn on_the_content_host_the_session_is_the_host_s_and_the_routing_cookie_the_space_s() {
+        let space = SpaceId::new();
+        let cookies = Cookies::new(false).on_content_host("/s/sales", space);
+        assert_eq!(
+            cookies.set(CookieKind::Content, "v", true).unwrap(),
+            "__Host-openseat_content=v; HttpOnly; Secure; SameSite=Lax; Path=/"
+        );
+        assert_eq!(
+            cookies.set(CookieKind::State, "v", true).unwrap(),
+            "__Host-openseat_state=v; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600"
+        );
+        // A `__Host-` cookie must have `Path=/`; this one has the path of
+        // the address, so it carries `__Secure-`.
+        assert_eq!(
+            cookies.set(CookieKind::Route, "v", true).unwrap(),
+            format!(
+                "__Secure-openseat_route_{space}=v; HttpOnly; Secure; SameSite=Lax; Path=/s/sales/"
+            )
+        );
+        assert_eq!(
+            cookies.clear(CookieKind::Content, true).unwrap(),
+            "__Host-openseat_content=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0"
+        );
+        // Under an alias only the path of the routing cookie differs.
+        let at_alias = Cookies::new(false).on_content_host("/shop", space);
+        assert!(
+            at_alias
+                .set(CookieKind::Route, "v", true)
+                .unwrap()
+                .ends_with("Path=/shop/")
+        );
+        assert_eq!(
+            at_alias.name(CookieKind::Route, true),
+            cookies.name(CookieKind::Route, true)
+        );
+        assert_eq!(
+            at_alias.name(CookieKind::Content, true).as_deref(),
+            Some("__Host-openseat_content")
+        );
+        // The routing cookie of another space is not read as this one's.
+        let other = SpaceId::new();
+        let mut headers = HeaderMap::new();
+        let sent = format!(
+            "__Secure-openseat_route_{other}=theirs; __Secure-openseat_route=nameless; \
+             __Host-openseat_content=mine"
+        );
+        headers.insert(COOKIE, HeaderValue::from_str(&sent).unwrap());
+        assert_eq!(cookies.read(&headers, CookieKind::Route, true), None);
+        assert_eq!(
+            cookies.read(&headers, CookieKind::Content, true).as_deref(),
+            Some("mine")
+        );
+        // Over plain HTTP that the operator allowed, no prefix.
+        let insecure = Cookies::new(true).on_content_host("/s/sales", space);
+        assert_eq!(
+            insecure.name(CookieKind::Route, false),
+            Some(format!("openseat_route_{space}"))
+        );
+        assert_eq!(
+            Cookies::new(false)
+                .on_content_host("/s/sales", space)
+                .name(CookieKind::Route, false),
             None
         );
     }

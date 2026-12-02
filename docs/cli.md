@@ -294,6 +294,23 @@ openseat access grant --user bob --role viewer
 `public` is refused with `isolation.protection_missing` on a Hub that uses
 the `process` backend.
 
+### `openseat addresses`
+
+The addresses of a space: the one made from its name, and its aliases. The
+changes need the `owner` role. See [addresses.md](./addresses.md).
+
+| Command | Meaning |
+| --- | --- |
+| `addresses list [SPACE]` | List the addresses, with their kind, which one is primary, and the URL. Without `SPACE`: the space of `openseat.toml` in this directory. |
+| `addresses add <SPACE> <ALIAS>` | Give the space a further address. It serves at once. |
+| `addresses remove <SPACE> <ALIAS>` | Take an alias away. It stops serving at once. The address made from the name and the primary address cannot be removed. |
+| `addresses set-primary <SPACE> <ADDRESS>` | Choose the address the space is shown under and its application is told as `OPENSEAT_URL`. `<ADDRESS>` is an alias, or the space's name to return to the address made from it. The instances are replaced; `--no-wait` returns before that is done. |
+
+```bash
+openseat addresses add sales shop
+openseat addresses set-primary sales shop
+```
+
 ### `openseat restart`
 
 Replace a space's instances. Takes `-s`, `--space` and `--no-wait`.

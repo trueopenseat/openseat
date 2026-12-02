@@ -56,19 +56,36 @@ pub struct Server {
 #[derive(Debug)]
 struct ByServerName {
     hub: Arc<CertifiedKey>,
-    content: Option<(String, Arc<CertifiedKey>)>,
+    content: Option<(ContentNames, Arc<CertifiedKey>)>,
+}
+
+/// The server names the content certificate is for.
+#[derive(Debug, PartialEq, Eq)]
+enum ContentNames {
+    /// Every name under the content domain (`subdomain` mode).
+    Under(String),
+    /// The one content host (`host` mode).
+    Exactly(String),
+}
+
+impl ContentNames {
+    fn covers(&self, name: &str) -> bool {
+        let name = name.to_ascii_lowercase();
+        match self {
+            ContentNames::Under(domain) => name
+                .strip_suffix(domain.as_str())
+                .is_some_and(|rest| rest.ends_with('.')),
+            ContentNames::Exactly(host) => name == host.to_ascii_lowercase(),
+        }
+    }
 }
 
 impl ResolvesServerCert for ByServerName {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        if let (Some(name), Some((domain, content))) = (hello.server_name(), &self.content) {
-            let name = name.to_ascii_lowercase();
-            if name
-                .strip_suffix(domain.as_str())
-                .is_some_and(|rest| rest.ends_with('.'))
-            {
-                return Some(Arc::clone(content));
-            }
+        if let (Some(name), Some((names, content))) = (hello.server_name(), &self.content)
+            && names.covers(name)
+        {
+            return Some(Arc::clone(content));
         }
         Some(Arc::clone(&self.hub))
     }
@@ -98,12 +115,13 @@ pub fn tls_config(config: &HubConfig) -> Result<Option<Arc<ServerConfig>>, Strin
         return Ok(None);
     };
     let hub = certified(cert, key)?;
-    let content = match (
-        &config.content.tls_cert,
-        &config.content.tls_key,
-        &config.content.domain,
-    ) {
-        (Some(cert), Some(key), Some(domain)) => Some((domain.clone(), certified(cert, key)?)),
+    let names = match config.content.mode {
+        ContentMode::Subdomain => config.content.domain.clone().map(ContentNames::Under),
+        ContentMode::Host => config.content.host.clone().map(ContentNames::Exactly),
+        ContentMode::SameOrigin => None,
+    };
+    let content = match (&config.content.tls_cert, &config.content.tls_key, names) {
+        (Some(cert), Some(key), Some(names)) => Some((names, certified(cert, key)?)),
         _ => None,
     };
     let mut tls = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
@@ -220,7 +238,7 @@ impl Server {
             }
             return self.hub(request, &conn, client, https, &raw_host).await;
         }
-        if self.app.config.content.mode == ContentMode::Subdomain
+        if self.app.config.content.mode != ContentMode::SameOrigin
             && self.proxy.is_space_host(&raw_host)
         {
             return self.proxy.handle(request, conn).await.map(Body::new);

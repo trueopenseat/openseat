@@ -85,6 +85,7 @@ codes! {
     PlanScriptLimit => "plan.script_limit", None, Hub;
     PlanScriptError => "plan.script_error", None, Hub;
     PlanToolUnavailable => "plan.tool_unavailable", None, Operator;
+    PlanModeUnsupported => "plan.mode_unsupported", None, Operator;
     RestorePackageBuildFailed => "restore.package_build_failed", None, Bundle;
     RestoreUnsupportedSource => "restore.unsupported_source", None, Bundle;
     RestoreInterpreterUnavailable => "restore.interpreter_unavailable", None, Operator;
@@ -120,6 +121,9 @@ codes! {
     AuthProviderUnavailable => "auth.provider_unavailable", Some(503), Operator;
     AuthProviderMisconfigured => "auth.provider_misconfigured", Some(503), Operator;
     AuthProviderError => "auth.provider_error", Some(400), Caller;
+    // Stage 2a, addresses.
+    ConflictAddressTaken => "conflict.address_taken", Some(409), Caller;
+    ConflictAddressLimit => "conflict.address_limit", Some(409), Caller;
 }
 
 /// A text that is not one of the known codes.
@@ -202,7 +206,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 59);
+        assert_eq!(seen.len(), 62);
     }
 
     #[test]

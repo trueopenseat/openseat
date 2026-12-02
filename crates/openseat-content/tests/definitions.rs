@@ -828,8 +828,18 @@ fn a_malformed_plan_fails_in_the_plan_phase() {
         ("routing", "routing()", "routing() needs `websocket`"),
         (
             "routing",
-            "routing(websocket = True, strip_prefix = True)",
-            "no argument `strip_prefix`",
+            "routing(websocket = True, sticky = True)",
+            "no argument `sticky`",
+        ),
+        (
+            "routing",
+            "routing(websocket = True, strip_prefix = \"no\")",
+            "`strip_prefix` must be True or False",
+        ),
+        (
+            "routing",
+            "routing(websocket = True, path_prefix = 0)",
+            "`path_prefix` must be True or False",
         ),
         (
             "defaults",
@@ -898,6 +908,36 @@ fn a_plan_that_names_a_lockfile_the_bundle_lacks_is_refused() {
 }
 
 #[test]
+fn a_type_says_what_it_does_under_a_path_prefix() {
+    let with = |routing: &str| {
+        let body = format!(
+            "    return service_plan(environment = python_uv(lockfile = \"uv.lock\"), \
+             launch = launch(command = [\"x\"], listen = unix_socket()), \
+             readiness = http_get(path = \"/\", expect_status = [200], interval = \"1s\"), \
+             routing = {routing})"
+        );
+        plan(&probe_plan(&body), "probe", &small_bundle(), &[]).unwrap()
+    };
+    // Unless it says otherwise, a type runs under a prefix and is asked
+    // for paths without it.
+    let plain = with("routing(websocket = True)");
+    assert!(plain.routing.strip_prefix && plain.routing.path_prefix);
+    let explicit = with("routing(websocket = True, strip_prefix = True, path_prefix = True)");
+    assert_eq!(explicit, plain);
+
+    let keeps = with("routing(websocket = True, strip_prefix = False)");
+    assert!(!keeps.routing.strip_prefix && keeps.routing.path_prefix);
+    let json = serde_json::to_value(&keeps).unwrap();
+    assert_eq!(json["routing"]["strip_prefix"], false);
+    assert!(json["routing"].get("path_prefix").is_none());
+
+    let refuses = with("routing(websocket = False, path_prefix = False)");
+    assert!(!refuses.routing.path_prefix);
+    let json = serde_json::to_value(&refuses).unwrap();
+    assert_eq!(json["routing"]["path_prefix"], false);
+}
+
+#[test]
 fn every_part_a_plan_may_carry_reaches_the_plan() {
     let body = r#"    return service_plan(
         environment = python_uv(lockfile = "uv.lock", python = ">=3.12,<3.14"),
@@ -932,6 +972,10 @@ fn every_part_a_plan_may_carry_reaches_the_plan() {
         serde_json::json!([200, 204])
     );
     assert_eq!(json["routing"]["websocket"], false);
+    // What a type does not say about a path prefix is not stored, so that
+    // a plan of before these fields is the same plan, with the same hash.
+    assert_eq!(json["routing"].as_object().unwrap().len(), 1);
+    assert!(plan.routing.strip_prefix && plan.routing.path_prefix);
     let capacity = &json["defaults"]["capacity"];
     assert_eq!(capacity.as_object().unwrap().len(), 14);
     assert_eq!(capacity["max_lifetime"], "1d");

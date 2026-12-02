@@ -22,6 +22,8 @@ pub enum ChangeKind {
     Secrets,
     Rollback,
     Restart,
+    /// The space's primary address was changed.
+    Address,
 }
 
 /// The state of a change.

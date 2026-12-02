@@ -7,7 +7,7 @@ use common::*;
 use openseat_proxy::{ProxyConfig, WebSocketOptions};
 use openseat_types::error::ErrorCode;
 use openseat_types::id::UserId;
-use openseat_types::ports::{SignPurpose, Signer};
+use openseat_types::ports::{SessionScope, SignPurpose, Signer};
 use openseat_types::settings::Identity;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -1327,4 +1327,63 @@ async fn forwarded_headers_count_only_from_a_trusted_proxy() {
         .send(hub.addr)
         .await;
     assert_eq!(reply.status, 400);
+}
+
+#[tokio::test]
+async fn an_alias_is_a_host_of_its_own_with_a_content_session_of_its_own() {
+    let (hub, upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    let at_alias = hub.resolver.alias("sales", "shop");
+    let alias_host = format!("shop.{DOMAIN}");
+    let name_host = format!("sales.{DOMAIN}");
+    let (alice, for_name) = hub.access.signed_in("alice", space);
+    let for_alias = hub
+        .access
+        .session_with(alice, "alice", SessionScope::Address(at_alias));
+
+    // Each address serves the space with the session issued for it.
+    for (host, session) in [(&name_host, &for_name), (&alias_host, &for_alias)] {
+        let page = get(host, "/report")
+            .cookie(&format!("__Host-openseat_content={session}"))
+            .send(hub.addr)
+            .await;
+        assert_eq!(page.status, 200, "{host}: {}", page.text());
+        assert_eq!(upstream.last().request_line(), "GET /report HTTP/1.1");
+        assert_eq!(
+            upstream.last().header("x-forwarded-host").as_deref(),
+            Some(host.as_str())
+        );
+    }
+    // A content session for one address is not accepted at the other,
+    // though the space and the user are the same.
+    let forwarded = upstream.seen().len();
+    for (host, session) in [(&name_host, &for_alias), (&alias_host, &for_name)] {
+        let reply = get(host, "/report")
+            .cookie(&format!("__Host-openseat_content={session}"))
+            .send(hub.addr)
+            .await;
+        assert_eq!(reply.status, 403, "{host}");
+        assert_eq!(reply.json()["code"], "auth.forbidden");
+    }
+    assert_eq!(upstream.seen().len(), forwarded);
+
+    // A browser without a session at the alias starts a flow for the
+    // alias, and it can be finished there only.
+    *hub.access.flow_user.lock().unwrap() = Some((alice, "alice".to_owned()));
+    let first = get(&alias_host, "/report").browser().send(hub.addr).await;
+    assert_eq!(first.status, 302);
+    let state = first
+        .set_cookie("__Host-openseat_state")
+        .and_then(|c| c.split(';').next())
+        .and_then(|pair| pair.split_once('='))
+        .map(|(_, value)| value.to_owned())
+        .unwrap();
+    assert_eq!(hub.access.flows.lock().unwrap()[&state].0, at_alias);
+    let callback = format!("/.openseat/callback?code={GOOD_CODE}&state={state}");
+    let elsewhere = get(&name_host, &callback)
+        .browser()
+        .cookie(&format!("__Host-openseat_state={state}"))
+        .send(hub.addr)
+        .await;
+    assert_eq!(elsewhere.status, 403);
 }

@@ -420,10 +420,18 @@ fn interface(builder: &mut GlobalsBuilder) {
         #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
         heap: Heap<'v>,
     ) -> starlark::Result<Value<'v>> {
-        want("routing", &kwargs, "websocket", "True or False", |v| {
-            v.unpack_bool().is_some()
-        })?;
-        construct(heap, "routing", &kwargs, &["websocket"], &[])
+        for name in ["websocket", "strip_prefix", "path_prefix"] {
+            want("routing", &kwargs, name, "True or False", |v| {
+                v.unpack_bool().is_some()
+            })?;
+        }
+        construct(
+            heap,
+            "routing",
+            &kwargs,
+            &["websocket"],
+            &["strip_prefix", "path_prefix"],
+        )
     }
 
     /// What `plan` returns for a job: how one run is started and what

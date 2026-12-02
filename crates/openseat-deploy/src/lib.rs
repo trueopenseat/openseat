@@ -34,7 +34,8 @@ mod util;
 pub use bundle::{BundleLimits, Bundles, StoredBundle, UnpackedBundle, Upload};
 pub use change::SettingsOutcome;
 pub use config::{
-    AddressRule, DeployConfig, RetentionPeriods, RunLimits, SpaceAddress, StepTimeouts,
+    AddressRule, DeployConfig, PrimaryAddress, RetentionPeriods, RunLimits, SpaceAddress,
+    StepTimeouts,
 };
 pub use deploy_log::{DeployLog, DeployLogs, LogFollower, LogRecord};
 pub use deployment::{RecoveryReport, StartupSpecs};
@@ -339,8 +340,28 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(opened)
     }
 
+    /// The space's primary address, as stored: the one its instances are
+    /// told in `OPENSEAT_URL`.
+    pub(crate) async fn primary_address(&self, space: &Space) -> Result<PrimaryAddress> {
+        use openseat_types::api::addresses::AddressKind;
+        let addresses = self.inner.store.addresses_of_space(space.id).await?;
+        Ok(addresses.into_iter().find(|a| a.is_primary).map_or_else(
+            || PrimaryAddress::generated(space.name.as_str()),
+            |a| PrimaryAddress {
+                value: a.value.to_string(),
+                alias: a.kind == AddressKind::Alias,
+            },
+        ))
+    }
+
+    /// The URL of the space's primary address, ending with `/`.
+    pub async fn primary_url(&self, space: &Space) -> Result<String> {
+        let address = self.primary_address(space).await?;
+        Ok(self.inner.config.address.address(&address).url)
+    }
+
     /// What the space should run for `version` with the given settings
-    /// and secrets.
+    /// and secrets, at its stored primary address.
     pub(crate) async fn spec_for(
         &self,
         space: &Space,
@@ -348,6 +369,22 @@ impl<S: Store + 'static> Deployer<S> {
         settings: &SpaceSettings,
         secrets: BTreeMap<String, String>,
         secrets_revision: i64,
+    ) -> Result<WantedSpec> {
+        let address = self.primary_address(space).await?;
+        self.spec_at(space, version, settings, secrets, secrets_revision, address)
+            .await
+    }
+
+    /// As [`Deployer::spec_for`], at a primary address that may not be
+    /// stored yet.
+    pub(crate) async fn spec_at(
+        &self,
+        space: &Space,
+        version: &Version,
+        settings: &SpaceSettings,
+        secrets: BTreeMap<String, String>,
+        secrets_revision: i64,
+        address: PrimaryAddress,
     ) -> Result<WantedSpec> {
         let inner = &self.inner;
         let gone = || {
@@ -377,6 +414,7 @@ impl<S: Store + 'static> Deployer<S> {
         let inputs = spec_builder::SpecInputs {
             space_id: space.id,
             space_name: space.name.to_string(),
+            address,
             content_type: space.content_type.clone(),
             settings: settings.clone(),
             version_id: version.id,

@@ -21,6 +21,7 @@ pub fn change_out(app: &App, change: model::Change, space: &SpaceName) -> Change
             model::ChangeKind::Secrets => ChangeKind::Secrets,
             model::ChangeKind::Rollback => ChangeKind::Rollback,
             model::ChangeKind::Restart => ChangeKind::Restart,
+            model::ChangeKind::Address => ChangeKind::Address,
         },
         state: match change.state {
             model::ChangeState::Pending => ChangeState::Queued,

@@ -9,15 +9,16 @@ pub mod crud;
 pub mod runs;
 
 use crate::model::{
-    AuthCode, AuthCodeId, Bundle, Change, ChangeKind, ChangeState, ContentSession,
+    Address, AuthCode, AuthCodeId, Bundle, Change, ChangeKind, ChangeState, ContentSession,
     ContentSessionId, Deployment, DeploymentState, DeviceCode, DeviceCodeId, DeviceCodeState,
     Environment, EnvironmentKind, EnvironmentState, Group, LOCAL_SOURCE, ServerRole, Session,
-    Space, SpaceKind, Token, User, Version,
+    SessionAddress, Space, SpaceKind, Token, User, Version,
 };
 use crate::repo::Store;
+use openseat_types::api::addresses::AddressKind;
 use openseat_types::id::{
-    BundleId, ChangeId, DeploymentId, EnvironmentId, GroupId, SessionId, SpaceId, TokenId, UserId,
-    VersionId,
+    AddressId, BundleId, ChangeId, DeploymentId, EnvironmentId, GroupId, SessionId, SpaceId,
+    TokenId, UserId, VersionId,
 };
 use openseat_types::plan::{Plan, VersionPlan};
 use openseat_types::project::Visibility;
@@ -33,6 +34,8 @@ where
 {
     crud::users(&open().await).await;
     crud::spaces(&open().await).await;
+    crud::addresses(&open().await).await;
+    crud::content_sessions_of_addresses(&open().await).await;
     crud::leases(&open().await).await;
     crud::events(&open().await).await;
     crud::groups_and_identities(&open().await).await;
@@ -63,6 +66,9 @@ where
     concurrency::a_write_repeated_after_an_unknown_outcome(&open().await).await;
     concurrency::two_deployments_to_one_space(&open().await).await;
     concurrency::one_code_used_twice(&open().await).await;
+    concurrency::one_alias_claimed_for_many_spaces(&open().await).await;
+    concurrency::aliases_added_at_one_moment_stay_within_the_limit(&open().await).await;
+    concurrency::a_name_claimed_as_a_space_and_as_an_alias(&open().await).await;
     concurrency::one_device_code_decided_and_polled_by_many(&open().await).await;
     concurrency::device_codes_started_at_one_moment_stay_within_the_limit(&open().await).await;
     concurrency::version_numbers_are_distinct_and_consecutive(&open().await).await;
@@ -166,16 +172,51 @@ pub(crate) fn session(owner: &User, value_hash: &str) -> Session {
     }
 }
 
-pub(crate) fn content_session(from: &Session, of: &Space, value_hash: &str) -> ContentSession {
+/// A content session at the generated address of a space, which must be
+/// stored.
+pub(crate) async fn content_session<S: Store>(
+    store: &S,
+    from: &Session,
+    of: &Space,
+    value_hash: &str,
+) -> ContentSession {
+    let generated = generated_address(store, of).await;
     ContentSession {
         id: ContentSessionId::new(),
         created_at: T0,
         updated_at: T0,
         revision: 1,
         session_id: from.id,
-        space_id: of.id,
+        at: Some(SessionAddress {
+            space_id: of.id,
+            address_id: generated.id,
+        }),
         value_hash: value_hash.to_owned(),
         expires_at: T0 + 1000,
+    }
+}
+
+/// The address a stored space got from its name.
+pub(crate) async fn generated_address<S: Store>(store: &S, of: &Space) -> Address {
+    store
+        .addresses_of_space(of.id)
+        .await
+        .expect("the addresses can be read")
+        .into_iter()
+        .find(|a| a.kind == AddressKind::Generated)
+        .expect("a stored space has its generated address")
+}
+
+pub(crate) fn alias(of: &Space, value: &str) -> Address {
+    Address {
+        id: AddressId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        space_id: of.id,
+        kind: AddressKind::Alias,
+        value: value.parse().expect("a valid alias"),
+        is_primary: false,
     }
 }
 
@@ -189,6 +230,7 @@ pub(crate) fn auth_code(from: &Session, of: &Space, code_hash: &str) -> AuthCode
         state_hash: "state".to_owned(),
         session_id: from.id,
         space_id: of.id,
+        address_id: None,
         expires_at: T0 + 60_000,
         used_at: None,
     }

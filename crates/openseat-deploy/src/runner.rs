@@ -980,8 +980,10 @@ impl<S: Store + 'static> Deployer<S> {
             None => None,
         };
         let secrets = self.open_secrets(context.space.id).await?;
+        let address = self.primary_address(&context.space).await?;
         let spec = run_spec(
             crate::spec_builder::RunInputs {
+                address,
                 run_id: run.id,
                 instance_id: target.instance_id.clone(),
                 space_id: context.space.id,

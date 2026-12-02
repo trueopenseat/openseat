@@ -1,5 +1,7 @@
 //! Changes to what a space runs without a new bundle: settings, secrets,
-//! a rollback to a kept version, and a restart.
+//! a rollback to a kept version, a restart, and the choice of the primary
+//! address. Aliases are added and removed here too; those change nothing
+//! that runs.
 //!
 //! All of them follow the sequence of the core specification, section 9:
 //! one instance with the new spec is started and must become ready before
@@ -9,19 +11,22 @@
 //! settings and secrets as they were, which is what still serves. A
 //! forced change is written first and replaces the instances at once.
 
+use crate::config::PrimaryAddress;
 use crate::{Deployer, KnownChange, locked};
 use openseat_dispatch::{ChangeHandle, Gate};
 use openseat_secrets::secret_binding;
 use openseat_store::model::{
-    Change, ChangeKind, ChangeState, SecretChange, Space, SpaceKind, Version,
+    Address, AliasAdded, Change, ChangeKind, ChangeState, SecretChange, Space, SpaceKind, Version,
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::ErrorBody;
+use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::runs::RunTrigger;
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::id::{ChangeId, SpaceId, UserId};
+use openseat_types::id::{AddressId, ChangeId, SpaceId, SpaceName, UserId};
 use openseat_types::plan::{PLAN_VERSION, Plan, Readiness, Routing, SlotUnit};
-use openseat_types::settings::{SpaceSettings, check_env_name, resolve};
+use openseat_types::project::Visibility;
+use openseat_types::settings::{Identity, SpaceSettings, check_env_name, resolve};
 use serde_json::json;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -56,6 +61,10 @@ enum Work {
         keep_settings: bool,
     },
     Restart,
+    /// Makes the address with this value the primary one.
+    Primary {
+        value: SpaceName,
+    },
 }
 
 /// A failed change: the error and the last output of the instance that
@@ -102,7 +111,7 @@ fn stand_in_plan() -> Plan {
             interval: openseat_types::units::Duration::from_secs(1),
             timeout: None,
         },
-        routing: Routing { websocket: false },
+        routing: Routing::new(false),
         defaults: SpaceSettings::default(),
     };
     plan.defaults.capacity.slots_per_instance = Some(1);
@@ -382,6 +391,36 @@ impl<S: Store + 'static> Deployer<S> {
                     }
                 }
             }
+            Work::Primary { value } => {
+                let address = self.address_of(&space, &value).await?;
+                let Some(version) = version else {
+                    // Nothing runs: the next deployment starts with it.
+                    self.store_primary(&space, &value).await?;
+                    return Ok(());
+                };
+                // `OPENSEAT_URL` changes, so the instances are replaced,
+                // by the usual sequence: the new address is stored once
+                // an instance that was told it is ready.
+                let secrets = self.open_secrets(space.id).await?;
+                let spec = self
+                    .spec_at(
+                        &space,
+                        &version,
+                        &space.settings,
+                        secrets,
+                        space.secrets_revision,
+                        PrimaryAddress {
+                            value: address.value.to_string(),
+                            alias: address.kind == AddressKind::Alias,
+                        },
+                    )
+                    .await?;
+                let startup = spec.settings.startup_timeout.as_std();
+                let handle = inner.dispatcher.set_spec(space.id, spec, Gate::ReadyFirst);
+                self.rollout(space.id, handle, startup).await?;
+                let stored = self.store_primary(&space, &value).await;
+                self.stored_or_resync(space.id, stored).await
+            }
             Work::Rollback {
                 version: target,
                 keep_settings,
@@ -443,6 +482,12 @@ impl<S: Store + 'static> Deployer<S> {
                     .store
                     .change_secret(space.id, &secret, self.now())
                     .await?;
+                Ok(())
+            }
+            // The next run is told the new address.
+            Work::Primary { value } => {
+                self.address_of(space, &value).await?;
+                self.store_primary(space, &value).await?;
                 Ok(())
             }
             Work::Rollback {
@@ -517,10 +562,10 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// If what the instances were started for could not be stored, they
     /// go back to what the database says.
-    async fn stored_or_resync(
+    async fn stored_or_resync<T>(
         &self,
         space: SpaceId,
-        stored: Result<Space>,
+        stored: Result<T>,
     ) -> std::result::Result<(), Failed> {
         match stored {
             Ok(_) => Ok(()),
@@ -609,7 +654,12 @@ impl<S: Store + 'static> Deployer<S> {
             // Nothing runs. The rules are checked without a content
             // type's defaults; the first deployment replaces the settings
             // with the project file's anyway.
-            crate::spec_builder::effective_settings(&settings, &stand_in_plan(), &inner.config)?;
+            let effective = crate::spec_builder::effective_settings(
+                &settings,
+                &stand_in_plan(),
+                &inner.config,
+            )?;
+            per_user_needs_sign_in(effective.identity, space.visibility)?;
             let stored = self
                 .store_space(space_id, |s| s.settings = settings.clone())
                 .await?;
@@ -623,6 +673,7 @@ impl<S: Store + 'static> Deployer<S> {
         let wanted = self
             .spec_for(&space, &version, &settings, Default::default(), 0)
             .await?;
+        per_user_needs_sign_in(wanted.settings.identity, space.visibility)?;
         if current.spec_hash != wanted.spec_hash {
             let change = self
                 .begin_change(
@@ -779,6 +830,220 @@ impl<S: Store + 'static> Deployer<S> {
         .await
     }
 
+    /// Whether the space may have this visibility with the settings it
+    /// has: a space with one instance per user cannot be public.
+    ///
+    /// Errors: `settings.invalid`.
+    pub async fn check_visibility(&self, space_id: SpaceId, visibility: Visibility) -> Result<()> {
+        let space = self.space(space_id).await?;
+        if space.kind == SpaceKind::Job {
+            return Ok(());
+        }
+        let plan = match self.active_version(&space).await? {
+            Some(version) => version.plan.service().cloned(),
+            None => None,
+        };
+        let plan = plan.unwrap_or_else(stand_in_plan);
+        // Settings that are stored were valid when they were stored; if
+        // they no longer resolve, they cannot ask for an instance per
+        // user either.
+        let Ok(effective) =
+            crate::spec_builder::effective_settings(&space.settings, &plan, &self.inner.config)
+        else {
+            return Ok(());
+        };
+        per_user_needs_sign_in(effective.identity, visibility)
+    }
+
+    /// The addresses of the space: the one made from its name first, then
+    /// its aliases by value.
+    pub async fn addresses(&self, space_id: SpaceId) -> Result<Vec<Address>> {
+        Ok(self.inner.store.addresses_of_space(space_id).await?)
+    }
+
+    /// The URL of an address, as `content.mode` forms it.
+    pub fn address_url(&self, address: &Address) -> String {
+        self.inner
+            .config
+            .address
+            .url(address.value.as_str(), address.kind == AddressKind::Alias)
+    }
+
+    /// The address of the space with this value.
+    async fn address_of(&self, space: &Space, value: &SpaceName) -> Result<Address> {
+        let found = self.inner.store.address_by_value(value.as_str()).await?;
+        found.filter(|a| a.space_id == space.id).ok_or_else(|| {
+            Error::new(
+                ErrorCode::RequestNotFound,
+                format!("space `{}` has no address `{value}`", space.name),
+            )
+        })
+    }
+
+    async fn store_primary(&self, space: &Space, value: &SpaceName) -> Result<Address> {
+        let stored = self
+            .inner
+            .store
+            .set_primary_address(space.id, value.as_str(), self.now())
+            .await?;
+        stored.ok_or_else(|| {
+            Error::new(
+                ErrorCode::RequestNotFound,
+                format!("space `{}` has no address `{value}` any more", space.name),
+            )
+        })
+    }
+
+    /// Adds an alias to the space. It serves at once; nothing is
+    /// restarted, because the primary address is as it was.
+    ///
+    /// Errors: `conflict.address_taken` when the value is a reserved name
+    /// or an address already, of this space or another;
+    /// `conflict.address_limit` when the space has as many aliases as
+    /// `limits.aliases_per_space` allows.
+    pub async fn add_alias(
+        &self,
+        space_id: SpaceId,
+        user: UserId,
+        value: &SpaceName,
+    ) -> Result<Address> {
+        let inner = &self.inner;
+        let space = self.space(space_id).await?;
+        if value.is_reserved() {
+            return Err(Error::new(
+                ErrorCode::ConflictAddressTaken,
+                format!("`{value}` is a reserved name and cannot be an address of a space"),
+            ));
+        }
+        let now = self.now();
+        let alias = Address {
+            id: AddressId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            space_id,
+            kind: AddressKind::Alias,
+            value: value.clone(),
+            is_primary: false,
+        };
+        let limit = inner.config.aliases_per_space;
+        match inner.store.insert_alias(&alias, limit).await {
+            Ok(AliasAdded::Added) => {}
+            Ok(AliasAdded::LimitReached) => {
+                return Err(Error::new(
+                    ErrorCode::ConflictAddressLimit,
+                    format!(
+                        "space `{}` has {limit} aliases already, which is as many as this \
+                         server allows (`limits.aliases_per_space`). Remove one first",
+                        space.name
+                    ),
+                ));
+            }
+            Err(StoreError::NameTaken) => {
+                return Err(Error::new(
+                    ErrorCode::ConflictAddressTaken,
+                    format!(
+                        "`{value}` is the name or an alias of a space already; an address \
+                         belongs to one space"
+                    ),
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.event(
+            "space.address_added",
+            space_id,
+            Some(user),
+            None,
+            json!({ "address": value.as_str() }),
+        );
+        Ok(alias)
+    }
+
+    /// Removes an alias of the space. It stops serving at once, and the
+    /// content sessions issued for it end.
+    ///
+    /// Errors: `request.not_found` when the space has no such address;
+    /// `request.invalid` for the address made from the space's name, which
+    /// cannot be removed, and for the primary address, which the space's
+    /// instances were told: another address is made primary first.
+    pub async fn remove_alias(
+        &self,
+        space_id: SpaceId,
+        user: UserId,
+        value: &SpaceName,
+    ) -> Result<()> {
+        let space = self.space(space_id).await?;
+        // Under the gate, so that the alias does not become primary
+        // between the check and the removal.
+        let gate = self.gate(space_id);
+        let _held = gate.lock().await;
+        let address = self.address_of(&space, value).await?;
+        if address.kind == AddressKind::Generated {
+            return Err(Error::new(
+                ErrorCode::RequestInvalid,
+                format!(
+                    "`{value}` is the address made from the name of the space; it cannot be \
+                     removed"
+                ),
+            ));
+        }
+        if address.is_primary {
+            return Err(Error::new(
+                ErrorCode::RequestInvalid,
+                format!(
+                    "`{value}` is the primary address of space `{0}`. Make another address \
+                     the primary one first: `openseat addresses set-primary {0} {0}`",
+                    space.name
+                ),
+            ));
+        }
+        let removed = self
+            .inner
+            .store
+            .delete_alias(space_id, value.as_str(), self.now())
+            .await?;
+        if removed.is_none() {
+            return Err(Error::new(
+                ErrorCode::RequestNotFound,
+                format!("space `{}` has no address `{value}`", space.name),
+            ));
+        }
+        self.event(
+            "space.address_removed",
+            space_id,
+            Some(user),
+            None,
+            json!({ "address": value.as_str() }),
+        );
+        Ok(())
+    }
+
+    /// Makes one address of the space its primary address: the one in
+    /// `OPENSEAT_URL`. The instances are replaced by the usual sequence,
+    /// and the choice is stored once an instance that was told the new
+    /// address is ready. Returned as a change to follow.
+    ///
+    /// Errors: `request.not_found` when the space has no such address.
+    pub async fn set_primary_address(
+        &self,
+        space_id: SpaceId,
+        user: UserId,
+        value: &SpaceName,
+    ) -> Result<Change> {
+        let space = self.space(space_id).await?;
+        self.address_of(&space, value).await?;
+        self.begin_change(
+            space_id,
+            user,
+            ChangeKind::Address,
+            Work::Primary {
+                value: value.clone(),
+            },
+        )
+        .await
+    }
+
     /// Replaces every instance of the space with a fresh one of the same
     /// spec.
     pub async fn restart(&self, space_id: SpaceId, user: UserId) -> Result<Change> {
@@ -824,6 +1089,20 @@ impl<S: Store + 'static> Deployer<S> {
             ))
         }))
     }
+}
+
+/// One instance per user needs a user: a public space is open to visitors
+/// who are not signed in, and there is nobody to start their instance for.
+pub(crate) fn per_user_needs_sign_in(identity: Identity, visibility: Visibility) -> Result<()> {
+    if identity == Identity::Start && visibility == Visibility::Public {
+        return Err(Error::new(
+            ErrorCode::SettingsInvalid,
+            "`identity = \"start\"` cannot be used on a space with `visibility = \"public\"`: \
+             an instance is started for one signed-in user, and a public space is open to \
+             visitors who are not signed in",
+        ));
+    }
+    Ok(())
 }
 
 fn not_deployed(space: &Space) -> Error {

@@ -620,6 +620,43 @@ async fn export_instance_logs(app: Arc<App>, tail: Arc<LogTail>) {
     }
 }
 
+/// How often the users of instances of their own are looked at: twice
+/// within `access.cache_ttl`, and never less often than this.
+const ACCESS_WATCH_MAX: Duration = Duration::from_secs(15);
+
+pub fn access_watch_interval(config: &HubConfig) -> Duration {
+    (config.access.cache_ttl.as_std() / 2).clamp(Duration::from_millis(500), ACCESS_WATCH_MAX)
+}
+
+/// One look at every user that has an instance of their own
+/// (`identity = "start"`): the instance of a user who was disabled, was
+/// deleted or may no longer open the space is stopped, and its
+/// connections close with it. While the database does not answer and
+/// nothing young enough is cached, nothing is stopped. Returns how many
+/// instances were stopped.
+pub async fn drop_users_without_access(app: &App) -> usize {
+    let mut stopped = 0;
+    for (space, user) in app.dispatcher.bound_users() {
+        if app.auth.cache().user_may_open(user, space).await == Some(false) {
+            let count = app.dispatcher.drop_user(space, user);
+            if count > 0 {
+                tracing::info!(%space, %user, "the user may no longer open the space; their instance was stopped");
+            }
+            stopped += count;
+        }
+    }
+    stopped
+}
+
+async fn watch_per_user_access(app: Arc<App>) {
+    let mut tick = tokio::time::interval(access_watch_interval(&app.config));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        drop_users_without_access(&app).await;
+    }
+}
+
 /// Says at start what an operator must know: the standing warning of a
 /// testing-only backend first, then each missing protection by name.
 fn announce(app: &App) {
@@ -677,6 +714,7 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
             }
         })
     };
+    let access_watch = tokio::spawn(watch_per_user_access(Arc::clone(&app)));
     let log_export = match telemetry.line_sink() {
         Some(sink) => LogTail::start(
             LogTailConfig::default(),
@@ -709,6 +747,7 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     let _ = stop.send(true);
     let _ = serving.await;
     cleaner.abort();
+    access_watch.abort();
     if let Some((tail, task)) = log_export {
         task.abort();
         let _ = tokio::task::spawn_blocking(move || {

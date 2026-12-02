@@ -10,7 +10,7 @@ use openseat_proxy::rewrite::{
     request_headers, response_headers, rewrite_set_cookie, strip_hub_cookies,
 };
 use openseat_types::id::{ContentSessionId, SpaceId, TokenId, UserId};
-use openseat_types::ports::{Credential, SignPurpose, Signer, Viewer};
+use openseat_types::ports::{Credential, SessionScope, SignPurpose, Signer, Viewer};
 
 fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
     let mut map = HeaderMap::new();
@@ -39,7 +39,7 @@ fn viewer(name: &str, groups: &[&str]) -> Viewer {
         groups: groups.iter().map(|g| (*g).to_owned()).collect(),
         credential: Credential::ContentSession {
             id: ContentSessionId::new(),
-            space_id: SpaceId::new(),
+            scope: SessionScope::Host,
         },
     }
 }
@@ -90,6 +90,10 @@ fn the_hub_s_cookie_names_are_recognised_with_and_without_a_prefix() {
         "__Secure-openseat_content",
         "__host-OPENSEAT_content",
         " openseat_route ",
+        // In `host` mode the routing cookie is named after its space.
+        "__Secure-openseat_route_018f0000-0000-7000-8000-000000000050",
+        "openseat_route_018f0000-0000-7000-8000-000000000050",
+        "__Secure-openseat_route_anything",
     ] {
         assert!(is_hub_cookie(name), "{name}");
     }
@@ -98,6 +102,8 @@ fn the_hub_s_cookie_names_are_recognised_with_and_without_a_prefix() {
         "openseat",
         "openseat_theme",
         "my_openseat_content",
+        "openseat_router",
+        "openseat_content_018f0000",
         "__Host-app",
         "",
     ] {

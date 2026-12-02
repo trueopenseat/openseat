@@ -63,7 +63,7 @@ impl SignPurpose {
 // Access: implemented by `openseat-auth`, used by `openseat-proxy`.
 
 use crate::error::Result;
-use crate::id::{ContentSessionId, SpaceId, TokenId, UserId};
+use crate::id::{AddressId, ContentSessionId, SpaceId, TokenId, UserId};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -161,14 +161,34 @@ impl RedirectUrl {
     }
 }
 
+/// One address of one space: where a request arrived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Place {
+    pub space_id: SpaceId,
+    /// The address the request came in on: the one made from the space's
+    /// name, or an alias.
+    pub address_id: AddressId,
+}
+
+/// Where a content session is good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SessionScope {
+    /// At one address of one space, and nowhere else: not at another
+    /// space, and not at another address of the same space.
+    Address(Place),
+    /// On the content host of `host` mode, at every address on it. Access
+    /// is still decided per space on every request.
+    Host,
+}
+
 /// How a viewer proved who they are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Credential {
-    /// A content session, which is valid for one space only.
+    /// A content session.
     ContentSession {
         id: ContentSessionId,
-        /// The space the session was issued for.
-        space_id: SpaceId,
+        /// Where the session was issued for.
+        scope: SessionScope,
     },
     /// A Hub token in the `Authorization` header.
     Token { id: TokenId },
@@ -249,33 +269,38 @@ pub trait AccessDecider: Send + Sync {
     /// unknown, expired, or can no longer be vouched for.
     fn token<'a>(&'a self, value: &'a TokenValue) -> PortFuture<'a, Option<Viewer>>;
 
-    /// Whether the visitor may open the space. A viewer whose content
-    /// session was issued for another space is denied.
-    fn may_open<'a>(
-        &'a self,
-        visitor: Visitor<'a>,
-        space_id: SpaceId,
-    ) -> PortFuture<'a, AccessDecision>;
+    /// Whether the visitor may open the space at this address. A viewer
+    /// whose content session was issued for another space, or for another
+    /// address of this space, is denied.
+    fn may_open<'a>(&'a self, visitor: Visitor<'a>, at: Place) -> PortFuture<'a, AccessDecision>;
 
-    /// Starts the content-session flow for a browser that arrived at the
-    /// space without a session.
+    /// Starts the content-session flow for a browser that arrived at an
+    /// address of a space without a session. The flow returns to that
+    /// address.
     fn begin_content_session<'a>(
         &'a self,
-        space_id: SpaceId,
+        at: Place,
         return_path: &'a ReturnPath,
     ) -> PortFuture<'a, ContentSessionStart>;
 
     /// Exchanges the code of the callback for a content session. `state`
     /// is the value of the state cookie; the proxy has already checked that
     /// the query carries the same value. Fails with `auth.forbidden` when
-    /// the code is unknown, used, expired, or belongs to another space or
-    /// state.
+    /// the code is unknown, used, expired, or belongs to another space,
+    /// another address or another state.
     fn finish_content_session<'a>(
         &'a self,
-        space_id: SpaceId,
+        at: Place,
         code: &'a AuthCode,
         state: &'a StateValue,
     ) -> PortFuture<'a, Result<ContentSessionGrant>>;
+
+    /// Whether the account still exists, is enabled and may open the
+    /// space, asked for the user of an instance that runs for one user.
+    /// `None` when that cannot be known at the moment; nothing is stopped
+    /// on such an answer.
+    fn user_may_open<'a>(&'a self, user: UserId, space_id: SpaceId)
+    -> PortFuture<'a, Option<bool>>;
 }
 
 /// A space's current output, as the proxy needs it.
@@ -326,6 +351,7 @@ mod access_tests {
     /// A decider with one user, one private space and one public space.
     struct Fixed {
         private: SpaceId,
+        address: AddressId,
         public: SpaceId,
         user: UserId,
         session: ContentSessionId,
@@ -349,7 +375,10 @@ mod access_tests {
                 (value.expose() == "good-session").then(|| {
                     self.viewer(Credential::ContentSession {
                         id: self.session,
-                        space_id: self.private,
+                        scope: SessionScope::Address(Place {
+                            space_id: self.private,
+                            address_id: self.address,
+                        }),
                     })
                 })
             })
@@ -365,10 +394,10 @@ mod access_tests {
         fn may_open<'a>(
             &'a self,
             visitor: Visitor<'a>,
-            space_id: SpaceId,
+            at: Place,
         ) -> PortFuture<'a, AccessDecision> {
             Box::pin(async move {
-                if space_id == self.public {
+                if at.space_id == self.public {
                     return AccessDecision::Allow;
                 }
                 if self.stale {
@@ -378,9 +407,9 @@ mod access_tests {
                     Visitor::Anonymous => AccessDecision::Deny,
                     Visitor::Viewer(viewer) => match viewer.credential {
                         Credential::ContentSession {
-                            space_id: for_space,
+                            scope: SessionScope::Address(issued_for),
                             ..
-                        } if for_space != space_id => AccessDecision::Deny,
+                        } if issued_for != at => AccessDecision::Deny,
                         _ => AccessDecision::Allow,
                     },
                 }
@@ -389,14 +418,15 @@ mod access_tests {
 
         fn begin_content_session<'a>(
             &'a self,
-            space_id: SpaceId,
+            at: Place,
             return_path: &'a ReturnPath,
         ) -> PortFuture<'a, ContentSessionStart> {
             Box::pin(async move {
                 let state = StateValue::new(format!("signed:{}", return_path.as_str()));
                 ContentSessionStart {
                     redirect: RedirectUrl::new(format!(
-                        "https://hub.example.com/auth/authorize?space={space_id}&state=X"
+                        "https://hub.example.com/auth/authorize?space={}&state=X",
+                        at.space_id
                     )),
                     state,
                 }
@@ -405,14 +435,18 @@ mod access_tests {
 
         fn finish_content_session<'a>(
             &'a self,
-            space_id: SpaceId,
+            at: Place,
             code: &'a AuthCode,
             state: &'a StateValue,
         ) -> PortFuture<'a, Result<ContentSessionGrant>> {
             Box::pin(async move {
                 let path = state.expose().strip_prefix("signed:");
+                let here = Place {
+                    space_id: self.private,
+                    address_id: self.address,
+                };
                 match path {
-                    Some(path) if code.expose() == "good-code" && space_id == self.private => {
+                    Some(path) if code.expose() == "good-code" && at == here => {
                         Ok(ContentSessionGrant {
                             session: ContentSessionValue::new("good-session"),
                             return_path: ReturnPath::or_root(path),
@@ -425,18 +459,43 @@ mod access_tests {
                 }
             })
         }
+
+        fn user_may_open<'a>(
+            &'a self,
+            user: UserId,
+            space_id: SpaceId,
+        ) -> PortFuture<'a, Option<bool>> {
+            Box::pin(async move {
+                (!self.stale).then_some(user == self.user || space_id == self.public)
+            })
+        }
     }
 
-    fn decider(stale: bool) -> (Arc<dyn AccessDecider>, SpaceId, SpaceId) {
+    fn decider(stale: bool) -> (Arc<dyn AccessDecider>, Place, Place) {
         let fixed = Fixed {
             private: SpaceId::new(),
+            address: AddressId::new(),
             public: SpaceId::new(),
             user: UserId::new(),
             session: ContentSessionId::new(),
             stale,
         };
-        let (private, public) = (fixed.private, fixed.public);
+        let private = Place {
+            space_id: fixed.private,
+            address_id: fixed.address,
+        };
+        let public = Place {
+            space_id: fixed.public,
+            address_id: AddressId::new(),
+        };
         (Arc::new(fixed), private, public)
+    }
+
+    fn elsewhere() -> Place {
+        Place {
+            space_id: SpaceId::new(),
+            address_id: AddressId::new(),
+        }
     }
 
     #[test]
@@ -479,7 +538,7 @@ mod access_tests {
     }
 
     #[test]
-    fn a_content_session_of_one_space_does_not_open_another() {
+    fn a_content_session_of_one_address_does_not_open_another() {
         let (decider, private, _) = decider(false);
         let value = ContentSessionValue::new("good-session");
         let viewer = now(decider.session(&value)).unwrap();
@@ -489,7 +548,16 @@ mod access_tests {
             AccessDecision::Allow
         );
         assert_eq!(
-            now(decider.may_open(Visitor::Viewer(&viewer), SpaceId::new())),
+            now(decider.may_open(Visitor::Viewer(&viewer), elsewhere())),
+            AccessDecision::Deny
+        );
+        // Nor at another address of the same space.
+        let alias = Place {
+            address_id: AddressId::new(),
+            ..private
+        };
+        assert_eq!(
+            now(decider.may_open(Visitor::Viewer(&viewer), alias)),
             AccessDecision::Deny
         );
         // A token is not bound to a space, and names no content session.
@@ -534,7 +602,7 @@ mod access_tests {
         for (space, code, state) in [
             (private, "bad-code", start.state.clone()),
             (private, "good-code", StateValue::new("forged")),
-            (SpaceId::new(), "good-code", start.state.clone()),
+            (elsewhere(), "good-code", start.state.clone()),
         ] {
             let err = now(decider.finish_content_session(space, &AuthCode::new(code), &state))
                 .unwrap_err();

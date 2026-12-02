@@ -1,9 +1,10 @@
 //! Row types, shared by every implementation.
 
+use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::id::{
-    BundleId, ChangeId, DeploymentId, EnvironmentId, GroupId, InstanceId, InvalidId, OutputId,
-    RunId, SessionId, SpaceId, SpaceName, TokenId, UserId, VersionId,
+    AddressId, BundleId, ChangeId, DeploymentId, EnvironmentId, GroupId, InstanceId, InvalidId,
+    OutputId, RunId, SessionId, SpaceId, SpaceName, TokenId, UserId, VersionId,
 };
 use openseat_types::plan::VersionPlan;
 use openseat_types::project::Visibility;
@@ -187,6 +188,7 @@ text_enum! {
         Secrets => "secrets",
         Rollback => "rollback",
         Restart => "restart",
+        Address => "address",
     }
 }
 
@@ -420,7 +422,31 @@ pub struct Session {
     pub last_seen_at: Millis,
 }
 
-/// A session on one space's host, made from a sign-in session.
+/// One address of a space: the one made from its name, or an alias.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Address {
+    pub id: AddressId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub space_id: SpaceId,
+    pub kind: AddressKind,
+    /// The label of the host name or the segment of the path. Unique over
+    /// all spaces.
+    pub value: SpaceName,
+    /// The address in `OPENSEAT_URL`. One address of a space is primary.
+    pub is_primary: bool,
+}
+
+/// What became of an alias that was to be added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AliasAdded {
+    Added,
+    /// The space has as many aliases as the limit allows.
+    LimitReached,
+}
+
+/// A content session, made from a sign-in session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContentSession {
     pub id: ContentSessionId,
@@ -428,9 +454,18 @@ pub struct ContentSession {
     pub updated_at: Millis,
     pub revision: i64,
     pub session_id: SessionId,
-    pub space_id: SpaceId,
+    /// The one address the session is good at. Unset for a session of the
+    /// content host in `host` mode, which is good at every address there.
+    pub at: Option<SessionAddress>,
     pub value_hash: String,
     pub expires_at: Millis,
+}
+
+/// The address a content session is tied to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionAddress {
+    pub space_id: SpaceId,
+    pub address_id: AddressId,
 }
 
 /// The single-use code of a content-session flow.
@@ -444,6 +479,8 @@ pub struct AuthCode {
     pub state_hash: String,
     pub session_id: SessionId,
     pub space_id: SpaceId,
+    /// The address the browser came in on and returns to.
+    pub address_id: Option<AddressId>,
     pub expires_at: Millis,
     pub used_at: Option<Millis>,
 }

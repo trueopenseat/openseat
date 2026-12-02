@@ -7,7 +7,7 @@ use openseat_deploy::{AddressRule, DeployConfig};
 use openseat_exec::Interpreter;
 use openseat_exec::env::BuildSettings;
 use openseat_telemetry::TelemetryConfig;
-use openseat_types::api::meta::ContentMode;
+use openseat_types::api::meta::{Addressing, ContentMode};
 use openseat_types::config::{BackendKind, HubConfig};
 use openseat_types::paths::{DEFAULT_RUN_DIR, Layout};
 use std::path::Path;
@@ -84,17 +84,39 @@ pub fn hub_origin(config: &HubConfig) -> String {
     )
 }
 
+/// Where the addresses of spaces are, by `content.mode`.
+pub fn addressing(config: &HubConfig) -> Addressing {
+    match config.content.mode {
+        ContentMode::Subdomain => Addressing::Subdomain {
+            domain: config.content.domain.clone().unwrap_or_default(),
+        },
+        ContentMode::SameOrigin => Addressing::SameOrigin {
+            hub_host: config.server.hub_host.clone(),
+        },
+        ContentMode::Host => Addressing::Host {
+            content_host: config.content.host.clone().unwrap_or_default(),
+        },
+    }
+}
+
+/// The origin of the content host of `host` mode, for example
+/// `https://apps.example-apps.com`.
+pub fn content_origin(config: &HubConfig) -> Option<String> {
+    let host = config.content.host.as_deref()?;
+    (config.content.mode == ContentMode::Host).then(|| {
+        format!(
+            "{}://{}",
+            scheme(config),
+            with_port(host, public_port(config))
+        )
+    })
+}
+
 pub fn auth_config(config: &HubConfig) -> AuthConfig {
-    let same_origin = config.content.mode == ContentMode::SameOrigin;
     let space_origins = SpaceOrigins {
         scheme: scheme(config).to_owned(),
-        domain: if same_origin {
-            config.server.hub_host.clone()
-        } else {
-            config.content.domain.clone().unwrap_or_default()
-        },
+        addressing: addressing(config),
         port: public_port(config),
-        same_origin,
     };
     let mut auth = AuthConfig::new(hub_origin(config), space_origins);
     auth.allow_insecure_cookies = config.server.allow_insecure_cookies;
@@ -168,8 +190,8 @@ pub fn read_client_secret(path: &Path) -> Result<String, String> {
 
 /// The hosts of spaces as a source expression of a content security
 /// policy: `<scheme>://*.<content domain>`, with the port of a
-/// development listener. Empty in `same-origin` mode, where spaces are
-/// on the Hub's own host.
+/// development listener; in `host` mode the one content host. Empty in
+/// `same-origin` mode, where spaces are on the Hub's own host.
 pub fn space_host_sources(config: &HubConfig) -> String {
     match (config.content.mode, config.content.domain.as_deref()) {
         (ContentMode::Subdomain, Some(domain)) => format!(
@@ -177,6 +199,7 @@ pub fn space_host_sources(config: &HubConfig) -> String {
             scheme(config),
             with_port(domain, public_port(config))
         ),
+        (ContentMode::Host, _) => content_origin(config).unwrap_or_default(),
         _ => String::new(),
     }
 }
@@ -195,6 +218,9 @@ pub fn deploy_config(config: &HubConfig) -> DeployConfig {
         },
         ContentMode::SameOrigin => AddressRule::SameOrigin {
             origin: hub_origin(config),
+        },
+        ContentMode::Host => AddressRule::Host {
+            origin: content_origin(config).unwrap_or_default(),
         },
     };
     deploy
@@ -280,7 +306,7 @@ mod tests {
         let c = config("listen = \"127.0.0.1:8080\"");
         assert_eq!(hub_origin(&c), "https://hub.example.com");
         assert_eq!(
-            deploy_config(&c).address.address("sales").url,
+            deploy_config(&c).address.url("sales", false),
             "https://sales.apps.example.com/"
         );
         assert_eq!(space_host_sources(&c), "https://*.apps.example.com");
@@ -291,7 +317,7 @@ mod tests {
         let c = config("listen = \"127.0.0.1:8080\"\nallow_insecure_cookies = true");
         assert_eq!(hub_origin(&c), "http://hub.example.com:8080");
         assert_eq!(
-            deploy_config(&c).address.address("sales").url,
+            deploy_config(&c).address.url("sales", false),
             "http://sales.apps.example.com:8080/"
         );
         let auth = auth_config(&c);
@@ -312,7 +338,9 @@ mod tests {
              version = \"3.13\"\npath = \"/usr/bin/python3\"\n",
         )
         .unwrap();
-        let address = deploy_config(&c).address.address("sales");
+        let address = deploy_config(&c)
+            .address
+            .address(&openseat_deploy::PrimaryAddress::generated("sales"));
         assert_eq!(address.url, "http://dev.example.com:8080/s/sales/");
         assert_eq!(address.base_path, "/s/sales");
         let auth = auth_config(&c);
@@ -322,10 +350,48 @@ mod tests {
             "http://dev.example.com:8080"
         );
         assert_eq!(
-            auth.space_origins.base(&sales),
+            auth.space_origins.base(&sales, false),
             "http://dev.example.com:8080/s/sales"
         );
         assert_eq!(space_host_sources(&c), "");
+    }
+
+    #[test]
+    fn in_host_mode_every_space_is_a_path_on_the_one_content_host() {
+        let c = HubConfig::parse(
+            "[server]\nhub_host = \"hub.example.com\"\n[content]\nmode = \"host\"\n\
+             host = \"apps.example-apps.com\"\n[[interpreters.python]]\n\
+             version = \"3.13\"\npath = \"/usr/bin/python3\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            content_origin(&c).as_deref(),
+            Some("https://apps.example-apps.com")
+        );
+        let rule = deploy_config(&c).address;
+        assert_eq!(
+            rule.url("sales", false),
+            "https://apps.example-apps.com/s/sales/"
+        );
+        assert_eq!(
+            rule.url("shop", true),
+            "https://apps.example-apps.com/shop/"
+        );
+        let auth = auth_config(&c);
+        let sales = "sales".parse().unwrap();
+        assert_eq!(
+            auth.space_origins.origin(&sales),
+            "https://apps.example-apps.com"
+        );
+        assert_eq!(
+            auth.space_origins.base(&sales, true),
+            "https://apps.example-apps.com/sales"
+        );
+        assert!(auth.space_origins.host_wide_sessions());
+        // Pages of the Hub may send their forms to the one content host.
+        assert_eq!(space_host_sources(&c), "https://apps.example-apps.com");
+        // No other mode has a content origin.
+        assert_eq!(content_origin(&config("")), None);
     }
 
     #[test]

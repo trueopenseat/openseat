@@ -7,7 +7,7 @@ use crate::space::{Effect, Outcome, SpaceCore, stop_retry_ms};
 use openseat_exec::{Check, ExitReason, InstanceRef, ProbeResult, Status};
 use openseat_types::api::instances::InstanceState;
 use openseat_types::error::ErrorCode;
-use openseat_types::id::{InstanceId, VersionId};
+use openseat_types::id::{InstanceId, UserId, VersionId};
 use openseat_types::plan::Readiness;
 use serde_json::json;
 use std::collections::HashSet;
@@ -17,6 +17,15 @@ use std::time::Duration;
 /// Timings used for an instance whose spec is not known any more.
 const FALLBACK_DRAIN_MS: u64 = 30 * 60 * 1000;
 const FALLBACK_STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// The user an instance is started for, with what the instance is told
+/// about them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Bound {
+    pub user: UserId,
+    pub name: String,
+    pub groups: Vec<String>,
+}
 
 /// Why an instance was started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +75,9 @@ pub(crate) struct Instance {
     pub memory: u64,
     /// Read the instance's output when stopping it.
     pub want_tail: bool,
+    /// The user it was started for (`identity = "start"`). Only this
+    /// user's requests are ever sent to it.
+    pub user: Option<UserId>,
 }
 
 pub(crate) fn probe_interval(readiness: &Readiness) -> Duration {
@@ -127,6 +139,18 @@ impl SpaceCore {
         role: Role,
         now: u64,
     ) -> InstanceId {
+        self.start_instance_for(spec, generation, role, None, now)
+    }
+
+    /// As `start_instance`, for one user when `bound` names one.
+    pub(crate) fn start_instance_for(
+        &mut self,
+        spec: &Arc<WantedSpec>,
+        generation: u64,
+        role: Role,
+        bound: Option<Bound>,
+        now: u64,
+    ) -> InstanceId {
         let id = InstanceId::new();
         let wall = self.ctx.clock.wall_ms();
         let instance = Instance {
@@ -151,6 +175,7 @@ impl SpaceCore {
             forgotten: HashSet::new(),
             memory: spec.settings.memory.as_bytes(),
             want_tail: false,
+            user: bound.as_ref().map(|b| b.user),
         };
         let cause = match role {
             Role::Normal => "scaler",
@@ -163,6 +188,7 @@ impl SpaceCore {
             instance: id.clone(),
             spec: Arc::clone(spec),
             started_at: wall,
+            bound,
         });
         id
     }
@@ -409,6 +435,7 @@ impl SpaceCore {
         let role = instance.role;
         instance.role = Role::Normal;
         let instance = &self.instances[id];
+        self.proven = self.proven.max(instance.generation);
         self.instance_event(instance, "instance.ready", None, None);
         if let (Some(metrics), Some(name), Some(spec)) =
             (&self.ctx.metrics, &self.name, &instance.spec)
@@ -449,10 +476,14 @@ impl SpaceCore {
         if instance.state.is_terminal() || instance.state == InstanceState::Stopping {
             return;
         }
+        let at_start = instance.state == InstanceState::Starting;
         instance.state = InstanceState::Crashed;
         instance.next_check = now;
         let role = instance.role;
         self.detach(id);
+        if at_start {
+            self.user_start_failed(id, reason, cause, now);
+        }
         let instance = &self.instances[id];
         self.instance_event(instance, "instance.crashed", reason, Some(cause));
         if let (Some(metrics), Some(name)) = (&self.ctx.metrics, &self.name) {

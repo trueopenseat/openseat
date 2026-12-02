@@ -1,11 +1,11 @@
 //! Reading and writing each kind of row.
 
 use super::{
-    T0, auth_code, bundle, change, content_session, deployment, device_code, environment, group,
-    session, space, token, user, version,
+    T0, alias, auth_code, bundle, change, content_session, deployment, device_code, environment,
+    generated_address, group, session, space, token, user, version,
 };
 use crate::model::{
-    AccessRule, AttemptPolicy, ChangeKind, ChangeState, DeploymentState, DeviceCode,
+    AccessRule, AliasAdded, AttemptPolicy, ChangeKind, ChangeState, DeploymentState, DeviceCode,
     DeviceCodeState, DevicePoll, DeviceStart, DeviceStartLimit, EnvironmentKind, EnvironmentState,
     Group, Identity, IdentityId, LoginAttempt, LoginReservation, Principal, SecretChange,
     ServerRole, SpaceRole,
@@ -1111,12 +1111,12 @@ pub async fn sessions<S: Store>(store: &S) {
     );
 
     // Content sessions and codes hang on a session and a space.
-    let on_sales = content_session(&laptop, &sales, "c-laptop-sales");
-    let on_api = content_session(&laptop, &api, "c-laptop-api");
-    let mut short = content_session(&phone, &sales, "c-phone-sales");
+    let on_sales = content_session(store, &laptop, &sales, "c-laptop-sales").await;
+    let on_api = content_session(store, &laptop, &api, "c-laptop-api").await;
+    let mut short = content_session(store, &phone, &sales, "c-phone-sales").await;
     short.expires_at = T0 + 10;
-    let from_old = content_session(&old, &sales, "c-old-sales");
-    let bobs_content = content_session(&bobs, &sales, "c-bob-sales");
+    let from_old = content_session(store, &old, &sales, "c-old-sales").await;
+    let bobs_content = content_session(store, &bobs, &sales, "c-bob-sales").await;
     for c in [
         &on_sales,
         &on_api,
@@ -1134,11 +1134,11 @@ pub async fn sessions<S: Store>(store: &S) {
     assert_eq!(store.content_session_by_hash("c-none").await.unwrap(), None);
     assert_eq!(
         store
-            .insert_content_session(&content_session(&bobs, &api, "c-laptop-api"))
+            .insert_content_session(&content_session(store, &bobs, &api, "c-laptop-api").await)
             .await,
         Err(StoreError::NameTaken)
     );
-    let mut dangling = content_session(&laptop, &sales, "c-dangling");
+    let mut dangling = content_session(store, &laptop, &sales, "c-dangling").await;
     dangling.session_id = SessionId::new();
     assert_eq!(
         store.insert_content_session(&dangling).await,
@@ -2105,7 +2105,9 @@ pub async fn deleting_a_space_with_all_it_owns<S: Store>(store: &S) {
         };
         store.change_secret(sp.id, &secret, T0).await.unwrap();
         store
-            .insert_content_session(&content_session(&signed_in, sp, &format!("c-{n}")))
+            .insert_content_session(
+                &content_session(store, &signed_in, sp, &format!("c-{n}")).await,
+            )
             .await
             .unwrap();
         store
@@ -2250,7 +2252,7 @@ pub async fn deleting_a_user<S: Store>(store: &S) {
     let signed_in = session(&bob, "s-bob");
     store.insert_session(&signed_in).await.unwrap();
     store
-        .insert_content_session(&content_session(&signed_in, &sales, "c-bob"))
+        .insert_content_session(&content_session(store, &signed_in, &sales, "c-bob").await)
         .await
         .unwrap();
     store
@@ -2333,4 +2335,326 @@ pub async fn deleting_a_user<S: Store>(store: &S) {
     assert!(store.token_by_hash("hash-ada").await.unwrap().is_some());
     // The name is free again.
     store.insert_user(&user("bob")).await.unwrap();
+}
+
+pub async fn addresses<S: Store>(store: &S) {
+    use openseat_types::api::addresses::AddressKind;
+
+    let owner = user("owner");
+    store.insert_user(&owner).await.unwrap();
+    let sales = space("sales", &owner);
+    let api = space("api-docs", &owner);
+    store.insert_space(&sales).await.unwrap();
+    store.insert_space(&api).await.unwrap();
+    // Inserting a space again changes nothing, and adds no second address.
+    store.insert_space(&sales).await.unwrap();
+
+    // A space has the address made from its name, and it is primary.
+    let generated = generated_address(store, &sales).await;
+    assert_eq!(generated.value, sales.name);
+    assert_eq!(generated.kind, AddressKind::Generated);
+    assert!(generated.is_primary);
+    assert_eq!(generated.created_at, sales.created_at);
+    assert_eq!(
+        store.addresses_of_space(sales.id).await.unwrap(),
+        std::slice::from_ref(&generated)
+    );
+    assert_eq!(
+        store.address(generated.id).await.unwrap(),
+        Some(generated.clone())
+    );
+    assert_eq!(
+        store.address_by_value("sales").await.unwrap(),
+        Some(generated.clone())
+    );
+    assert_eq!(store.address_by_value("nothing").await.unwrap(), None);
+
+    // Aliases: listed after the generated address, by value.
+    let shop = alias(&sales, "shop");
+    let cart = alias(&sales, "cart");
+    assert_eq!(
+        store.insert_alias(&shop, 2).await.unwrap(),
+        AliasAdded::Added
+    );
+    assert_eq!(
+        store.insert_alias(&cart, 2).await.unwrap(),
+        AliasAdded::Added
+    );
+    // Repeating an insert is safe, and does not count twice.
+    assert_eq!(
+        store.insert_alias(&shop, 2).await.unwrap(),
+        AliasAdded::Added
+    );
+    let values = |list: Vec<crate::model::Address>| -> Vec<String> {
+        list.iter().map(|a| a.value.to_string()).collect()
+    };
+    assert_eq!(
+        values(store.addresses_of_space(sales.id).await.unwrap()),
+        ["sales", "cart", "shop"]
+    );
+    assert_eq!(
+        store.address_by_value("shop").await.unwrap(),
+        Some(shop.clone())
+    );
+
+    // The limit counts aliases, not the generated address.
+    assert_eq!(
+        store
+            .insert_alias(&alias(&sales, "third"), 2)
+            .await
+            .unwrap(),
+        AliasAdded::LimitReached
+    );
+    assert_eq!(store.address_by_value("third").await.unwrap(), None);
+    assert_eq!(
+        store.insert_alias(&alias(&api, "none"), 0).await.unwrap(),
+        AliasAdded::LimitReached
+    );
+
+    // A value is the address of one space: not the name of another space,
+    // not an alias of another space, not an address of the same space.
+    for taken in ["api-docs", "shop", "sales"] {
+        for of in [&sales, &api] {
+            assert_eq!(
+                store.insert_alias(&alias(of, taken), 100).await,
+                Err(StoreError::NameTaken),
+                "{taken}"
+            );
+        }
+    }
+    // Nor can a new space take a name that is an alias. Nothing of it is
+    // stored.
+    let late = space("shop", &owner);
+    assert_eq!(store.insert_space(&late).await, Err(StoreError::NameTaken));
+    assert_eq!(store.space(late.id).await.unwrap(), None);
+    assert_eq!(store.addresses_of_space(late.id).await.unwrap(), []);
+
+    // An alias of a space that does not exist, and an address that is not
+    // a plain alias, are refused.
+    let nowhere = space("nowhere", &owner);
+    assert_eq!(
+        store.insert_alias(&alias(&nowhere, "lost"), 5).await,
+        Err(StoreError::NotFound)
+    );
+    let mut primary = alias(&api, "first");
+    primary.is_primary = true;
+    assert_eq!(
+        store.insert_alias(&primary, 5).await,
+        Err(StoreError::Conflict)
+    );
+    let mut second_generated = alias(&api, "second");
+    second_generated.kind = AddressKind::Generated;
+    assert_eq!(
+        store.insert_alias(&second_generated, 5).await,
+        Err(StoreError::Conflict)
+    );
+
+    // The primary address: one at a time, and it can go back.
+    let now_primary = store
+        .set_primary_address(sales.id, "shop", T0 + 5)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(now_primary.is_primary);
+    assert_eq!((now_primary.id, now_primary.revision), (shop.id, 2));
+    assert_eq!(
+        store.address(shop.id).await.unwrap(),
+        Some(now_primary.clone())
+    );
+    let primaries = |list: Vec<crate::model::Address>| -> Vec<String> {
+        list.iter()
+            .filter(|a| a.is_primary)
+            .map(|a| a.value.to_string())
+            .collect()
+    };
+    assert_eq!(
+        primaries(store.addresses_of_space(sales.id).await.unwrap()),
+        ["shop"]
+    );
+    // Setting it again changes nothing.
+    assert_eq!(
+        store
+            .set_primary_address(sales.id, "shop", T0 + 6)
+            .await
+            .unwrap(),
+        Some(now_primary)
+    );
+    // An address of another space, or none, cannot be this space's primary.
+    for other in ["api-docs", "nothing"] {
+        assert_eq!(
+            store
+                .set_primary_address(sales.id, other, T0 + 7)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    store
+        .set_primary_address(sales.id, "sales", T0 + 8)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        primaries(store.addresses_of_space(sales.id).await.unwrap()),
+        ["sales"]
+    );
+
+    // Removing: only an alias, only of this space. Removing the primary
+    // alias makes the generated address primary again.
+    assert_eq!(
+        store.delete_alias(sales.id, "sales", T0 + 9).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store.delete_alias(api.id, "shop", T0 + 9).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .delete_alias(sales.id, "nothing", T0 + 9)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.addresses_of_space(sales.id).await.unwrap().len(), 3);
+    store
+        .set_primary_address(sales.id, "cart", T0 + 10)
+        .await
+        .unwrap()
+        .unwrap();
+    let removed = store
+        .delete_alias(sales.id, "cart", T0 + 11)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(removed.id, cart.id);
+    assert_eq!(store.address_by_value("cart").await.unwrap(), None);
+    assert_eq!(
+        primaries(store.addresses_of_space(sales.id).await.unwrap()),
+        ["sales"]
+    );
+    // The value is free again, for any space.
+    assert_eq!(
+        store.insert_alias(&alias(&api, "cart"), 5).await.unwrap(),
+        AliasAdded::Added
+    );
+
+    // Deleting a space frees its name and its aliases.
+    let api_stored = store.space(api.id).await.unwrap().unwrap();
+    store
+        .delete_space(api.id, api_stored.revision)
+        .await
+        .unwrap();
+    assert_eq!(store.addresses_of_space(api.id).await.unwrap(), []);
+    for free in ["cart", "api-docs"] {
+        assert_eq!(store.address_by_value(free).await.unwrap(), None);
+    }
+    let sales_stored = store.space(sales.id).await.unwrap().unwrap();
+    store
+        .delete_space_cascade(sales.id, sales_stored.revision)
+        .await
+        .unwrap();
+    assert_eq!(store.address_by_value("shop").await.unwrap(), None);
+    assert_eq!(store.address_by_value("sales").await.unwrap(), None);
+    store.insert_space(&space("shop", &owner)).await.unwrap();
+}
+
+pub async fn content_sessions_of_addresses<S: Store>(store: &S) {
+    use crate::model::SessionAddress;
+
+    let owner = user("owner");
+    store.insert_user(&owner).await.unwrap();
+    let sales = space("sales", &owner);
+    store.insert_space(&sales).await.unwrap();
+    let shop = alias(&sales, "shop");
+    store.insert_alias(&shop, 5).await.unwrap();
+    let signed_in = session(&owner, "s-1");
+    store.insert_session(&signed_in).await.unwrap();
+
+    // A session at the generated address, one at the alias, and one of the
+    // whole content host.
+    let at_name = content_session(store, &signed_in, &sales, "c-name").await;
+    let mut at_alias = content_session(store, &signed_in, &sales, "c-alias").await;
+    at_alias.at = Some(SessionAddress {
+        space_id: sales.id,
+        address_id: shop.id,
+    });
+    let mut host_wide = content_session(store, &signed_in, &sales, "c-host").await;
+    host_wide.at = None;
+    for c in [&at_name, &at_alias, &host_wide] {
+        store.insert_content_session(c).await.unwrap();
+        assert_eq!(
+            store
+                .content_session_by_hash(&c.value_hash)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(c)
+        );
+    }
+    let mut code = auth_code(&signed_in, &sales, "code-alias");
+    code.address_id = Some(shop.id);
+    store.insert_auth_code(&code).await.unwrap();
+    assert_eq!(
+        store.auth_code_by_hash("code-alias").await.unwrap(),
+        Some(code.clone())
+    );
+
+    // A session must name an address that exists.
+    let mut dangling = content_session(store, &signed_in, &sales, "c-dangling").await;
+    dangling.at = Some(SessionAddress {
+        space_id: sales.id,
+        address_id: openseat_types::id::AddressId::new(),
+    });
+    assert_eq!(
+        store.insert_content_session(&dangling).await,
+        Err(StoreError::InUse)
+    );
+
+    // Removing the alias ends the sessions and codes issued for it, and
+    // no other.
+    store
+        .delete_alias(sales.id, "shop", T0 + 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store.content_session_by_hash("c-alias").await.unwrap(),
+        None
+    );
+    assert_eq!(store.auth_code_by_hash("code-alias").await.unwrap(), None);
+    assert!(
+        store
+            .content_session_by_hash("c-name")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .content_session_by_hash("c-host")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Ending the sessions of a space leaves the one of the content host:
+    // it belongs to no space, and access is decided on each request.
+    assert_eq!(
+        store
+            .delete_content_sessions_of_space(sales.id)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        store
+            .content_session_by_hash("c-host")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // It ends with the sign-in session it was made from.
+    store.delete_session(signed_in.id).await.unwrap();
+    assert_eq!(store.content_session_by_hash("c-host").await.unwrap(), None);
 }

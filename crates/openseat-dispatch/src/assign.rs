@@ -79,7 +79,7 @@ fn demand_key(request: &Request) -> String {
 }
 
 impl SpaceCore {
-    fn refusal(&self, code: ErrorCode, message: &str) -> Refusal {
+    pub(crate) fn refusal(&self, code: ErrorCode, message: &str) -> Refusal {
         let retry_after = match code {
             ErrorCode::SpaceCrashLoop => self
                 .backoff
@@ -142,6 +142,7 @@ impl SpaceCore {
             .values()
             .filter(|i| {
                 i.generation == self.generation
+                    && i.user.is_none()
                     && i.state == InstanceState::Ready
                     && i.in_use < slots
             })
@@ -149,7 +150,7 @@ impl SpaceCore {
         choose(policy, candidates).cloned()
     }
 
-    fn lease(
+    pub(crate) fn lease(
         &mut self,
         instance: &InstanceId,
         session: Option<RoutingSessionId>,
@@ -178,7 +179,7 @@ impl SpaceCore {
     }
 
     /// Takes a free slot on `instance` for a new session or a request.
-    fn grant(
+    pub(crate) fn grant(
         &mut self,
         request: &Request,
         instance: &InstanceId,
@@ -215,6 +216,9 @@ impl SpaceCore {
             Some(spec) if !self.removed => Arc::clone(spec),
             _ => return done(Acquired::AtCapacity(self.capacity_refusal())),
         };
+        if self.per_user() {
+            return self.acquire_for_user(request, &spec, now);
+        }
         if spec.slot_unit == SlotUnit::Session {
             if let Some((instance, session)) = self.resume_session(request, now) {
                 return done(Acquired::Granted(self.lease(

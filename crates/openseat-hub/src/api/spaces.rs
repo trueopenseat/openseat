@@ -59,12 +59,9 @@ async fn active_version(app: &App, space: &model::Space) -> ApiResult<Option<u32
         .and_then(|v| u32::try_from(v.number).ok()))
 }
 
-fn url_of(app: &App, space: &model::Space) -> String {
-    app.deployer
-        .config()
-        .address
-        .address(space.name.as_str())
-        .url
+/// Where the space is shown: its primary address.
+async fn url_of(app: &App, space: &model::Space) -> ApiResult<String> {
+    Ok(app.deployer.primary_url(space).await?)
 }
 
 fn kind_out(kind: model::SpaceKind) -> SpaceKind {
@@ -105,7 +102,7 @@ pub async fn space_out(app: &App, space: model::Space) -> ApiResult<Space> {
         type_missing: app.registry.get(&space.content_type).is_none(),
         current_output,
         last_run,
-        url: url_of(app, &space),
+        url: url_of(app, &space).await?,
         content_type: space.content_type.clone(),
         kind: kind_out(space.kind),
         owner: user_name(app, space.owner_id).await,
@@ -129,7 +126,7 @@ async fn summary_out(app: &App, space: model::Space) -> ApiResult<SpaceSummary> 
     };
     Ok(SpaceSummary {
         id: space.id,
-        url: url_of(app, &space),
+        url: url_of(app, &space).await?,
         content_type: space.content_type.clone(),
         kind: kind_out(space.kind),
         owner: user_name(app, space.owner_id).await,

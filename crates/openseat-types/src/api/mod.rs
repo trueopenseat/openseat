@@ -6,6 +6,7 @@
 //! can read the answer of a newer server.
 
 pub mod access;
+pub mod addresses;
 pub mod admin;
 pub mod auth;
 pub mod bundles;
@@ -784,6 +785,10 @@ pub const ROUTES: &[Route] = &[
     identities::LIST,
     identities::CREATE,
     identities::DELETE,
+    addresses::LIST,
+    addresses::ADD,
+    addresses::REMOVE,
+    addresses::SET_PRIMARY,
     // Stage 2a.4.
     content_types::CHECK,
     content_types::RELOAD,
@@ -832,7 +837,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 56);
+        assert_eq!(ROUTES.len(), 60);
     }
 
     #[test]

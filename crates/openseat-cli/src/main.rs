@@ -58,6 +58,8 @@ enum Command {
     Secrets(cmd::space::SecretsArgs),
     /// Show or change who may open and change a space.
     Access(cmd::space::AccessArgs),
+    /// List a space's addresses; add or remove an alias, choose the primary.
+    Addresses(cmd::addresses::AddressesArgs),
     /// Replace a space's instances.
     Restart(cmd::space::RestartArgs),
     /// Delete a space with its versions, settings and secrets.
@@ -95,6 +97,7 @@ fn main() -> ExitCode {
         Command::Settings(args) => cmd::space::settings(&ctx, args),
         Command::Secrets(args) => cmd::space::secrets(&ctx, args),
         Command::Access(args) => cmd::space::access(&ctx, args),
+        Command::Addresses(args) => cmd::addresses::run(&ctx, args),
         Command::Restart(args) => cmd::space::restart(&ctx, args),
         Command::Delete(args) => cmd::space::delete(&ctx, args),
         Command::ContentTypes(args) => cmd::content_types::run(&ctx, args),

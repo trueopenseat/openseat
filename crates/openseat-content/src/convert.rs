@@ -756,11 +756,18 @@ fn service_plan_from(slot_unit: SlotUnit, value: &Json, listing: &Listing) -> Re
     let readiness =
         readiness(made_by(object.get("readiness"), &["http_get"], "readiness").map_err(in_plan)?)
             .map_err(script)?;
-    let websocket = made_by(object.get("routing"), &["routing"], "routing")
-        .map_err(in_plan)?
+    let routing = made_by(object.get("routing"), &["routing"], "routing").map_err(in_plan)?;
+    let websocket = routing
         .get("websocket")
         .and_then(Json::as_bool)
         .ok_or_else(|| script("routing(): `websocket` must be True or False".to_owned()))?;
+    // Both are true unless the type says otherwise.
+    let unless_false = |name: &str| routing.get(name).and_then(Json::as_bool).unwrap_or(true);
+    let routing = Routing {
+        websocket,
+        strip_prefix: unless_false("strip_prefix"),
+        path_prefix: unless_false("path_prefix"),
+    };
     let defaults = defaults(object.get("defaults")).map_err(script)?;
 
     let plan = Plan {
@@ -769,7 +776,7 @@ fn service_plan_from(slot_unit: SlotUnit, value: &Json, listing: &Listing) -> Re
         environment,
         launch,
         readiness,
-        routing: Routing { websocket },
+        routing,
         defaults,
     };
     plan.validate()?;

@@ -84,6 +84,7 @@ uuid_id! {
     EventId;
     RunId;
     OutputId;
+    AddressId;
 }
 
 const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";

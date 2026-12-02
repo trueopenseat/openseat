@@ -175,14 +175,15 @@ fn concrete(template: &str) -> String {
         .replace("{id}", &DeploymentId::new().to_string())
         .replace("{number}", "1")
         .replace("{secret}", "A_NAME")
+        .replace("{value}", "an-alias")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_route_of_the_api_is_mounted() {
     let fixture = fixture().await;
-    // 48 of stage 1 and sign-in, the six of runs and outputs, and the two
-    // of operator content types.
-    assert_eq!(ROUTES.len(), 56);
+    // 48 of stage 1 and sign-in, the six of runs and outputs, the four
+    // of addresses, and the two of operator content types.
+    assert_eq!(ROUTES.len(), 60);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];

@@ -320,10 +320,57 @@ a run on a schedule. `openseat-hub backup` does not include outputs.
   did the five-hour run on the installed package when made again (0.34 MB an
   hour, level +1.9 %). See `docs/performance.md`.
 
+### Addresses and users (stage 2a, third milestone)
+
+- Every address of a space is a row of one table, and its value is unique
+  there. A space has the address made from its name and up to
+  `limits.aliases_per_space` aliases (default 5). `openseat addresses list`,
+  `add`, `remove` and `set-primary`, and the API routes under
+  `/api/v1/spaces/<name>/addresses`. An alias serves at once and stops
+  serving at once when removed. See `docs/addresses.md`.
+- The primary address is what a space is shown under and what its
+  application is told in `OPENSEAT_URL`. Changing it replaces the instances
+  by the usual sequence; when the new instance does not become ready, the
+  old primary address stays.
+- `content.mode = "host"` with `content.host`: every space on one content
+  host, a space at `/s/<space>/` and an alias at `/<alias>/`. Spaces are not
+  protected from each other in this mode; the Hub warns at start, in `check`
+  and in `admin status`. One content session covers the host, and access is
+  checked per space on every request. Paths with an encoded separator or a
+  dot segment are refused with `400`.
+- Under a prefix the proxy now also puts the prefix in front of a `Location`
+  header that is a path of the application's own, and removes `Domain` from
+  an application's cookie. This applies in `same-origin` mode too.
+- In `subdomain` mode the content-session flow returns to the address the
+  request came in on, and a content session is good at that address only.
+- `identity = "start"`: one instance for each user, told its user in
+  `OPENSEAT_USER` and `OPENSEAT_GROUPS`. `max_instances` users are served at
+  once; an instance with nothing open makes room for a new user, and is
+  stopped after `idle_timeout`. A user who is disabled or loses access has
+  their instance stopped within `access.cache_ttl`. A changed spec replaces
+  a user's instance when that user has nothing open. Refused on a public
+  space, on a script or document, and with `min_instances` or `spare_slots`
+  above 0.
+- Content types state `strip_prefix` and `path_prefix` in `routing()`. A
+  type that cannot run under a prefix fails with `plan.mode_unsupported`
+  where spaces are served under one.
+- New error codes: `conflict.address_taken`, `conflict.address_limit`,
+  `plan.mode_unsupported`. New event: `settings.new_spec_not_ready` for a
+  space with one instance per user.
+- The database migration `0004_addresses.sql`. A database of the earlier
+  layouts is upgraded in place. A sign-in to a space that was under way
+  during the upgrade is refused once.
+- The description of the server that the API gives can now say
+  `content_mode: "host"`. A client older than this change does not read it.
+
+Not tested in this milestone: `host` mode in a real browser and over TLS;
+Streamlit in `host` mode; one instance per user with a type that counts
+sessions, against the real programs.
+
 ### Not in this state
 
-- Stage 2a beyond sign-in and jobs: schedules, per-user instances, and
-  content types installed by the operator.
+- Stage 2a beyond sign-in, jobs, addresses and per-user instances:
+  schedules, and content types installed by the operator.
 - A sign-in test against a real identity provider.
 - HTTP/2.
 - A published or signed release: the project has no release key.

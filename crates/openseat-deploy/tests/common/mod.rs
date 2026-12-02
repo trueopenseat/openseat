@@ -283,6 +283,7 @@ pub fn config() -> DeployConfig {
             .map(|(name, path)| (name.to_owned(), PathBuf::from(path)))
             .collect(),
         runs: RunLimits::default(),
+        aliases_per_space: 5,
     }
 }
 
@@ -307,6 +308,8 @@ pub struct Host {
     pub clock: FakeClock,
     pub keys: Arc<Keys>,
     pub user: UserId,
+    /// The content types the Hub has.
+    pub registry: Arc<Registry>,
 }
 
 /// One Hub process as far as deploying goes.
@@ -332,6 +335,11 @@ impl Hub {
     }
 
     pub async fn with(config: DeployConfig) -> Self {
+        Self::with_types(config, Registry::builtin().unwrap()).await
+    }
+
+    /// A Hub with these content types and no others.
+    pub async fn with_types(config: DeployConfig, registry: Registry) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("osd")
             .tempdir_in("/tmp")
@@ -369,6 +377,7 @@ impl Hub {
             clock,
             keys,
             user: user.id,
+            registry: Arc::new(registry),
         };
         Self::on(host, config)
     }
@@ -390,13 +399,13 @@ impl Hub {
             build_settings(),
             platform(),
         ));
-        let registry = Arc::new(Registry::builtin().unwrap());
+        let registry = host.registry.clone();
         let deployer = Deployer::new(Parts {
             store: host.store.clone(),
             backend: Arc::new(host.backend.clone()),
             environments: envs.clone(),
             dispatcher: dispatcher.clone(),
-            registry: registry.clone(),
+            registry: host.registry.clone(),
             sealer: host.keys.sealer(),
             events: events.clone(),
             clock: Arc::new(host.clock.clone()),

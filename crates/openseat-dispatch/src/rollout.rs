@@ -8,6 +8,7 @@ use crate::space::SpaceCore;
 use openseat_types::api::instances::InstanceState;
 use openseat_types::error::ErrorCode;
 use openseat_types::id::InstanceId;
+use openseat_types::settings::Identity;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
@@ -47,6 +48,11 @@ impl SpaceCore {
     /// Makes `spec` what the space wants. Instances of the earlier spec
     /// stop taking new work from this moment.
     fn switch_to(&mut self, spec: Arc<WantedSpec>) {
+        if spec.settings.identity != Identity::Start {
+            // Nobody waits for an instance of their own any more.
+            self.arrivals.clear();
+            self.start_failures.clear();
+        }
         self.name = Some(spec.space_name.clone());
         self.current = Some(spec);
         self.generation += 1;
@@ -95,6 +101,9 @@ impl SpaceCore {
             "a newer change replaced this one",
             now,
         );
+        if spec.settings.identity == Identity::Start {
+            return self.change_per_user(spec, gate, now);
+        }
         let running = self.is_running();
         match gate {
             Gate::Force => {
@@ -119,6 +128,31 @@ impl SpaceCore {
                 self.pending(spec, false)
             }
         }
+    }
+
+    /// A change to a spec with one instance per user. No instance can be
+    /// started to try it, since an instance needs its user: the space
+    /// wants the new spec at once, and it is first tried when the next
+    /// user arrives. A user's instance of the earlier spec is replaced
+    /// once that user has no open session, or now if the change is forced.
+    fn change_per_user(&mut self, spec: Arc<WantedSpec>, gate: Gate, now: u64) -> ChangeHandle {
+        let ids: Vec<_> = self
+            .instances
+            .values()
+            // Instances that serve whoever comes belong to a spec without
+            // users. They finish what they have and take nothing new.
+            .filter(|i| gate == Gate::Force || i.user.is_none())
+            .map(|i| i.id.clone())
+            .collect();
+        for id in ids {
+            if gate == Gate::Force {
+                self.stop(&id, "forced_change", now);
+            } else {
+                self.drain(&id, "spec_changed", now);
+            }
+        }
+        self.switch_to(spec);
+        ChangeHandle::done(Ok(()))
     }
 
     fn pending(&mut self, spec: Arc<WantedSpec>, committed: bool) -> ChangeHandle {
