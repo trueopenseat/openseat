@@ -343,4 +343,38 @@ mod tests {
         let err = load(Path::new("/nonexistent/hub.toml")).unwrap_err();
         assert!(err.contains("--config"), "{err}");
     }
+
+    #[test]
+    fn a_client_secret_is_read_only_from_a_file_of_its_owner_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret");
+        let write = |text: &str, mode: u32| {
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        write("the secret\n", 0o600);
+        assert_eq!(read_client_secret(&path).unwrap(), "the secret");
+        write("the secret", 0o400);
+        assert_eq!(read_client_secret(&path).unwrap(), "the secret");
+        for mode in [0o640, 0o604, 0o660, 0o644] {
+            write("the secret\n", mode);
+            let why = read_client_secret(&path).unwrap_err();
+            assert!(why.contains("chmod 600"), "{mode:o}: {why}");
+            // What the file holds is never part of the message.
+            assert!(!why.contains("the secret"), "{why}");
+        }
+        for empty in ["", "\n", "  \n"] {
+            write(empty, 0o600);
+            let why = read_client_secret(&path).unwrap_err();
+            assert!(why.contains("on one line"), "{why}");
+        }
+        write("two\nlines\n", 0o600);
+        assert!(read_client_secret(&path).is_err());
+        write(&"x".repeat(5000), 0o600);
+        assert!(read_client_secret(&path).is_err());
+        assert!(read_client_secret(dir.path()).is_err());
+        let missing = read_client_secret(&dir.path().join("none")).unwrap_err();
+        assert!(missing.contains("cannot be read"), "{missing}");
+    }
 }

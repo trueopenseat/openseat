@@ -2371,3 +2371,79 @@ async fn changing_ones_own_password_revokes_all_ones_tokens_and_nobody_elses() {
     let fresh = login_token(&hub, "alice", "a new long password").await;
     hub.auth.authenticate_bearer(&fresh, None).await.unwrap();
 }
+
+// ----- stage 2a: the limits on sessions and local passwords -----
+
+#[tokio::test]
+async fn a_session_ends_at_the_configured_longest_life_however_much_it_is_used() {
+    let mut config = config();
+    config.session_max = Duration::from_secs(60 * 60);
+    let hub = hub_with(config).await;
+    hub.user("alice", ServerRole::Publisher).await;
+    let session = hub.sign_in("alice").await;
+    // Used every ten minutes.
+    for _ in 0..5 {
+        hub.clock.advance(10 * MINUTE);
+        hub.auth
+            .authenticate_session(&session.value, None)
+            .await
+            .unwrap();
+    }
+    hub.clock.advance(10 * MINUTE - 1);
+    hub.auth
+        .authenticate_session(&session.value, None)
+        .await
+        .unwrap();
+    hub.clock.advance(1);
+    let err = hub
+        .auth
+        .authenticate_session(&session.value, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthInvalidCredentials);
+}
+
+#[tokio::test]
+async fn with_local_passwords_for_administrators_only_a_right_password_is_refused_like_a_wrong_one()
+{
+    let mut config = config();
+    config.local = openseat_types::config::LocalSignIn::AdminOnly;
+    let hub = hub_with(config).await;
+    hub.user("alice", ServerRole::Publisher).await;
+    hub.user("root", ServerRole::Admin).await;
+
+    let right = hub
+        .auth
+        .sign_in("alice", PASSWORD, addr(A))
+        .await
+        .unwrap_err();
+    let wrong = hub
+        .auth
+        .sign_in("alice", "not the password!", addr(A))
+        .await
+        .unwrap_err();
+    let nobody = hub
+        .auth
+        .sign_in("nobody", PASSWORD, addr(A))
+        .await
+        .unwrap_err();
+    assert_eq!(right.code, ErrorCode::AuthInvalidCredentials);
+    // Nothing tells the three apart.
+    assert_eq!(right.message, wrong.message);
+    assert_eq!(right.message, nobody.message);
+    // The same on the way of the CLI.
+    let request = TokenRequest {
+        username: "alice".into(),
+        password: PASSWORD.into(),
+        label: "x".into(),
+        admin: false,
+    };
+    let err = hub
+        .auth
+        .exchange_password(&request, addr(A))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthInvalidCredentials);
+
+    hub.auth.sign_in("root", PASSWORD, addr(B)).await.unwrap();
+}
