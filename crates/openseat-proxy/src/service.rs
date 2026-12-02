@@ -16,9 +16,11 @@ use crate::slots::{Connector, DispatcherSlots, Grant, Slot, Slots};
 use crate::upgrade::{self, WebSocketOptions};
 use crate::{framing, origin, rewrite, static_output};
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONNECTION, HOST, HeaderValue, LOCATION, WWW_AUTHENTICATE};
+use http::header::{
+    AUTHORIZATION, CONNECTION, HOST, HeaderValue, LOCATION, ORIGIN, WWW_AUTHENTICATE,
+};
 use http::{Method, Request, Response, StatusCode, Version};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Limited};
 use hyper::body::Body;
 use hyper_util::rt::TokioIo;
 use openseat_dispatch::Dispatcher;
@@ -79,6 +81,10 @@ pub struct ProxyConfig {
     /// served on it, the address made from its name under `/s/<space>/`
     /// and an alias under `/<alias>/`, and no other host is a space host.
     pub content_host: Option<String>,
+    /// The Hub's origin, such as `https://hub.example.com`. In `host` mode
+    /// the callback of the content-session flow is a form that only a
+    /// page of this origin may post. Unset: no such form is taken.
+    pub hub_origin: Option<String>,
     /// `server.trusted_proxies`.
     pub trusted_proxies: Vec<IpAddr>,
     /// `server.allow_insecure_cookies`.
@@ -94,6 +100,7 @@ impl ProxyConfig {
             content_domain: content_domain.into(),
             same_origin_host: None,
             content_host: None,
+            hub_origin: None,
             trusted_proxies: Vec::new(),
             allow_insecure_cookies: false,
             websocket: WebSocketOptions::default(),
@@ -119,8 +126,15 @@ impl ProxyConfig {
         }
     }
 
-    /// From the server configuration. Without a content domain no host is
-    /// a space host.
+    /// States the Hub's origin.
+    #[must_use]
+    pub fn with_hub_origin(mut self, origin: impl Into<String>) -> Self {
+        self.hub_origin = Some(origin.into());
+        self
+    }
+
+    /// From the server configuration, without the Hub's origin. Without a
+    /// content domain no host is a space host.
     pub fn from_config(config: &HubConfig) -> Self {
         let base = match config.content.mode {
             ContentMode::Subdomain => Self::new(config.content.domain.clone().unwrap_or_default()),
@@ -439,6 +453,12 @@ impl ProxyService {
                 let asked = resolve::normalize_host(&forwarded.host);
                 if asked.is_none() || asked != resolve::normalize_host(content_host) {
                     return misdirected(rq).into();
+                }
+                // The root's reserved path is the Hub's: the end of the
+                // content-session flow. It is no space's and is never
+                // forwarded.
+                if content_session::is_reserved(request.uri().path()) {
+                    return self.host_reserved(request, rq, https).await.into();
                 }
                 match resolve::address_of_content_path(request.uri().path()) {
                     Ok(found) => {
@@ -934,7 +954,27 @@ impl ProxyService {
         inner.access.token(&TokenValue::new(token)).await
     }
 
-    /// A request under `/.openseat/`. `path` is the path inside the space.
+    /// The page a failed content-session flow ends at.
+    fn flow_refused(&self, rq: &Rq) -> Response<ProxyBody> {
+        self.fail_code(
+            rq,
+            Page::Denied,
+            ErrorCode::AuthForbidden,
+            content_session::REFUSED_MESSAGE,
+        )
+    }
+
+    fn nothing_here(&self, rq: &Rq) -> Response<ProxyBody> {
+        self.fail_code(
+            rq,
+            Page::Error,
+            ErrorCode::RequestNotFound,
+            "There is nothing at this address.",
+        )
+    }
+
+    /// A request under `/.openseat/` of an address. `path` is the path
+    /// inside the space.
     async fn reserved<B>(
         &self,
         request: &Request<B>,
@@ -945,31 +985,71 @@ impl ProxyService {
         https: bool,
     ) -> Response<ProxyBody> {
         let inner = &*self.inner;
-        if path != CALLBACK_PATH || request.method() != Method::GET {
-            return self.fail_code(
-                rq,
-                Page::Error,
-                ErrorCode::RequestNotFound,
-                "There is nothing at this address.",
-            );
+        // On the content host the flow ends at the root, not here: an
+        // address's own path is within reach of its space's pages.
+        if inner.config.content_host.is_some() || request.method() != Method::GET {
+            return self.nothing_here(rq);
         }
-        let finished = content_session::finish(
+        match path {
+            CALLBACK_PATH => {
+                content_session::finish(
+                    inner.access.as_ref(),
+                    cookies,
+                    route.place(),
+                    request.headers(),
+                    request.uri().query().unwrap_or(""),
+                    https,
+                )
+                .await
+            }
+            content_session::REFUSED_PATH => self.flow_refused(rq),
+            _ => self.nothing_here(rq),
+        }
+    }
+
+    /// `host` mode: a request under `/.openseat/` at the root of the
+    /// content host.
+    async fn host_reserved<B>(
+        &self,
+        request: Request<B>,
+        rq: &Rq,
+        https: bool,
+    ) -> Response<ProxyBody>
+    where
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<BoxError>,
+    {
+        let inner = &*self.inner;
+        let path = request.uri().path().to_owned();
+        if path == content_session::REFUSED_PATH && request.method() == Method::GET {
+            return self.flow_refused(rq);
+        }
+        if path != CALLBACK_PATH || request.method() != Method::POST {
+            return self.nothing_here(rq);
+        }
+        // Only the Hub's own page may post the form. A browser states the
+        // origin of the page with every form posted across origins.
+        let origin_is_hub = {
+            let mut origins = request.headers().get_all(ORIGIN).iter();
+            let first = origins.next().and_then(|value| value.to_str().ok());
+            match (first, origins.next(), &inner.config.hub_origin) {
+                (Some(origin), None, Some(hub)) => origin.eq_ignore_ascii_case(hub),
+                _ => false,
+            }
+        };
+        let limited = Limited::new(request.into_body(), content_session::POSTED_LIMIT);
+        let body = match limited.collect().await {
+            Ok(body) => body.to_bytes(),
+            Err(_) => return content_session::refused("", StatusCode::SEE_OTHER),
+        };
+        content_session::finish_posted(
             inner.access.as_ref(),
-            cookies,
-            route.place(),
-            request.headers(),
-            request.uri().query().unwrap_or(""),
+            inner.cookies,
+            origin_is_hub,
+            &body,
             https,
         )
-        .await;
-        match finished {
-            Ok(response) => response,
-            Err(error) => {
-                let mut response = self.fail_code(rq, Page::Denied, error.code, &error.message);
-                content_session::clear_state(&mut response, cookies, https);
-                response
-            }
-        }
+        .await
     }
 }
 

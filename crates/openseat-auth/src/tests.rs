@@ -2849,31 +2849,146 @@ fn host_mode() -> crate::AuthConfig {
     config
 }
 
+/// What `authorize` answers in `host` mode: the form's target and its two
+/// fields.
+async fn posted(
+    hub: &Hub,
+    signed_in: &crate::session::SignIn,
+    space: &openseat_store::model::Space,
+    state: &StateValue,
+) -> (String, AuthCode, StateValue) {
+    let outcome = hub
+        .auth
+        .authorize(Some(&signed_in.value), space.id, state)
+        .await
+        .unwrap();
+    let Authorized::Post {
+        action,
+        code,
+        state,
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    (action.as_str().to_owned(), code, state)
+}
+
 #[tokio::test]
-async fn in_host_mode_the_flow_returns_under_the_prefix_of_the_address_on_the_content_host() {
+async fn in_host_mode_the_code_is_posted_to_the_root_of_the_content_host_and_is_in_no_address() {
     let hub = hub_with(host_mode()).await;
     let alice = hub.user("alice", ServerRole::Publisher).await;
     let space = hub.space("sales", &alice, Visibility::Private).await;
     let at_alias = hub.alias(&space, "shop").await;
     let signed_in = hub.sign_in("alice").await;
 
-    let start = hub
-        .auth
-        .begin_content_session(hub.at(&space).await, &ReturnPath::root());
-    let (address, _) = authorized(&hub, &signed_in, &space, &start.state).await;
-    assert_eq!(
-        address,
-        "https://apps.example-apps.com/s/sales/.openseat/callback"
+    let start = hub.auth.begin_content_session(
+        hub.at(&space).await,
+        &ReturnPath::new("/s/sales/report?x=1").unwrap(),
     );
+    let (action, code, state) = posted(&hub, &signed_in, &space, &start.state).await;
+    // The callback is outside every space's prefix, and carries nothing.
+    assert_eq!(action, "https://apps.example-apps.com/.openseat/callback");
+    assert_eq!(state, start.state);
+    let grant = hub.auth.finish_host_session(&code, &state).await.unwrap();
+    assert_eq!(grant.front, "/s/sales/");
+    assert_eq!(grant.return_path.as_str(), "/s/sales/report?x=1");
+
     // An alias is served directly under the root of the content host.
     let start = hub
         .auth
         .begin_content_session(at_alias, &ReturnPath::root());
-    let (address, _) = authorized(&hub, &signed_in, &space, &start.state).await;
-    assert_eq!(
-        address,
-        "https://apps.example-apps.com/shop/.openseat/callback"
-    );
+    let (action, code, state) = posted(&hub, &signed_in, &space, &start.state).await;
+    assert_eq!(action, "https://apps.example-apps.com/.openseat/callback");
+    let grant = hub.auth.finish_host_session(&code, &state).await.unwrap();
+    assert_eq!(grant.front, "/shop/");
+}
+
+#[tokio::test]
+async fn in_host_mode_a_code_is_used_up_by_its_first_presentation_whatever_came_with_it() {
+    use openseat_store::repo::AddressRepo;
+    let hub = hub_with(host_mode()).await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let space = hub.space("sales", &alice, Visibility::Private).await;
+    let other = hub.space("other", &alice, Visibility::Private).await;
+    let signed_in = hub.sign_in("alice").await;
+    let at = hub.at(&space).await;
+    let refused = |outcome: openseat_types::Result<openseat_types::ports::HostSessionGrant>| {
+        assert_eq!(outcome.unwrap_err().code, ErrorCode::AuthForbidden);
+    };
+
+    // With another flow's state, with no state, with a state nobody
+    // signed: refused, and the code is gone for the right state too.
+    let foreign = hub
+        .auth
+        .begin_content_session(hub.at(&other).await, &ReturnPath::root());
+    for wrong in [
+        foreign.state.clone(),
+        StateValue::new(""),
+        StateValue::new("made.up"),
+    ] {
+        let start = hub.auth.begin_content_session(at, &ReturnPath::root());
+        let (_, code, state) = posted(&hub, &signed_in, &space, &start.state).await;
+        refused(hub.auth.finish_host_session(&code, &wrong).await);
+        refused(hub.auth.finish_host_session(&code, &state).await);
+    }
+
+    // A second presentation of a code that worked.
+    let start = hub.auth.begin_content_session(at, &ReturnPath::root());
+    let (_, code, state) = posted(&hub, &signed_in, &space, &start.state).await;
+    hub.auth.finish_host_session(&code, &state).await.unwrap();
+    refused(hub.auth.finish_host_session(&code, &state).await);
+
+    // The callback of an address is no way in: it burns the code too.
+    let start = hub.auth.begin_content_session(at, &ReturnPath::root());
+    let (_, code, state) = posted(&hub, &signed_in, &space, &start.state).await;
+    let err = hub
+        .auth
+        .finish_content_session(at, &code, &state)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthForbidden);
+    refused(hub.auth.finish_host_session(&code, &state).await);
+
+    // Signed out between the two steps.
+    let start = hub.auth.begin_content_session(at, &ReturnPath::root());
+    let (_, code, state) = posted(&hub, &signed_in, &space, &start.state).await;
+    hub.auth.sign_out(signed_in.session.id).await.unwrap();
+    refused(hub.auth.finish_host_session(&code, &state).await);
+
+    // An alias removed between the two steps.
+    let signed_in = hub.sign_in("alice").await;
+    let at_alias = hub.alias(&space, "shop").await;
+    let start = hub
+        .auth
+        .begin_content_session(at_alias, &ReturnPath::root());
+    let (_, code, state) = posted(&hub, &signed_in, &space, &start.state).await;
+    hub.store
+        .delete_alias(space.id, "shop", hub.now())
+        .await
+        .unwrap();
+    refused(hub.auth.finish_host_session(&code, &state).await);
+}
+
+#[tokio::test]
+async fn where_spaces_have_hosts_of_their_own_nothing_is_exchanged_at_a_root_callback() {
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let space = hub.space("sales", &alice, Visibility::Private).await;
+    let signed_in = hub.sign_in("alice").await;
+    let (state, code) = hub.code_for(&signed_in, &space, "/").await;
+    let err = hub
+        .auth
+        .finish_host_session(&code, &state)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthForbidden);
+    // And the code is used up.
+    let err = hub
+        .auth
+        .finish_content_session(hub.at(&space).await, &code, &state)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthForbidden);
 }
 
 #[tokio::test]

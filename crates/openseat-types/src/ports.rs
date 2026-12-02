@@ -256,6 +256,18 @@ pub struct ContentSessionGrant {
     pub return_path: ReturnPath,
 }
 
+/// What [`AccessDecider::finish_host_session`] hands the proxy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostSessionGrant {
+    /// For the content-session cookie of the content host.
+    pub session: ContentSessionValue,
+    /// The path of the address the flow began at, ending in `/`, such as
+    /// `/s/sales/`: taken from the verified state.
+    pub front: String,
+    /// Where the browser was going, taken from the verified state.
+    pub return_path: ReturnPath,
+}
+
 /// Decides who may open a space. Answers come from a cache over the
 /// database, so that proxying survives a database outage for
 /// `access.max_stale`; a revoked session, token or rule stops working
@@ -294,6 +306,18 @@ pub trait AccessDecider: Send + Sync {
         code: &'a AuthCode,
         state: &'a StateValue,
     ) -> PortFuture<'a, Result<ContentSessionGrant>>;
+
+    /// `host` mode: exchanges the code that the Hub's own page posted to
+    /// the content host for the one content session of that host. The
+    /// space and the address are those the signed `state` names. The code
+    /// is used up by the call, whatever its outcome. Fails with
+    /// `auth.forbidden` when the code is unknown, used, expired, or was
+    /// issued for another state, and in every other content mode.
+    fn finish_host_session<'a>(
+        &'a self,
+        code: &'a AuthCode,
+        state: &'a StateValue,
+    ) -> PortFuture<'a, Result<HostSessionGrant>>;
 
     /// Whether the account still exists, is enabled and may open the
     /// space, asked for the user of an instance that runs for one user.
@@ -457,6 +481,19 @@ mod access_tests {
                         "The sign-in for this space has expired. Open the space again.",
                     )),
                 }
+            })
+        }
+
+        fn finish_host_session<'a>(
+            &'a self,
+            _code: &'a AuthCode,
+            _state: &'a StateValue,
+        ) -> PortFuture<'a, Result<HostSessionGrant>> {
+            Box::pin(async move {
+                Err(Error::new(
+                    ErrorCode::AuthForbidden,
+                    "This server has no content host.",
+                ))
             })
         }
 

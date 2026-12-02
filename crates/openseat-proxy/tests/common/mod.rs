@@ -17,8 +17,9 @@ use openseat_types::id::{
 use openseat_types::plan::SlotUnit;
 use openseat_types::ports::{
     AccessDecider, AccessDecision, AuthCode, ContentSessionGrant, ContentSessionStart,
-    ContentSessionValue, Credential, OutputLocator, Place, PortFuture, RedirectUrl, ReturnPath,
-    SessionScope, SignPurpose, Signer, StateValue, StaticContent, TokenValue, Viewer, Visitor,
+    ContentSessionValue, Credential, HostSessionGrant, OutputLocator, Place, PortFuture,
+    RedirectUrl, ReturnPath, SessionScope, SignPurpose, Signer, StateValue, StaticContent,
+    TokenValue, Viewer, Visitor,
 };
 use openseat_types::settings::Identity;
 use std::collections::{HashMap, HashSet};
@@ -547,6 +548,12 @@ pub struct Access {
     pub host_wide: AtomicBool,
     /// The user the Hub host would sign in.
     pub flow_user: Mutex<Option<(UserId, String)>>,
+    /// `host` mode: the path of an address, ending in `/`. Without an
+    /// entry it is taken from the flow's return path.
+    pub fronts: Mutex<Vec<(Place, String)>>,
+    /// Every code that was presented, with the state it came with: a
+    /// real decider uses a code up when it is presented.
+    pub presented: Mutex<Vec<(String, String)>>,
     counter: AtomicUsize,
 }
 
@@ -680,20 +687,73 @@ impl AccessDecider for Access {
                     "The sign-in for this space has expired. Open the space again.",
                 )
             };
+            self.presented
+                .lock()
+                .unwrap()
+                .push((code.expose().to_owned(), state.expose().to_owned()));
+            // On the content host a session comes from the posted form only.
+            if self.host_wide.load(Ordering::SeqCst) {
+                return Err(refused());
+            }
             let flow = self.flows.lock().unwrap().remove(state.expose());
             let (begun_at, path) = flow.ok_or_else(refused)?;
             if begun_at != at || code.expose() != GOOD_CODE {
                 return Err(refused());
             }
             let (user, name) = self.flow_user.lock().unwrap().clone().ok_or_else(refused)?;
-            let scope = if self.host_wide.load(Ordering::SeqCst) {
-                SessionScope::Host
-            } else {
-                SessionScope::Address(at)
-            };
-            let session = self.session_with(user, &name, scope);
+            let session = self.session_with(user, &name, SessionScope::Address(at));
             Ok(ContentSessionGrant {
                 session: ContentSessionValue::new(session),
+                return_path: ReturnPath::or_root(&path),
+            })
+        })
+    }
+
+    fn finish_host_session<'a>(
+        &'a self,
+        code: &'a AuthCode,
+        state: &'a StateValue,
+    ) -> PortFuture<'a, openseat_types::error::Result<HostSessionGrant>> {
+        Box::pin(async move {
+            let refused = || {
+                Error::new(
+                    ErrorCode::AuthForbidden,
+                    "The sign-in for this space has expired. Open the space again.",
+                )
+            };
+            self.presented
+                .lock()
+                .unwrap()
+                .push((code.expose().to_owned(), state.expose().to_owned()));
+            if !self.host_wide.load(Ordering::SeqCst) {
+                return Err(refused());
+            }
+            let flow = self.flows.lock().unwrap().remove(state.expose());
+            let (begun_at, path) = flow.ok_or_else(refused)?;
+            if code.expose() != GOOD_CODE {
+                return Err(refused());
+            }
+            let (user, name) = self.flow_user.lock().unwrap().clone().ok_or_else(refused)?;
+            // The address's own path: `/s/<name>/` or `/<alias>/`, as the
+            // flow's return path begins.
+            let known = self
+                .fronts
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(place, _)| *place == begun_at)
+                .map(|(_, front)| front.clone());
+            let front = known.unwrap_or_else(|| {
+                let mut segments = path.split(['/', '?']).skip(1);
+                match segments.next() {
+                    Some("s") => format!("/s/{}/", segments.next().unwrap_or_default()),
+                    Some(alias) => format!("/{alias}/"),
+                    None => "/".to_owned(),
+                }
+            });
+            Ok(HostSessionGrant {
+                session: ContentSessionValue::new(self.host_session(user, &name)),
+                front,
                 return_path: ReturnPath::or_root(&path),
             })
         })

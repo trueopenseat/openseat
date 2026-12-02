@@ -13,14 +13,32 @@ use tokio::net::TcpStream;
 const HOST: &str = "apps.example-apps.com";
 const CONTENT: &str = "__Host-openseat_content";
 const STATE: &str = "__Host-openseat_state";
+const HUB_ORIGIN: &str = "https://hub.example.com";
 
 async fn hub() -> (Hub, Upstream) {
     let dir = tempfile::tempdir().unwrap();
     let upstream = Upstream::start(dir.path(), "a");
     let slots = StubSlots::always(&upstream.socket);
-    let hub = serve(slots, ProxyConfig::host_mode(HOST), true, dir).await;
+    let config = ProxyConfig::host_mode(HOST).with_hub_origin(HUB_ORIGIN);
+    let hub = serve(slots, config, true, dir).await;
     hub.access.host_wide.store(true, Ordering::SeqCst);
     (hub, upstream)
+}
+
+/// The `state` in the redirect that begins a flow.
+fn state_of(begun: &Reply) -> String {
+    let location = begun.header("location").expect("a redirect to the Hub");
+    assert!(location.starts_with("https://hub.example.com/auth/authorize?"));
+    location.split_once("state=").unwrap().1.to_owned()
+}
+
+/// The form the Hub's page posts to the root of the content host.
+fn posted(code: &str, state: &str) -> Call {
+    call("POST", HOST, "/.openseat/callback")
+        .browser()
+        .header("Origin", HUB_ORIGIN)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(format!("code={code}&state={state}").as_bytes())
 }
 
 fn cookie_value(set_cookie: &str) -> &str {
@@ -185,37 +203,27 @@ async fn one_content_session_serves_the_host_and_access_is_checked_per_space() {
     }
     *hub.access.flow_user.lock().unwrap() = Some((alice, "alice".to_owned()));
 
-    // The flow: the state cookie is the content host's, and so is the
-    // session cookie it ends with.
+    // The flow begins with a redirect to the Hub and no cookie: the
+    // callback is a form the Hub's page posts, and a browser sends no
+    // `SameSite=Lax` cookie with such a form.
     let first = get(HOST, "/s/sales/report?tab=2")
         .browser()
         .send(hub.addr)
         .await;
     assert_eq!(first.status, 302, "{}", first.text());
-    let state_cookie = first.set_cookie(STATE).expect("a state cookie");
-    assert!(
-        state_cookie.ends_with("; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600"),
-        "{state_cookie}"
-    );
-    let state = cookie_value(state_cookie).to_owned();
-    let callback = get(
-        HOST,
-        &format!("/s/sales/.openseat/callback?code={GOOD_CODE}&state={state}"),
-    )
-    .browser()
-    .cookie(&format!("{STATE}={state}"))
-    .send(hub.addr)
-    .await;
-    assert_eq!(callback.status, 302, "{}", callback.text());
+    assert!(first.set_cookie(STATE).is_none(), "{:?}", first.headers);
+    let state = state_of(&first);
+    let callback = posted(GOOD_CODE, &state).send(hub.addr).await;
+    assert_eq!(callback.status, 303, "{}", callback.text());
     assert_eq!(callback.header("location"), Some("/s/sales/report?tab=2"));
+    assert_eq!(callback.header("cache-control"), Some("no-store"));
     let content = callback.set_cookie(CONTENT).expect("a content session");
     assert!(
         content.ends_with("; HttpOnly; Secure; SameSite=Lax; Path=/"),
         "{content}"
     );
     let session = cookie_value(content).to_owned();
-    let cleared = callback.set_cookie(STATE).unwrap();
-    assert!(cleared.contains("Max-Age=0") && cleared.contains("Path=/;"));
+    assert!(upstream.seen().is_empty(), "the callback is not forwarded");
 
     // The one session opens every address of every space the viewer may
     // open, without a second flow.
@@ -246,31 +254,154 @@ async fn one_content_session_serves_the_host_and_access_is_checked_per_space() {
 }
 
 #[tokio::test]
-async fn a_flow_begun_at_one_address_cannot_be_finished_at_another() {
+async fn an_address_has_no_callback_of_its_own_and_a_code_shown_there_gives_no_session() {
     let (hub, upstream) = hub().await;
     let sales = hub.resolver.add("sales");
-    let other = hub.resolver.add("other");
     hub.resolver.alias("sales", "shop");
     let alice = UserId::new();
-    for space in [sales, other] {
-        hub.access.grants.lock().unwrap().insert((alice, space));
-    }
+    hub.access.grants.lock().unwrap().insert((alice, sales));
     *hub.access.flow_user.lock().unwrap() = Some((alice, "alice".to_owned()));
-    for callback_under in ["/s/other", "/shop"] {
-        let first = get(HOST, "/s/sales/").browser().send(hub.addr).await;
-        let state = cookie_value(first.set_cookie(STATE).unwrap()).to_owned();
-        let stolen = get(
-            HOST,
-            &format!("{callback_under}/.openseat/callback?code={GOOD_CODE}&state={state}"),
-        )
-        .browser()
-        .cookie(&format!("{STATE}={state}"))
-        .send(hub.addr)
-        .await;
-        assert_eq!(stolen.status, 403, "{callback_under}: {}", stolen.text());
-        assert!(stolen.set_cookie(CONTENT).is_none());
+    // The path of an address is within reach of its space's pages and of
+    // a worker they register, so the flow never ends there.
+    for under in ["/s/sales", "/shop"] {
+        let first = get(HOST, &format!("{under}/"))
+            .browser()
+            .send(hub.addr)
+            .await;
+        let state = state_of(&first);
+        for method in ["GET", "POST"] {
+            let reply = call(
+                method,
+                HOST,
+                &format!("{under}/.openseat/callback?code={GOOD_CODE}&state={state}"),
+            )
+            .browser()
+            .header("Origin", HUB_ORIGIN)
+            .cookie(&format!("{STATE}={state}"))
+            .body(format!("code={GOOD_CODE}&state={state}").as_bytes())
+            .send(hub.addr)
+            .await;
+            assert_eq!(reply.status, 404, "{method} {under}");
+            assert!(reply.set_cookie(CONTENT).is_none());
+        }
     }
     assert!(upstream.seen().is_empty());
+}
+
+#[tokio::test]
+async fn the_form_is_taken_from_the_hub_s_origin_only_and_a_code_that_came_is_used_up() {
+    let (hub, upstream) = hub().await;
+    let sales = hub.resolver.add("sales");
+    let alice = UserId::new();
+    hub.access.grants.lock().unwrap().insert((alice, sales));
+    *hub.access.flow_user.lock().unwrap() = Some((alice, "alice".to_owned()));
+    let first = get(HOST, "/s/sales/").browser().send(hub.addr).await;
+    let state = state_of(&first);
+    let form = format!("code={GOOD_CODE}&state={state}");
+
+    // A page of a space on the content host, a page of another site, a
+    // client that states no origin or two, and the Hub's host with another
+    // scheme or port: none of them is the Hub's page.
+    let content_origin = format!("https://{HOST}");
+    let wrong: [&[&str]; 7] = [
+        &[&content_origin],
+        &["https://evil.example.com"],
+        &["null"],
+        &[],
+        &[HUB_ORIGIN, &content_origin],
+        &["http://hub.example.com"],
+        &["https://hub.example.com:8443"],
+    ];
+    for origins in wrong {
+        let mut request = call("POST", HOST, "/.openseat/callback")
+            .browser()
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(form.as_bytes());
+        for origin in origins {
+            request = request.header("Origin", origin);
+        }
+        let reply = request.send(hub.addr).await;
+        // Never a page here, never a session, never the code.
+        assert_eq!(reply.status, 303, "{origins:?}");
+        assert_eq!(
+            reply.header("location"),
+            Some("/.openseat/refused"),
+            "{origins:?}"
+        );
+        assert!(reply.set_cookie(CONTENT).is_none(), "{origins:?}");
+        assert!(reply.text().is_empty(), "{origins:?}");
+    }
+    // Each time the code was presented to the decider with a state that
+    // fits no code, which uses it up; the flow itself was never completed.
+    assert_eq!(
+        *hub.access.presented.lock().unwrap(),
+        vec![(GOOD_CODE.to_owned(), String::new()); 7]
+    );
+    assert_eq!(hub.access.flows.lock().unwrap().len(), 1);
+
+    // What the Hub's own page posts but is not right is refused the same
+    // way: a wrong code, a state of no flow, no code, a body too large.
+    let big = format!("code={GOOD_CODE}&state={}", "x".repeat(9000));
+    for body in [
+        format!("code=wrong&state={state}"),
+        format!("code={GOOD_CODE}&state=made-up"),
+        format!("state={state}"),
+        format!("code={GOOD_CODE}&code={GOOD_CODE}&state={state}"),
+        big,
+    ] {
+        let reply = call("POST", HOST, "/.openseat/callback")
+            .browser()
+            .header("Origin", HUB_ORIGIN)
+            .body(body.as_bytes())
+            .send(hub.addr)
+            .await;
+        assert_eq!(reply.status, 303, "{}", &body[..20]);
+        assert_eq!(reply.header("location"), Some("/.openseat/refused"));
+        assert!(reply.set_cookie(CONTENT).is_none());
+    }
+
+    // Where the browser ends: a page that says so, at an address that
+    // carries nothing.
+    let told = get(HOST, "/.openseat/refused")
+        .browser()
+        .send(hub.addr)
+        .await;
+    assert_eq!(told.status, 403);
+    assert!(told.text().contains("did not complete"), "{}", told.text());
+    // The root's reserved path is the Hub's whatever is asked of it.
+    for (method, target) in [
+        ("GET", "/.openseat"),
+        ("GET", "/.openseat/"),
+        ("GET", "/.openseat/callback"),
+        ("GET", "/.openseat/callback?code=x&state=y"),
+        ("PUT", "/.openseat/callback"),
+        ("POST", "/.openseat/callback/x"),
+        ("POST", "/.openseat/refused"),
+        ("GET", "/.openseat/sw.js"),
+    ] {
+        let reply = call(method, HOST, target).send(hub.addr).await;
+        assert_eq!(reply.status, 404, "{method} {target}");
+    }
+    assert!(upstream.seen().is_empty(), "nothing of it is forwarded");
+}
+
+#[tokio::test]
+async fn without_the_hub_s_origin_configured_no_form_is_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start(dir.path(), "a");
+    let slots = StubSlots::always(&upstream.socket);
+    let hub = serve(slots, ProxyConfig::host_mode(HOST), true, dir).await;
+    hub.access.host_wide.store(true, Ordering::SeqCst);
+    let sales = hub.resolver.add("sales");
+    let alice = UserId::new();
+    hub.access.grants.lock().unwrap().insert((alice, sales));
+    *hub.access.flow_user.lock().unwrap() = Some((alice, "alice".to_owned()));
+    let first = get(HOST, "/s/sales/").browser().send(hub.addr).await;
+    let state = state_of(&first);
+    let reply = posted(GOOD_CODE, &state).send(hub.addr).await;
+    assert_eq!(reply.status, 303);
+    assert_eq!(reply.header("location"), Some("/.openseat/refused"));
+    assert!(reply.set_cookie(CONTENT).is_none());
 }
 
 #[tokio::test]
@@ -281,19 +412,20 @@ async fn a_return_path_outside_the_address_is_replaced_by_its_front_page() {
     let alice = UserId::new();
     hub.access.grants.lock().unwrap().insert((alice, space));
     *hub.access.flow_user.lock().unwrap() = Some((alice, "alice".to_owned()));
-    for (n, (at, under, path, lands)) in [
-        (generated(space), "/s/sales", "/s/other/", "/s/sales/"),
-        (generated(space), "/s/sales", "/shop/x", "/s/sales/"),
-        (generated(space), "/s/sales", "/", "/s/sales/"),
-        (
-            generated(space),
-            "/s/sales",
-            "/s/sales/x?y=1",
-            "/s/sales/x?y=1",
-        ),
-        (at_alias, "/shop", "/s/sales/x", "/shop/"),
-        (at_alias, "/shop", "/shopping/", "/shop/"),
-        (at_alias, "/shop", "/shop/x", "/shop/x"),
+    *hub.access.fronts.lock().unwrap() = vec![
+        (generated(space), "/s/sales/".to_owned()),
+        (at_alias, "/shop/".to_owned()),
+    ];
+    for (n, (at, path, lands)) in [
+        (generated(space), "/s/other/", "/s/sales/"),
+        (generated(space), "/shop/x", "/s/sales/"),
+        (generated(space), "/", "/s/sales/"),
+        (generated(space), "/.openseat/callback", "/s/sales/"),
+        (generated(space), "/s/sales/../other/", "/s/sales/"),
+        (generated(space), "/s/sales/x?y=1", "/s/sales/x?y=1"),
+        (at_alias, "/s/sales/x", "/shop/"),
+        (at_alias, "/shopping/", "/shop/"),
+        (at_alias, "/shop/x", "/shop/x"),
     ]
     .into_iter()
     .enumerate()
@@ -304,15 +436,8 @@ async fn a_return_path_outside_the_address_is_replaced_by_its_front_page() {
             .lock()
             .unwrap()
             .insert(state.clone(), (at, path.to_owned()));
-        let callback = get(
-            HOST,
-            &format!("{under}/.openseat/callback?code={GOOD_CODE}&state={state}"),
-        )
-        .browser()
-        .cookie(&format!("{STATE}={state}"))
-        .send(hub.addr)
-        .await;
-        assert_eq!(callback.status, 302, "{path}: {}", callback.text());
+        let callback = posted(GOOD_CODE, &state).send(hub.addr).await;
+        assert_eq!(callback.status, 303, "{path}: {}", callback.text());
         assert_eq!(callback.header("location"), Some(lands), "{path}");
     }
 }

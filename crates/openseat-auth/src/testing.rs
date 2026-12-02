@@ -284,8 +284,11 @@ impl Hub {
             .authorize(Some(&signed_in.value), space.id, &start.state)
             .await
             .unwrap();
-        let Authorized::Redirect(url) = outcome else {
-            panic!("expected a redirect, got {outcome:?}");
+        let url = match outcome {
+            Authorized::Redirect(url) => url,
+            // `host` mode: the code is in the Hub's form.
+            Authorized::Post { code, state, .. } => return (state, code),
+            other => panic!("expected a code, got {other:?}"),
         };
         let query = url.as_str().split_once('?').unwrap().1;
         let code = query
@@ -298,6 +301,14 @@ impl Hub {
     /// Runs the whole flow.
     pub async fn content_session(&self, signed_in: &SignIn, space: &Space) -> ContentSessionValue {
         let (state, code) = self.code_for(signed_in, space, "/").await;
+        if self.auth.inner.config.space_origins.host_wide_sessions() {
+            return self
+                .auth
+                .finish_host_session(&code, &state)
+                .await
+                .unwrap()
+                .session;
+        }
         self.auth
             .finish_content_session(self.at(space).await, &code, &state)
             .await

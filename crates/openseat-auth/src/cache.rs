@@ -21,8 +21,8 @@ use openseat_types::api::tokens::{Needed, TokenScope};
 use openseat_types::id::{ContentSessionId, SessionId, SpaceId, TokenId, UserId};
 use openseat_types::ports::{
     AccessDecider, AccessDecision, AuthCode, ContentSessionGrant, ContentSessionStart,
-    ContentSessionValue, Credential, Place, PortFuture, ReturnPath, SessionScope, StateValue,
-    TokenValue, Viewer, Visitor,
+    ContentSessionValue, Credential, HostSessionGrant, Place, PortFuture, ReturnPath, SessionScope,
+    StateValue, TokenValue, Viewer, Visitor,
 };
 use openseat_types::project::Visibility;
 use std::collections::HashMap;
@@ -735,6 +735,14 @@ impl<S: Store + Clone + 'static> AccessDecider for Decider<S> {
         state: &'a StateValue,
     ) -> PortFuture<'a, Result<ContentSessionGrant>> {
         Box::pin(self.auth.finish_content_session(at, code, state))
+    }
+
+    fn finish_host_session<'a>(
+        &'a self,
+        code: &'a AuthCode,
+        state: &'a StateValue,
+    ) -> PortFuture<'a, Result<HostSessionGrant>> {
+        Box::pin(self.auth.finish_host_session(code, state))
     }
 
     fn user_may_open<'a>(
