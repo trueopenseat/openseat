@@ -1073,6 +1073,19 @@ fn start_run(hub: &Hub, space: &str) -> String {
     hub.wait_for("the run to start", Duration::from_secs(60), || {
         (run_record(hub, &id)["state"] == "running").then_some(())
     });
+    // A run is `running` in the database before its unit is asked for. A
+    // Hub that is stopped between the two never starts the unit, and the
+    // run ends as `lost`. The tests here stop the Hub while a unit runs,
+    // so they wait for the unit, or for a run that is already over.
+    hub.wait_for("the run's unit", Duration::from_secs(60), || {
+        let active = systemctl(&[
+            "list-units",
+            "--no-legend",
+            "--state=active",
+            "openseat-r-*",
+        ]);
+        (!active.trim().is_empty() || run_record(hub, &id)["state"] != "running").then_some(())
+    });
     id
 }
 
