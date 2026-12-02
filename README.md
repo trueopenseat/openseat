@@ -208,9 +208,12 @@ Content:
     of Streamlit. It was confirmed with Streamlit 1.67.0 on Python 3.13
     only.
 *   Operator content types: `build` steps, `health`, `warmup` and
-    `routing(base_path_header)`, unstable parts of the interface, are not
-    provided; a definition that uses one is refused. A service must listen
-    on a Unix socket. Only the Flask fixture was run as an operator type.
+    `routing(base_path_header)` are unstable parts of the interface and
+    may change. A space cannot override the warm-up of its type. A service
+    must listen on a Unix socket. Only Flask fixtures were run as operator
+    types. `detect` and `plan` of an operator's type run in a child
+    process of the Hub, which adds its start to every deployment of such
+    a type.
 *   Jobs: nothing starts a run on a schedule. The `quarto` and `rmarkdown`
     types need Quarto and pandoc, which the operator installs; they were
     confirmed with Quarto 1.11.9 and pandoc 3.9 only. `openseat-hub backup`

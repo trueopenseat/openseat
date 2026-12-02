@@ -190,9 +190,94 @@ it uses:
 | --- | --- |
 | `setting(type = "int" \| "bool")` | Provided. A publisher writes the value as text in `[runtime]` (`"8"`, `"true"`); the definition receives a number or a truth value. |
 | `run(loopback = True)` | Provided. The run gets a loopback interface in a network namespace of its own. The built-in `quarto` type uses it. |
-| `build = [step(...)]` in a plan | Not provided. A definition that uses it is refused with a message that says so. |
-| `health = http_get(...)`, `warmup = http_get(...)` in `service_plan` | Not provided; refused in the same way. |
-| `routing(base_path_header = ...)` | Not provided; refused in the same way. |
+| `build = [step(...)]` in a plan | Provided; see below. |
+| `health = http_get(...)`, `warmup = http_get(...)` in `service_plan` | Provided; see below. |
+| `routing(base_path_header = ...)` | Provided; see below. |
+
+### `health`: a check while the instance serves
+
+```python
+health = http_get(path = "/healthz", expect_status = [200],
+                  interval = "10s", timeout = "2s"),
+```
+
+After an instance is ready, the Hub sends this request to it at the
+interval, between 1 s and 1 h; the timeout is at most 60 s. An answer with
+another status, no answer in time or a refused connection is a failure,
+recorded as the event `instance.health_check_failed`. After
+`health_failures` failures in a row (a setting of the space's `[capacity]`
+table, 3 unless set) the instance is stopped as failed, with the cause
+`unhealthy`, and the dispatcher starts another as it does after a crash.
+One good answer starts the count again. An instance that is draining is no
+longer asked. `readiness` is still what decides when a new instance gets
+requests; a plan without `health` is not asked anything once it is ready.
+
+### `warmup`: one request before the first one of a visitor
+
+```python
+warmup = http_get(path = "/warm", expect_status = [200], timeout = "30s"),
+```
+
+Sent once to each new instance, after its readiness check passed and
+before it gets a request. The timeout is at most 10 minutes; `interval`
+has no meaning here and is refused. If the answer is not the expected one,
+the instance is stopped and counts as one that failed to start: the event
+is `instance.warmup_failed`, the error of the deployment or of the start
+is `instance.readiness_timeout` with the cause `warmup_failed`. A space
+cannot set or change the warm-up in its project file.
+
+### `routing(base_path_header = ...)`: the prefix in a header
+
+```python
+routing = routing(websocket = True, base_path_header = "X-Script-Name"),
+```
+
+The Hub sets this header on every request it sends to the instance: the
+space's path prefix (`/s/<space>`) where spaces are served under a path,
+and an empty value where a space has a host of its own. A value the
+visitor sent under that name is replaced. The name must be an ordinary
+header name of at most 64 bytes. Refused, when the definition is loaded,
+are headers with a meaning of their own (`Host`, `Cookie`, `Authorization`,
+`Content-Length` and the like), those the Hub sets or reads
+(`X-Forwarded-*`, `X-OpenSeat-*`, `X-Request-Id`, `X-Real-IP`, `Sec-*`,
+`Proxy-*`), and those that say who is asking (`X-Remote-*`, `Remote-*`,
+`X-Auth-*`, `X-User*`, `X-WebAuth-*`).
+
+### `build = [step(...)]`: commands after the restore
+
+```python
+build = [
+    step(command = ["{env}/bin/python", "{bundle}/prepare.py", "{env}/data"],
+         env = {"PREPARE_MODE": "full"}),
+],
+```
+
+The steps run in order after the packages are restored, in the same
+sandbox as the restore: as the build user, without the space's secrets,
+with the bundle readable and not writable, with the environment writable,
+and with the network a restore has. Both a `service_plan` and a
+`job_plan` may have steps; a plan with `no_environment()` may not.
+
+*   At most 8 steps, 64 arguments per step, 4096 bytes per argument and 32
+    variables per step.
+*   A step knows the placeholders `{env}` and `{bundle}` only. Its program,
+    the first argument, must begin with `{env}/`, `{bundle}/` or `/usr/`.
+*   A variable of `env` may not be one the build sandbox sets or the
+    restore tools read: `PATH`, `HOME`, `TMPDIR`, `LANG`, `USER`,
+    `CURL_CA_BUNDLE`, a name that ends in `_PROXY`, or one that begins
+    with `LD_`, `UV_`, `PIP_`, `RENV_`, `R_`, `SSL_CERT_` or `OPENSEAT_`.
+    Such a name is refused when the plan is made.
+*   What a step writes belongs in the environment (`{env}`). The
+    environment of a plan with steps is built for its space alone and for
+    this bundle: its key covers the steps, the space and the bundle, so it
+    is not shared with another space and is built again for a new bundle,
+    also when the lockfile is the same.
+*   A step that ends with a status other than 0 fails the deployment with
+    `restore.package_build_failed`; the message names the step by number
+    and command, and the build log has what it wrote.
+
+On the `process` backend, which is for development, a step runs as the
+Hub's user without a sandbox, like the restore itself.
 
 `routing(strip_prefix = ...)` belongs to the `host` content mode and arrives
 with it.
@@ -218,9 +303,10 @@ that takes.
     <dir>` shows it to you.
 *   **Values built at run time.** The bounds on nesting are checked on the
     text. A `plan` or `detect` that builds a value inside itself many
-    thousand times in a loop can still use up the stack of the process
-    that evaluates it, which for a deployment is the Hub. Do not build
-    such values.
+    thousand times in a loop uses up the stack of the process that
+    evaluates it. That process is a child of the Hub, started for the
+    call (see below): the deployment fails with `plan.script_limit`, and
+    the Hub and the other types go on.
 *   **Errors a publisher sees.** `fail("plan.missing_package", "...")` with
     one of the `plan.*` codes of [troubleshooting.md](./troubleshooting.md)
     and a message that says what to change in the project.
@@ -230,7 +316,64 @@ that takes.
 *   **Version.** Raise `definition_version` when you change a file; it is
     recorded with each deployment.
 
+## Where a definition is evaluated
+
+The Hub never evaluates an operator's definition for the first time in its
+own process, and never calls its `detect` or `plan` there:
+
+*   The new or changed files of a start or a reload are loaded by one
+    child process of the Hub, all of them. If that process ends without a
+    result, each file is loaded in a process of its own, so that only the
+    file that ended it is refused.
+*   Every call of `plan`, at a deployment, runs in a child process, with
+    the evaluation limits of `[content_types]`, a hard time limit and,
+    where the Hub may set them, limits on address space and processor
+    time. The child lists and reads the unpacked bundle itself.
+*   A detection (`openseat init`, `POST /api/v1/content-types/detect`)
+    asks all the operator's types in one child, and each in a child of
+    its own if that one ends.
+*   Up to four such calls run at a time; a further one waits, for at most
+    30 s. They do not wait for `content-types check`, which has a turn of
+    its own.
+
+The built-in types are part of the release and are evaluated in the Hub's
+process, as before.
+
+A child that ends, is stopped at the time limit or answers with more than
+16 MiB gives `plan.script_limit`; one that cannot be started gives
+`plan.script_error`. The message names the type and its file.
+
+Measured on the development machine, with the optimized program
+(`--release`): `plan` of the Flask definition in a child takes 14 ms, which
+is what a deployment of an operator's type takes longer than before; a
+reload of 50 new definitions takes 65 ms, and of the same 50, unchanged,
+1 ms. With the unoptimized program the figures are 51 ms, about 400 ms and
+5 ms. A reload that falls back to one child per file takes about as long
+as 50 times the first figure.
+
 ## What was tested
+
+The unstable parts: a Flask fixture (`tests/fixtures/flask-checked`) is
+deployed to a real Hub on the `process` backend with a warm-up, a health
+check, a base path header and, in a second type, a build step. The tests
+see the warm-up request arrive once and before the first request of a
+visitor; an instance that starts to fail its health check replaced after
+`health_failures` failures; the header with the prefix under
+`content.mode = "same-origin"` and empty on a host of its own, and a value
+the visitor sent replaced; the build step run after the restore with its
+variable, reading the bundle and writing into the environment, and a
+failing step failing the deployment with its number. On the `systemd`
+backend one test runs a build step in the real build unit and checks its
+user, that the bundle cannot be written and that the host's directories
+are not there. The dispatcher's handling of warm-up and health failures is
+also tested against a fake backend, and the helper's unit properties for
+steps in unit tests.
+
+Not tested for the unstable parts: build steps of an R type (the rules are
+the same; no fixture runs one), a step that uses the network, health
+checks and warm-up on the `systemd` backend (the requests are sent by the
+same code over the same socket as readiness), and the base path header in
+`content.mode = "host"` beyond the proxy's own tests.
 
 The end-to-end tests run a real Hub with `flask.star` installed through
 `reload`: the Flask fixture is deployed and served, with a WebSocket that
@@ -241,10 +384,6 @@ a value built inside itself, one expression asking for 16 GiB) and find
 them reported at start, at a reload, by `content-types check` and by
 `openseat-hub check`, with the Hub still running. The other parts tested
 are named in the changelog.
-
-Measured with the unoptimized program: a reload of 50 new definitions takes
-about 1.8 s, since each is first evaluated in a process of its own; a
-reload of 50 unchanged ones takes 3 ms.
 
 Not tested: the directory under the packaged unit on a normally booted
 host, the kernel ending a child for memory under the packaged unit

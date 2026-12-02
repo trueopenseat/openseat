@@ -104,6 +104,26 @@ See the status and the known limitations in the [README](./README.md).
   deployment. The list of types gives file names and load errors to
   administrators only, and a publisher no longer receives lines of an
   operator's definition when its `plan` fails.
+- Operator content types: the unstable parts are provided. `health =
+  http_get(...)` is asked at its interval while an instance serves, and
+  `health_failures` failures in a row replace the instance; `warmup =
+  http_get(...)` is sent once after readiness and before the first
+  request; `routing(base_path_header = ...)` puts the space's path prefix
+  into a request header; `build = [step(...)]` runs commands after the
+  restore, in the restore's sandbox, into an environment that is then
+  private to the space and the bundle. No new error codes: a failed
+  warm-up is `instance.readiness_timeout` with the cause `warmup_failed`,
+  a failed step is `restore.package_build_failed`. New events:
+  `instance.warmup_failed`, `instance.health_check_failed`.
+- Operator content types: `detect` and `plan` are evaluated in a child
+  process of the Hub at every call, so that a value built at run time can
+  no longer end the Hub; the deployment fails with `plan.script_limit`.
+  The new files of a reload are loaded by one child instead of one each,
+  with a child per file only when that one ends. Measured with the optimized program: a `plan` in a child takes
+  14 ms, a reload of 50 new definitions 65 ms.
+- A WebSocket whose upgrade completes after its alias was removed is
+  closed at once (the proxy remembers the last 4096 removed addresses).
+  Other long responses through a removed alias end at `request_timeout`.
 - The documentation in `docs/`, and a test that fails when an error code
   has no entry in `docs/troubleshooting.md`.
 - `content.mode = "same-origin"`, the development mode: every space under

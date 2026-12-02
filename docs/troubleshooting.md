@@ -371,6 +371,13 @@ it read the bundle. The limits are `content_types.eval_timeout`,
 lockfile can cause it; the operator can raise the limits. For a built-in
 type with an ordinary project this is a defect: report it.
 
+For a content type of the operator, `detect` and `plan` run in a child
+process of the Hub. The code is also given when that process used up its
+stack or its memory, was stopped at its time limit, or when four other
+evaluations kept it waiting for more than 30 s. The message says which, and
+names the type and its file; the operator finds the cause with `openseat
+content-types check <file> --project <dir>`.
+
 ### `plan.script_error`
 
 HTTP none. Fault: hub.
@@ -412,6 +419,12 @@ pre-built file for this platform and Python version and needs a compiler or
 a system library; or the lockfile was written for another platform. The log
 names the package. Pin a version that has a pre-built file, or ask the
 operator to install the system library.
+
+A content type of the operator may run build steps of its own after the
+restore. When one of them fails, the message says `build step N of the
+content type` with the command and its status, and the build log has what
+the step wrote. That is for the operator who wrote the definition, unless
+the step reads a file of the project that is missing or wrong.
 
 ### `restore.unsupported_source`
 
@@ -472,6 +485,14 @@ The instance started and did not answer its readiness check within
 something else or nothing; the application does not listen on the socket it
 was given. Check the logs. Raise `[capacity] startup_timeout` if the
 application is only slow.
+
+With the cause `warmup_failed` (event `instance.warmup_failed`) the
+instance was ready, and the one warm-up request its content type sends
+before the first visitor was not answered as expected. An instance that is
+stopped with the cause `unhealthy` (events `instance.health_check_failed`)
+failed the health check of its content type `health_failures` times in a
+row while it was serving; another instance is started in its place. Both
+checks exist only in content types of the operator that name them.
 
 ### `instance.exited_at_start`
 
