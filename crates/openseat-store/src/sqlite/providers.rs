@@ -1,0 +1,342 @@
+//! `providers` and `device_codes`.
+
+use super::{
+    SqliteStore, execute, fetch_list, fetch_opt, get, json, map_error, parsed, parsed_opt,
+    repeated_insert, word,
+};
+use crate::model::{
+    DeviceCode, DeviceCodeId, DeviceCodeState, DevicePoll, IdentityId, Millis, ProviderRecord,
+};
+use crate::repo::{ProviderRepo, StoreResult};
+use openseat_types::id::UserId;
+use sqlx::sqlite::SqliteRow;
+use std::net::IpAddr;
+
+fn record_from(row: &SqliteRow) -> StoreResult<ProviderRecord> {
+    Ok(ProviderRecord {
+        created_at: get(row, "created_at")?,
+        provider_id: get(row, "provider_id")?,
+        issuer: get(row, "issuer")?,
+    })
+}
+
+fn device_code_from(row: &SqliteRow) -> StoreResult<DeviceCode> {
+    Ok(DeviceCode {
+        id: parsed(row, "id")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+        revision: get(row, "revision")?,
+        device_code_hash: get(row, "device_code_hash")?,
+        user_code_hash: get(row, "user_code_hash")?,
+        label: get(row, "label")?,
+        client_addr: parsed(row, "client_addr")?,
+        scopes: json(row, "scopes")?,
+        user_id: parsed_opt(row, "user_id")?,
+        state: word(row, "state", DeviceCodeState::parse)?,
+        last_polled_at: get(row, "last_polled_at")?,
+        expires_at: get(row, "expires_at")?,
+    })
+}
+
+fn scopes_text(scopes: &[String]) -> String {
+    serde_json::to_string(scopes).expect("scopes serialise to JSON")
+}
+
+impl SqliteStore {
+    async fn device_code_on<'c, E>(
+        &self,
+        on: E,
+        id: DeviceCodeId,
+    ) -> StoreResult<Option<DeviceCode>>
+    where
+        E: sqlx::Executor<'c, Database = sqlx::Sqlite>,
+    {
+        fetch_opt(
+            sqlx::query("SELECT * FROM device_codes WHERE id = ?").bind(id.to_string()),
+            on,
+            device_code_from,
+        )
+        .await
+    }
+}
+
+impl SqliteStore {
+    /// What the database at `path` holds about providers: the recorded
+    /// issuers and all groups. Over a connection of its own that only
+    /// reads, so it does not take the lock that keeps a second Hub away
+    /// and works while the Hub runs. For the operator's check command. A
+    /// database that does not exist, or that an older release left, holds
+    /// nothing about providers.
+    pub async fn read_provider_facts(
+        path: &std::path::Path,
+    ) -> StoreResult<(Vec<ProviderRecord>, Vec<crate::model::Group>)> {
+        use sqlx::Row;
+        if !path.is_file() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(map_error)?;
+        let read = async {
+            let has_providers: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'providers'",
+            )
+            .fetch_one(&pool)
+            .await
+            .map_err(map_error)?;
+            if has_providers == 0 {
+                return Ok((Vec::new(), Vec::new()));
+            }
+            let records = fetch_list(
+                sqlx::query("SELECT * FROM providers ORDER BY provider_id"),
+                &pool,
+                record_from,
+            )
+            .await?;
+            let rows = sqlx::query("SELECT * FROM groups ORDER BY name")
+                .fetch_all(&pool)
+                .await
+                .map_err(map_error)?;
+            let mut groups = Vec::with_capacity(rows.len());
+            for row in &rows {
+                groups.push(crate::model::Group {
+                    id: parsed(row, "id")?,
+                    created_at: get(row, "created_at")?,
+                    updated_at: get(row, "updated_at")?,
+                    revision: get(row, "revision")?,
+                    name: row.try_get("name").map_err(map_error)?,
+                    source: get(row, "source")?,
+                });
+            }
+            Ok((records, groups))
+        }
+        .await;
+        pool.close().await;
+        read
+    }
+}
+
+impl ProviderRepo for SqliteStore {
+    async fn provider_record(&self, provider_id: &str) -> StoreResult<Option<ProviderRecord>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM providers WHERE provider_id = ?").bind(provider_id),
+            &self.readers,
+            record_from,
+        )
+        .await
+    }
+
+    async fn record_provider(
+        &self,
+        provider_id: &str,
+        issuer: &str,
+        now: Millis,
+    ) -> StoreResult<ProviderRecord> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        execute(
+            sqlx::query(
+                "INSERT INTO providers (id, created_at, provider_id, issuer)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT (provider_id) DO NOTHING",
+            )
+            // Any unique text serves as the row's id; a record is found by
+            // its provider id.
+            .bind(IdentityId::new().to_string())
+            .bind(now)
+            .bind(provider_id)
+            .bind(issuer),
+            &mut *tx,
+        )
+        .await?;
+        let stored = sqlx::query("SELECT * FROM providers WHERE provider_id = ?")
+            .bind(provider_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        let record = record_from(&stored)?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(record)
+    }
+
+    async fn list_provider_records(&self) -> StoreResult<Vec<ProviderRecord>> {
+        fetch_list(
+            sqlx::query("SELECT * FROM providers ORDER BY provider_id"),
+            &self.readers,
+            record_from,
+        )
+        .await
+    }
+
+    async fn insert_device_code(&self, code: &DeviceCode) -> StoreResult<()> {
+        let changed = execute(
+            sqlx::query(
+                "INSERT INTO device_codes (id, created_at, updated_at, revision,
+                    device_code_hash, user_code_hash, label, client_addr, scopes, user_id,
+                    state, last_polled_at, expires_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(code.id.to_string())
+            .bind(code.created_at)
+            .bind(code.updated_at)
+            .bind(code.revision)
+            .bind(&code.device_code_hash)
+            .bind(&code.user_code_hash)
+            .bind(&code.label)
+            .bind(code.client_addr.to_string())
+            .bind(scopes_text(&code.scopes))
+            .bind(code.user_id.map(|u| u.to_string()))
+            .bind(code.state.as_str())
+            .bind(code.last_polled_at)
+            .bind(code.expires_at),
+            &self.writer,
+        )
+        .await?;
+        if changed == 0 {
+            return repeated_insert(self.device_code_on(&self.writer, code.id).await?, code);
+        }
+        Ok(())
+    }
+
+    async fn device_code(&self, id: DeviceCodeId) -> StoreResult<Option<DeviceCode>> {
+        self.device_code_on(&self.readers, id).await
+    }
+
+    async fn device_code_by_user_code(
+        &self,
+        user_code_hash: &str,
+    ) -> StoreResult<Option<DeviceCode>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM device_codes WHERE user_code_hash = ?").bind(user_code_hash),
+            &self.readers,
+            device_code_from,
+        )
+        .await
+    }
+
+    async fn count_device_codes_from(
+        &self,
+        client_addr: IpAddr,
+        since: Millis,
+    ) -> StoreResult<u64> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM device_codes WHERE client_addr = ? AND created_at >= ?",
+        )
+        .bind(client_addr.to_string())
+        .bind(since)
+        .fetch_one(&self.readers)
+        .await
+        .map_err(map_error)?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    async fn decide_device_code(
+        &self,
+        id: DeviceCodeId,
+        user: UserId,
+        approved_scopes: Option<&[String]>,
+        now: Millis,
+    ) -> StoreResult<Option<DeviceCode>> {
+        let state = match approved_scopes {
+            Some(_) => DeviceCodeState::Approved,
+            None => DeviceCodeState::Denied,
+        };
+        // One statement on the one writer: of several callers, one finds
+        // the row pending.
+        let row = sqlx::query(
+            "UPDATE device_codes
+             SET updated_at = ?, revision = revision + 1, state = ?, user_id = ?,
+                 scopes = COALESCE(?, scopes)
+             WHERE id = ? AND state = 'pending' AND expires_at > ?
+             RETURNING *",
+        )
+        .bind(now)
+        .bind(state.as_str())
+        .bind(user.to_string())
+        .bind(approved_scopes.map(scopes_text))
+        .bind(id.to_string())
+        .bind(now)
+        .fetch_optional(&self.writer)
+        .await
+        .map_err(map_error)?;
+        row.as_ref().map(device_code_from).transpose()
+    }
+
+    async fn poll_device_code(
+        &self,
+        device_code_hash: &str,
+        now: Millis,
+        min_interval: Millis,
+    ) -> StoreResult<DevicePoll> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let Some(code) = fetch_opt(
+            sqlx::query("SELECT * FROM device_codes WHERE device_code_hash = ?")
+                .bind(device_code_hash),
+            &mut *tx,
+            device_code_from,
+        )
+        .await?
+        else {
+            return Ok(DevicePoll::Unknown);
+        };
+        if code.state == DeviceCodeState::Used {
+            return Ok(DevicePoll::Unknown);
+        }
+        if code.expires_at <= now {
+            return Ok(DevicePoll::Expired);
+        }
+        let too_soon = code
+            .last_polled_at
+            .is_some_and(|last| now.saturating_sub(last) < min_interval);
+        let granted = !too_soon && code.state == DeviceCodeState::Approved;
+        let state = if granted {
+            DeviceCodeState::Used
+        } else {
+            code.state
+        };
+        execute(
+            sqlx::query(
+                "UPDATE device_codes
+                 SET updated_at = ?, revision = revision + 1, state = ?, last_polled_at = ?
+                 WHERE id = ?",
+            )
+            .bind(now)
+            .bind(state.as_str())
+            .bind(now)
+            .bind(code.id.to_string()),
+            &mut *tx,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(if too_soon {
+            DevicePoll::TooSoon
+        } else {
+            match code.state {
+                DeviceCodeState::Pending => DevicePoll::Pending,
+                DeviceCodeState::Denied => DevicePoll::Denied,
+                DeviceCodeState::Approved => DevicePoll::Granted(DeviceCode {
+                    updated_at: now,
+                    revision: code.revision + 1,
+                    state: DeviceCodeState::Used,
+                    last_polled_at: Some(now),
+                    ..code
+                }),
+                DeviceCodeState::Used => DevicePoll::Unknown,
+            }
+        })
+    }
+
+    async fn delete_expired_device_codes(&self, now: Millis) -> StoreResult<u64> {
+        execute(
+            sqlx::query("DELETE FROM device_codes WHERE expires_at <= ?").bind(now),
+            &self.writer,
+        )
+        .await
+    }
+}

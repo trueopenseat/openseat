@@ -1,0 +1,510 @@
+//! The CLI's sign-in through the browser: the device authorisation grant
+//! of RFC 8628, with the Hub as its own authorisation server.
+//!
+//! The grant cannot prove that the person who approves in the browser is
+//! at the machine that asked. So the page shows what is asking, only
+//! Approve grants anything, and the `admin` scope needs a fresh sign-in by
+//! a user who holds the `admin` role.
+
+use crate::accounts::{Callback, ProviderStart, seconds};
+use crate::flow::Reauthentication;
+use crate::local::{FREE_FAILURES, POLICY, delay_after, throttled};
+use crate::provider::{External, ExternalIdentity};
+use crate::token::{DEFAULT_TOKEN_LIFE, MAX_LABEL_BYTES, token_detail};
+use crate::{Auth, MINUTE, Principal, SECOND, db, random_value};
+use openseat_store::model::{
+    DeviceCode, DeviceCodeId, DeviceCodeState, DevicePoll, LoginReservation, Millis, ServerRole,
+    User,
+};
+use openseat_store::repo::{Store, StoreError};
+use openseat_types::api::Timestamp;
+use openseat_types::api::device::{
+    DevicePollError, DeviceRequest, DeviceResponse, DeviceTokenResponse, EXPIRES_IN_SECONDS,
+    INTERVAL_SECONDS, USER_CODE_LEN, VERIFICATION_PATH, display_user_code, normalize_user_code,
+};
+use openseat_types::api::tokens::TokenScope;
+use openseat_types::config::ProviderKind;
+use openseat_types::event::Event;
+use openseat_types::{Error, ErrorCode, Result};
+use serde_json::json;
+use std::net::IpAddr;
+
+/// How long both codes can be used.
+pub const DEVICE_CODE_LIFE: Millis = EXPIRES_IN_SECONDS as Millis * SECOND;
+/// The fewest milliseconds between two polls.
+pub const POLL_INTERVAL: Millis = INTERVAL_SECONDS as Millis * SECOND;
+/// One client address may start this many sign-ins within
+/// [`START_WINDOW`].
+pub const STARTS_PER_WINDOW: u64 = 10;
+pub const START_WINDOW: Millis = 10 * MINUTE;
+/// A sign-in again at the provider counts for this long.
+pub const FRESH_SIGN_IN: Millis = 5 * MINUTE;
+/// The most scopes one request may ask for.
+const MAX_SCOPES: usize = 32;
+/// The letters and digits of a user code: none that look alike.
+const USER_CODE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+/// How the `admin` scope of a request can be granted by the user who is
+/// looking at it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdminGrant {
+    /// The request does not ask for it.
+    NotAsked,
+    /// The user cannot grant it: they lack the `admin` role, or the Hub
+    /// has no way to see them sign in again.
+    NotAllowed,
+    /// With the account's local password.
+    Password,
+    /// By signing in again at the provider of this name.
+    Provider(String),
+}
+
+/// What the approval page shows about a request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceRequestView {
+    /// The user code, normalised: the page sends it back with the decision.
+    pub user_code: String,
+    /// What the requester said it is. It is the requester's own claim.
+    pub label: String,
+    /// The address the request came from.
+    pub client_addr: IpAddr,
+    pub scopes: Vec<TokenScope>,
+    pub admin: AdminGrant,
+}
+
+/// A device code that was approved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Approved {
+    pub label: String,
+    pub scopes: Vec<TokenScope>,
+}
+
+/// What became of a decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceDecision {
+    Approved(Approved),
+    Denied,
+    /// The user must sign in again at their provider first; the approval
+    /// follows when they come back.
+    SignInAgain(ProviderStart),
+}
+
+fn wrong_code() -> Error {
+    Error::new(
+        ErrorCode::RequestInvalid,
+        "No sign-in is waiting for this code. Check the code in the terminal; it is valid for \
+         ten minutes. Run `openseat login` again for a new one.",
+    )
+}
+
+fn parse_scopes(stored: &[String]) -> Vec<TokenScope> {
+    stored.iter().filter_map(|s| s.parse().ok()).collect()
+}
+
+fn new_user_code() -> Result<String> {
+    let mut bytes = [0u8; USER_CODE_LEN];
+    getrandom::fill(&mut bytes).map_err(crate::internal)?;
+    // 32 letters and digits: each byte's low five bits choose one, evenly.
+    Ok(bytes
+        .iter()
+        .map(|b| USER_CODE_ALPHABET[usize::from(b & 31)] as char)
+        .collect())
+}
+
+impl<S: Store + Clone + 'static> Auth<S> {
+    /// `POST /auth/device`: a device code for the CLI and a user code for
+    /// the person. Limited in rate per client address.
+    pub async fn device_start(
+        &self,
+        request: &DeviceRequest,
+        client_addr: IpAddr,
+    ) -> Result<DeviceResponse> {
+        let store = &self.inner.store;
+        let now = self.now();
+        let recent = store
+            .count_device_codes_from(client_addr, now - START_WINDOW)
+            .await
+            .map_err(db)?;
+        if recent >= STARTS_PER_WINDOW {
+            let seconds = START_WINDOW / SECOND;
+            return Err(Error::new(
+                ErrorCode::AuthThrottled,
+                format!(
+                    "Too many sign-ins were started from your address. Wait up to {seconds} \
+                     seconds and try again."
+                ),
+            )
+            .with_detail(json!({ "retry_after_seconds": seconds })));
+        }
+        let label = match request.label.trim() {
+            "" => "openseat login",
+            label => label,
+        };
+        let label: String = label
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_LABEL_BYTES / 4)
+            .collect();
+        let mut scopes = match &request.scopes {
+            None => vec![TokenScope::Read, TokenScope::DEPLOY, TokenScope::RUN],
+            Some(asked) if asked.is_empty() || asked.len() > MAX_SCOPES => {
+                return Err(Error::new(
+                    ErrorCode::RequestInvalid,
+                    "Ask for at least one scope, or leave `scopes` out for `read`, `deploy` \
+                     and `run`.",
+                ));
+            }
+            Some(asked) => asked.clone(),
+        };
+        scopes.sort();
+        scopes.dedup();
+        let device_code = random_value()?;
+        // Two user codes that are the same are unlikely, not impossible.
+        for _ in 0..4 {
+            let user_code = new_user_code()?;
+            let row = DeviceCode {
+                id: DeviceCodeId::new(),
+                created_at: now,
+                updated_at: now,
+                revision: 1,
+                device_code_hash: openseat_secrets::token_hash(&device_code),
+                user_code_hash: openseat_secrets::token_hash(&user_code),
+                label: label.clone(),
+                client_addr,
+                scopes: scopes.iter().map(ToString::to_string).collect(),
+                user_id: None,
+                state: DeviceCodeState::Pending,
+                last_polled_at: None,
+                expires_at: now + DEVICE_CODE_LIFE,
+            };
+            match store.insert_device_code(&row).await {
+                Ok(()) => {
+                    return Ok(DeviceResponse {
+                        device_code,
+                        user_code: display_user_code(&user_code),
+                        verification_uri: format!(
+                            "{}{VERIFICATION_PATH}",
+                            self.inner.config.hub_origin
+                        ),
+                        expires_in: EXPIRES_IN_SECONDS,
+                        interval: INTERVAL_SECONDS,
+                    });
+                }
+                Err(StoreError::NameTaken) => {}
+                Err(other) => return Err(db(other)),
+            }
+        }
+        Err(crate::internal("no unused user code was found"))
+    }
+
+    /// The pending request a signed-in user's typed code names. Wrong
+    /// codes are counted per user and client address; after five the user
+    /// must wait, with the growing delay of failed sign-ins.
+    async fn pending_device_code(
+        &self,
+        actor: &Principal,
+        typed: &str,
+        client_addr: IpAddr,
+    ) -> Result<(String, DeviceCode)> {
+        if actor.session.is_none() {
+            return Err(Error::new(
+                ErrorCode::AuthForbidden,
+                "A sign-in from the CLI is approved in the browser, by a signed-in user.",
+            ));
+        }
+        let store = &self.inner.store;
+        let now = self.now();
+        // Not a user name: those have no `:`.
+        let counted_as = format!("device:{}", actor.user.id);
+        let reserved = store
+            .reserve_login_attempt(&counted_as, client_addr, now, POLICY)
+            .await
+            .map_err(db)?;
+        let failures = match reserved {
+            LoginReservation::Allowed(attempt) => attempt.failures,
+            LoginReservation::Refused(attempt) => {
+                return Err(throttled(attempt.next_allowed_at - now));
+            }
+        };
+        let found = match normalize_user_code(typed) {
+            Some(code) => store
+                .device_code_by_user_code(&openseat_secrets::token_hash(&code))
+                .await
+                .map_err(db)?
+                .filter(|row| row.state == DeviceCodeState::Pending && row.expires_at > now)
+                .map(|row| (code, row)),
+            None => None,
+        };
+        match found {
+            Some(found) => {
+                store
+                    .delete_login_attempt(&counted_as, client_addr)
+                    .await
+                    .map_err(db)?;
+                Ok(found)
+            }
+            None => {
+                let mut event = self.event_by("device.wrong_code", actor);
+                event.source_addr = Some(client_addr);
+                self.record(event);
+                if failures > FREE_FAILURES {
+                    return Err(throttled(delay_after(failures)));
+                }
+                Err(wrong_code())
+            }
+        }
+    }
+
+    async fn admin_grant(&self, user: &User, scopes: &[TokenScope]) -> Result<AdminGrant> {
+        if !scopes.contains(&TokenScope::Admin) {
+            return Ok(AdminGrant::NotAsked);
+        }
+        if user.role != ServerRole::Admin {
+            return Ok(AdminGrant::NotAllowed);
+        }
+        if user.password_hash.is_some() && !user.must_change_password {
+            return Ok(AdminGrant::Password);
+        }
+        Ok(match self.reauthentication_provider(user).await? {
+            Some(provider) => AdminGrant::Provider(provider.config.name.clone()),
+            None => AdminGrant::NotAllowed,
+        })
+    }
+
+    /// What the approval page shows for the code the user typed.
+    pub async fn device_request(
+        &self,
+        actor: &Principal,
+        typed: &str,
+        client_addr: IpAddr,
+    ) -> Result<DeviceRequestView> {
+        let (user_code, row) = self.pending_device_code(actor, typed, client_addr).await?;
+        let scopes = parse_scopes(&row.scopes);
+        Ok(DeviceRequestView {
+            user_code,
+            label: row.label,
+            client_addr: row.client_addr,
+            admin: self.admin_grant(&actor.user, &scopes).await?,
+            scopes,
+        })
+    }
+
+    /// The decision of the signed-in user about the request their code
+    /// names. Only `approve` grants anything. For a request with the
+    /// `admin` scope, `password` is the account's local password, typed
+    /// again; an account without one is sent to its provider.
+    pub async fn device_decide(
+        &self,
+        actor: &Principal,
+        typed: &str,
+        approve: bool,
+        password: Option<&str>,
+        client_addr: IpAddr,
+    ) -> Result<DeviceDecision> {
+        let (user_code, row) = self.pending_device_code(actor, typed, client_addr).await?;
+        let store = &self.inner.store;
+        let now = self.now();
+        let gone = || {
+            Error::new(
+                ErrorCode::RequestInvalid,
+                "This sign-in was decided already or has expired. Run `openseat login` again.",
+            )
+        };
+        if !approve {
+            let denied = store
+                .decide_device_code(row.id, actor.user.id, None, now)
+                .await
+                .map_err(db)?;
+            if denied.is_none() {
+                return Err(gone());
+            }
+            let mut event = self.event_by("device.denied", actor);
+            event.source_addr = Some(client_addr);
+            event.detail = json!({ "label": row.label, "from": row.client_addr.to_string() });
+            self.record(event);
+            return Ok(DeviceDecision::Denied);
+        }
+        let scopes = parse_scopes(&row.scopes);
+        match self.admin_grant(&actor.user, &scopes).await? {
+            AdminGrant::NotAsked => {}
+            AdminGrant::NotAllowed => {
+                return Err(Error::new(
+                    ErrorCode::AuthForbidden,
+                    "This request asks for the `admin` scope, which your account cannot grant \
+                     here. Deny it, and sign in from the CLI without `--admin`.",
+                ));
+            }
+            AdminGrant::Password => {
+                let Some(password) = password.filter(|p| !p.is_empty()) else {
+                    return Err(Error::new(
+                        ErrorCode::AuthInvalidCredentials,
+                        "Type your password again to grant the `admin` scope.",
+                    ));
+                };
+                self.check_password(&actor.user.name, password, client_addr)
+                    .await?;
+            }
+            AdminGrant::Provider(_) => {
+                let back = format!("{VERIFICATION_PATH}?user_code={user_code}");
+                let start = self
+                    .begin_reauthentication(&actor.user, row.id.to_string(), &back)
+                    .await?;
+                return Ok(DeviceDecision::SignInAgain(start));
+            }
+        }
+        let approved = self
+            .approve_device_code(&row, actor.user.id, &actor.user.name, client_addr)
+            .await?;
+        approved.map(DeviceDecision::Approved).ok_or_else(gone)
+    }
+
+    async fn approve_device_code(
+        &self,
+        row: &DeviceCode,
+        user: openseat_types::id::UserId,
+        user_name: &str,
+        client_addr: IpAddr,
+    ) -> Result<Option<Approved>> {
+        let now = self.now();
+        let decided = self
+            .inner
+            .store
+            .decide_device_code(row.id, user, Some(&row.scopes), now)
+            .await
+            .map_err(db)?;
+        let Some(decided) = decided else {
+            return Ok(None);
+        };
+        let mut event = Event::new("device.approved", now).actor(user, Some(client_addr));
+        event.detail = json!({
+            "user": user_name, "label": decided.label,
+            "from": decided.client_addr.to_string(), "scopes": decided.scopes,
+        });
+        self.record(event);
+        Ok(Some(Approved {
+            label: decided.label,
+            scopes: parse_scopes(&decided.scopes),
+        }))
+    }
+
+    /// The end of a sign-in again at the provider: approves the device
+    /// code if the provider says the person signed in within the last five
+    /// minutes, as the account whose session asked.
+    pub(crate) async fn approve_after_reauthentication(
+        &self,
+        provider: &External,
+        identity: &ExternalIdentity,
+        reauth: &Reauthentication,
+        callback: Callback<'_>,
+    ) -> Result<Approved> {
+        let refused = |why: &str| Error::new(ErrorCode::AuthForbidden, why.to_owned());
+        if provider.config.kind != ProviderKind::Oidc {
+            return Err(refused(
+                "This provider cannot say when you signed in, so the `admin` scope cannot be \
+                 granted through it.",
+            ));
+        }
+        let now = self.now();
+        let fresh = identity.auth_time.is_some_and(|at| {
+            let age = seconds(now) - at;
+            age <= FRESH_SIGN_IN / SECOND && age >= -(crate::oidc::CLOCK_LEEWAY / SECOND)
+        });
+        if !fresh {
+            return Err(refused(
+                "The provider did not sign you in again just now, so the `admin` scope was not \
+                 granted. Start again from the code page and sign in at the provider when asked.",
+            ));
+        }
+        let session = match callback.session {
+            Some(value) => self.live_session(value).await?,
+            None => None,
+        };
+        let Some((_, user)) = session else {
+            return Err(refused(
+                "You are not signed in. Sign in and type the code again.",
+            ));
+        };
+        let linked = self.linked_account(provider, identity).await?;
+        if user.id.to_string() != reauth.user || linked.map(|u| u.id) != Some(user.id) {
+            return Err(refused(
+                "You signed in at the provider as someone else than the account that is \
+                 approving. Nothing was granted.",
+            ));
+        }
+        if user.role != ServerRole::Admin {
+            return Err(refused("Your account does not have the `admin` role."));
+        }
+        let gone = || {
+            refused("This sign-in was decided already or has expired. Run `openseat login` again.")
+        };
+        let Ok(id) = reauth.device.parse::<DeviceCodeId>() else {
+            return Err(gone());
+        };
+        let row = self.inner.store.device_code(id).await.map_err(db)?;
+        let Some(row) = row else {
+            return Err(gone());
+        };
+        self.approve_device_code(&row, user.id, &user.name, callback.client_addr)
+            .await?
+            .ok_or_else(gone)
+    }
+
+    /// `POST /auth/device/token`: one poll with a device code. `Ok(Err)`
+    /// is an answer of the grant, not a failure of the Hub.
+    pub async fn device_poll(
+        &self,
+        device_code: &str,
+        client_addr: IpAddr,
+    ) -> Result<std::result::Result<DeviceTokenResponse, DevicePollError>> {
+        // Anything else cannot be a device code; do not hash a megabyte.
+        if device_code.len() != 43 {
+            return Ok(Err(DevicePollError::ExpiredToken));
+        }
+        let store = &self.inner.store;
+        let now = self.now();
+        let hash = openseat_secrets::token_hash(device_code);
+        let row = match store
+            .poll_device_code(&hash, now, POLL_INTERVAL)
+            .await
+            .map_err(db)?
+        {
+            DevicePoll::Unknown | DevicePoll::Expired => {
+                return Ok(Err(DevicePollError::ExpiredToken));
+            }
+            DevicePoll::TooSoon => return Ok(Err(DevicePollError::SlowDown)),
+            DevicePoll::Pending => return Ok(Err(DevicePollError::AuthorizationPending)),
+            DevicePoll::Denied => return Ok(Err(DevicePollError::AccessDenied)),
+            DevicePoll::Granted(row) => row,
+        };
+        let user = match row.user_id {
+            Some(id) => store.user(id).await.map_err(db)?,
+            None => None,
+        };
+        // The account may have been disabled since it approved.
+        let Some(user) = user.filter(|u| !u.disabled) else {
+            return Ok(Err(DevicePollError::AccessDenied));
+        };
+        let mut scopes = parse_scopes(&row.scopes);
+        if user.role != ServerRole::Admin {
+            scopes.retain(|s| *s != TokenScope::Admin);
+        }
+        if scopes.is_empty() {
+            return Ok(Err(DevicePollError::AccessDenied));
+        }
+        let expires_at = now + DEFAULT_TOKEN_LIFE;
+        let issued = self
+            .insert_token(&user, &row.label, scopes, expires_at)
+            .await?;
+        let event = Event::new("token.created", now)
+            .actor(user.id, Some(client_addr))
+            .detail(token_detail(&issued.token, &user.name));
+        self.record(event);
+        Ok(Ok(DeviceTokenResponse {
+            id: issued.token.id,
+            token: issued.value,
+            expires_at: Timestamp::from_millis(expires_at),
+            scopes: issued.scopes,
+            user: user.name,
+        }))
+    }
+}

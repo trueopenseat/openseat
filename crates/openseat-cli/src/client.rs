@@ -130,6 +130,7 @@ impl Client {
                 content_domain: None,
                 features: Vec::new(),
                 limits: None,
+                providers: Vec::new(),
             },
         };
         let reply = client.send(

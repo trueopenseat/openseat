@@ -1,5 +1,6 @@
 //! The configuration file, and what each crate takes from it.
 
+use openseat_auth::provider::ProviderSetup;
 use openseat_auth::{AuthConfig, SpaceOrigins};
 use openseat_content::{BuiltinOptions, Limits, Registry, ScriptLanguage};
 use openseat_deploy::{AddressRule, DeployConfig};
@@ -99,7 +100,55 @@ pub fn auth_config(config: &HubConfig) -> AuthConfig {
     auth.allow_insecure_cookies = config.server.allow_insecure_cookies;
     auth.cache_ttl = config.access.cache_ttl.as_std();
     auth.max_stale = config.access.max_stale.as_std();
+    auth.local = config.auth.local;
+    auth.session_max = config.auth.session_max.as_std();
+    auth.providers = config
+        .auth
+        .providers
+        .iter()
+        .map(|provider| ProviderSetup {
+            config: provider.clone(),
+            client_secret: read_client_secret(&provider.client_secret_file),
+        })
+        .collect();
     auth
+}
+
+/// The longest client secret read.
+const MAX_SECRET_BYTES: u64 = 4096;
+
+/// Reads a provider's client secret. The file must be one that only its
+/// owner can read: a secret that others on the host can read is no secret.
+/// A failure makes the one provider unusable; the Hub starts all the same,
+/// so that the local administrator can sign in.
+pub fn read_client_secret(path: &Path) -> Result<String, String> {
+    let shown = path.display();
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("its `client_secret_file` {shown} cannot be read ({e})"))?;
+    if !meta.is_file() || meta.len() > MAX_SECRET_BYTES {
+        return Err(format!(
+            "its `client_secret_file` {shown} is not a file that holds a client secret"
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(format!(
+                "its `client_secret_file` {shown} can be read by other users of the host; \
+                 run `chmod 600 {shown}` and make the Hub's user its owner"
+            ));
+        }
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("its `client_secret_file` {shown} cannot be read ({e})"))?;
+    let secret = text.trim();
+    if secret.is_empty() || secret.chars().any(char::is_control) {
+        return Err(format!(
+            "its `client_secret_file` {shown} must hold the client secret on one line"
+        ));
+    }
+    Ok(secret.to_owned())
 }
 
 /// The hosts of spaces as a source expression of a content security

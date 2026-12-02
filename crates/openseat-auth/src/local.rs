@@ -7,6 +7,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use openseat_store::model::{AttemptPolicy, LoginReservation, Millis, ServerRole, Token, User};
 use openseat_store::repo::Store;
 use openseat_types::api::auth::{CHANGE_TOKEN_PREFIX, MIN_PASSWORD_LEN, PasswordChangeRequired};
+use openseat_types::config::LocalSignIn;
 use openseat_types::event::Event;
 use openseat_types::id::{SessionId, TokenId, UserId};
 use openseat_types::{Error, ErrorCode, Result};
@@ -110,7 +111,7 @@ pub fn check_password_policy(password: &str) -> Result<()> {
 }
 
 /// The throttling of failed sign-ins, as the store applies it.
-const POLICY: AttemptPolicy = AttemptPolicy {
+pub(crate) const POLICY: AttemptPolicy = AttemptPolicy {
     free_failures: FREE_FAILURES,
     first_delay: FIRST_DELAY,
     max_delay: MAX_DELAY,
@@ -128,7 +129,7 @@ fn invalid_credentials() -> Error {
     )
 }
 
-fn throttled(wait: Millis) -> Error {
+pub(crate) fn throttled(wait: Millis) -> Error {
     let seconds = (wait.max(0) + SECOND - 1) / SECOND;
     Error::new(
         ErrorCode::AuthThrottled,
@@ -242,16 +243,25 @@ impl<S: Store + Clone + 'static> Auth<S> {
             }
         };
 
-        // An unknown account costs one hash too.
+        // An unknown account costs one hash too, and so does an account
+        // without a local password.
         let stored = user
             .as_ref()
-            .map_or(self.inner.dummy_hash.as_str(), |u| u.password_hash.as_str());
+            .and_then(|u| u.password_hash.as_deref())
+            .unwrap_or(self.inner.dummy_hash.as_str());
         let matches =
             password.len() <= MAX_PASSWORD_BYTES && self.verify_password(password, stored).await?;
+        // `auth.local = "admin_only"`: the password of any other account is
+        // refused whether it is right or not, so that the answer says
+        // nothing about it.
+        let local_allowed =
+            |u: &User| self.inner.config.local == LocalSignIn::All || u.role == ServerRole::Admin;
         let mut refusal = None;
         if let Some(u) = &user
             && matches
+            && u.password_hash.is_some()
             && !u.disabled
+            && local_allowed(u)
         {
             match u.otp_expires_at {
                 Some(expires) if u.must_change_password && expires <= now => {
@@ -407,16 +417,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     async fn store_new_password(&self, mut user: User, new_password: &str) -> Result<User> {
         check_password_policy(new_password)?;
-        if self
-            .verify_password(new_password, &user.password_hash)
-            .await?
+        if let Some(current) = &user.password_hash
+            && self.verify_password(new_password, current).await?
         {
             return Err(Error::new(
                 ErrorCode::RequestInvalid,
                 "The new password is the same as the current one. Choose a different password.",
             ));
         }
-        user.password_hash = self.hash_password(new_password).await?;
+        user.password_hash = Some(self.hash_password(new_password).await?);
         user.must_change_password = false;
         user.otp_expires_at = None;
         user.updated_at = self.now();
@@ -507,7 +516,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             name: name.to_owned(),
             email: email.map(str::to_owned),
             role,
-            password_hash,
+            password_hash: Some(password_hash),
             must_change_password: true,
             otp_expires_at: Some(now + ONE_TIME_PASSWORD_LIFE),
             disabled: false,

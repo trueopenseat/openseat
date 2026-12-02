@@ -12,7 +12,9 @@ pub mod bundles;
 pub mod changes;
 pub mod content_types;
 pub mod deployments;
+pub mod device;
 pub mod groups;
+pub mod identities;
 pub mod instances;
 pub mod logs;
 pub mod meta;
@@ -769,6 +771,12 @@ pub const ROUTES: &[Route] = &[
     tokens::CREATE,
     tokens::DELETE,
     admin::STATUS,
+    // Stage 2a.
+    device::START,
+    device::TOKEN,
+    identities::LIST,
+    identities::CREATE,
+    identities::DELETE,
 ];
 
 #[cfg(test)]
@@ -814,7 +822,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 43);
+        assert_eq!(ROUTES.len(), 48);
     }
 
     #[test]

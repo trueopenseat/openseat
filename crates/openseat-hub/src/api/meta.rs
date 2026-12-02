@@ -5,7 +5,7 @@ use crate::state::App;
 use axum::extract::State;
 use axum::response::Response;
 use openseat_types::api::API_VERSION;
-use openseat_types::api::meta::{ContentMode, Limits, Meta};
+use openseat_types::api::meta::{ContentMode, Limits, Meta, ProviderInfo};
 use openseat_types::project::SCHEMA_VERSION;
 use std::sync::Arc;
 
@@ -25,6 +25,18 @@ pub fn meta_of(app: &App) -> Meta {
             bundle_bytes: app.config.limits.bundle_size.as_bytes(),
             bundle_files: u64::from(app.config.limits.bundle_files),
         }),
+        // Those that can be used: a client that sees one signs in through
+        // the browser.
+        providers: app
+            .auth
+            .providers()
+            .into_iter()
+            .filter(|p| p.problem.is_none())
+            .map(|p| ProviderInfo {
+                id: p.id,
+                name: p.name,
+            })
+            .collect(),
     }
 }
 

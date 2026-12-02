@@ -135,7 +135,7 @@ fn conformance_user() -> openseat_store::model::User {
         name: "ada".to_owned(),
         email: None,
         role: ServerRole::Admin,
-        password_hash: "x".to_owned(),
+        password_hash: Some("x".to_owned()),
         must_change_password: false,
         otp_expires_at: None,
         disabled: false,
@@ -230,4 +230,177 @@ async fn events_are_read_forward_from_an_id_and_a_time() {
         .await
         .unwrap();
     assert_eq!(kinds(since), ["e3", "e4"]);
+}
+
+/// A database as stage 1 left it: migration 1 only, with rows in the
+/// tables migration 2 rebuilds and in tables that refer to them.
+async fn stage_1_database(path: &std::path::Path) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE schema_migrations (
+            number INTEGER PRIMARY KEY NOT NULL,
+            applied_at INTEGER NOT NULL
+        ) STRICT",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!("../migrations/sqlite/0001_initial.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO schema_migrations (number, applied_at) VALUES (1, 1700000000000);
+         INSERT INTO users (id, created_at, updated_at, revision, name, email, role,
+             password_hash, must_change_password, otp_expires_at, disabled)
+         VALUES ('018f0000-0000-7000-8000-000000000001', 10, 11, 3, 'ada', 'ada@example.com',
+             'admin', '$argon2id$stage-1', 0, NULL, 0),
+            ('018f0000-0000-7000-8000-000000000002', 12, 13, 1, 'bob', NULL,
+             'viewer', '$argon2id$other', 1, 99, 1);
+         INSERT INTO groups (id, created_at, updated_at, revision, name)
+         VALUES ('018f0000-0000-7000-8000-000000000010', 20, 21, 2, 'analysts');
+         INSERT INTO group_members (id, created_at, group_id, user_id)
+         VALUES ('018f0000-0000-7000-8000-000000000020', 30,
+             '018f0000-0000-7000-8000-000000000010', '018f0000-0000-7000-8000-000000000001');
+         INSERT INTO tokens (id, created_at, updated_at, revision, user_id, hash, scopes,
+             label, expires_at, last_used_at)
+         VALUES ('018f0000-0000-7000-8000-000000000030', 40, 40, 1,
+             '018f0000-0000-7000-8000-000000000001', 'hash-1', '[\"read\",\"deploy\"]',
+             'laptop', 9999999999999, NULL);
+         INSERT INTO sessions (id, created_at, updated_at, revision, user_id, value_hash,
+             expires_at, last_seen_at)
+         VALUES ('018f0000-0000-7000-8000-000000000040', 50, 50, 1,
+             '018f0000-0000-7000-8000-000000000001', 'value-1', 9999999999999, 50);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn a_stage_1_database_is_upgraded_in_place() {
+    use openseat_store::model::{LOCAL_SOURCE, ServerRole};
+    use openseat_store::repo::{GroupRepo, ProviderRepo, SessionRepo, TokenRepo};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    stage_1_database(&path).await;
+
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    assert_eq!(SqliteStore::schema_version(), 2);
+
+    // Every row is as it was.
+    let ada = store.user_by_name("ada").await.unwrap().unwrap();
+    assert_eq!(ada.id.to_string(), "018f0000-0000-7000-8000-000000000001");
+    assert_eq!((ada.created_at, ada.updated_at, ada.revision), (10, 11, 3));
+    assert_eq!(ada.email.as_deref(), Some("ada@example.com"));
+    assert_eq!(ada.role, ServerRole::Admin);
+    assert_eq!(ada.password_hash.as_deref(), Some("$argon2id$stage-1"));
+    let bob = store.user_by_name("bob").await.unwrap().unwrap();
+    assert!(bob.disabled && bob.must_change_password);
+    assert_eq!(bob.otp_expires_at, Some(99));
+
+    // Every group of stage 1 is local, with its members.
+    let groups = store.list_groups_of_user(ada.id).await.unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name, "analysts");
+    assert_eq!(groups[0].source, LOCAL_SOURCE);
+    assert_eq!((groups[0].created_at, groups[0].revision), (20, 2));
+
+    // Rows that refer to the rebuilt tables still do.
+    let tokens = store.list_tokens(Some(ada.id)).await.unwrap();
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens[0].scopes, ["read", "deploy"]);
+    assert!(store.session_by_hash("value-1").await.unwrap().is_some());
+
+    // The new tables are there, and references are enforced again.
+    assert_eq!(store.list_provider_records().await.unwrap(), []);
+    let mut without_password = conformance_user();
+    without_password.name = "carol".to_owned();
+    without_password.password_hash = None;
+    store.insert_user(&without_password).await.unwrap();
+    assert_eq!(
+        store.user(without_password.id).await.unwrap(),
+        Some(without_password)
+    );
+    assert_eq!(
+        store
+            .add_group_member(groups[0].id, openseat_types::id::UserId::new(), NOW)
+            .await,
+        Err(StoreError::InUse)
+    );
+    store.close().await;
+    drop(store);
+
+    // The upgrade is recorded: a second start applies nothing.
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT number FROM schema_migrations ORDER BY number")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(applied, [1, 2]);
+    let broken = sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(broken.is_empty());
+    pool.close().await;
+    let store = SqliteStore::open(&path, NOW + 1).await.unwrap();
+    assert!(store.user_by_name("ada").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_migration_that_would_break_a_reference_changes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    stage_1_database(&path).await;
+    // A row that refers to nothing, as only a damaged database has.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&path)
+                .foreign_keys(false),
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO group_members (id, created_at, group_id, user_id)
+         VALUES ('x', 1, '018f0000-0000-7000-8000-000000000010', 'nobody')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    match SqliteStore::open(&path, NOW).await {
+        Err(StoreError::Unavailable(why)) => assert!(why.contains("refer to nothing"), "{why}"),
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let applied: i64 = sqlx::query_scalar("SELECT MAX(number) FROM schema_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(applied, 1);
+    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('groups')")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(!columns.contains(&"source".to_owned()));
+    pool.close().await;
 }

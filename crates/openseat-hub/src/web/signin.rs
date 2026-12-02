@@ -14,6 +14,7 @@ use axum::response::Response;
 use openseat_auth::session::CookieKind;
 use openseat_types::ErrorCode;
 use openseat_types::api::auth::{MIN_PASSWORD_LEN, PasswordChangeRequired};
+use openseat_types::api::encode_segment;
 use openseat_types::ports::ReturnPath;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -45,7 +46,7 @@ pub struct ChangeForm {
 
 /// The path to go to after signing in. Only a path on this host: anything
 /// that could be read as another host goes to the front page.
-fn safe_return(path: &str) -> String {
+pub(super) fn safe_return(path: &str) -> String {
     ReturnPath::or_root(path).as_str().to_owned()
 }
 
@@ -84,10 +85,30 @@ fn change_form(username: &str, change_token: &str, return_to: &str) -> String {
     )
 }
 
-fn status_of(code: ErrorCode) -> StatusCode {
-    code.http_status()
-        .and_then(|s| StatusCode::from_u16(s).ok())
-        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+use super::status_of;
+
+/// The sign-in page's form, and under it the providers that can be used.
+fn signin_body(app: &App, username: &str, return_to: &str) -> String {
+    let mut body = signin_form(username, return_to);
+    let providers: Vec<_> = app
+        .auth
+        .providers()
+        .into_iter()
+        .filter(|p| p.problem.is_none())
+        .collect();
+    if providers.is_empty() {
+        return body;
+    }
+    body.push_str("<p class=\"or\">Or sign in with your organisation's account:</p>");
+    for provider in providers {
+        body.push_str(&format!(
+            "<a class=\"choice\" href=\"{SIGNIN_PATH}/{}?return={}\">Sign in with {}</a>",
+            encode_segment(&provider.id),
+            encode_segment(return_to),
+            escape(&provider.name)
+        ));
+    }
+    body
 }
 
 /// The front page: who is signed in, or the way to the sign-in page.
@@ -132,7 +153,7 @@ pub async fn show(
         StatusCode::OK,
         "Sign in",
         Note::None,
-        &signin_form("", &return_to),
+        &signin_body(&app, "", &return_to),
     )
 }
 
@@ -166,7 +187,7 @@ pub async fn submit(
                         "This Hub was reached over plain HTTP, where it sets no cookies. Use \
                          its https address.",
                     ),
-                    &signin_form(&form.username, &return_to),
+                    &signin_body(&app, &form.username, &return_to),
                 );
             };
             let mut response = redirect(StatusCode::SEE_OTHER, &return_to);
@@ -197,7 +218,7 @@ pub async fn submit(
         status_of(error.code),
         "Sign in",
         Note::Error(&error.message),
-        &signin_form(&form.username, &return_to),
+        &signin_body(&app, &form.username, &return_to),
     )
 }
 
@@ -237,7 +258,7 @@ pub async fn change(
                 "The password is changed. Sign in with it. Tokens made before the change are \
                  revoked: run `openseat login` again where one was used.",
             ),
-            &signin_form(&form.username, &return_to),
+            &signin_body(&app, &form.username, &return_to),
         ),
         // The policy refused the password: the token is still good.
         Err(error) if error.code == ErrorCode::RequestInvalid => {
@@ -249,7 +270,7 @@ pub async fn change(
             status_of(error.code),
             "Sign in",
             Note::Error(&error.message),
-            &signin_form(&form.username, &return_to),
+            &signin_body(&app, &form.username, &return_to),
         ),
     }
 }

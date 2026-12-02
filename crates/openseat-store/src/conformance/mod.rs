@@ -9,8 +9,9 @@ pub mod crud;
 
 use crate::model::{
     AuthCode, AuthCodeId, Bundle, Change, ChangeKind, ChangeState, ContentSession,
-    ContentSessionId, Deployment, DeploymentState, Environment, EnvironmentKind, EnvironmentState,
-    Group, ServerRole, Session, Space, SpaceKind, Token, User, Version,
+    ContentSessionId, Deployment, DeploymentState, DeviceCode, DeviceCodeId, DeviceCodeState,
+    Environment, EnvironmentKind, EnvironmentState, Group, LOCAL_SOURCE, ServerRole, Session,
+    Space, SpaceKind, Token, User, Version,
 };
 use crate::repo::Store;
 use openseat_types::id::{
@@ -34,6 +35,9 @@ where
     crud::leases(&open().await).await;
     crud::events(&open().await).await;
     crud::groups_and_identities(&open().await).await;
+    crud::groups_of_a_source(&open().await).await;
+    crud::provider_records(&open().await).await;
+    crud::device_codes(&open().await).await;
     crud::tokens(&open().await).await;
     crud::login_attempts(&open().await).await;
     crud::reserved_login_attempts(&open().await).await;
@@ -52,6 +56,7 @@ where
     concurrency::a_write_repeated_after_an_unknown_outcome(&open().await).await;
     concurrency::two_deployments_to_one_space(&open().await).await;
     concurrency::one_code_used_twice(&open().await).await;
+    concurrency::one_device_code_decided_and_polled_by_many(&open().await).await;
     concurrency::version_numbers_are_distinct_and_consecutive(&open().await).await;
     concurrency::no_failed_sign_in_is_lost(&open().await).await;
     concurrency::attempts_at_one_moment_pass_only_while_free(&open().await).await;
@@ -69,7 +74,7 @@ pub(crate) fn user(name: &str) -> User {
         name: name.to_owned(),
         email: None,
         role: ServerRole::Publisher,
-        password_hash: "$argon2id$not-a-real-hash".to_owned(),
+        password_hash: Some("$argon2id$not-a-real-hash".to_owned()),
         must_change_password: false,
         otp_expires_at: None,
         disabled: false,
@@ -102,6 +107,25 @@ pub(crate) fn group(name: &str) -> Group {
         updated_at: T0,
         revision: 1,
         name: name.to_owned(),
+        source: LOCAL_SOURCE.to_owned(),
+    }
+}
+
+pub(crate) fn device_code(device_hash: &str, user_hash: &str) -> DeviceCode {
+    DeviceCode {
+        id: DeviceCodeId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        device_code_hash: device_hash.to_owned(),
+        user_code_hash: user_hash.to_owned(),
+        label: "ada's laptop".to_owned(),
+        client_addr: "192.0.2.7".parse().expect("an address"),
+        scopes: vec!["read".to_owned(), "deploy".to_owned(), "run".to_owned()],
+        user_id: None,
+        state: DeviceCodeState::Pending,
+        last_polled_at: None,
+        expires_at: T0 + 600_000,
     }
 }
 

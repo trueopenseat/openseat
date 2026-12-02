@@ -1,13 +1,13 @@
 //! Reading and writing each kind of row.
 
 use super::{
-    T0, auth_code, bundle, change, content_session, deployment, environment, group, session, space,
-    token, user, version,
+    T0, auth_code, bundle, change, content_session, deployment, device_code, environment, group,
+    session, space, token, user, version,
 };
 use crate::model::{
-    AccessRule, AttemptPolicy, ChangeKind, ChangeState, DeploymentState, EnvironmentKind,
-    EnvironmentState, Identity, IdentityId, LoginAttempt, LoginReservation, Principal,
-    SecretChange, ServerRole, SpaceRole,
+    AccessRule, AttemptPolicy, ChangeKind, ChangeState, DeploymentState, DeviceCodeState,
+    DevicePoll, EnvironmentKind, EnvironmentState, Group, Identity, IdentityId, LoginAttempt,
+    LoginReservation, Principal, SecretChange, ServerRole, SpaceRole,
 };
 use crate::repo::{Store, StoreError};
 use openseat_types::event::Event;
@@ -443,6 +443,306 @@ pub async fn groups_and_identities<S: Store>(store: &S) {
     store.delete_identity(first.id).await.unwrap();
     store.delete_identity(first.id).await.unwrap();
     assert_eq!(store.list_identities(ada.id).await.unwrap(), [second]);
+}
+
+/// A user's memberships among the groups of one source are replaced in one
+/// step; those of other sources stay.
+pub async fn groups_of_a_source<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let local = group("local-team");
+    let from = |name: &str, source: &str| Group {
+        source: source.to_owned(),
+        ..group(name)
+    };
+    let analysts = from("analysts", "corp");
+    let traders = from("traders", "corp");
+    let other = from("partners", "other");
+    for g in [&local, &analysts, &traders, &other] {
+        store.insert_group(g).await.unwrap();
+    }
+    assert_eq!(
+        store.group(analysts.id).await.unwrap(),
+        Some(analysts.clone())
+    );
+    assert!(local.is_local() && !analysts.is_local());
+    store.add_group_member(local.id, ada.id, T0).await.unwrap();
+    store.add_group_member(other.id, ada.id, T0).await.unwrap();
+
+    let names = |groups: Vec<Group>| groups.into_iter().map(|g| g.name).collect::<Vec<_>>();
+    store
+        .set_groups_of_user_from(
+            ada.id,
+            "corp",
+            &[analysts.id, traders.id, analysts.id],
+            T0 + 1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        names(store.list_groups_of_user(ada.id).await.unwrap()),
+        ["analysts", "local-team", "partners", "traders"]
+    );
+    store
+        .set_groups_of_user_from(ada.id, "corp", &[traders.id], T0 + 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        names(store.list_groups_of_user(ada.id).await.unwrap()),
+        ["local-team", "partners", "traders"]
+    );
+
+    // A group of another source, and a group that does not exist, are
+    // refused, and nothing changes.
+    for wrong in [local.id, other.id, GroupId::new()] {
+        assert_eq!(
+            store
+                .set_groups_of_user_from(ada.id, "corp", &[analysts.id, wrong], T0 + 3)
+                .await,
+            Err(StoreError::Conflict)
+        );
+    }
+    assert_eq!(
+        names(store.list_groups_of_user(ada.id).await.unwrap()),
+        ["local-team", "partners", "traders"]
+    );
+
+    // The empty list removes every membership of the source, and no other.
+    store
+        .set_groups_of_user_from(ada.id, "corp", &[], T0 + 4)
+        .await
+        .unwrap();
+    assert_eq!(
+        names(store.list_groups_of_user(ada.id).await.unwrap()),
+        ["local-team", "partners"]
+    );
+
+    // The source is stored with an update.
+    let moved = store
+        .update_group(&Group {
+            source: "corp".to_owned(),
+            ..local.clone()
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.group(local.id).await.unwrap(), Some(moved));
+}
+
+/// What is recorded about a provider is recorded once.
+pub async fn provider_records<S: Store>(store: &S) {
+    assert_eq!(store.provider_record("corp").await.unwrap(), None);
+    let first = store
+        .record_provider("corp", "https://id.example.com", T0)
+        .await
+        .unwrap();
+    assert_eq!(first.issuer, "https://id.example.com");
+    assert_eq!(first.created_at, T0);
+    // A second recording changes nothing and answers with the first.
+    let again = store
+        .record_provider("corp", "https://elsewhere.example.com", T0 + 1)
+        .await
+        .unwrap();
+    assert_eq!(again, first);
+    assert_eq!(
+        store.provider_record("corp").await.unwrap(),
+        Some(first.clone())
+    );
+    let other = store
+        .record_provider("azure", "https://login.example.net", T0 + 2)
+        .await
+        .unwrap();
+    assert_eq!(store.list_provider_records().await.unwrap(), [other, first]);
+}
+
+/// Device codes: stored, decided once, handed out once.
+pub async fn device_codes<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let addr: IpAddr = "192.0.2.7".parse().unwrap();
+    const INTERVAL: i64 = 5_000;
+
+    let code = device_code("device-1", "user-1");
+    store.insert_device_code(&code).await.unwrap();
+    store.insert_device_code(&code).await.unwrap();
+    assert_eq!(
+        store.device_code(code.id).await.unwrap(),
+        Some(code.clone())
+    );
+    assert_eq!(
+        store.device_code_by_user_code("user-1").await.unwrap(),
+        Some(code.clone())
+    );
+    assert_eq!(
+        store.device_code_by_user_code("user-9").await.unwrap(),
+        None
+    );
+    // Each hash is unique.
+    assert_eq!(
+        store
+            .insert_device_code(&device_code("device-1", "user-2"))
+            .await,
+        Err(StoreError::NameTaken)
+    );
+    assert_eq!(
+        store
+            .insert_device_code(&device_code("device-2", "user-1"))
+            .await,
+        Err(StoreError::NameTaken)
+    );
+    assert_eq!(store.count_device_codes_from(addr, T0).await.unwrap(), 1);
+    assert_eq!(
+        store.count_device_codes_from(addr, T0 + 1).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .count_device_codes_from("192.0.2.8".parse().unwrap(), T0)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Polling: unknown, pending, too soon.
+    assert_eq!(
+        store
+            .poll_device_code("nothing", T0, INTERVAL)
+            .await
+            .unwrap(),
+        DevicePoll::Unknown
+    );
+    assert_eq!(
+        store
+            .poll_device_code("device-1", T0 + 1_000, INTERVAL)
+            .await
+            .unwrap(),
+        DevicePoll::Pending
+    );
+    assert_eq!(
+        store
+            .poll_device_code("device-1", T0 + 2_000, INTERVAL)
+            .await
+            .unwrap(),
+        DevicePoll::TooSoon
+    );
+    // The poll that came too soon counts: the next is measured from it.
+    assert_eq!(
+        store
+            .poll_device_code("device-1", T0 + 6_500, INTERVAL)
+            .await
+            .unwrap(),
+        DevicePoll::TooSoon
+    );
+    assert_eq!(
+        store
+            .poll_device_code("device-1", T0 + 11_500, INTERVAL)
+            .await
+            .unwrap(),
+        DevicePoll::Pending
+    );
+
+    // Approval narrows the scopes; a second decision finds nothing.
+    let granted = vec!["read".to_owned()];
+    let approved = store
+        .decide_device_code(code.id, ada.id, Some(&granted), T0 + 12_000)
+        .await
+        .unwrap()
+        .expect("a pending code is decided");
+    assert_eq!(approved.state, DeviceCodeState::Approved);
+    assert_eq!(approved.user_id, Some(ada.id));
+    assert_eq!(approved.scopes, granted);
+    assert_eq!(
+        store
+            .decide_device_code(code.id, ada.id, None, T0 + 12_001)
+            .await
+            .unwrap(),
+        None
+    );
+    // An approved code polled too soon is not handed out, and not lost.
+    assert_eq!(
+        store
+            .poll_device_code("device-1", T0 + 13_000, INTERVAL)
+            .await
+            .unwrap(),
+        DevicePoll::TooSoon
+    );
+    match store
+        .poll_device_code("device-1", T0 + 18_000, INTERVAL)
+        .await
+        .unwrap()
+    {
+        DevicePoll::Granted(row) => {
+            assert_eq!(row.id, code.id);
+            assert_eq!(row.user_id, Some(ada.id));
+            assert_eq!(row.scopes, granted);
+            assert_eq!(row.state, DeviceCodeState::Used);
+            assert_eq!(store.device_code(code.id).await.unwrap(), Some(row));
+        }
+        other => panic!("expected the grant, got {other:?}"),
+    }
+    // Once only.
+    assert_eq!(
+        store
+            .poll_device_code("device-1", T0 + 30_000, INTERVAL)
+            .await
+            .unwrap(),
+        DevicePoll::Unknown
+    );
+
+    // Denial.
+    let denied = device_code("device-3", "user-3");
+    store.insert_device_code(&denied).await.unwrap();
+    let row = store
+        .decide_device_code(denied.id, ada.id, None, T0 + 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, DeviceCodeState::Denied);
+    assert_eq!(row.scopes, denied.scopes);
+    assert_eq!(
+        store
+            .poll_device_code("device-3", T0 + 2, INTERVAL)
+            .await
+            .unwrap(),
+        DevicePoll::Denied
+    );
+
+    // Expiry: no decision, no token; and the row goes with the sweep.
+    let late = device_code("device-4", "user-4");
+    store.insert_device_code(&late).await.unwrap();
+    assert_eq!(
+        store
+            .decide_device_code(late.id, ada.id, Some(&granted), late.expires_at)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .poll_device_code("device-4", late.expires_at, INTERVAL)
+            .await
+            .unwrap(),
+        DevicePoll::Expired
+    );
+    assert_eq!(store.delete_expired_device_codes(T0).await.unwrap(), 0);
+    assert_eq!(
+        store
+            .delete_expired_device_codes(late.expires_at)
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(store.device_code(late.id).await.unwrap(), None);
+
+    // Deleting the user who decided deletes the code.
+    let last = device_code("device-5", "user-5");
+    store.insert_device_code(&last).await.unwrap();
+    store
+        .decide_device_code(last.id, ada.id, Some(&granted), T0 + 1)
+        .await
+        .unwrap()
+        .unwrap();
+    store.delete_user(ada.id, ada.revision).await.unwrap();
+    assert_eq!(store.device_code(last.id).await.unwrap(), None);
 }
 
 pub async fn tokens<S: Store>(store: &S) {

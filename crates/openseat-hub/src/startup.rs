@@ -277,6 +277,16 @@ pub fn backend(config: &HubConfig, layout: &Layout) -> BackendHandle {
 /// be called inside a tokio runtime. Nothing listens yet, and nothing
 /// that a stopped Hub left is touched: see [`recover`].
 pub async fn build(config: HubConfig, metrics: Option<Metrics>) -> Result<Arc<App>, String> {
+    build_with_clock(config, metrics, Arc::new(openseat_auth::SystemClock)).await
+}
+
+/// As [`build`], with the clock that sign-in goes by. Tests move it to
+/// let a code or a session expire.
+pub async fn build_with_clock(
+    config: HubConfig,
+    metrics: Option<Metrics>,
+    auth_clock: Arc<dyn openseat_auth::Clock>,
+) -> Result<Arc<App>, String> {
     let layout = config::layout(&config);
     ensure_layout(&layout)?;
     let store = SqliteStore::open(&layout.database(), now_ms())
@@ -311,11 +321,27 @@ pub async fn build(config: HubConfig, metrics: Option<Metrics>) -> Result<Arc<Ap
     let auth = Auth::new(
         store.clone(),
         Arc::clone(&signer),
+        keys.sealer(),
         Arc::clone(&sink),
-        Arc::new(openseat_auth::SystemClock),
+        auth_clock,
         config::auth_config(&config),
     )
     .map_err(|e| format!("sign-in cannot be set up: {}", e.message))?;
+    // A provider that does not fit what the database holds is left out,
+    // and the Hub starts: the local administrator must be able to sign in.
+    let providers = auth
+        .prepare_providers()
+        .await
+        .map_err(|e| format!("the sign-in providers cannot be checked: {}", e.message))?;
+    for provider in &providers {
+        if let Some(problem) = &provider.problem {
+            tracing::warn!(
+                provider = %provider.id,
+                "the sign-in provider `{}` is not used: {problem}",
+                provider.name
+            );
+        }
+    }
     let deploy_config = config::deploy_config(&config);
     let deployer = Deployer::new(Parts {
         store: Arc::new(store.clone()),

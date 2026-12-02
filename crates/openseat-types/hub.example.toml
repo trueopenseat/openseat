@@ -119,6 +119,48 @@ env_unused = "30d"
 logs = "14d"
 events = "90d"
 
+[auth]
+# Who may sign in with a local password: "all", or "admin_only" once
+# accounts sign in through a provider. An administrator always may.
+local = "all"
+# The longest a sign-in session lasts. 5 minutes to 30 days.
+session_max = "7d"
+
+# A sign-in provider; any number, each with an id of its own. To enable
+# one, remove the leading "#   " of its lines. Register this address at
+# the provider: https://<hub_host>/auth/callback/<id>. See docs/sign-in.md.
+#   [[auth.providers]]
+#   id = "corp"                      # fixed; never reuse it for another provider
+#   name = "Example Corp"            # shown on the sign-in page
+#   type = "oidc"                    # or "oauth2"
+#   issuer = "https://login.example.com"
+#   client_id = "openseat"
+#   client_secret_file = "/etc/openseat/provider-corp.secret"
+#   scopes = ["openid", "profile", "email"]
+#   subject_claim = "sub"
+#   username_claim = "preferred_username"
+#   email_claim = "email"
+#   groups_claim = "groups"
+#   create_accounts = "never"        # or "always", or ["data-team"]
+#   default_role = "viewer"          # or "publisher"
+#   [auth.providers.group_map]
+#   "data-team" = "data"             # provider group = Hub group
+#
+# A service without OIDC: the three addresses are given, and
+# subject_claim must name a value that never changes for a user.
+#   [[auth.providers]]
+#   id = "code"
+#   name = "Code hosting"
+#   type = "oauth2"
+#   authorize_url = "https://code.example.com/login/oauth/authorize"
+#   token_url = "https://code.example.com/login/oauth/access_token"
+#   userinfo_url = "https://code.example.com/api/user"
+#   client_id = "openseat"
+#   client_secret_file = "/etc/openseat/provider-code.secret"
+#   scopes = ["read:user"]
+#   subject_claim = "id"
+#   username_claim = "login"
+
 [telemetry]
 # No export when unset.
 # otlp_endpoint = "http://localhost:4317"

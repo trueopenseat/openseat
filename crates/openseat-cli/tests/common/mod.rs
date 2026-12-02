@@ -105,6 +105,7 @@ pub fn meta() -> Meta {
         content_domain: Some("apps.example.com".into()),
         features: vec![],
         limits: None,
+        providers: vec![],
     }
 }
 

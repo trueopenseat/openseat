@@ -14,9 +14,9 @@
 
 use crate::model::{
     AccessRule, AttemptPolicy, AuthCode, Bundle, Change, ChangeState, ContentSession, Deployment,
-    DeploymentState, Environment, EnvironmentState, Group, Identity, IdentityId, Lease,
-    LoginAttempt, LoginReservation, Millis, Principal, Secret, SecretChange, Session, Space, Token,
-    User, Version,
+    DeploymentState, DeviceCode, DeviceCodeId, DevicePoll, Environment, EnvironmentState, Group,
+    Identity, IdentityId, Lease, LoginAttempt, LoginReservation, Millis, Principal, ProviderRecord,
+    Secret, SecretChange, Session, Space, Token, User, Version,
 };
 use openseat_types::event::Event;
 use openseat_types::id::{
@@ -95,8 +95,8 @@ pub trait UserRepo: Send + Sync {
     /// stored, with the next revision.
     fn update_user(&self, user: &User) -> impl Future<Output = StoreResult<User>> + Send;
     /// Deletes the account if `revision` is the stored one, with its
-    /// tokens, sessions, content sessions, group memberships, identities
-    /// and the access rules that name it. Fails with
+    /// tokens, sessions, content sessions, group memberships, identities,
+    /// the device codes it decided and the access rules that name it. Fails with
     /// [`StoreError::InUse`] while a space, deployment or change refers to
     /// the account. Deleting an account that does not exist succeeds.
     fn delete_user(
@@ -153,6 +153,17 @@ pub trait GroupRepo: Send + Sync {
         &self,
         user: UserId,
     ) -> impl Future<Output = StoreResult<Vec<Group>>> + Send;
+    /// Makes the user a member of exactly `groups` among the groups whose
+    /// source is `source`. Memberships of groups with another source are
+    /// not touched. [`StoreError::Conflict`] if one of `groups` does not
+    /// exist or has another source; then nothing changes.
+    fn set_groups_of_user_from(
+        &self,
+        user: UserId,
+        source: &str,
+        groups: &[GroupId],
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
 
     fn insert_identity(&self, identity: &Identity) -> impl Future<Output = StoreResult<()>> + Send;
     fn identity_by_subject(
@@ -167,6 +178,76 @@ pub trait GroupRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<Identity>>> + Send;
     /// Does nothing if the identity does not exist.
     fn delete_identity(&self, id: IdentityId) -> impl Future<Output = StoreResult<()>> + Send;
+}
+
+/// What is recorded about sign-in providers, and the device codes of the
+/// CLI's sign-in through the browser.
+pub trait ProviderRepo: Send + Sync {
+    fn provider_record(
+        &self,
+        provider_id: &str,
+    ) -> impl Future<Output = StoreResult<Option<ProviderRecord>>> + Send;
+    /// Records the issuer of a provider if none is recorded for its id,
+    /// and returns what is recorded: of several callers at once, all get
+    /// the same row. The issuer in the answer is the first one recorded,
+    /// which need not be the one given.
+    fn record_provider(
+        &self,
+        provider_id: &str,
+        issuer: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<ProviderRecord>> + Send;
+    /// All records, ordered by provider id.
+    fn list_provider_records(
+        &self,
+    ) -> impl Future<Output = StoreResult<Vec<ProviderRecord>>> + Send;
+
+    /// Stores a device code. [`StoreError::NameTaken`] if one of its two
+    /// hashes is stored already under another id.
+    fn insert_device_code(&self, code: &DeviceCode)
+    -> impl Future<Output = StoreResult<()>> + Send;
+    fn device_code(
+        &self,
+        id: DeviceCodeId,
+    ) -> impl Future<Output = StoreResult<Option<DeviceCode>>> + Send;
+    fn device_code_by_user_code(
+        &self,
+        user_code_hash: &str,
+    ) -> impl Future<Output = StoreResult<Option<DeviceCode>>> + Send;
+    /// How many device codes were created from the address at or after
+    /// `since`, whatever became of them.
+    fn count_device_codes_from(
+        &self,
+        client_addr: IpAddr,
+        since: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// Decides a pending code that has not expired: approves it with the
+    /// scopes granted, or denies it, for `user`. Returns the row as
+    /// stored. Of several callers exactly one decides; the others, and a
+    /// caller with an unknown, decided or expired code, get `None`.
+    fn decide_device_code(
+        &self,
+        id: DeviceCodeId,
+        user: UserId,
+        approved_scopes: Option<&[String]>,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<DeviceCode>>> + Send;
+    /// One poll with a device code, in one step. A poll sooner than
+    /// `min_interval` after the one before is [`DevicePoll::TooSoon`],
+    /// whatever the state. An approved code is marked used and returned,
+    /// to exactly one caller.
+    fn poll_device_code(
+        &self,
+        device_code_hash: &str,
+        now: Millis,
+        min_interval: Millis,
+    ) -> impl Future<Output = StoreResult<DevicePoll>> + Send;
+    /// Deletes device codes that expired at or before `now`. Returns how
+    /// many.
+    fn delete_expired_device_codes(
+        &self,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
 }
 
 /// API tokens and the throttling of sign-ins.
@@ -585,6 +666,7 @@ pub trait EventRepo: Send + Sync {
 pub trait Store:
     UserRepo
     + GroupRepo
+    + ProviderRepo
     + TokenRepo
     + SessionRepo
     + SpaceRepo
@@ -599,6 +681,7 @@ pub trait Store:
 impl<T> Store for T where
     T: UserRepo
         + GroupRepo
+        + ProviderRepo
         + TokenRepo
         + SessionRepo
         + SpaceRepo

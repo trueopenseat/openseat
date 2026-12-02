@@ -72,6 +72,13 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 tokio-stream = "0.1"
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# Without the default features: no OpenSSL, no aws-lc, no HTTP/2, no copy of
+# root certificates. TLS is rustls with the provider the Hub installs, and
+# the platform's verifier.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+# Version 9 verifies with `ring`, which the tree has already. Version 10
+# needs `aws-lc-rs` or the `rsa` crate.
+jsonwebtoken = { version = "9", default-features = false }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 
 [workspace.lints.rust]

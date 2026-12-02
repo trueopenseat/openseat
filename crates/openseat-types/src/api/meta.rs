@@ -45,6 +45,20 @@ pub struct Meta {
     /// before uploading it. A server older than this field sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<Limits>,
+    /// The sign-in providers the server offers besides local passwords.
+    /// When there is one, `openseat login` signs in through the browser.
+    /// A server older than this field sends none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<ProviderInfo>,
+}
+
+/// A sign-in provider as the sign-in page lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderInfo {
+    /// The fixed identifier of the configuration.
+    pub id: String,
+    /// The name shown to people.
+    pub name: String,
 }
 
 /// The limits a client can check for itself.
@@ -76,12 +90,17 @@ mod tests {
                     bundle_bytes: 1 << 30,
                     bundle_files: 50_000,
                 }),
+                providers: vec![ProviderInfo {
+                    id: "corp".into(),
+                    name: "Example Corp".into(),
+                }],
             },
             json!({
                 "server_version": "0.1.0", "api_versions": ["v1"],
                 "project_schema_versions": [1], "content_mode": "subdomain",
                 "content_domain": "example-apps.com", "features": [],
-                "limits": { "bundle_bytes": 1_073_741_824u64, "bundle_files": 50_000 }
+                "limits": { "bundle_bytes": 1_073_741_824u64, "bundle_files": 50_000 },
+                "providers": [ { "id": "corp", "name": "Example Corp" } ]
             }),
         );
         round_trip(&ContentMode::SameOrigin, json!("same-origin"));
@@ -99,5 +118,8 @@ mod tests {
         assert_eq!(meta.api_versions, ["v1", "v2"]);
         // An older server names no limits; the client then checks none.
         assert_eq!(meta.limits, None);
+        // An older server lists no providers; the client then signs in
+        // with a password.
+        assert!(meta.providers.is_empty());
     }
 }

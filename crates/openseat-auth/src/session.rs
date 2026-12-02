@@ -18,7 +18,8 @@ use std::net::IpAddr;
 
 /// A sign-in session ends after this long without a request.
 pub const SESSION_IDLE: Millis = 12 * HOUR;
-/// A sign-in session ends this long after sign-in at the latest.
+/// A sign-in session ends this long after sign-in at the latest, unless
+/// `auth.session_max` says otherwise.
 pub const SESSION_MAX: Millis = 7 * DAY;
 /// How long the code of the content-session flow can be exchanged.
 pub const CODE_LIFE: Millis = 60 * SECOND;
@@ -39,8 +40,9 @@ pub const AUTHORIZE_PATH: &str = "/auth/authorize";
 const STATE_TAG: &str = "openseat.state.v1";
 
 /// When a session that was used at `now` ends if it is not used again.
-pub(crate) fn session_expiry(created_at: Millis, now: Millis) -> Millis {
-    (now + SESSION_IDLE).min(created_at + SESSION_MAX)
+/// `max` is `auth.session_max`.
+pub(crate) fn session_expiry(created_at: Millis, now: Millis, max: Millis) -> Millis {
+    (now + SESSION_IDLE).min(created_at + max)
 }
 
 /// The cookies of §8.
@@ -54,6 +56,8 @@ pub enum CookieKind {
     Route,
     /// The `state` of a flow in progress, on a space's host.
     State,
+    /// A sign-in through a provider in progress, on the Hub host.
+    Flow,
 }
 
 impl CookieKind {
@@ -63,6 +67,7 @@ impl CookieKind {
             CookieKind::Content => "openseat_content",
             CookieKind::Route => "openseat_route",
             CookieKind::State => "openseat_state",
+            CookieKind::Flow => "openseat_flow",
         }
     }
 }
@@ -121,7 +126,7 @@ impl Cookies {
         }
         let attributes = Self::attributes(https);
         Some(match kind {
-            CookieKind::State => format!(
+            CookieKind::State | CookieKind::Flow => format!(
                 "{name}={value}; {attributes}; Max-Age={}",
                 STATE_LIFE / SECOND
             ),
@@ -205,6 +210,11 @@ fn flow_refused() -> Error {
 }
 
 impl<S: Store + Clone + 'static> Auth<S> {
+    /// `auth.session_max` in milliseconds.
+    pub(crate) fn session_max(&self) -> Millis {
+        i64::try_from(self.inner.config.session_max.as_millis()).unwrap_or(SESSION_MAX)
+    }
+
     /// The cookie builder for this server.
     pub fn cookies(&self) -> Cookies {
         Cookies::new(self.inner.config.allow_insecure_cookies)
@@ -240,7 +250,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             revision: 1,
             user_id: user.id,
             value_hash: openseat_secrets::token_hash(&value),
-            expires_at: session_expiry(now, now),
+            expires_at: session_expiry(now, now, self.session_max()),
             last_seen_at: now,
         };
         self.inner
@@ -276,7 +286,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Ok(None);
         };
         if now - session.last_seen_at >= TOUCH_INTERVAL {
-            let expires_at = session_expiry(session.created_at, now);
+            let expires_at = session_expiry(session.created_at, now, self.session_max());
             store
                 .touch_session(session.id, now, expires_at)
                 .await
@@ -473,7 +483,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             space_id,
             value_hash: openseat_secrets::token_hash(&value),
             // It cannot outlive its sign-in session, and ends with it.
-            expires_at: session.created_at + SESSION_MAX,
+            expires_at: session.created_at + self.session_max(),
         };
         store
             .insert_content_session(&content_session)

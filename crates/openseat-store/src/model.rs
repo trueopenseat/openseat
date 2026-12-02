@@ -56,7 +56,9 @@ pub struct User {
     pub name: String,
     pub email: Option<String>,
     pub role: ServerRole,
-    pub password_hash: String,
+    /// The Argon2id hash of the local password. `None` for an account
+    /// that signs in only through a provider.
+    pub password_hash: Option<String>,
     pub must_change_password: bool,
     pub otp_expires_at: Option<Millis>,
     pub disabled: bool,
@@ -144,6 +146,7 @@ row_id! {
     IdentityId;
     ContentSessionId;
     AuthCodeId;
+    DeviceCodeId;
 }
 
 text_enum! {
@@ -225,6 +228,80 @@ pub struct Group {
     pub updated_at: Millis,
     pub revision: i64,
     pub name: String,
+    /// Where the group's members come from: [`LOCAL_SOURCE`], or the id of
+    /// the one provider whose sign-ins set them.
+    pub source: String,
+}
+
+/// The `source` of a group whose members an administrator sets.
+pub const LOCAL_SOURCE: &str = "local";
+
+impl Group {
+    /// Whether an administrator sets the members.
+    pub fn is_local(&self) -> bool {
+        self.source == LOCAL_SOURCE
+    }
+}
+
+/// What identifies a configured provider besides its id, as recorded the
+/// first time the provider was used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderRecord {
+    pub created_at: Millis,
+    /// The fixed id of the configuration.
+    pub provider_id: String,
+    /// The issuer; for an `oauth2` provider, its token address.
+    pub issuer: String,
+}
+
+text_enum! {
+    /// The state of a device code.
+    DeviceCodeState {
+        Pending => "pending",
+        Approved => "approved",
+        Denied => "denied",
+        Used => "used",
+    }
+}
+
+/// One CLI sign-in through the browser. Only hashes of the two codes are
+/// stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceCode {
+    pub id: DeviceCodeId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub device_code_hash: String,
+    pub user_code_hash: String,
+    /// What the requester said it is.
+    pub label: String,
+    /// The address the request came from.
+    pub client_addr: IpAddr,
+    /// The scopes asked for; once approved, the scopes granted.
+    pub scopes: Vec<String>,
+    /// Who decided. Unset while pending.
+    pub user_id: Option<UserId>,
+    pub state: DeviceCodeState,
+    pub last_polled_at: Option<Millis>,
+    pub expires_at: Millis,
+}
+
+/// What a poll with a device code finds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DevicePoll {
+    /// No such code, or its token was handed out already.
+    Unknown,
+    /// The code's time is up.
+    Expired,
+    /// The poll came sooner after the one before than allowed. It still
+    /// counts as a poll.
+    TooSoon,
+    /// Nobody has decided yet.
+    Pending,
+    Denied,
+    /// Approved, and from this moment used: no later poll gets it again.
+    Granted(DeviceCode),
 }
 
 /// A sign-in identity of an account at an external provider.

@@ -138,6 +138,7 @@ impl UserRepo for SqliteStore {
             "DELETE FROM tokens WHERE user_id = ?",
             "DELETE FROM group_members WHERE user_id = ?",
             "DELETE FROM identities WHERE user_id = ?",
+            "DELETE FROM device_codes WHERE user_id = ?",
             "DELETE FROM access_rules WHERE principal_kind = 'user' AND principal_id = ?",
             // Fails, and undoes the above, while a space, deployment or
             // change refers to the account.
@@ -156,6 +157,7 @@ fn group_from(row: &SqliteRow) -> StoreResult<Group> {
         updated_at: get(row, "updated_at")?,
         revision: get(row, "revision")?,
         name: get(row, "name")?,
+        source: get(row, "source")?,
     })
 }
 
@@ -177,15 +179,16 @@ impl GroupRepo for SqliteStore {
     async fn insert_group(&self, group: &Group) -> StoreResult<()> {
         let changed = execute(
             sqlx::query(
-                "INSERT INTO groups (id, created_at, updated_at, revision, name)
-                 VALUES (?, ?, ?, ?, ?)
+                "INSERT INTO groups (id, created_at, updated_at, revision, name, source)
+                 VALUES (?, ?, ?, ?, ?, ?)
                  ON CONFLICT (id) DO NOTHING",
             )
             .bind(group.id.to_string())
             .bind(group.created_at)
             .bind(group.updated_at)
             .bind(group.revision)
-            .bind(&group.name),
+            .bind(&group.name)
+            .bind(&group.source),
             &self.writer,
         )
         .await?;
@@ -220,11 +223,12 @@ impl GroupRepo for SqliteStore {
     async fn update_group(&self, group: &Group) -> StoreResult<Group> {
         let changed = execute(
             sqlx::query(
-                "UPDATE groups SET updated_at = ?, revision = revision + 1, name = ?
+                "UPDATE groups SET updated_at = ?, revision = revision + 1, name = ?, source = ?
                  WHERE id = ? AND revision = ?",
             )
             .bind(group.updated_at)
             .bind(&group.name)
+            .bind(&group.source)
             .bind(group.id.to_string())
             .bind(group.revision),
             &self.writer,
@@ -350,6 +354,57 @@ impl GroupRepo for SqliteStore {
             group_from,
         )
         .await
+    }
+
+    async fn set_groups_of_user_from(
+        &self,
+        user: UserId,
+        source: &str,
+        groups: &[GroupId],
+        now: Millis,
+    ) -> StoreResult<()> {
+        let user = user.to_string();
+        let wanted = serde_json::to_string(&groups).expect("ids serialise to JSON");
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let found: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM groups
+             WHERE source = ? AND id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(source)
+        .bind(&wanted)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        let distinct: std::collections::BTreeSet<&GroupId> = groups.iter().collect();
+        if usize::try_from(found).ok() != Some(distinct.len()) {
+            return Err(StoreError::Conflict);
+        }
+        // Memberships that stay keep their rows: only the others go.
+        execute(
+            sqlx::query(
+                "DELETE FROM group_members
+                 WHERE user_id = ?
+                   AND group_id IN (SELECT id FROM groups WHERE source = ?)
+                   AND group_id NOT IN (SELECT value FROM json_each(?))",
+            )
+            .bind(&user)
+            .bind(source)
+            .bind(&wanted),
+            &mut *tx,
+        )
+        .await?;
+        for group in distinct {
+            execute(
+                sqlx::query(ADD_MEMBER)
+                    .bind(EventId::new().to_string())
+                    .bind(now)
+                    .bind(group.to_string())
+                    .bind(&user),
+                &mut *tx,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(map_error)
     }
 
     async fn insert_identity(&self, identity: &Identity) -> StoreResult<()> {

@@ -9,8 +9,10 @@ pub mod bundles;
 pub mod changes;
 pub mod content_types;
 pub mod deployments;
+pub mod device;
 pub mod follow;
 pub mod groups;
+pub mod identities;
 pub mod instances;
 pub mod logs;
 pub mod meta;
@@ -200,6 +202,16 @@ pub fn bearer(headers: &HeaderMap) -> Option<&str> {
 /// The value of the sign-in session cookie. For the pages of the Hub host
 /// only: the API does not take it.
 pub fn session_cookie<'a>(app: &App, headers: &'a HeaderMap, https: bool) -> Option<&'a str> {
+    cookie_value(app, headers, CookieKind::Session, https)
+}
+
+/// The value of one of the Hub's cookies in a request.
+pub fn cookie_value<'a>(
+    app: &App,
+    headers: &'a HeaderMap,
+    kind: CookieKind,
+    https: bool,
+) -> Option<&'a str> {
     let cookies = app.auth.cookies();
     // Cookies may come in several headers; a value sent twice is refused.
     let mut found = None;
@@ -207,7 +219,7 @@ pub fn session_cookie<'a>(app: &App, headers: &'a HeaderMap, https: bool) -> Opt
         if let Some(value) = value
             .to_str()
             .ok()
-            .and_then(|text| cookies.read(text, CookieKind::Session, https))
+            .and_then(|text| cookies.read(text, kind, https))
         {
             if found.is_some() {
                 return None;
@@ -502,15 +514,17 @@ pub fn router(app: Arc<App>) -> Router {
     use types::{
         access as t_access, admin as t_admin, auth as t_auth, bundles as t_bundles,
         changes as t_changes, content_types as t_types, deployments as t_deployments,
-        groups as t_groups, instances as t_instances, logs as t_logs, meta as t_meta,
-        secrets as t_secrets, spaces as t_spaces, tokens as t_tokens, users as t_users,
-        versions as t_versions,
+        device as t_device, groups as t_groups, identities as t_identities,
+        instances as t_instances, logs as t_logs, meta as t_meta, secrets as t_secrets,
+        spaces as t_spaces, tokens as t_tokens, users as t_users, versions as t_versions,
     };
     let detect_limit = t_types::MAX_DETECT_CONTENT_BYTES * 2 + t_types::MAX_DETECT_FILES * 512;
     let api = Router::new()
         .mount(&t_meta::GET, meta::get)
         .mount(&t_auth::TOKEN, auth::token)
         .mount(&t_auth::PASSWORD, auth::password)
+        .mount(&t_device::START, device::start)
+        .mount(&t_device::TOKEN, device::token)
         .mount(&t_users::ME, users::me)
         .mount(&t_spaces::LIST, spaces::list)
         .mount(&t_spaces::CREATE, spaces::create)
@@ -546,6 +560,9 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_users::GET, users::get)
         .mount(&t_users::UPDATE, users::update)
         .mount(&t_users::DELETE, users::delete)
+        .mount(&t_identities::LIST, identities::list)
+        .mount(&t_identities::CREATE, identities::create)
+        .mount(&t_identities::DELETE, identities::delete)
         .mount(&t_groups::LIST, groups::list)
         .mount(&t_groups::CREATE, groups::create)
         .mount(&t_groups::GET, groups::get)

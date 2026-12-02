@@ -22,14 +22,18 @@ pub fn token_path(id: TokenId) -> String {
     path(&DELETE, &[&id.to_string()])
 }
 
-/// What a token may do. Written as `read`, `deploy`, `admin`, or
-/// `deploy:<space>` for a token that may deploy to that space only.
+/// What a token may do. Written as `read`, `deploy`, `run`, `admin`, or
+/// `deploy:<space>` and `run:<space>` for a token that may deploy to, or
+/// start runs of, that space only.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TokenScope {
     /// Read what its user may read.
     Read,
     /// Deploy and change spaces: every space its user may, or only one.
     Deploy { space: Option<SpaceName> },
+    /// Start and cancel runs: of every space its user may, or of only one.
+    /// It does not deploy.
+    Run { space: Option<SpaceName> },
     /// Administer the server. Only for users with the `admin` role.
     Admin,
 }
@@ -38,14 +42,21 @@ impl TokenScope {
     /// `deploy` for every space.
     pub const DEPLOY: TokenScope = TokenScope::Deploy { space: None };
 
+    /// `run` for every space.
+    pub const RUN: TokenScope = TokenScope::Run { space: None };
+
     /// Whether a token with `held` may make a request that needs `needed`
     /// on `space` (`None` for a request about no space). `admin` covers
-    /// everything; `deploy` covers `read` only where it may deploy.
+    /// everything; `deploy` and `run` cover `read` only where they apply.
+    /// Neither of `deploy` and `run` covers the other.
     pub fn allows(held: &[TokenScope], needed: Needed, space: Option<&SpaceName>) -> bool {
         held.iter().any(|scope| match (scope, needed) {
             (TokenScope::Admin, _) => true,
             (TokenScope::Read, Needed::Read) => true,
             (TokenScope::Deploy { space: limit }, Needed::Read | Needed::Deploy) => {
+                limit.is_none() || limit.as_ref() == space
+            }
+            (TokenScope::Run { space: limit }, Needed::Read | Needed::Run) => {
                 limit.is_none() || limit.as_ref() == space
             }
             _ => false,
@@ -58,6 +69,8 @@ impl TokenScope {
 pub enum Needed {
     Read,
     Deploy,
+    /// Start and cancel runs.
+    Run,
     Admin,
 }
 
@@ -68,6 +81,8 @@ impl fmt::Display for TokenScope {
             TokenScope::Admin => f.write_str("admin"),
             TokenScope::Deploy { space: None } => f.write_str("deploy"),
             TokenScope::Deploy { space: Some(name) } => write!(f, "deploy:{name}"),
+            TokenScope::Run { space: None } => f.write_str("run"),
+            TokenScope::Run { space: Some(name) } => write!(f, "run:{name}"),
         }
     }
 }
@@ -80,7 +95,8 @@ impl fmt::Display for InvalidScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "`{}` is not a scope; use `read`, `deploy`, `deploy:<space>` or `admin`",
+            "`{}` is not a scope; use `read`, `deploy`, `deploy:<space>`, `run`, `run:<space>` \
+             or `admin`",
             self.0
         )
     }
@@ -96,11 +112,19 @@ impl FromStr for TokenScope {
             "read" => Ok(TokenScope::Read),
             "admin" => Ok(TokenScope::Admin),
             "deploy" => Ok(TokenScope::DEPLOY),
-            _ => s
-                .strip_prefix("deploy:")
-                .and_then(|name| name.parse().ok())
-                .map(|name| TokenScope::Deploy { space: Some(name) })
-                .ok_or_else(|| InvalidScope(s.to_owned())),
+            "run" => Ok(TokenScope::RUN),
+            _ => {
+                let limited = |prefix: &str| -> Option<SpaceName> {
+                    s.strip_prefix(prefix).and_then(|name| name.parse().ok())
+                };
+                if let Some(space) = limited("deploy:") {
+                    Ok(TokenScope::Deploy { space: Some(space) })
+                } else if let Some(space) = limited("run:") {
+                    Ok(TokenScope::Run { space: Some(space) })
+                } else {
+                    Err(InvalidScope(s.to_owned()))
+                }
+            }
         }
     }
 }
@@ -197,6 +221,13 @@ mod tests {
         round_trip(&TokenScope::Read, json!("read"));
         round_trip(&TokenScope::DEPLOY, json!("deploy"));
         round_trip(&TokenScope::Admin, json!("admin"));
+        round_trip(&TokenScope::RUN, json!("run"));
+        round_trip(
+            &TokenScope::Run {
+                space: Some(space("weekly-report")),
+            },
+            json!("run:weekly-report"),
+        );
         round_trip(
             &TokenScope::Deploy {
                 space: Some(space("sales-dashboard")),
@@ -210,7 +241,9 @@ mod tests {
         for bad in [
             "",
             "Read",
-            "run",
+            "Run",
+            "run:",
+            "run:Not_A_Name",
             "deploy:",
             "deploy:Not_A_Name",
             "deploy:a:b",
@@ -237,6 +270,38 @@ mod tests {
         // Creating a space, or listing, is about no space.
         assert!(!TokenScope::allows(&limited, Needed::Deploy, None));
         assert!(!TokenScope::allows(&limited, Needed::Admin, Some(&one)));
+    }
+
+    #[test]
+    fn the_run_scope_starts_runs_and_reads_but_never_deploys() {
+        let one = space("one");
+        let two = space("two");
+        let run = [TokenScope::RUN];
+        assert!(TokenScope::allows(&run, Needed::Run, Some(&one)));
+        assert!(TokenScope::allows(&run, Needed::Read, Some(&one)));
+        assert!(TokenScope::allows(&run, Needed::Read, None));
+        assert!(!TokenScope::allows(&run, Needed::Deploy, Some(&one)));
+        assert!(!TokenScope::allows(&run, Needed::Admin, None));
+        let limited = [TokenScope::Run {
+            space: Some(one.clone()),
+        }];
+        assert!(TokenScope::allows(&limited, Needed::Run, Some(&one)));
+        assert!(TokenScope::allows(&limited, Needed::Read, Some(&one)));
+        assert!(!TokenScope::allows(&limited, Needed::Run, Some(&two)));
+        assert!(!TokenScope::allows(&limited, Needed::Read, Some(&two)));
+        assert!(!TokenScope::allows(&limited, Needed::Run, None));
+        assert!(!TokenScope::allows(&limited, Needed::Deploy, Some(&one)));
+        // Deploying does not include starting runs, nor does reading.
+        assert!(!TokenScope::allows(
+            &[TokenScope::DEPLOY, TokenScope::Read],
+            Needed::Run,
+            Some(&one)
+        ));
+        assert!(TokenScope::allows(
+            &[TokenScope::Admin],
+            Needed::Run,
+            Some(&one)
+        ));
     }
 
     #[test]

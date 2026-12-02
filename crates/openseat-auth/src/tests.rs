@@ -345,7 +345,10 @@ async fn the_login_exchange_gives_a_token_and_a_scope_limited_to_one_space_is_fo
         .await
         .unwrap();
     assert_eq!(cli.user.id, alice.id);
-    assert_eq!(cli.scopes, Some(vec![TokenScope::Read, TokenScope::DEPLOY]));
+    assert_eq!(
+        cli.scopes,
+        Some(vec![TokenScope::Read, TokenScope::DEPLOY, TokenScope::RUN])
+    );
     assert!(!cli.allows(Needed::Admin, None));
 
     // A publisher cannot ask for `admin`; a wrong password gets no token.
@@ -2067,7 +2070,7 @@ async fn the_local_provider_names_the_account_and_other_identities_are_found_by_
     assert!(!format!("{password:?}").contains(PASSWORD));
     let identity = provider.authenticate(password, addr(A)).await.unwrap();
     assert_eq!(identity.subject, "alice");
-    assert_eq!(identity.groups, ["team"]);
+    assert_eq!(identity.groups, Some(vec!["team".to_owned()]));
     let found = find_account(&hub.store, &identity).await.unwrap().unwrap();
     assert_eq!(found.id, alice.id);
 
@@ -2088,7 +2091,9 @@ async fn the_local_provider_names_the_account_and_other_identities_are_found_by_
         subject: "alice".into(),
         display_name: None,
         email: None,
-        groups: vec![],
+        username: None,
+        groups: None,
+        auth_time: None,
     };
     assert!(find_account(&hub.store, &external).await.unwrap().is_none());
     link_identity(&hub.store, alice.id, &external, hub.now())

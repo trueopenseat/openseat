@@ -15,7 +15,7 @@ use std::net::IpAddr;
 
 /// How long a token lives when no expiry is given, and a CLI token always.
 pub const DEFAULT_TOKEN_LIFE: Millis = 30 * DAY;
-const MAX_LABEL_BYTES: usize = 200;
+pub(crate) const MAX_LABEL_BYTES: usize = 200;
 
 /// What to create.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,7 +57,7 @@ fn is_admin(principal: &Principal) -> bool {
 }
 
 /// What an event says about a token: never its value or hash.
-fn token_detail(token: &Token, owner: &str) -> serde_json::Value {
+pub(crate) fn token_detail(token: &Token, owner: &str) -> serde_json::Value {
     serde_json::json!({
         "token": token.id.to_string(),
         "label": token.label,
@@ -67,7 +67,7 @@ fn token_detail(token: &Token, owner: &str) -> serde_json::Value {
 }
 
 impl<S: Store + Clone + 'static> Auth<S> {
-    async fn insert_token(
+    pub(crate) async fn insert_token(
         &self,
         user: &User,
         label: &str,
@@ -112,7 +112,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if new.scopes.is_empty() {
             return Err(Error::new(
                 ErrorCode::RequestInvalid,
-                "Give the token at least one scope: `read`, `deploy`, `deploy:<space>` or `admin`.",
+                "Give the token at least one scope: `read`, `deploy`, `deploy:<space>`, `run`, `run:<space>` or `admin`.",
             ));
         }
         let expires_at = new.expires_at.unwrap_or(now + DEFAULT_TOKEN_LIFE);
@@ -143,6 +143,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             let (needed, space) = match scope {
                 TokenScope::Read => (Needed::Read, None),
                 TokenScope::Deploy { space } => (Needed::Deploy, space.as_ref()),
+                TokenScope::Run { space } => (Needed::Run, space.as_ref()),
                 TokenScope::Admin => (Needed::Admin, None),
             };
             if !actor.allows(needed, space) {
@@ -206,7 +207,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     }
 
     /// `POST /auth/token`: exchanges a user name and password for a token
-    /// that lives 30 days and has the scopes `read` and `deploy`, and
+    /// that lives 30 days and has the scopes `read`, `deploy` and `run`, and
     /// `admin` when it is asked for by an administrator. The same
     /// throttling applies as to a sign-in. An account with a one-time
     /// password gets `auth.password_change_required` and no token.
@@ -218,7 +219,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let user = self
             .verified_user(&request.username, &request.password, client_addr)
             .await?;
-        let mut scopes = vec![TokenScope::Read, TokenScope::DEPLOY];
+        let mut scopes = vec![TokenScope::Read, TokenScope::DEPLOY, TokenScope::RUN];
         if request.admin {
             if user.role != ServerRole::Admin {
                 return Err(forbidden(

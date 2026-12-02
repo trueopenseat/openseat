@@ -131,6 +131,96 @@ pub fn r_repository_problem(config: &HubConfig) -> Option<String> {
     }
 }
 
+/// Who can sign in, and whether each provider can be used: its client
+/// secret, what the database recorded about it, and whether it answers.
+/// A provider that does not answer is reported and is not a problem of
+/// the configuration: the Hub starts and serves without it.
+async fn check_sign_in(out: &mut String, config: &HubConfig, problems: &mut u32) {
+    use openseat_auth::accounts::conflict_with_database;
+    use openseat_store::sqlite::SqliteStore;
+    use openseat_types::config::LocalSignIn;
+
+    let _ = writeln!(out, "sign-in:");
+    let _ = writeln!(
+        out,
+        "  local passwords: {}; a session lasts at most {}",
+        match config.auth.local {
+            LocalSignIn::All => "every account that has one",
+            LocalSignIn::AdminOnly => "administrators only",
+        },
+        config.auth.session_max
+    );
+    if config.auth.providers.is_empty() {
+        let _ = writeln!(out, "  providers: none");
+        return;
+    }
+    let database = config::layout(config).database();
+    let facts = SqliteStore::read_provider_facts(&database).await;
+    if let Err(e) = &facts {
+        *problems += 1;
+        let _ = writeln!(
+            out,
+            "  PROBLEM: the database {} cannot be read ({e}), so the providers cannot be \
+             compared with it",
+            database.display()
+        );
+    }
+    let (records, groups) = facts.unwrap_or_default();
+    for setup in config::auth_config(config).providers {
+        let provider = setup.config.clone();
+        let _ = writeln!(
+            out,
+            "  provider {} ({}, shown as \"{}\"):",
+            provider.id,
+            provider.kind.as_str(),
+            provider.name
+        );
+        let _ = writeln!(
+            out,
+            "    register this redirect address at the provider: {}/auth/callback/{}",
+            config::hub_origin(config),
+            provider.id
+        );
+        let recorded = records
+            .iter()
+            .find(|r| r.provider_id == provider.id)
+            .map(|r| r.issuer.as_str());
+        let mut usable = true;
+        if let Err(why) = &setup.client_secret {
+            usable = false;
+            *problems += 1;
+            let _ = writeln!(out, "    NOT USED: {why}");
+        }
+        if let Some(why) = conflict_with_database(&provider, recorded, &groups) {
+            usable = false;
+            *problems += 1;
+            let _ = writeln!(out, "    NOT USED (auth.provider_misconfigured): {why}");
+        }
+        if !usable {
+            continue;
+        }
+        match openseat_auth::provider::probe(setup, crate::state::now_ms()).await {
+            Ok(found) => {
+                let _ = writeln!(out, "    usable: {found}");
+            }
+            Err(e) if e.code == openseat_types::ErrorCode::AuthProviderMisconfigured => {
+                *problems += 1;
+                let _ = writeln!(out, "    NOT USED ({}): {}", e.code.as_str(), e.message);
+            }
+            // The provider may be down for the moment; the Hub starts
+            // without it, and sign-ins through it fail until it is back.
+            Err(e) => {
+                let _ = writeln!(
+                    out,
+                    "    not reachable now ({}): {}",
+                    e.code.as_str(),
+                    e.message
+                );
+            }
+        }
+    }
+}
+
 /// Checks a configuration that parsed. Returns the report and whether
 /// the Hub would serve deployments with it.
 pub async fn report(config: &HubConfig) -> (String, bool) {
@@ -338,6 +428,8 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
             }
         }
     }
+
+    check_sign_in(&mut out, config, &mut problems).await;
 
     let ok = problems == 0;
     let _ = writeln!(
