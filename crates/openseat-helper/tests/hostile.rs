@@ -2799,6 +2799,94 @@ fn a_run_cannot_forge_its_result() {
     world.victim.assert_untouched();
 }
 
+/// A run is named by two ids, and the helper checks that they belong
+/// together: the scratch directory is found by the run's id, the unit and
+/// the result by the instance id. A request that pairs one run's id with
+/// the instance id of another is refused, and neither run changes.
+#[test]
+fn the_two_ids_of_a_run_must_be_the_ones_it_was_started_with() {
+    let world = run_world();
+    let first = Run::new(&world);
+    let second = Run::new(&world);
+    world.done(first.start());
+    world.done(second.start());
+    first.end(&world, "success", "exited", "0");
+    second.end(&world, "exit-code", "exited", "3");
+    std::fs::write(first.scratch.join("output/index.html"), b"<p>one</p>").unwrap();
+    let user = world.uid_of(&first.data_dir);
+    chown(
+        &first.scratch.join("output/index.html"),
+        Owner {
+            uid: user,
+            gid: user,
+        },
+    );
+    let never = InstanceId::new();
+    let before = owner_and_mode(&first.scratch.join("output"));
+
+    for (run_id, instance_id) in [
+        (first.id, second.instance.clone()),
+        (second.id, first.instance.clone()),
+    ] {
+        for operation in [
+            Operation::RunStatus {
+                run_id,
+                instance_id: instance_id.clone(),
+            },
+            Operation::FinishRun {
+                run_id,
+                instance_id: instance_id.clone(),
+                keep_output: true,
+            },
+            Operation::RemoveRun {
+                run_id,
+                instance_id: instance_id.clone(),
+            },
+        ] {
+            world.refused(
+                operation,
+                HelperErrorCode::Refused,
+                "this instance id was not started for this run",
+            );
+        }
+    }
+    // An instance id under which nothing was started, with the id of a
+    // run that was: its directories are not removed under that name.
+    world.refused(
+        Operation::RemoveRun {
+            run_id: first.id,
+            instance_id: never,
+        },
+        HelperErrorCode::Refused,
+        "this run was started under another instance id",
+    );
+
+    // Nothing changed: the first run's result was not taken for the
+    // second's, and each is still there under its own ids.
+    assert_eq!(owner_and_mode(&first.scratch.join("output")), before);
+    assert!(first.scratch.join("work").exists());
+    assert!(second.scratch.join("work").exists());
+    assert_eq!(
+        second.status(&world),
+        RunStatus::Ended {
+            end: RunEnd::Failed,
+            exit_code: Some(3)
+        }
+    );
+    let (status, output) = first.finish(&world, true);
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            exit_code: Some(0)
+        }
+    );
+    assert!(matches!(output, OutputTree::Accepted { .. }), "{output:?}");
+    assert_eq!(world.done(first.remove()), Reply::Done);
+    assert_eq!(world.done(second.remove()), Reply::Done);
+    world.victim.assert_untouched();
+}
+
 #[test]
 fn a_successful_run_hands_its_output_to_the_hub_read_only() {
     let world = run_world();
