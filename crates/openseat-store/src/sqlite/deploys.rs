@@ -66,6 +66,7 @@ fn deployment_from(row: &SqliteRow) -> StoreResult<Deployment> {
         version_id: parsed_opt(row, "version_id")?,
         finished_at: get(row, "finished_at")?,
         node_id: get(row, "node_id")?,
+        run_id: parsed_opt(row, "run_id")?,
     })
 }
 

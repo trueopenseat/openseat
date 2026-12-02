@@ -7,6 +7,7 @@ mod environments;
 mod events;
 mod leases;
 mod providers;
+mod runs;
 mod sessions;
 mod spaces;
 
@@ -30,6 +31,7 @@ use std::time::Duration;
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/sqlite/0001_initial.sql")),
     (2, include_str!("../../migrations/sqlite/0002_stage_2a.sql")),
+    (3, include_str!("../../migrations/sqlite/0003_jobs.sql")),
 ];
 
 /// A store over one SQLite file.

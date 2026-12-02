@@ -1,10 +1,11 @@
 //! Row types, shared by every implementation.
 
+use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::id::{
-    BundleId, ChangeId, DeploymentId, EnvironmentId, GroupId, InvalidId, SessionId, SpaceId,
-    SpaceName, TokenId, UserId, VersionId,
+    BundleId, ChangeId, DeploymentId, EnvironmentId, GroupId, InstanceId, InvalidId, OutputId,
+    RunId, SessionId, SpaceId, SpaceName, TokenId, UserId, VersionId,
 };
-use openseat_types::plan::Plan;
+use openseat_types::plan::VersionPlan;
 use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
 use openseat_types::{ErrorCode, Fault};
@@ -43,7 +44,7 @@ text_enum! {
 
 text_enum! {
     /// What a space runs.
-    SpaceKind { Service => "service" }
+    SpaceKind { Service => "service", Job => "job" }
 }
 
 /// An account.
@@ -496,6 +497,9 @@ pub struct Deployment {
     pub finished_at: Option<Millis>,
     /// The node that carries the deployment out.
     pub node_id: String,
+    /// The run the deployment started, for a document. Written by
+    /// `set_deployment_run` only.
+    pub run_id: Option<RunId>,
 }
 
 /// A change to a space that replaces its instances without a new bundle.
@@ -522,7 +526,7 @@ pub struct Version {
     pub bundle_id: BundleId,
     /// The store sets it at insert: one more than the space's highest.
     pub number: i64,
-    pub plan: Plan,
+    pub plan: VersionPlan,
     pub plan_version: u32,
     /// The version of the content-type definition that made the plan.
     pub definition_version: String,
@@ -548,4 +552,55 @@ pub struct Environment {
     /// Bytes on disk, once known.
     pub size: Option<i64>,
     pub last_used_at: Millis,
+}
+
+/// One run of a job-kind space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run {
+    pub id: RunId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub space_id: SpaceId,
+    /// The version the run uses: the one active when it was requested.
+    pub version_id: VersionId,
+    /// Kept with the run, which outlives its version.
+    pub version_number: i64,
+    pub trigger: RunTrigger,
+    /// The run this one repeats.
+    pub retry_of: Option<RunId>,
+    /// Counted from 1.
+    pub attempt: i64,
+    pub requested_by: Option<UserId>,
+    pub state: RunState,
+    /// A retry may not start before this time.
+    pub not_before: Option<Millis>,
+    pub exit_code: Option<i32>,
+    /// Why it did not succeed: a `run.*` code.
+    pub reason: Option<ErrorCode>,
+    pub message: Option<String>,
+    pub started_at: Option<Millis>,
+    pub finished_at: Option<Millis>,
+    /// Names the run's unit and runtime directory. Set before the backend
+    /// is asked to start the run.
+    pub instance_id: Option<InstanceId>,
+    pub node_id: String,
+}
+
+/// One published output of a job-kind space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Output {
+    pub id: OutputId,
+    pub created_at: Millis,
+    pub space_id: SpaceId,
+    pub run_id: RunId,
+    pub version_id: VersionId,
+    pub version_number: i64,
+    /// Bytes.
+    pub size: i64,
+    pub file_count: i64,
+    /// The file a directory path serves, relative to the tree.
+    pub index_file: String,
+    /// When it stopped being current.
+    pub superseded_at: Option<Millis>,
 }

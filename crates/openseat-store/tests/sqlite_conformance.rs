@@ -279,7 +279,28 @@ async fn stage_1_database(path: &std::path::Path) {
          INSERT INTO sessions (id, created_at, updated_at, revision, user_id, value_hash,
              expires_at, last_seen_at)
          VALUES ('018f0000-0000-7000-8000-000000000040', 50, 50, 1,
-             '018f0000-0000-7000-8000-000000000001', 'value-1', 9999999999999, 50);",
+             '018f0000-0000-7000-8000-000000000001', 'value-1', 9999999999999, 50);
+         INSERT INTO spaces (id, created_at, updated_at, revision, name, type, kind, title,
+             owner_id, visibility, settings, active_version_id, secrets_revision, node_id)
+         VALUES ('018f0000-0000-7000-8000-000000000050', 60, 61, 4, 'sales', 'fastapi',
+             'service', NULL, '018f0000-0000-7000-8000-000000000001', 'private', '{}',
+             '018f0000-0000-7000-8000-000000000070', 0, 'node-1');
+         INSERT INTO bundles (id, created_at, space_id, content_hash, size, file_count)
+         VALUES ('018f0000-0000-7000-8000-000000000060', 62,
+             '018f0000-0000-7000-8000-000000000050', 'sha256:aa', 10, 1);
+         INSERT INTO versions (id, created_at, space_id, bundle_id, number, plan,
+             plan_version, definition_version, environment_id, interpreter_version,
+             interpreter_path, settings)
+         VALUES ('018f0000-0000-7000-8000-000000000070', 63,
+             '018f0000-0000-7000-8000-000000000050', '018f0000-0000-7000-8000-000000000060',
+             1, '{\"plan_version\":1,\"slot_unit\":\"request\",\"environment\":{\"kind\":\"python_uv\",\"lockfile\":\"uv.lock\"},\"launch\":{\"command\":[\"{env}/bin/uvicorn\",\"app:app\",\"--uds\",\"{socket}\"],\"listen\":{\"kind\":\"unix_socket\"}},\"readiness\":{\"kind\":\"http_get\",\"path\":\"/\",\"expect_status\":[200],\"interval\":\"1s\"},\"routing\":{\"websocket\":true}}',
+             1, '1.0.0', NULL, '3.13.1', '/usr/bin/python3', '{}');
+         INSERT INTO deployments (id, created_at, updated_at, revision, space_id, bundle_id,
+             user_id, state, error_code, fault, version_id, finished_at, node_id)
+         VALUES ('018f0000-0000-7000-8000-000000000080', 64, 65, 6,
+             '018f0000-0000-7000-8000-000000000050', '018f0000-0000-7000-8000-000000000060',
+             '018f0000-0000-7000-8000-000000000001', 'succeeded', NULL, NULL,
+             '018f0000-0000-7000-8000-000000000070', 65, 'node-1');",
     )
     .execute(&pool)
     .await
@@ -297,7 +318,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     stage_1_database(&path).await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 2);
+    assert_eq!(SqliteStore::schema_version(), 3);
 
     // Every row is as it was.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
@@ -322,6 +343,39 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     assert_eq!(tokens.len(), 1);
     assert_eq!(tokens[0].scopes, ["read", "deploy"]);
     assert!(store.session_by_hash("value-1").await.unwrap().is_some());
+
+    // A stage 1 space, its version with the plan as stage 1 stored it, and
+    // its deployment are as they were, and nothing about jobs is set.
+    {
+        use openseat_store::model::{DeploymentState, SpaceKind};
+        use openseat_store::repo::{DeploymentRepo, RunRepo, SpaceRepo};
+        let sales = store.space_by_name("sales").await.unwrap().unwrap();
+        assert_eq!(sales.kind, SpaceKind::Service);
+        assert_eq!(
+            (sales.created_at, sales.updated_at, sales.revision),
+            (60, 61, 4)
+        );
+        let version = store
+            .version(sales.active_version_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let plan = version
+            .plan
+            .service()
+            .expect("a stage 1 plan is a service plan");
+        assert_eq!(plan.launch.command[0], "{env}/bin/uvicorn");
+        assert!(!version.plan.is_job());
+        let deployments = store.list_deployments(sales.id, None, 10).await.unwrap();
+        assert_eq!(deployments.len(), 1);
+        assert_eq!(deployments[0].state, DeploymentState::Succeeded);
+        assert_eq!(deployments[0].revision, 6);
+        assert_eq!(deployments[0].run_id, None);
+        assert_eq!(store.current_output(sales.id).await.unwrap(), None);
+        assert_eq!(store.list_runs(sales.id, None, 10).await.unwrap(), []);
+        assert_eq!(store.list_outputs(sales.id).await.unwrap(), []);
+        assert_eq!(store.list_unfinished_runs().await.unwrap(), []);
+    }
 
     // The new tables are there, and references are enforced again.
     assert_eq!(store.list_provider_records().await.unwrap(), []);
@@ -351,7 +405,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(applied, [1, 2]);
+    assert_eq!(applied, [1, 2, 3]);
     let broken = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&pool)
         .await

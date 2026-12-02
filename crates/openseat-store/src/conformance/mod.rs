@@ -6,6 +6,7 @@
 
 pub mod concurrency;
 pub mod crud;
+pub mod runs;
 
 use crate::model::{
     AuthCode, AuthCodeId, Bundle, Change, ChangeKind, ChangeState, ContentSession,
@@ -18,7 +19,7 @@ use openseat_types::id::{
     BundleId, ChangeId, DeploymentId, EnvironmentId, GroupId, SessionId, SpaceId, TokenId, UserId,
     VersionId,
 };
-use openseat_types::plan::Plan;
+use openseat_types::plan::{Plan, VersionPlan};
 use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
 use std::future::Future;
@@ -47,6 +48,11 @@ where
     crud::bundles_and_deployments(&open().await).await;
     crud::changes(&open().await).await;
     crud::versions(&open().await).await;
+    runs::runs(&open().await).await;
+    runs::outputs_and_the_pointer(&open().await).await;
+    runs::an_old_run_never_replaces_newer_output(&open().await).await;
+    runs::a_job_plan_is_stored_as_it_is(&open().await).await;
+    runs::pruning_runs(&open().await).await;
     crud::environments(&open().await).await;
     crud::deleting_a_space_with_all_it_owns(&open().await).await;
     crud::deleting_a_user(&open().await).await;
@@ -211,6 +217,7 @@ pub(crate) fn deployment(of: &Bundle, by: &User) -> Deployment {
         version_id: None,
         finished_at: None,
         node_id: "node-1".to_owned(),
+        run_id: None,
     }
 }
 
@@ -254,7 +261,7 @@ pub(crate) fn version(of: &Bundle) -> Version {
         space_id: of.space_id,
         bundle_id: of.id,
         number: 0,
-        plan: plan(),
+        plan: VersionPlan::Service(plan()),
         plan_version: 1,
         definition_version: "1.0.0".to_owned(),
         environment_id: None,

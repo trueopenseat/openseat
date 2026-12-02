@@ -15,13 +15,14 @@
 use crate::model::{
     AccessRule, AttemptPolicy, AuthCode, Bundle, Change, ChangeState, ContentSession, Deployment,
     DeploymentState, DeviceCode, DeviceCodeId, DevicePoll, Environment, EnvironmentState, Group,
-    Identity, IdentityId, Lease, LoginAttempt, LoginReservation, Millis, Principal, ProviderRecord,
-    Secret, SecretChange, Session, Space, Token, User, Version,
+    Identity, IdentityId, Lease, LoginAttempt, LoginReservation, Millis, Output, Principal,
+    ProviderRecord, Run, Secret, SecretChange, Session, Space, Token, User, Version,
 };
+use openseat_types::api::runs::RunState;
 use openseat_types::event::Event;
 use openseat_types::id::{
-    BundleId, ChangeId, DeploymentId, EnvironmentId, EventId, GroupId, SessionId, SpaceId, TokenId,
-    UserId, VersionId,
+    BundleId, ChangeId, DeploymentId, EnvironmentId, EventId, GroupId, OutputId, RunId, SessionId,
+    SpaceId, TokenId, UserId, VersionId,
 };
 use openseat_types::{Error, ErrorCode};
 use std::fmt;
@@ -662,6 +663,90 @@ pub trait EventRepo: Send + Sync {
     -> impl Future<Output = StoreResult<u64>> + Send;
 }
 
+/// Runs of job-kind spaces and the outputs they publish.
+pub trait RunRepo: Send + Sync {
+    fn insert_run(&self, run: &Run) -> impl Future<Output = StoreResult<()>> + Send;
+    fn run(&self, id: RunId) -> impl Future<Output = StoreResult<Option<Run>>> + Send;
+
+    /// The runs of a space, newest first, those before `before` only.
+    fn list_runs(
+        &self,
+        space: SpaceId,
+        before: Option<RunId>,
+        limit: u32,
+    ) -> impl Future<Output = StoreResult<Vec<Run>>> + Send;
+
+    /// Every run that is `queued` or `running`, oldest first.
+    fn list_unfinished_runs(&self) -> impl Future<Output = StoreResult<Vec<Run>>> + Send;
+
+    /// Writes the run if its stored revision is the given one and its
+    /// stored state is `expected`. Returns the stored row.
+    fn update_run(
+        &self,
+        run: &Run,
+        expected: RunState,
+    ) -> impl Future<Output = StoreResult<Run>> + Send;
+
+    /// Deletes the finished runs of a space beyond the newest `keep`
+    /// runs, except those that produced an output that is still stored.
+    /// Returns the ids of the deleted runs, whose logs can go.
+    fn prune_runs(
+        &self,
+        space: SpaceId,
+        keep: u32,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<RunId>>> + Send;
+
+    /// Records the run a deployment started.
+    fn set_deployment_run(
+        &self,
+        deployment: DeploymentId,
+        run: RunId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+
+    fn insert_output(&self, output: &Output) -> impl Future<Output = StoreResult<()>> + Send;
+    fn output(&self, id: OutputId) -> impl Future<Output = StoreResult<Option<Output>>> + Send;
+
+    /// The outputs of a space, newest first.
+    fn list_outputs(&self, space: SpaceId)
+    -> impl Future<Output = StoreResult<Vec<Output>>> + Send;
+
+    /// The output the space serves.
+    fn current_output(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Option<Output>>> + Send;
+
+    /// Makes a stored output the space's current one, in one update, if
+    /// the output's version is the space's active version and the current
+    /// output, if there is one, is of an earlier run. Returns whether it
+    /// was made current. An old run that finishes late never replaces
+    /// newer output.
+    fn publish_output(
+        &self,
+        output: OutputId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// Makes a version of a job-kind space active and, in the same
+    /// update, sets what the space serves: `output`, or nothing. For a
+    /// deployment and a rollback, which hold the space's lock. Compares
+    /// the space's revision as `update_space` does and returns the new
+    /// one.
+    fn activate_job_version(
+        &self,
+        space: SpaceId,
+        revision: i64,
+        version: VersionId,
+        output: Option<OutputId>,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<i64>> + Send;
+
+    /// Deletes an output that is not current. `InUse` if it is.
+    fn delete_output(&self, id: OutputId) -> impl Future<Output = StoreResult<()>> + Send;
+}
+
 /// Everything a database implementation provides.
 pub trait Store:
     UserRepo
@@ -672,6 +757,7 @@ pub trait Store:
     + SpaceRepo
     + AccessRepo
     + DeploymentRepo
+    + RunRepo
     + EnvironmentRepo
     + LeaseRepo
     + EventRepo
@@ -687,6 +773,7 @@ impl<T> Store for T where
         + SpaceRepo
         + AccessRepo
         + DeploymentRepo
+        + RunRepo
         + EnvironmentRepo
         + LeaseRepo
         + EventRepo

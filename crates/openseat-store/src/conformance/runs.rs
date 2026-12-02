@@ -1,0 +1,493 @@
+//! Runs, outputs and the pointer to a space's current output.
+
+use super::{T0, bundle, deployment, space, user, version};
+use crate::model::{Bundle, Output, Run, Space, SpaceKind, User, Version};
+use crate::repo::{Store, StoreError};
+use openseat_types::ErrorCode;
+use openseat_types::api::runs::{RunState, RunTrigger};
+use openseat_types::id::{InstanceId, OutputId, RunId};
+use openseat_types::plan::VersionPlan;
+
+fn job_plan() -> VersionPlan {
+    serde_json::from_value(serde_json::json!({
+        "kind": "job",
+        "plan_version": 1,
+        "environment": null,
+        "run": {
+            "command": ["{tool:quarto}/quarto", "render", "--output-dir", "{output}"],
+            "env": { "HOME": "/tmp/home" },
+            "workdir": "copy",
+            "loopback": false
+        },
+        "outputs": { "index": "index.html" },
+        "run_on_deploy": true
+    }))
+    .expect("a valid job plan")
+}
+
+fn run(of: &Version, by: &User) -> Run {
+    Run {
+        id: RunId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        space_id: of.space_id,
+        version_id: of.id,
+        version_number: of.number,
+        trigger: RunTrigger::Api,
+        retry_of: None,
+        attempt: 1,
+        requested_by: Some(by.id),
+        state: RunState::Queued,
+        not_before: None,
+        exit_code: None,
+        reason: None,
+        message: None,
+        started_at: None,
+        finished_at: None,
+        instance_id: None,
+        node_id: "node-1".to_owned(),
+    }
+}
+
+fn output(of: &Run) -> Output {
+    Output {
+        id: of.id.to_string().parse::<OutputId>().expect("an id"),
+        created_at: T0,
+        space_id: of.space_id,
+        run_id: of.id,
+        version_id: of.version_id,
+        version_number: of.version_number,
+        size: 1234,
+        file_count: 3,
+        index_file: "index.html".to_owned(),
+        superseded_at: None,
+    }
+}
+
+struct World {
+    ada: User,
+    report: Space,
+    files: Bundle,
+    one: Version,
+}
+
+async fn world<S: Store>(store: &S) -> World {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let mut report = space("report", &ada);
+    report.kind = SpaceKind::Job;
+    report.content_type = "quarto".to_owned();
+    store.insert_space(&report).await.unwrap();
+    assert_eq!(
+        store.space(report.id).await.unwrap().unwrap().kind,
+        SpaceKind::Job
+    );
+    let files = bundle(&report, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+    let mut one = version(&files);
+    one.plan = job_plan();
+    let one = store.insert_version(&one).await.unwrap();
+    World {
+        ada,
+        report,
+        files,
+        one,
+    }
+}
+
+async fn finished<S: Store>(store: &S, of: &Version, by: &User) -> Run {
+    let mut row = run(of, by);
+    store.insert_run(&row).await.unwrap();
+    row.state = RunState::Succeeded;
+    row.exit_code = Some(0);
+    row.finished_at = Some(T0 + 5);
+    store.update_run(&row, RunState::Queued).await.unwrap()
+}
+
+pub async fn a_job_plan_is_stored_as_it_is<S: Store>(store: &S) {
+    let w = world(store).await;
+    let stored = store.version(w.one.id).await.unwrap().unwrap();
+    assert_eq!(stored.plan, job_plan());
+    assert!(stored.plan.is_job());
+    // A service plan beside it still reads as one.
+    let service = store.insert_version(&version(&w.files)).await.unwrap();
+    let stored = store.version(service.id).await.unwrap().unwrap();
+    assert!(!stored.plan.is_job());
+}
+
+pub async fn runs<S: Store>(store: &S) {
+    let w = world(store).await;
+    let first = run(&w.one, &w.ada);
+    store.insert_run(&first).await.unwrap();
+    store.insert_run(&first).await.unwrap();
+    assert_eq!(store.run(first.id).await.unwrap(), Some(first.clone()));
+    let mut other = first.clone();
+    other.attempt = 2;
+    assert_eq!(store.insert_run(&other).await, Err(StoreError::Conflict));
+    assert_eq!(store.run(RunId::new()).await.unwrap(), None);
+
+    // A run moves by compare-and-set on revision and state.
+    let mut started = first.clone();
+    started.state = RunState::Running;
+    started.started_at = Some(T0 + 1);
+    started.updated_at = T0 + 1;
+    started.instance_id = Some(InstanceId::new());
+    let started = store.update_run(&started, RunState::Queued).await.unwrap();
+    assert_eq!(started.revision, 2);
+    assert_eq!(
+        store.update_run(&first, RunState::Queued).await,
+        Err(StoreError::Conflict),
+        "a stale revision"
+    );
+    let mut wrong_state = started.clone();
+    wrong_state.state = RunState::Cancelled;
+    assert_eq!(
+        store.update_run(&wrong_state, RunState::Queued).await,
+        Err(StoreError::Conflict),
+        "the state it was expected to leave is not its state"
+    );
+    let mut failed = started.clone();
+    failed.state = RunState::Failed;
+    failed.exit_code = Some(3);
+    failed.reason = Some(ErrorCode::RunFailed);
+    failed.message = Some("the run exited with code 3".to_owned());
+    failed.finished_at = Some(T0 + 9);
+    let failed = store.update_run(&failed, RunState::Running).await.unwrap();
+    assert_eq!(store.run(first.id).await.unwrap(), Some(failed.clone()));
+    let mut unknown = run(&w.one, &w.ada);
+    unknown.state = RunState::Running;
+    assert_eq!(
+        store.update_run(&unknown, RunState::Queued).await,
+        Err(StoreError::NotFound)
+    );
+
+    // A retry refers to the run it repeats and waits.
+    let mut retry = run(&w.one, &w.ada);
+    retry.trigger = RunTrigger::Retry;
+    retry.retry_of = Some(first.id);
+    retry.attempt = 2;
+    retry.requested_by = None;
+    retry.not_before = Some(T0 + 30_000);
+    store.insert_run(&retry).await.unwrap();
+    assert_eq!(store.run(retry.id).await.unwrap(), Some(retry.clone()));
+    let mut dangling = run(&w.one, &w.ada);
+    dangling.retry_of = Some(RunId::new());
+    assert_eq!(store.insert_run(&dangling).await, Err(StoreError::InUse));
+
+    assert_eq!(store.list_unfinished_runs().await.unwrap(), [retry.clone()]);
+    let listed = store.list_runs(w.report.id, None, 10).await.unwrap();
+    assert_eq!(listed, [retry.clone(), failed.clone()]);
+    let page = store
+        .list_runs(w.report.id, Some(retry.id), 10)
+        .await
+        .unwrap();
+    assert_eq!(page, [failed]);
+    assert_eq!(
+        store.list_runs(w.report.id, None, 1).await.unwrap().len(),
+        1
+    );
+
+    // A deployment records the run it started.
+    let mut deploy = deployment(&w.files, &w.ada);
+    store.lock_space(&deploy).await.unwrap();
+    store
+        .set_deployment_run(deploy.id, retry.id, T0 + 2)
+        .await
+        .unwrap();
+    let stored = store.deployment(deploy.id).await.unwrap().unwrap();
+    assert_eq!(stored.run_id, Some(retry.id));
+    assert_eq!(stored.revision, 2);
+    // Later updates of the deployment leave it.
+    deploy = stored;
+    deploy.state = crate::model::DeploymentState::Starting;
+    let moved = store
+        .update_deployment(&deploy, crate::model::DeploymentState::Queued)
+        .await
+        .unwrap();
+    assert_eq!(moved.run_id, Some(retry.id));
+    assert_eq!(
+        store
+            .set_deployment_run(openseat_types::id::DeploymentId::new(), retry.id, T0)
+            .await,
+        Err(StoreError::NotFound)
+    );
+
+    // The space goes with its runs.
+    let now = store.space(w.report.id).await.unwrap().unwrap();
+    assert_eq!(
+        store.delete_space(w.report.id, now.revision).await,
+        Err(StoreError::InUse)
+    );
+    store
+        .delete_space_cascade(w.report.id, now.revision)
+        .await
+        .unwrap();
+    assert_eq!(store.run(first.id).await.unwrap(), None);
+    assert_eq!(store.run(retry.id).await.unwrap(), None);
+}
+
+pub async fn outputs_and_the_pointer<S: Store>(store: &S) {
+    let w = world(store).await;
+    assert_eq!(store.current_output(w.report.id).await.unwrap(), None);
+
+    // A deployment of a document: the version becomes active and its
+    // output current in one update.
+    let render = finished(store, &w.one, &w.ada).await;
+    let first = output(&render);
+    store.insert_output(&first).await.unwrap();
+    store.insert_output(&first).await.unwrap();
+    assert_eq!(store.output(first.id).await.unwrap(), Some(first.clone()));
+    let stale = w.report.revision + 5;
+    assert_eq!(
+        store
+            .activate_job_version(w.report.id, stale, w.one.id, Some(first.id), T0 + 10)
+            .await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(store.current_output(w.report.id).await.unwrap(), None);
+    let revision = store
+        .activate_job_version(
+            w.report.id,
+            w.report.revision,
+            w.one.id,
+            Some(first.id),
+            T0 + 10,
+        )
+        .await
+        .unwrap();
+    let now = store.space(w.report.id).await.unwrap().unwrap();
+    assert_eq!(now.revision, revision);
+    assert_eq!(now.active_version_id, Some(w.one.id));
+    assert_eq!(
+        store.current_output(w.report.id).await.unwrap(),
+        Some(first.clone())
+    );
+
+    // An update of the space's other columns leaves the pointer.
+    let mut renamed = now.clone();
+    renamed.title = Some("Report".to_owned());
+    let now = store.update_space(&renamed).await.unwrap();
+    assert_eq!(
+        store.current_output(w.report.id).await.unwrap(),
+        Some(first.clone())
+    );
+
+    // A later run of the active version publishes, and the output it
+    // replaces is marked.
+    let again = finished(store, &w.one, &w.ada).await;
+    let second = output(&again);
+    store.insert_output(&second).await.unwrap();
+    assert!(store.publish_output(second.id, T0 + 20).await.unwrap());
+    assert!(
+        store.publish_output(second.id, T0 + 21).await.unwrap(),
+        "asking again is fine"
+    );
+    assert_eq!(
+        store.current_output(w.report.id).await.unwrap(),
+        Some(second.clone())
+    );
+    assert_eq!(
+        store.output(first.id).await.unwrap().unwrap().superseded_at,
+        Some(T0 + 20)
+    );
+    let after = store.space(w.report.id).await.unwrap().unwrap();
+    assert_eq!(
+        after.revision, now.revision,
+        "publishing does not make a person's edit of the space conflict"
+    );
+    assert_eq!(
+        store.list_outputs(w.report.id).await.unwrap(),
+        [
+            second.clone(),
+            Output {
+                superseded_at: Some(T0 + 20),
+                ..first.clone()
+            }
+        ]
+    );
+    // Inserting the first again, as a repeat after an unknown outcome,
+    // still succeeds although it was superseded since.
+    store.insert_output(&first).await.unwrap();
+
+    // A new version without a render: active, nothing served.
+    let two = store.insert_version(&version(&w.files)).await.unwrap();
+    let revision = store
+        .activate_job_version(w.report.id, after.revision, two.id, None, T0 + 30)
+        .await
+        .unwrap();
+    assert_eq!(store.current_output(w.report.id).await.unwrap(), None);
+    assert_eq!(
+        store
+            .output(second.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .superseded_at,
+        Some(T0 + 30)
+    );
+
+    // A rollback makes an earlier output current again.
+    let revision = store
+        .activate_job_version(w.report.id, revision, w.one.id, Some(first.id), T0 + 40)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.current_output(w.report.id).await.unwrap(),
+        Some(first.clone()),
+        "current again, so no longer marked as superseded"
+    );
+
+    // The current output cannot be deleted; another can.
+    assert_eq!(store.delete_output(first.id).await, Err(StoreError::InUse));
+    store.delete_output(second.id).await.unwrap();
+    store.delete_output(second.id).await.unwrap();
+    assert_eq!(store.output(second.id).await.unwrap(), None);
+    assert_eq!(
+        store.publish_output(second.id, T0).await,
+        Err(StoreError::NotFound)
+    );
+    // An output of another space cannot become this one's.
+    let other = space("other", &w.ada);
+    store.insert_space(&other).await.unwrap();
+    assert_eq!(
+        store
+            .activate_job_version(other.id, other.revision, w.one.id, Some(first.id), T0)
+            .await,
+        Err(StoreError::NotFound)
+    );
+    // One run has one output.
+    let mut twice = first.clone();
+    twice.id = OutputId::new();
+    assert!(store.insert_output(&twice).await.is_err());
+
+    store
+        .delete_space_cascade(w.report.id, revision)
+        .await
+        .unwrap();
+    assert_eq!(store.output(first.id).await.unwrap(), None);
+}
+
+/// Rule 3 of publishing: an old run that finishes late never replaces
+/// newer output, and a run of a version that is no longer active never
+/// publishes.
+pub async fn an_old_run_never_replaces_newer_output<S: Store>(store: &S) {
+    let w = world(store).await;
+    let revision = store
+        .activate_job_version(w.report.id, w.report.revision, w.one.id, None, T0)
+        .await
+        .unwrap();
+    // Two runs of one version; the later one finishes first.
+    let early = finished(store, &w.one, &w.ada).await;
+    let late = finished(store, &w.one, &w.ada).await;
+    assert!(early.id < late.id);
+    let of_late = output(&late);
+    store.insert_output(&of_late).await.unwrap();
+    assert!(store.publish_output(of_late.id, T0 + 1).await.unwrap());
+    let of_early = output(&early);
+    store.insert_output(&of_early).await.unwrap();
+    assert!(!store.publish_output(of_early.id, T0 + 2).await.unwrap());
+    assert_eq!(
+        store.current_output(w.report.id).await.unwrap(),
+        Some(of_late.clone())
+    );
+    assert_eq!(
+        store
+            .output(of_early.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .superseded_at,
+        None,
+        "it never was current"
+    );
+
+    // A new version becomes active while a run of the old one is going.
+    let two = store.insert_version(&version(&w.files)).await.unwrap();
+    let straggler = finished(store, &w.one, &w.ada).await;
+    store
+        .activate_job_version(w.report.id, revision, two.id, Some(of_late.id), T0 + 3)
+        .await
+        .unwrap();
+    let of_straggler = output(&straggler);
+    store.insert_output(&of_straggler).await.unwrap();
+    assert!(!store.publish_output(of_straggler.id, T0 + 4).await.unwrap());
+    assert_eq!(
+        store.current_output(w.report.id).await.unwrap(),
+        Some(of_late)
+    );
+
+    // Many at once: whatever the order, the newest wins.
+    let mut ids = Vec::new();
+    for _ in 0..8 {
+        let row = finished(store, &two, &w.ada).await;
+        let out = output(&row);
+        store.insert_output(&out).await.unwrap();
+        ids.push(out.id);
+    }
+    let newest = *ids.last().unwrap();
+    let mut shuffled = ids.clone();
+    shuffled.swap(0, 7);
+    shuffled.swap(2, 5);
+    let p = |n: usize| store.publish_output(shuffled[n], T0 + 5);
+    let results = tokio::join!(p(0), p(1), p(2), p(3), p(4), p(5), p(6), p(7));
+    let results = [
+        results.0, results.1, results.2, results.3, results.4, results.5, results.6, results.7,
+    ];
+    assert!(results.iter().all(Result::is_ok));
+    assert_eq!(
+        store.current_output(w.report.id).await.unwrap().unwrap().id,
+        newest
+    );
+}
+
+pub async fn pruning_runs<S: Store>(store: &S) {
+    let w = world(store).await;
+    let mut all = Vec::new();
+    for _ in 0..6 {
+        all.push(finished(store, &w.one, &w.ada).await);
+    }
+    // The oldest has an output that is still stored; the second is what a
+    // retry and a deployment refer to.
+    store.insert_output(&output(&all[0])).await.unwrap();
+    let mut retry = run(&w.one, &w.ada);
+    retry.retry_of = Some(all[1].id);
+    retry.attempt = 2;
+    store.insert_run(&retry).await.unwrap();
+    let deploy = deployment(&w.files, &w.ada);
+    store.lock_space(&deploy).await.unwrap();
+    store
+        .set_deployment_run(deploy.id, all[1].id, T0)
+        .await
+        .unwrap();
+
+    // Seven runs; the newest three are kept: the waiting retry and two
+    // finished ones. Of the four older ones, the one with an output stays.
+    let pruned = store.prune_runs(w.report.id, 3, T0 + 50).await.unwrap();
+    assert_eq!(pruned, [all[1].id, all[2].id, all[3].id]);
+    let left: Vec<RunId> = store
+        .list_runs(w.report.id, None, 50)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(left, [retry.id, all[5].id, all[4].id, all[0].id]);
+    assert_eq!(store.run(retry.id).await.unwrap().unwrap().retry_of, None);
+    assert_eq!(
+        store.deployment(deploy.id).await.unwrap().unwrap().run_id,
+        None
+    );
+    assert_eq!(store.prune_runs(w.report.id, 3, T0 + 51).await.unwrap(), []);
+    // A run that is not over is never pruned, however many are newer.
+    assert_eq!(
+        store
+            .prune_runs(w.report.id, 0, T0 + 52)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(store.run(retry.id).await.unwrap().is_some());
+    assert!(store.run(all[0].id).await.unwrap().is_some());
+}

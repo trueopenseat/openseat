@@ -1784,7 +1784,7 @@ pub async fn versions<S: Store>(store: &S) {
     let one = store.insert_version(&wanted).await.unwrap();
     assert_eq!(one.number, 1);
     assert_eq!(store.version(one.id).await.unwrap(), Some(one.clone()));
-    assert_eq!(one.plan, super::plan());
+    assert_eq!(one.plan.service(), Some(&super::plan()));
     assert_eq!(one.settings.capacity.max_instances, Some(3));
     // A repeat stores nothing and returns the first number.
     assert_eq!(store.insert_version(&wanted).await.unwrap(), one);

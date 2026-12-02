@@ -1,0 +1,466 @@
+//! `runs` and `outputs`, and the two columns that point at them.
+
+use super::{
+    SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt,
+    repeated_insert, unmatched, word,
+};
+use crate::model::{Millis, Output, Run};
+use crate::repo::{RunRepo, StoreError, StoreResult};
+use openseat_types::api::runs::{RunState, RunTrigger};
+use openseat_types::id::{DeploymentId, OutputId, RunId, SpaceId, VersionId};
+use sqlx::sqlite::SqliteRow;
+
+/// The condition on `runs` that selects those that are over: the states
+/// for which [`RunState::is_terminal`] holds.
+const RUN_OVER: &str = "state NOT IN ('queued', 'running')";
+
+fn run_from(row: &SqliteRow) -> StoreResult<Run> {
+    let exit_code: Option<i64> = get(row, "exit_code")?;
+    Ok(Run {
+        id: parsed(row, "id")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+        revision: get(row, "revision")?,
+        space_id: parsed(row, "space_id")?,
+        version_id: parsed(row, "version_id")?,
+        version_number: get(row, "version_number")?,
+        trigger: word(row, "trigger", RunTrigger::parse)?,
+        retry_of: parsed_opt(row, "retry_of")?,
+        attempt: get(row, "attempt")?,
+        requested_by: parsed_opt(row, "requested_by")?,
+        state: word(row, "state", RunState::parse)?,
+        not_before: get(row, "not_before")?,
+        exit_code: exit_code
+            .map(|code| i32::try_from(code).map_err(|_| corrupt("exit_code", &code.to_string())))
+            .transpose()?,
+        reason: parsed_opt(row, "reason")?,
+        message: get(row, "message")?,
+        started_at: get(row, "started_at")?,
+        finished_at: get(row, "finished_at")?,
+        instance_id: parsed_opt(row, "instance_id")?,
+        node_id: get(row, "node_id")?,
+    })
+}
+
+fn output_from(row: &SqliteRow) -> StoreResult<Output> {
+    Ok(Output {
+        id: parsed(row, "id")?,
+        created_at: get(row, "created_at")?,
+        space_id: parsed(row, "space_id")?,
+        run_id: parsed(row, "run_id")?,
+        version_id: parsed(row, "version_id")?,
+        version_number: get(row, "version_number")?,
+        size: get(row, "size")?,
+        file_count: get(row, "file_count")?,
+        index_file: get(row, "index_file")?,
+        superseded_at: get(row, "superseded_at")?,
+    })
+}
+
+impl SqliteStore {
+    async fn run_on(&self, pool: &sqlx::SqlitePool, id: RunId) -> StoreResult<Option<Run>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM runs WHERE id = ?").bind(id.to_string()),
+            pool,
+            run_from,
+        )
+        .await
+    }
+
+    async fn output_on(
+        &self,
+        pool: &sqlx::SqlitePool,
+        id: OutputId,
+    ) -> StoreResult<Option<Output>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM outputs WHERE id = ?").bind(id.to_string()),
+            pool,
+            output_from,
+        )
+        .await
+    }
+}
+
+impl RunRepo for SqliteStore {
+    async fn insert_run(&self, run: &Run) -> StoreResult<()> {
+        let changed = execute(
+            sqlx::query(
+                "INSERT INTO runs (id, created_at, updated_at, revision, space_id, version_id,
+                    version_number, trigger, retry_of, attempt, requested_by, state, not_before,
+                    exit_code, reason, message, started_at, finished_at, instance_id, node_id)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(run.id.to_string())
+            .bind(run.created_at)
+            .bind(run.updated_at)
+            .bind(run.revision)
+            .bind(run.space_id.to_string())
+            .bind(run.version_id.to_string())
+            .bind(run.version_number)
+            .bind(run.trigger.as_str())
+            .bind(run.retry_of.map(|r| r.to_string()))
+            .bind(run.attempt)
+            .bind(run.requested_by.map(|u| u.to_string()))
+            .bind(run.state.as_str())
+            .bind(run.not_before)
+            .bind(run.exit_code)
+            .bind(run.reason.map(|c| c.as_str()))
+            .bind(&run.message)
+            .bind(run.started_at)
+            .bind(run.finished_at)
+            .bind(run.instance_id.as_ref().map(|i| i.to_string()))
+            .bind(&run.node_id),
+            &self.writer,
+        )
+        .await?;
+        if changed == 0 {
+            return repeated_insert(self.run_on(&self.writer, run.id).await?, run);
+        }
+        Ok(())
+    }
+
+    async fn run(&self, id: RunId) -> StoreResult<Option<Run>> {
+        self.run_on(&self.readers, id).await
+    }
+
+    async fn list_runs(
+        &self,
+        space: SpaceId,
+        before: Option<RunId>,
+        limit: u32,
+    ) -> StoreResult<Vec<Run>> {
+        // Ids are UUIDv7 in their canonical text, so their order as text
+        // is their order in time.
+        fetch_list(
+            sqlx::query(
+                "SELECT * FROM runs
+                 WHERE space_id = ?1 AND (?2 IS NULL OR id < ?2)
+                 ORDER BY id DESC LIMIT ?3",
+            )
+            .bind(space.to_string())
+            .bind(before.map(|b| b.to_string()))
+            .bind(limit),
+            &self.readers,
+            run_from,
+        )
+        .await
+    }
+
+    async fn list_unfinished_runs(&self) -> StoreResult<Vec<Run>> {
+        let sql = format!("SELECT * FROM runs WHERE NOT ({RUN_OVER}) ORDER BY id");
+        fetch_list(sqlx::query(&sql), &self.readers, run_from).await
+    }
+
+    async fn update_run(&self, run: &Run, expected: RunState) -> StoreResult<Run> {
+        let changed = execute(
+            sqlx::query(
+                "UPDATE runs SET updated_at = ?, revision = revision + 1, state = ?,
+                    not_before = ?, exit_code = ?, reason = ?, message = ?, started_at = ?,
+                    finished_at = ?, instance_id = ?
+                 WHERE id = ? AND revision = ? AND state = ?",
+            )
+            .bind(run.updated_at)
+            .bind(run.state.as_str())
+            .bind(run.not_before)
+            .bind(run.exit_code)
+            .bind(run.reason.map(|c| c.as_str()))
+            .bind(&run.message)
+            .bind(run.started_at)
+            .bind(run.finished_at)
+            .bind(run.instance_id.as_ref().map(|i| i.to_string()))
+            .bind(run.id.to_string())
+            .bind(run.revision)
+            .bind(expected.as_str()),
+            &self.writer,
+        )
+        .await?;
+        if changed == 0 {
+            return Err(unmatched(self.run_on(&self.writer, run.id).await?));
+        }
+        self.run_on(&self.writer, run.id)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    async fn prune_runs(&self, space: SpaceId, keep: u32, now: Millis) -> StoreResult<Vec<RunId>> {
+        let space = space.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let sql = format!(
+            "SELECT id FROM runs
+             WHERE space_id = ?1 AND {RUN_OVER}
+                AND id NOT IN (SELECT id FROM runs WHERE space_id = ?1 ORDER BY id DESC LIMIT ?2)
+                AND id NOT IN (SELECT run_id FROM outputs WHERE space_id = ?1)
+             ORDER BY id"
+        );
+        let ids: Vec<String> = sqlx::query_scalar(&sql)
+            .bind(&space)
+            .bind(keep)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        let mut pruned = Vec::with_capacity(ids.len());
+        for id in &ids {
+            // What refers to the run forgets it; the run's record goes.
+            execute(
+                sqlx::query(
+                    "UPDATE deployments SET run_id = NULL, updated_at = ?,
+                        revision = revision + 1
+                     WHERE run_id = ?",
+                )
+                .bind(now)
+                .bind(id),
+                &mut *tx,
+            )
+            .await?;
+            execute(
+                sqlx::query("UPDATE runs SET retry_of = NULL WHERE retry_of = ?").bind(id),
+                &mut *tx,
+            )
+            .await?;
+            execute(
+                sqlx::query("DELETE FROM runs WHERE id = ?").bind(id),
+                &mut *tx,
+            )
+            .await?;
+            pruned.push(id.parse().map_err(|_| corrupt("id", id))?);
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(pruned)
+    }
+
+    async fn set_deployment_run(
+        &self,
+        deployment: DeploymentId,
+        run: RunId,
+        now: Millis,
+    ) -> StoreResult<()> {
+        let changed = execute(
+            sqlx::query(
+                "UPDATE deployments SET run_id = ?, updated_at = ?, revision = revision + 1
+                 WHERE id = ?",
+            )
+            .bind(run.to_string())
+            .bind(now)
+            .bind(deployment.to_string()),
+            &self.writer,
+        )
+        .await?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn insert_output(&self, output: &Output) -> StoreResult<()> {
+        let changed = execute(
+            sqlx::query(
+                "INSERT INTO outputs (id, created_at, space_id, run_id, version_id,
+                    version_number, size, file_count, index_file, superseded_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(output.id.to_string())
+            .bind(output.created_at)
+            .bind(output.space_id.to_string())
+            .bind(output.run_id.to_string())
+            .bind(output.version_id.to_string())
+            .bind(output.version_number)
+            .bind(output.size)
+            .bind(output.file_count)
+            .bind(&output.index_file)
+            .bind(output.superseded_at),
+            &self.writer,
+        )
+        .await?;
+        if changed == 0 {
+            // A repeat is the same output, whatever became of it since.
+            let stored = self
+                .output_on(&self.writer, output.id)
+                .await?
+                .map(|stored| Output {
+                    superseded_at: output.superseded_at,
+                    ..stored
+                });
+            return repeated_insert(stored, output);
+        }
+        Ok(())
+    }
+
+    async fn output(&self, id: OutputId) -> StoreResult<Option<Output>> {
+        self.output_on(&self.readers, id).await
+    }
+
+    async fn list_outputs(&self, space: SpaceId) -> StoreResult<Vec<Output>> {
+        fetch_list(
+            sqlx::query("SELECT * FROM outputs WHERE space_id = ? ORDER BY id DESC")
+                .bind(space.to_string()),
+            &self.readers,
+            output_from,
+        )
+        .await
+    }
+
+    async fn current_output(&self, space: SpaceId) -> StoreResult<Option<Output>> {
+        fetch_opt(
+            sqlx::query(
+                "SELECT outputs.* FROM outputs
+                 JOIN spaces ON spaces.current_output_id = outputs.id
+                 WHERE spaces.id = ?",
+            )
+            .bind(space.to_string()),
+            &self.readers,
+            output_from,
+        )
+        .await
+    }
+
+    async fn publish_output(&self, output: OutputId, now: Millis) -> StoreResult<bool> {
+        let id = output.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let Some(stored) = fetch_opt(
+            sqlx::query("SELECT * FROM outputs WHERE id = ?").bind(&id),
+            &mut *tx,
+            output_from,
+        )
+        .await?
+        else {
+            return Err(StoreError::NotFound);
+        };
+        let space = stored.space_id.to_string();
+        let previous: Option<Option<String>> =
+            sqlx::query_scalar("SELECT current_output_id FROM spaces WHERE id = ?")
+                .bind(&space)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        let previous = previous.flatten();
+        if previous.as_deref() == Some(id.as_str()) {
+            return Ok(true);
+        }
+        // The decision is one statement: the version is still the active
+        // one, and what is current, if anything, is of an earlier run.
+        let changed = execute(
+            sqlx::query(
+                "UPDATE spaces SET current_output_id = ?1
+                 WHERE id = ?2 AND active_version_id = ?3
+                    AND (current_output_id IS NULL
+                        OR (SELECT run_id FROM outputs WHERE id = spaces.current_output_id) < ?4)",
+            )
+            .bind(&id)
+            .bind(&space)
+            .bind(stored.version_id.to_string())
+            .bind(stored.run_id.to_string()),
+            &mut *tx,
+        )
+        .await?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        switch_marks(&mut tx, previous.as_deref(), Some(&id), now).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(true)
+    }
+
+    async fn activate_job_version(
+        &self,
+        space: SpaceId,
+        revision: i64,
+        version: VersionId,
+        output: Option<OutputId>,
+        now: Millis,
+    ) -> StoreResult<i64> {
+        let space = space.to_string();
+        let output = output.map(|o| o.to_string());
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let stored: Option<(i64, Option<String>)> =
+            sqlx::query_as("SELECT revision, current_output_id FROM spaces WHERE id = ?")
+                .bind(&space)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        let previous = match stored {
+            None => return Err(StoreError::NotFound),
+            Some((stored, _)) if stored != revision => return Err(StoreError::Conflict),
+            Some((_, previous)) => previous,
+        };
+        if let Some(output) = &output {
+            let of_space: Option<i64> =
+                sqlx::query_scalar("SELECT 1 FROM outputs WHERE id = ? AND space_id = ?")
+                    .bind(output)
+                    .bind(&space)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(map_error)?;
+            if of_space.is_none() {
+                return Err(StoreError::NotFound);
+            }
+        }
+        execute(
+            sqlx::query(
+                "UPDATE spaces SET active_version_id = ?, current_output_id = ?, updated_at = ?,
+                    revision = revision + 1
+                 WHERE id = ?",
+            )
+            .bind(version.to_string())
+            .bind(&output)
+            .bind(now)
+            .bind(&space),
+            &mut *tx,
+        )
+        .await?;
+        if previous != output {
+            switch_marks(&mut tx, previous.as_deref(), output.as_deref(), now).await?;
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(revision + 1)
+    }
+
+    async fn delete_output(&self, id: OutputId) -> StoreResult<()> {
+        let id = id.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        // `spaces.current_output_id` is not a declared reference, so the
+        // database would not refuse this by itself.
+        let current: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM spaces WHERE current_output_id = ?")
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        if current.is_some() {
+            return Err(StoreError::InUse);
+        }
+        execute(
+            sqlx::query("DELETE FROM outputs WHERE id = ?").bind(&id),
+            &mut *tx,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)
+    }
+}
+
+/// Records that the pointer went from one output to another.
+async fn switch_marks(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    previous: Option<&str>,
+    current: Option<&str>,
+    now: Millis,
+) -> StoreResult<()> {
+    if let Some(previous) = previous {
+        execute(
+            sqlx::query("UPDATE outputs SET superseded_at = ? WHERE id = ?")
+                .bind(now)
+                .bind(previous),
+            &mut **tx,
+        )
+        .await?;
+    }
+    if let Some(current) = current {
+        execute(
+            sqlx::query("UPDATE outputs SET superseded_at = NULL WHERE id = ?").bind(current),
+            &mut **tx,
+        )
+        .await?;
+    }
+    Ok(())
+}

@@ -91,6 +91,10 @@ impl RunState {
             RunState::Lost => "lost",
         }
     }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|state| state.as_str() == text)
+    }
 }
 
 /// What asked for a run.
@@ -101,6 +105,30 @@ pub enum RunTrigger {
     Deploy,
     Rollback,
     Retry,
+}
+
+impl RunTrigger {
+    pub const ALL: [RunTrigger; 4] = [
+        RunTrigger::Api,
+        RunTrigger::Deploy,
+        RunTrigger::Rollback,
+        RunTrigger::Retry,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RunTrigger::Api => "api",
+            RunTrigger::Deploy => "deploy",
+            RunTrigger::Rollback => "rollback",
+            RunTrigger::Retry => "retry",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|trigger| trigger.as_str() == text)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
