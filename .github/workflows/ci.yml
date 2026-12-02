@@ -144,6 +144,13 @@ jobs:
         run: chmod o+rx "$HOME" "$HOME/work" "$HOME/work/openseat" "$GITHUB_WORKSPACE"
       - name: Host tests
         run: sudo --preserve-env=PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" OPENSEAT_TEST_PYTHON=/opt/openseat-python/cpython-3.13-linux-x86_64-gnu/bin/python3.13 scripts/host-tests.sh --on-host
+      # Whether AppArmor confined pasta while the tests above ran.
+      - name: AppArmor and pasta
+        if: always()
+        run: |
+          sudo aa-status 2>/dev/null | grep -i -E 'profiles are in enforce|pasta|passt' || echo "no AppArmor profile names pasta here"
+          ls /etc/apparmor.d | grep -i -E 'passt|pasta' || true
+          sudo dmesg 2>/dev/null | grep -i -E 'apparmor.*(pasta|passt)' | tail -5 || true
       - name: Helper logs
         if: failure()
         run: sudo sh -c 'tail -n 200 target/host-tests/run-*/*.log' || true
