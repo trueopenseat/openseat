@@ -465,7 +465,7 @@ impl Backend for SystemdBackend {
     }
 
     async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
-        Ok(self.client.run_status(&run.instance_id).await?)
+        Ok(self.client.run_status(run.run_id, &run.instance_id).await?)
     }
 
     async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {

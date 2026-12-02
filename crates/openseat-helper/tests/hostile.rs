@@ -2627,6 +2627,7 @@ impl Run {
 
     fn status(&self, world: &World) -> RunStatus {
         match world.done(Operation::RunStatus {
+            run_id: self.id,
             instance_id: self.instance.clone(),
         }) {
             Reply::Run { status } => status,
@@ -2701,13 +2702,15 @@ fn a_run_is_a_unit_of_the_spaces_user_with_a_time_limit_and_a_result_only_root_c
     let writable: Vec<&str> = writable.iter().map(|b| b.source.as_str()).collect();
     for path in [
         &run.data_dir,
-        &result_dir,
         &run.scratch.join("work"),
         &run.scratch.join("output"),
     ] {
         assert!(writable.contains(&path.to_str().unwrap()), "{path:?}");
     }
-    assert_eq!(writable.len(), 4);
+    // The result directory is not shown to the run at all: systemd runs
+    // the program that writes the result as root, outside the run's view.
+    assert!(!writable.contains(&result_dir.to_str().unwrap()));
+    assert_eq!(writable.len(), 3);
     let Some(Value::Binds(read_only)) = unit.get("BindReadOnlyPaths") else {
         panic!()
     };
@@ -2761,7 +2764,7 @@ fn a_run_cannot_forge_its_result() {
     // A result directory that is not root's is not believed: here the
     // Hub's user, or a run, replaced it.
     let dir = run.run_dir.join("result");
-    std::fs::remove_dir(&dir).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(
         dir.join("result"),
@@ -2777,6 +2780,7 @@ fn a_run_cannot_forge_its_result() {
     );
     world.refused(
         Operation::RunStatus {
+            run_id: run.id,
             instance_id: run.instance.clone(),
         },
         HelperErrorCode::Refused,
@@ -2788,6 +2792,7 @@ fn a_run_cannot_forge_its_result() {
     symlink(&world.victim.file, dir.join("result")).unwrap();
     world.refused(
         Operation::RunStatus {
+            run_id: run.id,
             instance_id: run.instance.clone(),
         },
         HelperErrorCode::Refused,

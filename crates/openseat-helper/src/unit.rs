@@ -1116,7 +1116,10 @@ pub fn run(host: &Host, p: &RunParams<'_>) -> Unit {
     if let Some(environment) = &p.environment {
         extra.push(environment.path);
     }
-    let mut writable = vec![Bind::same(p.data.path), Bind::same(p.result_dir)];
+    // The result directory is not shown to the run: the program that
+    // writes the result is run by systemd as root, outside the run's view
+    // of the filesystem.
+    let mut writable = vec![Bind::same(p.data.path)];
     let mut checked = vec![p.bundle];
     checked.extend(p.environment);
     checked.push(p.data);

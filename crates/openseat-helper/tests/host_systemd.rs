@@ -1866,6 +1866,7 @@ impl HostRun {
 
     fn status(&self, world: &World) -> RunStatus {
         match world.done(Operation::RunStatus {
+            run_id: self.id,
             instance_id: self.instance.clone(),
         }) {
             Reply::Run { status } => status,
@@ -2058,6 +2059,7 @@ fn a_run_goes_to_its_end_in_a_unit_of_the_spaces_user_and_its_output_is_handed_o
 
     // --- a run nobody started ---
     let never = Operation::RunStatus {
+        run_id: RunId::new(),
         instance_id: InstanceId::new(),
     };
     assert_eq!(

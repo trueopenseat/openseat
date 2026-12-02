@@ -5,21 +5,45 @@
 //! other people by the Hub's own process, so it may hold nothing but
 //! regular files and directories.
 //!
-//! The walk is made twice. The first pass changes nothing and refuses a
-//! tree that holds anything else: a link, a pipe, a socket, a device, a
-//! file with a set-user-id or set-group-id bit, a file with more than one
-//! hard link, an entry that does not belong to the run's user, a mount
-//! point, more than `MAX_DEPTH` levels, or more files or bytes than the
-//! operator allows. Only a tree that passed is touched: the second pass
-//! opens every entry again, looks at what it opened, and changes owner
-//! and mode on that same open file.
+//! Nothing of the run's own tree is ever handed over. The space's user
+//! is the same for every run of a space, so while one run is finished
+//! another process of that user may be alive and may hold descriptors of
+//! directories and files of the tree: a file it opened for writing stays
+//! writable whatever its owner and mode become, and a directory it holds
+//! lets it add entries while the tree is walked. So the output is
+//! **copied**:
+//!
+//! 1.  A first walk changes nothing and refuses a tree that holds anything
+//!     but regular files and directories: a link, a pipe, a socket, a
+//!     device, a file with a set-user-id or set-group-id bit, a file with
+//!     more than one hard link, an entry that does not belong to the run's
+//!     user, a mount point, more than `MAX_DEPTH` levels, or more files or
+//!     bytes than the operator allows.
+//! 2.  A second walk makes a new tree beside the run's. Every directory
+//!     and file of it is created by the helper, as root, in a directory
+//!     the run's user cannot enter, so no process of that user ever had a
+//!     descriptor of any of it and no directory of it was ever writable by
+//!     that user. Each source entry is opened again and checked on the
+//!     open file, owner included; a file's bytes are read from that open
+//!     file, and the limits count the bytes and entries actually copied.
+//!     Each new entry is then given to the Hub's user, read-only. The top
+//!     comes last: a top that belongs to the Hub's user is a finished
+//!     copy.
+//! 3.  The run's tree is moved aside, the copy takes its name, and the
+//!     run's tree is removed.
+//!
+//! What a process of the run's user changes in the source while it is
+//! copied can change what the copy holds, never more than the limits and
+//! never anything but file bytes and names: that is what the run could
+//! have written anyway. After step 2 nothing it holds reaches the copy.
+//!
+//! The copy needs the space of the output a second time until the run's
+//! tree is removed.
 //!
 //! Every directory is opened relative to its already open parent with
 //! `openat2` and `RESOLVE_BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV`,
 //! so no link is followed and no mount is crossed, whatever is swapped in
-//! between the two passes. The run's unit has ended before this is called
-//! and no process of it is left; the second pass still trusts nothing the
-//! first one saw.
+//! while the walks run.
 
 use crate::files::Owner;
 use rustix::fs::{AtFlags, Dir, FileType, Gid, Mode, OFlags, ResolveFlags, Stat, Uid};
@@ -81,17 +105,6 @@ impl std::fmt::Display for OutputError {
 
 type Verdict<T> = Result<T, OutputError>;
 
-#[derive(Clone, Copy)]
-enum Pass {
-    /// Changes nothing. Every entry must belong to this user.
-    Check {
-        owner: u32,
-    },
-    HandOver {
-        to: Owner,
-    },
-}
-
 fn kind(stat: &Stat) -> &'static str {
     match FileType::from_raw_mode(stat.st_mode) {
         FileType::Symlink => "a symbolic link",
@@ -138,17 +151,34 @@ fn refused(at: &[OsString], why: impl std::fmt::Display) -> OutputError {
     OutputError::Refused(format!("`{}` {why}", shown(at)))
 }
 
+/// The name, beside an output, of the copy while it is made.
+pub fn staging_name(name: &OsStr) -> OsString {
+    let mut staging = name.to_os_string();
+    staging.push(".handed");
+    staging
+}
+
+/// The name, beside an output, of the run's own tree once the copy has
+/// taken its place.
+pub fn replaced_name(name: &OsStr) -> OsString {
+    let mut replaced = name.to_os_string();
+    replaced.push(".replaced");
+    replaced
+}
+
 struct Walk {
     limits: OutputLimits,
-    pass: Pass,
+    /// Every entry must belong to this user.
+    owner: u32,
+    /// The user the copy is given to. `None` for the walk that only
+    /// checks.
+    to: Option<Owner>,
     seen: Counted,
 }
 
 impl Walk {
     fn owned(&self, stat: &Stat, at: &[OsString]) -> Verdict<()> {
-        if let Pass::Check { owner } = self.pass
-            && stat.st_uid != owner
-        {
+        if stat.st_uid != self.owner {
             return Err(refused(
                 at,
                 format!("belongs to user {}, not to the run's user", stat.st_uid),
@@ -157,20 +187,15 @@ impl Walk {
         Ok(())
     }
 
-    fn file(&mut self, stat: &Stat, at: &[OsString]) -> Verdict<()> {
+    /// The rules for a file, without its size.
+    fn file_rules(&self, stat: &Stat, at: &[OsString]) -> Verdict<()> {
         if stat.st_mode & 0o6000 != 0 {
             return Err(refused(at, "has a set-user-id or set-group-id bit"));
         }
         if stat.st_nlink != 1 {
             return Err(refused(at, "has more than one hard link"));
         }
-        self.owned(stat, at)?;
-        self.seen.files += 1;
-        self.seen.bytes = self
-            .seen
-            .bytes
-            .saturating_add(u64::try_from(stat.st_size).unwrap_or(u64::MAX));
-        self.within()
+        self.owned(stat, at)
     }
 
     fn within(&self) -> Verdict<()> {
@@ -192,7 +217,55 @@ impl Walk {
         Ok(())
     }
 
-    fn directory(&mut self, dir: BorrowedFd<'_>, at: &mut Vec<OsString>) -> Verdict<()> {
+    /// Copies an open source file into a new file `name` of `dest`. The
+    /// limit counts what is read, not what the file said its size was: a
+    /// file that grows while it is read ends the copy at the limit.
+    fn copy_file(
+        &mut self,
+        source: &OwnedFd,
+        dest: BorrowedFd<'_>,
+        name: &OsStr,
+        to: Owner,
+        at: &[OsString],
+    ) -> Verdict<()> {
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
+        let target = rustix::fs::openat2(
+            dest,
+            name,
+            flags | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::from_bits_truncate(0o600),
+            RESOLVE,
+        )
+        .map_err(|e| failed("create the copy of", at, e))?;
+        let mut buffer = vec![0u8; 256 * 1024];
+        loop {
+            let read = match rustix::io::read(source, &mut buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(Errno::INTR) => continue,
+                Err(e) => return Err(failed("read", at, e)),
+            };
+            self.seen.bytes = self.seen.bytes.saturating_add(read as u64);
+            self.within()?;
+            let mut rest = &buffer[..read];
+            while !rest.is_empty() {
+                match rustix::io::write(&target, rest) {
+                    Ok(written) => rest = &rest[written..],
+                    Err(Errno::INTR) => {}
+                    Err(e) => return Err(failed("write the copy of", at, e)),
+                }
+            }
+        }
+        change(&target, to, FILE_MODE, at)
+    }
+
+    /// Walks `dir`. With `dest`, every entry is also made in it.
+    fn directory(
+        &mut self,
+        dir: BorrowedFd<'_>,
+        dest: Option<BorrowedFd<'_>>,
+        at: &mut Vec<OsString>,
+    ) -> Verdict<()> {
         if at.len() >= MAX_DEPTH {
             return Err(OutputError::Refused(format!(
                 "the output is deeper than {MAX_DEPTH} directories"
@@ -226,14 +299,21 @@ impl Walk {
                     self.owned(&stat, at)?;
                     self.seen.directories += 1;
                     self.within()?;
-                    self.directory(child.as_fd(), at)?;
-                    if let Pass::HandOver { to } = self.pass {
-                        change(&child, to, DIR_MODE, at)?;
+                    match (dest, self.to) {
+                        (Some(dest), Some(to)) => {
+                            // Root's, and nobody else's, until it is full.
+                            rustix::fs::mkdirat(dest, &name, Mode::from_bits_truncate(0o700))
+                                .map_err(|e| failed("create the copy of", at, e))?;
+                            let made = open_in(dest, &name, flags)
+                                .map_err(|e| failed("open the copy of", at, e))?;
+                            self.directory(child.as_fd(), Some(made.as_fd()), at)?;
+                            change(&made, to, DIR_MODE, at)?;
+                        }
+                        _ => self.directory(child.as_fd(), None, at)?,
                     }
                 }
-                FileType::RegularFile => match self.pass {
-                    Pass::Check { .. } => self.file(&hint, at)?,
-                    Pass::HandOver { to } => {
+                FileType::RegularFile => match (dest, self.to) {
+                    (Some(dest), Some(to)) => {
                         // `NONBLOCK`, so that a pipe swapped in cannot
                         // hold the helper.
                         let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY;
@@ -249,8 +329,19 @@ impl Walk {
                             return Err(refused(at, "was swapped for something else"));
                         }
                         // The same rules again, now on the open file.
-                        self.file(&stat, at)?;
-                        change(&file, to, FILE_MODE, at)?;
+                        self.file_rules(&stat, at)?;
+                        self.seen.files += 1;
+                        self.within()?;
+                        self.copy_file(&file, dest, &name, to, at)?;
+                    }
+                    _ => {
+                        self.file_rules(&hint, at)?;
+                        self.seen.files += 1;
+                        self.seen.bytes = self
+                            .seen
+                            .bytes
+                            .saturating_add(u64::try_from(hint.st_size).unwrap_or(u64::MAX));
+                        self.within()?;
                     }
                 },
                 _ => return Err(refused(at, format!("is {}", kind(&hint)))),
@@ -272,17 +363,6 @@ fn change(file: &OwnedFd, to: Owner, mode: u32, at: &[OsString]) -> Verdict<()> 
         .map_err(|e| failed("change the mode of", at, e))
 }
 
-fn pass(top: BorrowedFd<'_>, pass: Pass, limits: OutputLimits) -> Verdict<Counted> {
-    let mut walk = Walk {
-        limits,
-        pass,
-        seen: Counted::default(),
-    };
-    let mut at = Vec::new();
-    walk.directory(top, &mut at)?;
-    Ok(walk.seen)
-}
-
 fn open_top(parent: BorrowedFd<'_>, name: &OsStr) -> Verdict<(OwnedFd, Stat)> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK;
     let top = open_in(parent, name, flags).map_err(|e| match e {
@@ -297,23 +377,97 @@ fn open_top(parent: BorrowedFd<'_>, name: &OsStr) -> Verdict<(OwnedFd, Stat)> {
     Ok((top, stat))
 }
 
-/// Checks the tree `name` inside `parent`, which must belong to the user
-/// `from`, and changes nothing. Returns what it holds.
-pub fn check(parent: impl AsFd, name: &OsStr, from: u32, limits: OutputLimits) -> Verdict<Counted> {
-    let (top, stat) = open_top(parent.as_fd(), name)?;
+fn open_owned_top(parent: BorrowedFd<'_>, name: &OsStr, from: u32) -> Verdict<OwnedFd> {
+    let (top, stat) = open_top(parent, name)?;
     if stat.st_uid != from {
         return Err(OutputError::Refused(format!(
             "the output directory belongs to user {}, not to the run's user",
             stat.st_uid
         )));
     }
-    pass(top.as_fd(), Pass::Check { owner: from }, limits)
+    Ok(top)
 }
 
-/// Checks the tree `name` inside `parent` and, if it passes, gives it to
-/// `to`, read-only. A tree that is refused in the first pass is unchanged;
-/// one that is refused in the second may be partly changed. Either way
-/// the caller removes it.
+/// Checks the tree `name` inside `parent`, which must belong to the user
+/// `from`, and changes nothing. Returns what it holds.
+pub fn check(parent: impl AsFd, name: &OsStr, from: u32, limits: OutputLimits) -> Verdict<Counted> {
+    let top = open_owned_top(parent.as_fd(), name, from)?;
+    let mut walk = Walk {
+        limits,
+        owner: from,
+        to: None,
+        seen: Counted::default(),
+    };
+    walk.directory(top.as_fd(), None, &mut Vec::new())?;
+    Ok(walk.seen)
+}
+
+fn system(what: &str, e: impl std::fmt::Display) -> OutputError {
+    OutputError::Failed(format!("cannot {what}: {e}"))
+}
+
+/// Copies the tree `name` inside `parent`, which belongs to the user
+/// `from`, into a new tree with the staging name beside it, and gives the
+/// copy to `to`, read-only. The source is only read. `parent` must be a
+/// directory the user `from` cannot enter. Returns what was copied.
+pub fn copy(
+    parent: impl AsFd,
+    name: &OsStr,
+    from: u32,
+    to: Owner,
+    limits: OutputLimits,
+) -> Verdict<Counted> {
+    let parent = parent.as_fd();
+    let staging = staging_name(name);
+    // What an earlier attempt left is not continued.
+    crate::files::remove_tree(parent, &staging).map_err(|e| system("remove an old copy", e))?;
+    let top = open_owned_top(parent, name, from)?;
+    rustix::fs::mkdirat(parent, &staging, Mode::from_bits_truncate(0o700))
+        .map_err(|e| system("create the copy of the output", e))?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK;
+    let made =
+        open_in(parent, &staging, flags).map_err(|e| system("open the copy of the output", e))?;
+    let mut walk = Walk {
+        limits,
+        owner: from,
+        to: Some(to),
+        seen: Counted::default(),
+    };
+    walk.directory(top.as_fd(), Some(made.as_fd()), &mut Vec::new())?;
+    // Last: a top that is the Hub's is a copy that is complete.
+    change(&made, to, TOP_MODE, &[])?;
+    Ok(walk.seen)
+}
+
+/// Puts a finished copy where the output was: the run's own tree gets
+/// the replaced name, the copy gets `name`.
+pub fn put_in_place(parent: impl AsFd, name: &OsStr) -> Verdict<()> {
+    let parent = parent.as_fd();
+    let replaced = replaced_name(name);
+    crate::files::remove_tree(parent, &replaced)
+        .map_err(|e| system("remove an old output", e))?;
+    match rustix::fs::renameat(parent, name, parent, &replaced) {
+        Ok(()) | Err(Errno::NOENT) => {}
+        Err(e) => return Err(system("move the run's output aside", e)),
+    }
+    rustix::fs::renameat(parent, staging_name(name), parent, name)
+        .map_err(|e| system("put the copy of the output in its place", e))
+}
+
+/// Whether a finished copy waits beside a missing or replaced output: a
+/// staging tree whose top belongs to `to`. An earlier call was cut off
+/// after the copy was complete.
+pub fn finished_copy_waits(parent: impl AsFd, name: &OsStr, to: Owner) -> bool {
+    open_top(parent.as_fd(), &staging_name(name)).is_ok_and(|(_, stat)| stat.st_uid == to.uid)
+}
+
+/// Checks the tree `name` inside `parent` and, if it passes, replaces it
+/// with a copy that belongs to `to` and is read-only. A tree that is
+/// refused is unchanged; the caller removes it, and whatever has the
+/// staging or the replaced name.
+///
+/// The run's own tree is left under the replaced name for the caller to
+/// remove: that can take long, and nothing depends on it.
 pub fn hand_over(
     parent: impl AsFd,
     name: &OsStr,
@@ -323,9 +477,8 @@ pub fn hand_over(
 ) -> Verdict<Counted> {
     let parent = parent.as_fd();
     check(parent, name, from, limits)?;
-    let (top, _) = open_top(parent, name)?;
-    let counted = pass(top.as_fd(), Pass::HandOver { to }, limits)?;
-    change(&top, to, TOP_MODE, &[])?;
+    let counted = copy(parent, name, from, to, limits)?;
+    put_in_place(parent, name)?;
     Ok(counted)
 }
 

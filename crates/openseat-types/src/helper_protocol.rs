@@ -148,7 +148,10 @@ pub enum Operation {
         env_file: PathBuf,
     },
     /// What is known about a run: its result file, or its unit.
-    RunStatus { instance_id: InstanceId },
+    RunStatus {
+        run_id: RunId,
+        instance_id: InstanceId,
+    },
     /// End a run's time on the host: wait until its unit is gone, read
     /// the result, check and hand over the output if it is to be kept,
     /// and remove the working copy and the runtime directory.

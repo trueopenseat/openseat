@@ -236,9 +236,11 @@ impl HelperClient {
     /// Asks what is known about a run.
     pub async fn run_status(
         &self,
+        run_id: RunId,
         instance_id: &InstanceId,
     ) -> std::result::Result<RunStatus, HelperError> {
         let operation = Operation::RunStatus {
+            run_id,
             instance_id: instance_id.clone(),
         };
         match self.call(operation).await? {
