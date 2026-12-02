@@ -300,7 +300,22 @@ async fn stage_1_database(path: &std::path::Path) {
          VALUES ('018f0000-0000-7000-8000-000000000080', 64, 65, 6,
              '018f0000-0000-7000-8000-000000000050', '018f0000-0000-7000-8000-000000000060',
              '018f0000-0000-7000-8000-000000000001', 'succeeded', NULL, NULL,
-             '018f0000-0000-7000-8000-000000000070', 65, 'node-1');",
+             '018f0000-0000-7000-8000-000000000070', 65, 'node-1');
+         INSERT INTO spaces (id, created_at, updated_at, revision, name, type, kind, title,
+             owner_id, visibility, settings, active_version_id, secrets_revision, node_id)
+         VALUES ('018f0000-0000-7000-8000-000000000051', 66, 66, 1, 'empty', 'fastapi',
+             'service', NULL, '018f0000-0000-7000-8000-000000000001', 'private', '{}',
+             NULL, 0, 'node-1');
+         INSERT INTO content_sessions (id, created_at, updated_at, revision, session_id,
+             space_id, value_hash, expires_at)
+         VALUES ('018f0000-0000-7000-8000-000000000090', 70, 71, 2,
+             '018f0000-0000-7000-8000-000000000040', '018f0000-0000-7000-8000-000000000050',
+             'content-1', 9999999999999);
+         INSERT INTO auth_codes (id, created_at, updated_at, revision, code_hash, state_hash,
+             session_id, space_id, expires_at, used_at)
+         VALUES ('018f0000-0000-7000-8000-0000000000a0', 72, 72, 1, 'code-1', 'state-1',
+             '018f0000-0000-7000-8000-000000000040', '018f0000-0000-7000-8000-000000000050',
+             9999999999999, NULL);",
     )
     .execute(&pool)
     .await
@@ -318,7 +333,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     stage_1_database(&path).await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 3);
+    assert_eq!(SqliteStore::schema_version(), 4);
 
     // Every row is as it was.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
@@ -377,6 +392,72 @@ async fn a_stage_1_database_is_upgraded_in_place() {
         assert_eq!(store.list_unfinished_runs().await.unwrap(), []);
     }
 
+    // Every space of before has its generated address, which is primary,
+    // and a content session of before is good at that address.
+    {
+        use openseat_store::model::SessionAddress;
+        use openseat_store::repo::{AddressRepo, SpaceRepo};
+        use openseat_types::api::addresses::AddressKind;
+        let mut ids = Vec::new();
+        for name in ["sales", "empty"] {
+            let space = store.space_by_name(name).await.unwrap().unwrap();
+            let addresses = store.addresses_of_space(space.id).await.unwrap();
+            assert_eq!(addresses.len(), 1, "{name}");
+            let address = &addresses[0];
+            assert_eq!(address.value.as_str(), name);
+            assert_eq!(address.kind, AddressKind::Generated);
+            assert!(address.is_primary);
+            assert_eq!(
+                (address.created_at, address.revision),
+                (space.created_at, 1)
+            );
+            // The id the migration made is one the Hub reads.
+            assert_eq!(
+                store.address(address.id).await.unwrap().as_ref(),
+                Some(address)
+            );
+            assert_eq!(address.id.to_string().len(), 36);
+            ids.push((space.id, address.id));
+        }
+        assert_ne!(ids[0].1, ids[1].1);
+        let content = store
+            .content_session_by_hash("content-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            content.at,
+            Some(SessionAddress {
+                space_id: ids[0].0,
+                address_id: ids[0].1
+            })
+        );
+        assert_eq!(
+            (content.created_at, content.updated_at, content.revision),
+            (70, 71, 2)
+        );
+        // A code of before names no address; nothing accepts it.
+        let code = store.auth_code_by_hash("code-1").await.unwrap().unwrap();
+        assert_eq!((code.space_id, code.address_id), (ids[0].0, None));
+        // An alias can be added to a space of before, and a name of
+        // before cannot become an alias.
+        let alias = |value: &str| openseat_store::model::Address {
+            id: openseat_types::id::AddressId::new(),
+            created_at: NOW,
+            updated_at: NOW,
+            revision: 1,
+            space_id: ids[0].0,
+            kind: AddressKind::Alias,
+            value: value.parse().unwrap(),
+            is_primary: false,
+        };
+        assert_eq!(
+            store.insert_alias(&alias("empty"), 5).await,
+            Err(StoreError::NameTaken)
+        );
+        store.insert_alias(&alias("shop"), 5).await.unwrap();
+    }
+
     // The new tables are there, and references are enforced again.
     assert_eq!(store.list_provider_records().await.unwrap(), []);
     let mut without_password = conformance_user();
@@ -405,7 +486,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(applied, [1, 2, 3]);
+    assert_eq!(applied, [1, 2, 3, 4]);
     let broken = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&pool)
         .await

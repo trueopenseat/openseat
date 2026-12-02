@@ -1,8 +1,9 @@
 //! Cases with more than one writer.
 
-use super::{T0, auth_code, bundle, deployment, device_code, session, space, user, version};
+use super::{T0, alias, auth_code, bundle, deployment, device_code, session, space, user, version};
 use crate::model::{
-    AttemptPolicy, DeploymentState, DevicePoll, LoginAttempt, LoginReservation, SecretChange,
+    AliasAdded, AttemptPolicy, DeploymentState, DevicePoll, LoginAttempt, LoginReservation,
+    SecretChange,
 };
 use crate::repo::{Store, StoreError};
 use std::net::IpAddr;
@@ -436,4 +437,88 @@ pub async fn every_secret_change_raises_the_revision<S: Store + Clone + 'static>
         store.list_secrets(sales.id).await.unwrap().len(),
         WRITERS / 2
     );
+}
+
+/// Many spaces claim one alias at once. Exactly one gets it.
+pub async fn one_alias_claimed_for_many_spaces<S: Store + Clone + 'static>(store: &S) {
+    let owner = user("owner");
+    store.insert_user(&owner).await.unwrap();
+    let mut claims = Vec::new();
+    for n in 0..WRITERS {
+        let of = space(&format!("space-{n}"), &owner);
+        store.insert_space(&of).await.unwrap();
+        let store = store.clone();
+        claims.push(tokio::spawn(async move {
+            (of.id, store.insert_alias(&alias(&of, "shop"), 5).await)
+        }));
+    }
+    let mut winners = Vec::new();
+    for claim in claims {
+        match claim.await.unwrap() {
+            (id, Ok(AliasAdded::Added)) => winners.push(id),
+            (_, Err(StoreError::NameTaken)) => {}
+            (_, other) => panic!("neither added nor taken: {other:?}"),
+        }
+    }
+    assert_eq!(winners.len(), 1, "exactly one space gets the alias");
+    let stored = store.address_by_value("shop").await.unwrap().unwrap();
+    assert_eq!(stored.space_id, winners[0]);
+}
+
+/// Many aliases are added to one space at once. No more are stored than
+/// the limit allows.
+pub async fn aliases_added_at_one_moment_stay_within_the_limit<S: Store + Clone + 'static>(
+    store: &S,
+) {
+    let owner = user("owner");
+    store.insert_user(&owner).await.unwrap();
+    let sales = space("sales", &owner);
+    store.insert_space(&sales).await.unwrap();
+    let mut adds = Vec::new();
+    for n in 0..WRITERS {
+        let store = store.clone();
+        let one = alias(&sales, &format!("alias-{n}"));
+        adds.push(tokio::spawn(async move {
+            store.insert_alias(&one, 5).await.unwrap()
+        }));
+    }
+    let mut added = 0;
+    for add in adds {
+        if add.await.unwrap() == AliasAdded::Added {
+            added += 1;
+        }
+    }
+    assert_eq!(added, 5);
+    // The generated address and five aliases.
+    assert_eq!(store.addresses_of_space(sales.id).await.unwrap().len(), 6);
+}
+
+/// One name is claimed as a new space and as an alias of another space at
+/// once. Exactly one of the two gets it.
+pub async fn a_name_claimed_as_a_space_and_as_an_alias<S: Store + Clone + 'static>(store: &S) {
+    let owner = user("owner");
+    store.insert_user(&owner).await.unwrap();
+    let sales = space("sales", &owner);
+    store.insert_space(&sales).await.unwrap();
+    for n in 0..WRITERS {
+        let name = format!("name-{n}");
+        let new_space = space(&name, &owner);
+        let as_alias = alias(&sales, &name);
+        let (a, b) = (store.clone(), store.clone());
+        let insert = tokio::spawn(async move { a.insert_space(&new_space).await });
+        let add = tokio::spawn(async move { b.insert_alias(&as_alias, 100).await });
+        let (inserted, added) = (insert.await.unwrap(), add.await.unwrap());
+        match (&inserted, &added) {
+            (Ok(()), Err(StoreError::NameTaken)) => {
+                assert!(store.space_by_name(&name).await.unwrap().is_some());
+            }
+            (Err(StoreError::NameTaken), Ok(AliasAdded::Added)) => {
+                // The space was not stored without its address.
+                assert_eq!(store.space_by_name(&name).await.unwrap(), None);
+            }
+            other => panic!("both or neither got {name}: {other:?}"),
+        }
+        let holder = store.address_by_value(&name).await.unwrap().unwrap();
+        assert_eq!(inserted.is_err(), holder.space_id == sales.id);
+    }
 }

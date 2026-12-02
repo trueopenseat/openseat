@@ -2,6 +2,7 @@
 //! process.
 
 mod accounts;
+mod addresses;
 mod deploys;
 mod environments;
 mod events;
@@ -32,6 +33,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/sqlite/0001_initial.sql")),
     (2, include_str!("../../migrations/sqlite/0002_stage_2a.sql")),
     (3, include_str!("../../migrations/sqlite/0003_jobs.sql")),
+    (
+        4,
+        include_str!("../../migrations/sqlite/0004_addresses.sql"),
+    ),
 ];
 
 /// A store over one SQLite file.

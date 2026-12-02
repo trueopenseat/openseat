@@ -8,7 +8,7 @@ use crate::model::{
     AccessRule, Millis, Principal, Secret, SecretChange, Space, SpaceKind, SpaceRole,
 };
 use crate::repo::{AccessRepo, SpaceRepo, StoreError, StoreResult};
-use openseat_types::id::{EventId, SpaceId, UserId};
+use openseat_types::id::{AddressId, EventId, SpaceId, UserId};
 use openseat_types::project::Visibility;
 use sqlx::sqlite::SqliteRow;
 
@@ -75,6 +75,7 @@ pub(super) fn update_query(space: &Space) -> super::Query<'static> {
 
 impl SpaceRepo for SqliteStore {
     async fn insert_space(&self, space: &Space) -> StoreResult<()> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
         let done = sqlx::query(
             "INSERT INTO spaces (id, created_at, updated_at, revision, name, type, kind, title,
                 owner_id, visibility, settings, active_version_id, secrets_revision, node_id)
@@ -95,13 +96,31 @@ impl SpaceRepo for SqliteStore {
         .bind(space.active_version_id.map(|v| v.to_string()))
         .bind(space.secrets_revision)
         .bind(&space.node_id)
-        .execute(&self.writer)
+        .execute(&mut *tx)
         .await
         .map_err(map_error)?;
         if done.rows_affected() == 0 {
+            drop(tx);
             return repeated_insert(self.space_on(&self.writer, space.id).await?, space);
         }
-        Ok(())
+        // The address made from the name. Its value is unique over all
+        // addresses, so a name that is an alias of another space fails
+        // here, and the space is not inserted either.
+        execute(
+            sqlx::query(
+                "INSERT INTO addresses (id, created_at, updated_at, revision, space_id, kind,
+                    value, is_primary)
+                 VALUES (?, ?, ?, 1, ?, 'generated', ?, 1)",
+            )
+            .bind(AddressId::new().to_string())
+            .bind(space.created_at)
+            .bind(space.created_at)
+            .bind(space.id.to_string())
+            .bind(space.name.as_str()),
+            &mut *tx,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)
     }
 
     async fn space(&self, id: SpaceId) -> StoreResult<Option<Space>> {
@@ -165,16 +184,26 @@ impl SpaceRepo for SqliteStore {
     }
 
     async fn delete_space(&self, id: SpaceId, revision: i64) -> StoreResult<()> {
-        let done = sqlx::query("DELETE FROM spaces WHERE id = ? AND revision = ?")
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let stored: Option<i64> = sqlx::query_scalar("SELECT revision FROM spaces WHERE id = ?")
             .bind(id.to_string())
-            .bind(revision)
-            .execute(&self.writer)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(map_error)?;
-        if done.rows_affected() == 0 && self.space_on(&self.writer, id).await?.is_some() {
-            return Err(StoreError::Conflict);
+        match stored {
+            None => return Ok(()),
+            Some(stored) if stored != revision => return Err(StoreError::Conflict),
+            Some(_) => {}
         }
-        Ok(())
+        // If anything else still refers to the space, the delete of the
+        // space fails and its addresses stay with it.
+        for sql in [
+            "DELETE FROM addresses WHERE space_id = ?",
+            "DELETE FROM spaces WHERE id = ?",
+        ] {
+            execute(sqlx::query(sql).bind(id.to_string()), &mut *tx).await?;
+        }
+        tx.commit().await.map_err(map_error)
     }
 
     async fn delete_space_cascade(&self, id: SpaceId, revision: i64) -> StoreResult<()> {
@@ -194,6 +223,7 @@ impl SpaceRepo for SqliteStore {
         for sql in [
             "DELETE FROM auth_codes WHERE space_id = ?",
             "DELETE FROM content_sessions WHERE space_id = ?",
+            "DELETE FROM addresses WHERE space_id = ?",
             "DELETE FROM access_rules WHERE space_id = ?",
             "DELETE FROM secrets WHERE space_id = ?",
             "DELETE FROM changes WHERE space_id = ?",

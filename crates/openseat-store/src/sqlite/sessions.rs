@@ -1,7 +1,9 @@
 //! `sessions`, `content_sessions` and `auth_codes`.
 
-use super::{Query, SqliteStore, execute, fetch_opt, get, map_error, parsed, repeated_insert};
-use crate::model::{AuthCode, ContentSession, Millis, Session};
+use super::{
+    Query, SqliteStore, execute, fetch_opt, get, map_error, parsed, parsed_opt, repeated_insert,
+};
+use crate::model::{AuthCode, ContentSession, Millis, Session, SessionAddress};
 use crate::repo::{SessionRepo, StoreResult};
 use openseat_types::id::{SessionId, SpaceId, UserId};
 use sqlx::sqlite::SqliteRow;
@@ -26,7 +28,13 @@ fn content_session_from(row: &SqliteRow) -> StoreResult<ContentSession> {
         updated_at: get(row, "updated_at")?,
         revision: get(row, "revision")?,
         session_id: parsed(row, "session_id")?,
-        space_id: parsed(row, "space_id")?,
+        at: match (parsed_opt(row, "space_id")?, parsed_opt(row, "address_id")?) {
+            (Some(space_id), Some(address_id)) => Some(SessionAddress {
+                space_id,
+                address_id,
+            }),
+            _ => None,
+        },
         value_hash: get(row, "value_hash")?,
         expires_at: get(row, "expires_at")?,
     })
@@ -42,6 +50,7 @@ fn auth_code_from(row: &SqliteRow) -> StoreResult<AuthCode> {
         state_hash: get(row, "state_hash")?,
         session_id: parsed(row, "session_id")?,
         space_id: parsed(row, "space_id")?,
+        address_id: parsed_opt(row, "address_id")?,
         expires_at: get(row, "expires_at")?,
         used_at: get(row, "used_at")?,
     })
@@ -190,8 +199,8 @@ impl SessionRepo for SqliteStore {
         let changed = execute(
             sqlx::query(
                 "INSERT INTO content_sessions (id, created_at, updated_at, revision, session_id,
-                    space_id, value_hash, expires_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    space_id, address_id, value_hash, expires_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT (id) DO NOTHING",
             )
             .bind(session.id.to_string())
@@ -199,7 +208,8 @@ impl SessionRepo for SqliteStore {
             .bind(session.updated_at)
             .bind(session.revision)
             .bind(session.session_id.to_string())
-            .bind(session.space_id.to_string())
+            .bind(session.at.map(|at| at.space_id.to_string()))
+            .bind(session.at.map(|at| at.address_id.to_string()))
             .bind(&session.value_hash)
             .bind(session.expires_at),
             &self.writer,
@@ -250,8 +260,8 @@ impl SessionRepo for SqliteStore {
         let changed = execute(
             sqlx::query(
                 "INSERT INTO auth_codes (id, created_at, updated_at, revision, code_hash,
-                    state_hash, session_id, space_id, expires_at, used_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    state_hash, session_id, space_id, address_id, expires_at, used_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT (id) DO NOTHING",
             )
             .bind(code.id.to_string())
@@ -262,6 +272,7 @@ impl SessionRepo for SqliteStore {
             .bind(&code.state_hash)
             .bind(code.session_id.to_string())
             .bind(code.space_id.to_string())
+            .bind(code.address_id.map(|a| a.to_string()))
             .bind(code.expires_at)
             .bind(code.used_at),
             &self.writer,

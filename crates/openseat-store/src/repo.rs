@@ -13,17 +13,17 @@
 //!   at `now` if `expires_at > now`.
 
 use crate::model::{
-    AccessRule, AttemptPolicy, AuthCode, Bundle, Change, ChangeState, ContentSession, Deployment,
-    DeploymentState, DeviceCode, DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit,
-    Environment, EnvironmentState, Group, Identity, IdentityId, Lease, LoginAttempt,
-    LoginReservation, Millis, Output, Principal, ProviderRecord, Run, Secret, SecretChange,
-    Session, Space, Token, User, Version,
+    AccessRule, Address, AliasAdded, AttemptPolicy, AuthCode, Bundle, Change, ChangeState,
+    ContentSession, Deployment, DeploymentState, DeviceCode, DeviceCodeId, DevicePoll, DeviceStart,
+    DeviceStartLimit, Environment, EnvironmentState, Group, Identity, IdentityId, Lease,
+    LoginAttempt, LoginReservation, Millis, Output, Principal, ProviderRecord, Run, Secret,
+    SecretChange, Session, Space, Token, User, Version,
 };
 use openseat_types::api::runs::RunState;
 use openseat_types::event::Event;
 use openseat_types::id::{
-    BundleId, ChangeId, DeploymentId, EnvironmentId, EventId, GroupId, OutputId, RunId, SessionId,
-    SpaceId, TokenId, UserId, VersionId,
+    AddressId, BundleId, ChangeId, DeploymentId, EnvironmentId, EventId, GroupId, OutputId, RunId,
+    SessionId, SpaceId, TokenId, UserId, VersionId,
 };
 use openseat_types::{Error, ErrorCode};
 use std::fmt;
@@ -397,21 +397,24 @@ pub trait SessionRepo: Send + Sync {
 
 /// Spaces.
 pub trait SpaceRepo: Send + Sync {
+    /// Inserts the space with its generated address, which is primary.
+    /// Fails with [`StoreError::NameTaken`] when the name is the name or an
+    /// alias of another space.
     fn insert_space(&self, space: &Space) -> impl Future<Output = StoreResult<()>> + Send;
     fn space(&self, id: SpaceId) -> impl Future<Output = StoreResult<Option<Space>>> + Send;
     fn space_by_name(&self, name: &str) -> impl Future<Output = StoreResult<Option<Space>>> + Send;
     /// All spaces, ordered by name.
     fn list_spaces(&self) -> impl Future<Output = StoreResult<Vec<Space>>> + Send;
     fn update_space(&self, space: &Space) -> impl Future<Output = StoreResult<Space>> + Send;
-    /// Deletes the space if `revision` is the stored one. Deleting a space
-    /// that does not exist succeeds, so that the delete is safe to repeat.
+    /// Deletes the space and its addresses if `revision` is the stored one.
+    /// Deleting a space that does not exist succeeds, so that the delete is safe to repeat.
     fn delete_space(
         &self,
         id: SpaceId,
         revision: i64,
     ) -> impl Future<Output = StoreResult<()>> + Send;
-    /// Deletes the space if `revision` is the stored one, with its access
-    /// rules, secrets, content sessions, codes, deployments, changes,
+    /// Deletes the space if `revision` is the stored one, with its
+    /// addresses, access rules, secrets, content sessions, codes, deployments, changes,
     /// versions, bundles and private environments. Events are kept.
     /// Deleting a space that does not exist succeeds.
     fn delete_space_cascade(
@@ -419,6 +422,53 @@ pub trait SpaceRepo: Send + Sync {
         id: SpaceId,
         revision: i64,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+}
+
+/// The addresses of spaces. A space gets its generated address, which is its
+/// name, when it is inserted, and loses every address when it is deleted.
+pub trait AddressRepo: Send + Sync {
+    /// The addresses of a space: the generated one first, then the aliases
+    /// by value.
+    fn addresses_of_space(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Vec<Address>>> + Send;
+    fn address(&self, id: AddressId) -> impl Future<Output = StoreResult<Option<Address>>> + Send;
+    /// The address with this value, of whatever space.
+    fn address_by_value(
+        &self,
+        value: &str,
+    ) -> impl Future<Output = StoreResult<Option<Address>>> + Send;
+    /// Adds an alias, unless the space then had more than `limit` aliases.
+    /// The count and the insert are one step, so that requests at one
+    /// moment cannot pass the limit together. Fails with
+    /// [`StoreError::NameTaken`] when the value is an address already, of
+    /// this space or another, and with [`StoreError::NotFound`] when the
+    /// space does not exist. The address must be an alias that is not
+    /// primary.
+    fn insert_alias(
+        &self,
+        alias: &Address,
+        limit: u32,
+    ) -> impl Future<Output = StoreResult<AliasAdded>> + Send;
+    /// Removes an alias of the space, with the content sessions and codes
+    /// issued for it, and returns it. If it was the primary address, the
+    /// generated address is primary again. `None` when the space has no
+    /// such alias; the generated address is never removed.
+    fn delete_alias(
+        &self,
+        space: SpaceId,
+        value: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<Address>>> + Send;
+    /// Makes one address of the space the primary one and returns it.
+    /// `None` when the space has no such address.
+    fn set_primary_address(
+        &self,
+        space: SpaceId,
+        value: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<Address>>> + Send;
 }
 
 /// Access rules and secrets of spaces.
@@ -758,6 +808,7 @@ pub trait Store:
     + TokenRepo
     + SessionRepo
     + SpaceRepo
+    + AddressRepo
     + AccessRepo
     + DeploymentRepo
     + RunRepo
@@ -774,6 +825,7 @@ impl<T> Store for T where
         + TokenRepo
         + SessionRepo
         + SpaceRepo
+        + AddressRepo
         + AccessRepo
         + DeploymentRepo
         + RunRepo
