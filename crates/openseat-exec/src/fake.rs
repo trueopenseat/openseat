@@ -952,4 +952,91 @@ mod tests {
         Backend::remove_space(&fake, space).await.unwrap();
         assert!(fake.spaces().is_empty());
     }
+
+    #[tokio::test]
+    async fn runs_follow_their_script() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = FakeBackend::new();
+        let spec = |output: bool| {
+            let run_id = RunId::new();
+            RunSpec {
+                run_id,
+                instance_id: InstanceId::new(),
+                space_id: SpaceId::new(),
+                version_id: openseat_types::id::VersionId::new(),
+                command: vec!["true".into()],
+                env: BTreeMap::new(),
+                workdir: "/".into(),
+                bundle_path: "/".into(),
+                env_path: None,
+                interpreter_path: None,
+                space_data_path: "/".into(),
+                work_path: None,
+                output_path: output.then(|| tmp.path().join(run_id.to_string())),
+                tool_paths: Vec::new(),
+                limits: openseat_types::spec::Limits {
+                    cpu: 1.0,
+                    memory: openseat_types::units::ByteSize::from_gib(1),
+                    pids: 8,
+                },
+                network: openseat_types::settings::Network::Deny,
+                loopback: false,
+                timeout: openseat_types::units::Duration::from_secs(60),
+            }
+        };
+        // The default: success with an index page.
+        let run = Backend::start_run(&fake, spec(true)).await.unwrap();
+        let finished = Backend::finish_run(&fake, &run, true).await.unwrap();
+        let OutputTree::Accepted { path, files, .. } = &finished.output else {
+            panic!("{finished:?}");
+        };
+        assert_eq!(*files, 1);
+        assert!(path.join("index.html").is_file());
+        assert_eq!(
+            Backend::finish_run(&fake, &run, true).await.unwrap(),
+            finished
+        );
+        Backend::remove_run(&fake, &run).await.unwrap();
+        assert_eq!(fake.removed_runs(), vec![run.run_id]);
+        assert_eq!(
+            Backend::run_status(&fake, &run).await.unwrap(),
+            RunStatus::Lost
+        );
+
+        // A run that hangs is ended by a stop, and not as a success.
+        fake.push_run_behaviour(RunBehaviour::Hangs);
+        fake.push_run_behaviour(RunBehaviour::fails(2));
+        let hanging = Backend::start_run(&fake, spec(true)).await.unwrap();
+        assert_eq!(fake.running_runs(), vec![hanging.run_id]);
+        assert!(Backend::finish_run(&fake, &hanging, true).await.is_err());
+        assert!(Backend::remove_run(&fake, &hanging).await.is_err());
+        Backend::stop_run(&fake, &hanging, Duration::ZERO)
+            .await
+            .unwrap();
+        let finished = Backend::finish_run(&fake, &hanging, true).await.unwrap();
+        assert_eq!(finished.output, OutputTree::None);
+        let failing = Backend::start_run(&fake, spec(true)).await.unwrap();
+        assert_eq!(
+            Backend::run_status(&fake, &failing).await.unwrap(),
+            RunStatus::Ended {
+                end: RunEnd::Failed,
+                exit_code: Some(2)
+            }
+        );
+        fake.set_run_behaviour(RunBehaviour::Ends {
+            end: RunEnd::Success,
+            exit_code: Some(0),
+            output: FakeOutput::Refused("a link".into()),
+        });
+        let refused = Backend::start_run(&fake, spec(true)).await.unwrap();
+        assert_eq!(
+            Backend::finish_run(&fake, &refused, true)
+                .await
+                .unwrap()
+                .output,
+            OutputTree::Refused {
+                reason: "a link".into()
+            }
+        );
+    }
 }
