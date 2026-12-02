@@ -1,0 +1,11 @@
+---
+title: "A Quarto document without code"
+format: html
+---
+
+OPENSEAT_FIXTURE quarto-markdown
+
+A document without code needs neither R nor Python: Quarto alone renders
+it.
+
+See the [notes](notes.txt).

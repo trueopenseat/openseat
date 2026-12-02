@@ -1,0 +1,27 @@
+---
+title: "An R Markdown document"
+output: html_document
+---
+
+OPENSEAT_FIXTURE rmarkdown
+
+## A value
+
+```{r}
+x <- c(1, 4, 9, 16)
+cat("mean", mean(x), "\n")
+```
+
+## A figure
+
+```{r squares, fig.cap = "Squares"}
+plot(x, type = "b")
+```
+
+```{r}
+knitr::kable(head(mtcars, 3))
+```
+
+The run is `r Sys.getenv("OPENSEAT_RUN")`.
+
+![A picture from the bundle](dot.png)

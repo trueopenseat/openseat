@@ -1,0 +1,9 @@
+---
+title: "A document whose output is hostile"
+format: html
+---
+
+OPENSEAT_FIXTURE hostile-output
+
+The render succeeds. A script of the project then plants, in the output,
+what an output may not hold.

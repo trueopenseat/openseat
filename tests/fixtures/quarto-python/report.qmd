@@ -1,0 +1,28 @@
+---
+title: "A Quarto document with Python"
+format: html
+jupyter: python3
+---
+
+OPENSEAT_FIXTURE quarto-python
+
+## A value
+
+```{python}
+import os
+x = [1, 4, 9, 16]
+print("mean", sum(x) / len(x))
+print("run", os.environ.get("OPENSEAT_RUN"))
+```
+
+## A figure
+
+```{python}
+#| label: fig-squares
+#| fig-cap: "Squares"
+import matplotlib.pyplot as plt
+plt.plot(x, marker="o")
+plt.show()
+```
+
+![A picture from the bundle](dot.png)

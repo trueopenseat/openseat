@@ -1,0 +1,11 @@
+---
+title: "A document that cannot be rendered"
+format: html
+---
+
+OPENSEAT_FIXTURE failing-render
+
+This document includes a file that is not in the bundle, so its render
+fails.
+
+{{< include missing-part.qmd >}}

@@ -1,0 +1,5 @@
+[project]
+name = "e14-quarto-python"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = ["jupyter-core", "nbformat", "nbclient", "ipykernel", "pyyaml", "matplotlib"]
