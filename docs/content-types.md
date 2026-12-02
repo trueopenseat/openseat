@@ -6,7 +6,8 @@ fits a project. `plan` returns how a bundle is restored, launched and
 checked. A definition reads only the bundle and the type settings, and
 changes nothing.
 
-This release loads five built-in types:
+This release loads ten built-in types. Five are services, which keep
+instances running:
 
 | Type | Version of the definition | Slot unit | Default `slots_per_instance` |
 | --- | --- | --- | --- |
@@ -15,6 +16,17 @@ This release loads five built-in types:
 | `shiny-python` | 1.0.0 | session | 20 |
 | `shiny-r` | 1.0.0 | session | 20 |
 | `streamlit` | 0.1.0 | session | 10 |
+
+Five are jobs, which run to completion; see [Job types](#job-types) and
+[jobs.md](./jobs.md):
+
+| Type | Version of the definition | What it is |
+| --- | --- | --- |
+| `script-python` | 1.0.0 | A Python script. |
+| `script-r` | 1.0.0 | An R script. |
+| `script-bash` | 1.0.0 | A shell script. |
+| `quarto` | 1.0.0 | A Quarto document or project, rendered to HTML. |
+| `rmarkdown` | 1.0.0 | An R Markdown document, rendered to HTML. |
 
 List what a server has:
 
@@ -283,6 +295,72 @@ not served. The working directory is the directory of the entrypoint.
 **Slots**: one slot is one request in progress, and the default is one slot
 per instance, because R serves one request at a time. WebSocket connections
 are not allowed.
+
+## Job types
+
+A job has no socket, no health check and no slots. Its plan names the
+command of a run. [jobs.md](./jobs.md) describes runs, their settings and
+how output is served. A script type is offered by `openseat init` below the
+service types: a lockfile that lists a web framework says more than a file
+named `main.py`.
+
+### `script-python`
+
+*   **Detects:** `uv.lock` or `pylock.toml`, and `main.py`.
+*   **Needs:** the lockfile. Without it: `plan.lockfile_missing`.
+*   **Runs:** `{env}/bin/python <entrypoint>` in the bundle's directory,
+    with the environment uv built from the lockfile.
+*   **Settings in `[runtime]`:** `entrypoint` (default `main.py`),
+    `python`.
+
+### `script-r`
+
+*   **Detects:** `renv.lock` and `main.R`.
+*   **Needs:** `renv.lock`, an R interpreter and `repositories.r`, as the
+    [R types](#r-types) do.
+*   **Runs:** `Rscript <entrypoint>` with the library renv restored.
+*   **Settings in `[runtime]`:** `entrypoint` (default `main.R`), `r`.
+
+### `script-bash`
+
+*   **Detects:** `main.sh`, and no lockfile.
+*   **Needs:** nothing. It has no environment: the script sees the base
+    system the sandbox shows, `/usr` and little else.
+*   **Runs:** `/bin/bash <entrypoint>`.
+*   **Settings in `[runtime]`:** `entrypoint` (default `main.sh`).
+
+### `quarto`
+
+*   **Detects:** `_quarto.yml`, or a `.qmd` file at the top of the bundle.
+*   **Needs:** the tool `quarto` in `[[tools.installed]]`; without it the
+    deployment fails with `plan.tool_unavailable`. For R chunks:
+    `renv.lock` with the packages `knitr` and `rmarkdown`. For Python
+    chunks: `uv.lock` or `pylock.toml` with `ipykernel` (the package
+    `jupyter` brings it). A bundle with both lockfiles is refused. A
+    document without code needs no lockfile and gets no environment.
+*   **Runs:** `quarto render [input] --output-dir {output}` in a writable
+    copy of the bundle. With a `_quarto.yml` the whole project is rendered;
+    without one, the single `.qmd` file, or the one `input` names.
+*   **Settings in `[runtime]`:** `input`, `python`, `r`.
+*   **Rendered at deployment:** yes.
+*   **Confirmed with:** Quarto 1.11.9, R 4.3.3 with knitr, Python 3.13 with
+    Jupyter.
+
+A project's `_quarto.yml` can name scripts that Quarto runs before or after
+the render. They run inside the run's sandbox, as the render does.
+
+### `rmarkdown`
+
+*   **Detects:** `renv.lock` and a `.Rmd` file, and no `_quarto.yml`.
+*   **Needs:** `renv.lock` with the package `rmarkdown`, and the tool
+    `pandoc` in `[[tools.installed]]`.
+*   **Runs:** `rmarkdown::render` beside the source in a writable copy of
+    the bundle, then copies the page and the files beside it to the output.
+    Rendering straight into another directory writes absolute paths into
+    the page.
+*   **Settings in `[runtime]`:** `input`, `r`.
+*   **Rendered at deployment:** yes.
+*   **Confirmed with:** rmarkdown 2.32, R 4.3.3, pandoc 3.9.
 
 ## What the application sees
 

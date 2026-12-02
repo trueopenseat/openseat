@@ -1,0 +1,337 @@
+# Jobs: scripts and documents
+
+A job is content that runs to completion. A service keeps instances running
+and answers requests; a job is started, does its work, and ends. This
+release has two kinds of job:
+
+*   a **script** (Python, R or bash) that runs when someone asks for a run;
+*   a **document** (Quarto or R Markdown) that is rendered when it is
+    deployed and whenever someone asks for a run. The rendered files are
+    served at the space's address, to whoever may open the space.
+
+Nothing starts a run on a schedule in this release. A run is asked for with
+`openseat run`, through the API, or by a deployment. A scheduler outside the
+Hub, such as cron or a CI system, can ask with a token that has only the
+`run` scope.
+
+At the end of this page is a list of what was tested and what was not.
+
+## The five job types
+
+| Type | Detected by | What a run does | Output served |
+| --- | --- | --- | --- |
+| `script-python` | a Python lockfile and `main.py` | runs the script in its uv environment | no |
+| `script-r` | `renv.lock` and `main.R` | runs the script with its renv library | no |
+| `script-bash` | `main.sh` and no lockfile | runs the script with `/bin/bash` | no |
+| `quarto` | `_quarto.yml`, or a `.qmd` file | `quarto render` to HTML | yes |
+| `rmarkdown` | `renv.lock` and a `.Rmd` file | `rmarkdown::render` to HTML | yes |
+
+[content-types.md](./content-types.md#job-types) says what each needs.
+`quarto` and `rmarkdown` need tools the operator installs; see
+[Tools](#tools-the-operator-installs) below.
+
+## A first script
+
+```bash
+mkdir nightly && cd nightly
+printf 'echo "hello from $OPENSEAT_SPACE"\n' > main.sh
+openseat init      # detects script-bash, writes openseat.toml
+openseat deploy    # builds the environment, if the type has one; runs nothing
+openseat run --follow
+```
+
+`openseat deploy` of a script does not run it. `openseat run --follow`
+prints what the script writes and exits with the script's exit code.
+
+## A first document
+
+```bash
+openseat init      # in a directory with report.qmd: detects quarto
+openseat deploy    # renders the document; the start phase is the render
+```
+
+The address printed at the end serves the page. `openseat run` renders it
+again, for example when the data it reads has changed.
+
+A document space serves files only. Nothing of the publisher's runs when a
+viewer opens the page.
+
+## Runs
+
+A run is one execution. It has an id, a state, and a log.
+
+| State | Meaning |
+| --- | --- |
+| `queued` | It waits for its turn. |
+| `running` | Its program runs. |
+| `succeeded` | The program exited with code 0, and its output, if the type has one, was accepted. |
+| `failed` | The program exited with another code, was ended by a signal, or its output was refused. `reason` says which. |
+| `timed_out` | It ran longer than `run_timeout` and was ended. |
+| `cancelled` | Someone cancelled it. |
+| `lost` | The Hub found neither a result nor a running program. |
+
+A run that did not succeed has a `reason`, one of the `run.*` codes of
+[troubleshooting.md](./troubleshooting.md#runs).
+
+A run has a trigger: `api` (someone asked, with the CLI or the API),
+`deploy` (the render of a deployment), `rollback` (the render of a rollback
+to a version without kept output) or `retry`.
+
+A run uses the version that was active when it was asked for. A deployment
+that finishes while a run waits does not change what that run runs.
+
+### Commands
+
+```bash
+openseat run [SPACE]              # ask for a run and return
+openseat run [SPACE] --follow     # print its log, exit with its exit code
+openseat run [SPACE] --wait       # wait without the log, exit with its exit code
+openseat runs [SPACE]             # list the runs of a space
+openseat runs show <ID>           # one run
+openseat runs log <ID> [--follow] # what it wrote
+openseat runs cancel <ID>         # end a queued or running run
+openseat runs outputs [SPACE]     # the outputs a document space keeps
+```
+
+Without `SPACE` the commands use the space of `openseat.toml` in the current
+directory. [cli.md](./cli.md#openseat-run) has the details.
+
+`--follow` and `--wait` exit with the program's exit code when the run
+failed with one, with 0 when it succeeded, and with 1 for every other end.
+They report the run they started. A retry is another run; `openseat runs`
+shows it.
+
+Pressing Ctrl-C while following stops the following, not the run.
+
+### What a run sees
+
+A run has the sandbox of an instance, with these differences:
+
+*   It has no socket and receives no requests.
+*   `HOME` is `/tmp/home`, a private temporary directory that is removed
+    with the run. The space's data directory is at `OPENSEAT_DATA_DIR` and
+    is kept across runs and versions.
+*   A type that writes beside its sources (`quarto`, `rmarkdown`) gets a
+    writable copy of the bundle. Other types see the bundle read-only.
+*   A document type gets an output directory, named by
+    `OPENSEAT_OUTPUT_DIR`.
+*   `OPENSEAT_RUN` holds the run's id. `OPENSEAT_INSTANCE` is not set.
+*   `network` of `[resources]` applies as for instances. Quarto with
+    Python chunks also gets a loopback interface of its own, which Jupyter
+    needs.
+
+`[launch] env` and secrets reach a run as variables, as they reach an
+instance. `[launch] command` is refused for a job: the type decides what a
+run runs.
+
+### The settings: `[job]`
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `run_timeout` | duration | `"1h"` | The longest a run may take. Not more than the operator's `limits.run_timeout`. |
+| `concurrency` | `"skip"`, `"queue"` or `"allow"` | `"skip"` | What happens to a request while a run of the space is queued or running. |
+| `retries` | integer | `0` | How often a run that failed or was lost is tried again. At most 10. |
+
+`concurrency`:
+
+*   `skip`: the request is refused with `run.already_active`.
+*   `queue`: the run waits and starts when the one before it has ended. At
+    most `limits.run_queue` runs of a space wait; beyond that the request is
+    refused with `run.queue_full`.
+*   `allow`: runs overlap, up to `limits.runs_per_space`; further ones wait.
+
+The render of a deployment or of a rollback does not follow `concurrency`:
+it is not refused and does not wait behind the space's other runs. It does
+wait for one of the server's `limits.concurrent_runs` places.
+
+When the server is at `limits.concurrent_runs`, waiting runs of different
+spaces take turns: the space whose run started longest ago goes first.
+
+`retries`: a run that ended as `failed` or `lost` is tried again after 30
+seconds, then 60, then 120, doubling each time. The new run has `retry_of`
+and a higher `attempt`. A run that timed out, was cancelled, was killed for
+its memory, or whose output was refused or too large is never tried again:
+the same would happen. The render of a deployment is not tried again; the
+deployment fails.
+
+These settings can be changed without a deployment, with
+`openseat settings set`. No render follows a change of settings.
+
+### The time limit and the Hub
+
+On the `systemd` backend a run is a unit of systemd, and the time limit is a
+property of that unit. A run goes on while the Hub is stopped or restarted.
+It is ended at its limit whether the Hub runs or not, and its exit code is
+written to a file that the Hub reads when it is back.
+
+The render of a deployment is different. A deployment does not survive a
+restart of the Hub, so a Hub that starts stops such a render and records it
+as cancelled.
+
+## Published output
+
+A run of a document type writes into its output directory. When the program
+has exited with code 0 the output is checked, and if it passes it is
+published: it becomes what the space serves.
+
+### The check
+
+An output may hold only regular files and directories. It is refused with
+`run.output_refused` if it holds a symbolic link, a device, a socket, a
+named pipe, a file with a set-user-id or set-group-id bit, a file with more
+than one hard link, or directories more than 128 deep. It is refused with
+`run.output_too_large` beyond the operator's `limits.output_size` or
+`limits.output_files`; directories count as files for that limit.
+
+An output must have an index file: `index.html`, or exactly one HTML file at
+its top. Without one it is refused.
+
+A refused output is removed. The space keeps serving what it served.
+
+On the `systemd` backend the root helper makes the check, on the files as
+they are after the run's unit has ended, and then gives them to the Hub's
+user, read-only.
+
+### Which output is served
+
+*   A deployment's render is published together with the new version. If
+    the render fails, the deployment fails in the `start` phase with the
+    run's reason, the earlier version stays active, and the space serves
+    what it served.
+*   A later run publishes its output if it is a run of the active version
+    and no newer run has published since. A run of an older version, or one
+    that ends after a newer run, keeps its output in the list and changes
+    nothing that is served.
+*   `openseat rollback` to a version that has kept output serves that
+    output again, without a run. A version without kept output is rendered
+    first.
+
+### How it is served
+
+Rendered files are served by the Hub itself, at the space's address, under
+the same access rules as an application: access is decided first, for every
+request, also for a conditional one.
+
+*   Only `GET` and `HEAD`. Other methods get `405`.
+*   `/` serves the index file. A path that names a directory serves the
+    `index.html` in it; without the final `/` the answer is a redirect to
+    the path with it.
+*   A path with a `.` or `..` segment, also percent-encoded, is refused
+    with `400`. The Hub opens files in a way that never follows a link and
+    never leaves the output directory.
+*   Every response has `X-Content-Type-Options: nosniff` and an `ETag`.
+    `Cache-Control` is `private, no-cache`, or `no-cache` for a space
+    anyone may open. A browser asks again each time and gets `304` when
+    nothing changed. A new output has new `ETag` values.
+*   The content type comes from the file name. Byte ranges are not
+    supported.
+*   A space without published output answers `404` with a page that says
+    so.
+
+In `subdomain` mode rendered files are never served on the Hub's own host.
+In the development mode `same-origin` they are served under `/s/<space>/`
+on that host, as applications are.
+
+### What is kept: `[retention]`
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `runs_kept` | integer | `50` | Run records, with their logs, kept for the space. |
+| `outputs_kept` | integer | `5` | Published outputs kept for the space. |
+
+The output that is served and the one before it are never removed. An
+output that was replaced stays for at least ten minutes, for requests that
+still read it. Run logs are also removed after the server's
+`retention.logs`.
+
+`openseat-hub backup` does not include outputs. After a restore, a document
+space has no output until it is rendered again with `openseat run`.
+
+## Tools the operator installs
+
+Quarto and pandoc are not part of the Hub's package. The operator installs
+them and lists each in `hub.toml`:
+
+```toml
+[[tools.installed]]
+name = "quarto"
+version = "1.11.9"
+path = "/opt/quarto/bin"
+
+[[tools.installed]]
+name = "pandoc"
+version = "3.9"
+path = "/opt/pandoc/bin"
+```
+
+`path` is the directory that holds the program. A run sees the directory
+above `bin` read-only. `openseat-hub check` runs `<path>/<name> --version`
+for each tool and reports a problem if the program does not run or its
+version is not the one listed.
+
+A deployment of a type whose tool is not listed fails in the `plan` phase
+with `plan.tool_unavailable`.
+
+On the `systemd` backend the helper reads the same file. It lets a run see
+only the tools listed there, so restart the helper after a change.
+
+The `quarto` type was written for Quarto 1.11.9 and the `rmarkdown` type for
+pandoc 3.9, with R 4.3.3 and Python 3.13.
+
+## The operator's limits
+
+In `[limits]` of `hub.toml`; see
+[configuration.md](./configuration.md#limits).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `concurrent_runs` | `4` | Runs across the server at once. |
+| `runs_per_space` | `2` | Runs of one space at once. |
+| `run_queue` | `10` | Runs of one space that may wait. |
+| `run_timeout` | `"6h"` | The longest `run_timeout` a space may set. |
+| `output_size` | `"1GiB"` | The largest output accepted. |
+| `output_files` | `50000` | The most files and directories in an output. |
+
+A run counts against the host budget (`host_instances`, `host_memory`) like
+an instance.
+
+## Tokens for a scheduler
+
+A token with the scope `run:<space>` may start and cancel runs of that
+space and read them. It may not deploy and may not change settings.
+
+```bash
+openseat tokens create --label nightly --scope run:nightly
+OPENSEAT_SERVER=https://hub.example.com OPENSEAT_TOKEN=... openseat run nightly --wait
+```
+
+## What was tested, and what was not
+
+Tested, by the tests named in `crates/openseat-hub/tests/e2e_jobs.rs`,
+`crates/openseat-deploy/tests/jobs.rs`, `crates/openseat-proxy/tests/static_output.rs`
+and the host tests:
+
+*   every rule on this page about states, concurrency, turns, retries,
+    cancelling, publishing, rollback and retention;
+*   the three script types and the three kinds of document (Quarto with R,
+    Quarto with Python, R Markdown) end to end on the `process` backend;
+*   on a real systemd: a run to its end, its exit code read after the Hub
+    was stopped, the time limit while the Hub was stopped, a Quarto
+    document without code rendered in the sandbox, and hostile output
+    refused.
+
+Not tested, or not seen:
+
+*   **A run killed for its memory was never observed.** The machine the
+    tests ran on has no memory controller for units. The code path for
+    `run.oom_killed` is tested only against a simulated backend.
+*   Resource limits of runs (`cpu`, `memory`, `pids`) were not seen to hold
+    on that machine, for the same reason. The host tests print this.
+*   Quarto with R, Quarto with Python and R Markdown were rendered inside
+    the systemd sandbox in an experiment before the code existed. The
+    permanent tests render them on the `process` backend only; on systemd
+    they render a Quarto document without code.
+*   Tools other than Quarto 1.11.9 and pandoc 3.9 were not tried.
+*   The removal of an output after its ten minutes is tested with a clock
+    the test moves, not in real time.
+*   Large outputs near the default limits were not served or measured.

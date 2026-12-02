@@ -49,7 +49,13 @@ from source, or build the package yourself.
     `openseat login` then works through the browser
     ([docs/sign-in.md](./docs/sign-in.md)). This is the first milestone of
     stage 2a. It is tested against a test provider inside the tests, not
-    against a real identity provider. Jobs and documents do not exist.
+    against a real identity provider.
+*   **Scripts and documents exist.** A Python, R or bash script runs to
+    completion when a run is asked for, and a Quarto or R Markdown document
+    is rendered when it is deployed; the Hub serves the rendered files
+    under the space's access rules ([docs/jobs.md](./docs/jobs.md)). This
+    is the second milestone of stage 2a. Nothing runs on a schedule yet. A
+    run killed for its memory was never observed in a test.
 
 Before it is used for code you do not trust, know what has **not** been
 done: no person but its authors has read the helper and the proxy; it is
@@ -87,6 +93,7 @@ deploy a FastAPI application, on one Linux machine with Rust and uv.
 | [docs/project-file.md](./docs/project-file.md) | Every table and setting of `openseat.toml`. |
 | [docs/cli.md](./docs/cli.md) | The commands of `openseat` and `openseat-hub`. |
 | [docs/content-types.md](./docs/content-types.md) | The content types: what each detects, needs and starts. |
+| [docs/jobs.md](./docs/jobs.md) | Scripts and documents: runs, their settings, published output, and the tools the operator installs. |
 | [docs/troubleshooting.md](./docs/troubleshooting.md) | One entry for each error code. |
 | [docs/from-connect.md](./docs/from-connect.md) | For people who know Posit Connect. |
 | [docs/performance.md](./docs/performance.md) | The performance targets, as measured. |
@@ -187,6 +194,11 @@ Content:
     only.
 *   Operator content types cannot be installed. Only the built-in ones
     exist.
+*   Jobs: nothing starts a run on a schedule. The `quarto` and `rmarkdown`
+    types need Quarto and pandoc, which the operator installs; they were
+    confirmed with Quarto 1.11.9 and pandoc 3.9 only. `openseat-hub backup`
+    does not include rendered outputs. Rendered files are served without
+    byte ranges.
 *   The Hub uses the interpreters listed in `hub.toml`. It does not install
     Python or R.
 
@@ -271,6 +283,12 @@ The tests need:
     `OPENSEAT_TEST_R_REPOSITORY` names (with `OPENSEAT_TEST_RENV_VERSION`
     for the renv version it holds). Without R they fail;
     `OPENSEAT_SKIP_R_TESTS=1` skips them and says so.
+
+*   **Quarto and pandoc**, for the document tests
+    (`crates/openseat-hub/tests/e2e_jobs.rs`). `OPENSEAT_TEST_QUARTO` and
+    `OPENSEAT_TEST_PANDOC` name the two programs. Without a variable the
+    tests that need the tool are skipped and say so. The fixtures of jobs
+    are in `tests/fixtures/`.
 
 `OPENSEAT_SKIP_HOST_TESTS` exists for the host tests: the tests that need
 systemd as the service manager and a running `openseat-helper`. They are

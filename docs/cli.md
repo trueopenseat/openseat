@@ -135,7 +135,12 @@ openseat deploy
 
 The first deployment creates the space. The phases are `upload`, `plan`,
 `restore`, `start` and `activate`. If a deployment fails, the version that
-was active keeps serving.
+was active stays active and the space keeps serving what it served.
+
+For a document the `start` phase is the render: its log is printed, and a
+render that fails makes the deployment fail with the run's reason, such as
+`run.failed`. A script is not run by its deployment; start it with
+`openseat run`.
 
 The bundle holds the files of the directory, except:
 
@@ -146,9 +151,46 @@ The bundle holds the files of the directory, except:
 *   `renv/library` and `renv/staging`;
 *   files larger than 100 MiB.
 
+### `openseat run`
+
+Ask for a run of a script or a document. See [jobs.md](./jobs.md).
+
+```bash
+openseat run --follow
+```
+
+| Argument or option | Meaning |
+| --- | --- |
+| `[SPACE]` | The space. Default: the one of `openseat.toml` in the current directory. |
+| `-f`, `--follow` | Print what the run writes until it ends. |
+| `--wait` | Wait until the run ends, without its log. |
+
+Without an option the command returns as soon as the run is accepted and
+prints its id. With `--follow` or `--wait` it exits with 0 when the run
+succeeded, with the program's exit code when the run failed with one, and
+with 1 for every other end. A connection that breaks is taken up again
+where it stopped. Ctrl-C stops the following, not the run.
+
+A request is refused with `run.already_active` or `run.queue_full`
+according to the space's `[job] concurrency`.
+
+### `openseat runs`
+
+List the runs of a space, newest first, or act on one run.
+
+| Command | Meaning |
+| --- | --- |
+| `openseat runs [SPACE]` | List runs. `-n`, `--limit <N>` sets how many. |
+| `openseat runs show <ID>` | One run: state, version, trigger, attempt, exit code, reason, times. |
+| `openseat runs log <ID>` | What the run wrote. With `-f`, `--follow`: until it ends, and exit as `run --follow` does. |
+| `openseat runs cancel <ID>` | End a queued or running run. A run that has ended stays as it is. |
+| `openseat runs outputs [SPACE]` | The outputs a document space keeps, and which one is served. |
+
 ### `openseat status`
 
-Show a space and its instances.
+Show a space and its instances. For a job it shows the state (`not
+deployed`, `no output`, `ready` or `running`), the output that is served and
+the last run instead.
 
 | Option | Meaning |
 | --- | --- |
@@ -348,7 +390,8 @@ Only one Hub may use a data directory at a time.
 Validate the configuration and test the host, without starting the server.
 
 It prints the warnings, the addresses of the Hub and of spaces, the
-listener, each interpreter and uv as found or not, and each of the six
+listener, each interpreter and uv as found or not, each tool of
+`[[tools.installed]]` with the version it reports, and each of the six
 protections with how it is established. It ends with a result line. The exit
 status is 0 when the Hub would serve deployments, and 1 otherwise.
 

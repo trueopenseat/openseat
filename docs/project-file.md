@@ -169,6 +169,22 @@ them.
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `versions_kept` | integer | `5` | How many versions of the space are kept for `openseat rollback`. At least 1. |
+| `runs_kept` | integer | `50` | For a job: how many run records, with their logs, are kept. At least 1. |
+| `outputs_kept` | integer | `5` | For a document: how many published outputs are kept. At least 1. The output that is served and the one before it are always kept. |
+
+## `[job]`
+
+For scripts and documents only; see [jobs.md](./jobs.md). A service with a
+`[job]` table is refused with `plan.invalid_project_file`.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `run_timeout` | duration | `"1h"` | The longest a run may take. Greater than zero, and not more than the operator's `limits.run_timeout`. |
+| `concurrency` | `"skip"`, `"queue"` or `"allow"` | `"skip"` | What happens to a request for a run while one is queued or running: refuse it, let it wait, or run both. |
+| `retries` | integer | `0` | How often a run that failed or was lost is tried again. At most 10. |
+
+A job does not use `[capacity]` or `[session]`. `[launch] command` is
+refused for a job. `[launch] env` and `[resources]` apply to its runs.
 
 ## `[access]`
 

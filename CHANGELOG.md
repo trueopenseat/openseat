@@ -157,6 +157,55 @@ against dex as the design planned, because the tests must run without a
 container runtime. Not tested against any real identity provider. The test
 provider signs with ES256 only.
 
+### Jobs: scripts and documents (stage 2a, milestone 2a.2)
+
+See `docs/jobs.md`, which also lists what was and was not tested.
+
+- Five job content types: `script-python`, `script-r`, `script-bash`,
+  `quarto` and `rmarkdown`. A job runs to completion in the sandbox of an
+  instance, without a socket.
+- Runs: `openseat run [--follow] [--wait]`, and `openseat runs` with
+  `show`, `log`, `cancel` and `outputs`. `--follow` and `--wait` exit with
+  the script's exit code. Routes: `POST` and `GET
+  /api/v1/spaces/{name}/runs`, `GET /api/v1/runs/{id}`, `POST
+  /api/v1/runs/{id}/cancel`, `GET /api/v1/runs/{id}/log`, `GET
+  /api/v1/spaces/{name}/outputs`.
+- `[job]` in `openseat.toml`: `run_timeout`, `concurrency` (`skip`, `queue`
+  or `allow`) and `retries`. `[retention]` gains `runs_kept` and
+  `outputs_kept`.
+- Documents are rendered by their deployment, in the `start` phase. A render
+  that fails makes the deployment fail and leaves what was served.
+- The Hub serves a document's rendered files itself, at the space's
+  address, after the access check: `GET` and `HEAD` only, `nosniff`, an
+  `ETag`, `Cache-Control: private, no-cache`, no path that leaves the
+  output, and no link followed.
+- The output of a run is checked before it is published. Links, special
+  files, set-user-id files and hard links are refused
+  (`run.output_refused`), as is an output beyond `limits.output_size` or
+  `limits.output_files` (`run.output_too_large`). On the `systemd` backend
+  the root helper makes the check.
+- On the `systemd` backend a run is a unit with its time limit as a
+  property and its result in a file only root writes. A run outlives a stop
+  of the Hub; the Hub reads the result when it is back.
+- `[[tools.installed]]` in `hub.toml` lists Quarto and pandoc; `openseat-hub
+  check` runs each and compares the version. `[limits]` gains
+  `concurrent_runs`, `runs_per_space`, `run_queue`, `run_timeout`,
+  `output_size` and `output_files`.
+- New error codes: `run.already_active`, `run.queue_full`, `run.failed`,
+  `run.oom_killed`, `run.output_refused`, `run.output_too_large`,
+  `run.timed_out`, `run.cancelled`, `run.lost`, `plan.tool_unavailable`.
+- The database migration `0003_jobs.sql`. A stage 1 database is upgraded in
+  place; plans stored by stage 1 still start.
+- `openseat init` detects the job types. `openseat status` shows a job's
+  state, its served output and its last run.
+- `scripts/host-tests.sh` takes `OPENSEAT_TEST_QUARTO` and
+  `OPENSEAT_TEST_PANDOC`, and builds where `CARGO_TARGET_DIR` says. CI
+  installs Quarto 1.11.9 and pandoc 3.9, each pinned by checksum.
+
+Not verified: a run killed for its memory was never observed, because the
+machine the tests ran on has no memory controller for units. Nothing starts
+a run on a schedule. `openseat-hub backup` does not include outputs.
+
 ### Fixed
 
 - Streamlit and the R types did not start under the packaged Hub: it runs
@@ -194,8 +243,8 @@ provider signs with ES256 only.
 
 ### Not in this state
 
-- Stage 2a beyond sign-in: jobs, documents, schedules, outputs and
-  per-user instances.
+- Stage 2a beyond sign-in and jobs: schedules, per-user instances, and
+  content types installed by the operator.
 - A sign-in test against a real identity provider.
 - HTTP/2.
 - A published or signed release: the project has no release key.

@@ -126,6 +126,12 @@ The most a space may ask for, and the budget of the host.
 | `host_memory` | size | unset | The memory budget of the host. Unset means memory is not counted. |
 | `bundle_size` | size | `"1GiB"` | The largest bundle accepted. |
 | `bundle_files` | integer | `50000` | The most files in a bundle. |
+| `concurrent_runs` | integer | `4` | Runs of jobs across the server at once. Further runs wait; spaces take turns. |
+| `runs_per_space` | integer | `2` | Runs of one space at once, for a space with `concurrency = "allow"`. |
+| `run_queue` | integer | `10` | Runs of one space that may wait. A request beyond it is refused with `run.queue_full`. |
+| `run_timeout` | duration | `"6h"` | The longest `[job] run_timeout` a space may set. |
+| `output_size` | size | `"1GiB"` | The largest output of a run that is published. Beyond it: `run.output_too_large`. |
+| `output_files` | integer | `50000` | The most files and directories in an output. |
 
 A space that asks for more than a limit fails with `plan.limit_exceeded`.
 
@@ -243,6 +249,28 @@ openseat-hub detect-interpreters
 | `uv` | path | `"/usr/lib/openseat/uv"` | The uv binary the Hub runs to build Python environments. Nothing installs uv at this path; set the key to where uv is. |
 | `renv_version` | text | `"1.1.5"` | The renv version installed into R build libraries. |
 
+### `[[tools.installed]]`
+
+Tools the operator installed for jobs. One table for each. The `quarto`
+content type needs a tool named `quarto`, and `rmarkdown` one named
+`pandoc`. See [jobs.md](./jobs.md#tools-the-operator-installs).
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `name` | text | required | How content types name the tool, for example `"quarto"`. Also the name of the program. |
+| `version` | text | required | The installed version, for example `"1.11.9"`. `openseat-hub check` compares it with what `<path>/<name> --version` prints. |
+| `path` | path | required | The directory that holds the program, for example `"/opt/quarto/bin"`. A run sees the directory above `bin` read-only. |
+
+```toml
+[[tools.installed]]
+name = "quarto"
+version = "1.11.9"
+path = "/opt/quarto/bin"
+```
+
+The helper of the `systemd` backend reads this list too and lets a run see
+no other tool. Restart it after a change.
+
 ## `[access]`
 
 | Key | Type | Default | Meaning |
@@ -319,7 +347,9 @@ The Hub cleans up once an hour.
 | `events` | duration | `"90d"` | How long events are kept. |
 
 How many versions of a space are kept is a space setting,
-`[retention] versions_kept`.
+`[retention] versions_kept`. So are the run records and outputs of a job,
+`runs_kept` and `outputs_kept`. The log of a run is removed with its record,
+or after `logs`, whichever comes first.
 
 ## `[telemetry]`
 

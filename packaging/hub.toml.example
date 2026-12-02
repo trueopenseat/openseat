@@ -62,6 +62,16 @@ host_instances = 200
 # Largest bundle accepted.
 bundle_size = "1GiB"
 bundle_files = 50000
+# Runs of scripts and documents: across the server at once, of one space
+# at once, and waiting for one space.
+concurrent_runs = 4
+runs_per_space = 2
+run_queue = 10
+# The longest run a space may ask for.
+run_timeout = "6h"
+# Largest output of a run that is published.
+output_size = "1GiB"
+output_files = 50000
 
 [defaults.resources]
 # Used where a space sets none.
@@ -100,6 +110,18 @@ path = "/usr/bin/python3.12"
 [tools]
 uv = "/usr/lib/openseat/uv"
 renv_version = "1.1.5"
+
+# Tools installed for jobs. The `quarto` type needs `quarto`, the
+# `rmarkdown` type needs `pandoc`. `path` is the directory of the program.
+# [[tools.installed]]
+# name = "quarto"
+# version = "1.11.9"
+# path = "/opt/quarto/bin"
+#
+# [[tools.installed]]
+# name = "pandoc"
+# version = "3.9"
+# path = "/opt/pandoc/bin"
 
 [access]
 cache_ttl = "30s"
