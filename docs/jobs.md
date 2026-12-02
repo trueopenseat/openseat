@@ -180,6 +180,11 @@ property of that unit. A run goes on while the Hub is stopped or restarted.
 It is ended at its limit whether the Hub runs or not, and its exit code is
 written to a file that the Hub reads when it is back.
 
+A Hub that is stopped at the moment it starts a run can leave a run that is
+recorded as `running` and has no unit. When the Hub is back, that run ends
+as `lost` (`run.lost`); with `retries` it is tried again. This was seen in
+a host test that stopped the Hub right after it asked for a run.
+
 The render of a deployment is different. A deployment does not survive a
 restart of the Hub, so a Hub that starts stops such a render and records it
 as cancelled.
