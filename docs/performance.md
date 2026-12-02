@@ -186,10 +186,10 @@ fixtures under light load" that "shows no growth in the Hub's memory and no
 leaked units or runtime directories".
 
 **A full 24 hours has not been run.** The longest run is 5 hours and 20
-minutes on the installed package, on a hosted machine. It failed its
-memory rules, and what it found is fixed but not yet run again for that
-long; see "The run of five hours" below. Before it, 30 minutes were run on
-each backend on the development machine.
+minutes on the installed package, on a hosted machine. The first such run
+failed its memory rules; with the fix it was run again and passed; see
+"The run of five hours" below. Before it, 30 minutes were run on each
+backend on the development machine.
 
 ### How to run it
 
@@ -206,7 +206,7 @@ it. Without the package, on any machine with the release binaries built,
 `tests/soak/soak.sh` alone starts a Hub of its own with the testing-only
 `process` backend. The workflow `.github/workflows/soak.yml` builds and
 installs the package on a hosted machine and runs 5 hours 20 minutes, the
-most a hosted job allows, weekly and on request; it has not been run yet.
+most a hosted job allows, weekly and on request.
 
 The script deploys the FastAPI, Shiny for Python and Streamlit fixtures,
 each with one instance kept running, and the FastAPI fixture once more as a
@@ -349,10 +349,19 @@ rule. 62,111 requests and sessions, none failed outside the restarts.
 Memory slope +0.43 MB an hour over the 129 minutes after the last restart
 (allowed 1.3 MB); level 25.3 MB at first, 26.0 MB at last (+2.6 %).
 
-**What is not shown.** The five-hour run has not been made again with the
-fix: the hosted machines stopped taking jobs the same day (a billing limit
-of the account), so the settings have not run in the installed unit under
-load, nor for longer than 3 hours 30 minutes. The effect of the setting on throughput was not measured.
+**The run of five hours again, with the three settings**, on a hosted
+machine with the installed package and the `systemd` backend, 5 hours 20
+minutes: **passed**, every rule. 94,871 requests and sessions, none failed
+outside the three restarts of the Hub. Memory slope +0.34 MB an hour over
+the 203 minutes after the last restart (allowed 1.7 MB); level 28.0 MB at
+first, 28.5 MB at last (+1.9 %). Units, runtime directories, network
+namespaces and processes of instances did not grow, and after the spaces
+were deleted nothing was held. The results are in
+`tests/soak/results/2026-12-02-hosted-5h20m-thresholds/`.
+
+**What is not shown.** No run is longer than 5 hours 20 minutes; the 24
+hours are still to be run on a normally booted host. The effect of the
+settings on throughput was not measured.
 A Hub started by hand, without the unit, does not have the setting unless
 it is given in the environment.
 
