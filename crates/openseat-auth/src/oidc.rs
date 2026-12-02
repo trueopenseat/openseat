@@ -159,10 +159,14 @@ impl External {
         self.config.issuer.as_deref().unwrap_or_default()
     }
 
-    /// What the issuer publishes, fetched at most once an hour.
-    pub(crate) async fn discovered(&self, now: Millis) -> Result<Discovery> {
+    /// What the issuer publishes. At the start of a sign-in (`fresh`) it
+    /// is read again, so that a provider that is down is reported here,
+    /// by the Hub, and not by a browser that finds no page. The steps
+    /// after it use what was read, for at most an hour.
+    pub(crate) async fn discovered(&self, now: Millis, fresh: bool) -> Result<Discovery> {
         let mut cached = self.discovery.lock().await;
         if let Some((discovery, at)) = cached.as_ref()
+            && !fresh
             && now - at < DISCOVERY_LIFE
             && now >= *at
         {
@@ -215,7 +219,7 @@ impl External {
         sign_in_again: bool,
         now: Millis,
     ) -> Result<String> {
-        let discovery = self.discovered(now).await?;
+        let discovery = self.discovered(now, true).await?;
         let scopes = self.config.scopes.join(" ");
         let challenge = flow.challenge();
         let mut pairs = vec![
@@ -246,7 +250,7 @@ impl External {
         redirect_uri: &str,
         now: Millis,
     ) -> Result<ExternalIdentity> {
-        let discovery = self.discovered(now).await?;
+        let discovery = self.discovered(now, false).await?;
         let tokens = self
             .exchange_code(
                 &discovery.token_endpoint,

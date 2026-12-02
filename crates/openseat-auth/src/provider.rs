@@ -202,7 +202,7 @@ pub async fn probe(setup: ProviderSetup, now: Millis) -> std::result::Result<Str
         .ok_or_else(|| crate::internal("no provider was built"))?;
     match kind {
         ProviderKind::Oidc => {
-            let found = provider.discovered(now).await?;
+            let found = provider.discovered(now, true).await?;
             Ok(format!(
                 "its configuration was read; sign-in at {}",
                 found.authorization_endpoint

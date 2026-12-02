@@ -83,7 +83,7 @@ pub fn python_version() -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-fn free_port() -> u16 {
+pub fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -329,6 +329,34 @@ fn run_with_stdin(mut command: Command, stdin: Option<&str>) -> Ran {
     ran(child.wait_with_output().unwrap())
 }
 
+/// The real CLI with its configuration in `config_dir`, ready to run.
+pub fn cli_command(config_dir: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(cli_binary());
+    command
+        .args(args)
+        .env("OPENSEAT_CONFIG_DIR", config_dir)
+        .env_remove("OPENSEAT_SERVER")
+        .env_remove("OPENSEAT_TOKEN")
+        .env_remove("OPENSEAT_PROFILE");
+    // The CLI talks to this machine only.
+    for name in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
+/// Runs a command to its end, with `stdin` as its standard input.
+pub fn run(command: Command, stdin: Option<&str>) -> Ran {
+    run_with_stdin(command, stdin)
+}
+
 /// A Hub in a temporary directory.
 pub struct Hub {
     pub dir: tempfile::TempDir,
@@ -493,27 +521,7 @@ impl Hub {
         args: &[&str],
         stdin: Option<&str>,
     ) -> Ran {
-        let mut command = Command::new(cli_binary());
-        command
-            .args(args)
-            .env(
-                "OPENSEAT_CONFIG_DIR",
-                self.dir.path().join("cli").join(profile),
-            )
-            .env_remove("OPENSEAT_SERVER")
-            .env_remove("OPENSEAT_TOKEN")
-            .env_remove("OPENSEAT_PROFILE");
-        // The CLI talks to this machine only.
-        for name in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        ] {
-            command.env_remove(name);
-        }
+        let mut command = cli_command(&self.dir.path().join("cli").join(profile), args);
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
