@@ -436,6 +436,10 @@ impl SpaceCore {
         instance.role = Role::Normal;
         let instance = &self.instances[id];
         self.proven = self.proven.max(instance.generation);
+        if let Some(user) = instance.user {
+            self.user_instance_ready(user);
+        }
+        let instance = &self.instances[id];
         self.instance_event(instance, "instance.ready", None, None);
         if let (Some(metrics), Some(name), Some(spec)) =
             (&self.ctx.metrics, &self.name, &instance.spec)
@@ -504,6 +508,11 @@ impl SpaceCore {
                 );
             }
             Role::Normal => {}
+        }
+        // One user's instance of a spec that has been seen to work counts
+        // against that user, and not against the others.
+        if !gated && role == Role::Normal && self.crash_is_the_user_s(id, now) {
+            return;
         }
         // A new spec that never served does not count against the space;
         // what ran before still serves.

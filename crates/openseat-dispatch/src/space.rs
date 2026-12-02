@@ -199,6 +199,10 @@ pub(crate) struct SpaceCore {
     /// One instance per user: users whose instance did not start, and
     /// what to tell them when they ask again.
     pub start_failures: HashMap<openseat_types::id::UserId, crate::per_user::StartFailure>,
+    /// One instance per user: the crashes of each user's own instances,
+    /// counted apart once the spec has been seen to work. See
+    /// [`SpaceCore::crash_is_the_user_s`].
+    pub user_backoff: HashMap<openseat_types::id::UserId, Backoff>,
     /// Counts the events written, which is to say the transitions made.
     transitions: std::cell::Cell<u64>,
 }
@@ -236,6 +240,7 @@ impl SpaceCore {
             proven: 0,
             arrivals: Vec::new(),
             start_failures: HashMap::new(),
+            user_backoff: HashMap::new(),
             transitions: std::cell::Cell::new(0),
         }
     }
@@ -291,6 +296,7 @@ impl SpaceCore {
             && self.page_demand.is_empty()
             && self.arrivals.is_empty()
             && self.start_failures.is_empty()
+            && self.user_backoff.is_empty()
             && self.rollout.is_none()
             && !self.backoff.is_active()
             && !self.node_blocked;
@@ -326,6 +332,7 @@ impl SpaceCore {
         self.page_demand.clear();
         self.arrivals.clear();
         self.start_failures.clear();
+        self.user_backoff.clear();
     }
 
     /// Stops dispatching and leaves the instances alone, for a Hub that

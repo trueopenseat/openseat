@@ -5,7 +5,9 @@
 mod common;
 
 use common::{App, Hub, mins, secs};
-use openseat_dispatch::{Acquired, DispatchOptions, Gate, InstanceState, Lease, Request};
+use openseat_dispatch::{
+    Acquired, DispatchOptions, EVICTION_GUARD, Gate, InstanceState, Lease, Request,
+};
 use openseat_exec::InstanceRef;
 use openseat_exec::fake::Behaviour;
 use openseat_types::error::ErrorCode;
@@ -216,9 +218,13 @@ async fn at_the_maximum_a_new_user_is_refused_until_another_has_no_open_session(
     assert!(h.stops().is_empty());
 
     // Ben closes his tabs. Long before `idle_timeout`, Cleo is served
-    // and Ben's instance is gone; Anna's is untouched.
+    // and Ben's instance is gone; Anna's is untouched. For the length of
+    // the guard Ben could still come back to it.
     assert!(h.d.end_session(app.space, &ben_cookie));
     h.settle().await;
+    let refused = h.d.acquire(app.space, cleo.page()).await;
+    assert_eq!(refused.refused(), Some(ErrorCode::SpaceAtCapacity));
+    h.advance(EVICTION_GUARD).await;
     let (cleo_at, _) = open_session(&h, &app, &cleo).await;
     assert_ne!(cleo_at, ben_at);
     assert_eq!(user_of(&h, &app, &cleo_at), Some(cleo.user));
@@ -251,13 +257,145 @@ async fn room_is_made_by_stopping_the_instance_that_has_been_idle_longest() {
     assert!(h.d.end_session(app.space, &at[2].1));
     h.advance(secs(5)).await;
     assert!(h.d.end_session(app.space, &at[0].1));
-    h.advance(secs(5)).await;
+    h.advance(EVICTION_GUARD).await;
 
     let dora = Person::new("dora");
     open_session(&h, &app, &dora).await;
     assert_eq!(h.state_of(app.space, &at[2].0), Some(InstanceState::Exited));
     assert_eq!(h.state_of(app.space, &at[0].0), Some(InstanceState::Ready));
     assert_eq!(h.state_of(app.space, &at[1].0), Some(InstanceState::Ready));
+}
+
+#[tokio::test]
+async fn a_user_between_two_requests_does_not_lose_their_instance_to_an_arrival() {
+    let h = Hub::new();
+    let app = per_user(App::request()).tune(|s| s.capacity.max_instances = Some(1));
+    deployed(&h, &app, "h1").await;
+    let anna = Person::new("anna");
+    let ben = Person::new("ben");
+
+    // Anna's instance has just become ready and she has not come back
+    // from the starting page yet: it is hers all the same.
+    let waiting = h.d.acquire(app.space, anna.page()).await;
+    assert!(matches!(waiting, Acquired::Wait(_)));
+    h.settle().await;
+    let refused = h.d.acquire(app.space, ben.page()).await;
+    assert_eq!(refused.refused(), Some(ErrorCode::SpaceAtCapacity));
+
+    // She clicks every few seconds. No request of hers is open when Ben
+    // asks, and Ben asks all the time.
+    let at = h.lease(app.space, anna.page()).await.instance_id().clone();
+    for _ in 0..20 {
+        h.advance(EVICTION_GUARD - secs(1)).await;
+        for request in [ben.page(), ben.held()] {
+            let refused = h.d.acquire(app.space, request).await;
+            assert_eq!(refused.refused(), Some(ErrorCode::SpaceAtCapacity));
+        }
+        let lease = h.lease(app.space, anna.page()).await;
+        assert_eq!(lease.instance_id(), &at);
+    }
+    assert_eq!(h.starts(), 1);
+    assert!(h.stops().is_empty());
+
+    // Once she has been away for the length of the guard, Ben is served.
+    h.advance(EVICTION_GUARD).await;
+    let lease = open(&h, &app, &ben).await;
+    assert_eq!(user_of(&h, &app, lease.instance_id()), Some(ben.user));
+    assert_eq!(h.state_of(app.space, &at), Some(InstanceState::Exited));
+    h.check(app.space);
+}
+
+#[tokio::test]
+async fn the_wait_limit_is_counted_for_each_user() {
+    let h = Hub::new();
+    let app = per_user(App::request()).tune(|s| {
+        s.capacity.slots_per_instance = Some(1);
+        s.capacity.wait_limit = Some(2);
+    });
+    deployed(&h, &app, "h1").await;
+    let anna = Person::new("anna");
+    let ben = Person::new("ben");
+    let anna_lease = open(&h, &app, &anna).await;
+    let ben_lease = open(&h, &app, &ben).await;
+
+    // Anna fills her queue behind her one slot, and is refused beyond it.
+    let hold = |person: &Person| {
+        let (d, space, request) = (h.d.clone(), app.space, person.held());
+        tokio::spawn(async move { d.acquire(space, request).await })
+    };
+    let held: Vec<_> = (0..2).map(|_| hold(&anna)).collect();
+    h.settle().await;
+    let refused = h.d.acquire(app.space, anna.held()).await;
+    assert_eq!(refused.refused(), Some(ErrorCode::SpaceAtCapacity));
+
+    // Ben's requests wait for Ben's instance. Anna's queue is not his.
+    let ben_held: Vec<_> = (0..2).map(|_| hold(&ben)).collect();
+    h.settle().await;
+    assert!(ben_held.iter().all(|task| !task.is_finished()));
+    let refused = h.d.acquire(app.space, ben.held()).await;
+    assert_eq!(refused.refused(), Some(ErrorCode::SpaceAtCapacity));
+    drop(ben_lease);
+    h.settle().await;
+    let mut granted = 0;
+    for task in ben_held {
+        if task.is_finished() {
+            let lease = task.await.unwrap().lease().expect("Ben's slot came free");
+            assert_eq!(user_of(&h, &app, lease.instance_id()), Some(ben.user));
+            granted += 1;
+        }
+    }
+    assert_eq!(granted, 1);
+    assert!(held.iter().all(|task| !task.is_finished()));
+    drop(anna_lease);
+}
+
+#[tokio::test]
+async fn one_user_s_crashing_instance_does_not_stop_the_application_for_the_others() {
+    let h = Hub::new();
+    let app = per_user(App::session()).tune(|s| s.capacity.max_instances = Some(5));
+    deployed(&h, &app, "h1").await;
+    let anna = Person::new("anna");
+    let ben = Person::new("ben");
+    let cleo = Person::new("cleo");
+    // The application is seen to work.
+    open_session(&h, &app, &anna).await;
+
+    // Ben's instance exits at every start.
+    h.fake.set_behaviour(Behaviour::ExitsAtStart { code: 1 });
+    let mut last = None;
+    for _ in 0..10 {
+        let _ = h.d.acquire(app.space, ben.page()).await;
+        h.settle().await;
+        last = h.d.acquire(app.space, ben.page()).await.refused();
+        if last == Some(ErrorCode::SpaceCrashLoop) {
+            break;
+        }
+    }
+    assert_eq!(last, Some(ErrorCode::SpaceCrashLoop));
+    let crashed = h.starts();
+    assert_eq!(crashed, 1 + 3, "the threshold, counted for Ben");
+    // Nothing more is started for him for now.
+    for _ in 0..3 {
+        let refused = h.d.acquire(app.space, ben.page()).await;
+        assert_eq!(refused.refused(), Some(ErrorCode::SpaceCrashLoop));
+        h.settle().await;
+    }
+    assert_eq!(h.starts(), crashed);
+
+    // Cleo is not held back by it: her instance is started at once.
+    h.fake.set_behaviour(Behaviour::ReadyAfterProbes(0));
+    let (cleo_at, _) = open_session(&h, &app, &cleo).await;
+    assert_eq!(user_of(&h, &app, &cleo_at), Some(cleo.user));
+    assert_eq!(h.starts(), crashed + 1);
+    let refused = h.d.acquire(app.space, ben.page()).await;
+    assert_eq!(refused.refused(), Some(ErrorCode::SpaceCrashLoop));
+
+    // After the pause one start is made for Ben, and it works.
+    h.advance(DispatchOptions::default().backoff_initial).await;
+    let (ben_at, _) = open_session(&h, &app, &ben).await;
+    assert_eq!(user_of(&h, &app, &ben_at), Some(ben.user));
+    assert_eq!(h.starts(), crashed + 2);
+    h.check(app.space);
 }
 
 #[tokio::test]
@@ -644,7 +782,7 @@ async fn the_host_budget_is_respected_and_idle_instances_make_room_within_a_spac
     let refused = h.d.acquire(app.space, cleo.page()).await;
     assert_eq!(refused.refused(), Some(ErrorCode::NodeAtCapacity));
     assert!(h.d.end_session(app.space, &ben_cookie));
-    h.settle().await;
+    h.advance(EVICTION_GUARD).await;
     let (cleo_at, _) = open_session(&h, &app, &cleo).await;
     assert_ne!(cleo_at, ben_at);
     assert_eq!(h.state_of(app.space, &ben_at), Some(InstanceState::Exited));
