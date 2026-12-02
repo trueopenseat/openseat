@@ -2,3 +2,4 @@ project:
   type: default
   resources:
     - notes.txt
+    - extra/index.html

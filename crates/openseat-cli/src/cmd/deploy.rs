@@ -327,8 +327,8 @@ fn follow(ctx: &Ctx, client: &Client, deployment: &Deployment, had_version: bool
     }
     if had_version && !ctx.out.json {
         eprintln!(
-            "The deployment failed. The version that was active before stays active, and \
-             the space serves what it served."
+            "The deployment failed. The version that was active before stays active: the \
+             space keeps serving what it served."
         );
     }
     Err(error.into())
