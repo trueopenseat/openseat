@@ -1116,10 +1116,13 @@ pub fn run(host: &Host, p: &RunParams<'_>) -> Unit {
     if let Some(environment) = &p.environment {
         extra.push(environment.path);
     }
-    // The result directory is not shown to the run: the program that
-    // writes the result is run by systemd as root, outside the run's view
-    // of the filesystem.
-    let mut writable = vec![Bind::same(p.data.path)];
+    // The result directory is bound although the run's user cannot write
+    // into it (root owns it, mode 0700): systemd starts the program that
+    // writes the result inside the unit's view of the filesystem, and
+    // without the bind that program finds no such directory. Tried on
+    // systemd: without it every run ends as "failed before it left a
+    // result".
+    let mut writable = vec![Bind::same(p.data.path), Bind::same(p.result_dir)];
     let mut checked = vec![p.bundle];
     checked.extend(p.environment);
     checked.push(p.data);

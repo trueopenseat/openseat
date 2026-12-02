@@ -2702,15 +2702,13 @@ fn a_run_is_a_unit_of_the_spaces_user_with_a_time_limit_and_a_result_only_root_c
     let writable: Vec<&str> = writable.iter().map(|b| b.source.as_str()).collect();
     for path in [
         &run.data_dir,
+        &result_dir,
         &run.scratch.join("work"),
         &run.scratch.join("output"),
     ] {
         assert!(writable.contains(&path.to_str().unwrap()), "{path:?}");
     }
-    // The result directory is not shown to the run at all: systemd runs
-    // the program that writes the result as root, outside the run's view.
-    assert!(!writable.contains(&result_dir.to_str().unwrap()));
-    assert_eq!(writable.len(), 3);
+    assert_eq!(writable.len(), 4);
     let Some(Value::Binds(read_only)) = unit.get("BindReadOnlyPaths") else {
         panic!()
     };
