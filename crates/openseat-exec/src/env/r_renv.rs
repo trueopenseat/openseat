@@ -49,6 +49,8 @@ pub fn job(inputs: &BuildInputs<'_>) -> Result<BuildJob> {
     std::fs::create_dir_all(inputs.build_dir.join("bootstrap-lib"))
         .map_err(|e| io_error("cannot create the build's bootstrap library", &e))?;
     Ok(BuildJob {
+        extra: Vec::new(),
+        bundle: None,
         build_id: inputs.spec.build_id,
         kind: inputs.spec.kind,
         environment_key: inputs.spec.key.clone(),
@@ -161,6 +163,8 @@ mod tests {
 
     fn spec() -> EnvironmentSpec {
         EnvironmentSpec {
+            steps: Vec::new(),
+            bundle: None,
             key: "a".repeat(64),
             kind: EnvKind::RRenv,
             lockfile: "/bundle/renv.lock".into(),

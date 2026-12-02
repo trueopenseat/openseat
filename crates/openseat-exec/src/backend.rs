@@ -351,6 +351,14 @@ pub struct EnvironmentSpec {
     pub space_id: SpaceId,
     /// Set when the environment is private to its space.
     pub private_space_id: Option<SpaceId>,
+    /// Extra commands of the content type's plan, run after the restore
+    /// in the same sandbox. Empty for most environments. With steps the
+    /// environment is private to the space and to the bundle
+    /// (`env::with_steps`).
+    pub steps: Vec<openseat_types::plan::PlanStep>,
+    /// The unpacked bundle, which the steps may read. `None` without
+    /// steps: the restore itself reads the lockfile only.
+    pub bundle: Option<PathBuf>,
 }
 
 /// A finished environment.

@@ -556,6 +556,8 @@ impl BuildRunner for HelperRunner {
                 environment_key: job.environment_key.clone(),
                 procedure,
                 proxy_port: job.proxy_port,
+                steps: job.extra.clone(),
+                bundle_path: job.bundle.clone(),
             })
             .await;
         if let Err(e) = started {
@@ -569,8 +571,13 @@ impl BuildRunner for HelperRunner {
                 Ok(info) => match info.state {
                     UnitState::Exited => break BuildOutcome::Succeeded,
                     UnitState::Failed => {
+                        // The unit says that a command failed, not which.
+                        // The helper names each of the plan's steps in the
+                        // log before it runs it.
+                        let step = crate::env::last_marked_step(&job.log)
+                            .map_or(0, |number| job.steps.len() + number - 1);
                         break BuildOutcome::Failed {
-                            step: 0,
+                            step,
                             code: info.exit_code,
                         };
                     }
@@ -1271,6 +1278,8 @@ mod tests {
 
     fn job(layout: &Layout) -> BuildJob {
         BuildJob {
+            extra: Vec::new(),
+            bundle: None,
             build_id: BuildId::new(),
             kind: EnvKind::PythonUvLock,
             environment_key: "c".repeat(64),

@@ -18,6 +18,10 @@
 use crate::config::Protection;
 use crate::id::{BuildId, InstanceId, RunId, SpaceId};
 use crate::paths::{Layout, build_unit, instance_unit, run_unit};
+use crate::plan::{
+    MAX_BUILD_STEPS, MAX_STEP_ARGUMENTS, MAX_STEP_TEXT, MAX_STEP_VARIABLES, PlanStep,
+    step_variable_allowed,
+};
 use crate::settings::Network;
 use crate::spec::{Limits, RunFinished, RunStatus};
 use crate::units::{ByteSize, Duration};
@@ -90,6 +94,16 @@ pub enum Operation {
         /// connection to the Unix socket of the build's proxy
         /// (`Layout::build_proxy_socket`), which the Hub must have bound.
         proxy_port: u16,
+        /// Extra commands of the content type's plan, run after the
+        /// procedure's own, in the same unit. Their texts are final: the
+        /// Hub has replaced the placeholders. The helper checks each one
+        /// (`check_build_steps`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        steps: Vec<PlanStep>,
+        /// The bundle the steps may read: `bundles/<space>/<bundle>` of
+        /// the data directory. Present exactly when there are steps.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bundle_path: Option<PathBuf>,
     },
     /// Stop a unit: ask, then end it by force after the grace period.
     Stop { unit: String, grace_ms: u64 },
@@ -465,6 +479,78 @@ fn check_command(command: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// What every line begins with that the helper writes to a build's log
+/// before one of the plan's extra steps: the number of the step follows.
+pub const BUILD_STEP_MARK: &str = "openseat: build step ";
+
+/// Checks the extra steps of a build, as the helper receives them: their
+/// number and size, their variables, and that every program is a plain
+/// absolute path beneath the environment being built, the bundle, or
+/// `/usr`. Those are places the build unit sees anyway; a step is given
+/// nothing the restore procedure does not have.
+pub fn check_build_steps(
+    steps: &[PlanStep],
+    environment: &Path,
+    bundle: Option<&Path>,
+) -> Result<(), String> {
+    if steps.is_empty() {
+        return match bundle {
+            None => Ok(()),
+            Some(_) => Err("a bundle is named but the build has no steps".to_owned()),
+        };
+    }
+    let Some(bundle) = bundle else {
+        return Err("the build has steps but names no bundle".to_owned());
+    };
+    if steps.len() > MAX_BUILD_STEPS {
+        return Err(format!(
+            "the build has {} steps; at most {MAX_BUILD_STEPS} are allowed",
+            steps.len()
+        ));
+    }
+    for (n, step) in steps.iter().enumerate() {
+        let n = n + 1;
+        if step.command.is_empty() || step.command.len() > MAX_STEP_ARGUMENTS {
+            return Err(format!(
+                "build step {n} has {} parts; 1 to {MAX_STEP_ARGUMENTS} are allowed",
+                step.command.len()
+            ));
+        }
+        if step.env.len() > MAX_STEP_VARIABLES {
+            return Err(format!("build step {n} sets too many variables"));
+        }
+        if step
+            .command
+            .iter()
+            .chain(step.env.values())
+            .any(|text| text.len() > MAX_STEP_TEXT || text.contains('\0'))
+        {
+            return Err(format!(
+                "a text of build step {n} is too long or holds a NUL"
+            ));
+        }
+        if let Some(name) = step.env.keys().find(|name| !step_variable_allowed(name)) {
+            return Err(format!(
+                "build step {n} sets `{}`, which a step may not set",
+                name.escape_default()
+            ));
+        }
+        let program = Path::new(&step.command[0]);
+        let allowed = [environment, bundle, Path::new("/usr")];
+        let inside = is_plain(program)
+            && allowed
+                .iter()
+                .any(|dir| program.starts_with(dir) && program != *dir);
+        if !inside {
+            return Err(format!(
+                "the program of build step {n} is not a plain path beneath the environment, \
+                 the bundle or `/usr`"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_limits(limits: &Limits, max: &Limits) -> Result<(), String> {
     let cpu_ok = limits.cpu.is_finite() && limits.cpu > 0.0 && limits.cpu <= max.cpu;
     let memory_ok =
@@ -561,9 +647,26 @@ impl Operation {
                 environment_key,
                 procedure: _,
                 proxy_port,
+                steps,
+                bundle_path,
             } => {
                 key(environment_key)?;
                 interpreter(interpreter_path)?;
+                if let Some(bundle) = bundle_path {
+                    // Exactly `bundles/<space>/<bundle>`.
+                    let bundles = layout.data_dir().join("bundles");
+                    let two_below = bundle
+                        .strip_prefix(&bundles)
+                        .is_ok_and(|rest| rest.components().count() == 2);
+                    if !is_plain(bundle) || !two_below {
+                        return Err("the bundle path is not a bundle of a space".to_owned());
+                    }
+                }
+                check_build_steps(
+                    steps,
+                    &layout.environment(environment_key),
+                    bundle_path.as_deref(),
+                )?;
                 if !is_within(lockfile, &layout.build(*build_id).join("project")) {
                     return Err("the lockfile is not in the build's project directory".to_owned());
                 }
@@ -1017,6 +1120,8 @@ mod tests {
         let build_id = BuildId::new();
         let good = |change: &dyn Fn(&mut Operation)| {
             let mut op = Operation::StartBuild {
+                steps: Vec::new(),
+                bundle_path: None,
                 build_id,
                 lockfile: format!("/var/lib/openseat/builds/{build_id}/project/uv.lock").into(),
                 interpreter_path: "/opt/python/3.13.1/bin/python3".into(),

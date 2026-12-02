@@ -21,6 +21,7 @@ use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{BuildId, SpaceId};
 use openseat_types::paths::Layout;
 use openseat_types::plan::EnvironmentPlan;
+use openseat_types::plan::PlanStep;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -277,6 +278,83 @@ pub struct BuildJob {
     pub log: PathBuf,
     /// The time limit of all steps together.
     pub timeout: Duration,
+    /// The extra commands of the content type's plan, with their
+    /// placeholders replaced. They run after `steps`, with the same
+    /// variables and each one's own beneath them.
+    pub extra: Vec<PlanStep>,
+    /// The unpacked bundle the extra commands may read.
+    pub bundle: Option<PathBuf>,
+}
+
+/// Gives a planned environment the extra build steps of a plan.
+///
+/// Steps read the bundle, so what they leave in the environment belongs
+/// to that bundle: the key is made anew from the key without steps, the
+/// space, the bundle and every step, and the environment is private to
+/// the space (core specification, section 7). Without steps the spec is
+/// returned as it is, with the key every release has computed.
+pub fn with_steps(
+    mut spec: EnvironmentSpec,
+    steps: &[PlanStep],
+    bundle_dir: &Path,
+    bundle: &str,
+) -> EnvironmentSpec {
+    if steps.is_empty() {
+        return spec;
+    }
+    let mut hasher = Sha256::new();
+    let mut part = |name: &str, value: &str| {
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+        hasher.update((value.len() as u64).to_be_bytes());
+        hasher.update(value.as_bytes());
+    };
+    part("openseat-env-steps", "1");
+    part("base", &spec.key);
+    part("space", &spec.space_id.to_string());
+    part("bundle", bundle);
+    part("steps", &steps.len().to_string());
+    for step in steps {
+        part("arguments", &step.command.len().to_string());
+        for argument in &step.command {
+            part("argument", argument);
+        }
+        part("variables", &step.env.len().to_string());
+        for (name, value) in &step.env {
+            part("name", name);
+            part("value", value);
+        }
+    }
+    spec.key = hex(&hasher.finalize());
+    spec.private_space_id = Some(spec.space_id);
+    spec.steps = steps.to_vec();
+    spec.bundle = Some(bundle_dir.to_path_buf());
+    spec
+}
+
+/// The line written to a build's log before an extra step.
+pub(crate) fn step_mark(n: usize, total: usize, command: &[String]) -> String {
+    format!(
+        "{}{n} of {total} of the content type: {}",
+        openseat_types::helper_protocol::BUILD_STEP_MARK,
+        command.join(" ")
+    )
+}
+
+/// The number of the last extra step a build's log names, counting from
+/// 1: the one that was running when the build ended.
+pub(crate) fn last_marked_step(log: &Path) -> Option<usize> {
+    let text = String::from_utf8_lossy(&std::fs::read(log).ok()?).into_owned();
+    text.lines()
+        .filter_map(|line| {
+            let at = line.find(openseat_types::helper_protocol::BUILD_STEP_MARK)?;
+            line[at + openseat_types::helper_protocol::BUILD_STEP_MARK.len()..]
+                .split(' ')
+                .next()?
+                .parse()
+                .ok()
+        })
+        .next_back()
 }
 
 /// How a build's commands ended.
@@ -312,11 +390,33 @@ pub struct LocalRunner;
 impl BuildRunner for LocalRunner {
     async fn run(&self, job: &BuildJob) -> Result<BuildOutcome> {
         let deadline = Instant::now() + job.timeout;
-        for (n, step) in job.steps.iter().enumerate() {
+        // The procedure's commands, then the plan's own.
+        let own = job.steps.iter().map(|step| (step.clone(), None));
+        let extra = job.extra.iter().enumerate().filter_map(|(n, step)| {
+            let (program, args) = step.command.split_first()?;
+            let command = BuildStep {
+                program: PathBuf::from(program),
+                args: args.to_vec(),
+            };
+            Some((command, Some((n + 1, step))))
+        });
+        let all: Vec<(BuildStep, Option<(usize, &PlanStep)>)> = own.chain(extra).collect();
+        for (n, (step, plan_step)) in all.iter().enumerate() {
             let shown = std::iter::once(step.program.display().to_string())
                 .chain(step.args.iter().cloned())
                 .collect::<Vec<_>>()
                 .join(" ");
+            let mut variables = BTreeMap::new();
+            if let Some((number, plan_step)) = plan_step {
+                logs::append_line(
+                    &job.log,
+                    &step_mark(*number, job.extra.len(), &plan_step.command),
+                )
+                .map_err(|e| io_error("cannot write the build log", &e))?;
+                // A step's own variables, beneath the build's.
+                variables.extend(plan_step.env.clone());
+            }
+            variables.extend(job.env.clone());
             logs::append_line(&job.log, &format!("$ {shown}"))
                 .map_err(|e| io_error("cannot write the build log", &e))?;
             let open_log = || {
@@ -328,7 +428,7 @@ impl BuildRunner for LocalRunner {
             let mut child = tokio::process::Command::new(&step.program)
                 .args(&step.args)
                 .env_clear()
-                .envs(&job.env)
+                .envs(&variables)
                 .current_dir(&job.workdir)
                 .stdin(Stdio::null())
                 .stdout(open_log()?)
@@ -562,6 +662,8 @@ impl EnvBuilder {
             private_space_id,
         });
         Ok(EnvironmentSpec {
+            steps: Vec::new(),
+            bundle: None,
             key,
             kind,
             lockfile,
@@ -711,10 +813,13 @@ impl EnvBuilder {
             proxy_port: proxy.port(),
             settings: &self.settings,
         };
-        let job = match spec.kind {
+        let mut job = match spec.kind {
             EnvKind::PythonUvLock | EnvKind::PythonPylock => python_uv::job(&inputs)?,
             EnvKind::RRenv => r_renv::job(&inputs)?,
         };
+        job.extra = extra_steps(spec, env_dir)?;
+        job.bundle = spec.bundle.clone().filter(|_| !job.extra.is_empty());
+        let own_steps = job.steps.len();
 
         // The build writes to its log file; the sink hears it from there.
         let forwarded = Arc::new(AtomicU64::new(0));
@@ -750,6 +855,26 @@ impl EnvBuilder {
                     ),
                 ));
             }
+            BuildOutcome::Failed { step, code } if step >= own_steps => {
+                let number = step - own_steps + 1;
+                let command = job
+                    .extra
+                    .get(number - 1)
+                    .map(|step| step.command.join(" "))
+                    .unwrap_or_default();
+                let status = code.map_or_else(
+                    || "was ended by a signal".to_owned(),
+                    |code| format!("ended with status {code}"),
+                );
+                return Err(Error::new(
+                    ErrorCode::RestorePackageBuildFailed,
+                    format!(
+                        "build step {number} of the content type (`{command}`) {status}. The \
+                         step is part of the content type's plan, not of the lockfile; the \
+                         build log shows what it wrote"
+                    ),
+                ));
+            }
             BuildOutcome::Failed { step, code } => {
                 let tail = log_tail(log_path, 4096);
                 return Err(classify_failure(step, code, &tail, &report));
@@ -772,6 +897,48 @@ impl EnvBuilder {
         };
         finish(env_dir, &record).map_err(|e| fs_error("cannot finish the environment", e))
     }
+}
+
+/// The plan's extra steps with `{env}` and `{bundle}` replaced. Every
+/// program must then be a plain path beneath the environment, the bundle
+/// or `/usr`: the plan was checked when it was made, and what is run is
+/// checked again here, as the helper checks it for a build unit.
+fn extra_steps(spec: &EnvironmentSpec, env_dir: &Path) -> Result<Vec<PlanStep>> {
+    if spec.steps.is_empty() {
+        return Ok(Vec::new());
+    }
+    let script = |message: String| Error::new(ErrorCode::PlanScriptError, message);
+    openseat_types::plan::validate_steps(&spec.steps)?;
+    let bundle = spec.bundle.as_deref().ok_or_else(|| {
+        script("the environment has build steps but no bundle for them to read".to_owned())
+    })?;
+    let env_text = env_dir.to_string_lossy();
+    let bundle_text = bundle.to_string_lossy();
+    let places = openseat_types::plan::StepPlaces {
+        env: &env_text,
+        bundle: &bundle_text,
+    };
+    let steps = spec
+        .steps
+        .iter()
+        .map(|step| {
+            Ok(PlanStep {
+                command: step
+                    .command
+                    .iter()
+                    .map(|text| places.substitute(text))
+                    .collect::<Result<_>>()?,
+                env: step
+                    .env
+                    .iter()
+                    .map(|(name, value)| Ok((name.clone(), places.substitute(value)?)))
+                    .collect::<Result<_>>()?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    openseat_types::helper_protocol::check_build_steps(&steps, env_dir, Some(bundle))
+        .map_err(script)?;
+    Ok(steps)
 }
 
 /// What a kind's procedure needs to make its commands.

@@ -93,6 +93,9 @@ impl From<StoreError> for Failed {
 /// version yet, and so no content type defaults.
 fn stand_in_plan() -> Plan {
     let mut plan = Plan {
+        health: None,
+        warmup: None,
+        build: Vec::new(),
         plan_version: PLAN_VERSION,
         slot_unit: SlotUnit::Request,
         environment: openseat_types::plan::EnvironmentPlan::PythonUv {

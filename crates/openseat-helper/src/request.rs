@@ -634,6 +634,8 @@ impl Helper {
             environment_key,
             procedure,
             proxy_port,
+            steps,
+            bundle_path,
         } = operation
         else {
             unreachable!("called for `start_build` only");
@@ -707,9 +709,52 @@ impl Helper {
             .map(Path::to_path_buf)
             .ok_or_else(|| Refusal::failed("the proxy's socket has no directory"))?;
 
+        // The bundle the plan's steps may read: exactly
+        // `bundles/<space>/<bundle id>`, a directory of the Hub's with no
+        // link on the way. Without steps no bundle is shown to a build.
+        let bundle = match bundle_path {
+            Some(path) if !steps.is_empty() => {
+                let relative = path
+                    .strip_prefix(layout.data_dir())
+                    .ok()
+                    .filter(|rest| {
+                        let mut parts = rest.iter();
+                        parts.next().is_some_and(|p| p == "bundles")
+                            && parts
+                                .next()
+                                .and_then(|p| p.to_str())
+                                .is_some_and(|p| p.parse::<SpaceId>().is_ok())
+                            && parts
+                                .next()
+                                .and_then(|p| p.to_str())
+                                .is_some_and(|p| p.parse::<BundleId>().is_ok())
+                            && parts.next().is_none()
+                    })
+                    .ok_or_else(|| {
+                        Refusal::invalid("the bundle path is not a bundle of a space")
+                    })?;
+                let bundle = files::open_beneath(&data, relative)?;
+                self.hub_owned(&bundle, "the bundle")?;
+                Some((path.clone(), bundle))
+            }
+            Some(_) => {
+                return Err(Refusal::invalid(
+                    "a bundle is named but the build has no steps",
+                ));
+            }
+            None if !steps.is_empty() => {
+                return Err(Refusal::invalid("the build has steps but names no bundle"));
+            }
+            None => None,
+        };
+
         self.account(user)?;
         let log = self.open_log(&data, "logs/builds", format!("{build_id}.log"))?;
         let environment_path = layout.environment(environment_key);
+        let bundle_checked = match &bundle {
+            Some((path, fd)) => Some(mounted::checked(path, fd)?),
+            None => None,
+        };
         let unit = unit::build(
             &policy.host,
             &BuildParams {
@@ -729,13 +774,17 @@ impl Helper {
                 r_repository: policy.r_repository.as_deref(),
                 r_platform: &policy.r_platform,
                 renv_version: &policy.renv_version,
+                steps,
+                bundle: bundle_checked,
             },
         )
         .map_err(Refusal::refused)?;
         let null = Self::null()?;
         // systemd makes the mounts anew for each command of the build, so
         // the checked directories stay open for as long as it may run.
-        self.hold(&unit.name, vec![build_dir, environment, proxy_dir]);
+        let mut held = vec![build_dir, environment, proxy_dir];
+        held.extend(bundle.map(|(_, fd)| fd));
+        self.hold(&unit.name, held);
         let started = self.systemd.start(
             &unit,
             Handles {

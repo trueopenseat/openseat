@@ -1296,6 +1296,12 @@ pub struct BuildParams<'a> {
     /// `repositories.r_platform`; empty when not set.
     pub r_platform: &'a str,
     pub renv_version: &'a str,
+    /// The extra commands of the content type's plan, checked by
+    /// `check_build_steps`. They run after the procedure's own.
+    pub steps: &'a [openseat_types::plan::PlanStep],
+    /// The bundle the steps may read; the unit sees it read-only.
+    /// Present exactly when there are steps.
+    pub bundle: Option<Checked<'a>>,
 }
 
 /// An R string literal.
@@ -1468,18 +1474,39 @@ fn build_environment(p: &BuildParams<'_>) -> Vec<String> {
 /// the unit's own network namespace and carries each connection to the
 /// proxy's Unix socket, because uv and R cannot use a proxy on a Unix
 /// socket themselves.
-fn with_relay(host: &Host, p: &BuildParams<'_>, command: Exec) -> Exec {
+fn with_relay(
+    host: &Host,
+    p: &BuildParams<'_>,
+    command: Exec,
+    step: Option<(usize, &openseat_types::plan::PlanStep)>,
+) -> Exec {
     let launcher = path_text(&host.launcher);
     let mut relay = vec![
         "relay".to_owned(),
         p.proxy_port.to_string(),
         path_text(p.proxy_socket),
-        "--".to_owned(),
     ];
+    // One of the plan's own steps: the relay names it in the log and
+    // sets its variables beneath the unit's.
+    if let Some((number, step)) = step {
+        relay.extend([
+            "step".to_owned(),
+            number.to_string(),
+            p.steps.len().to_string(),
+        ]);
+        relay.extend(
+            step.env
+                .iter()
+                .map(|(name, value)| format!("{name}={value}")),
+        );
+    }
+    relay.push("--".to_owned());
     relay.extend(command.argv);
     // systemd makes the mounts anew for every command of a unit, so every
     // command checks them.
-    let argv = checked_program(host, &[p.build_dir, p.environment, p.proxy_dir], relay);
+    let mut checked = vec![p.build_dir, p.environment, p.proxy_dir];
+    checked.extend(p.bundle);
+    let argv = checked_program(host, &checked, relay);
     Exec {
         path: launcher,
         argv,
@@ -1496,12 +1523,31 @@ fn with_relay(host: &Host, p: &BuildParams<'_>, command: Exec) -> Exec {
 /// policy. (Before, a build shared the host's namespace and could connect
 /// to every loopback port of the host: experiment E4.)
 pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
-    let commands: Vec<Exec> = build_commands(p)?
+    // The steps are checked here too, whoever calls: a step is a program
+    // beneath the environment, the bundle or `/usr`, and nothing else.
+    openseat_types::helper_protocol::check_build_steps(
+        p.steps,
+        p.environment.path,
+        p.bundle.map(|bundle| bundle.path),
+    )?;
+    let mut commands: Vec<Exec> = build_commands(p)?
         .into_iter()
-        .map(|command| with_relay(host, p, command))
+        .map(|command| with_relay(host, p, command, None))
         .collect();
+    for (n, step) in p.steps.iter().enumerate() {
+        let command = Exec {
+            path: step.command[0].clone(),
+            argv: step.command.clone(),
+            flags: vec!["no-env-expand".to_owned()],
+        };
+        commands.push(with_relay(host, p, command, Some((n + 1, step))));
+    }
     let root = interpreter_root(p.interpreter);
     let mut extra: Vec<&Path> = vec![&host.launcher, p.uv];
+    // The bundle, read-only, for the plan's steps alone.
+    if let Some(bundle) = &p.bundle {
+        extra.push(bundle.path);
+    }
     // The directory of the proxy's socket, and nothing else of the
     // runtime directory.
     extra.push(p.proxy_dir.path);
@@ -2280,6 +2326,8 @@ mod tests {
 
     fn build_params<'a>(procedure: Procedure, repository: Option<&'a str>) -> BuildParams<'a> {
         BuildParams {
+            steps: &[],
+            bundle: None,
             build_id: "018f2b7e-0000-7000-8000-000000000001".parse().unwrap(),
             user: Owner {
                 uid: 61300,

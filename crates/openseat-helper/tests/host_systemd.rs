@@ -547,6 +547,8 @@ print("outside=" + tcp("192.0.2.1", 443), flush=True)
 
     // Without the socket of its proxy a build is not started.
     let start = Operation::StartBuild {
+        steps: Vec::new(),
+        bundle_path: None,
         build_id: build,
         lockfile: build_dir.join("project/uv.lock"),
         interpreter_path: world.python.clone(),
@@ -1719,6 +1721,8 @@ fn a_directory_swapped_for_a_link_while_a_build_runs_never_shows_another_directo
     let unit = build_unit(build);
     world.units.borrow_mut().push(unit.clone());
     let start = Operation::StartBuild {
+        steps: Vec::new(),
+        bundle_path: None,
         build_id: build,
         lockfile: build_dir.join("project/uv.lock"),
         interpreter_path: world.python.clone(),

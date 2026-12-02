@@ -81,6 +81,23 @@ pub trait Environments: Send + Sync + 'static {
         space: SpaceId,
     ) -> Result<EnvironmentSpec>;
 
+    /// As `plan`, for a plan with extra build steps: the environment is
+    /// then private to the space and to the bundle `bundle`, and its key
+    /// covers the steps. Without steps it is `plan`.
+    fn plan_with_steps(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+        steps: &[openseat_types::plan::PlanStep],
+        bundle: &str,
+    ) -> Result<EnvironmentSpec> {
+        let spec = self.plan(plan, bundle_dir, space)?;
+        Ok(openseat_exec::env::with_steps(
+            spec, steps, bundle_dir, bundle,
+        ))
+    }
+
     /// Whether the finished environment was built for another platform
     /// than this host's. `None` when there is no finished environment.
     fn platform_changed(&self, key: &str) -> Option<bool>;

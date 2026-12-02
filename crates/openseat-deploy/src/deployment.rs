@@ -851,10 +851,24 @@ impl<S: Store + 'static> Deployer<S> {
         let dir = bundle_dir.to_path_buf();
         let space_id = space.id;
         // Reading the lockfile and asking the tool for its version block.
-        let spec =
-            tokio::task::spawn_blocking(move || environments.plan(&env_plan, &dir, space_id))
-                .await
-                .map_err(|e| internal(format!("planning the environment failed: {e}")))??;
+        let steps = planned.plan.build().to_vec();
+        // The bundle's directory is named by the bundle's id.
+        let bundle = bundle_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !steps.is_empty() {
+            log.hub(&format!(
+                "the content type adds {} build step(s); the environment is built for this \
+                 space and this bundle alone",
+                steps.len()
+            ));
+        }
+        let spec = tokio::task::spawn_blocking(move || {
+            environments.plan_with_steps(&env_plan, &dir, space_id, &steps, &bundle)
+        })
+        .await
+        .map_err(|e| internal(format!("planning the environment failed: {e}")))??;
         let (kind, kind_name) = match spec.kind {
             EnvKind::PythonUvLock | EnvKind::PythonPylock => {
                 (EnvironmentKind::PythonUv, "python_uv")

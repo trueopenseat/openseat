@@ -71,6 +71,8 @@ pub fn job(inputs: &BuildInputs<'_>) -> Result<BuildJob> {
         )?;
     }
     Ok(BuildJob {
+        extra: Vec::new(),
+        bundle: None,
         build_id: inputs.spec.build_id,
         kind: inputs.spec.kind,
         environment_key: inputs.spec.key.clone(),
@@ -150,6 +152,8 @@ mod tests {
 
     fn spec(kind: EnvKind) -> EnvironmentSpec {
         EnvironmentSpec {
+            steps: Vec::new(),
+            bundle: None,
             key: "a".repeat(64),
             kind,
             lockfile: "/bundle/uv.lock".into(),

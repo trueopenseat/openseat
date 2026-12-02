@@ -64,15 +64,69 @@ pub fn serve(listener: TcpListener, socket: PathBuf) {
     }
 }
 
-/// Reads `PORT SOCKET -- COMMAND [ARGUMENT]...`.
-pub fn arguments(args: &[OsString]) -> Result<(u16, PathBuf, Vec<OsString>), String> {
+/// One of the content type's own build steps, which the relay names in
+/// the log before it runs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    /// Its number, from 1, and how many there are.
+    pub number: u32,
+    pub total: u32,
+    /// The step's own variables. They are set beneath the unit's: a name
+    /// the unit sets keeps the unit's value.
+    pub variables: Vec<(OsString, OsString)>,
+}
+
+/// What `relay` was asked to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asked {
+    pub port: u16,
+    pub socket: PathBuf,
+    pub step: Option<Step>,
+    pub command: Vec<OsString>,
+}
+
+/// `PORT SOCKET [step NUMBER TOTAL [NAME=VALUE]...] -- COMMAND...`
+pub fn arguments(args: &[OsString]) -> Result<Asked, String> {
     let usage = "`relay` is followed by a port, a socket path, `--` and a command";
-    let [port, socket, dashes, command @ ..] = args else {
+    let [port, socket, rest @ ..] = args else {
         return Err(usage.to_owned());
     };
-    if dashes != "--" || command.is_empty() {
+    let Some(dashes) = rest.iter().position(|a| a == "--") else {
+        return Err(usage.to_owned());
+    };
+    let (options, command) = (&rest[..dashes], &rest[dashes + 1..]);
+    if command.is_empty() {
         return Err(usage.to_owned());
     }
+    let step = match options {
+        [] => None,
+        [word, number, total, variables @ ..] if word == "step" => {
+            let count = |text: &OsString| {
+                text.to_str()
+                    .and_then(|t| t.parse::<u32>().ok())
+                    .filter(|n| (1..=64).contains(n))
+                    .ok_or_else(|| "a build step's number is not a small number".to_owned())
+            };
+            let variables = variables
+                .iter()
+                .map(|pair| {
+                    let text = pair.to_str().ok_or("a variable of a step is not text")?;
+                    let (name, value) = text
+                        .split_once('=')
+                        .filter(|(name, _)| !name.is_empty())
+                        .ok_or("a variable of a step is not `NAME=VALUE`")?;
+                    Ok((OsString::from(name), OsString::from(value)))
+                })
+                .collect::<Result<Vec<_>, &str>>()
+                .map_err(str::to_owned)?;
+            Some(Step {
+                number: count(number)?,
+                total: count(total)?,
+                variables,
+            })
+        }
+        _ => return Err(usage.to_owned()),
+    };
     let port: u16 = port
         .to_str()
         .and_then(|text| text.parse().ok())
@@ -82,13 +136,23 @@ pub fn arguments(args: &[OsString]) -> Result<(u16, PathBuf, Vec<OsString>), Str
     if !socket.is_absolute() {
         return Err("the relay's socket is not an absolute path".to_owned());
     }
-    Ok((port, socket, command.to_vec()))
+    Ok(Asked {
+        port,
+        socket,
+        step,
+        command: command.to_vec(),
+    })
 }
 
 /// Runs the command with the relay beside it. Returns the exit status to
 /// end with: the command's own, or 126 when it could not be run.
 pub fn run(args: &[OsString]) -> u8 {
-    let (port, socket, command) = match arguments(args) {
+    let Asked {
+        port,
+        socket,
+        step,
+        command,
+    } = match arguments(args) {
         Ok(read) => read,
         Err(why) => {
             eprintln!("openseat-helper: {why}");
@@ -115,7 +179,28 @@ pub fn run(args: &[OsString]) -> u8 {
         return 126;
     }
     let (program, rest) = command.split_first().expect("checked by `arguments`");
-    match Command::new(program).args(rest).status() {
+    let mut child = Command::new(program);
+    child.args(rest);
+    if let Some(step) = &step {
+        let shown: Vec<String> = command
+            .iter()
+            .map(|part| part.to_string_lossy().into_owned())
+            .collect();
+        eprintln!(
+            "{}{} of {} of the content type: {}",
+            openseat_types::helper_protocol::BUILD_STEP_MARK,
+            step.number,
+            step.total,
+            shown.join(" ")
+        );
+        for (name, value) in &step.variables {
+            // Never over what the unit sets itself.
+            if std::env::var_os(name).is_none() {
+                child.env(name, value);
+            }
+        }
+    }
+    match child.status() {
         // Ending the process ends the relay's threads with it.
         Ok(status) => match (status.code(), status.signal()) {
             (Some(code), _) => u8::try_from(code).unwrap_or(1),
@@ -206,11 +291,11 @@ mod tests {
     #[test]
     fn the_arguments_are_a_port_a_socket_and_a_command() {
         let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
-        let (port, socket, command) =
-            arguments(&args(&["3128", "/run/openseat/b/x/p", "--", "uv", "sync"])).unwrap();
-        assert_eq!(port, 3128);
-        assert_eq!(socket, Path::new("/run/openseat/b/x/p"));
-        assert_eq!(command, args(&["uv", "sync"]));
+        let asked = arguments(&args(&["3128", "/run/openseat/b/x/p", "--", "uv", "sync"])).unwrap();
+        assert_eq!(asked.port, 3128);
+        assert_eq!(asked.socket, Path::new("/run/openseat/b/x/p"));
+        assert_eq!(asked.command, args(&["uv", "sync"]));
+        assert_eq!(asked.step, None);
         for bad in [
             &["3128", "/s", "--"][..],
             &["3128", "/s", "uv"],
@@ -219,6 +304,49 @@ mod tests {
             &["3128", "relative", "--", "uv"],
             &["3128"],
             &[],
+        ] {
+            assert!(arguments(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_step_of_the_content_type_has_a_number_and_variables_of_its_own() {
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        let asked = arguments(&args(&[
+            "3128",
+            "/s",
+            "step",
+            "2",
+            "3",
+            "MODE=release",
+            "EMPTY=",
+            "A=b=c",
+            "--",
+            "/usr/bin/make",
+            "--",
+            "all",
+        ]))
+        .unwrap();
+        let step = asked.step.unwrap();
+        assert_eq!((step.number, step.total), (2, 3));
+        assert_eq!(
+            step.variables,
+            [
+                ("MODE".into(), "release".into()),
+                ("EMPTY".into(), "".into()),
+                ("A".into(), "b=c".into())
+            ]
+        );
+        // The first `--` ends the options; a later one is the command's.
+        assert_eq!(asked.command, args(&["/usr/bin/make", "--", "all"]));
+        for bad in [
+            &["3128", "/s", "step", "--", "x"][..],
+            &["3128", "/s", "step", "0", "3", "--", "x"],
+            &["3128", "/s", "step", "1", "many", "--", "x"],
+            &["3128", "/s", "step", "1", "1", "NOVALUE", "--", "x"],
+            &["3128", "/s", "step", "1", "1", "=x", "--", "x"],
+            &["3128", "/s", "walk", "1", "1", "--", "x"],
+            &["3128", "/s", "step", "1", "1", "A=b"],
         ] {
             assert!(arguments(&args(bad)).is_err(), "{bad:?}");
         }

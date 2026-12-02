@@ -1420,6 +1420,8 @@ fn uuid_bits(text: &str) -> u128 {
 fn start_build(world: &World, build: BuildId, key: &str, dir: &Path, lockfile: &str) -> Operation {
     let _ = world;
     Operation::StartBuild {
+        steps: Vec::new(),
+        bundle_path: None,
         build_id: build,
         lockfile: dir.join("project").join(lockfile),
         interpreter_path: INTERPRETER.into(),

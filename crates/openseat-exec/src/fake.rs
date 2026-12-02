@@ -956,6 +956,8 @@ mod tests {
     async fn prepare_reports_reuse_and_scripted_failure() {
         let fake = FakeBackend::new();
         let env = EnvironmentSpec {
+            steps: Vec::new(),
+            bundle: None,
             key: "ab".repeat(32),
             kind: EnvKind::PythonUvLock,
             lockfile: "/b/uv.lock".into(),
