@@ -97,6 +97,24 @@ pub(crate) enum Failure {
     /// Anything else: the definition is wrong. The text's first line says
     /// what; the rest, if any, says where.
     Script(String),
+    /// As `Script`, where the line of the definition is known. Lines are
+    /// counted from 1.
+    Located(String, u32),
+}
+
+impl Failure {
+    /// A fault of the definition, with its line where the evaluator
+    /// names one.
+    fn script(error: &starlark::Error) -> Failure {
+        let text = describe(error);
+        match error.span() {
+            Some(span) => {
+                let line = span.resolve_span().begin.line;
+                Failure::Located(text, u32::try_from(line).unwrap_or(u32::MAX - 1) + 1)
+            }
+            None => Failure::Script(text),
+        }
+    }
 }
 
 /// What the script is being asked.
@@ -146,6 +164,17 @@ pub(crate) struct Loaded {
     /// The arguments of `content_type(...)`.
     pub declaration: serde_json::Value,
     pub module: FrozenModule,
+    /// The unstable parts of the interface the top level of the
+    /// definition used.
+    pub unstable: Vec<String>,
+}
+
+/// What a call of `detect` or `plan` returned.
+#[derive(Debug)]
+pub(crate) struct Returned {
+    pub value: serde_json::Value,
+    /// The unstable parts of the interface the call used.
+    pub unstable: Vec<String>,
 }
 
 /// A failed call.
@@ -187,6 +216,7 @@ pub(crate) struct Host {
     failure: RefCell<Option<(String, String)>>,
     declaration: RefCell<Option<serde_json::Value>>,
     oversized: RefCell<BTreeSet<String>>,
+    unstable: RefCell<BTreeSet<String>>,
 }
 
 impl Host {
@@ -208,6 +238,15 @@ impl Host {
     /// Records `content_type(...)`. False if it was called before.
     pub fn declare(&self, declaration: serde_json::Value) -> bool {
         self.declaration.borrow_mut().replace(declaration).is_none()
+    }
+
+    /// Records that the script used an unstable part of the interface.
+    pub fn mark_unstable(&self, part: &str) {
+        self.unstable.borrow_mut().insert(part.to_owned());
+    }
+
+    fn unstable(&self) -> Vec<String> {
+        self.unstable.borrow().iter().cloned().collect()
     }
 
     /// Records `fail(code, message)`.
@@ -314,7 +353,7 @@ impl Host {
                 "calls are nested more than {MAX_CALL_DEPTH} deep; recursion is not available in a definition"
             ));
         }
-        Failure::Script(describe(error))
+        Failure::script(error)
     }
 
     fn oversized(&self) -> Vec<String> {
@@ -420,6 +459,7 @@ fn on_thread<T: Send + 'static>(
                 failure: RefCell::new(None),
                 declaration: RefCell::new(None),
                 oversized: RefCell::new(BTreeSet::new()),
+                unstable: RefCell::new(BTreeSet::new()),
             });
             CURRENT.with(|current| *current.borrow_mut() = Some(Rc::clone(&host)));
             let result = job(&host);
@@ -502,8 +542,7 @@ pub(crate) fn load(file_name: &str, text: &str, limits: &Limits) -> Result<Loade
 }
 
 fn load_on_thread(file_name: &str, text: String, host: &Host) -> Result<Loaded, Failure> {
-    let ast =
-        AstModule::parse(file_name, text, &dialect()).map_err(|e| Failure::Script(describe(&e)))?;
+    let ast = AstModule::parse(file_name, text, &dialect()).map_err(|e| Failure::script(&e))?;
     if !ast.loads().is_empty() {
         return Err(Failure::Script(
             "`load` is not available in a definition".to_owned(),
@@ -540,6 +579,7 @@ fn load_on_thread(file_name: &str, text: String, host: &Host) -> Result<Loaded, 
         Ok(Loaded {
             declaration,
             module,
+            unstable: host.unstable(),
         })
     })
 }
@@ -551,7 +591,7 @@ pub(crate) fn detect(
     facts: &dyn BundleFacts,
     limits: &Limits,
 ) -> Result<serde_json::Value, Failed> {
-    call(module, Phase::Detect, None, listing, facts, limits)
+    call(module, Phase::Detect, None, listing, facts, limits).map(|returned| returned.value)
 }
 
 /// Calls `plan(ctx)`.
@@ -561,7 +601,7 @@ pub(crate) fn plan(
     listing: Arc<Listing>,
     facts: &dyn BundleFacts,
     limits: &Limits,
-) -> Result<serde_json::Value, Failed> {
+) -> Result<Returned, Failed> {
     call(module, Phase::Plan, Some(input), listing, facts, limits)
 }
 
@@ -572,14 +612,19 @@ fn call(
     listing: Arc<Listing>,
     facts: &dyn BundleFacts,
     limits: &Limits,
-) -> Result<serde_json::Value, Failed> {
+) -> Result<Returned, Failed> {
     let frozen = module.clone();
     on_thread(phase, limits, listing, Some(facts), move |host| {
         let result = call_on_thread(&frozen, input.as_ref(), host);
-        result.map_err(|failure| Failed {
-            failure,
-            oversized: host.oversized(),
-        })
+        result
+            .map(|value| Returned {
+                value,
+                unstable: host.unstable(),
+            })
+            .map_err(|failure| Failed {
+                failure,
+                oversized: host.oversized(),
+            })
     })?
 }
 

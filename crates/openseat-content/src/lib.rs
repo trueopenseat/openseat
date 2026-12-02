@@ -36,15 +36,20 @@ mod builtins;
 mod convert;
 mod engine;
 mod memory;
+mod operator;
 mod registry;
+mod unstable;
 mod values;
 
 pub use convert::{API_VERSION, SettingInfo, SettingType};
 pub use engine::Limits;
 pub use memory::{BundleListing, ListedFile, MemoryBundle};
+pub use operator::{
+    CheckInput, FileOutcome, FileResult, MAX_OPERATOR_DEFINITIONS, OperatorFile, check,
+};
 pub use registry::{
-    BuiltinOptions, DefinitionSource, Detection, FAIL_CODES, Match, Platform, Registry, Skipped,
-    SpaceInfo, TypeInfo,
+    BuiltinOptions, DefinitionSource, Detection, FAIL_CODES, Match, Origin, Platform, Registry,
+    Skipped, SpaceInfo, TypeInfo,
 };
 
 /// The language of the environment a launch script is written into.

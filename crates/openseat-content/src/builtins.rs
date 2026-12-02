@@ -68,6 +68,24 @@ fn list_of(names: &[&str]) -> String {
         .join(", ")
 }
 
+/// Unstable parts of the interface that this release names and does not
+/// provide: a definition that passes one is told so, and not that the
+/// argument is unknown.
+const NOT_PROVIDED: &[(&str, &str)] = &[
+    ("service_plan", "build"),
+    ("service_plan", "health"),
+    ("service_plan", "warmup"),
+    ("job_plan", "build"),
+    ("routing", "base_path_header"),
+];
+
+fn not_provided(what: &str) -> String {
+    format!(
+        "{what} is an unstable part of the content-type interface that this release does not \
+         provide; leave it out"
+    )
+}
+
 /// Checks the names of keyword arguments and builds the struct. A missing
 /// optional argument becomes `None`, so that every struct of one kind has
 /// the same fields.
@@ -79,6 +97,9 @@ fn construct<'v>(
     optional: &[&str],
 ) -> starlark::Result<Value<'v>> {
     for name in given.keys() {
+        if NOT_PROVIDED.contains(&(function, name.as_str())) {
+            return ScriptFault::err(not_provided(&format!("{function}(): `{name}`")));
+        }
         if !required.contains(&name.as_str()) && !optional.contains(&name.as_str()) {
             let all: Vec<&str> = required.iter().chain(optional).copied().collect();
             return ScriptFault::err(format!(
@@ -199,13 +220,28 @@ fn interface(builder: &mut GlobalsBuilder) {
         heap: Heap<'v>,
     ) -> starlark::Result<Value<'v>> {
         want("setting", &kwargs, "type", "a string", is_text)?;
-        want(
-            "setting",
-            &kwargs,
-            "default",
-            "a string or None",
-            is_text_or_none,
-        )?;
+        let kind = kwargs.get("type").and_then(|v| v.unpack_str());
+        match kind {
+            Some("int") => {
+                Host::current().mark_unstable("setting(type = \"int\")");
+                want("setting", &kwargs, "default", "an integer or None", |v| {
+                    v.is_none() || is_int(v)
+                })?;
+            }
+            Some("bool") => {
+                Host::current().mark_unstable("setting(type = \"bool\")");
+                want("setting", &kwargs, "default", "True, False or None", |v| {
+                    v.is_none() || v.unpack_bool().is_some()
+                })?;
+            }
+            _ => want(
+                "setting",
+                &kwargs,
+                "default",
+                "a string or None",
+                is_text_or_none,
+            )?,
+        }
         want("setting", &kwargs, "doc", "a string", is_text_or_none)?;
         construct(heap, "setting", &kwargs, &["type", "default"], &["doc"])
     }
@@ -466,6 +502,9 @@ fn interface(builder: &mut GlobalsBuilder) {
         want("run", &kwargs, "loopback", "True or False", |v| {
             v.is_none() || v.unpack_bool().is_some()
         })?;
+        if kwargs.get("loopback").is_some_and(|v| !v.is_none()) {
+            Host::current().mark_unstable("run(loopback = ...)");
+        }
         construct(
             heap,
             "run",
@@ -473,6 +512,16 @@ fn interface(builder: &mut GlobalsBuilder) {
             &["command"],
             &["env", "workdir", "loopback"],
         )
+    }
+
+    /// A build step: an unstable part of the interface that this release
+    /// does not provide. The name is taken so that a definition is told
+    /// so.
+    fn step<'v>(
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+    ) -> starlark::Result<NoneType> {
+        let _ = kwargs;
+        ScriptFault::err(not_provided("step()"))
     }
 
     /// That what a run writes to `{output}` is published. `index` names
@@ -562,6 +611,7 @@ mod tests {
             "service_plan",
             "setting",
             "sorted",
+            "step",
             "str",
             "struct",
             "tuple",

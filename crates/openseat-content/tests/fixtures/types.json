@@ -2,8 +2,11 @@
   {
     "api_version": 1,
     "definition_version": "1.0.0",
+    "file": "fastapi.star",
     "kind": "service",
+    "load_error": null,
     "name": "fastapi",
+    "origin": "builtin",
     "settings": [
       {
         "default": "main:app",
@@ -19,13 +22,17 @@
       }
     ],
     "slot_unit": "request",
+    "unstable": [],
     "verified": true
   },
   {
     "api_version": 1,
     "definition_version": "0.1.0",
+    "file": "plumber.star",
     "kind": "service",
+    "load_error": null,
     "name": "plumber",
+    "origin": "builtin",
     "settings": [
       {
         "default": "plumber.R",
@@ -41,13 +48,17 @@
       }
     ],
     "slot_unit": "request",
+    "unstable": [],
     "verified": true
   },
   {
     "api_version": 1,
     "definition_version": "1.0.0",
+    "file": "quarto.star",
     "kind": "job",
+    "load_error": null,
     "name": "quarto",
+    "origin": "builtin",
     "settings": [
       {
         "default": null,
@@ -69,13 +80,19 @@
       }
     ],
     "slot_unit": null,
+    "unstable": [
+      "run(loopback = ...)"
+    ],
     "verified": true
   },
   {
     "api_version": 1,
     "definition_version": "1.0.0",
+    "file": "rmarkdown.star",
     "kind": "job",
+    "load_error": null,
     "name": "rmarkdown",
+    "origin": "builtin",
     "settings": [
       {
         "default": null,
@@ -91,13 +108,17 @@
       }
     ],
     "slot_unit": null,
+    "unstable": [],
     "verified": true
   },
   {
     "api_version": 1,
     "definition_version": "1.0.0",
+    "file": "script-bash.star",
     "kind": "job",
+    "load_error": null,
     "name": "script-bash",
+    "origin": "builtin",
     "settings": [
       {
         "default": "main.sh",
@@ -107,13 +128,17 @@
       }
     ],
     "slot_unit": null,
+    "unstable": [],
     "verified": true
   },
   {
     "api_version": 1,
     "definition_version": "1.0.0",
+    "file": "script-python.star",
     "kind": "job",
+    "load_error": null,
     "name": "script-python",
+    "origin": "builtin",
     "settings": [
       {
         "default": "main.py",
@@ -129,13 +154,17 @@
       }
     ],
     "slot_unit": null,
+    "unstable": [],
     "verified": true
   },
   {
     "api_version": 1,
     "definition_version": "1.0.0",
+    "file": "script-r.star",
     "kind": "job",
+    "load_error": null,
     "name": "script-r",
+    "origin": "builtin",
     "settings": [
       {
         "default": "main.R",
@@ -151,13 +180,17 @@
       }
     ],
     "slot_unit": null,
+    "unstable": [],
     "verified": true
   },
   {
     "api_version": 1,
     "definition_version": "1.0.0",
+    "file": "shiny-python.star",
     "kind": "service",
+    "load_error": null,
     "name": "shiny-python",
+    "origin": "builtin",
     "settings": [
       {
         "default": "app:app",
@@ -173,13 +206,17 @@
       }
     ],
     "slot_unit": "session",
+    "unstable": [],
     "verified": true
   },
   {
     "api_version": 1,
     "definition_version": "1.0.0",
+    "file": "shiny-r.star",
     "kind": "service",
+    "load_error": null,
     "name": "shiny-r",
+    "origin": "builtin",
     "settings": [
       {
         "default": ".",
@@ -195,13 +232,17 @@
       }
     ],
     "slot_unit": "session",
+    "unstable": [],
     "verified": true
   },
   {
     "api_version": 1,
     "definition_version": "0.1.0",
+    "file": "streamlit.star",
     "kind": "service",
+    "load_error": null,
     "name": "streamlit",
+    "origin": "builtin",
     "settings": [
       {
         "default": "app.py",
@@ -217,6 +258,7 @@
       }
     ],
     "slot_unit": "session",
+    "unstable": [],
     "verified": true
   }
 ]

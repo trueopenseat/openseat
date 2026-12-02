@@ -133,7 +133,10 @@ impl CheckRequest {
     pub fn within_limits(&self) -> bool {
         self.source.len() <= MAX_DEFINITION_BYTES
             && self.file.as_ref().is_none_or(|f| f.len() <= 255)
-            && self.project.as_ref().is_none_or(DetectRequest::within_limits)
+            && self
+                .project
+                .as_ref()
+                .is_none_or(DetectRequest::within_limits)
     }
 }
 

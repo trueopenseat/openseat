@@ -31,6 +31,12 @@ pub enum SettingType {
     Version,
     /// A relative path inside the bundle, of letters, digits and `._-/`.
     Path,
+    /// A whole number, written as text in `[runtime]`. The definition
+    /// gets an integer. Unstable part of the interface.
+    Int,
+    /// `true` or `false`, written as text in `[runtime]`. The definition
+    /// gets a boolean. Unstable part of the interface.
+    Bool,
 }
 
 impl SettingType {
@@ -39,12 +45,44 @@ impl SettingType {
             SettingType::String => "string",
             SettingType::Version => "version",
             SettingType::Path => "path",
+            SettingType::Int => "int",
+            SettingType::Bool => "bool",
+        }
+    }
+
+    /// The value a definition gets for the text `value`, which this type
+    /// does not refuse.
+    fn value(self, value: &str) -> Json {
+        match self {
+            SettingType::Int => value
+                .parse::<i64>()
+                .map_or_else(|_| Json::String(value.to_owned()), Json::from),
+            SettingType::Bool => Json::Bool(value == "true"),
+            _ => Json::String(value.to_owned()),
         }
     }
 
     /// Why `value` is not a value of this type, or `None` if it is one.
     fn refuses(self, value: &str) -> Option<&'static str> {
         match self {
+            SettingType::Int => {
+                let digits = value.strip_prefix('-').unwrap_or(value);
+                if digits.is_empty()
+                    || digits.len() > 15
+                    || !digits.bytes().all(|b| b.is_ascii_digit())
+                {
+                    Some("must be a whole number of at most 15 digits, such as `4`")
+                } else {
+                    None
+                }
+            }
+            SettingType::Bool => {
+                if value == "true" || value == "false" {
+                    None
+                } else {
+                    Some("must be `true` or `false`")
+                }
+            }
             SettingType::String => {
                 if value.is_empty() {
                     Some("must not be empty")
@@ -270,13 +308,28 @@ impl Declaration {
             "string" => SettingType::String,
             "version" => SettingType::Version,
             "path" => SettingType::Path,
+            "int" => SettingType::Int,
+            "bool" => SettingType::Bool,
             other => {
                 return Err(format!(
-                    "the setting `{name}` has type `{other}`; the types are `string`, `version` and `path`"
+                    "the setting `{name}` has type `{other}`; the types are `string`, `version`, `path`, `int` and `bool`"
                 ));
             }
         };
-        let default = optional_text(object, "setting", "default")?;
+        // The default of an `int` or a `bool` is written as a value of
+        // that kind; it is kept as the text `[runtime]` would hold.
+        let written = match (kind, object.get("default")) {
+            (SettingType::Int, Some(Json::Number(n))) => Some(n.to_string()),
+            (SettingType::Bool, Some(Json::Bool(b))) => Some(b.to_string()),
+            (SettingType::Int | SettingType::Bool, None | Some(Json::Null)) => None,
+            (SettingType::Int | SettingType::Bool, Some(_)) => {
+                return Err(format!(
+                    "the default of the setting `{name}` must be of the setting's type, or None"
+                ));
+            }
+            _ => optional_text(object, "setting", "default")?.map(str::to_owned),
+        };
+        let default = written.as_deref();
         if let Some(reason) = default.and_then(|d| kind.refuses(d)) {
             return Err(format!("the default of the setting `{name}` {reason}"));
         }
@@ -323,9 +376,12 @@ impl Declaration {
                             value.escape_default()
                         )));
                     }
-                    Json::String(value.clone())
+                    setting.kind.value(value)
                 }
-                None => setting.default.clone().map_or(Json::Null, Json::String),
+                None => setting
+                    .default
+                    .as_deref()
+                    .map_or(Json::Null, |d| setting.kind.value(d)),
             };
             resolved.insert(setting.name.clone(), value);
         }

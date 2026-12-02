@@ -2566,11 +2566,7 @@ path = "/usr/bin/python3.12"
                 "max_file = \"0B\"",
                 "content_types.max_file",
             ),
-            (
-                "content_types",
-                "dir = \"types\"",
-                "content_types.dir",
-            ),
+            ("content_types", "dir = \"types\"", "content_types.dir"),
             ("retention", "env_unused = \"0d\"", "retention.env_unused"),
             ("retention", "logs = \"0d\"", "retention.logs"),
             ("retention", "events = \"0d\"", "retention.events"),

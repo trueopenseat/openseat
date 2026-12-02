@@ -429,7 +429,7 @@ fn a_malformed_declaration_is_refused_with_the_reason() {
         (format!("name = \"t\", api_version = 1, {base}, settings = [\"a\"]"), "`settings` must be a dict"),
         (format!("name = \"t\", api_version = 1, {base}, settings = {{\"a\": \"text\"}}"), "must be made by setting(...)"),
         (format!("name = \"t\", api_version = 1, {base}, settings = {{\"Bad-Name\": setting(type = \"string\", default = None)}}"), "the setting name `Bad-Name`"),
-        (format!("name = \"t\", api_version = 1, {base}, settings = {{\"a\": setting(type = \"int\", default = None)}}"), "has type `int`"),
+        (format!("name = \"t\", api_version = 1, {base}, settings = {{\"a\": setting(type = \"float\", default = None)}}"), "has type `float`"),
         (format!("name = \"t\", api_version = 1, {base}, settings = {{\"a\": setting(type = \"string\")}}"), "setting() needs `default`"),
         (format!("name = \"t\", api_version = 1, {base}, settings = {{\"a\": setting(type = \"string\", default = 3)}}"), "`default` must be a string or None"),
         (format!("name = \"t\", api_version = 1, {base}, settings = {{\"a\": setting(type = \"version\", default = \"latest\")}}"), "the default of the setting `a`"),

@@ -13,6 +13,7 @@ use openseat_types::{Error, ErrorCode, Result};
 use serde::{Deserialize, Serialize};
 use starlark::environment::FrozenModule;
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, RwLock};
 
 /// The text of one definition.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,12 +116,43 @@ pub struct TypeInfo {
     pub settings: Vec<SettingInfo>,
     /// False for a definition whose launch is not confirmed.
     pub verified: bool,
+    /// Where the definition comes from.
+    #[serde(default)]
+    pub origin: Origin,
+    /// The file that defines the type.
+    #[serde(default)]
+    pub file: String,
+    /// The unstable parts of the interface the definition uses.
+    #[serde(default)]
+    pub unstable: Vec<String>,
+    /// Why the file could not be loaded at the last reload. The type is
+    /// then the definition loaded before.
+    #[serde(default)]
+    pub load_error: Option<String>,
 }
 
-struct Definition {
-    declaration: Declaration,
-    module: FrozenModule,
-    verified: bool,
+/// Where a definition comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    /// Part of the Hub.
+    #[default]
+    Builtin,
+    /// A file of the operator's directory.
+    Operator,
+}
+
+#[derive(Clone)]
+pub(crate) struct Definition {
+    pub(crate) declaration: Declaration,
+    pub(crate) module: FrozenModule,
+    pub(crate) verified: bool,
+    pub(crate) origin: Origin,
+    pub(crate) file_name: String,
+    /// The text the definition was loaded from.
+    pub(crate) text: String,
+    pub(crate) unstable: Vec<String>,
+    pub(crate) load_error: Option<String>,
 }
 
 impl Definition {
@@ -133,21 +165,41 @@ impl Definition {
             slot_unit: self.declaration.slot_unit,
             settings: self.declaration.settings.clone(),
             verified: self.verified,
+            origin: self.origin,
+            file: self.file_name.clone(),
+            unstable: self.unstable.clone(),
+            load_error: self.load_error.clone(),
         }
     }
 }
 
+/// One set of definitions. A set is never changed: a reload makes a new
+/// one, and a call that began with the old one finishes with it.
+#[derive(Default)]
+pub(crate) struct Set {
+    pub(crate) types: BTreeMap<String, Arc<Definition>>,
+    /// What became of each file of the operator's directory when the set
+    /// was made.
+    pub(crate) files: Vec<crate::operator::FileResult>,
+}
+
 /// The loaded content types.
+///
+/// The built-in definitions are fixed. The operator's are replaced as a
+/// whole by [`Registry::replace`], through a shared reference, so that
+/// every holder of the registry sees the new set at once.
 pub struct Registry {
     limits: Limits,
-    types: BTreeMap<String, Definition>,
+    set: RwLock<Arc<Set>>,
+    /// Held for the length of a reload: one at a time.
+    pub(crate) reloading: Mutex<()>,
 }
 
 impl std::fmt::Debug for Registry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Registry")
             .field("limits", &self.limits)
-            .field("types", &self.types.keys().collect::<Vec<_>>())
+            .field("types", &self.snapshot().types.keys().collect::<Vec<_>>())
             .finish()
     }
 }
@@ -167,9 +219,15 @@ fn first_line(text: &str) -> &str {
     text.lines().find(|l| !l.trim().is_empty()).unwrap_or(text)
 }
 
-/// An error about the definition itself.
-fn definition_error(subject: &str, failure: Failure) -> Error {
+/// An error about the definition itself. Where the evaluator named a
+/// line, the error's detail holds it as `line`, counted from 1.
+pub(crate) fn definition_error(subject: &str, failure: Failure) -> Error {
     match failure {
+        Failure::Located(text, line) => Error::new(
+            ErrorCode::PlanScriptError,
+            format!("{subject}: {}", first_line(&text).trim()),
+        )
+        .with_detail(serde_json::json!({ "script_error": text, "line": line })),
         Failure::Limit(message) => {
             Error::new(ErrorCode::PlanScriptLimit, format!("{subject}: {message}"))
         }
@@ -193,18 +251,9 @@ impl Registry {
         let mut types = BTreeMap::new();
         for source in definitions {
             let subject = format!("the definition `{}`", source.file_name);
-            let loaded = engine::load(&source.file_name, &source.text, &limits)
-                .map_err(|failure| definition_error(&subject, failure))?;
-            let declaration = Declaration::from_json(&loaded.declaration).map_err(|message| {
-                Error::new(ErrorCode::PlanScriptError, format!("{subject}: {message}"))
-            })?;
-            let name = declaration.name.clone();
-            let definition = Definition {
-                declaration,
-                module: loaded.module,
-                verified: source.verified,
-            };
-            if types.insert(name.clone(), definition).is_some() {
+            let definition = Self::evaluate(source, Origin::Builtin, &limits)?;
+            let name = definition.declaration.name.clone();
+            if types.insert(name.clone(), Arc::new(definition)).is_some() {
                 return Err(Error::new(
                     ErrorCode::PlanScriptError,
                     format!(
@@ -213,7 +262,69 @@ impl Registry {
                 ));
             }
         }
-        Ok(Registry { limits, types })
+        Ok(Registry {
+            limits,
+            set: RwLock::new(Arc::new(Set {
+                types,
+                files: Vec::new(),
+            })),
+            reloading: Mutex::new(()),
+        })
+    }
+
+    /// Evaluates one definition's text and checks its declaration.
+    pub(crate) fn evaluate(
+        source: &DefinitionSource,
+        origin: Origin,
+        limits: &Limits,
+    ) -> Result<Definition> {
+        let subject = format!("the definition `{}`", source.file_name);
+        let loaded = engine::load(&source.file_name, &source.text, limits)
+            .map_err(|failure| definition_error(&subject, failure))?;
+        let declaration = Declaration::from_json(&loaded.declaration).map_err(|message| {
+            Error::new(ErrorCode::PlanScriptError, format!("{subject}: {message}"))
+        })?;
+        let mut unstable = loaded.unstable;
+        for part in crate::unstable::scan(&source.text) {
+            if !unstable.contains(&part) {
+                unstable.push(part);
+            }
+        }
+        unstable.sort();
+        Ok(Definition {
+            declaration,
+            module: loaded.module,
+            verified: source.verified,
+            origin,
+            file_name: source.file_name.clone(),
+            text: source.text.clone(),
+            unstable,
+            load_error: None,
+        })
+    }
+
+    /// The set of definitions in use now.
+    pub(crate) fn snapshot(&self) -> Arc<Set> {
+        Arc::clone(&self.set.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Puts a new set in use, in one step.
+    pub(crate) fn install(&self, set: Set) {
+        *self.set.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(set);
+    }
+
+    /// A registry of one definition, for checking it.
+    pub(crate) fn of_one(definition: Definition, limits: Limits) -> Registry {
+        let mut types = BTreeMap::new();
+        types.insert(definition.declaration.name.clone(), Arc::new(definition));
+        Registry {
+            limits,
+            set: RwLock::new(Arc::new(Set {
+                types,
+                files: Vec::new(),
+            })),
+            reloading: Mutex::new(()),
+        }
     }
 
     /// The built-in types, `fastapi`, `plumber`, `shiny-python`, `shiny-r`
@@ -233,12 +344,12 @@ impl Registry {
 
     /// One type by name.
     pub fn get(&self, name: &str) -> Option<TypeInfo> {
-        self.types.get(name).map(Definition::info)
+        self.snapshot().types.get(name).map(|d| d.info())
     }
 
     /// Every type, sorted by name.
     pub fn list(&self) -> Vec<TypeInfo> {
-        self.types.values().map(Definition::info).collect()
+        self.snapshot().types.values().map(|d| d.info()).collect()
     }
 
     /// The types that fit a bundle, best first.
@@ -250,7 +361,7 @@ impl Registry {
     pub fn detect_report(&self, facts: &dyn BundleFacts) -> Detection {
         let listing = Listing::of(facts);
         let mut detection = Detection::default();
-        for (name, definition) in &self.types {
+        for (name, definition) in &self.snapshot().types {
             let subject = format!("the content type `{name}`");
             let outcome = engine::detect(&definition.module, listing.clone(), facts, &self.limits)
                 .map_err(|failed| definition_error(&subject, failed.failure))
@@ -298,8 +409,25 @@ impl Registry {
         space: &SpaceInfo,
         platform: &Platform,
     ) -> Result<VersionPlan> {
-        let Some(definition) = self.types.get(content_type) else {
-            let known: Vec<String> = self.types.keys().map(|n| format!("`{n}`")).collect();
+        self.plan_noting(content_type, facts, runtime, space, platform)
+            .map(|(plan, _)| plan)
+    }
+
+    /// As [`Registry::plan`], and also which unstable parts of the
+    /// interface the call of `plan` used.
+    pub(crate) fn plan_noting(
+        &self,
+        content_type: &str,
+        facts: &dyn BundleFacts,
+        runtime: &RuntimeTable,
+        space: &SpaceInfo,
+        platform: &Platform,
+    ) -> Result<(VersionPlan, Vec<String>)> {
+        // The set as it is now: a reload during the call does not reach
+        // it.
+        let set = self.snapshot();
+        let Some(definition) = set.types.get(content_type) else {
+            let known: Vec<String> = set.types.keys().map(|n| format!("`{n}`")).collect();
             return Err(Error::new(
                 ErrorCode::PlanUnknownType,
                 format!(
@@ -325,13 +453,15 @@ impl Registry {
             &self.limits,
         )
         .map_err(|failed| self.plan_error(&subject, failed))?;
-        let plan =
-            plan_from(&definition.declaration, &returned, &listing).map_err(|mut error| {
+        let unstable = returned.unstable;
+        let plan = plan_from(&definition.declaration, &returned.value, &listing).map_err(
+            |mut error| {
                 if error.code == ErrorCode::PlanScriptError {
                     error.message = format!("{subject}: {}", error.message);
                 }
                 error
-            })?;
+            },
+        )?;
         if let VersionPlan::Job(job) = &plan {
             for tool in job.tools() {
                 if !platform.tools.contains(&tool) {
@@ -346,7 +476,7 @@ impl Registry {
                 }
             }
         }
-        Ok(plan)
+        Ok((plan, unstable))
     }
 
     fn plan_error(&self, subject: &str, failed: Failed) -> Error {
