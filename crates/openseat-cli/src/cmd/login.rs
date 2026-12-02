@@ -1,7 +1,10 @@
 //! `login`, `logout` and `whoami`.
 //!
-//! Stage 1 has local accounts only, so signing in is an exchange of the
-//! user name and password for a token (stage 1 §9).
+//! Where the server lists a sign-in provider, signing in goes through the
+//! browser: the CLI shows a code, the user approves it on the Hub's page,
+//! and the CLI collects the token (the device authorisation grant).
+//! Otherwise, or with `--password`, it is an exchange of the user name and
+//! password for a token (stage 1 §9).
 
 use super::{Ctx, prompt_secret};
 use crate::client::{Auth, Client, Payload};
@@ -10,11 +13,15 @@ use crate::output::{self, Failure, Result};
 use openseat_types::api::auth::{
     self, MIN_PASSWORD_LEN, PasswordChangeRequired, PasswordRequest, TokenRequest, TokenResponse,
 };
-use openseat_types::api::tokens::{self, Token, TokenListQuery};
+use openseat_types::api::device::{
+    self, DevicePollError, DeviceRequest, DeviceResponse, DeviceTokenRequest,
+};
+use openseat_types::api::tokens::{self, Token, TokenListQuery, TokenScope};
 use openseat_types::api::users::{self, User};
 use openseat_types::api::{Method, Page};
 use openseat_types::error::ErrorCode;
 use std::io::Write;
+use std::time::{Duration, Instant};
 
 #[derive(clap::Args)]
 pub struct LoginArgs {
@@ -26,6 +33,10 @@ pub struct LoginArgs {
     /// new password.
     #[arg(long, requires = "username")]
     password_stdin: bool,
+    /// Sign in with a user name and password even where the server offers
+    /// sign-in through the browser. For local accounts.
+    #[arg(long)]
+    password: bool,
     /// Ask for the admin scope as well; for users with the admin role.
     #[arg(long)]
     admin: bool,
@@ -125,17 +136,70 @@ pub fn login(ctx: &Ctx, args: LoginArgs) -> Result<()> {
         server: server.clone(),
         token: None,
     })?;
-    if server.starts_with("http://") {
-        eprintln!("warning: {server} is not an https address; the password is sent unencrypted");
-    }
+    let label = args.label.clone().unwrap_or_else(default_label);
+    let by_password = args.password || args.password_stdin || client.meta.providers.is_empty();
+    let signed_in = if by_password {
+        if server.starts_with("http://") {
+            eprintln!(
+                "warning: {server} is not an https address; the password is sent unencrypted"
+            );
+        }
+        with_password(&client, &args, label)?
+    } else {
+        through_the_browser(&client, args.admin, label)?
+    };
 
+    file.profiles.insert(
+        name.clone(),
+        Profile {
+            server: server.clone(),
+            token: Some(signed_in.token.clone()),
+            username: Some(signed_in.username.clone()),
+            token_label: Some(signed_in.label.clone()),
+            token_expires_at: Some(signed_in.expires_at),
+            token_id: signed_in.token_id,
+        },
+    );
+    if file.current.is_none() {
+        file.current = Some(name.clone());
+    }
+    file.save()?;
+
+    // The token itself is never printed.
+    let summary = serde_json::json!({
+        "server": server,
+        "profile": name,
+        "username": signed_in.username,
+        "expires_at": signed_in.expires_at,
+    });
+    ctx.out.emit(&summary, || {
+        println!(
+            "Signed in to {server} as {}. The token is stored in profile `{name}` and expires at {}.",
+            output::clean(&signed_in.username),
+            signed_in.expires_at
+        );
+    });
+    Ok(())
+}
+
+/// What a sign-in gave, for the profile.
+struct SignedIn {
+    token: String,
+    token_id: Option<openseat_types::id::TokenId>,
+    username: String,
+    label: String,
+    expires_at: openseat_types::api::Timestamp,
+}
+
+/// The exchange of a user name and password for a token.
+fn with_password(client: &Client, args: &LoginArgs, label: String) -> Result<SignedIn> {
     let input = if args.password_stdin {
         Input::Stdin
     } else {
         Input::Terminal
     };
-    let username = match args.username {
-        Some(username) => username,
+    let username = match &args.username {
+        Some(username) => username.clone(),
         None => {
             eprint!("Username: ");
             let _ = std::io::stderr().flush();
@@ -148,10 +212,10 @@ pub fn login(ctx: &Ctx, args: LoginArgs) -> Result<()> {
     let mut request = TokenRequest {
         username,
         password: input.password()?,
-        label: args.label.unwrap_or_else(default_label),
+        label,
         admin: args.admin,
     };
-    let response = match exchange(&client, &request) {
+    let response = match exchange(client, &request) {
         Err(Failure::Api(body)) if body.code == ErrorCode::AuthPasswordChangeRequired => {
             let detail: PasswordChangeRequired = body
                 .detail
@@ -178,42 +242,106 @@ pub fn login(ctx: &Ctx, args: LoginArgs) -> Result<()> {
             )?;
             eprintln!("The password is changed.");
             request.password = new_password;
-            exchange(&client, &request)?
+            exchange(client, &request)?
         }
         other => other?,
     };
+    Ok(SignedIn {
+        token: response.token,
+        token_id: response.id,
+        username: request.username,
+        label: request.label,
+        expires_at: response.expires_at,
+    })
+}
 
-    file.profiles.insert(
-        name.clone(),
-        Profile {
-            server: server.clone(),
-            token: Some(response.token.clone()),
-            username: Some(request.username.clone()),
-            token_label: Some(request.label.clone()),
-            token_expires_at: Some(response.expires_at),
-            token_id: response.id,
-        },
+/// The shortest pause between two polls, whatever the server says.
+const MIN_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// What `slow_down` adds to the pause (RFC 8628).
+const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
+
+/// Sign-in through the browser: shows the code and the page's address,
+/// then waits until the user approves or denies there, or the code
+/// expires.
+fn through_the_browser(client: &Client, admin: bool, label: String) -> Result<SignedIn> {
+    let scopes = admin.then(|| {
+        vec![
+            TokenScope::Read,
+            TokenScope::DEPLOY,
+            TokenScope::RUN,
+            TokenScope::Admin,
+        ]
+    });
+    let started: DeviceResponse = client
+        .send(
+            Method::Post,
+            device::START.path,
+            Payload::json(&DeviceRequest {
+                label: label.clone(),
+                scopes,
+            })?,
+            None,
+            Auth::None,
+        )?
+        .parse()?;
+    let minutes = started.expires_in.div_ceil(60).max(1);
+    eprintln!("To sign in, open this page in a browser and sign in there:");
+    eprintln!();
+    eprintln!("    {}", output::clean(&started.verification_uri));
+    eprintln!();
+    eprintln!("Then type this code:");
+    eprintln!();
+    eprintln!("    {}", output::clean(&started.user_code));
+    eprintln!();
+    eprintln!(
+        "The page shows this request as `{}`. Approve it only there, and only this code.",
+        output::clean(&label)
     );
-    if file.current.is_none() {
-        file.current = Some(name.clone());
+    if admin {
+        eprintln!("The `admin` scope makes the page ask you to sign in again.");
     }
-    file.save()?;
+    eprintln!("Waiting for the approval; the code is valid for {minutes} minutes.");
 
-    // The token itself is never printed.
-    let summary = serde_json::json!({
-        "server": server,
-        "profile": name,
-        "username": request.username,
-        "expires_at": response.expires_at,
-    });
-    ctx.out.emit(&summary, || {
-        println!(
-            "Signed in to {server} as {}. The token is stored in profile `{name}` and expires at {}.",
-            output::clean(&request.username),
-            response.expires_at
-        );
-    });
-    Ok(())
+    let deadline = Instant::now() + Duration::from_secs(started.expires_in);
+    let mut pause = Duration::from_secs(started.interval).max(MIN_POLL_INTERVAL);
+    let request = DeviceTokenRequest {
+        device_code: started.device_code.clone(),
+    };
+    let expired = || {
+        Failure::NotSignedIn(
+            "the code expired before the sign-in was approved. Run `openseat login` again."
+                .to_owned(),
+        )
+    };
+    loop {
+        if Instant::now() + pause > deadline {
+            return Err(expired());
+        }
+        std::thread::sleep(pause);
+        match client.device_token(&request)? {
+            Ok(response) => {
+                return Ok(SignedIn {
+                    token: response.token,
+                    token_id: Some(response.id),
+                    username: response.user,
+                    label,
+                    expires_at: response.expires_at,
+                });
+            }
+            Err(answer) => match answer.error {
+                DevicePollError::AuthorizationPending => {}
+                DevicePollError::SlowDown => pause += SLOW_DOWN_STEP,
+                DevicePollError::ExpiredToken => return Err(expired()),
+                DevicePollError::AccessDenied => {
+                    return Err(Failure::NotSignedIn(
+                        "the sign-in was denied in the browser (access_denied). Nothing was \
+                         granted."
+                            .to_owned(),
+                    ));
+                }
+            },
+        }
+    }
 }
 
 /// Finds the stored token among the user's tokens. The server does not say

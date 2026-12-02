@@ -6,6 +6,7 @@ use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, opt, table, word};
 use openseat_types::api::admin::{self, AdminStatus};
 use openseat_types::api::groups::{self, Group, GroupBody, group_path};
+use openseat_types::api::identities::{Identity, LinkIdentity, identities_path, identity_path};
 use openseat_types::api::tokens::{
     self, CreateToken, Token, TokenListQuery, TokenScope, token_path,
 };
@@ -88,6 +89,31 @@ enum UsersCommand {
         #[arg(short, long)]
         yes: bool,
     },
+    /// Link an identity at a sign-in provider to an account, so that the
+    /// person the provider reports under the subject signs in as it.
+    Link {
+        name: String,
+        /// The provider's id in the server configuration.
+        #[arg(long)]
+        provider: String,
+        /// The provider's unchanging identifier of the person. Not the
+        /// email address.
+        #[arg(long)]
+        subject: String,
+        /// Remove the account's local password as well.
+        #[arg(long)]
+        remove_password: bool,
+    },
+    /// Remove the link between an account and an identity at a provider.
+    Unlink {
+        name: String,
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        subject: String,
+    },
+    /// List the identities linked to an account.
+    Identities { name: String },
 }
 
 #[derive(clap::Subcommand)]
@@ -315,6 +341,73 @@ fn users(ctx: &Ctx, command: UsersCommand) -> Result<()> {
         UsersCommand::Delete { name, yes } => {
             confirm_delete(&format!("the user `{name}`"), yes)?;
             return delete(ctx, &client, &user_path(&name), &format!("user {name}"));
+        }
+        UsersCommand::Link {
+            name,
+            provider,
+            subject,
+            remove_password,
+        } => {
+            let linked: Identity = client.call(
+                Method::Post,
+                &identities_path(&name),
+                &LinkIdentity {
+                    provider,
+                    subject,
+                    remove_password,
+                },
+                None,
+            )?;
+            ctx.out.emit(&linked, || {
+                println!(
+                    "Linked: whoever the provider `{}` reports as `{}` signs in as {}.",
+                    output::clean(&linked.provider),
+                    output::clean(&linked.subject),
+                    output::clean(&name)
+                );
+                if remove_password {
+                    println!("The account's local password is removed.");
+                }
+            });
+            return Ok(());
+        }
+        UsersCommand::Unlink {
+            name,
+            provider,
+            subject,
+        } => {
+            let linked: Vec<Identity> = client.get(&identities_path(&name))?;
+            let Some(found) = linked
+                .iter()
+                .find(|i| i.provider == provider && i.subject == subject)
+            else {
+                return Err(Failure::usage(format!(
+                    "the user `{name}` has no identity `{subject}` at the provider `{provider}`; \
+                     `openseat admin users identities {name}` lists what is linked"
+                )));
+            };
+            return delete(
+                ctx,
+                &client,
+                &identity_path(&name, &found.id),
+                &format!("the link of {name} to {subject} at {provider}"),
+            );
+        }
+        UsersCommand::Identities { name } => {
+            let linked: Vec<Identity> = client.get(&identities_path(&name))?;
+            ctx.out.emit(&linked, || {
+                if linked.is_empty() {
+                    println!("No identity at a provider is linked to this account.");
+                }
+                for identity in &linked {
+                    println!(
+                        "{}  {}",
+                        output::clean(&identity.provider),
+                        output::clean(&identity.subject)
+                    );
+                }
+            });
+            return Ok(());
         }
     };
     ctx.out.emit(&user, || {
