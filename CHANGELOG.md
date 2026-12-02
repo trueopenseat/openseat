@@ -130,6 +130,10 @@ See the status and the known limitations in the [README](./README.md).
   what the instance's own user left there.
 - The helper no longer reports the listening socket that R and Streamlit
   leave behind as suspicious when an instance stops.
+- The Hub's resident memory rose by about 5 MB an hour under light load
+  (found by the five-hour run on the installed package). The memory in use
+  was level; the C library kept freed memory in per-thread arenas. The
+  packaged unit now sets `MALLOC_ARENA_MAX=2`. See `docs/performance.md`.
 
 ### Not in this state
 

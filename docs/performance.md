@@ -185,10 +185,11 @@ The specification's release checklist asks for "a 24-hour run with the
 fixtures under light load" that "shows no growth in the Hub's memory and no
 leaked units or runtime directories".
 
-**A full 24 hours has not been run.** What has been run is 30 minutes on
-each backend, on the development machine. That is long enough to show that
-the Hub gives back what it takes on the host, and to find a leak of some
-10 MB an hour. It is not long enough to say that memory does not grow.
+**A full 24 hours has not been run.** The longest run is 5 hours and 20
+minutes on the installed package, on a hosted machine. It failed its
+memory rules, and what it found is fixed but not yet run again for that
+long; see "The run of five hours" below. Before it, 30 minutes were run on
+each backend on the development machine.
 
 ### How to run it
 
@@ -282,6 +283,48 @@ cold starts, none failed outside the restarts.
 | Verdict | passed | passed |
 
 The samples and verdicts are in `tests/soak/results/`.
+
+### The run of five hours (2026-12-02)
+
+The workflow `.github/workflows/soak.yml` on a hosted Ubuntu 24.04 machine,
+normally booted, with the package installed by `tests/e2e/install.sh`:
+5 hours 20 minutes of light load, 3 restarts of the Hub, 94,935 requests
+and sessions, 32 redeploys, 21 settings changes, 61 cold starts. None
+failed outside the restarts.
+
+| Rule | Result |
+| --- | --- |
+| memory slope | **failed**: +4.9 MB an hour over the 203 minutes after the last restart (allowed 512 kB an hour) |
+| memory level | **failed**: 30.8 MB at first, 42.8 MB at last, +38.9 % (allowed +10 %) |
+| descriptors, threads | passed: 20 and 22 descriptors, 7 and 7 threads |
+| held resources | passed: units, runtime directories, network namespaces, `pasta` processes, userdb records and processes of instances did not grow |
+| back to baseline | passed: nothing is held after the spaces are deleted |
+| load | passed |
+
+So the Hub leaks nothing on the host, and its resident memory rose.
+
+**The cause.** The Hub under a heap profiler (heaptrack), at twenty times
+the load: the memory in use stays level at about 3 MB, while the process
+holds about 47 MB of anonymous memory. What rose is memory that the C
+library keeps, freed, in the arenas it makes for threads; the Hub's
+threads come and go. Nothing in the Hub's own data grows with time.
+
+**The fix.** `MALLOC_ARENA_MAX=2` in `openseat-hub.service`. Two runs of
+24 minutes at twenty times the load on the development machine, `process`
+backend, side by side:
+
+| | default arenas | `MALLOC_ARENA_MAX=2` |
+| --- | --- | --- |
+| Hub memory, median of first and last | 31.7 MB, 36.5 MB (+15.1 %) | 32.1 MB, 33.1 MB (+3.2 %) |
+| Memory slope | +25.4 MB an hour: failed | +5.5 MB an hour, at twenty times the load: passed |
+
+**What is not shown.** The five-hour run has not been made again with the
+fix: the hosted machines stopped taking jobs the same day (a billing limit
+of the account). The effect of the setting on throughput was not measured.
+A Hub started by hand, without the unit, does not have the setting unless
+it is given in the environment.
+
+The samples and verdicts of these runs are in `tests/soak/results/` too.
 
 With the `systemd` backend the space does not answer for about 7 seconds at
 each restart of the Hub, because the Hub probes the host before it listens;
