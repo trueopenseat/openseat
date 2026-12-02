@@ -180,8 +180,9 @@ fn concrete(template: &str) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_route_of_the_api_is_mounted() {
     let fixture = fixture().await;
-    // 48 of stage 1 and sign-in, and the six of runs and outputs.
-    assert_eq!(ROUTES.len(), 54);
+    // 48 of stage 1 and sign-in, the six of runs and outputs, and the two
+    // of operator content types.
+    assert_eq!(ROUTES.len(), 56);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];
