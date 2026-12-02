@@ -99,8 +99,8 @@ pub trait UserRepo: Send + Sync {
     /// Deletes the account if `revision` is the stored one, with its
     /// tokens, sessions, content sessions, group memberships, identities,
     /// the device codes it decided and the access rules that name it. Fails with
-    /// [`StoreError::InUse`] while a space, deployment or change refers to
-    /// the account. Deleting an account that does not exist succeeds.
+    /// [`StoreError::InUse`] while a space, deployment, change or run
+    /// refers to the account. Deleting an account that does not exist succeeds.
     fn delete_user(
         &self,
         id: UserId,
