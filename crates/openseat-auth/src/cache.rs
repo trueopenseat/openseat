@@ -313,13 +313,26 @@ impl<D: AccessSource> AccessCache<D> {
         V: Clone,
         F: Future<Output = StoreResult<Option<V>>>,
     {
-        let now = self.clock.now();
         let cached = entries.get(&key);
         if let Some((value, fetched_at)) = &cached
-            && now - fetched_at < self.ttl
+            && self.clock.now() - fetched_at < self.ttl
         {
             return Lookup::Found(value.clone());
         }
+        self.read_now(entries, key, fetch).await
+    }
+
+    /// Reads `key` from the database whatever is cached, and leaves the
+    /// answer in `entries` for those who read through them. Only without
+    /// the database is an entry that is not too old the answer.
+    async fn read_now<K, V, F>(&self, entries: &Entries<K, V>, key: K, fetch: F) -> Lookup<V>
+    where
+        K: Eq + Hash + Clone,
+        V: Clone,
+        F: Future<Output = StoreResult<Option<V>>>,
+    {
+        let now = self.clock.now();
+        let cached = entries.get(&key);
         match fetch.await {
             Ok(Some(value)) => {
                 self.database_down.store(false, Ordering::Relaxed);
@@ -613,14 +626,29 @@ impl<D: AccessSource> AccessCache<D> {
     /// question about the user of an instance that runs for one user.
     /// `None` when the database does not answer and nothing young enough
     /// is cached.
+    ///
+    /// The database is asked each time, and not the cache: the one who
+    /// asks does so at an interval, and an entry read just before a change
+    /// would otherwise hide the change for up to `ttl` more. What was read
+    /// is left in the cache, so that a request of the same user that
+    /// comes next is decided on it; a user whose instance was stopped on
+    /// this answer does not get another through an older entry.
     pub async fn user_may_open(&self, user: UserId, space_id: SpaceId) -> Option<bool> {
         let fetch = self.fetch_space(space_id);
-        let entry = match self.read(&self.spaces, space_id, fetch).await {
+        let space = self.read_now(&self.spaces, space_id, fetch).await;
+        let account = match self
+            .read_now(&self.users, user, self.fetch_user(user))
+            .await
+        {
+            Lookup::Found(entry) if entry.user.disabled => Lookup::Missing,
+            other => other,
+        };
+        let entry = match space {
             Lookup::Found(entry) => entry,
             Lookup::Missing => return Some(false),
             Lookup::Unavailable(_) => return None,
         };
-        let user = match self.enabled_user(user).await {
+        let user = match account {
             Lookup::Found(user) => user,
             Lookup::Missing => return Some(false),
             Lookup::Unavailable(_) => return None,

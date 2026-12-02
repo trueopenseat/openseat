@@ -3088,6 +3088,63 @@ async fn a_session_of_the_whole_host_opens_nothing_outside_host_mode() {
 }
 
 #[tokio::test]
+async fn a_change_of_a_group_or_of_an_account_through_the_api_is_not_hidden_by_the_cache() {
+    let hub = hub().await;
+    let root = hub.user("root", ServerRole::Admin).await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let bob = hub.user("bob", ServerRole::Viewer).await;
+    let cleo = hub.user("cleo", ServerRole::Viewer).await;
+    let team = hub.group("team", &[&bob, &cleo]).await;
+    let space = hub.space("sales", &alice, Visibility::Private).await;
+    hub.grant(&space, RulePrincipal::Group(team.id), SpaceRole::Viewer)
+        .await;
+    let admin = hub.principal(&root).await;
+    let decider = hub.auth.decider();
+    let at = hub.at(&space).await;
+
+    // Every entry concerned is in the cache and young.
+    let mut viewers = Vec::new();
+    for name in ["bob", "cleo"] {
+        let signed_in = hub.sign_in(name).await;
+        let content = hub.content_session(&signed_in, &space).await;
+        let viewer = decider.session(&content).await.unwrap();
+        assert_eq!(
+            decider.may_open(Visitor::Viewer(&viewer), at).await,
+            AccessDecision::Allow
+        );
+        viewers.push(viewer);
+    }
+
+    // Bob leaves the group: the next question, of a request or of the
+    // watch over the instances of single users, has the new answer.
+    hub.auth
+        .update_group(&admin, team.id, team.revision, "team", &[cleo.id])
+        .await
+        .unwrap();
+    assert_eq!(
+        decider.may_open(Visitor::Viewer(&viewers[0]), at).await,
+        AccessDecision::Deny
+    );
+    assert_eq!(decider.user_may_open(bob.id, space.id).await, Some(false));
+    assert_eq!(decider.user_may_open(cleo.id, space.id).await, Some(true));
+
+    // Cleo is disabled.
+    let change = UserChange {
+        disabled: Some(true),
+        ..UserChange::default()
+    };
+    hub.auth
+        .update_user(&admin, cleo.id, cleo.revision, change)
+        .await
+        .unwrap();
+    assert_eq!(decider.user_may_open(cleo.id, space.id).await, Some(false));
+    assert_eq!(
+        decider.may_open(Visitor::Viewer(&viewers[1]), at).await,
+        AccessDecision::Deny
+    );
+}
+
+#[tokio::test]
 async fn the_user_of_an_instance_is_checked_without_a_session() {
     let hub = hub().await;
     let alice = hub.user("alice", ServerRole::Publisher).await;
@@ -3114,7 +3171,16 @@ async fn the_user_of_an_instance_is_checked_without_a_session() {
     );
 
     // The rule is removed, and the account disabled, behind the cache's
-    // back: the answer changes when the entries are read again.
+    // back, as by another process. A request is decided on the entries
+    // read before for as long as they are young.
+    let bob_in = hub.sign_in("bob").await;
+    let bob_session = hub.content_session(&bob_in, &space).await;
+    let bob_viewer = cache.session(&bob_session).await.unwrap();
+    let at = hub.at(&space).await;
+    assert_eq!(
+        cache.may_open(Visitor::Viewer(&bob_viewer), at).await,
+        AccessDecision::Allow
+    );
     use openseat_store::repo::AccessRepo;
     hub.store
         .delete_access_rule(space.id, RulePrincipal::User(bob.id))
@@ -3123,15 +3189,24 @@ async fn the_user_of_an_instance_is_checked_without_a_session() {
     let mut disabled = hub.store.user(alice.id).await.unwrap().unwrap();
     disabled.disabled = true;
     hub.store.update_user(&disabled).await.unwrap();
-    hub.clock.advance(TTL - 1);
-    assert_eq!(cache.user_may_open(bob.id, space.id).await, Some(true));
-    hub.clock.advance(1);
+    assert_eq!(
+        cache.may_open(Visitor::Viewer(&bob_viewer), at).await,
+        AccessDecision::Allow
+    );
+    // This question is answered from the database, at once, and the
+    // answer is what the next request is decided on: a user whose
+    // instance is stopped on it does not get another on an old entry.
     assert_eq!(cache.user_may_open(bob.id, space.id).await, Some(false));
     assert_eq!(cache.user_may_open(alice.id, space.id).await, Some(false));
+    assert_eq!(
+        cache.may_open(Visitor::Viewer(&bob_viewer), at).await,
+        AccessDecision::Deny
+    );
 
     // Without the database, and past the time an entry is trusted, the
     // answer is not known. Nothing is stopped on such an answer.
     source.down.store(true, Ordering::SeqCst);
+    assert_eq!(cache.user_may_open(carol.id, space.id).await, Some(false));
     hub.clock.advance(MAX_STALE + 1);
     assert_eq!(cache.user_may_open(bob.id, space.id).await, None);
 }

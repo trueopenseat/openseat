@@ -629,6 +629,13 @@ pub fn access_watch_interval(config: &HubConfig) -> Duration {
 /// connections close with it. While the database does not answer and
 /// nothing young enough is cached, nothing is stopped. Returns how many
 /// instances were stopped.
+///
+/// Each look asks the database and not the access cache, so a change
+/// made by anything, another process included, is acted on at the first
+/// look after it: within half of `access.cache_ttl`, and within 15
+/// seconds at most. The answer is left in the cache, so the user's next
+/// request is refused and does not start another instance. A change made
+/// through this Hub's API empties the cache entries concerned at once.
 pub async fn drop_users_without_access(app: &App) -> usize {
     let mut stopped = 0;
     for (space, user) in app.dispatcher.bound_users() {
