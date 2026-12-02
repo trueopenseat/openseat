@@ -1126,6 +1126,8 @@ struct CliLogin {
     child: std::process::Child,
     user_code: String,
     printed: String,
+    /// Reads what the CLI prints after the code.
+    rest: std::thread::JoinHandle<String>,
 }
 
 impl CliLogin {
@@ -1159,11 +1161,13 @@ impl CliLogin {
             }
         }
         // Whatever is printed later must not block the CLI.
-        std::thread::spawn(move || for _ in lines {});
+        let rest =
+            std::thread::spawn(move || lines.map_while(Result::ok).collect::<Vec<_>>().join("\n"));
         CliLogin {
             child,
             user_code: user_code.unwrap_or_else(|| panic!("no code was printed:\n{printed}")),
             printed,
+            rest,
         }
     }
 
@@ -1172,7 +1176,7 @@ impl CliLogin {
         common::Ran {
             code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: self.printed,
+            stderr: format!("{}{}", self.printed, self.rest.join().unwrap()),
         }
     }
 }
@@ -1263,7 +1267,8 @@ fn the_device_flow_completes_after_code_entry_and_approval() {
     assert_eq!(scopes, ["deploy", "read", "run"]);
     assert_eq!(tokens[0].label, "ada's laptop");
     let life = tokens[0].expires_at - tokens[0].created_at;
-    assert_eq!(life, 30 * 24 * 60 * 60 * 1000);
+    // The two times are read from the clock one after the other.
+    assert!((life - 30 * 24 * 60 * 60 * 1000).abs() < 1000, "{life}");
     // The code is used up: the page knows it no more.
     let again = browser.post("/auth/device", &[("user_code", &user_code)]);
     assert_eq!(again.status, 400, "{}", again.text());
@@ -1288,6 +1293,7 @@ fn deny_yields_access_denied_at_the_cli() {
     );
     let done = login.finish();
     assert_ne!(done.code, 0, "{}", done.all());
+    assert!(done.all().contains("access_denied"), "{}", done.all());
     let config = world.dir.path().join("cli").join("ada").join("config.toml");
     assert!(
         !std::fs::read_to_string(config)
