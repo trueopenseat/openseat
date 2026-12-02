@@ -31,8 +31,9 @@
 //!     pids and cpu controllers.
 //!
 //! Not verified anywhere: hosts with AppArmor profiles for instances,
-//! IPv6, other distributions than Ubuntu 24.04, a second person's reading
-//! of this crate, a 24-hour run.
+//! a host with public IPv6 (the IPv6 of instances was tested on a network
+//! made for the test), other distributions than Ubuntu 24.04, a second
+//! person's reading of this crate, a 24-hour run.
 //!
 //! `files`, `request`, `server` and `launch` are also tested without
 //! systemd, as root, in temporary directories (`tests/hostile.rs`).

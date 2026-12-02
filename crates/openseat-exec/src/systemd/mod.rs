@@ -42,8 +42,9 @@ pub const NOT_FIT_HERE: &str = "NOT FIT FOR UNTRUSTED CODE ON THIS HOST";
 /// What was verified nowhere, however a host's probe ends. Said wherever
 /// the backend's state is shown.
 pub const UNVERIFIED: &str = "The systemd backend was verified on Ubuntu 24.04 with systemd \
-     255 only. Not verified anywhere: hosts with AppArmor profiles for instances, IPv6 \
-     (instances with `network = allow` have IPv4 only), other distributions, a reading of \
+     255 only. Not verified anywhere: hosts with AppArmor profiles for instances, a host \
+     with public IPv6 (the IPv6 of instances was tested on a test network only), other \
+     distributions, a reading of \
      the helper and the build proxy by a second person, and a 24-hour run.";
 
 /// The standing warning, from what the probe established on this host.

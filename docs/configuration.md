@@ -153,7 +153,7 @@ only.
 | Value | The instance can | The instance cannot |
 | --- | --- | --- |
 | `"deny"` | Use Unix sockets and nothing else. | Open any network socket, resolve a name, reach anything. |
-| `"allow"` | Open outbound connections, TCP and UDP, over IPv4; resolve names through the host's resolver; use its own loopback address, and bind ports there for its own processes. | Reach the host: its loopback address, its other addresses, its abstract Unix sockets. Reach link-local addresses (`169.254.0.0/16`, which holds the metadata service of a cloud). Use IPv6. Accept a connection from outside. |
+| `"allow"` | Open outbound connections, TCP and UDP, over IPv4, and over IPv6 where the host has a default IPv6 route; resolve names through the host's resolver; use its own loopback address, and bind ports there for its own processes. | Reach the host: its loopback address, its other addresses, its abstract Unix sockets. Reach link-local addresses (`169.254.0.0/16`, which holds the metadata service of a cloud, and `fe80::/10`). Accept a connection from outside. |
 
 With `"allow"` an instance can reach other machines the host can reach,
 the site's private network included; restrict that at the site's

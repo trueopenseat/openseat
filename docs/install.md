@@ -394,8 +394,8 @@ Use `apt-get`, not `dpkg -i`: the package depends on `passt` and
 *   `passt` holds `/usr/bin/pasta`. Every instance with
     `network = "allow"` gets a network namespace of its own, which one
     `pasta` process connects to the outside (about 28 MiB of memory for
-    each such instance). The host needs a default IPv4 route; instances
-    have no IPv6.
+    each such instance). The host needs a default IPv4 route. Where it
+    also has a default IPv6 route, instances have IPv6 too.
 
 The package installs `openseat-hub` and the client `openseat` in
 `/usr/bin`, the helper and a pinned uv in `/usr/lib/openseat`, and three

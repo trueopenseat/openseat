@@ -80,7 +80,12 @@ start and in `admin status`. Where all six hold, it says no such thing.
     profile loaded and none for `pasta`, so the host tests pass on an
     AppArmor system with `pasta` unconfined by it. A host whose AppArmor
     does confine `pasta` has not been tried.)
-*   IPv6. Instances with `network = "allow"` have IPv4 only.
+*   A host with public IPv6. Instances with `network = "allow"` have
+    IPv6 where the host has a default IPv6 route. A host test shows what
+    they reach and do not reach over IPv6, on a network made for the
+    test (a second namespace as the outside); it passes on Ubuntu 24.04
+    x86_64 and aarch64 and with the userlands of Debian 13 and Rocky
+    Linux 9. No host with an IPv6 connection to the internet was tried.
 *   Other distributions.
 *   A reading of the helper and the build proxy by a second person.
 *   A 24-hour run. The longest run under load was 30 minutes on each
@@ -107,7 +112,7 @@ Unix sockets with nobody.
 | Unit | Network |
 | --- | --- |
 | instance, `network = "deny"` | An empty namespace (`PrivateNetwork=yes`), Unix sockets only. |
-| instance, `network = "allow"` | A named namespace, `/run/openseat-netns/i-<instance>`, connected to the outside by `pasta` (package `passt`): outbound only, IPv4 only, no port forwarded in either direction, the gateway not mapped to the host. DNS goes to `169.254.1.1`, which `pasta` forwards to the host's resolver. Link-local addresses and the host's own addresses are denied by address rules on the instance and on `pasta`. |
+| instance, `network = "allow"` | A named namespace, `/run/openseat-netns/i-<instance>`, connected to the outside by `pasta` (package `passt`): outbound only, IPv4 and (where the host has a default IPv6 route) IPv6, no port forwarded in either direction, the gateway not mapped to the host. DNS goes to `169.254.1.1`, which `pasta` forwards to the host's resolver. Link-local addresses and the host's own addresses are denied by address rules on the instance and on `pasta`. |
 | build | An empty namespace. Each command runs under `openseat-helper relay`, which listens on `127.0.0.1:3128` inside the namespace and carries every connection to the Unix socket of the build's proxy, `/run/openseat/b/<build>/p`. The proxy's list of allowed hosts is the whole policy. |
 
 For each instance with network access the helper starts a unit
@@ -230,7 +235,7 @@ Checked on the files here without starting anything:
 
 ## Known limits
 
-*   Instances with `network = "allow"` have IPv4 only, and can reach every
+*   Instances with `network = "allow"` can reach every
     public address and every private address that is not the host's own
     or link-local: other machines of the site's network are reachable, as
     they were before. Restricting that is the site's firewall's business.

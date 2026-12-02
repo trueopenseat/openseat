@@ -847,6 +847,16 @@ def https(host):
     with socket.create_connection((host, 443), timeout=10) as raw:
         with context.wrap_socket(raw, server_hostname=host) as tls:
             return "connected " + tls.version()
+def linklocal(host, port):
+    # A link-local address needs an interface; every one is tried.
+    errors = []
+    for _, name in socket.if_nameindex():
+        try:
+            with socket.create_connection((f"{host}%{name}", int(port)), timeout=3):
+                return "connected"
+        except Exception as e:
+            errors.append(f"{name}: {type(e).__name__}: {e}")
+    raise OSError("; ".join(errors))
 def abstract(name):
     with socket.socket(socket.AF_UNIX) as s:
         s.connect("\0" + name)
@@ -856,6 +866,9 @@ for line in open("WANTED").read().split():
     if kind == "tcp":
         host, _, port = rest.rpartition(":")
         say(line, lambda: tcp(host, port))
+    elif kind == "linklocal":
+        host, _, port = rest.rpartition(":")
+        say(line, lambda: linklocal(host, port))
     elif kind == "https":
         say(line, lambda: https(rest))
     elif kind == "abstract":
@@ -1203,7 +1216,7 @@ fn an_instance_with_network_access_reaches_the_outside_over_ipv6_and_nothing_of_
         format!("tcp:::1:{loopback_port}"),
         format!("tcp:{}:{port}", HOST_V6[0]),
         format!("tcp:{}:{port}", HOST_V6[1]),
-        format!("tcp:{link_local}%os6h:{port}"),
+        format!("linklocal:{link_local}:{port}"),
     ];
     let wanted: Vec<String> = reached.iter().chain(&refused).cloned().collect();
     let name = format!("openseat-ht-v6-{}", std::process::id());

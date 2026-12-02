@@ -113,7 +113,7 @@ What they do not show:
     helper now warns at its start when the file does not list it, instead
     of leaving it to the first unit to fail with status 217.
 *   **Nothing else differed** in what was run: the options of `pasta`
-    (`--config-net`, `--netns`, `--runas`, `--ipv4-only`, `-t`/`-u`/`-T`/`-U
+    (`--config-net`, `--netns`, `--runas`, `-t`/`-u`/`-T`/`-U
     none`, `--no-map-gw`, `--dns-forward`, `--quiet`), `unshare
     --net=<file>` and `umount --lazy` exist in the versions above.
 

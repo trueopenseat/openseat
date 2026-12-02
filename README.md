@@ -48,7 +48,8 @@ Before it is used for code you do not trust, know what has **not** been
 done: no person but its authors has read the helper and the proxy; it is
 installed and fully tested on Ubuntu 24.04 x86_64 only (the helper's tests
 also pass on aarch64 and with the systemd of Debian 13 and RHEL 9, see
-[docs/platforms.md](./docs/platforms.md)); instances have IPv4 only; the
+[docs/platforms.md](./docs/platforms.md)); the IPv6 of instances was tested on a test
+network, not on a host with public IPv6; the
 longest run under load was 30 minutes, not the 24 hours a release needs
 ([docs/performance.md](./docs/performance.md)); nothing is signed, because
 the project has no release key yet. Two independent readings by an
@@ -112,7 +113,7 @@ Isolation and the host:
 *   Every unit has a network namespace of its own. An instance with
     `network = "allow"` reaches the outside through one `pasta` process
     of its own (package `passt`; about 28 MiB of memory each), outbound
-    only and IPv4 only; nothing reaches a port it binds or its abstract
+    only; nothing reaches a port it binds or its abstract
     Unix sockets. A build has no network and reaches only the Hub's build
     proxy. The CI host job runs this on a normally booted Ubuntu 24.04.
     The mechanism is more than the specification names (systemd

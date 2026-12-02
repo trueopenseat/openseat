@@ -48,7 +48,7 @@ const NOTICE: &str = "openseat-helper: what the sandbox provides on this host is
      run with the userlands of Debian 13 (systemd 257) and Rocky Linux 9 (systemd 252) in \
      containers on another kernel, without resource limits (docs/platforms.md). Not verified \
      anywhere: an installation on Debian or RHEL, SELinux in enforcing mode, hosts with \
-     AppArmor profiles for instances, IPv6 (instances with `network = allow` have IPv4 only), \
+     AppArmor profiles for instances, a host with public IPv6 (the IPv6 of instances was tested on a test network only), \
      other distributions, a reading of this helper and the build proxy by a second person, \
      and a 24-hour run.";
 

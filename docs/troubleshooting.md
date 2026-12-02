@@ -523,8 +523,9 @@ needs a default IPv4 route on the host and `/dev/net/tun`. An instance
 resolves names through `169.254.1.1`, which `pasta` forwards to the first
 `nameserver` of the host's `/etc/resolv.conf`; if the host itself cannot
 resolve a name, neither can an instance. An instance cannot reach the
-host's own addresses, link-local addresses or anything over IPv6; that is
-intended. If `pasta` ends, systemd stops the instance, and the Hub starts
+host's own addresses or link-local addresses, over IPv4 or IPv6; that is
+intended. An instance has IPv6 only where the host has a default IPv6
+route. If `pasta` ends, systemd stops the instance, and the Hub starts
 a new one.
 
 ### The client cannot reach the server
