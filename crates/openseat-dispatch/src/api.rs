@@ -196,6 +196,10 @@ pub struct Request {
     /// another, such as the client's address. Used only to count the
     /// browsers that are looking at the starting page.
     pub client: Option<String>,
+    /// The user's name and groups, as they are at this moment. Used only
+    /// when an instance is started for this user (`identity = "start"`).
+    pub user_name: Option<String>,
+    pub groups: Vec<String>,
 }
 
 impl Request {
@@ -216,6 +220,8 @@ impl Request {
     pub fn viewer(mut self, viewer: &Viewer) -> Self {
         self.user = Some(viewer.user_id);
         self.content_session = viewer.content_session();
+        self.user_name = Some(viewer.name.clone());
+        self.groups.clone_from(&viewer.groups);
         self
     }
 
@@ -392,6 +398,8 @@ pub struct InstanceStatus {
     pub started_at: i64,
     /// Whether it matches the spec the space currently wants.
     pub spec_current: bool,
+    /// The user the instance was started for (`identity = "start"`).
+    pub user: Option<UserId>,
 }
 
 /// One space, as the API shows it.
@@ -711,6 +719,40 @@ impl Dispatcher {
         };
         shared.poke();
         ended
+    }
+
+    /// Stops the instances that were started for `user` on a space, and
+    /// with them that user's connections. For a user who was disabled or
+    /// may no longer open the space. Returns how many were stopped.
+    pub fn drop_user(&self, space: SpaceId, user: UserId) -> usize {
+        let Some(shared) = self.find(space) else {
+            return 0;
+        };
+        let stopped = {
+            let mut core = shared.lock();
+            let now = self.ctx.clock.now();
+            core.drop_user(user, now)
+        };
+        shared.poke();
+        stopped
+    }
+
+    /// Every user that has an instance of their own, with its space.
+    pub fn bound_users(&self) -> Vec<(SpaceId, UserId)> {
+        let spaces: Vec<Arc<Shared>> = self.registry().values().cloned().collect();
+        let mut found: Vec<(SpaceId, UserId)> = spaces
+            .iter()
+            .flat_map(|shared| {
+                let core = shared.lock();
+                core.bound_users()
+                    .into_iter()
+                    .map(|user| (shared.id, user))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        found.sort();
+        found.dedup();
+        found
     }
 
     /// What the space is doing. `None` for a space the dispatcher has

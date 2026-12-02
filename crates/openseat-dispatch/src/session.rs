@@ -117,6 +117,11 @@ impl SpaceCore {
     ) -> Option<(InstanceId, RoutingSessionId)> {
         let value = self.routing_of(request)?;
         let instance = self.instances.get_mut(&value.instance)?;
+        // An instance of one user serves nobody else, whatever the
+        // routing value says.
+        if instance.user.is_some() && instance.user != request.user {
+            return None;
+        }
         if !matches!(
             instance.state,
             InstanceState::Ready | InstanceState::Draining

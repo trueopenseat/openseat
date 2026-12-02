@@ -8,6 +8,7 @@ use openseat_types::api::instances::InstanceState;
 use openseat_types::error::{ErrorCode, Result};
 use openseat_types::event::Event;
 use openseat_types::id::SpaceId;
+use openseat_types::settings::Identity;
 use openseat_types::spec::InstanceMetadata;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -80,8 +81,16 @@ impl Dispatcher {
                 unwanted.push((instance, Some(metadata.space_id), "exited"));
                 continue;
             }
-            let current =
-                metadata.spec_hash == spec.spec_hash && metadata.version_id == spec.version_id;
+            let per_user = spec.settings.identity == Identity::Start;
+            if per_user && metadata.user_id.is_none() {
+                // An instance of nobody cannot serve where each user has
+                // their own.
+                unwanted.push((instance, Some(metadata.space_id), "no_user"));
+                continue;
+            }
+            let current = metadata.spec_hash == spec.spec_hash
+                && metadata.version_id == spec.version_id
+                && (per_user || metadata.user_id.is_none());
             if current {
                 let backend = Arc::clone(&self.ctx.backend);
                 let check = Check::from_readiness(&spec.readiness);
@@ -158,6 +167,8 @@ impl Dispatcher {
                     core.name = Some(spec.space_name.clone());
                     core.current = Some(Arc::clone(spec));
                     core.generation += 1;
+                    // What was adopted as current has shown that it starts.
+                    core.proven = core.generation;
                 }
                 let s = &spec.settings;
                 // Sessions get this long to return before an instance may
@@ -198,6 +209,8 @@ impl Dispatcher {
                         forgotten: HashSet::new(),
                         memory,
                         want_tail: false,
+                        // The binding is what the instance itself carries.
+                        user: found.metadata.user_id,
                     };
                     self.ctx.host().reserve(memory);
                     let state_text = match state {

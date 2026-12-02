@@ -5,7 +5,7 @@ use crate::api::{InstanceStatus, Registry, SpaceStatus, WantedSpec};
 use crate::assign::Waiter;
 use crate::backoff::Backoff;
 use crate::clock::Clock;
-use crate::instance::Instance;
+use crate::instance::{Bound, Instance};
 use crate::rollout::Rollout;
 use crate::scaler::HostBudget;
 use crate::session::{RoutingSessionId, Session};
@@ -23,6 +23,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
+
+/// The variables that tell an instance of its own whose it is.
+pub(crate) const USER_VARIABLE: &str = "OPENSEAT_USER";
+pub(crate) const GROUPS_VARIABLE: &str = "OPENSEAT_GROUPS";
 
 /// How many ended instances a space remembers for its status.
 const RECENT: usize = 16;
@@ -124,6 +128,8 @@ pub(crate) enum Effect {
         instance: InstanceId,
         spec: Arc<WantedSpec>,
         started_at: i64,
+        /// The user the instance is for (`identity = "start"`).
+        bound: Option<Bound>,
     },
     /// Ask for the status, and with `probe` also make a readiness check.
     Check {
@@ -185,6 +191,14 @@ pub(crate) struct SpaceCore {
     pub removed: bool,
     pub halted: bool,
     pub effects: Vec<Effect>,
+    /// The newest generation of which an instance has become ready.
+    pub proven: u64,
+    /// One instance per user: the users that wait for an instance to be
+    /// started for them, in the order they arrived.
+    pub arrivals: Vec<crate::per_user::Arrival>,
+    /// One instance per user: users whose instance did not start, and
+    /// what to tell them when they ask again.
+    pub start_failures: HashMap<openseat_types::id::UserId, crate::per_user::StartFailure>,
     /// Counts the events written, which is to say the transitions made.
     transitions: std::cell::Cell<u64>,
 }
@@ -219,6 +233,9 @@ impl SpaceCore {
             removed: false,
             halted: false,
             effects: Vec::new(),
+            proven: 0,
+            arrivals: Vec::new(),
+            start_failures: HashMap::new(),
             transitions: std::cell::Cell::new(0),
         }
     }
@@ -252,8 +269,13 @@ impl SpaceCore {
             self.expire_sessions(now);
             self.advance_instances(now);
             self.advance_rollout(now);
-            self.scale(now);
-            self.grant_waiters(now);
+            if self.per_user() {
+                self.scale_per_user(now);
+                self.grant_user_waiters(now);
+            } else {
+                self.scale(now);
+                self.grant_waiters(now);
+            }
             if self.transitions.get() == before {
                 break;
             }
@@ -267,6 +289,8 @@ impl SpaceCore {
             && self.sessions.is_empty()
             && self.waiters.is_empty()
             && self.page_demand.is_empty()
+            && self.arrivals.is_empty()
+            && self.start_failures.is_empty()
             && self.rollout.is_none()
             && !self.backoff.is_active()
             && !self.node_blocked;
@@ -300,6 +324,8 @@ impl SpaceCore {
         }
         self.refuse_waiters(ErrorCode::SpaceNotDeployed, "the space was removed");
         self.page_demand.clear();
+        self.arrivals.clear();
+        self.start_failures.clear();
     }
 
     /// Stops dispatching and leaves the instances alone, for a Hub that
@@ -326,7 +352,7 @@ impl SpaceCore {
         let ready: Vec<_> = self
             .instances
             .values()
-            .filter(|i| i.state == InstanceState::Ready && i.generation == self.generation)
+            .filter(|i| i.state == InstanceState::Ready && self.takes_new_work(i))
             .collect();
         let slots_total = slots.saturating_mul(u32::try_from(ready.len()).unwrap_or(u32::MAX));
         let in_use: u32 = self.instances.values().map(|i| i.in_use).sum();
@@ -392,6 +418,7 @@ impl SpaceCore {
             slots,
             started_at: i.started_wall,
             spec_current: i.generation == self.generation,
+            user: i.user,
         }
     }
 
@@ -487,6 +514,14 @@ impl SpaceCore {
             }
         }
         for session in self.sessions.values() {
+            if let Some(owner) = self.instances.get(&session.instance).and_then(|i| i.user)
+                && session.user != Some(owner)
+            {
+                return Err(format!(
+                    "instance {} was started for one user and holds a session of another",
+                    session.instance
+                ));
+            }
             if !self.instances.contains_key(&session.instance) {
                 return Err(format!(
                     "a session names instance {} which is gone",
@@ -549,8 +584,9 @@ async fn run_effect(ctx: Arc<Ctx>, shared: Arc<Shared>, effect: Effect) {
             instance,
             spec,
             started_at,
+            bound,
         } => {
-            let result = match build_spec(&spec, shared.id, &instance, started_at) {
+            let result = match build_spec(&spec, shared.id, &instance, started_at, bound) {
                 Ok(built) => ctx.backend.start(built).await.map(|_| ()),
                 Err(e) => Err(e),
             };
@@ -615,8 +651,21 @@ fn build_spec(
     space: SpaceId,
     instance: &InstanceId,
     started_at: i64,
+    bound: Option<Bound>,
 ) -> Result<openseat_types::spec::InstanceSpec> {
     let mut built = spec.template.instance_spec(instance)?;
+    // Nothing but the dispatcher says whose instance this is: a value a
+    // template or a publisher put under these names is removed.
+    built.env.remove(USER_VARIABLE);
+    built.env.remove(GROUPS_VARIABLE);
+    if let Some(bound) = &bound {
+        built
+            .env
+            .insert(USER_VARIABLE.to_owned(), bound.name.clone());
+        built
+            .env
+            .insert(GROUPS_VARIABLE.to_owned(), bound.groups.join(","));
+    }
     built.instance_id = instance.clone();
     built.space_id = space;
     built.version_id = spec.version_id;
@@ -626,7 +675,7 @@ fn build_spec(
         version_id: spec.version_id,
         spec_hash: spec.spec_hash.clone(),
         started_at,
-        user_id: None,
+        user_id: bound.map(|b| b.user),
     };
     Ok(built)
 }

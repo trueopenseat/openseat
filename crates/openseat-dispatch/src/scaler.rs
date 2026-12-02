@@ -97,8 +97,14 @@ impl SpaceCore {
     }
 
     fn takes_part(&self, i: &crate::instance::Instance) -> bool {
-        i.generation == self.generation
-            && matches!(i.state, InstanceState::Starting | InstanceState::Ready)
+        self.takes_new_work(i) && matches!(i.state, InstanceState::Starting | InstanceState::Ready)
+    }
+
+    /// Whether the instance is of a spec that still takes new work. With
+    /// one instance per user, a user's instance of an earlier spec does
+    /// until that user has no open session.
+    pub(crate) fn takes_new_work(&self, i: &crate::instance::Instance) -> bool {
+        i.generation == self.generation || (self.per_user() && i.user.is_some())
     }
 
     /// Whether a further instance could start now.

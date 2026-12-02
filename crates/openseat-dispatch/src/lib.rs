@@ -18,6 +18,7 @@ mod assign;
 mod backoff;
 pub mod clock;
 mod instance;
+mod per_user;
 mod rollout;
 mod scaler;
 mod session;
