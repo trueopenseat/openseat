@@ -6,6 +6,9 @@
 #Type Path                               Mode User     Group    Age
 d     /etc/openseat                      0755 root     root     -
 d     /etc/openseat/keys                 0700 openseat openseat -
+# Definitions of the operator's content types. Root's: the Hub reads the
+# files and refuses a directory or a file that another user could write.
+d     /etc/openseat/content-types        0755 root     root     -
 d     /var/lib/openseat                  0700 openseat openseat -
 d     /var/lib/openseat/bundles          0700 openseat openseat -
 d     /var/lib/openseat/envs             0700 openseat openseat -

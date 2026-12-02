@@ -75,6 +75,11 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
+# `content-types check` runs a definition in a child process of the Hub,
+# which lowers its own limits of memory, processor time and files before
+# it reads the definition. These two calls can only lower a limit here:
+# the Hub has no capability to raise one.
+SystemCallFilter=setrlimit prlimit64
 
 [Install]
 WantedBy=multi-user.target

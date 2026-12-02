@@ -279,6 +279,62 @@ pub async fn report(config: &HubConfig) -> (String, bool) {
     report_with(config, &handle).await
 }
 
+/// The operator's content types: each file of the directory is loaded as
+/// the Hub would load it at start. The store is not opened here, so the
+/// rule that a type keeps the kind its spaces have is not checked.
+fn check_content_types(out: &mut String, config: &HubConfig, problems: &mut u32) {
+    use openseat_content::FileOutcome;
+    let dir = &config.content_types.dir;
+    let _ = writeln!(out, "content types of the operator ({}):", dir.display());
+    let files = match crate::content_dir::read(dir) {
+        Ok(files) => files,
+        Err(why) => {
+            *problems += 1;
+            let _ = writeln!(out, "  PROBLEM: {why}");
+            return;
+        }
+    };
+    if files.is_empty() {
+        let _ = writeln!(out, "  none");
+        return;
+    }
+    let registry = match config::registry(config) {
+        Ok(registry) => registry,
+        Err(e) => {
+            *problems += 1;
+            let _ = writeln!(out, "  PROBLEM: {}", e.message);
+            return;
+        }
+    };
+    for file in registry.replace(&files, &std::collections::BTreeMap::new()) {
+        let name = file.content_type.as_deref().unwrap_or("?");
+        match file.outcome {
+            FileOutcome::Skipped => {
+                *problems += 1;
+                let line = file
+                    .line
+                    .map(|line| format!("line {line}: "))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "  PROBLEM: {}: {line}{}",
+                    file.file_name,
+                    file.error.as_deref().unwrap_or("not loaded")
+                );
+            }
+            _ => {
+                let _ = writeln!(out, "  {}: type `{name}`", file.file_name);
+                for part in &file.unstable {
+                    let _ = writeln!(
+                        out,
+                        "    uses {part}, a part of the interface that may change in a later release"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// `report` for a backend that is already made.
 async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, bool) {
     let mut out = String::new();
@@ -482,6 +538,8 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
         }
     }
 
+    check_content_types(&mut out, config, &mut problems);
+
     check_sign_in(&mut out, config, &mut problems).await;
 
     let ok = problems == 0;
@@ -547,6 +605,45 @@ mod tests {
         assert!(text.contains("uv: NOT FOUND"), "{text}");
         assert!(!ok);
         assert!(text.trim_end().ends_with("problem(s) to fix"), "{text}");
+    }
+
+    #[test]
+    fn the_operator_s_content_types_are_listed_and_a_file_that_does_not_load_is_a_problem() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let types = dir.path().join("types");
+        let mut config = process_config(dir.path(), "/nonexistent/python3");
+        config.content_types.dir = types.clone();
+
+        // No directory: no operator types, and no problem.
+        let (mut text, mut problems) = (String::new(), 0);
+        check_content_types(&mut text, &config, &mut problems);
+        assert!(text.contains("  none"), "{text}");
+        assert_eq!(problems, 0);
+
+        std::fs::create_dir(&types).unwrap();
+        std::fs::set_permissions(&types, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let flask =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/flask/flask.star");
+        std::fs::copy(flask, types.join("flask.star")).unwrap();
+        std::fs::write(types.join("broken.star"), "x = 1\ndef (").unwrap();
+        for name in ["flask.star", "broken.star"] {
+            std::fs::set_permissions(types.join(name), std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+        let (mut text, mut problems) = (String::new(), 0);
+        check_content_types(&mut text, &config, &mut problems);
+        assert!(text.contains("  flask.star: type `flask`"), "{text}");
+        assert!(text.contains("PROBLEM: broken.star: line 2: "), "{text}");
+        assert_eq!(problems, 1);
+
+        // A directory any user can write is a problem as a whole.
+        std::fs::set_permissions(&types, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let (mut text, mut problems) = (String::new(), 0);
+        check_content_types(&mut text, &config, &mut problems);
+        assert!(text.contains("PROBLEM: "), "{text}");
+        assert!(!text.contains("flask.star"), "{text}");
+        assert_eq!(problems, 1);
     }
 
     #[tokio::test]
