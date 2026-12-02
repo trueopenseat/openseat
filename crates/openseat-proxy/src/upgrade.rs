@@ -158,21 +158,45 @@ impl Closer {
     }
 }
 
+/// How many removed addresses are remembered. An upgrade can be under
+/// way for a few seconds at most, so only the latest removals matter.
+const REMEMBERED: usize = 4096;
+
+#[derive(Default)]
+struct Open {
+    watched: HashMap<AddressId, Arc<Closer>>,
+    /// Addresses that were closed, oldest first. An address's id is never
+    /// used again, so a closed address stays closed.
+    closed: std::collections::VecDeque<AddressId>,
+}
+
 /// The aliases that have WebSockets open, so that removing an alias can
 /// close them: a connection that was opened through an address does not
 /// outlive it. The hub creates one, gives it to the proxy and calls
 /// [`OpenAddresses::close`] when an alias is removed.
+///
+/// Only WebSockets are closed. An ordinary response that is still being
+/// sent through a removed alias ends by itself, at the latest when the
+/// space's `request_timeout` has passed.
 #[derive(Default)]
-pub struct OpenAddresses(Mutex<HashMap<AddressId, Arc<Closer>>>);
+pub struct OpenAddresses(Mutex<Open>);
 
 impl OpenAddresses {
-    /// Closes every WebSocket that is open through this address.
+    /// Closes every WebSocket that is open through this address, and
+    /// every one that is still being opened through it: a request that
+    /// found the address before it was removed and gets its `101` after
+    /// this call is given a closer that is closed already.
     pub fn close(&self, address: AddressId) {
-        let closer = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&address);
+        let closer = {
+            let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if !open.closed.contains(&address) {
+                if open.closed.len() >= REMEMBERED {
+                    open.closed.pop_front();
+                }
+                open.closed.push_back(address);
+            }
+            open.watched.remove(&address)
+        };
         if let Some(closer) = closer {
             closer.closed.store(true, Ordering::SeqCst);
             closer.notify.notify_waiters();
@@ -180,25 +204,28 @@ impl OpenAddresses {
     }
 
     pub(crate) fn watch(&self, address: AddressId) -> Arc<Closer> {
-        Arc::clone(
-            self.0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(address)
-                .or_default(),
-        )
+        let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if open.closed.contains(&address) {
+            // Closed before the WebSocket was open: it ends at once.
+            return Arc::new(Closer {
+                closed: AtomicBool::new(true),
+                notify: Notify::new(),
+            });
+        }
+        Arc::clone(open.watched.entry(address).or_default())
     }
 
     /// Forgets an address nothing is open through any more.
     pub(crate) fn done(&self, address: AddressId, closer: Arc<Closer>) {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
         // Two holders are left: this call's and the map's.
         if Arc::strong_count(&closer) == 2
-            && map
+            && open
+                .watched
                 .get(&address)
                 .is_some_and(|kept| Arc::ptr_eq(kept, &closer))
         {
-            map.remove(&address);
+            open.watched.remove(&address);
         }
     }
 }
@@ -375,5 +402,67 @@ mod tests {
         assert!(!tracker.at_boundary());
         tracker.feed(&half[5..]);
         assert!(tracker.at_boundary());
+    }
+}
+
+#[cfg(test)]
+mod open_addresses_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn address() -> AddressId {
+        AddressId::new()
+    }
+
+    async fn is_closed(closer: &Closer) -> bool {
+        tokio::time::timeout(Duration::from_millis(50), closer.closed())
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_websocket_that_opens_after_its_alias_was_removed_is_closed_at_once() {
+        let open = OpenAddresses::default();
+        let (removed, kept) = (address(), address());
+        // The request found its route, the alias is removed, and only
+        // then does the instance answer `101`.
+        open.close(removed);
+        let late = open.watch(removed);
+        assert!(is_closed(&late).await);
+        // Every later one through that address too; another address is
+        // untouched.
+        assert!(is_closed(&open.watch(removed)).await);
+        let other = open.watch(kept);
+        assert!(!is_closed(&other).await);
+        // Nothing of the removed address is kept among the watched.
+        open.done(removed, late);
+        assert!(!open.0.lock().unwrap().watched.contains_key(&removed));
+    }
+
+    #[tokio::test]
+    async fn a_websocket_that_is_open_when_its_alias_is_removed_is_closed_then() {
+        let open = OpenAddresses::default();
+        let alias = address();
+        let first = open.watch(alias);
+        let second = open.watch(alias);
+        assert!(!is_closed(&first).await);
+        open.close(alias);
+        assert!(is_closed(&first).await && is_closed(&second).await);
+        // Closing twice is harmless and remembered once.
+        open.close(alias);
+        assert_eq!(open.0.lock().unwrap().closed.len(), 1);
+    }
+
+    #[test]
+    fn the_removed_addresses_that_are_remembered_are_bounded() {
+        let open = OpenAddresses::default();
+        let first = address();
+        open.close(first);
+        for _ in 0..REMEMBERED {
+            open.close(address());
+        }
+        let inner = open.0.lock().unwrap();
+        assert_eq!(inner.closed.len(), REMEMBERED);
+        assert!(!inner.closed.contains(&first));
     }
 }

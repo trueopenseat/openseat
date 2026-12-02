@@ -813,10 +813,42 @@ async fn a_websocket_opened_through_an_alias_ends_when_the_alias_is_removed() {
     by_name.write_all(&frame(0x1, b"here", true)).await.unwrap();
     assert_eq!(read_frame(&mut by_name).await.unwrap().1, b"here");
 
-    // The alias is added again, to this space or another: it starts with
-    // nothing open, and a later removal closes what was opened since.
+    // A request that found the alias before it was removed and whose
+    // WebSocket opens only now (the resolver of this test still knows
+    // the removed address) gets its `101` and is closed at once: nothing
+    // stays open through an address that is gone.
+    let mut late = TcpStream::connect(hub.addr).await.unwrap();
+    let request = format!(
+        "GET /shop/websocket/ HTTP/1.1\r\nHost: {HOST}\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\nOrigin: https://{HOST}\r\n\r\n"
+    );
+    late.write_all(request.as_bytes()).await.unwrap();
+    let mut all = Vec::new();
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        late.read_to_end(&mut all),
+    )
+    .await;
+    assert!(ended.is_ok(), "the late WebSocket stayed open");
+    assert!(
+        all.starts_with(b"HTTP/1.1 101"),
+        "{}",
+        String::from_utf8_lossy(&all)
+    );
+    eventually("the late slot to be given back", || hub.slots.held() == 1).await;
+
+    // The alias is added again, to this space or another. It is a new
+    // address: it starts with nothing open, removing the old one again
+    // does not touch it, and its own removal closes what was opened
+    // since.
+    let added = hub.resolver.alias("sales", "shop");
+    assert_ne!(added.address_id, at_alias.address_id);
     let mut again = open_socket(&hub, "/shop/websocket/").await;
     open.close(at_alias.address_id);
+    again.write_all(&frame(0x1, b"mine", true)).await.unwrap();
+    assert_eq!(read_frame(&mut again).await.unwrap().1, b"mine");
+    open.close(added.address_id);
     let mut rest = Vec::new();
     let ended = tokio::time::timeout(
         std::time::Duration::from_secs(5),
