@@ -82,6 +82,11 @@ pub async fn put(
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
     check_visibility(&app, body.visibility)?;
+    // A space with one instance per user cannot be opened to visitors
+    // who are not signed in.
+    app.deployer
+        .check_visibility(granted.space.id, body.visibility)
+        .await?;
     let mut rules = Vec::with_capacity(body.rules.len());
     for rule in &body.rules {
         let principal = match rule.principal_kind {

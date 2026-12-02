@@ -3,6 +3,7 @@
 //! [`router`].
 
 pub mod access;
+pub mod addresses;
 pub mod admin;
 pub mod auth;
 pub mod bundles;
@@ -513,12 +514,12 @@ async fn unrouted() -> Response {
 /// The API and the pages of the Hub host.
 pub fn router(app: Arc<App>) -> Router {
     use types::{
-        access as t_access, admin as t_admin, auth as t_auth, bundles as t_bundles,
-        changes as t_changes, content_types as t_types, deployments as t_deployments,
-        device as t_device, groups as t_groups, identities as t_identities,
-        instances as t_instances, logs as t_logs, meta as t_meta, runs as t_runs,
-        secrets as t_secrets, spaces as t_spaces, tokens as t_tokens, users as t_users,
-        versions as t_versions,
+        access as t_access, addresses as t_addresses, admin as t_admin, auth as t_auth,
+        bundles as t_bundles, changes as t_changes, content_types as t_types,
+        deployments as t_deployments, device as t_device, groups as t_groups,
+        identities as t_identities, instances as t_instances, logs as t_logs, meta as t_meta,
+        runs as t_runs, secrets as t_secrets, spaces as t_spaces, tokens as t_tokens,
+        users as t_users, versions as t_versions,
     };
     let detect_limit = t_types::MAX_DETECT_CONTENT_BYTES * 2 + t_types::MAX_DETECT_FILES * 512;
     let api = Router::new()
@@ -554,6 +555,10 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_logs::EVENTS, logs::events)
         .mount(&t_access::GET, access::get)
         .mount(&t_access::PUT, access::put)
+        .mount(&t_addresses::LIST, addresses::list)
+        .mount(&t_addresses::ADD, addresses::add)
+        .mount(&t_addresses::REMOVE, addresses::remove)
+        .mount(&t_addresses::SET_PRIMARY, addresses::set_primary)
         .mount(&t_secrets::LIST, secrets::list)
         .mount(&t_secrets::PUT, secrets::put)
         .mount(&t_secrets::DELETE, secrets::delete)

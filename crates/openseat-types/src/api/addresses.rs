@@ -19,8 +19,9 @@ pub const ADD: Route = Route::new(Method::Post, "/api/v1/spaces/{name}/addresses
 pub const REMOVE: Route = Route::new(Method::Delete, "/api/v1/spaces/{name}/addresses/{value}");
 
 /// `POST /spaces/{name}/addresses/{value}/primary`. `owner`, scope
-/// `deploy`. Query [`super::spaces::ChangeQuery`] (`force`); answers `202`
-/// with a [`super::changes::Change`].
+/// `deploy`. Answers `202` with a [`super::changes::Change`]: the
+/// instances are replaced by the usual sequence, so that the new ones are
+/// told the new `OPENSEAT_URL`.
 pub const SET_PRIMARY: Route = Route::new(
     Method::Post,
     "/api/v1/spaces/{name}/addresses/{value}/primary",

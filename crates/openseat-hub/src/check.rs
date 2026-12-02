@@ -299,7 +299,7 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
         out,
         "  hub: {}   spaces: {}",
         config::hub_origin(config),
-        config::deploy_config(config).address.address("<space>").url
+        config::deploy_config(config).address.url("<space>", false)
     );
 
     let _ = writeln!(out, "listener:");
