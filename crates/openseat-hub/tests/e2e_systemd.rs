@@ -1327,3 +1327,117 @@ fn without_a_host_the_test_fails_unless_the_skip_is_asked_for_by_name() {
         assert!(err.contains(SKIP_VARIABLE));
     }
 }
+
+const FLASK: &str = "flask-on-systemd";
+
+/// G-9 on the systemd backend: a type the operator defined runs in the
+/// same sandbox as a built-in one, and a reload does not disturb its unit.
+#[test]
+fn a_flask_space_of_an_operator_type_runs_in_a_sandboxed_unit_and_a_reload_leaves_it_running() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(host) = host_or_skip() else { return };
+    let controllers = missing_controllers();
+    let five = [
+        "fs_isolation",
+        "distinct_identity",
+        "survives_hub_restart",
+        "network_policy",
+        "peer_isolation",
+    ];
+    let require = (!controllers.is_empty()).then_some(&five[..]);
+    // The fixture is the repository's, beside the definition it is for.
+    let flask = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/flask");
+    let definition = std::fs::read_to_string(flask.join("flask.star")).unwrap();
+    // The directory of types is the Hub's user's, as the files in it are.
+    let mut hub = Hub::with_config(|dir, port| {
+        let types = dir.join("types");
+        std::fs::create_dir(&types).unwrap();
+        std::fs::set_permissions(&types, std::fs::Permissions::from_mode(0o755)).unwrap();
+        format!(
+            "{}\n[content_types]\ndir = \"{}\"\n",
+            hub_config(&host, port, require),
+            types.display()
+        )
+    });
+    let types = hub.dir.path().join("types");
+    let check = hub.operator(&["check"]);
+    assert_eq!(check.code, 0, "{}", check.all());
+    let otp = first_administrator(&hub);
+    hub.start();
+    sign_in_administrator(&hub, otp.as_deref());
+
+    // Installed while the Hub runs, and loaded without a restart.
+    let install = |text: &str| {
+        let path = types.join("flask.star");
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    };
+    install(&definition);
+    let reloaded = hub
+        .cli("admin", None, &["content-types", "reload"], None)
+        .ok();
+    assert!(
+        reloaded.stdout.contains("flask.star: loaded (flask)"),
+        "{}",
+        reloaded.all()
+    );
+
+    let dir = hub.dir.path().join("projects").join(FLASK);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["app.py", "pyproject.toml", "uv.lock"] {
+        std::fs::copy(flask.join(name), dir.join(name)).unwrap();
+    }
+    std::fs::write(
+        dir.join("openseat.toml"),
+        format!("schema_version = 1\n\n[space]\nname = \"{FLASK}\"\ntype = \"flask\"\n"),
+    )
+    .unwrap();
+    deploy(&hub, &dir);
+
+    let hub_jar = hub.browser_sign_in("admin", ADMIN_PASSWORD);
+    let (page, jar) = hub.open_space(FLASK, "/", &hub_jar);
+    assert_eq!(page.status, 200, "{}", page.text());
+    assert!(
+        page.text().contains("openseat-fixture-flask"),
+        "{}",
+        page.text()
+    );
+    let instance = ready_instance(&hub, FLASK);
+    // The same sandbox as a built-in type's: the definition chose a
+    // command and nothing else.
+    assert_sandboxed_unit(&host, &instance);
+    assert!(socket_of(&instance).file_type().is_socket());
+
+    // A changed definition is loaded; the unit that runs is the one that
+    // was started, and it still answers.
+    install(&definition.replace("1.0.0", "1.0.1"));
+    let reloaded = hub
+        .cli("admin", None, &["content-types", "reload"], None)
+        .ok();
+    assert!(
+        reloaded.stdout.contains("flask.star: loaded (flask)"),
+        "{}",
+        reloaded.all()
+    );
+    assert_eq!(ready_instance(&hub, FLASK), instance);
+    let cookie = jar.header();
+    let again = hub.space(
+        FLASK,
+        "GET",
+        "/",
+        &[("Accept", "text/html"), ("Cookie", &cookie)],
+    );
+    assert_eq!(again.status, 200, "{}", again.text());
+    assert!(
+        again.text().contains("openseat-fixture-flask"),
+        "{}",
+        again.text()
+    );
+
+    // The Hub is killed and started again: it loads the directory at
+    // start and takes the running unit back.
+    hub.kill();
+    hub.start();
+    assert_eq!(ready_instance(&hub, FLASK), instance);
+    delete_space(&hub, FLASK, &instance);
+}
