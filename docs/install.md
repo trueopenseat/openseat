@@ -626,7 +626,9 @@ builds the release binaries and writes to `target/dist/`:
 *   A `.sha256` file beside each, and `SHA256SUMS`, which lists both.
 
 The workflow `.github/workflows/release.yml` runs the script when a version
-tag is pushed; it has not been run.
+tag is pushed, builds the client archives for the other five platforms
+("The client on other platforms" below), and puts everything in one
+directory with one `SHA256SUMS`. It publishes nothing and signs nothing.
 
 ### Checking a download
 
@@ -724,17 +726,23 @@ public half again.
 ### The client on other platforms
 
 The specification wants the client for Linux, macOS and Windows on x86_64
-and aarch64. Only Linux on x86_64 is built and packaged. From this Linux
-machine, with cross compilers installed:
+and aarch64. `scripts/build-cli-archive.sh` builds the client for the
+machine it runs on, runs `openseat --version`, and packs
+`openseat-<version>-<target>.tar.gz` with a `.sha256` file beside it. The
+`client` job of `.github/workflows/platforms.yml` runs the client's unit
+tests and this script on hosted machines of all six:
 
-| Target | How far it got |
+| Target | Machine |
 | --- | --- |
-| `aarch64-unknown-linux-gnu` | Compiles and links (`aarch64-linux-gnu-gcc`). The program was not run: no such machine and no emulator. |
-| `x86_64-pc-windows-gnu` | Compiles and links to `openseat.exe` (`x86_64-w64-mingw32-gcc`). Not run. |
-| `x86_64-apple-darwin`, `aarch64-apple-darwin` | Stops in the build of the `ring` crate, whose C code needs the headers of the macOS SDK. The client's own code was not reached. |
-| Windows on aarch64 | Not tried. |
+| `x86_64-unknown-linux-gnu` | `ubuntu-24.04` |
+| `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` |
+| `x86_64-pc-windows-msvc` | `windows-latest` |
+| `aarch64-pc-windows-msvc` | `windows-11-arm` |
+| `aarch64-apple-darwin` | `macos-15` |
+| `x86_64-apple-darwin` | `macos-15-intel` |
 
-So `openseat --version` has been run on one of the six platforms.
+On each the client builds, starts and passes its unit tests. A deployment
+from the client to a Hub is tested on Linux x86_64 only.
 
 ### R content
 

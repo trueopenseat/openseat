@@ -3,8 +3,8 @@ name: release
 # Builds the release artefacts when a version tag is pushed, and keeps
 # them with the run. It does not publish anything.
 #
-# NOT RUN YET: this workflow was written without a repository to run it
-# in. Read its first run with care.
+# Run by hand once as a rehearsal (workflow_dispatch); no tag has been
+# pushed yet.
 
 on:
   push:

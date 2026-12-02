@@ -158,8 +158,8 @@ jobs:
         if: always()
         run: sudo chown -R "$(id -u):$(id -g)" target "$HOME/.cargo" || true
 
-  # The CLI on Windows: it builds, starts and passes its unit tests. A macOS
-  # job was tried and never ran: no hosted macOS runner picked it up.
+  # The CLI on Windows: it builds, starts and passes its unit tests. The
+  # platforms workflow does the same on all six platforms.
   cli:
     runs-on: windows-latest
     steps:

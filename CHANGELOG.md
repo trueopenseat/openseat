@@ -20,9 +20,11 @@ See the status and the known limitations in the [README](./README.md).
 - Deployments in five phases: upload, plan, restore, start, activate. A
   failed deployment leaves the active version serving. Versions are kept for
   rollback.
-- Three content types, written in Starlark: `fastapi`, `shiny-python` and
-  `streamlit`. Python environments are built with uv from `uv.lock` or
-  `pylock.toml`, and shared between versions with the same lockfile.
+- Five content types, written in Starlark: `fastapi`, `shiny-python`,
+  `streamlit`, `shiny-r` and `plumber`. Python environments are built with
+  uv from `uv.lock` or `pylock.toml`, R environments with renv from
+  `renv.lock`; an environment is shared between versions with the same
+  lockfile.
 - Capacity and dispatch: instances with slots for sessions or requests,
   scaling between `min_instances` and `max_instances`, scale to zero, sticky
   sessions, draining of replaced versions, and a back-off for spaces whose
@@ -93,6 +95,11 @@ See the status and the known limitations in the [README](./README.md).
   `scripts/verify-release.sh` checks a download with `gpgv` and the public
   key; `tests/e2e/signing.sh` tests both with a key of its own. The project
   has no release key yet.
+- The client archive for Linux, macOS and Windows on x86_64 and aarch64:
+  `scripts/build-cli-archive.sh`, run on a hosted machine of each by the
+  platforms workflow and by the release workflow.
+- IPv6 for instances with `network = "allow"`, where the host has a default
+  IPv6 route, with a host test on an IPv6 network of its own.
 - `tests/soak/soak.sh`: the long run under light load, with a verdict on the
   Hub's memory and on what it leaves on the host; `.github/workflows/soak.yml`
   runs it for hours on the installed package. See `docs/performance.md`.
@@ -121,16 +128,14 @@ See the status and the known limitations in the [README](./README.md).
   stopped in `/run/openseat/i`. `prerm` clears them. A runtime directory
   whose unit is gone is now cleared through the helper, which can remove
   what the instance's own user left there.
+- The helper no longer reports the listening socket that R and Streamlit
+  leave behind as suspicious when an instance stops.
 
 ### Not in this state
 
-- No isolation that has been verified on a host. The host experiments of the
-  specification (E1 to E12) are not done.
-- R Shiny and Plumber. Their definitions are in the source tree and are not
-  loaded.
 - HTTP/2.
-- A published or signed release. The package has not been installed with
-  `apt-get` on a normally booted host.
-- The client for macOS, Windows and aarch64.
-- The helper no longer reports the listening socket that R and Streamlit
-  leave behind as suspicious when an instance stops.
+- A published or signed release: the project has no release key.
+- Packages for Debian 13, RHEL 9 and aarch64. The helper's host tests pass
+  there (`docs/platforms.md`); no package is built.
+- A 24-hour run, and a reading of the helper and the build proxy by a
+  person other than their author.
