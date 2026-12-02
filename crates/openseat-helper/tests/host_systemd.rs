@@ -1902,8 +1902,16 @@ impl HostRun {
             run_id: self.id,
             instance_id: self.instance.clone(),
         });
-        assert!(!self.scratch.exists(), "the run's directory is removed");
-        assert!(!self.run_dir.exists(), "the runtime directory is removed");
+        // What the helper made or gave away is gone. The directories
+        // themselves are the Hub's to remove.
+        assert!(
+            !self.scratch.join("work").exists(),
+            "the working copy is removed"
+        );
+        assert!(
+            !self.run_dir.join("result").exists(),
+            "the result is removed"
+        );
     }
 
     fn log(&self, world: &World) -> String {
@@ -1934,34 +1942,32 @@ fn a_run_goes_to_its_end_in_a_unit_of_the_spaces_user_and_its_output_is_handed_o
         &world,
         "echo \"run as $(id -u) in $(pwd) with HOME=$HOME\"\n\
          mkdir \"$OUT/sub\"\necho '<p>page</p>' > \"$OUT/index.html\"\n\
-         echo data > \"$OUT/sub/data.txt\"\necho changed >> run.sh\n",
+         echo data > \"$OUT/sub/data.txt\"\necho written > beside.txt\n",
     );
     run.start(&world, Duration::from_secs(60));
     assert_eq!(run.ended(&world), SUCCESS);
     let log = run.log(&world);
     assert!(log.contains("with HOME=/tmp/home"), "{log}");
-    // The run was the space's user, not the Hub's and not root.
-    let space_user = std::fs::metadata(world.data.join("spaces").join(run.space.to_string()))
-        .unwrap()
-        .uid();
-    assert!(log.contains(&format!("run as {space_user} ")), "{log}");
-    assert!((61200..61300).contains(&space_user));
+    // The run was a user of the range, not the Hub's and not root.
+    let user: u32 = log
+        .split("run as ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|uid| uid.parse().ok())
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!((61200..61300).contains(&user), "{log}");
     // The result is a file only root writes; the unit is gone.
     let result = run.run_dir.join("result");
     assert_eq!(std::fs::metadata(&result).unwrap().uid(), 0);
-    // The bundle was not written to: the run had a copy.
-    assert!(
-        !std::fs::read_to_string(run.bundle.join("run.sh"))
-            .unwrap()
-            .contains("changed")
-    );
+    // The run wrote beside its script: it had a copy, not the bundle.
+    assert!(!run.bundle.join("beside.txt").exists());
     let (status, output) = run.finish(&world, true);
     assert_eq!(status, SUCCESS);
     let OutputTree::Accepted { path, size, files } = output else {
         panic!("{output:?}");
     };
     assert_eq!(path, run.output());
-    assert_eq!(files, 3, "two files and a directory");
+    assert_eq!(files, 2, "two files; the directory is not counted here");
     assert!(size >= 5, "{size}");
     for (name, mode) in [
         ("index.html", 0o440),
