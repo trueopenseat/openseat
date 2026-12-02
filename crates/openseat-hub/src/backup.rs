@@ -1,9 +1,9 @@
 //! `openseat-hub backup <dir>`: a consistent copy of the database and a
 //! copy of the keys. It works while the Hub runs.
 //!
-//! Bundles and environments are not included: bundles never change once
-//! unpacked and are copied with ordinary file tools, and environments are
-//! built again on demand. To restore: stop the Hub, put the database,
+//! Bundles, outputs and environments are not included: bundles and
+//! published outputs never change once written and are copied with
+//! ordinary file tools, and environments are built again on demand. To restore: stop the Hub, put the database,
 //! keys and bundles back, start the Hub.
 
 use crate::config;
@@ -107,11 +107,14 @@ pub async fn run(config: &HubConfig, dir: &Path) -> Result<String, String> {
         "Backup written to {dir}:\n  {DATABASE_FILE}  a consistent copy of the database\n  \
          {KEYS_DIR}/  {keys} key file(s); keep them as secret as the originals\n\
          Not included: bundles ({bundles}; copy them with ordinary file tools, they never \
-         change) and environments (built again on demand).\n\
+         change), the published outputs of scripts and documents ({outputs}; copy them the \
+         same way, or run each space again after a restore) and environments (built again \
+         on demand).\n\
          To restore: stop the Hub, put {DATABASE_FILE} back as {db}, the keys back into \
-         {keys_dir}, and the bundles back; start the Hub.\n",
+         {keys_dir}, and the bundles and outputs back; start the Hub.\n",
         dir = dir.display(),
         bundles = layout.data_dir().join("bundles").display(),
+        outputs = layout.data_dir().join("outputs").display(),
         db = layout.database().display(),
         keys_dir = config.server.keys_dir.display(),
     ))

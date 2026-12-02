@@ -103,6 +103,57 @@ async fn check_interpreters(
     }
 }
 
+/// The tools the operator installed for scripts and documents: each must
+/// be there and run, or the types that need it fail at their first run.
+async fn check_tools(out: &mut String, config: &HubConfig, problems: &mut u32) {
+    for tool in &config.tools.installed {
+        let program = tool.path.join(&tool.name);
+        match tool_version(&program).await {
+            Some(version) if version == tool.version => {
+                let _ = writeln!(
+                    out,
+                    "  {}: found at {} ({version})",
+                    tool.name,
+                    program.display()
+                );
+            }
+            Some(version) => {
+                *problems += 1;
+                let _ = writeln!(
+                    out,
+                    "  {}: PROBLEM: {} is version {version}, and [[tools.installed]] says \
+                     {}; content types are told the listed version, so correct it",
+                    tool.name,
+                    program.display(),
+                    tool.version
+                );
+            }
+            None => {
+                *problems += 1;
+                let _ = writeln!(
+                    out,
+                    "  {}: NOT FOUND: {} does not run; `path` in [[tools.installed]] is the \
+                     directory that holds the program `{}`",
+                    tool.name,
+                    program.display(),
+                    tool.name
+                );
+            }
+        }
+    }
+    // What each missing tool means, so that an operator who wants
+    // documents knows what to install.
+    for (name, needed_by) in [("quarto", "quarto"), ("pandoc", "rmarkdown")] {
+        if !config.tools.installed.iter().any(|tool| tool.name == name) {
+            let _ = writeln!(
+                out,
+                "  {name}: not listed; spaces of type `{needed_by}` cannot be deployed. \
+                 Install it and add it to [[tools.installed]] if they are wanted"
+            );
+        }
+    }
+}
+
 /// Why R environments cannot be built with this configuration, if they
 /// cannot. `repositories.r` has no default: the operator chooses where R
 /// packages come from.
@@ -302,6 +353,8 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
             );
         }
     }
+
+    check_tools(&mut out, config, &mut problems).await;
 
     if !config.interpreters.r.is_empty() {
         let _ = writeln!(out, "R packages:");

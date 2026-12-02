@@ -264,7 +264,14 @@ async fn establish_at_start(handle: &BackendHandle, required: Vec<Protection>) {
 pub fn backend(config: &HubConfig, layout: &Layout) -> BackendHandle {
     let builds = config::build_settings(config);
     match config.default_backend().kind {
-        BackendKind::Process => BackendHandle::Process(ProcessBackend::new(layout.clone(), builds)),
+        BackendKind::Process => BackendHandle::Process(
+            ProcessBackend::new(layout.clone(), builds).with_output_limits(
+                openseat_exec::runs::OutputLimits {
+                    size: config.limits.output_size.as_bytes(),
+                    files: u64::from(config.limits.output_files),
+                },
+            ),
+        ),
         BackendKind::Systemd => BackendHandle::Systemd(Arc::new(SystemdBackend::new(
             layout.clone(),
             HelperClient::new(HELPER_SOCKET),
@@ -393,6 +400,9 @@ pub fn server(app: &Arc<App>) -> Arc<Server> {
         ProxyConfig::from_config(&app.config),
         app.metrics.clone(),
     );
+    // A script or a document has no instance: the proxy serves what its
+    // last run published.
+    proxy.serve_outputs(Arc::new(app.deployer.outputs()));
     Arc::new(Server {
         router: api::router(Arc::clone(app)),
         proxy,
@@ -417,6 +427,27 @@ pub async fn recover(app: &App) -> Result<(), String> {
             "the Hub stopped while work was in progress; it is marked `deploy.interrupted`"
         );
     }
+    // Runs go on while no Hub looks. Those found going are watched
+    // again, those that ended meanwhile are recorded with how they ended,
+    // and those that wait are started when their turn comes.
+    let runs = app
+        .deployer
+        .resume_runs()
+        .await
+        .map_err(|e| format!("taking up the runs of the last Hub failed: {}", e.message))?;
+    if !runs.watched.is_empty() || !runs.abandoned.is_empty() || runs.waiting > 0 {
+        tracing::info!(
+            watched = runs.watched.len(),
+            abandoned = runs.abandoned.len(),
+            waiting = runs.waiting,
+            "runs of the last Hub were taken up"
+        );
+    }
+    app.deployer
+        .load_outputs()
+        .await
+        .map_err(|e| format!("reading what the spaces serve failed: {}", e.message))?;
+    app.deployer.start_runner();
     let specs = app
         .deployer
         .wanted_specs()
