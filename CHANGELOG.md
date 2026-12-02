@@ -230,6 +230,14 @@ Changed after a review of this milestone:
   that says so and names `--disable`.
 - The helper no longer holds its one lock while it walks, copies or
   removes a run's files.
+- The helper also records a run's instance id in the run's directory on
+  the disk. A run that was going when the host restarted can so be
+  finished as `lost` and its directories removed.
+- The Hub tries the removal of a run's directory again when it fails, and
+  sweeps `runs/` at start and once an hour for directories of runs that
+  are over or unknown.
+- Known limit: the 64 MiB limit of a run's log holds only while a Hub
+  runs. See `docs/jobs.md`.
 - `scripts/host-tests.sh` takes `OPENSEAT_TEST_QUARTO` and
   `OPENSEAT_TEST_PANDOC`, and builds where `CARGO_TARGET_DIR` says. CI
   installs Quarto 1.11.9 and pandoc 3.9, each pinned by checksum.

@@ -451,6 +451,9 @@ pub async fn recover(app: &App) -> Result<(), String> {
             "runs of the last Hub were taken up"
         );
     }
+    // What runs that are over left in `runs/`: a Hub or a host that
+    // stopped at the wrong moment leaves such directories.
+    sweep_runs(app).await;
     app.deployer
         .load_outputs()
         .await
@@ -506,9 +509,42 @@ async fn adopt(app: &App, wanted: Vec<(SpaceId, WantedSpec)>) -> openseat_types:
 }
 
 /// One round of the hourly clean-up.
+/// Removes the directories of runs that are over and says what it did.
+/// A failure is logged and tried again by the next sweep.
+async fn sweep_runs(app: &App) {
+    match app.deployer.sweep_runs().await {
+        Ok(report) => {
+            if !report.removed.is_empty() || report.postponed > 0 {
+                tracing::info!(
+                    removed = report.removed.len(),
+                    postponed = report.postponed,
+                    "directories of runs that are over were removed"
+                );
+            }
+            for (run, why) in &report.failed {
+                tracing::warn!(
+                    "the directory of run {run} could not be removed: {why}. The next \
+                     clean-up tries again."
+                );
+            }
+            if report.unknown > 0 {
+                tracing::warn!(
+                    entries = report.unknown,
+                    "the runs directory holds entries that are not runs; they are left alone"
+                );
+            }
+        }
+        Err(e) => tracing::warn!(
+            "looking for directories of ended runs failed: {}",
+            e.message
+        ),
+    }
+}
+
 pub async fn housekeeping(app: &App) {
     let report = app.deployer.run_once(now_ms()).await;
     tracing::info!(?report, "clean-up done");
+    sweep_runs(app).await;
     if let Err(e) = app.auth.sweep().await {
         tracing::warn!("removing expired sessions failed: {}", e.message);
     }
