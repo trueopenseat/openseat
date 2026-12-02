@@ -438,7 +438,8 @@ impl Default for DispatchConfig {
     }
 }
 
-/// The `[content_types]` table: limits for evaluating definitions.
+/// The `[content_types]` table: limits for evaluating definitions, and
+/// where the operator's own definitions are.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ContentTypesConfig {
@@ -446,6 +447,9 @@ pub struct ContentTypesConfig {
     pub eval_memory: ByteSize,
     /// The largest file a definition may read.
     pub max_file: ByteSize,
+    /// The directory whose `*.star` files define the operator's content
+    /// types. A directory that does not exist holds none.
+    pub dir: PathBuf,
 }
 
 impl Default for ContentTypesConfig {
@@ -454,6 +458,7 @@ impl Default for ContentTypesConfig {
             eval_timeout: Duration::from_secs(2),
             eval_memory: ByteSize::from_mib(64),
             max_file: ByteSize::from_mib(1),
+            dir: PathBuf::from(crate::paths::DEFAULT_CONTENT_TYPES_DIR),
         }
     }
 }
@@ -1335,6 +1340,11 @@ impl HubConfig {
             "content_types.max_file",
             "must be greater than 0",
         )?;
+        ensure(
+            c.dir.is_absolute(),
+            "content_types.dir",
+            "must be an absolute path",
+        )?;
         for (key, value) in [
             ("retention.env_unused", self.retention.env_unused),
             ("retention.logs", self.retention.logs),
@@ -2059,6 +2069,10 @@ path = "/usr/bin/python3.12"
         assert_eq!(config.content_types.eval_timeout, Duration::from_secs(2));
         assert_eq!(config.content_types.eval_memory, ByteSize::from_mib(64));
         assert_eq!(config.content_types.max_file, ByteSize::from_mib(1));
+        assert_eq!(
+            config.content_types.dir,
+            PathBuf::from("/etc/openseat/content-types")
+        );
         assert_eq!(config.retention.env_unused, "30d".parse().unwrap());
         assert_eq!(config.retention.logs, "14d".parse().unwrap());
         assert_eq!(config.retention.events, "90d".parse().unwrap());
@@ -2551,6 +2565,11 @@ path = "/usr/bin/python3.12"
                 "content_types",
                 "max_file = \"0B\"",
                 "content_types.max_file",
+            ),
+            (
+                "content_types",
+                "dir = \"types\"",
+                "content_types.dir",
             ),
             ("retention", "env_unused = \"0d\"", "retention.env_unused"),
             ("retention", "logs = \"0d\"", "retention.logs"),

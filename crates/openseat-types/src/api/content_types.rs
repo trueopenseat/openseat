@@ -15,6 +15,19 @@ pub const LIST: Route = Route::new(Method::Get, "/api/v1/content-types");
 /// [`DetectRequest`]; answers `200` with [`DetectResponse`].
 pub const DETECT: Route = Route::new(Method::Post, "/api/v1/content-types/detect");
 
+/// `POST /content-types/check`. Role `admin`, scope `admin`. Body
+/// [`CheckRequest`]; answers `200` with [`CheckResult`]. Nothing is
+/// installed.
+pub const CHECK: Route = Route::new(Method::Post, "/api/v1/content-types/check");
+
+/// `POST /content-types/reload`. Role `admin`, scope `admin`. No body;
+/// answers `200` with [`ReloadResponse`].
+pub const RELOAD: Route = Route::new(Method::Post, "/api/v1/content-types/reload");
+
+/// The most bytes the text of one definition may have: a file of the
+/// operator's directory, or the `source` of a check request.
+pub const MAX_DEFINITION_BYTES: usize = 256 * 1024;
+
 /// The most files a detect request may list. A project with more sends the
 /// files nearest its root.
 pub const MAX_DETECT_FILES: usize = 10_000;
@@ -29,6 +42,10 @@ pub enum SettingType {
     String,
     Version,
     Path,
+    /// A whole number. Unstable part of the interface.
+    Int,
+    /// `true` or `false`. Unstable part of the interface.
+    Bool,
 }
 
 /// One setting of a content type, read from `[runtime]` of the project
@@ -51,12 +68,159 @@ pub struct ContentType {
     pub api_version: u32,
     pub definition_version: String,
     pub settings: BTreeMap<String, TypeSetting>,
+    /// Where the definition comes from. A server older than operator
+    /// types does not say; all its types are built in.
+    #[serde(default)]
+    pub origin: TypeOrigin,
+    /// The file of the operator's directory that defines the type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// The unstable parts of the interface the definition uses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unstable: Vec<String>,
+    /// Why the file could not be loaded at the last reload. The type is
+    /// then served by the definition loaded before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_error: Option<String>,
+}
+
+/// Where a content type's definition comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TypeOrigin {
+    /// Part of the Hub.
+    #[default]
+    Builtin,
+    /// A file of the directory `content_types.dir` names.
+    Operator,
+}
+
+/// A file of the operator's directory that defines no type now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedDefinition {
+    pub file: String,
+    pub error: String,
 }
 
 /// The installed content types. There are few, so the list is not paged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContentTypeList {
     pub items: Vec<ContentType>,
+    /// Files of the operator's directory that were skipped at the last
+    /// load and have no earlier definition in use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedDefinition>,
+}
+
+/// The body of a check request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckRequest {
+    /// The text of the definition.
+    pub source: String,
+    /// The name of the file, for messages. Without it: `definition.star`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// A project to try the definition on: its file list and small files,
+    /// as a detect request carries them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<DetectRequest>,
+}
+
+impl CheckRequest {
+    /// Whether the request is within [`MAX_DEFINITION_BYTES`] and the
+    /// limits of a detect request. The server refuses one that is not.
+    pub fn within_limits(&self) -> bool {
+        self.source.len() <= MAX_DEFINITION_BYTES
+            && self.file.as_ref().is_none_or(|f| f.len() <= 255)
+            && self.project.as_ref().is_none_or(DetectRequest::within_limits)
+    }
+}
+
+/// One thing wrong with a checked definition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckError {
+    /// The line of the definition, counted from 1, where it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    pub message: String,
+}
+
+/// What a checked definition declares.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckDeclaration {
+    pub name: String,
+    pub kind: SpaceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_unit: Option<SlotUnit>,
+    pub api_version: u32,
+    pub definition_version: String,
+    #[serde(default)]
+    pub settings: BTreeMap<String, TypeSetting>,
+    /// The unstable parts of the interface the definition uses.
+    pub unstable: Vec<String>,
+}
+
+/// What `detect` answered for the project of a check request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckMatch {
+    pub reason: String,
+    pub priority: i32,
+}
+
+/// The answer to a check request. With errors and a declaration, the
+/// definition loads and the errors are about the project.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CheckResult {
+    pub errors: Vec<CheckError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration: Option<CheckDeclaration>,
+    /// For a project that the definition's `detect` accepts.
+    #[serde(default, rename = "match", skip_serializing_if = "Option::is_none")]
+    pub matched: Option<CheckMatch>,
+    /// For a project: the plan the definition returns for it, as it
+    /// would be stored with a version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<serde_json::Value>,
+}
+
+/// What became of one file at a reload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReloadOutcome {
+    /// The file's definition is in use from now on.
+    Loaded,
+    /// The file's text is the one already loaded.
+    Unchanged,
+    /// The file defines nothing new. A definition loaded from it before
+    /// stays in use.
+    Skipped,
+    /// The file is gone, and its type with it.
+    Removed,
+}
+
+/// One file of a reload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadFile {
+    pub file: String,
+    pub result: ReloadOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The line of the error, counted from 1, where it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// The type the file defines, or still defines after an error.
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// Notices: the unstable parts the definition uses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
+}
+
+/// The answer to a reload: every file of the directory, by name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadResponse {
+    pub items: Vec<ReloadFile>,
 }
 
 /// One file of the project directory.
@@ -184,6 +348,10 @@ mod tests {
             slot_unit: Some(SlotUnit::Request),
             api_version: 1,
             definition_version: "1.0.0".into(),
+            origin: TypeOrigin::Builtin,
+            file: None,
+            unstable: Vec::new(),
+            load_error: None,
             settings: BTreeMap::from([
                 (
                     "entrypoint".to_owned(),
@@ -206,6 +374,7 @@ mod tests {
         round_trip(
             &ContentTypeList {
                 items: vec![fastapi],
+                skipped: Vec::new(),
             },
             json!({"items": [{
                 "name": "fastapi", "kind": "service", "slot_unit": "request",
@@ -214,7 +383,8 @@ mod tests {
                     "entrypoint": {"type": "string", "default": "main:app",
                         "doc": "module:object of the ASGI application"},
                     "python": {"type": "version", "default": null, "doc": null}
-                }
+                },
+                "origin": "builtin"
             }]}),
         );
     }
@@ -332,7 +502,136 @@ mod tests {
     }
 
     #[test]
+    fn a_list_from_a_server_without_operator_types_is_still_read() {
+        let list: ContentTypeList = serde_json::from_value(json!({"items": [{
+            "name": "fastapi", "kind": "service", "slot_unit": "request",
+            "api_version": 1, "definition_version": "1.0.0", "settings": {}
+        }]}))
+        .unwrap();
+        assert_eq!(list.items[0].origin, TypeOrigin::Builtin);
+        assert!(list.skipped.is_empty());
+    }
+
+    #[test]
+    fn an_operator_type_round_trips_with_its_file_notices_and_load_error() {
+        let flask = ContentType {
+            name: "flask".into(),
+            kind: SpaceKind::Service,
+            slot_unit: Some(SlotUnit::Request),
+            api_version: 1,
+            definition_version: "1.0.0".into(),
+            settings: BTreeMap::new(),
+            origin: TypeOrigin::Operator,
+            file: Some("flask.star".into()),
+            unstable: vec!["setting(type = \"int\")".into()],
+            load_error: Some("line 3: bad".into()),
+        };
+        round_trip(
+            &ContentTypeList {
+                items: vec![flask],
+                skipped: vec![SkippedDefinition {
+                    file: "broken.star".into(),
+                    error: "no content_type".into(),
+                }],
+            },
+            json!({"items": [{
+                "name": "flask", "kind": "service", "slot_unit": "request",
+                "api_version": 1, "definition_version": "1.0.0", "settings": {},
+                "origin": "operator", "file": "flask.star",
+                "unstable": ["setting(type = \"int\")"],
+                "load_error": "line 3: bad"
+            }], "skipped": [{"file": "broken.star", "error": "no content_type"}]}),
+        );
+    }
+
+    #[test]
+    fn a_check_request_and_its_result_round_trip() {
+        let request = CheckRequest {
+            source: "content_type()".into(),
+            file: Some("flask.star".into()),
+            project: Some(request()),
+        };
+        assert!(request.within_limits());
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["source"], "content_type()");
+        assert_eq!(value["project"]["files"][0]["path"], "app.R");
+        refuses_unknown::<CheckRequest>(value);
+        let bare: CheckRequest = serde_json::from_value(json!({"source": "x"})).unwrap();
+        assert!(bare.project.is_none());
+        let large = CheckRequest {
+            source: "x".repeat(MAX_DEFINITION_BYTES + 1),
+            file: None,
+            project: None,
+        };
+        assert!(!large.within_limits());
+
+        round_trip(
+            &CheckResult {
+                errors: vec![CheckError {
+                    line: Some(14),
+                    message: "unexpected".into(),
+                }],
+                declaration: Some(CheckDeclaration {
+                    name: "flask".into(),
+                    kind: SpaceKind::Service,
+                    slot_unit: Some(SlotUnit::Request),
+                    api_version: 1,
+                    definition_version: "1.0.0".into(),
+                    settings: BTreeMap::new(),
+                    unstable: Vec::new(),
+                }),
+                matched: Some(CheckMatch {
+                    reason: "flask is locked".into(),
+                    priority: 0,
+                }),
+                plan: Some(json!({"plan_version": 1})),
+            },
+            json!({
+                "errors": [{"line": 14, "message": "unexpected"}],
+                "declaration": {"name": "flask", "kind": "service", "slot_unit": "request",
+                    "api_version": 1, "definition_version": "1.0.0", "settings": {},
+                    "unstable": []},
+                "match": {"reason": "flask is locked", "priority": 0},
+                "plan": {"plan_version": 1}
+            }),
+        );
+    }
+
+    #[test]
+    fn a_reload_answer_round_trips() {
+        round_trip(
+            &ReloadResponse {
+                items: vec![
+                    ReloadFile {
+                        file: "flask.star".into(),
+                        result: ReloadOutcome::Loaded,
+                        error: None,
+                        line: None,
+                        content_type: Some("flask".into()),
+                        notices: Vec::new(),
+                    },
+                    ReloadFile {
+                        file: "old.star".into(),
+                        result: ReloadOutcome::Skipped,
+                        error: Some("wrong".into()),
+                        line: Some(2),
+                        content_type: None,
+                        notices: Vec::new(),
+                    },
+                ],
+            },
+            json!({"items": [
+                {"file": "flask.star", "result": "loaded", "type": "flask"},
+                {"file": "old.star", "result": "skipped", "error": "wrong", "line": 2}
+            ]}),
+        );
+    }
+
+    #[test]
     fn content_type_paths_are_fixed() {
+        assert_eq!(CHECK.path, "/api/v1/content-types/check");
+        assert_eq!(RELOAD.path, "/api/v1/content-types/reload");
+        assert_eq!(CHECK.method, Method::Post);
         assert_eq!(LIST.path, "/api/v1/content-types");
         assert_eq!(DETECT.path, "/api/v1/content-types/detect");
         assert_eq!(DETECT.method, Method::Post);

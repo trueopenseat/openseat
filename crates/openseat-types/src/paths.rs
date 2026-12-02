@@ -11,6 +11,9 @@ pub const DEFAULT_CONFIG_FILE: &str = "/etc/openseat/hub.toml";
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/openseat";
 pub const DEFAULT_KEYS_DIR: &str = "/etc/openseat/keys";
 pub const DEFAULT_RUN_DIR: &str = "/run/openseat";
+/// Where the operator's own content types are, unless
+/// `content_types.dir` names another directory.
+pub const DEFAULT_CONTENT_TYPES_DIR: &str = "/etc/openseat/content-types";
 
 /// The name of an instance's socket inside its runtime directory. One
 /// character, to keep socket paths short.

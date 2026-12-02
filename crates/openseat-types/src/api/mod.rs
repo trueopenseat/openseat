@@ -784,6 +784,9 @@ pub const ROUTES: &[Route] = &[
     identities::LIST,
     identities::CREATE,
     identities::DELETE,
+    // Stage 2a.4.
+    content_types::CHECK,
+    content_types::RELOAD,
 ];
 
 #[cfg(test)]
@@ -829,7 +832,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 54);
+        assert_eq!(ROUTES.len(), 56);
     }
 
     #[test]
