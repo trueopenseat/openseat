@@ -409,7 +409,7 @@ impl Browser<'_> {
 
     /// Chooses a provider on the sign-in page and signs in there as `sub`.
     /// Returns the path of the callback, not yet requested.
-    fn to_provider_and_back(&mut self, provider: &str, sub: &str, return_to: &str) -> String {
+    fn go_to_provider_and_back(&mut self, provider: &str, sub: &str, return_to: &str) -> String {
         let begun = self.get(&format!(
             "/auth/signin/{provider}?return={}",
             openseat_types::api::encode_segment(return_to)
@@ -423,7 +423,7 @@ impl Browser<'_> {
     /// The whole sign-in through a provider. Returns the Hub's answer to
     /// the callback.
     fn sign_in(&mut self, provider: &str, sub: &str) -> Reply {
-        let callback = self.to_provider_and_back(provider, sub, "/");
+        let callback = self.go_to_provider_and_back(provider, sub, "/");
         let reply = self.get(&callback);
         assert!(
             !self.jar.has("openseat_flow"),
@@ -714,7 +714,7 @@ fn a_callback_with_a_wrong_or_reused_state_is_refused() {
 
     // A wrong state.
     let mut browser = world.browser();
-    let callback = browser.to_provider_and_back("corp", "sub-ada", "/");
+    let callback = browser.go_to_provider_and_back("corp", "sub-ada", "/");
     let (path, _) = callback.split_once("&state=").unwrap();
     let reply = browser.get(&format!("{path}&state=not-the-state"));
     refused(&reply, 400, "auth.provider_error");
@@ -725,14 +725,14 @@ fn a_callback_with_a_wrong_or_reused_state_is_refused() {
 
     // No state at all, and no cookie at all.
     let mut browser = world.browser();
-    let callback = browser.to_provider_and_back("corp", "sub-ada", "/");
+    let callback = browser.go_to_provider_and_back("corp", "sub-ada", "/");
     refused(&browser.get(path), 400, "auth.provider_error");
     refused(&world.browser().get(&callback), 400, "auth.provider_error");
 
     // A state that was used: the browser has no flow any more, and whoever
     // kept the cookie finds that the code works once.
     let mut browser = world.browser();
-    let callback = browser.to_provider_and_back("corp", "sub-ada", "/");
+    let callback = browser.go_to_provider_and_back("corp", "sub-ada", "/");
     let kept = browser.jar.clone();
     assert_eq!(browser.get(&callback).status, 303);
     refused(&browser.get(&callback), 400, "auth.provider_error");
@@ -749,7 +749,7 @@ fn a_callback_on_another_providers_address_is_refused() {
     let world = World::start();
     world.idp.person(ada());
     let mut browser = world.browser();
-    let callback = browser.to_provider_and_back("corp", "sub-ada", "/");
+    let callback = browser.go_to_provider_and_back("corp", "sub-ada", "/");
     let elsewhere = callback.replace("/auth/callback/corp", "/auth/callback/other");
     assert_ne!(elsewhere, callback);
     refused(&browser.get(&elsewhere), 400, "auth.provider_error");
@@ -792,14 +792,14 @@ fn a_return_address_on_another_site_is_not_followed() {
         "/\\evil.example",
     ] {
         let mut browser = world.browser();
-        let callback = browser.to_provider_and_back("corp", "sub-ada", hostile);
+        let callback = browser.go_to_provider_and_back("corp", "sub-ada", hostile);
         let reply = browser.get(&callback);
         assert_eq!(reply.status, 303);
         assert_eq!(reply.header("location"), Some("/"), "{hostile}");
     }
     // A path on the Hub host is followed.
     let mut browser = world.browser();
-    let callback = browser.to_provider_and_back("corp", "sub-ada", "/auth/device");
+    let callback = browser.go_to_provider_and_back("corp", "sub-ada", "/auth/device");
     assert_eq!(
         browser.get(&callback).header("location"),
         Some("/auth/device")

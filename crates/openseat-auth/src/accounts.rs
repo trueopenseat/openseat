@@ -61,6 +61,8 @@ pub struct Callback<'a> {
 
 /// How a callback ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
+// One value exists per callback, and it is taken apart at once.
+#[allow(clippy::large_enum_variant)]
 pub enum CallbackOutcome {
     /// A new sign-in session.
     SignedIn {

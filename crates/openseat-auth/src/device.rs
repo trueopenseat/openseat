@@ -407,7 +407,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let now = self.now();
         let fresh = identity.auth_time.is_some_and(|at| {
             let age = seconds(now) - at;
-            age <= FRESH_SIGN_IN / SECOND && age >= -(crate::oidc::CLOCK_LEEWAY / SECOND)
+            (-(crate::oidc::CLOCK_LEEWAY / SECOND)..=FRESH_SIGN_IN / SECOND).contains(&age)
         });
         if !fresh {
             return Err(refused(
