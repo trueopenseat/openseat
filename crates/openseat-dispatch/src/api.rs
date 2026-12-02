@@ -767,6 +767,43 @@ impl Dispatcher {
     pub fn host_instances(&self) -> u64 {
         self.ctx.host().instances()
     }
+
+    /// Takes room in the host budget for one run of a job, which counts
+    /// as one instance with this memory limit. `None` when the budget has
+    /// no room. The room is given back when the reservation is dropped.
+    pub fn reserve_run(&self, memory: u64) -> Option<RunReservation> {
+        if !self.ctx.host().try_reserve(memory) {
+            return None;
+        }
+        Some(RunReservation {
+            dispatcher: self.clone(),
+            memory,
+        })
+    }
+
+    /// Counts a run that is going already, such as one a restarted Hub
+    /// finds, whether or not the budget has room for it.
+    pub fn count_run(&self, memory: u64) -> RunReservation {
+        self.ctx.host().reserve(memory);
+        RunReservation {
+            dispatcher: self.clone(),
+            memory,
+        }
+    }
+}
+
+/// Room in the host budget held by one run of a job.
+pub struct RunReservation {
+    dispatcher: Dispatcher,
+    memory: u64,
+}
+
+impl Drop for RunReservation {
+    fn drop(&mut self) {
+        self.dispatcher.ctx.host().release(self.memory);
+        // A space may have been waiting for this room.
+        self.dispatcher.poke_all();
+    }
 }
 
 /// Removes a waiter from its queue when the caller stops waiting.

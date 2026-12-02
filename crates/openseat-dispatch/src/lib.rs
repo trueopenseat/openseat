@@ -25,7 +25,8 @@ mod space;
 
 pub use api::{
     Acquired, AdoptionReport, ChangeFailure, ChangeHandle, DispatchOptions, Dispatcher, Gate,
-    InstanceStatus, Lease, Refusal, Request, SpaceStatus, SpecTemplate, Wait, WantedSpec,
+    InstanceStatus, Lease, Refusal, Request, RunReservation, SpaceStatus, SpecTemplate, Wait,
+    WantedSpec,
 };
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use openseat_types::api::instances::InstanceState;

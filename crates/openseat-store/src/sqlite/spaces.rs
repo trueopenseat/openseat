@@ -51,6 +51,28 @@ fn settings_json(space: &Space) -> String {
     serde_json::to_string(&space.settings).expect("settings serialise to JSON")
 }
 
+/// The update of every column a space's own row holds, with the pointer
+/// to its output: the caller binds the output, the id and the revision.
+pub(super) fn update_query(space: &Space) -> super::Query<'static> {
+    sqlx::query(
+        "UPDATE spaces SET updated_at = ?, revision = revision + 1, name = ?, type = ?,
+            kind = ?, title = ?, owner_id = ?, visibility = ?, settings = ?,
+            active_version_id = ?, secrets_revision = ?, node_id = ?, current_output_id = ?
+         WHERE id = ? AND revision = ?",
+    )
+    .bind(space.updated_at)
+    .bind(space.name.to_string())
+    .bind(space.content_type.clone())
+    .bind(space.kind.as_str())
+    .bind(space.title.clone())
+    .bind(space.owner_id.to_string())
+    .bind(visibility_text(space.visibility))
+    .bind(settings_json(space))
+    .bind(space.active_version_id.map(|v| v.to_string()))
+    .bind(space.secrets_revision)
+    .bind(space.node_id.clone())
+}
+
 impl SpaceRepo for SqliteStore {
     async fn insert_space(&self, space: &Space) -> StoreResult<()> {
         let done = sqlx::query(

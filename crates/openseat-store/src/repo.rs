@@ -729,19 +729,15 @@ pub trait RunRepo: Send + Sync {
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 
-    /// Makes a version of a job-kind space active and, in the same
-    /// update, sets what the space serves: `output`, or nothing. For a
-    /// deployment and a rollback, which hold the space's lock. Compares
-    /// the space's revision as `update_space` does and returns the new
-    /// one.
+    /// Writes a job-kind space as `update_space` does, the active
+    /// version included, and in the same update sets what the space
+    /// serves: `output`, or nothing. For a deployment and a rollback,
+    /// which make a version active and its output current at once.
     fn activate_job_version(
         &self,
-        space: SpaceId,
-        revision: i64,
-        version: VersionId,
+        space: &Space,
         output: Option<OutputId>,
-        now: Millis,
-    ) -> impl Future<Output = StoreResult<i64>> + Send;
+    ) -> impl Future<Output = StoreResult<Space>> + Send;
 
     /// Deletes an output that is not current. `InUse` if it is.
     fn delete_output(&self, id: OutputId) -> impl Future<Output = StoreResult<()>> + Send;

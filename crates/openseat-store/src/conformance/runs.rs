@@ -238,27 +238,26 @@ pub async fn outputs_and_the_pointer<S: Store>(store: &S) {
     store.insert_output(&first).await.unwrap();
     store.insert_output(&first).await.unwrap();
     assert_eq!(store.output(first.id).await.unwrap(), Some(first.clone()));
-    let stale = w.report.revision + 5;
+    let mut next = w.report.clone();
+    next.active_version_id = Some(w.one.id);
+    next.title = Some("Quarterly".to_owned());
+    next.updated_at = T0 + 10;
+    let mut stale = next.clone();
+    stale.revision += 5;
     assert_eq!(
-        store
-            .activate_job_version(w.report.id, stale, w.one.id, Some(first.id), T0 + 10)
-            .await,
+        store.activate_job_version(&stale, Some(first.id)).await,
         Err(StoreError::Conflict)
     );
     assert_eq!(store.current_output(w.report.id).await.unwrap(), None);
-    let revision = store
-        .activate_job_version(
-            w.report.id,
-            w.report.revision,
-            w.one.id,
-            Some(first.id),
-            T0 + 10,
-        )
+    let activated = store
+        .activate_job_version(&next, Some(first.id))
         .await
         .unwrap();
     let now = store.space(w.report.id).await.unwrap().unwrap();
-    assert_eq!(now.revision, revision);
+    assert_eq!(now, activated);
+    assert_eq!(now.revision, w.report.revision + 1);
     assert_eq!(now.active_version_id, Some(w.one.id));
+    assert_eq!(now.title.as_deref(), Some("Quarterly"));
     assert_eq!(
         store.current_output(w.report.id).await.unwrap(),
         Some(first.clone())
@@ -312,10 +311,10 @@ pub async fn outputs_and_the_pointer<S: Store>(store: &S) {
 
     // A new version without a render: active, nothing served.
     let two = store.insert_version(&version(&w.files)).await.unwrap();
-    let revision = store
-        .activate_job_version(w.report.id, after.revision, two.id, None, T0 + 30)
-        .await
-        .unwrap();
+    let mut next = after.clone();
+    next.active_version_id = Some(two.id);
+    next.updated_at = T0 + 30;
+    let after = store.activate_job_version(&next, None).await.unwrap();
     assert_eq!(store.current_output(w.report.id).await.unwrap(), None);
     assert_eq!(
         store
@@ -328,8 +327,11 @@ pub async fn outputs_and_the_pointer<S: Store>(store: &S) {
     );
 
     // A rollback makes an earlier output current again.
-    let revision = store
-        .activate_job_version(w.report.id, revision, w.one.id, Some(first.id), T0 + 40)
+    let mut next = after.clone();
+    next.active_version_id = Some(w.one.id);
+    next.updated_at = T0 + 40;
+    let after = store
+        .activate_job_version(&next, Some(first.id))
         .await
         .unwrap();
     assert_eq!(
@@ -351,9 +353,7 @@ pub async fn outputs_and_the_pointer<S: Store>(store: &S) {
     let other = space("other", &w.ada);
     store.insert_space(&other).await.unwrap();
     assert_eq!(
-        store
-            .activate_job_version(other.id, other.revision, w.one.id, Some(first.id), T0)
-            .await,
+        store.activate_job_version(&other, Some(first.id)).await,
         Err(StoreError::NotFound)
     );
     // One run has one output.
@@ -362,7 +362,7 @@ pub async fn outputs_and_the_pointer<S: Store>(store: &S) {
     assert!(store.insert_output(&twice).await.is_err());
 
     store
-        .delete_space_cascade(w.report.id, revision)
+        .delete_space_cascade(w.report.id, after.revision)
         .await
         .unwrap();
     assert_eq!(store.output(first.id).await.unwrap(), None);
@@ -373,10 +373,9 @@ pub async fn outputs_and_the_pointer<S: Store>(store: &S) {
 /// publishes.
 pub async fn an_old_run_never_replaces_newer_output<S: Store>(store: &S) {
     let w = world(store).await;
-    let revision = store
-        .activate_job_version(w.report.id, w.report.revision, w.one.id, None, T0)
-        .await
-        .unwrap();
+    let mut next = w.report.clone();
+    next.active_version_id = Some(w.one.id);
+    let report = store.activate_job_version(&next, None).await.unwrap();
     // Two runs of one version; the later one finishes first.
     let early = finished(store, &w.one, &w.ada).await;
     let late = finished(store, &w.one, &w.ada).await;
@@ -405,8 +404,11 @@ pub async fn an_old_run_never_replaces_newer_output<S: Store>(store: &S) {
     // A new version becomes active while a run of the old one is going.
     let two = store.insert_version(&version(&w.files)).await.unwrap();
     let straggler = finished(store, &w.one, &w.ada).await;
+    let mut next = report.clone();
+    next.active_version_id = Some(two.id);
+    next.updated_at = T0 + 3;
     store
-        .activate_job_version(w.report.id, revision, two.id, Some(of_late.id), T0 + 3)
+        .activate_job_version(&next, Some(of_late.id))
         .await
         .unwrap();
     let of_straggler = output(&straggler);

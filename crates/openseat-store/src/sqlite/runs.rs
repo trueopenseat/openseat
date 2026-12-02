@@ -4,10 +4,10 @@ use super::{
     SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt,
     repeated_insert, unmatched, word,
 };
-use crate::model::{Millis, Output, Run};
+use crate::model::{Millis, Output, Run, Space};
 use crate::repo::{RunRepo, StoreError, StoreResult};
 use openseat_types::api::runs::{RunState, RunTrigger};
-use openseat_types::id::{DeploymentId, OutputId, RunId, SpaceId, VersionId};
+use openseat_types::id::{DeploymentId, OutputId, RunId, SpaceId};
 use sqlx::sqlite::SqliteRow;
 
 /// The condition on `runs` that selects those that are over: the states
@@ -364,31 +364,28 @@ impl RunRepo for SqliteStore {
 
     async fn activate_job_version(
         &self,
-        space: SpaceId,
-        revision: i64,
-        version: VersionId,
+        space: &Space,
         output: Option<OutputId>,
-        now: Millis,
-    ) -> StoreResult<i64> {
-        let space = space.to_string();
+    ) -> StoreResult<Space> {
+        let id = space.id.to_string();
         let output = output.map(|o| o.to_string());
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let stored: Option<(i64, Option<String>)> =
             sqlx::query_as("SELECT revision, current_output_id FROM spaces WHERE id = ?")
-                .bind(&space)
+                .bind(&id)
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(map_error)?;
         let previous = match stored {
             None => return Err(StoreError::NotFound),
-            Some((stored, _)) if stored != revision => return Err(StoreError::Conflict),
+            Some((stored, _)) if stored != space.revision => return Err(StoreError::Conflict),
             Some((_, previous)) => previous,
         };
         if let Some(output) = &output {
             let of_space: Option<i64> =
                 sqlx::query_scalar("SELECT 1 FROM outputs WHERE id = ? AND space_id = ?")
                     .bind(output)
-                    .bind(&space)
+                    .bind(&id)
                     .fetch_optional(&mut *tx)
                     .await
                     .map_err(map_error)?;
@@ -397,23 +394,27 @@ impl RunRepo for SqliteStore {
             }
         }
         execute(
-            sqlx::query(
-                "UPDATE spaces SET active_version_id = ?, current_output_id = ?, updated_at = ?,
-                    revision = revision + 1
-                 WHERE id = ?",
-            )
-            .bind(version.to_string())
-            .bind(&output)
-            .bind(now)
-            .bind(&space),
+            super::spaces::update_query(space)
+                .bind(output.clone())
+                .bind(id.clone())
+                .bind(space.revision),
             &mut *tx,
         )
         .await?;
         if previous != output {
-            switch_marks(&mut tx, previous.as_deref(), output.as_deref(), now).await?;
+            switch_marks(
+                &mut tx,
+                previous.as_deref(),
+                output.as_deref(),
+                space.updated_at,
+            )
+            .await?;
         }
         tx.commit().await.map_err(map_error)?;
-        Ok(revision + 1)
+        Ok(Space {
+            revision: space.revision + 1,
+            ..space.clone()
+        })
     }
 
     async fn delete_output(&self, id: OutputId) -> StoreResult<()> {
