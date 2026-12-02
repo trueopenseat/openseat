@@ -848,14 +848,17 @@ def https(host):
         with context.wrap_socket(raw, server_hostname=host) as tls:
             return "connected " + tls.version()
 def linklocal(host, port):
-    # A link-local address needs an interface; every one is tried.
+    # A link-local address needs an interface. A unit cannot list its
+    # interfaces (no netlink socket), so the first numbers are all tried.
     errors = []
-    for _, name in socket.if_nameindex():
+    for index in range(1, 9):
         try:
-            with socket.create_connection((f"{host}%{name}", int(port)), timeout=3):
+            with socket.socket(socket.AF_INET6) as s:
+                s.settimeout(2)
+                s.connect((host, int(port), 0, index))
                 return "connected"
         except Exception as e:
-            errors.append(f"{name}: {type(e).__name__}: {e}")
+            errors.append(f"{index}: {type(e).__name__}: {e}")
     raise OSError("; ".join(errors))
 def abstract(name):
     with socket.socket(socket.AF_UNIX) as s:
