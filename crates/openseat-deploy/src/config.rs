@@ -131,6 +131,9 @@ pub struct RunLimits {
     /// An output is deleted no sooner than this after it stopped being
     /// current, so that a page being loaded finds its files.
     pub output_grace: Duration,
+    /// The most a run may write to its log, in bytes. A run that writes
+    /// more is stopped and its log is cut at this length.
+    pub log_limit: u64,
 }
 
 impl Default for RunLimits {
@@ -143,6 +146,7 @@ impl Default for RunLimits {
             poll: Duration::from_millis(500),
             stop_grace: Duration::from_secs(10),
             output_grace: Duration::from_secs(10 * 60),
+            log_limit: 64 * 1024 * 1024,
         }
     }
 }

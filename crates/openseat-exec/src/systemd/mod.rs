@@ -433,7 +433,7 @@ impl Backend for SystemdBackend {
         // The working copy is made here, as the Hub's user, from a bundle
         // the Hub's user owns. The helper then gives it to the space's
         // user; it copies nothing itself.
-        if let Err(e) = runs::prepare_scratch(&self.layout, &spec) {
+        if let Err(e) = runs::prepare_scratch_blocking(&self.layout, &spec).await {
             let _ = std::fs::remove_dir_all(&run_dir);
             return Err(io_error("cannot make the run's directories", &e));
         }

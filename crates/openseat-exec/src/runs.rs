@@ -52,6 +52,15 @@ pub fn prepare_scratch(layout: &Layout, spec: &RunSpec) -> io::Result<()> {
     made
 }
 
+/// [`prepare_scratch`] on a thread that may block: the copy of a large
+/// bundle takes long, and nothing else of the Hub waits for it.
+pub async fn prepare_scratch_blocking(layout: &Layout, spec: &RunSpec) -> io::Result<()> {
+    let (layout, spec) = (layout.clone(), spec.clone());
+    tokio::task::spawn_blocking(move || prepare_scratch(&layout, &spec))
+        .await
+        .map_err(io::Error::other)?
+}
+
 /// Copies a bundle: directories and regular files, writable by their
 /// owner. A bundle holds nothing else; a link or a special file in it is
 /// an error, not something to copy.

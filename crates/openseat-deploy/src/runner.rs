@@ -765,7 +765,11 @@ impl<S: Store + 'static> Deployer<S> {
             return;
         }
 
-        // The unit ends the run at its time limit; this only looks.
+        // The unit ends the run at its time limit; this only looks, and
+        // stops a run whose log is over the limit.
+        let log = openseat_exec::runs::run_log(&inner.layout, run.id);
+        let limit = inner.config.runs.log_limit;
+        let mut log_over = false;
         let status = loop {
             match inner.backend.run_status(&target).await {
                 Ok(RunStatus::Running) => {}
@@ -773,11 +777,22 @@ impl<S: Store + 'static> Deployer<S> {
                 // The backend cannot be asked right now: ask again.
                 Err(_) => {}
             }
+            if std::fs::metadata(&log).is_ok_and(|meta| meta.len() > limit) {
+                log_over = true;
+                // Again at each look until the run is no longer going.
+                let _ = inner
+                    .backend
+                    .stop_run(&target, inner.config.runs.stop_grace)
+                    .await;
+            }
             inner.clock.sleep(inner.config.runs.poll).await;
             if inner.jobs.released.load(Ordering::SeqCst) {
                 return;
             }
         };
+        // Nothing writes to the log any more. A run that ended by itself
+        // with a log over the limit keeps its end; its log is cut too.
+        cut_log(&log, limit);
         let cancelled = self
             .run(run.id)
             .await
@@ -789,13 +804,28 @@ impl<S: Store + 'static> Deployer<S> {
                 ..
             }
         );
-        let keep = succeeded && !cancelled && context.job.outputs.is_some();
+        let keep = succeeded && !cancelled && !log_over && context.job.outputs.is_some();
         let finished = inner.backend.finish_run(&target, keep).await;
         let (ending, output) = if cancelled {
             (
                 Ending {
                     exit_code: exit_code_of(&status),
                     ..Ending::failed(ErrorCode::RunCancelled, "the run was cancelled")
+                },
+                None,
+            )
+        } else if log_over {
+            (
+                Ending {
+                    exit_code: exit_code_of(&status),
+                    ..Ending::failed(
+                        ErrorCode::RunFailed,
+                        format!(
+                            "the run wrote more than {} to its log and was stopped; write less, \
+                             or write to a file in the data directory",
+                            openseat_types::units::ByteSize::from_bytes(limit)
+                        ),
+                    )
                 },
                 None,
             )
@@ -1305,6 +1335,25 @@ pub(crate) struct RenderOf<'a> {
     pub log: &'a DeployLog,
     /// Becomes true when the deployment is cancelled.
     pub cancel: &'a watch::Receiver<bool>,
+}
+
+/// Cuts a run's log at `limit` bytes and says so in a last line. Does
+/// nothing to a log within the limit. Called when the run has ended.
+fn cut_log(path: &std::path::Path, limit: u64) {
+    use std::io::Write;
+    let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path) else {
+        return;
+    };
+    if !file.metadata().is_ok_and(|meta| meta.len() > limit) {
+        return;
+    }
+    if file.set_len(limit).is_ok() && file.seek(SeekFrom::End(0)).is_ok() {
+        let _ = writeln!(
+            file,
+            "\n[openseat] the log ends here: the run wrote more than {} to it",
+            openseat_types::units::ByteSize::from_bytes(limit)
+        );
+    }
 }
 
 fn exit_code_of(status: &RunStatus) -> Option<i32> {
