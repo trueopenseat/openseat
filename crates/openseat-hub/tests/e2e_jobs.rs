@@ -885,7 +885,7 @@ fn a_token_with_only_the_run_scope_does_not_cancel_the_run_of_a_deployment() {
         Some(&token),
         None,
     );
-    assert!(matches!(own.status, 200 | 201 | 202), "{}", own.text());
+    assert_eq!(own.status, 202, "{}", own.text());
     let own = own.json();
     assert_eq!(own["trigger"], "api");
     let cancelled = hub.api(

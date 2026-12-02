@@ -391,7 +391,7 @@ mod tests {
         // Directories nobody can read, enter or write.
         std::fs::create_dir_all(top.join("closed/inner")).unwrap();
         for dir in ["closed/inner", "closed", "a/b", "a"] {
-            std::fs::set_permissions(top.join(dir), std::fs::Permissions::from_mode(0)).unwrap();
+            std::fs::set_permissions(top.join(dir), std::fs::Permissions::from_mode(0o000)).unwrap();
         }
         remove_tree(&top).unwrap();
         assert!(!top.exists());
