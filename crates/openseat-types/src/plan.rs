@@ -245,11 +245,14 @@ impl JobPlan {
         if self.run.command.is_empty() || self.run.command[0].is_empty() {
             return Err(bad("the run command is empty".to_owned()));
         }
+        // One name, not a path: the index is looked for in the directory
+        // that was asked for, as `index.html` is.
         if let Some(index) = self.outputs.as_ref().and_then(|o| o.index.as_ref())
-            && !is_plain_relative(index)
+            && (!is_plain_relative(index) || index.contains('/'))
         {
             return Err(bad(format!(
-                "the index `{}` is not a path inside the output without `..`",
+                "the index `{}` is not the name of a file; it names a file at the top of the \
+                 output, without `/`",
                 index.escape_default()
             )));
         }
@@ -787,6 +790,13 @@ mod tests {
             Box::new(|p| {
                 p.outputs = Some(OutputsPlan {
                     index: Some("a//b".into()),
+                })
+            }),
+            // A name, not a path: an index below the top is not served
+            // as one.
+            Box::new(|p| {
+                p.outputs = Some(OutputsPlan {
+                    index: Some("sub/report.html".into()),
                 })
             }),
             Box::new(|p| p.outputs = None),

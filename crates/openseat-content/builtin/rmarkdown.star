@@ -45,7 +45,7 @@ def plan(ctx):
             # then copied to the output: rendering straight into another
             # directory writes absolute paths into the page.
             command = ["{r}/Rscript", "--vanilla", "{env}/openseat/render-rmd.R",
-                       input, "{output}"],
+                       "./" + input, "{output}"],
             env = {"RSTUDIO_PANDOC": "{tool:pandoc}"},
             workdir = "copy",
         ),

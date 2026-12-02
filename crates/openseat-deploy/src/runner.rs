@@ -61,6 +61,9 @@ pub(crate) struct Jobs {
     /// Set when this process is to stop looking after runs.
     released: AtomicBool,
     pub index: OutputIndex,
+    /// Held from reading what a space serves to remembering it, so that
+    /// of two refreshes the one that read last also writes last.
+    pub(crate) refresh: tokio::sync::Mutex<()>,
 }
 
 impl Jobs {
@@ -75,6 +78,7 @@ impl Jobs {
             started: AtomicBool::new(false),
             released: AtomicBool::new(false),
             index: OutputIndex::default(),
+            refresh: tokio::sync::Mutex::new(()),
         }
     }
 }

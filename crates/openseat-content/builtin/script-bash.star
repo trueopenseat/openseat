@@ -23,5 +23,5 @@ def plan(ctx):
              "the bundle has no `%s`; set `[runtime] entrypoint` to the script to run" % entrypoint)
     return job_plan(
         environment = no_environment(),
-        run = run(command = ["/bin/bash", entrypoint]),
+        run = run(command = ["/bin/bash", "./" + entrypoint]),
     )

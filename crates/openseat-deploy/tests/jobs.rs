@@ -167,7 +167,7 @@ async fn a_script_is_deployed_without_a_run_and_runs_when_asked() {
     assert_eq!(specs.len(), 1);
     let spec = &specs[0];
     assert_eq!(spec.run_id, run.id);
-    assert_eq!(spec.command, ["/bin/bash", "main.sh"]);
+    assert_eq!(spec.command, ["/bin/bash", "./main.sh"]);
     assert_eq!(spec.env["HOME"], "/tmp/home");
     assert_eq!(spec.env["OPENSEAT_RUN"], run.id.to_string());
     assert_eq!(spec.env["OPENSEAT_SPACE"], "nightly");
@@ -584,7 +584,7 @@ async fn a_document_is_rendered_by_its_deployment_and_served_when_it_succeeds() 
         [
             "/opt/quarto/bin/quarto",
             "render",
-            "report.qmd",
+            "./report.qmd",
             "--output-dir",
             hub.layout.run_output(run.id).to_str().unwrap()
         ]

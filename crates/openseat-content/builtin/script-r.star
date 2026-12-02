@@ -27,5 +27,5 @@ def plan(ctx):
         environment = r_renv(lockfile = "renv.lock", r = ctx.settings["r"]),
         # --vanilla: the bundle's .Rprofile, .Renviron and .RData are not
         # read when R starts.
-        run = run(command = ["{r}/Rscript", "--vanilla", entrypoint]),
+        run = run(command = ["{r}/Rscript", "--vanilla", "./" + entrypoint]),
     )
