@@ -20,12 +20,14 @@ use openseat_store::model::{
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::deployments::{DeploymentState as ApiState, PhaseStatus};
+use openseat_types::api::runs::RunTrigger;
 use openseat_types::api::{ErrorBody, LogStream, Phase};
 use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::id::OutputId;
 use openseat_types::id::{
     BundleId, DeploymentId, EnvironmentId, SpaceId, SpaceName, UserId, VersionId,
 };
-use openseat_types::plan::{PLAN_VERSION, Plan};
+use openseat_types::plan::{PLAN_VERSION, VersionPlan};
 use openseat_types::project::{self, ProjectFile, Visibility};
 use openseat_types::settings::EffectiveSettings;
 use serde_json::json;
@@ -111,18 +113,33 @@ struct Run {
 
 struct Planned {
     project: ProjectFile,
-    plan: Plan,
+    plan: VersionPlan,
     settings: EffectiveSettings,
 }
 
+/// The environment of the new version. A job may have none.
 struct Restored {
-    environment_id: EnvironmentId,
-    spec: EnvironmentSpec,
+    environment_id: Option<EnvironmentId>,
+    spec: Option<EnvironmentSpec>,
+}
+
+impl Restored {
+    fn interpreter_version(&self) -> Option<String> {
+        self.spec.as_ref().map(|s| s.interpreter.version.clone())
+    }
+
+    fn interpreter_path(&self) -> Option<String> {
+        self.spec
+            .as_ref()
+            .map(|s| s.interpreter.path.to_string_lossy().into_owned())
+    }
 }
 
 struct Started {
     version_id: VersionId,
     number: i64,
+    /// What the run of a document's deployment published.
+    output: Option<OutputId>,
 }
 
 impl<S: Store + 'static> Deployer<S> {
@@ -166,7 +183,10 @@ impl<S: Store + 'static> Deployer<S> {
                 revision: 1,
                 name: name.clone(),
                 content_type: content_type.to_owned(),
-                kind: SpaceKind::Service,
+                kind: match self.inner.registry.get(content_type) {
+                    Some(info) if info.kind == "job" => SpaceKind::Job,
+                    _ => SpaceKind::Service,
+                },
                 title: title.clone(),
                 owner_id: owner,
                 // Private unless the creator says otherwise.
@@ -187,6 +207,9 @@ impl<S: Store + 'static> Deployer<S> {
                     );
                     // The row as stored, with the revision the store gave.
                     let stored = store.space(space.id).await?.unwrap_or(space);
+                    // A job-kind space serves its output, of which it has
+                    // none yet; the proxy must know it is not a service.
+                    self.refresh_output(stored.id).await?;
                     return Ok((stored, true));
                 }
                 // Someone else took the name just now: look again.
@@ -259,6 +282,7 @@ impl<S: Store + 'static> Deployer<S> {
                 version_id: None,
                 finished_at: None,
                 node_id: inner.config.node_id.clone(),
+                run_id: None,
             };
             match inner.store.lock_space(&row).await {
                 Ok(()) => break inner.store.deployment(row.id).await?.unwrap_or(row),
@@ -656,16 +680,21 @@ impl<S: Store + 'static> Deployer<S> {
         log.hub(&format!("content type {} {definition}", space.content_type));
         // A setting of the project file that breaks a rule is a fault of
         // the project file.
-        let settings =
-            effective_settings(&project.settings(), &plan, &inner.config).map_err(|mut e| {
-                if e.code == ErrorCode::SettingsInvalid {
-                    e = Error::new(
-                        ErrorCode::PlanInvalidProjectFile,
-                        format!("{}: {}", project::FILE_NAME, e.message),
-                    );
-                }
-                e
-            })?;
+        let decided = match &plan {
+            VersionPlan::Service(plan) => {
+                effective_settings(&project.settings(), plan, &inner.config)
+            }
+            VersionPlan::Job(job) => self.resolve_job(&project.settings(), &job.defaults),
+        };
+        let settings = decided.map_err(|mut e| {
+            if e.code == ErrorCode::SettingsInvalid {
+                e = Error::new(
+                    ErrorCode::PlanInvalidProjectFile,
+                    format!("{}: {}", project::FILE_NAME, e.message),
+                );
+            }
+            e
+        })?;
         if let Some(asked) = project.access.visibility {
             let first = space.active_version_id.is_none();
             if !first && asked != space.visibility {
@@ -717,8 +746,14 @@ impl<S: Store + 'static> Deployer<S> {
         log: &DeployLog,
     ) -> Result<Restored> {
         let inner = &self.inner;
+        let Some(env_plan) = planned.plan.environment().cloned() else {
+            log.hub("this content needs no environment; nothing is restored");
+            return Ok(Restored {
+                environment_id: None,
+                spec: None,
+            });
+        };
         let environments = inner.environments.clone();
-        let env_plan = planned.plan.environment.clone();
         let dir = bundle_dir.to_path_buf();
         let space_id = space.id;
         // Reading the lockfile and asking the tool for its version block.
@@ -828,8 +863,8 @@ impl<S: Store + 'static> Deployer<S> {
         )
         .await?;
         Ok(Restored {
-            environment_id: row.id,
-            spec,
+            environment_id: Some(row.id),
+            spec: Some(spec),
         })
     }
 
@@ -865,18 +900,56 @@ impl<S: Store + 'static> Deployer<S> {
             plan: planned.plan.clone(),
             plan_version: PLAN_VERSION,
             definition_version: String::new(),
-            environment_id: Some(restored.environment_id),
-            interpreter_version: Some(restored.spec.interpreter.version.clone()),
-            interpreter_path: Some(
-                restored
-                    .spec
-                    .interpreter
-                    .path
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
+            environment_id: restored.environment_id,
+            interpreter_version: restored.interpreter_version(),
+            interpreter_path: restored.interpreter_path(),
             settings: planned.project.settings(),
         };
+        if let VersionPlan::Job(job) = &planned.plan {
+            // A job starts no instance. A document is rendered now, so
+            // that a version whose render fails never becomes active; a
+            // script runs only when a run is asked for.
+            if !job.run_on_deploy {
+                run.log
+                    .hub("nothing to start: a script runs when a run is asked for");
+                return Ok(Started {
+                    version_id: version.id,
+                    number,
+                    output: None,
+                });
+            }
+            let cancel = run.cancel.clone();
+            let log = run.log.clone();
+            let (rendered, output) = self
+                .run_for(
+                    &space,
+                    &version,
+                    RunTrigger::Deploy,
+                    run.row.user_id,
+                    Some(&log),
+                    Some(&cancel),
+                )
+                .await?;
+            let _ = inner
+                .store
+                .set_deployment_run(run.row.id, rendered.id, self.now())
+                .await;
+            // The row changed under this task: read it again.
+            if let Ok(Some(row)) = inner.store.deployment(run.row.id).await {
+                run.row = row;
+            }
+            let Some(output) = output else {
+                return Err(internal(
+                    "the run succeeded and its output is not stored; deploy again",
+                ));
+            };
+            run.log.hub("the render succeeded");
+            return Ok(Started {
+                version_id: version.id,
+                number,
+                output: Some(output.id),
+            });
+        }
         let secrets = self.open_secrets(space.id).await?;
         let spec = self
             .spec_for(
@@ -939,6 +1012,7 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(Started {
             version_id: version.id,
             number,
+            output: None,
         })
     }
 
@@ -970,16 +1044,9 @@ impl<S: Store + 'static> Deployer<S> {
                 plan: planned.plan.clone(),
                 plan_version: PLAN_VERSION,
                 definition_version: definition,
-                environment_id: Some(restored.environment_id),
-                interpreter_version: Some(restored.spec.interpreter.version.clone()),
-                interpreter_path: Some(
-                    restored
-                        .spec
-                        .interpreter
-                        .path
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
+                environment_id: restored.environment_id,
+                interpreter_version: restored.interpreter_version(),
+                interpreter_path: restored.interpreter_path(),
                 settings: planned.project.settings(),
             })
             .await?;
@@ -1005,7 +1072,17 @@ impl<S: Store + 'static> Deployer<S> {
                 space.visibility = visibility;
             }
             space.updated_at = self.now();
-            match inner.store.update_space(&space).await {
+            // For a job the version becomes active and its output current
+            // in one update.
+            let stored = if planned.plan.is_job() {
+                inner
+                    .store
+                    .activate_job_version(&space, started.output)
+                    .await
+            } else {
+                inner.store.update_space(&space).await
+            };
+            match stored {
                 Ok(_) => {
                     switched = true;
                     break;
@@ -1017,10 +1094,24 @@ impl<S: Store + 'static> Deployer<S> {
         if !switched {
             return Err(StoreError::Conflict.into());
         }
-        inner
-            .store
-            .touch_environment(restored.environment_id, self.now())
-            .await?;
+        if let Some(environment) = restored.environment_id {
+            inner
+                .store
+                .touch_environment(environment, self.now())
+                .await?;
+        }
+        if planned.plan.is_job() {
+            self.refresh_output(space_id).await?;
+            if let Some(output) = started.output {
+                self.event(
+                    "output.published",
+                    space_id,
+                    Some(run.row.user_id),
+                    None,
+                    json!({ "output": output.to_string(), "version": version.number }),
+                );
+            }
+        }
         self.event(
             "version.activated",
             space_id,

@@ -7,6 +7,7 @@ use openseat_types::api::meta::ContentMode;
 use openseat_types::config::HubConfig;
 use openseat_types::settings::{OperatorLimits, ServerDefaults};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// How a space's primary address is made from its name.
@@ -106,6 +107,44 @@ pub struct DeployConfig {
     pub required_protections: Vec<Protection>,
     pub timeouts: StepTimeouts,
     pub retention: RetentionPeriods,
+    /// The tools the operator lists (`[[tools.installed]]`): name to the
+    /// directory that holds the program.
+    pub tools: BTreeMap<String, PathBuf>,
+    pub runs: RunLimits,
+}
+
+/// The server's limits on runs of jobs, and the times the runner keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunLimits {
+    /// `limits.concurrent_runs`: runs across the server at once.
+    pub concurrent: u32,
+    /// `limits.runs_per_space`: runs of one space at once.
+    pub per_space: u32,
+    /// `limits.run_queue`: runs of one space that may wait.
+    pub queue: u32,
+    /// How long the first retry waits; each later one waits twice as long.
+    pub retry_backoff: Duration,
+    /// How often a run that is going is looked at.
+    pub poll: Duration,
+    /// How long a run that is stopped has to end by itself.
+    pub stop_grace: Duration,
+    /// An output is deleted no sooner than this after it stopped being
+    /// current, so that a page being loaded finds its files.
+    pub output_grace: Duration,
+}
+
+impl Default for RunLimits {
+    fn default() -> Self {
+        Self {
+            concurrent: 4,
+            per_space: 2,
+            queue: 10,
+            retry_backoff: Duration::from_secs(30),
+            poll: Duration::from_millis(500),
+            stop_grace: Duration::from_secs(10),
+            output_grace: Duration::from_secs(10 * 60),
+        }
+    }
 }
 
 impl DeployConfig {
@@ -164,6 +203,12 @@ impl DeployConfig {
                     .iter()
                     .map(|i| i.version.clone())
                     .collect(),
+                tools: config
+                    .tools
+                    .installed
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .collect(),
             },
             required_protections: Protection::ALL
                 .into_iter()
@@ -175,6 +220,18 @@ impl DeployConfig {
                 logs: config.retention.logs.as_std(),
                 events: config.retention.events.as_std(),
                 unused_bundle: Duration::from_secs(24 * 60 * 60),
+            },
+            tools: config
+                .tools
+                .installed
+                .iter()
+                .map(|t| (t.name.clone(), t.path.clone()))
+                .collect(),
+            runs: RunLimits {
+                concurrent: config.limits.concurrent_runs,
+                per_space: config.limits.runs_per_space,
+                queue: config.limits.run_queue,
+                ..RunLimits::default()
             },
         }
     }

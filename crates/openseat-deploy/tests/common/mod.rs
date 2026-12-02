@@ -8,7 +8,8 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use openseat_content::Registry;
 use openseat_deploy::{
-    AddressRule, BundleLimits, DeployConfig, Deployer, Parts, RetentionPeriods, StepTimeouts,
+    AddressRule, BundleLimits, DeployConfig, Deployer, Parts, RetentionPeriods, RunLimits,
+    StepTimeouts,
 };
 use openseat_dispatch::{
     Acquired, Clock, DispatchOptions, Dispatcher, FakeClock, InstanceState, Request,
@@ -17,7 +18,7 @@ use openseat_exec::env::{BuildSettings, EnvBuilder, Platform};
 use openseat_exec::fake::{Call, FakeBackend};
 use openseat_exec::{
     Backend, Capabilities, Check, EnvironmentRef, EnvironmentSpec, InstanceRef, Interpreter,
-    ListedInstance, LogSink, LogStream, ProbeResult, Status,
+    ListedInstance, LogSink, LogStream, ProbeResult, RunRef, Status,
 };
 use openseat_secrets::Keys;
 use openseat_store::model::{
@@ -31,7 +32,7 @@ use openseat_types::event::{Event, EventSink};
 use openseat_types::id::{BundleId, DeploymentId, InstanceId, SpaceId, UserId, VersionId};
 use openseat_types::paths::Layout;
 use openseat_types::settings::{OperatorLimits, ServerDefaults};
-use openseat_types::spec::InstanceSpec;
+use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -194,6 +195,21 @@ impl Backend for Scripted {
     async fn remove_space(&self, space: SpaceId) -> Result<()> {
         Backend::remove_space(&self.fake, space).await
     }
+    async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
+        Backend::start_run(&self.fake, spec).await
+    }
+    async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
+        Backend::run_status(&self.fake, run).await
+    }
+    async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
+        Backend::stop_run(&self.fake, run, grace).await
+    }
+    async fn finish_run(&self, run: &RunRef, keep_output: bool) -> Result<RunFinished> {
+        Backend::finish_run(&self.fake, run, keep_output).await
+    }
+    async fn remove_run(&self, run: &RunRef) -> Result<()> {
+        Backend::remove_run(&self.fake, run).await
+    }
 }
 
 /// Keeps every event.
@@ -241,7 +257,10 @@ pub fn config() -> DeployConfig {
             scheme: "https".into(),
             domain: "apps.example.com".into(),
         },
-        platform: openseat_content::Platform::default(),
+        platform: openseat_content::Platform {
+            tools: vec!["quarto".into(), "pandoc".into()],
+            ..openseat_content::Platform::default()
+        },
         required_protections: Vec::new(),
         // Long enough that only a test that moves the clock on purpose
         // reaches one.
@@ -259,6 +278,11 @@ pub fn config() -> DeployConfig {
             events: Duration::from_secs(90 * 86_400),
             unused_bundle: Duration::from_secs(86_400),
         },
+        tools: [("quarto", "/opt/quarto/bin"), ("pandoc", "/opt/pandoc/bin")]
+            .into_iter()
+            .map(|(name, path)| (name.to_owned(), PathBuf::from(path)))
+            .collect(),
+        runs: RunLimits::default(),
     }
 }
 

@@ -1,0 +1,1312 @@
+//! Runs of job-kind spaces: requesting, waiting in turn, starting,
+//! watching, ending, publishing and retrying.
+//!
+//! A run is a row in the database from the moment it is asked for. One
+//! task of this process, the scheduler, starts waiting runs as the limits
+//! allow; one task per run that is going watches it until it has ended and
+//! records how. Nothing about a run is kept in memory alone: a Hub that
+//! starts finds the rows, and the units, of the Hub before it
+//! ([`Deployer::resume_runs`]).
+//!
+//! The time limit of a run belongs to its unit, not to this code, so it
+//! holds while no Hub is running.
+
+use crate::deploy_log::DeployLog;
+use crate::output::{NotPublishable, OutputIndex, REFUSED};
+use crate::spec_builder::run_spec;
+use crate::util::internal;
+use crate::{Deployer, locked};
+use openseat_dispatch::RunReservation;
+use openseat_exec::RunRef;
+use openseat_store::model::{Millis, Output, Run, Space, SpaceKind, Version};
+use openseat_store::repo::{Store, StoreError};
+use openseat_types::api::LogStream;
+use openseat_types::api::runs::{RunState, RunTrigger};
+use openseat_types::api::spaces::SpaceState;
+use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::id::{InstanceId, OutputId, RunId, SpaceId, UserId};
+use openseat_types::plan::JobPlan;
+use openseat_types::settings::{
+    Concurrency, EffectiveSettings, SettingsFor, SpaceSettings, resolve_for,
+};
+use openseat_types::spec::{OutputTree, RunEnd, RunStatus};
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::sync::{Notify, watch};
+
+/// How often a write that lost a race for a row is tried again.
+const CAS_ATTEMPTS: usize = 8;
+
+/// What this process keeps about runs. All of it can be made again from
+/// the database.
+pub(crate) struct Jobs {
+    /// Held while a request is admitted and while waiting runs are
+    /// started, so that two requests cannot both find room for one.
+    admit: tokio::sync::Mutex<()>,
+    wake: Notify,
+    /// One per run that is not over and that this process knows.
+    done: Mutex<HashMap<RunId, watch::Sender<bool>>>,
+    /// The version of a run that belongs to a deployment. It is stored
+    /// only when the deployment activates it.
+    versions: Mutex<HashMap<RunId, Version>>,
+    /// Runs a task of this process is watching.
+    watched: Mutex<HashSet<RunId>>,
+    /// The space whose run was started last, for taking turns.
+    turn: Mutex<Option<SpaceId>>,
+    started: AtomicBool,
+    pub index: OutputIndex,
+}
+
+impl Jobs {
+    pub fn new() -> Self {
+        Self {
+            admit: tokio::sync::Mutex::new(()),
+            wake: Notify::new(),
+            done: Mutex::new(HashMap::new()),
+            versions: Mutex::new(HashMap::new()),
+            watched: Mutex::new(HashSet::new()),
+            turn: Mutex::new(None),
+            started: AtomicBool::new(false),
+            index: OutputIndex::default(),
+        }
+    }
+}
+
+/// What a job-kind space is doing, for `openseat status`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobStatus {
+    pub state: SpaceState,
+    pub current_output: Option<Output>,
+    /// The most recent run, whatever its state.
+    pub last_run: Option<Run>,
+}
+
+/// What became of the runs a Hub found at start.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResumeReport {
+    /// Runs that were going and are watched again.
+    pub watched: Vec<RunId>,
+    /// Runs of a deployment or rollback that the stopped Hub was carrying
+    /// out. They are ended: nothing would activate their version.
+    pub abandoned: Vec<RunId>,
+    /// Runs that wait, as before.
+    pub waiting: usize,
+}
+
+/// Everything a run is made from.
+#[derive(Clone)]
+struct Context {
+    space: Space,
+    version: Version,
+    job: JobPlan,
+    settings: EffectiveSettings,
+}
+
+/// How a run ended, before it is stored.
+struct Ending {
+    state: RunState,
+    reason: Option<ErrorCode>,
+    message: Option<String>,
+    exit_code: Option<i32>,
+}
+
+impl Ending {
+    fn failed(reason: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            state: match reason {
+                ErrorCode::RunTimedOut => RunState::TimedOut,
+                ErrorCode::RunCancelled => RunState::Cancelled,
+                ErrorCode::RunLost => RunState::Lost,
+                _ => RunState::Failed,
+            },
+            reason: Some(reason),
+            message: Some(message.into()),
+            exit_code: None,
+        }
+    }
+}
+
+fn not_a_job(space: &Space) -> Error {
+    Error::new(
+        ErrorCode::RequestInvalid,
+        format!(
+            "space `{}` is a service of type `{}`; only scripts and documents have runs",
+            space.name, space.content_type
+        ),
+    )
+}
+
+fn no_run(id: RunId) -> Error {
+    Error::new(
+        ErrorCode::RequestNotFound,
+        format!("there is no run `{id}`; its record may be past `runs_kept`"),
+    )
+}
+
+impl<S: Store + 'static> Deployer<S> {
+    /// The settings a run of this version uses: the space's own while the
+    /// version is the active one, otherwise those the version came with.
+    fn job_settings(
+        &self,
+        space: &Space,
+        version: &Version,
+        job: &JobPlan,
+    ) -> Result<EffectiveSettings> {
+        let own: &SpaceSettings = if space.active_version_id == Some(version.id) {
+            &space.settings
+        } else {
+            &version.settings
+        };
+        self.resolve_job(own, &job.defaults)
+    }
+
+    /// Decides the settings of a job and checks them.
+    pub(crate) fn resolve_job(
+        &self,
+        settings: &SpaceSettings,
+        defaults: &SpaceSettings,
+    ) -> Result<EffectiveSettings> {
+        let config = &self.inner.config;
+        let effective = resolve_for(
+            SettingsFor::Job,
+            settings,
+            defaults,
+            &config.server_defaults,
+            &config.operator_limits,
+        )?;
+        if effective.command.is_some() {
+            return Err(Error::new(
+                ErrorCode::SettingsInvalid,
+                "`[launch] command` does not apply to a script or a document: what a run \
+                 starts is decided by the content type",
+            ));
+        }
+        Ok(effective)
+    }
+
+    async fn context(&self, run: &Run) -> Result<Context> {
+        let space = self.space(run.space_id).await?;
+        let pending = locked(&self.inner.jobs.versions).get(&run.id).cloned();
+        let version = match pending {
+            Some(version) => version,
+            None => self
+                .inner
+                .store
+                .version(run.version_id)
+                .await?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::RunLost,
+                        format!(
+                            "version {} is no longer kept, so the run cannot start",
+                            run.version_number
+                        ),
+                    )
+                })?,
+        };
+        let job = version
+            .plan
+            .job()
+            .cloned()
+            .ok_or_else(|| not_a_job(&space))?;
+        let settings = self.job_settings(&space, &version, &job)?;
+        Ok(Context {
+            space,
+            version,
+            job,
+            settings,
+        })
+    }
+
+    fn run_done(&self, id: RunId) {
+        if let Some(done) = locked(&self.inner.jobs.done).remove(&id) {
+            let _ = done.send(true);
+        }
+        locked(&self.inner.jobs.versions).remove(&id);
+        self.inner.jobs.wake.notify_one();
+    }
+
+    /// Makes the run known to this process and returns what becomes
+    /// true when it is over.
+    fn track(&self, id: RunId) -> watch::Receiver<bool> {
+        locked(&self.inner.jobs.done)
+            .entry(id)
+            .or_insert_with(|| watch::channel(false).0)
+            .subscribe()
+    }
+
+    fn new_run(
+        &self,
+        space: &Space,
+        version: &Version,
+        trigger: RunTrigger,
+        user: Option<UserId>,
+    ) -> Run {
+        let now = self.now();
+        Run {
+            id: RunId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            space_id: space.id,
+            version_id: version.id,
+            version_number: version.number,
+            trigger,
+            retry_of: None,
+            attempt: 1,
+            requested_by: user,
+            state: RunState::Queued,
+            not_before: None,
+            exit_code: None,
+            reason: None,
+            message: None,
+            started_at: None,
+            finished_at: None,
+            instance_id: None,
+            node_id: self.inner.config.node_id.clone(),
+        }
+    }
+
+    /// Asks for a run of the space's active version. The run is stored in
+    /// the state `queued` and started as soon as the limits allow.
+    ///
+    /// Errors: `request.invalid` for a space that is a service;
+    /// `space.not_deployed`; `run.already_active` when the space's
+    /// `concurrency` is `skip` and a run of it is queued or running;
+    /// `run.queue_full` when `limits.run_queue` runs of it wait already.
+    ///
+    /// The caller's right to start a run is checked by the API.
+    pub async fn request_run(&self, space_id: SpaceId, user: Option<UserId>) -> Result<Run> {
+        let inner = &self.inner;
+        let space = self.space(space_id).await?;
+        if space.kind != SpaceKind::Job {
+            return Err(not_a_job(&space));
+        }
+        let version = match space.active_version_id {
+            Some(id) => inner.store.version(id).await?,
+            None => None,
+        };
+        let Some(version) = version else {
+            return Err(Error::new(
+                ErrorCode::SpaceNotDeployed,
+                format!(
+                    "space `{}` has no active version; deploy it first",
+                    space.name
+                ),
+            ));
+        };
+        let job = version
+            .plan
+            .job()
+            .cloned()
+            .ok_or_else(|| not_a_job(&space))?;
+        let settings = self.job_settings(&space, &version, &job)?;
+
+        let admitted = inner.jobs.admit.lock().await;
+        let unfinished: Vec<Run> = inner
+            .store
+            .list_unfinished_runs()
+            .await?
+            .into_iter()
+            .filter(|run| run.space_id == space_id)
+            .collect();
+        if settings.concurrency == Concurrency::Skip
+            && let Some(active) = unfinished.first()
+        {
+            return Err(Error::new(
+                ErrorCode::RunAlreadyActive,
+                format!(
+                    "run `{}` of space `{}` is {}; wait for it, cancel it, or set \
+                     `[job] concurrency` to `queue` or `allow`",
+                    active.id,
+                    space.name,
+                    active.state.as_str()
+                ),
+            )
+            .with_detail(json!({ "run": active.id.to_string() })));
+        }
+        let waiting = unfinished
+            .iter()
+            .filter(|run| run.state == RunState::Queued)
+            .count();
+        if waiting >= usize::try_from(inner.config.runs.queue).unwrap_or(usize::MAX) {
+            return Err(Error::new(
+                ErrorCode::RunQueueFull,
+                format!(
+                    "{waiting} runs of space `{}` wait already, which is the server's limit \
+                     (`limits.run_queue`); try again when one has ended",
+                    space.name
+                ),
+            ));
+        }
+        let run = self.new_run(&space, &version, RunTrigger::Api, user);
+        inner.store.insert_run(&run).await?;
+        let _ = self.track(run.id);
+        drop(admitted);
+        self.event(
+            "run.queued",
+            space_id,
+            user,
+            None,
+            json!({ "run": run.id.to_string(), "version": run.version_number, "trigger": "api" }),
+        );
+        inner.jobs.wake.notify_one();
+        Ok(inner.store.run(run.id).await?.unwrap_or(run))
+    }
+
+    pub async fn run(&self, id: RunId) -> Result<Run> {
+        self.inner.store.run(id).await?.ok_or_else(|| no_run(id))
+    }
+
+    /// Waits until the run is over and returns it.
+    pub async fn wait_run(&self, id: RunId) -> Result<Run> {
+        loop {
+            // Subscribed before the row is read, so that an end between
+            // the two is not missed.
+            let done = locked(&self.inner.jobs.done)
+                .get(&id)
+                .map(|done| done.subscribe());
+            let run = self.run(id).await?;
+            if run.state.is_terminal() {
+                return Ok(run);
+            }
+            match done {
+                Some(mut done) => {
+                    let _ = done.wait_for(|done| *done).await;
+                }
+                // Not known here: another moment, another look.
+                None => self.inner.clock.sleep(self.inner.config.runs.poll).await,
+            }
+        }
+    }
+
+    /// Cancels a run. One that waits is cancelled at once. One that is
+    /// going is recorded as cancelled first and stopped then; it becomes
+    /// `cancelled` when its processes are gone. A run that is over is
+    /// returned as it is.
+    pub async fn cancel_run(&self, id: RunId, actor: Option<UserId>) -> Result<Run> {
+        let inner = &self.inner;
+        for _ in 0..CAS_ATTEMPTS {
+            let run = self.run(id).await?;
+            match run.state {
+                RunState::Queued => {
+                    let mut last = run.clone();
+                    last.state = RunState::Cancelled;
+                    last.reason = Some(ErrorCode::RunCancelled);
+                    last.message = Some("the run was cancelled before it started".to_owned());
+                    last.updated_at = self.now();
+                    last.finished_at = Some(last.updated_at);
+                    match inner.store.update_run(&last, RunState::Queued).await {
+                        Ok(stored) => {
+                            self.event(
+                                "run.cancelled",
+                                run.space_id,
+                                actor,
+                                Some(ErrorCode::RunCancelled),
+                                json!({ "run": id.to_string() }),
+                            );
+                            self.run_done(id);
+                            return Ok(stored);
+                        }
+                        // It was started, or ended, just now.
+                        Err(StoreError::Conflict) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                RunState::Running => {
+                    let mut marked = run.clone();
+                    marked.reason = Some(ErrorCode::RunCancelled);
+                    marked.updated_at = self.now();
+                    match inner.store.update_run(&marked, RunState::Running).await {
+                        Ok(stored) => {
+                            if let Some(instance_id) = stored.instance_id.clone() {
+                                let backend = inner.backend.clone();
+                                let grace = inner.config.runs.stop_grace;
+                                let target = RunRef {
+                                    run_id: id,
+                                    instance_id,
+                                };
+                                // The caller is not kept waiting for the
+                                // processes to end.
+                                tokio::spawn(async move {
+                                    let _ = backend.stop_run(&target, grace).await;
+                                });
+                            }
+                            return Ok(stored);
+                        }
+                        Err(StoreError::Conflict) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                _ => return Ok(run),
+            }
+        }
+        Err(StoreError::Conflict.into())
+    }
+
+    /// What a job-kind space is doing. `None` for a service.
+    pub async fn job_status(&self, space: &Space) -> Result<Option<JobStatus>> {
+        if space.kind != SpaceKind::Job {
+            return Ok(None);
+        }
+        let store = &self.inner.store;
+        let current_output = store.current_output(space.id).await?;
+        let last_run = store.list_runs(space.id, None, 1).await?.into_iter().next();
+        let going = store
+            .list_unfinished_runs()
+            .await?
+            .iter()
+            .any(|run| run.space_id == space.id && run.state == RunState::Running);
+        let state = if going {
+            SpaceState::Running
+        } else if space.active_version_id.is_none() {
+            SpaceState::NotDeployed
+        } else if current_output.is_some() {
+            SpaceState::Ready
+        } else {
+            SpaceState::NoOutput
+        };
+        Ok(Some(JobStatus {
+            state,
+            current_output,
+            last_run,
+        }))
+    }
+
+    /// Starts the task that starts waiting runs. Call it once, after
+    /// [`Deployer::resume_runs`]. Later calls do nothing.
+    pub fn start_runner(&self) {
+        if self.inner.jobs.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let deployer = self.clone();
+        tokio::spawn(async move {
+            loop {
+                deployer.schedule().await;
+                tokio::select! {
+                    () = deployer.inner.jobs.wake.notified() => {}
+                    // A retry's time may have come.
+                    () = deployer.inner.clock.sleep(Duration::from_secs(1)) => {}
+                }
+            }
+        });
+    }
+
+    /// Takes up the runs a Hub before this one left: those that were
+    /// going are watched again, wherever they have got to, and those that
+    /// wait keep waiting. A run that belonged to a deployment or rollback
+    /// is ended, because the deployment was interrupted with its Hub and
+    /// nothing would make its version active.
+    ///
+    /// Call it once at start, after [`Deployer::recover`].
+    pub async fn resume_runs(&self) -> Result<ResumeReport> {
+        let inner = &self.inner;
+        let mut report = ResumeReport::default();
+        for run in inner.store.list_unfinished_runs().await? {
+            if locked(&inner.jobs.watched).contains(&run.id) {
+                continue;
+            }
+            let _ = self.track(run.id);
+            let of_deployment = matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
+                && !locked(&inner.jobs.versions).contains_key(&run.id);
+            if of_deployment {
+                if let Some(instance_id) = run.instance_id.clone() {
+                    let target = RunRef {
+                        run_id: run.id,
+                        instance_id,
+                    };
+                    let _ = inner.backend.stop_run(&target, Duration::ZERO).await;
+                    let _ = inner.backend.finish_run(&target, false).await;
+                    let _ = inner.backend.remove_run(&target).await;
+                }
+                self.record_end(
+                    run.id,
+                    Ending::failed(
+                        ErrorCode::RunCancelled,
+                        "the Hub stopped while the deployment this run belonged to was in \
+                         progress; deploy again",
+                    ),
+                )
+                .await?;
+                report.abandoned.push(run.id);
+                continue;
+            }
+            match run.state {
+                RunState::Running => {
+                    let memory = match self.context(&run).await {
+                        Ok(context) => context.settings.memory.as_bytes(),
+                        Err(_) => 0,
+                    };
+                    let reservation = inner.dispatcher.count_run(memory);
+                    self.watch(run.clone(), reservation, false);
+                    report.watched.push(run.id);
+                }
+                _ => report.waiting += 1,
+            }
+        }
+        inner.jobs.wake.notify_one();
+        Ok(report)
+    }
+
+    /// One pass of the scheduler: starts waiting runs while the limits
+    /// allow, one space after the other.
+    pub(crate) async fn schedule(&self) {
+        let inner = &self.inner;
+        let _admitted = inner.jobs.admit.lock().await;
+        let Ok(unfinished) = inner.store.list_unfinished_runs().await else {
+            return;
+        };
+        let limits = inner.config.runs;
+        let now = self.now();
+        let mut total = unfinished
+            .iter()
+            .filter(|run| run.state == RunState::Running)
+            .count();
+        let mut going: HashMap<SpaceId, usize> = HashMap::new();
+        for run in unfinished.iter().filter(|r| r.state == RunState::Running) {
+            *going.entry(run.space_id).or_default() += 1;
+        }
+        // Oldest first within a space; the list is in the order of ids.
+        let mut waiting: Vec<Run> = unfinished
+            .into_iter()
+            .filter(|run| run.state == RunState::Queued)
+            .filter(|run| run.not_before.is_none_or(|at| at <= now))
+            .collect();
+        let mut contexts: HashMap<RunId, Option<Context>> = HashMap::new();
+        loop {
+            if total >= usize::try_from(limits.concurrent).unwrap_or(usize::MAX) {
+                return;
+            }
+            // The spaces that wait, starting after the one served last.
+            let mut spaces: Vec<SpaceId> = waiting.iter().map(|run| run.space_id).collect();
+            spaces.sort();
+            spaces.dedup();
+            if let Some(last) = *locked(&inner.jobs.turn) {
+                let at = spaces.partition_point(|space| *space <= last);
+                spaces.rotate_left(at);
+            }
+            let mut started = false;
+            for space in spaces {
+                if total >= usize::try_from(limits.concurrent).unwrap_or(usize::MAX) {
+                    return;
+                }
+                let Some(at) = waiting.iter().position(|run| run.space_id == space) else {
+                    continue;
+                };
+                let run = waiting[at].clone();
+                if !contexts.contains_key(&run.id) {
+                    let context = match self.context(&run).await {
+                        Ok(context) => Some(context),
+                        Err(error) => {
+                            // It can never start: say why and move on.
+                            let reason = if error.code == ErrorCode::RunLost {
+                                ErrorCode::RunLost
+                            } else {
+                                ErrorCode::RunFailed
+                            };
+                            let _ = self
+                                .record_end(run.id, Ending::failed(reason, error.message))
+                                .await;
+                            None
+                        }
+                    };
+                    contexts.insert(run.id, context);
+                }
+                let Some(Some(context)) = contexts.get(&run.id) else {
+                    waiting.remove(at);
+                    started = true;
+                    continue;
+                };
+                let here = going.get(&space).copied().unwrap_or(0);
+                let room = match run.trigger {
+                    // It belongs to its deployment, not to `concurrency`.
+                    RunTrigger::Deploy | RunTrigger::Rollback => true,
+                    _ if context.settings.concurrency == Concurrency::Allow => {
+                        here < usize::try_from(limits.per_space).unwrap_or(usize::MAX)
+                    }
+                    _ => here == 0,
+                };
+                if !room {
+                    continue;
+                }
+                // A run counts as one instance against the host budget.
+                let Some(reservation) = inner
+                    .dispatcher
+                    .reserve_run(context.settings.memory.as_bytes())
+                else {
+                    return;
+                };
+                waiting.remove(at);
+                let mut next = run.clone();
+                next.state = RunState::Running;
+                next.updated_at = self.now();
+                next.started_at = Some(next.updated_at);
+                next.instance_id = Some(InstanceId::new());
+                match inner.store.update_run(&next, RunState::Queued).await {
+                    Ok(stored) => {
+                        total += 1;
+                        *going.entry(space).or_default() += 1;
+                        *locked(&inner.jobs.turn) = Some(space);
+                        started = true;
+                        self.event(
+                            "run.started",
+                            space,
+                            None,
+                            None,
+                            json!({ "run": stored.id.to_string(), "attempt": stored.attempt }),
+                        );
+                        self.watch(stored, reservation, true);
+                    }
+                    // Cancelled just now.
+                    Err(_) => started = true,
+                }
+            }
+            if !started {
+                return;
+            }
+        }
+    }
+
+    /// Starts the task that carries one run to its end.
+    fn watch(&self, run: Run, reservation: RunReservation, fresh: bool) {
+        locked(&self.inner.jobs.watched).insert(run.id);
+        let _ = self.track(run.id);
+        let deployer = self.clone();
+        tokio::spawn(async move {
+            let id = run.id;
+            let worker = {
+                let deployer = deployer.clone();
+                tokio::spawn(async move { deployer.carry(run, fresh).await })
+            };
+            if worker.await.is_err() {
+                // The task broke off. The run must still end, or its
+                // space could wait for it for ever.
+                let _ = deployer
+                    .record_end(
+                        id,
+                        Ending::failed(
+                            ErrorCode::RunLost,
+                            "the Hub failed while it looked after the run",
+                        ),
+                    )
+                    .await;
+            }
+            drop(reservation);
+            locked(&deployer.inner.jobs.watched).remove(&id);
+            deployer.run_done(id);
+        });
+    }
+
+    /// Starts a run, if it is fresh, waits for it to end and records how.
+    async fn carry(&self, run: Run, fresh: bool) {
+        let inner = &self.inner;
+        let Some(instance_id) = run.instance_id.clone() else {
+            let _ = self
+                .record_end(
+                    run.id,
+                    Ending::failed(ErrorCode::RunLost, "the run has no unit to look for"),
+                )
+                .await;
+            return;
+        };
+        let target = RunRef {
+            run_id: run.id,
+            instance_id,
+        };
+        let context = match self.context(&run).await {
+            Ok(context) => context,
+            Err(error) => {
+                let _ = inner.backend.stop_run(&target, Duration::ZERO).await;
+                let _ = inner.backend.finish_run(&target, false).await;
+                let _ = inner.backend.remove_run(&target).await;
+                let _ = self
+                    .record_end(run.id, Ending::failed(ErrorCode::RunLost, error.message))
+                    .await;
+                return;
+            }
+        };
+        if fresh && let Err(error) = self.launch(&run, &target, &context).await {
+            let _ = inner.backend.remove_run(&target).await;
+            // What the Hub or the host got wrong is not the bundle's
+            // failure.
+            let reason = match error.code {
+                ErrorCode::RunFailed => ErrorCode::RunFailed,
+                _ => ErrorCode::RunLost,
+            };
+            let message = format!("the run could not be started: {}", error.message);
+            let ending = Ending::failed(reason, message);
+            self.conclude(&run, &context, ending, None).await;
+            return;
+        }
+
+        // The unit ends the run at its time limit; this only looks.
+        let status = loop {
+            match inner.backend.run_status(&target).await {
+                Ok(RunStatus::Running) => {}
+                Ok(status) => break status,
+                // The backend cannot be asked right now: ask again.
+                Err(_) => {}
+            }
+            inner.clock.sleep(inner.config.runs.poll).await;
+        };
+        let cancelled = self
+            .run(run.id)
+            .await
+            .is_ok_and(|row| row.reason == Some(ErrorCode::RunCancelled));
+        let succeeded = matches!(
+            status,
+            RunStatus::Ended {
+                end: RunEnd::Success,
+                ..
+            }
+        );
+        let keep = succeeded && !cancelled && context.job.outputs.is_some();
+        let finished = inner.backend.finish_run(&target, keep).await;
+        let (ending, output) = if cancelled {
+            (
+                Ending {
+                    exit_code: exit_code_of(&status),
+                    ..Ending::failed(ErrorCode::RunCancelled, "the run was cancelled")
+                },
+                None,
+            )
+        } else {
+            match (&status, finished) {
+                (RunStatus::Ended { .. }, Err(error)) if keep => (
+                    Ending::failed(
+                        ErrorCode::RunLost,
+                        format!(
+                            "the run's output could not be taken over: {}",
+                            error.message
+                        ),
+                    ),
+                    None,
+                ),
+                (_, finished) => {
+                    let tree = finished.map(|f| f.output).unwrap_or(OutputTree::None);
+                    self.ending_of(&run, &context, &status, keep, tree).await
+                }
+            }
+        };
+        let _ = inner.backend.remove_run(&target).await;
+        self.conclude(&run, &context, ending, output).await;
+    }
+
+    async fn launch(&self, run: &Run, target: &RunRef, context: &Context) -> Result<()> {
+        let inner = &self.inner;
+        inner
+            .backend
+            .capabilities()
+            .require(&inner.config.required_protections)?;
+        inner.backend.prepare_space(context.space.id).await?;
+        let env_key = match context.version.environment_id {
+            Some(id) => Some(
+                inner
+                    .store
+                    .environment(id)
+                    .await?
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::RunLost,
+                            format!(
+                                "version {} has no environment any more; deploy the bundle \
+                                 again",
+                                context.version.number
+                            ),
+                        )
+                    })?
+                    .key,
+            ),
+            None => None,
+        };
+        let secrets = self.open_secrets(context.space.id).await?;
+        let spec = run_spec(
+            crate::spec_builder::RunInputs {
+                run_id: run.id,
+                instance_id: target.instance_id.clone(),
+                space_id: context.space.id,
+                space_name: context.space.name.to_string(),
+                content_type: context.space.content_type.clone(),
+                version_id: context.version.id,
+                version_number: u32::try_from(context.version.number).unwrap_or(u32::MAX),
+                job: context.job.clone(),
+                settings: context.settings.clone(),
+                bundle_path: inner
+                    .layout
+                    .bundle(context.space.id, context.version.bundle_id),
+                env_path: env_key.as_deref().map(|key| inner.layout.environment(key)),
+                interpreter_path: context
+                    .version
+                    .interpreter_path
+                    .clone()
+                    .map(std::path::PathBuf::from),
+                secrets,
+            },
+            &inner.config,
+            &inner.layout,
+        )?;
+        if let Some(id) = context.version.environment_id {
+            let _ = inner.store.touch_environment(id, self.now()).await;
+        }
+        inner.backend.start_run(spec).await?;
+        Ok(())
+    }
+
+    /// How a run that was not cancelled ended, from what the backend
+    /// reports, and its output if it has one that can be published.
+    async fn ending_of(
+        &self,
+        run: &Run,
+        context: &Context,
+        status: &RunStatus,
+        keep: bool,
+        tree: OutputTree,
+    ) -> (Ending, Option<Output>) {
+        match status {
+            RunStatus::Running => unreachable!("a run is ended only when it is not running"),
+            RunStatus::Lost => (
+                Ending::failed(
+                    ErrorCode::RunLost,
+                    "the run's unit is gone and left no result; the host may have restarted",
+                ),
+                None,
+            ),
+            RunStatus::SetupFailed { message } => (
+                Ending::failed(
+                    ErrorCode::RunLost,
+                    format!("the run's sandbox could not be set up: {message}"),
+                ),
+                None,
+            ),
+            RunStatus::Ended { end, exit_code } => {
+                let code = *exit_code;
+                let with_code = |ending: Ending| Ending {
+                    exit_code: code,
+                    ..ending
+                };
+                match end {
+                    RunEnd::TimedOut => (
+                        with_code(Ending::failed(
+                            ErrorCode::RunTimedOut,
+                            format!(
+                                "the run took longer than {} and was ended (`[job] \
+                                 run_timeout`)",
+                                context.settings.run_timeout
+                            ),
+                        )),
+                        None,
+                    ),
+                    RunEnd::OomKilled => (
+                        with_code(Ending::failed(
+                            ErrorCode::RunOomKilled,
+                            format!(
+                                "the run used more memory than its limit of {} and was ended \
+                                 (`[resources] memory`)",
+                                context.settings.memory
+                            ),
+                        )),
+                        None,
+                    ),
+                    RunEnd::Failed => (
+                        with_code(Ending::failed(
+                            ErrorCode::RunFailed,
+                            match code {
+                                Some(code) => format!("the run exited with code {code}"),
+                                None => "the run was ended by a signal".to_owned(),
+                            },
+                        )),
+                        None,
+                    ),
+                    RunEnd::Success if !keep => (
+                        Ending {
+                            state: RunState::Succeeded,
+                            reason: None,
+                            message: None,
+                            exit_code: code,
+                        },
+                        None,
+                    ),
+                    RunEnd::Success => {
+                        let accepted = match &tree {
+                            OutputTree::Accepted { path, size, files } => {
+                                Some((path.as_path(), *size, *files))
+                            }
+                            OutputTree::Refused { reason } => {
+                                return (
+                                    with_code(Ending::failed(
+                                        ErrorCode::RunOutputRefused,
+                                        format!("the run's output was refused: {reason}"),
+                                    )),
+                                    None,
+                                );
+                            }
+                            OutputTree::TooLarge { reason } => {
+                                return (
+                                    with_code(Ending::failed(
+                                        ErrorCode::RunOutputTooLarge,
+                                        format!("the run's output was refused: {reason}"),
+                                    )),
+                                    None,
+                                );
+                            }
+                            OutputTree::None => None,
+                        };
+                        let declared = context
+                            .job
+                            .outputs
+                            .as_ref()
+                            .and_then(|outputs| outputs.index.as_deref());
+                        match self.store_output(run, accepted, declared).await {
+                            Ok(Ok(output)) => (
+                                Ending {
+                                    state: RunState::Succeeded,
+                                    reason: None,
+                                    message: None,
+                                    exit_code: code,
+                                },
+                                Some(output),
+                            ),
+                            Ok(Err(NotPublishable(reason))) => (
+                                with_code(Ending::failed(
+                                    REFUSED,
+                                    format!("the run's output was refused: {reason}"),
+                                )),
+                                None,
+                            ),
+                            Err(error) => (
+                                with_code(Ending::failed(
+                                    ErrorCode::RunLost,
+                                    format!(
+                                        "the run's output could not be stored: {}",
+                                        error.message
+                                    ),
+                                )),
+                                None,
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stores how a run ended. Returns the stored row, or `None` if the
+    /// run was over already.
+    async fn record_end(&self, id: RunId, ending: Ending) -> Result<Option<Run>> {
+        let inner = &self.inner;
+        for _ in 0..CAS_ATTEMPTS {
+            let Some(row) = inner.store.run(id).await? else {
+                return Ok(None);
+            };
+            if row.state.is_terminal() {
+                return Ok(None);
+            }
+            let mut last = row.clone();
+            last.state = ending.state;
+            last.reason = ending.reason;
+            last.message = ending.message.clone();
+            last.exit_code = ending.exit_code;
+            last.updated_at = self.now();
+            last.finished_at = Some(last.updated_at);
+            match inner.store.update_run(&last, row.state).await {
+                Ok(stored) => {
+                    self.event(
+                        &format!("run.{}", stored.state.as_str()),
+                        stored.space_id,
+                        None,
+                        stored.reason,
+                        json!({
+                            "run": stored.id.to_string(),
+                            "version": stored.version_number,
+                            "attempt": stored.attempt,
+                            "exit_code": stored.exit_code,
+                            "message": stored.message,
+                        }),
+                    );
+                    self.run_done(id);
+                    return Ok(Some(stored));
+                }
+                Err(StoreError::Conflict) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(StoreError::Conflict.into())
+    }
+
+    /// The end of a run that this process carried: published if it may
+    /// be, stored, retried if it should be, and what is beyond the
+    /// space's retention deleted.
+    async fn conclude(
+        &self,
+        run: &Run,
+        context: &Context,
+        mut ending: Ending,
+        output: Option<Output>,
+    ) {
+        let inner = &self.inner;
+        if let Some(output) = &output
+            && matches!(run.trigger, RunTrigger::Api | RunTrigger::Retry)
+        {
+            match self.publish(output).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    ending.message = Some(
+                        "the run succeeded, but its output was not published: a newer \
+                         version is active, or a later run has published already"
+                            .to_owned(),
+                    );
+                }
+                Err(error) => {
+                    ending = Ending {
+                        exit_code: ending.exit_code,
+                        ..Ending::failed(
+                            ErrorCode::RunLost,
+                            format!("the run's output could not be published: {}", error.message),
+                        )
+                    };
+                }
+            }
+        }
+        let stored = match self.record_end(run.id, ending).await {
+            Ok(Some(stored)) => stored,
+            _ => return,
+        };
+        let retried = matches!(
+            stored.reason,
+            Some(ErrorCode::RunFailed | ErrorCode::RunLost)
+        ) && matches!(stored.trigger, RunTrigger::Api | RunTrigger::Retry)
+            && stored.attempt <= i64::from(context.settings.retries);
+        if retried {
+            // 30 seconds, then twice as long each time.
+            let doublings = u32::try_from(stored.attempt - 1).unwrap_or(0).min(20);
+            let wait = inner
+                .config
+                .runs
+                .retry_backoff
+                .saturating_mul(1u32 << doublings);
+            let now = self.now();
+            let retry = Run {
+                id: RunId::new(),
+                created_at: now,
+                updated_at: now,
+                revision: 1,
+                trigger: RunTrigger::Retry,
+                retry_of: Some(stored.id),
+                attempt: stored.attempt + 1,
+                state: RunState::Queued,
+                not_before: Some(
+                    now.saturating_add(Millis::try_from(wait.as_millis()).unwrap_or(Millis::MAX)),
+                ),
+                exit_code: None,
+                reason: None,
+                message: None,
+                started_at: None,
+                finished_at: None,
+                instance_id: None,
+                ..stored.clone()
+            };
+            if inner.store.insert_run(&retry).await.is_ok() {
+                let _ = self.track(retry.id);
+                self.event(
+                    "run.queued",
+                    retry.space_id,
+                    None,
+                    None,
+                    json!({
+                        "run": retry.id.to_string(),
+                        "retry_of": stored.id.to_string(),
+                        "attempt": retry.attempt,
+                        "trigger": "retry",
+                    }),
+                );
+            }
+        }
+        let _ = self
+            .prune_job(
+                stored.space_id,
+                context.settings.outputs_kept,
+                context.settings.runs_kept,
+                self.now(),
+            )
+            .await;
+    }
+
+    /// Runs a version for a deployment or a rollback and waits for it:
+    /// the run of the start phase. The run's output is written to the
+    /// deployment's log as it appears. The output is stored but not
+    /// current; the caller makes it current together with the version.
+    ///
+    /// Errors: the run's own reason if it did not succeed, and
+    /// `deploy.cancelled` if the deployment was cancelled meanwhile.
+    pub(crate) async fn run_for(
+        &self,
+        space: &Space,
+        version: &Version,
+        trigger: RunTrigger,
+        user: UserId,
+        log: Option<&DeployLog>,
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> Result<(Run, Option<Output>)> {
+        let inner = &self.inner;
+        let run = self.new_run(space, version, trigger, Some(user));
+        locked(&inner.jobs.versions).insert(run.id, version.clone());
+        // Subscribed before the run can start, so that its end is seen.
+        let mut done = self.track(run.id);
+        if let Err(error) = inner.store.insert_run(&run).await {
+            self.run_done(run.id);
+            return Err(error.into());
+        }
+        self.event(
+            "run.queued",
+            space.id,
+            Some(user),
+            None,
+            json!({
+                "run": run.id.to_string(),
+                "version": run.version_number,
+                "trigger": trigger.as_str(),
+            }),
+        );
+        inner.jobs.wake.notify_one();
+        if let Some(log) = log {
+            log.hub(&format!("run {} renders the new version", run.id));
+        }
+
+        let mut cancel = cancel.cloned();
+        let mut cancelled = false;
+        let mut pump = LogPump::new(openseat_exec::runs::run_log(&inner.layout, run.id));
+        loop {
+            let ended = async {
+                let _ = done.wait_for(|done| *done).await;
+            };
+            let asked = async {
+                match &mut cancel {
+                    Some(cancel) if !cancelled => {
+                        let _ = cancel.wait_for(|cancelled| *cancelled).await;
+                    }
+                    _ => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = ended => break,
+                () = asked => {
+                    cancelled = true;
+                    let _ = self.cancel_run(run.id, Some(user)).await;
+                }
+                () = inner.clock.sleep(Duration::from_millis(300)) => {
+                    if let Some(log) = log {
+                        pump.pump(log);
+                    }
+                }
+            }
+        }
+        if let Some(log) = log {
+            pump.pump(log);
+        }
+        locked(&inner.jobs.versions).remove(&run.id);
+        let ended = self.run(run.id).await?;
+        if cancelled {
+            return Err(Error::new(
+                ErrorCode::DeployCancelled,
+                "the deployment was cancelled; the previous version is still active",
+            ));
+        }
+        if ended.state != RunState::Succeeded {
+            let reason = ended.reason.unwrap_or(ErrorCode::RunFailed);
+            let message = ended
+                .message
+                .clone()
+                .unwrap_or_else(|| format!("the run ended as {}", ended.state.as_str()));
+            return Err(Error::new(
+                reason,
+                format!("{message}. Nothing was activated; what the space served before, it still serves"),
+            )
+            .with_detail(json!({ "run": ended.id.to_string() })));
+        }
+        let output = match ended.id.to_string().parse::<OutputId>() {
+            Ok(id) => inner.store.output(id).await?,
+            Err(_) => None,
+        };
+        Ok((ended, output))
+    }
+
+    /// Ends every run of a space and forgets what it serves. For deleting
+    /// the space.
+    pub(crate) async fn end_runs_of(&self, space: SpaceId) -> Result<()> {
+        let inner = &self.inner;
+        let unfinished: Vec<Run> = inner
+            .store
+            .list_unfinished_runs()
+            .await?
+            .into_iter()
+            .filter(|run| run.space_id == space)
+            .collect();
+        for run in &unfinished {
+            let _ = self.cancel_run(run.id, None).await;
+        }
+        for run in &unfinished {
+            let ended = self.wait_run(run.id);
+            if tokio::time::timeout(Duration::from_secs(60), ended)
+                .await
+                .is_err()
+            {
+                return Err(internal(format!(
+                    "run `{}` did not stop; cancel it, then delete the space again",
+                    run.id
+                )));
+            }
+        }
+        inner.jobs.index.forget(space);
+        Ok(())
+    }
+}
+
+fn exit_code_of(status: &RunStatus) -> Option<i32> {
+    match status {
+        RunStatus::Ended { exit_code, .. } => *exit_code,
+        _ => None,
+    }
+}
+
+/// Copies what a run writes to its log into a deployment's log, whole
+/// lines only.
+struct LogPump {
+    path: std::path::PathBuf,
+    offset: u64,
+    partial: Vec<u8>,
+}
+
+impl LogPump {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            offset: 0,
+            partial: Vec::new(),
+        }
+    }
+
+    fn pump(&mut self, log: &DeployLog) {
+        let Ok(mut file) = std::fs::File::open(&self.path) else {
+            return;
+        };
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return;
+        }
+        let mut fresh = Vec::new();
+        // No more than this at once; the rest comes with the next look.
+        if file.take(1024 * 1024).read_to_end(&mut fresh).is_err() {
+            return;
+        }
+        self.offset += fresh.len() as u64;
+        self.partial.extend_from_slice(&fresh);
+        while let Some(end) = self.partial.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.partial.drain(..=end).collect();
+            let text = String::from_utf8_lossy(&line[..line.len() - 1]);
+            log.line(LogStream::Stdout, text.trim_end_matches('\r'));
+        }
+    }
+}

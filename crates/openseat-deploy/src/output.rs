@@ -1,0 +1,378 @@
+//! Published outputs: where a run's tree is kept, which file a directory
+//! path serves, what a space serves now, and what is deleted.
+//!
+//! A run leaves its tree in its own directory. The backend checks it and
+//! hands it over; this module moves it to
+//! `<data>/outputs/<space id>/<output id>/`, stores its record and, by the
+//! rule of the pointer, makes it what the space serves. The proxy asks
+//! [`OutputIndex`] on every request and gets its answer from memory.
+
+use crate::util::{internal, io_error, remove_tree};
+use crate::{Deployer, locked};
+use openseat_store::model::{Millis, Output, Run, SpaceKind};
+use openseat_store::repo::{Store, StoreError};
+use openseat_types::error::{ErrorCode, Result};
+use openseat_types::id::{OutputId, SpaceId};
+use openseat_types::plan::is_plain_relative;
+use openseat_types::ports::{OutputDir, OutputLocator, StaticContent};
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+/// What each job-kind space serves, in memory. Cheap to clone; the clones
+/// share one table.
+#[derive(Clone, Default)]
+pub struct OutputIndex {
+    spaces: Arc<Mutex<HashMap<SpaceId, StaticContent>>>,
+}
+
+impl OutputIndex {
+    pub(crate) fn set(&self, space: SpaceId, content: StaticContent) {
+        locked(&self.spaces).insert(space, content);
+    }
+
+    pub(crate) fn forget(&self, space: SpaceId) {
+        locked(&self.spaces).remove(&space);
+    }
+}
+
+impl OutputLocator for OutputIndex {
+    fn current(&self, space: SpaceId) -> StaticContent {
+        locked(&self.spaces)
+            .get(&space)
+            .cloned()
+            .unwrap_or(StaticContent::NotAJob)
+    }
+}
+
+/// Why a tree that passed the hand-over check is still not published.
+pub(crate) struct NotPublishable(pub String);
+
+/// The file a directory path of the output serves.
+///
+/// The plan may name it. Otherwise it is `index.html` if the output has
+/// one, or else the single HTML file at the top of the output. An output
+/// with neither is refused: there would be nothing to show at the space's
+/// address.
+pub fn choose_index(
+    dir: &Path,
+    declared: Option<&str>,
+) -> std::result::Result<String, NotPublishableReason> {
+    let is_file =
+        |name: &str| std::fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.is_file());
+    if let Some(name) = declared {
+        if !is_plain_relative(name) {
+            return Err(NotPublishableReason(format!(
+                "the index `{}` is not a path inside the output",
+                name.escape_default()
+            )));
+        }
+        if !is_file(name) {
+            return Err(NotPublishableReason(format!(
+                "the run did not write `{}`, which its content type names as the page to show",
+                name.escape_default()
+            )));
+        }
+        return Ok(name.to_owned());
+    }
+    if is_file("index.html") {
+        return Ok("index.html".to_owned());
+    }
+    let mut pages: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| {
+                    Path::new(name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("html"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    pages.sort();
+    match pages.len() {
+        1 => Ok(pages.remove(0)),
+        0 => Err(NotPublishableReason(
+            "the run wrote no HTML file at the top of its output directory; write \
+             `index.html` there"
+                .to_owned(),
+        )),
+        n => Err(NotPublishableReason(format!(
+            "the output has {n} HTML files at its top and none is called `index.html`; \
+             name the page to show `index.html`"
+        ))),
+    }
+}
+
+/// See [`choose_index`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotPublishableReason(pub String);
+
+/// Counts the regular files of a tree and their bytes.
+fn measure(path: &Path) -> (u64, u64) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return (0, 0);
+    };
+    if meta.is_file() {
+        return (meta.len(), 1);
+    }
+    if !meta.is_dir() {
+        return (0, 0);
+    }
+    std::fs::read_dir(path).map_or((0, 0), |entries| {
+        entries.flatten().fold((0, 0), |(size, files), entry| {
+            let (s, f) = measure(&entry.path());
+            (size + s, files + f)
+        })
+    })
+}
+
+impl<S: Store + 'static> Deployer<S> {
+    /// What the proxy asks for a space's current output.
+    pub fn outputs(&self) -> OutputIndex {
+        self.inner.jobs.index.clone()
+    }
+
+    /// Reads from the database what a space serves and remembers it.
+    pub(crate) async fn refresh_output(&self, space: SpaceId) -> Result<()> {
+        let inner = &self.inner;
+        let Some(row) = inner.store.space(space).await? else {
+            inner.jobs.index.forget(space);
+            return Ok(());
+        };
+        if row.kind != SpaceKind::Job {
+            inner.jobs.index.forget(space);
+            return Ok(());
+        }
+        let content = match inner.store.current_output(space).await? {
+            Some(output) => StaticContent::Output(OutputDir {
+                path: inner.layout.output(space, output.id),
+                index_file: output.index_file,
+                generation: output.id.to_string(),
+            }),
+            None => StaticContent::NoOutput,
+        };
+        inner.jobs.index.set(space, content);
+        Ok(())
+    }
+
+    /// Loads what every job-kind space serves. Called once at start.
+    pub async fn load_outputs(&self) -> Result<()> {
+        for space in self.inner.store.list_spaces().await? {
+            if space.kind == SpaceKind::Job {
+                self.refresh_output(space.id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves a tree the backend accepted to its place among the space's
+    /// outputs and stores its record. The output is not yet what the
+    /// space serves.
+    ///
+    /// Safe to repeat: a tree that was moved already is found where it
+    /// was moved to.
+    pub(crate) async fn store_output(
+        &self,
+        run: &Run,
+        accepted: Option<(&Path, u64, u64)>,
+        declared_index: Option<&str>,
+    ) -> Result<std::result::Result<Output, NotPublishable>> {
+        let inner = &self.inner;
+        let id: OutputId = run
+            .id
+            .to_string()
+            .parse()
+            .map_err(|_| internal("a run id is not an output id"))?;
+        let dest = inner.layout.output(run.space_id, id);
+        let (size, files) = match accepted {
+            Some((from, size, files)) => {
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| io_error("cannot create the outputs directory", &e))?;
+                }
+                if dest.exists() {
+                    // Left by an attempt that was cut off after the move.
+                    remove_tree(&dest)
+                        .map_err(|e| io_error("cannot replace a half-stored output", &e))?;
+                }
+                std::fs::rename(from, &dest)
+                    .map_err(|e| io_error("cannot move the output to its place", &e))?;
+                (size, files)
+            }
+            // The backend no longer has the tree: an earlier attempt, cut
+            // off, moved it already.
+            None if dest.is_dir() => measure(&dest),
+            None => {
+                return Ok(Err(NotPublishable(
+                    "the run left no output directory".to_owned(),
+                )));
+            }
+        };
+        let index_file = match choose_index(&dest, declared_index) {
+            Ok(index) => index,
+            Err(NotPublishableReason(reason)) => {
+                let _ = remove_tree(&dest);
+                return Ok(Err(NotPublishable(reason)));
+            }
+        };
+        let output = Output {
+            id,
+            created_at: self.now(),
+            space_id: run.space_id,
+            run_id: run.id,
+            version_id: run.version_id,
+            version_number: run.version_number,
+            size: i64::try_from(size).unwrap_or(i64::MAX),
+            file_count: i64::try_from(files).unwrap_or(i64::MAX),
+            index_file,
+            superseded_at: None,
+        };
+        match inner.store.insert_output(&output).await {
+            Ok(()) => Ok(Ok(output)),
+            // Stored by the attempt that was cut off.
+            Err(StoreError::Conflict) => match inner.store.output(id).await? {
+                Some(stored) => Ok(Ok(stored)),
+                None => Err(StoreError::Conflict.into()),
+            },
+            Err(e) => {
+                let _ = remove_tree(&dest);
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Makes an output what its space serves, if the rule of the pointer
+    /// allows it: its version is still the active one and no later run
+    /// has published. Returns whether it is current now.
+    pub(crate) async fn publish(&self, output: &Output) -> Result<bool> {
+        let inner = &self.inner;
+        let published = inner.store.publish_output(output.id, self.now()).await?;
+        if published {
+            self.refresh_output(output.space_id).await?;
+            self.event(
+                "output.published",
+                output.space_id,
+                None,
+                None,
+                json!({
+                    "output": output.id.to_string(),
+                    "run": output.run_id.to_string(),
+                    "version": output.version_number,
+                }),
+            );
+        }
+        Ok(published)
+    }
+
+    /// The most recent output of a version that is still kept.
+    pub(crate) async fn kept_output_of(
+        &self,
+        space: SpaceId,
+        version: openseat_types::id::VersionId,
+    ) -> Result<Option<Output>> {
+        let outputs = self.inner.store.list_outputs(space).await?;
+        Ok(outputs.into_iter().find(|output| {
+            output.version_id == version && self.inner.layout.output(space, output.id).is_dir()
+        }))
+    }
+
+    /// Deletes the outputs of a space that are no longer kept, and the
+    /// records and logs of runs beyond `runs_kept`.
+    ///
+    /// The current output and the one before it are never deleted. Others
+    /// beyond `outputs_kept` go once they have not been current for the
+    /// grace period. Returns how many outputs were deleted.
+    pub(crate) async fn prune_job(
+        &self,
+        space: SpaceId,
+        outputs_kept: u32,
+        runs_kept: u32,
+        now: Millis,
+    ) -> Result<u64> {
+        let inner = &self.inner;
+        let outputs = inner.store.list_outputs(space).await?;
+        let current = inner.store.current_output(space).await?.map(|o| o.id);
+        let previous = outputs
+            .iter()
+            .filter(|o| o.superseded_at.is_some())
+            .max_by_key(|o| (o.superseded_at, o.id))
+            .map(|o| o.id);
+        let grace =
+            Millis::try_from(inner.config.runs.output_grace.as_millis()).unwrap_or(Millis::MAX);
+        let kept = usize::try_from(outputs_kept).unwrap_or(usize::MAX).max(1);
+        let mut deleted = 0;
+        for output in outputs.iter().skip(kept) {
+            if Some(output.id) == current || Some(output.id) == previous {
+                continue;
+            }
+            let since = output.superseded_at.unwrap_or(output.created_at);
+            if since > now.saturating_sub(grace) {
+                continue;
+            }
+            match inner.store.delete_output(output.id).await {
+                Ok(()) => {}
+                // It became current again just now.
+                Err(StoreError::InUse) => continue,
+                Err(e) => return Err(e.into()),
+            }
+            let dir = inner.layout.output(space, output.id);
+            let removed = tokio::task::spawn_blocking(move || remove_tree(&dir))
+                .await
+                .map_err(|e| internal(e.to_string()))?;
+            removed.map_err(|e| io_error("cannot remove an output", &e))?;
+            deleted += 1;
+            self.event(
+                "output.deleted",
+                space,
+                None,
+                None,
+                json!({ "output": output.id.to_string() }),
+            );
+        }
+        for run in inner.store.prune_runs(space, runs_kept.max(1), now).await? {
+            let _ = std::fs::remove_file(openseat_exec::runs::run_log(&inner.layout, run));
+        }
+        Ok(deleted)
+    }
+}
+
+/// The error code of an output that cannot be published.
+pub(crate) const REFUSED: ErrorCode = ErrorCode::RunOutputRefused;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_index_is_the_named_file_or_index_html_or_the_only_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let reason = |r: std::result::Result<String, NotPublishableReason>| r.unwrap_err().0;
+        assert!(reason(choose_index(dir, None)).contains("no HTML file"));
+        std::fs::write(dir.join("report.html"), "x").unwrap();
+        std::fs::write(dir.join("data.csv"), "x").unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/other.html"), "x").unwrap();
+        assert_eq!(choose_index(dir, None).unwrap(), "report.html");
+        std::fs::write(dir.join("second.HTML"), "x").unwrap();
+        assert!(reason(choose_index(dir, None)).contains("2 HTML files"));
+        std::fs::write(dir.join("index.html"), "x").unwrap();
+        assert_eq!(choose_index(dir, None).unwrap(), "index.html");
+        // A named index wins, and must be there and inside.
+        assert_eq!(
+            choose_index(dir, Some("sub/other.html")).unwrap(),
+            "sub/other.html"
+        );
+        assert!(reason(choose_index(dir, Some("missing.html"))).contains("did not write"));
+        assert!(reason(choose_index(dir, Some("../x.html"))).contains("not a path inside"));
+        assert!(reason(choose_index(dir, Some("sub"))).contains("did not write"));
+        // A link is never an index.
+        std::os::unix::fs::symlink("/etc/passwd", dir.join("link.html")).unwrap();
+        assert!(choose_index(dir, Some("link.html")).is_err());
+    }
+}

@@ -75,7 +75,10 @@ async fn a_first_deployment_goes_through_every_state_and_serves() {
     assert_eq!(ended.version_id, Some(version.id));
     assert_eq!(version.number, 1);
     assert_eq!(version.bundle_id, begun.bundle_id);
-    assert_eq!(version.plan.launch.command[0], "{env}/bin/uvicorn");
+    assert_eq!(
+        version.plan.service().unwrap().launch.command[0],
+        "{env}/bin/uvicorn"
+    );
     assert_eq!(version.settings.capacity.max_instances, Some(2));
     assert_eq!(version.interpreter_version, Some(python_version()));
     assert_eq!(version.interpreter_path.as_deref(), Some(PYTHON));

@@ -12,6 +12,8 @@
 //! * [`spec_builder`]: a version, its settings and secrets become what the
 //!   dispatcher runs.
 //! * [`change`]: settings, secrets, rollbacks and restarts.
+//! * [`runner`]: runs of scripts and documents.
+//! * [`output`]: what a run published, and what a space serves.
 //! * [`retention`]: the hourly clean-up, and deleting a space.
 //!
 //! At start the Hub calls [`Deployer::recover`], then
@@ -23,16 +25,22 @@ pub mod change;
 pub mod config;
 pub mod deploy_log;
 pub mod deployment;
+pub mod output;
 pub mod retention;
+pub mod runner;
 pub mod spec_builder;
 mod util;
 
 pub use bundle::{BundleLimits, Bundles, StoredBundle, UnpackedBundle, Upload};
 pub use change::SettingsOutcome;
-pub use config::{AddressRule, DeployConfig, RetentionPeriods, SpaceAddress, StepTimeouts};
+pub use config::{
+    AddressRule, DeployConfig, RetentionPeriods, RunLimits, SpaceAddress, StepTimeouts,
+};
 pub use deploy_log::{DeployLog, DeployLogs, LogFollower, LogRecord};
 pub use deployment::{RecoveryReport, StartupSpecs};
+pub use output::OutputIndex;
 pub use retention::RetentionReport;
+pub use runner::{JobStatus, ResumeReport};
 
 use openseat_content::Registry;
 use openseat_dispatch::{Clock, Dispatcher, WantedSpec};
@@ -194,6 +202,7 @@ pub(crate) struct Inner<S> {
     gates: Mutex<HashMap<SpaceId, Arc<tokio::sync::Mutex<()>>>>,
     pub running: Mutex<HashMap<DeploymentId, Running>>,
     pub changes: Mutex<BTreeMap<ChangeId, KnownChange>>,
+    pub(crate) jobs: runner::Jobs,
 }
 
 /// Deployments, changes and retention for one Hub. Cheap to clone.
@@ -240,6 +249,7 @@ impl<S: Store + 'static> Deployer<S> {
                 gates: Mutex::new(HashMap::new()),
                 running: Mutex::new(HashMap::new()),
                 changes: Mutex::new(BTreeMap::new()),
+                jobs: runner::Jobs::new(),
             }),
         }
     }
@@ -349,6 +359,15 @@ impl<S: Store + 'static> Deployer<S> {
                 ),
             )
         };
+        let Some(plan) = version.plan.service().cloned() else {
+            return Err(Error::new(
+                ErrorCode::RequestInvalid,
+                format!(
+                    "space `{}` is a script or a document; it has no instances",
+                    space.name
+                ),
+            ));
+        };
         let environment_id = version.environment_id.ok_or_else(gone)?;
         let environment = inner
             .store
@@ -362,7 +381,7 @@ impl<S: Store + 'static> Deployer<S> {
             settings: settings.clone(),
             version_id: version.id,
             version_number: u32::try_from(version.number).unwrap_or(u32::MAX),
-            plan: version.plan.clone(),
+            plan,
             bundle_path: inner.layout.bundle(space.id, version.bundle_id),
             env_path: inner.layout.environment(&environment.key),
             environment_key: environment.key,
@@ -385,6 +404,10 @@ impl<S: Store + 'static> Deployer<S> {
         let Some(version) = self.inner.store.version(version_id).await? else {
             return Ok(None);
         };
+        // A job has no instances: nothing for the dispatcher to want.
+        if version.plan.is_job() {
+            return Ok(None);
+        }
         let secrets = self.open_secrets(space.id).await?;
         self.spec_for(
             &space,

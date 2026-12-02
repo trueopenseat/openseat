@@ -25,6 +25,8 @@ pub struct RetentionReport {
     /// Bundles whose files were removed.
     pub bundles: u64,
     pub environments: u64,
+    /// Published outputs of jobs beyond `outputs_kept`.
+    pub outputs: u64,
     pub log_files: u64,
     /// What could not be done, as text for the Hub's log. The rest of the
     /// clean-up went on.
@@ -66,7 +68,7 @@ impl<S: Store + 'static> Deployer<S> {
                 .store
                 .version(id)
                 .await?
-                .map(|version| version.plan.defaults),
+                .map(|version| version.plan.defaults().clone()),
             None => None,
         };
         let kept = space
@@ -81,6 +83,32 @@ impl<S: Store + 'static> Deployer<S> {
     /// Deletes the versions of a space beyond its `versions_kept` newest.
     /// The active version is never deleted, however old. Returns how many
     /// were deleted.
+    /// Outputs and run records of a job-kind space beyond what its
+    /// settings keep.
+    async fn prune_job_of(&self, space: &Space, now: Millis) -> Result<u64> {
+        let defaults = match space.active_version_id {
+            Some(id) => self
+                .inner
+                .store
+                .version(id)
+                .await?
+                .map(|version| version.plan.defaults().clone()),
+            None => None,
+        };
+        let retention = space
+            .settings
+            .clone()
+            .or(&defaults.unwrap_or_default())
+            .retention;
+        self.prune_job(
+            space.id,
+            retention.outputs_kept.unwrap_or(5),
+            retention.runs_kept.unwrap_or(50),
+            now,
+        )
+        .await
+    }
+
     pub(crate) async fn prune_versions(&self, space: SpaceId) -> Result<u64> {
         let inner = &self.inner;
         let space = self.space(space).await?;
@@ -257,6 +285,9 @@ impl<S: Store + 'static> Deployer<S> {
                 for space in spaces {
                     part!(versions, "versions", self.prune_versions(space.id).await);
                     part!(bundles, "bundles", self.prune_bundles(space.id, now).await);
+                    if space.kind == openseat_store::model::SpaceKind::Job {
+                        part!(outputs, "outputs", self.prune_job_of(&space, now).await);
+                    }
                 }
             }
             Err(e) => report.errors.push(format!("spaces: {e}")),
@@ -277,6 +308,7 @@ impl<S: Store + 'static> Deployer<S> {
                 layout.deployment_logs(),
                 layout.build_logs(),
                 layout.instance_logs(),
+                layout.run_logs(),
             ]
             .iter()
             .map(|dir| remove_old_files(dir, cutoff))
@@ -325,6 +357,8 @@ impl<S: Store + 'static> Deployer<S> {
                 ));
             }
         }
+        // Its runs are ended, and nothing of it is served any more.
+        self.end_runs_of(space_id).await?;
         let gate = self.gate(space_id);
         let held = gate.lock().await;
         inner.dispatcher.remove_space(space_id).await;
@@ -353,6 +387,19 @@ impl<S: Store + 'static> Deployer<S> {
             before = Some(last.id);
             logs.extend(page.iter().map(|d| inner.logs.path(d.id)));
         }
+        let mut before = None;
+        loop {
+            let page = inner.store.list_runs(space_id, before, 200).await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            before = Some(last.id);
+            logs.extend(
+                page.iter()
+                    .map(|run| openseat_exec::runs::run_log(&inner.layout, run.id)),
+            );
+        }
+        let outputs = inner.layout.outputs(space_id);
 
         let mut revision = space.revision;
         let mut deleted = false;
@@ -392,6 +439,8 @@ impl<S: Store + 'static> Deployer<S> {
             for key in private_keys {
                 environments.remove(&key)?;
             }
+            remove_tree(&outputs)
+                .map_err(|e| crate::util::io_error("cannot remove the space's outputs", &e))?;
             match bundles {
                 Some(dir) => remove_tree(&dir)
                     .map_err(|e| crate::util::io_error("cannot remove the space's bundles", &e)),

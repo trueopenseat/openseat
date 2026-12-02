@@ -7,11 +7,13 @@ use crate::util::{internal, io_error};
 use openseat_content::{ENV_SCRIPT_DIR, RUNTIME_SCRIPTS};
 use openseat_dispatch::{SpecTemplate, WantedSpec};
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::id::{InstanceId, SpaceId, VersionId};
+use openseat_types::id::{InstanceId, RunId, SpaceId, VersionId};
 use openseat_types::paths::Layout;
-use openseat_types::plan::{EnvironmentPlan, Placeholders, Plan};
+use openseat_types::plan::{EnvironmentPlan, JobPlan, Placeholders, Plan, Tools, Workdir};
 use openseat_types::settings::{EffectiveSettings, SpaceSettings, resolve};
-use openseat_types::spec::{InstanceMetadata, InstanceSpec, Limits, SpecHashInput, spec_hash};
+use openseat_types::spec::{
+    InstanceMetadata, InstanceSpec, Limits, RunSpec, SpecHashInput, spec_hash,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -330,6 +332,157 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
     })
 }
 
+/// The home directory of every run: a directory of the run's own
+/// temporary file system, gone with the run. A run is not given the
+/// space's data directory as its home, because tools such as Quarto fill
+/// their home with caches.
+pub const RUN_HOME: &str = "/tmp/home";
+
+/// Everything one run is made from.
+#[derive(Clone, Debug)]
+pub struct RunInputs {
+    pub run_id: RunId,
+    pub instance_id: InstanceId,
+    pub space_id: SpaceId,
+    pub space_name: String,
+    pub content_type: String,
+    pub version_id: VersionId,
+    pub version_number: u32,
+    pub job: JobPlan,
+    /// The settings, decided.
+    pub settings: EffectiveSettings,
+    pub bundle_path: PathBuf,
+    pub env_path: Option<PathBuf>,
+    pub interpreter_path: Option<PathBuf>,
+    /// The secrets, opened.
+    pub secrets: Env,
+}
+
+/// The spec of one run: the plan's command with its placeholders
+/// replaced, and the environment from the same five sources as an
+/// instance's.
+///
+/// Errors: `plan.tool_unavailable` for a tool the plan names and the
+/// operator no longer lists; `plan.script_error` for a placeholder that
+/// has no value.
+pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Result<RunSpec> {
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    let job = &inputs.job;
+    let address = config.address.address(&inputs.space_name);
+    let space_data_path = layout.space_data(inputs.space_id);
+    let work_path = (job.run.workdir == Workdir::Copy).then(|| layout.run_work(inputs.run_id));
+    let output_path = job
+        .outputs
+        .as_ref()
+        .map(|_| layout.run_output(inputs.run_id));
+    // Where the run finds its project: the copy, if it has one.
+    let project = work_path
+        .clone()
+        .unwrap_or_else(|| inputs.bundle_path.clone());
+
+    let mut tools = BTreeMap::new();
+    let mut tool_paths = Vec::new();
+    for name in job.tools() {
+        let Some(path) = config.tools.get(&name) else {
+            return Err(Error::new(
+                ErrorCode::PlanToolUnavailable,
+                format!(
+                    "the content type `{}` needs the tool `{name}`, which this server does                      not list any more. The operator adds it under `[[tools.installed]]`",
+                    inputs.content_type
+                ),
+            ));
+        };
+        tools.insert(name, text(path));
+        tool_paths.push(path.clone());
+    }
+
+    let (kind_fixed, kind_soft) = match (&job.environment, &inputs.env_path) {
+        (Some(plan), Some(env_path)) => kind_env(
+            plan,
+            env_path,
+            inputs.interpreter_path.as_deref().unwrap_or(Path::new("")),
+        ),
+        _ => {
+            let mut fixed = Env::new();
+            fixed.insert("PATH".into(), SYSTEM_PATH.to_owned());
+            (fixed, Env::new())
+        }
+    };
+    let r = match (&job.environment, &inputs.interpreter_path) {
+        (Some(EnvironmentPlan::RRenv { .. }), Some(interpreter)) => r_bin(interpreter),
+        _ => None,
+    };
+    let values = Placeholders {
+        socket: None,
+        base_path: address.base_path.clone(),
+        env: inputs.env_path.as_deref().map(text).unwrap_or_default(),
+        bundle: text(&project),
+        space_data: text(&space_data_path),
+        r,
+        output: output_path.as_deref().map(text),
+        tools: Tools::Listed(tools),
+    };
+    let command = job
+        .run
+        .command
+        .iter()
+        .map(|part| values.substitute(part))
+        .collect::<Result<Vec<_>>>()?;
+
+    let data = text(&space_data_path);
+    let mut provided = Env::new();
+    provided.insert("OPENSEAT_SPACE".into(), inputs.space_name.clone());
+    provided.insert("OPENSEAT_SPACE_ID".into(), inputs.space_id.to_string());
+    provided.insert("OPENSEAT_CONTENT_TYPE".into(), inputs.content_type.clone());
+    provided.insert("OPENSEAT_VERSION".into(), inputs.version_number.to_string());
+    provided.insert("OPENSEAT_URL".into(), address.url);
+    provided.insert("OPENSEAT_BASE_PATH".into(), address.base_path);
+    provided.insert("OPENSEAT_DATA_DIR".into(), data);
+    provided.insert("OPENSEAT_RUN".into(), inputs.run_id.to_string());
+    if let Some(output) = &output_path {
+        provided.insert("OPENSEAT_OUTPUT_DIR".into(), text(output));
+    }
+    provided.insert("HOME".into(), RUN_HOME.to_owned());
+    provided.extend(kind_fixed);
+    let mut server_defaults = kind_soft;
+    server_defaults.extend(config.default_env.clone());
+    let mut plan_env = Env::new();
+    for (name, value) in &job.run.env {
+        plan_env.insert(name.clone(), values.substitute(value)?);
+    }
+    let sources = EnvSources {
+        provided,
+        secrets: inputs.secrets,
+        plain: inputs.settings.env.clone(),
+        plan: plan_env,
+        server_defaults,
+    };
+    Ok(RunSpec {
+        run_id: inputs.run_id,
+        instance_id: inputs.instance_id,
+        space_id: inputs.space_id,
+        version_id: inputs.version_id,
+        command,
+        env: sources.merge(),
+        workdir: project,
+        bundle_path: inputs.bundle_path,
+        env_path: inputs.env_path,
+        interpreter_path: inputs.interpreter_path,
+        space_data_path,
+        work_path,
+        output_path,
+        tool_paths,
+        limits: Limits {
+            cpu: inputs.settings.cpu,
+            memory: inputs.settings.memory,
+            pids: inputs.settings.pids,
+        },
+        network: inputs.settings.network,
+        loopback: job.run.loopback,
+        timeout: inputs.settings.run_timeout,
+    })
+}
+
 /// Writes the launch scripts a content type's plans name into an
 /// environment, under `<env>/openseat/`. Safe to repeat. The environment
 /// is read-only after its build; its directory is opened for the write and
@@ -415,6 +568,11 @@ mod tests {
                 events: Duration::from_secs(90 * 86_400),
                 unused_bundle: Duration::from_secs(86_400),
             },
+            tools: [("quarto", "/opt/quarto/bin"), ("pandoc", "/opt/pandoc/bin")]
+                .into_iter()
+                .map(|(name, path)| (name.to_owned(), PathBuf::from(path)))
+                .collect(),
+            runs: crate::config::RunLimits::default(),
         }
     }
 
@@ -443,6 +601,7 @@ mod tests {
                 &Platform::default(),
             )
             .unwrap()
+            .into_service()
     }
 
     fn fastapi_plan() -> Plan {

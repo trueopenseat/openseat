@@ -12,9 +12,12 @@
 use crate::{Deployer, KnownChange, locked};
 use openseat_dispatch::{ChangeHandle, Gate};
 use openseat_secrets::secret_binding;
-use openseat_store::model::{Change, ChangeKind, ChangeState, SecretChange, Space, Version};
+use openseat_store::model::{
+    Change, ChangeKind, ChangeState, SecretChange, Space, SpaceKind, Version,
+};
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::ErrorBody;
+use openseat_types::api::runs::RunTrigger;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{ChangeId, SpaceId, UserId};
 use openseat_types::plan::{PLAN_VERSION, Plan, Readiness, Routing, SlotUnit};
@@ -281,6 +284,9 @@ impl<S: Store + 'static> Deployer<S> {
         let inner = &self.inner;
         let space = self.space(change.space_id).await?;
         let version = self.active_version(&space).await?;
+        if space.kind == SpaceKind::Job {
+            return self.apply_to_job(change, &space, work).await;
+        }
         match work {
             Work::Restart => {
                 let Some(version) = version else {
@@ -414,6 +420,108 @@ impl<S: Store + 'static> Deployer<S> {
         }
     }
 
+    /// A change to a job-kind space. It has no instances, so nothing is
+    /// replaced: settings and secrets are stored and apply to the next
+    /// run, and a rollback switches the version and the output served.
+    async fn apply_to_job(
+        &self,
+        change: &Change,
+        space: &Space,
+        work: Work,
+    ) -> std::result::Result<(), Failed> {
+        let inner = &self.inner;
+        match work {
+            Work::Restart => Err(no_instances(space).into()),
+            Work::Settings { settings, .. } => {
+                let settings = *settings;
+                self.store_space(space.id, |s| s.settings = settings.clone())
+                    .await?;
+                Ok(())
+            }
+            Work::Secret { change: secret, .. } => {
+                inner
+                    .store
+                    .change_secret(space.id, &secret, self.now())
+                    .await?;
+                Ok(())
+            }
+            Work::Rollback {
+                version: target,
+                keep_settings,
+            } => {
+                let Some(job) = target.plan.job().cloned() else {
+                    return Err(no_instances(space).into());
+                };
+                let settings = if keep_settings {
+                    space.settings.clone()
+                } else {
+                    target.settings.clone()
+                };
+                self.resolve_job(&settings, &job.defaults)?;
+                // The version's most recent kept output comes back. If it
+                // has none and is a document, it is rendered first, as a
+                // deployment would.
+                let output = match self.kept_output_of(space.id, target.id).await? {
+                    Some(output) => Some(output.id),
+                    None if job.run_on_deploy => {
+                        let (_, output) = self
+                            .run_for(
+                                space,
+                                &target,
+                                RunTrigger::Rollback,
+                                change.user_id,
+                                None,
+                                None,
+                            )
+                            .await?;
+                        match output {
+                            Some(output) => Some(output.id),
+                            None => {
+                                return Err(crate::util::internal(
+                                    "the run succeeded and its output is not stored",
+                                )
+                                .into());
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                let mut stored = Err(Error::from(StoreError::Conflict));
+                for _ in 0..CAS_ATTEMPTS {
+                    let mut next = self.space(space.id).await?;
+                    next.active_version_id = Some(target.id);
+                    next.settings = settings.clone();
+                    next.updated_at = self.now();
+                    match inner.store.activate_job_version(&next, output).await {
+                        Ok(space) => {
+                            stored = Ok(space);
+                            break;
+                        }
+                        Err(StoreError::Conflict) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                stored?;
+                self.refresh_output(space.id).await?;
+                if let Some(environment) = target.environment_id {
+                    let _ = inner.store.touch_environment(environment, self.now()).await;
+                }
+                self.event(
+                    "version.activated",
+                    space.id,
+                    Some(change.user_id),
+                    None,
+                    json!({
+                        "version": target.number,
+                        "change": change.id.to_string(),
+                        "output": output.map(|o| o.to_string()),
+                    }),
+                );
+                Ok(())
+            }
+        }
+    }
+
     /// If what the instances were started for could not be stored, they
     /// go back to what the database says.
     async fn stored_or_resync(
@@ -434,7 +542,7 @@ impl<S: Store + 'static> Deployer<S> {
         let config = &self.inner.config;
         Ok(resolve(
             settings,
-            &version.plan.defaults,
+            version.plan.defaults(),
             &config.server_defaults,
             &config.operator_limits,
         )?
@@ -481,6 +589,28 @@ impl<S: Store + 'static> Deployer<S> {
         let space = self.space(space_id).await?;
         if if_revision.is_some_and(|revision| revision != space.revision) {
             return Err(StoreError::Conflict.into());
+        }
+        if space.kind == SpaceKind::Job {
+            // A job has no instances to replace: the settings are checked
+            // and stored, and the next run uses them.
+            let defaults = match self.active_version(&space).await? {
+                Some(version) => version.plan.defaults().clone(),
+                None => SpaceSettings::default(),
+            };
+            self.resolve_job(&settings, &defaults)?;
+            let gate = self.gate(space_id);
+            let _held = gate.lock().await;
+            let stored = self
+                .store_space(space_id, |s| s.settings = settings.clone())
+                .await?;
+            self.event(
+                "space.settings_changed",
+                space_id,
+                Some(user),
+                None,
+                json!({ "restart": false }),
+            );
+            return Ok(SettingsOutcome::Applied(Box::new(stored)));
         }
         let Some(version) = self.active_version(&space).await? else {
             // Nothing runs. The rules are checked without a content
@@ -660,6 +790,9 @@ impl<S: Store + 'static> Deployer<S> {
     /// spec.
     pub async fn restart(&self, space_id: SpaceId, user: UserId) -> Result<Change> {
         let space = self.space(space_id).await?;
+        if space.kind == SpaceKind::Job {
+            return Err(no_instances(&space));
+        }
         if space.active_version_id.is_none() {
             return Err(not_deployed(&space));
         }
@@ -706,6 +839,17 @@ fn not_deployed(space: &Space) -> Error {
         format!(
             "space `{}` has no active version; deploy it first",
             space.name
+        ),
+    )
+}
+
+fn no_instances(space: &Space) -> Error {
+    Error::new(
+        ErrorCode::RequestInvalid,
+        format!(
+            "space `{}` is a script or a document and has no instances to restart; start a \
+             run with `openseat run {}`",
+            space.name, space.name
         ),
     )
 }
