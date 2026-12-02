@@ -29,7 +29,7 @@ start() {
     # Many sockets at once are part of the load.
     ulimit -n "$(ulimit -Hn)"
     # As in the packaged unit: see packaging/openseat-hub.service.
-    MALLOC_ARENA_MAX=2 setsid "$bin/openseat-hub" serve --config "$work/hub.toml" \
+    MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072 MALLOC_MMAP_THRESHOLD_=131072 setsid "$bin/openseat-hub" serve --config "$work/hub.toml" \
         </dev/null >>"$work/hub.log" 2>&1 &
     echo $! >"$work/hub.pid"
 }

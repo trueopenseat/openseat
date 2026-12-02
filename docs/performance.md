@@ -328,6 +328,21 @@ flattens: 23.3 MB at the restart, 29.2 MB after 50 minutes, 30.6 MB after
 100, 30.9 MB after 138, and +0.2 MB in the last 40 minutes. So the setting
 makes the rise much smaller; this run does not show that the rise ends.
 
+**Fixed thresholds as well.** With a threshold set, the C library also
+stops raising by itself the size from which it gives memory straight back.
+Two runs of 24 minutes at twenty times the load, one after the other, both
+with two arenas:
+
+| | two arenas only | and `MALLOC_TRIM_THRESHOLD_=131072`, `MALLOC_MMAP_THRESHOLD_=131072` |
+| --- | --- | --- |
+| Hub memory, median of first and last | 30.5 MB, 32.1 MB (+5.1 %) | 26.9 MB, 27.6 MB (+2.4 %) |
+| Memory slope | +8.8 MB an hour: failed | +3.4 MB an hour: passed |
+
+The unit now sets all three. In both runs about 12 % of the requests were
+refused with `space.at_capacity`: at this speed the load opens more
+sessions for one user than the space allows. A run of hours with the three
+settings has not been made.
+
 **What is not shown.** The five-hour run has not been made again with the
 fix: the hosted machines stopped taking jobs the same day (a billing limit
 of the account). Whether the Hub's memory is level after more than two

@@ -1,0 +1,40 @@
+Samples: 84 (2 before the load, 72 under load, 10 after it).
+Load: ran 1445 s; the Hub was restarted at [175, 323, 497] s.
+Measured stretch: 35 samples over 11 minutes, Hub process 9222, after a warm-up of 240 s; first and last window 9 and 9 samples.
+
+                            before     first      last       min       max     after
+hub_rss_kb                   22332     26932     27568     26904     27812     27616
+hub_fds                         18        30        32        28        35        24
+hub_threads                      8        10        11        10        12        11
+helper_rss_kb                    -         -         -         -         -         -
+run_dirs                         0         7         8         6         9         0
+instance_procs                   0         7         8         6         9         0
+units_failed                     0         0         0         0         0         0
+events                           3      1255      2002      1140      2115      2153
+log_files                        0       210       335       191       353       276
+log_kb                           0      2244      3626      2034      3839      3762
+db_kb                          498      4875      5135      4807      5199      5199
+(before: the last sample before the first deployment; first, last, min, max: over
+ the measured stretch, first and last as medians; after: the last sample, spaces deleted)
+
+  a failure: 10:53:17 http soak-streamlit: RuntimeError('status 503, body b\'{"code":"space.at_capacity","message":"you have as many sessions open on this space as `max_sessions_per_user` allows; close one and try again","fault":"operator","request_id":"01a23663-28d7-765b-8ad6\'')
+  a failure: 10:53:18 http soak-streamlit: RuntimeError('status 503, body b\'{"code":"space.at_capacity","message":"you have as many sessions open on this space as `max_sessions_per_user` allows; close one and try again","fault":"operator","request_id":"01a23663-293d-7024-952d\'')
+  a failure: 10:53:18 http soak-streamlit: RuntimeError('status 503, body b\'{"code":"space.at_capacity","message":"you have as many sessions open on this space as `max_sessions_per_user` allows; close one and try again","fault":"operator","request_id":"01a23663-29a3-72fc-b9a9\'')
+  a failure: 10:53:18 http soak-streamlit: RuntimeError('status 503, body b\'{"code":"space.at_capacity","message":"you have as many sessions open on this space as `max_sessions_per_user` allows; close one and try again","fault":"operator","request_id":"01a23663-2a08-7133-b31b\'')
+  a failure: 10:53:18 websocket streamlit: InvalidStatus(Response(status_code=503, reason_phrase='Service Unavailable', headers=Headers([('content-type', 'application/json'), ('x-content-type-options', 'nosniff'), ('referrer-policy', 'no-referrer'), ('cache-control', 'no-store'), ('retry-after', '10'), ('x-openseat-request-id', '01a23663-2a21-767a-8be2-d0313517b0ac'), ('content-length', '215'), ('date', 'Wed, 02 Dec 2026 10:53:18 GMT')]), body=bytearray(b'{"code":"space.at_capacity","message":"you have as ma
+  a failure: 10:53:18 http soak-streamlit: RuntimeError('status 503, body b\'{"code":"space.at_capacity","message":"you have as many sessions open on this space as `max_sessions_per_user` allows; close one and try again","fault":"operator","request_id":"01a23663-2a6d-770c-b3d1\'')
+  a failure: 10:53:18 http soak-streamlit: RuntimeError('status 503, body b\'{"code":"space.at_capacity","message":"you have as many sessions open on this space as `max_sessions_per_user` allows; close one and try again","fault":"operator","request_id":"01a23663-2ad3-7396-851b\'')
+  a failure: 10:53:18 http soak-streamlit: RuntimeError('status 503, body b\'{"code":"space.at_capacity","message":"you have as many sessions open on this space as `max_sessions_per_user` allows; close one and try again","fault":"operator","request_id":"01a23663-2b39-7476-9850\'')
+  a failure: 10:53:18 http soak-streamlit: RuntimeError('status 503, body b\'{"code":"space.at_capacity","message":"you have as many sessions open on this space as `max_sessions_per_user` allows; close one and try again","fault":"operator","request_id":"01a23663-2b9e-7737-835f\'')
+  a failure: 10:53:18 http soak-streamlit: RuntimeError('status 503, body b\'{"code":"space.at_capacity","message":"you have as many sessions open on this space as `max_sessions_per_user` allows; close one and try again","fault":"operator","request_id":"01a23663-2c03-7488-a26a\'')
+Not judged: events grew by 2045 rows in 24 minutes of load (5185 an hour); logs: 353 files, 3839 kB; database 5199 kB.
+
+PASS  memory slope: +3400 kB/hour, which is +642 kB over the stretch; allowed 1362 kB (the larger of 512 kB/hour and 5 % of the median 27248 kB)
+PASS  memory level: median 26932 kB at first, 27568 kB at last: +2.4 %; allowed +10 %
+PASS  descriptors: median 30 at first, 32 at last; allowed +8
+PASS  threads: median 10 at first, 11 at last; allowed +8
+PASS  held resources: none of runtime directories, processes of instances grew by more than 2
+PASS  back to baseline: after the spaces were deleted nothing is held beyond what was there before
+FAIL  load: 103052 requests and sessions succeeded, 14338 failed (12.214 %; allowed 0.1 %); 75 redeploy, 73 settings, 71 cold, 3 restart; none of these failed; 44 failed while the Hub was restarting, which is expected
+
+VERDICT: FAILED (load)

@@ -23,8 +23,11 @@ Type=exec
 # The C library keeps freed memory in an arena for each thread that ever
 # allocated; with the defaults the Hub's resident memory rose by about
 # 5 MB an hour under light load while the memory it used stayed level
-# (docs/performance.md, "The long run"). Two arenas keep it level.
+# (docs/performance.md, "The long run"). Two arenas, and fixed thresholds
+# for giving memory back, make the rise much smaller.
 Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_TRIM_THRESHOLD_=131072
+Environment=MALLOC_MMAP_THRESHOLD_=131072
 User=openseat
 Group=openseat
 ExecStart=/usr/bin/openseat-hub serve --config /etc/openseat/hub.toml
