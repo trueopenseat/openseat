@@ -52,7 +52,7 @@ pub async fn deployment_out(
         id: deployment.id,
         space: space.clone(),
         bundle_id: deployment.bundle_id,
-        run_id: None,
+        run_id: deployment.run_id,
         state,
         // While it runs, the phase it is in; afterwards, the one that failed.
         phase: state.phase().or(error.as_ref().and_then(|e| e.phase)),

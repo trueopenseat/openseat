@@ -13,7 +13,8 @@ use openseat_deploy::SettingsOutcome;
 use openseat_store::model;
 use openseat_store::repo::{AccessRepo, DeploymentRepo, SpaceRepo, StoreError, UserRepo};
 use openseat_types::api::spaces::{
-    CreateSpace, Space, SpaceKind, SpaceListQuery, SpaceState, SpaceSummary, UpdateSpace,
+    CreateSpace, CurrentOutput, LastRun, Space, SpaceKind, SpaceListQuery, SpaceState,
+    SpaceSummary, UpdateSpace,
 };
 use openseat_types::api::tokens::Needed;
 use openseat_types::api::{Page, Timestamp};
@@ -66,15 +67,46 @@ fn url_of(app: &App, space: &model::Space) -> String {
         .url
 }
 
+fn kind_out(kind: model::SpaceKind) -> SpaceKind {
+    match kind {
+        model::SpaceKind::Service => SpaceKind::Service,
+        model::SpaceKind::Job => SpaceKind::Job,
+    }
+}
+
+/// What a script or a document is doing. `None` for a service.
+async fn job_of(app: &App, space: &model::Space) -> ApiResult<Option<openseat_deploy::JobStatus>> {
+    Ok(app.deployer.job_status(space).await?)
+}
+
 pub async fn space_out(app: &App, space: model::Space) -> ApiResult<Space> {
-    let (state, next_probe_at) = state_of(app, &space).await;
+    let job = job_of(app, &space).await?;
+    let (state, next_probe_at) = match &job {
+        Some(job) => (job.state, None),
+        None => state_of(app, &space).await,
+    };
+    let current_output = job
+        .as_ref()
+        .and_then(|job| job.current_output.as_ref())
+        .map(|output| CurrentOutput {
+            run_id: output.run_id,
+            version: u32::try_from(output.version_number).unwrap_or(u32::MAX),
+        });
+    let last_run = job
+        .as_ref()
+        .and_then(|job| job.last_run.as_ref())
+        .map(|run| LastRun {
+            id: run.id,
+            state: run.state,
+            reason: run.reason,
+        });
     Ok(Space {
         id: space.id,
-        current_output: None,
-        last_run: None,
+        current_output,
+        last_run,
         url: url_of(app, &space),
         content_type: space.content_type.clone(),
-        kind: SpaceKind::Service,
+        kind: kind_out(space.kind),
         owner: user_name(app, space.owner_id).await,
         visibility: space.visibility,
         state,
@@ -90,12 +122,15 @@ pub async fn space_out(app: &App, space: model::Space) -> ApiResult<Space> {
 }
 
 async fn summary_out(app: &App, space: model::Space) -> ApiResult<SpaceSummary> {
-    let (state, _) = state_of(app, &space).await;
+    let state = match job_of(app, &space).await? {
+        Some(job) => job.state,
+        None => state_of(app, &space).await.0,
+    };
     Ok(SpaceSummary {
         id: space.id,
         url: url_of(app, &space),
         content_type: space.content_type.clone(),
-        kind: SpaceKind::Service,
+        kind: kind_out(space.kind),
         owner: user_name(app, space.owner_id).await,
         visibility: space.visibility,
         state,

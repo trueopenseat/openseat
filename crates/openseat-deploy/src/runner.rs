@@ -463,7 +463,7 @@ impl<S: Store + 'static> Deployer<S> {
             .list_unfinished_runs()
             .await?
             .iter()
-            .any(|run| run.space_id == space.id && run.state == RunState::Running);
+            .any(|run| run.space_id == space.id);
         let state = if going {
             SpaceState::Running
         } else if space.active_version_id.is_none() {

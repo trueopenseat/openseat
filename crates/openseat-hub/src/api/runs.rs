@@ -1,0 +1,349 @@
+//! Runs of scripts and documents, their logs, and the outputs they
+//! published.
+
+use super::sse::{self, Sender};
+use super::{
+    ApiResult, Caller, Query, Role, accepted, invalid, not_found, ok, space_by_id_for, space_for,
+    user_name,
+};
+use crate::state::App;
+use axum::extract::{Path, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use openseat_exec::runs::run_log;
+use openseat_store::model;
+use openseat_store::repo::{DeploymentRepo, RunRepo};
+use openseat_types::api::deployments::{DeploymentLogQuery, LineEvent};
+use openseat_types::api::runs::{Output, Run, RunLogEvent, RunResultEvent};
+use openseat_types::api::tokens::Needed;
+use openseat_types::api::{LogStream, Page, PageQuery, Timestamp, page_limit};
+use openseat_types::id::{OutputId, RunId, SpaceName};
+use std::io::SeekFrom;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+/// How often a followed log is looked at for more.
+const POLL: Duration = Duration::from_millis(300);
+
+/// The longest line sent as one event. A longer one is sent in pieces.
+const MAX_LINE: usize = 64 * 1024;
+
+/// The output a run left, by its id: an output has the id of its run.
+fn output_id_of(run: RunId) -> Option<OutputId> {
+    run.to_string().parse().ok()
+}
+
+pub async fn run_out(app: &App, run: model::Run, space: &SpaceName) -> ApiResult<Run> {
+    // The render of a deployment that failed belongs to a version that
+    // was never made.
+    let version = app
+        .store
+        .version(run.version_id)
+        .await?
+        .and_then(|v| u32::try_from(v.number).ok());
+    let output_id = match output_id_of(run.id) {
+        Some(id) => app.store.output(id).await?.map(|output| output.id),
+        None => None,
+    };
+    let requested_by = match run.requested_by {
+        Some(user) => Some(user_name(app, user).await).filter(|name| !name.is_empty()),
+        None => None,
+    };
+    Ok(Run {
+        id: run.id,
+        space: space.clone(),
+        version,
+        trigger: run.trigger,
+        retry_of: run.retry_of,
+        attempt: u32::try_from(run.attempt).unwrap_or(1),
+        requested_by,
+        state: run.state,
+        exit_code: run.exit_code,
+        reason: run.reason,
+        message: run.message,
+        output_id,
+        created_at: Timestamp::from_millis(run.created_at),
+        started_at: run.started_at.map(Timestamp::from_millis),
+        finished_at: run.finished_at.map(Timestamp::from_millis),
+    })
+}
+
+pub async fn create(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(name): Path<String>,
+) -> ApiResult<Response> {
+    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Run).await?;
+    // Nothing of a bundle is started on a backend that lacks a protection
+    // the operator requires.
+    let missing = app.missing_protections();
+    if !missing.is_empty() {
+        let names: Vec<&str> = missing.iter().map(|p| p.as_str()).collect();
+        return Err(openseat_types::Error::new(
+            openseat_types::ErrorCode::IsolationProtectionMissing,
+            format!(
+                "This Hub cannot isolate content: the required protection(s) {} are missing. \
+                 The operator runs `openseat-hub check` to see what provides them.",
+                names.join(", ")
+            ),
+        )
+        .with_detail(serde_json::json!({ "missing": names }))
+        .into());
+    }
+    let run = app
+        .deployer
+        .request_run(granted.space.id, Some(caller.user_id()))
+        .await?;
+    Ok(accepted(&run_out(&app, run, &granted.space.name).await?))
+}
+
+pub async fn list(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(name): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> ApiResult<Response> {
+    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let limit = page_limit(query.limit);
+    let before = match &query.after {
+        Some(after) => Some(
+            after
+                .parse::<RunId>()
+                .map_err(|_| invalid("`after` is not the `next` of a page of this list."))?,
+        ),
+        None => None,
+    };
+    // One more than the page, to know whether another page follows.
+    let mut rows = app
+        .store
+        .list_runs(granted.space.id, before, limit + 1)
+        .await?;
+    let more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let next = if more {
+        rows.last().map(|run| run.id.to_string())
+    } else {
+        None
+    };
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        items.push(run_out(&app, row, &granted.space.name).await?);
+    }
+    Ok(ok(&Page { items, next }))
+}
+
+/// The run with this id, if the caller may see its space.
+async fn find(
+    app: &App,
+    caller: &Caller,
+    id: &str,
+    scope: Needed,
+) -> ApiResult<(model::Run, SpaceName)> {
+    let what = "run with this id";
+    let id: RunId = id.parse().map_err(|_| not_found(what))?;
+    let Some(run) = app.store.run(id).await? else {
+        return Err(not_found(what));
+    };
+    let granted = space_by_id_for(
+        app,
+        &caller.p,
+        run.space_id,
+        Role::Collaborator,
+        scope,
+        what,
+    )
+    .await?;
+    Ok((run, granted.space.name))
+}
+
+pub async fn get(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let (run, space) = find(&app, &caller, &id, Needed::Read).await?;
+    Ok(ok(&run_out(&app, run, &space).await?))
+}
+
+pub async fn cancel(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let (run, space) = find(&app, &caller, &id, Needed::Run).await?;
+    let run = app
+        .deployer
+        .cancel_run(run.id, Some(caller.user_id()))
+        .await?;
+    Ok(accepted(&run_out(&app, run, &space).await?))
+}
+
+pub async fn outputs(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(name): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> ApiResult<Response> {
+    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let current = app
+        .store
+        .current_output(granted.space.id)
+        .await?
+        .map(|output| output.id);
+    // Newest first, as the store lists them.
+    let items: Vec<Output> = app
+        .store
+        .list_outputs(granted.space.id)
+        .await?
+        .into_iter()
+        .map(|output| Output {
+            id: output.id,
+            run_id: output.run_id,
+            version: u32::try_from(output.version_number).unwrap_or(u32::MAX),
+            size: u64::try_from(output.size).unwrap_or(0),
+            file_count: u64::try_from(output.file_count).unwrap_or(0),
+            index_file: output.index_file,
+            current: Some(output.id) == current,
+            created_at: Timestamp::from_millis(output.created_at),
+        })
+        .collect();
+    Ok(ok(&super::page(
+        items,
+        |output| output.id.to_string(),
+        query.after.as_deref(),
+        query.limit,
+    )?))
+}
+
+/// Reads a run's log file from a byte offset, a line at a time.
+struct LogReader {
+    path: PathBuf,
+    offset: u64,
+    partial: Vec<u8>,
+}
+
+impl LogReader {
+    /// Sends what the file holds beyond what was sent. With `whole`, a
+    /// last line without its line break is sent too: nothing more will
+    /// come. `false` when the client has gone.
+    async fn drain(&mut self, sender: &Sender, whole: bool) -> bool {
+        // A log that is not there yet, or cannot be read, has no lines.
+        if let Ok(mut file) = tokio::fs::File::open(&self.path).await
+            && file.seek(SeekFrom::Start(self.offset)).await.is_ok()
+        {
+            let mut chunk = vec![0u8; 64 * 1024];
+            loop {
+                let read = match file.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => read,
+                };
+                self.partial.extend_from_slice(&chunk[..read]);
+                self.offset += read as u64;
+                if !self.send_lines(sender, false).await {
+                    return false;
+                }
+            }
+        }
+        self.send_lines(sender, whole).await
+    }
+
+    async fn send_lines(&mut self, sender: &Sender, whole: bool) -> bool {
+        loop {
+            let end = self.partial.iter().position(|b| *b == b'\n');
+            let (line, consumed) = match end {
+                Some(end) => (&self.partial[..end], end + 1),
+                None if self.partial.len() >= MAX_LINE => (&self.partial[..MAX_LINE], MAX_LINE),
+                None if whole && !self.partial.is_empty() => {
+                    (&self.partial[..], self.partial.len())
+                }
+                None => return true,
+            };
+            let text = String::from_utf8_lossy(line);
+            let mut frame = RunLogEvent::Line(LineEvent {
+                // Both streams of a run go to one file.
+                stream: LogStream::Stdout,
+                text: text.trim_end_matches('\r').to_owned(),
+            })
+            .to_frame();
+            // Where the next line starts: a client that reconnects with
+            // this id gets the lines after it.
+            let next = self.offset - (self.partial.len() - consumed) as u64;
+            frame.id = Some(next.to_string());
+            self.partial.drain(..consumed);
+            if !sender.send(&frame).await {
+                return false;
+            }
+        }
+    }
+}
+
+fn result_of(run: &model::Run) -> RunLogEvent {
+    RunLogEvent::Result(RunResultEvent {
+        state: run.state,
+        reason: run.reason,
+        exit_code: run.exit_code,
+        message: run.message.clone(),
+    })
+}
+
+pub async fn log(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(id): Path<String>,
+    Query(query): Query<DeploymentLogQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let (run, _) = find(&app, &caller, &id, Needed::Read).await?;
+    // A client that reconnects says where it was; the stream goes on
+    // from there.
+    let offset = sse::last_event_id(&headers)
+        .and_then(|id| id.parse::<u64>().ok())
+        .unwrap_or(0);
+    let mut reader = LogReader {
+        path: run_log(&app.layout, run.id),
+        offset,
+        partial: Vec::new(),
+    };
+    let id = run.id;
+    let space = run.space_id;
+    if !query.follow.unwrap_or(false) {
+        // What there is now. The result is sent only if the run is over.
+        return Ok(sse::stream(move |sender: Sender| async move {
+            let over = run.state.is_terminal();
+            if reader.drain(&sender, over).await && over {
+                let _ = sender.send(&result_of(&run).to_frame()).await;
+            }
+        }));
+    }
+    let producer = Arc::clone(&app);
+    super::follow::stream(&app, &caller, space, move |sender: Sender| async move {
+        let app = producer;
+        loop {
+            // The state is read before the file: what a run wrote before
+            // it ended is then in the file when its end is seen.
+            let now = match app.store.run(id).await {
+                Ok(Some(run)) => run,
+                // Its record is gone, or the database does not answer:
+                // the client connects again.
+                _ => return,
+            };
+            let over = now.state.is_terminal();
+            if !reader.drain(&sender, over).await {
+                return;
+            }
+            if over {
+                let _ = sender.send(&result_of(&now).to_frame()).await;
+                return;
+            }
+            if sender
+                .until_closed(tokio::time::sleep(POLL))
+                .await
+                .is_none()
+            {
+                return;
+            }
+        }
+    })
+}

@@ -16,6 +16,7 @@ pub mod identities;
 pub mod instances;
 pub mod logs;
 pub mod meta;
+pub mod runs;
 pub mod secrets;
 pub mod spaces;
 pub mod sse;
@@ -515,8 +516,9 @@ pub fn router(app: Arc<App>) -> Router {
         access as t_access, admin as t_admin, auth as t_auth, bundles as t_bundles,
         changes as t_changes, content_types as t_types, deployments as t_deployments,
         device as t_device, groups as t_groups, identities as t_identities,
-        instances as t_instances, logs as t_logs, meta as t_meta, secrets as t_secrets,
-        spaces as t_spaces, tokens as t_tokens, users as t_users, versions as t_versions,
+        instances as t_instances, logs as t_logs, meta as t_meta, runs as t_runs,
+        secrets as t_secrets, spaces as t_spaces, tokens as t_tokens, users as t_users,
+        versions as t_versions,
     };
     let detect_limit = t_types::MAX_DETECT_CONTENT_BYTES * 2 + t_types::MAX_DETECT_FILES * 512;
     let api = Router::new()
@@ -540,6 +542,12 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_versions::LIST, versions::list)
         .mount(&t_versions::ACTIVATE, versions::activate)
         .mount(&t_changes::GET, changes::get)
+        .mount(&t_runs::CREATE, runs::create)
+        .mount(&t_runs::LIST, runs::list)
+        .mount(&t_runs::GET, runs::get)
+        .mount(&t_runs::CANCEL, runs::cancel)
+        .mount(&t_runs::LOG, runs::log)
+        .mount(&t_runs::OUTPUTS, runs::outputs)
         .mount(&t_instances::LIST, instances::list)
         .mount(&t_instances::RESTART, instances::restart)
         .mount(&t_logs::LOGS, logs::logs)

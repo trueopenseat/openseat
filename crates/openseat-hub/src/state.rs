@@ -224,9 +224,11 @@ impl StoreResolver {
             // Not a space setting in this release.
             allowed_origins: Vec::new(),
         };
-        if let Some(version) = version {
-            route.slot_unit = version.plan.slot_unit;
-            if let Ok(settings) = effective_settings(&space.settings, &version.plan, &self.deploy) {
+        // A script or a document has no instance to route to: its output
+        // is served as files, and these values are not used either.
+        if let Some(plan) = version.as_ref().and_then(|version| version.plan.service()) {
+            route.slot_unit = plan.slot_unit;
+            if let Ok(settings) = effective_settings(&space.settings, plan, &self.deploy) {
                 route.identity = settings.identity;
                 route.request_timeout = settings.request_timeout.as_std();
             }
