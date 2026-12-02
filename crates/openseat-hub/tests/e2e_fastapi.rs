@@ -168,13 +168,22 @@ fn a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart() {
             ("Cookie", "openseat_state=another"),
         ],
     );
-    assert!(matches!(forged.status, 400 | 403), "{}", forged.status);
+    // The refusal is a redirect to a page whose address has no code.
+    assert_eq!(forged.status, 302, "{}", forged.text());
+    assert_eq!(forged.header("location"), Some("/.openseat/refused"));
     assert!(
         forged
             .set_cookies()
             .iter()
             .all(|c| !c.starts_with("openseat_content="))
     );
+    let refused = hub.space(
+        SPACE,
+        "GET",
+        "/.openseat/refused",
+        &[("Accept", "text/html")],
+    );
+    assert_eq!(refused.status, 403);
 
     // G-5: the application never sees the Hub's cookies, the token, or
     // identity headers the client made up.
