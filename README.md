@@ -45,10 +45,11 @@ from source, or build the package yourself.
     packages of Posit Package Manager.
 
 Before it is used for code you do not trust, know what has **not** been
-done: no person but its authors has read the helper and the proxy; it has
-run on Ubuntu 24.04 x86_64 only, never on another distribution, on aarch64,
-or with AppArmor confining `pasta`; instances have IPv4 only; the longest
-run under load was 30 minutes, not the 24 hours a release needs
+done: no person but its authors has read the helper and the proxy; it is
+installed and fully tested on Ubuntu 24.04 x86_64 only (the helper's tests
+also pass on aarch64 and with the systemd of Debian 13 and RHEL 9, see
+[docs/platforms.md](./docs/platforms.md)); instances have IPv4 only; the
+longest run under load was 30 minutes, not the 24 hours a release needs
 ([docs/performance.md](./docs/performance.md)); nothing is signed, because
 the project has no release key yet. Two independent readings by an
 automated reviewer, one of the running code and one of the helper and the

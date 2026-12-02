@@ -75,8 +75,11 @@ start and in `admin status`. Where all six hold, it says no such thing.
     links), touches nothing a link points to, and `prerm upgrade` clears
     nothing.
 *   Hosts with AppArmor profiles for instances. (Ubuntu 24.04 ships a
-    profile for `passt` but none that applies to `/usr/bin/pasta`; that
-    was read from the package, not tested with AppArmor active.)
+    profile for `passt` but none that applies to `/usr/bin/pasta`. The
+    CI host job confirms it: AppArmor is enforcing there with the `passt`
+    profile loaded and none for `pasta`, so the host tests pass on an
+    AppArmor system with `pasta` unconfined by it. A host whose AppArmor
+    does confine `pasta` has not been tried.)
 *   IPv6. Instances with `network = "allow"` have IPv4 only.
 *   Other distributions.
 *   A reading of the helper and the build proxy by a second person.
