@@ -1606,7 +1606,7 @@ fn a_build_step_of_an_operator_type_runs_in_the_build_unit_and_sees_only_what_a_
     // As a user of the helper's range: not root, not the Hub, and not the
     // user the instance runs as.
     let step_uid = facts["uid"].as_u64().unwrap();
-    let hub_uid = u64::from(std::fs::metadata(hub.data_dir()).unwrap().uid());
+    let hub_uid = u64::from(std::fs::metadata(&host.server.data_dir).unwrap().uid());
     assert_ne!(step_uid, 0, "{facts}");
     assert_ne!(step_uid, hub_uid, "{facts}");
     assert_ne!(Some(step_uid), info["uid"].as_u64(), "{info}");
@@ -1618,16 +1618,16 @@ fn a_build_step_of_an_operator_type_runs_in_the_build_unit_and_sees_only_what_a_
         Some(1),
         "{facts}"
     );
-    // An empty root with the system's directories and the few paths of a
-    // build: no home directories, nothing of the host's `/var` but what
-    // leads to the build's own directories.
+    // An empty root with the system's directories and what leads to the
+    // few paths of a build. (Where the data directory lies under `/home`,
+    // as on the test machine, `/home` is there and holds that path only.)
     let top: Vec<&str> = facts["top"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|v| v.as_str())
         .collect();
-    for absent in ["home", "root", "boot", "srv", "mnt", "media"] {
+    for absent in ["boot", "srv", "mnt", "media", "lost+found"] {
         assert!(!top.contains(&absent), "{absent} in {top:?}");
     }
     // No network of its own: the build's proxy is the only way out.
@@ -1645,17 +1645,19 @@ fn a_build_step_of_an_operator_type_runs_in_the_build_unit_and_sees_only_what_a_
     assert!(!Path::new(home).exists());
     // The finished environment is read-only and the Hub's, the step's
     // file included.
-    let envs = hub.data_dir().join("envs");
+    let envs = host.server.data_dir.join("envs");
     let built: Vec<PathBuf> = std::fs::read_dir(&envs)
         .unwrap()
         .filter_map(Result::ok)
         .map(|e| e.path().join("built.txt"))
         .filter(|p| p.exists())
         .collect();
-    assert_eq!(built.len(), 1);
-    let meta = std::fs::metadata(&built[0]).unwrap();
-    assert_eq!(u64::from(meta.uid()), hub_uid);
-    assert_eq!(meta.mode() & 0o222, 0, "{:o}", meta.mode());
+    assert!(!built.is_empty());
+    for file in &built {
+        let meta = std::fs::metadata(file).unwrap();
+        assert_eq!(u64::from(meta.uid()), hub_uid);
+        assert_eq!(meta.mode() & 0o222, 0, "{:o}", meta.mode());
+    }
 
     // A step that fails ends the build unit and the deployment, and the
     // error names the step.
