@@ -9,7 +9,9 @@ use crate::content_session::{self, CALLBACK_PATH, CookieKind, Cookies};
 use crate::forward::{self, BoxError, Finish, ProxyBody, Tracked};
 use crate::framing::FramingWatch;
 use crate::pages::{self, Page, PageText};
-use crate::resolve::{self, HostError, PathError, Resolved, SpaceResolver, SpaceRoute};
+use crate::resolve::{
+    self, ContentPathError, HostError, PathError, Resolved, SpaceResolver, SpaceRoute,
+};
 use crate::slots::{Connector, DispatcherSlots, Grant, Slot, Slots};
 use crate::upgrade::{self, WebSocketOptions};
 use crate::{framing, origin, rewrite, static_output};
@@ -73,6 +75,10 @@ pub struct ProxyConfig {
     /// served on it under `/s/<space>/`, and no host is a space host.
     /// For development only.
     pub same_origin_host: Option<String>,
+    /// `content.mode = "host"`: the content host. Every space is then
+    /// served on it, the address made from its name under `/s/<space>/`
+    /// and an alias under `/<alias>/`, and no other host is a space host.
+    pub content_host: Option<String>,
     /// `server.trusted_proxies`.
     pub trusted_proxies: Vec<IpAddr>,
     /// `server.allow_insecure_cookies`.
@@ -87,6 +93,7 @@ impl ProxyConfig {
         Self {
             content_domain: content_domain.into(),
             same_origin_host: None,
+            content_host: None,
             trusted_proxies: Vec::new(),
             allow_insecure_cookies: false,
             websocket: WebSocketOptions::default(),
@@ -103,12 +110,22 @@ impl ProxyConfig {
         }
     }
 
+    /// The settings of `host` mode: every space under a path of
+    /// `content_host`.
+    pub fn host_mode(content_host: impl Into<String>) -> Self {
+        Self {
+            content_host: Some(content_host.into()),
+            ..Self::new("")
+        }
+    }
+
     /// From the server configuration. Without a content domain no host is
     /// a space host.
     pub fn from_config(config: &HubConfig) -> Self {
         let base = match config.content.mode {
             ContentMode::Subdomain => Self::new(config.content.domain.clone().unwrap_or_default()),
             ContentMode::SameOrigin => Self::same_origin(config.server.hub_host.clone()),
+            ContentMode::Host => Self::host_mode(config.content.host.clone().unwrap_or_default()),
         };
         Self {
             trusted_proxies: config.server.trusted_proxies.clone(),
@@ -218,9 +235,14 @@ impl ProxyService {
     }
 
     /// Whether a host is a space host: one label under the content
-    /// domain. The listener sends such requests here. In `same-origin`
-    /// mode no host is one; see [`ProxyService::is_space_path`].
+    /// domain, or in `host` mode the content host. The listener sends
+    /// such requests here. In `same-origin` mode no host is one; see
+    /// [`ProxyService::is_space_path`].
     pub fn is_space_host(&self, host: &str) -> bool {
+        if let Some(content_host) = &self.inner.config.content_host {
+            let asked = resolve::normalize_host(host);
+            return asked.is_some() && asked == resolve::normalize_host(content_host);
+        }
         self.inner.config.same_origin_host.is_none()
             && !matches!(
                 resolve::space_of_host(host, &self.inner.config.content_domain),
@@ -399,12 +421,43 @@ impl ProxyService {
         // `base` is the path prefix of the space, empty at the root of a
         // host; `path` is the path inside the space, which the instance
         // is asked for.
-        let (label, base, path) = match &inner.config.same_origin_host {
+        // `alias_path` says, in `host` mode, which of the two forms the
+        // path has; the address found must be of that kind.
+        let mut alias_path = None;
+        let shared_host = inner
+            .config
+            .content_host
+            .as_ref()
+            .or(inner.config.same_origin_host.as_ref());
+        let (label, base, path) = match shared_host {
             None => match resolve::space_of_host(&forwarded.host, &inner.config.content_domain) {
                 Ok(label) => (label, String::new(), request.uri().path().to_owned()),
                 Err(HostError::NotContentHost) => return misdirected(rq).into(),
                 Err(HostError::NoSuchSpace) => return self.no_space(rq).into(),
             },
+            Some(content_host) if inner.config.content_host.is_some() => {
+                let asked = resolve::normalize_host(&forwarded.host);
+                if asked.is_none() || asked != resolve::normalize_host(content_host) {
+                    return misdirected(rq).into();
+                }
+                match resolve::address_of_content_path(request.uri().path()) {
+                    Ok(found) => {
+                        alias_path = Some(found.alias);
+                        (found.address, found.base, found.rest)
+                    }
+                    Err(ContentPathError::NotNormal) => {
+                        return self
+                            .fail_code(
+                                rq,
+                                Page::Error,
+                                ErrorCode::RequestInvalid,
+                                "The request's path is not valid: it has an encoded separator or a dot segment.",
+                            )
+                            .into();
+                    }
+                    Err(ContentPathError::NoSuchSpace) => return self.no_space(rq).into(),
+                }
+            }
             Some(hub_host) => {
                 let asked = resolve::normalize_host(&forwarded.host);
                 if asked.is_none() || asked != resolve::normalize_host(hub_host) {
@@ -432,6 +485,11 @@ impl ProxyService {
                     .into();
             }
         };
+        // On the content host the address made from a name is under
+        // `/s/`, and an alias is not: each address has one path.
+        if alias_path.is_some_and(|alias| alias != route.alias) {
+            return self.no_space(rq).into();
+        }
         rq.space = Some(route.name.as_str().to_owned());
         tracing::Span::current().record("openseat.space", route.name.as_str());
 
@@ -450,7 +508,12 @@ impl ProxyService {
             }
             .into();
         }
-        let cookies = inner.cookies.under(&base);
+        let cookies = if inner.config.content_host.is_some() {
+            inner.cookies.on_content_host(&base, route.space_id)
+        } else {
+            inner.cookies.under(&base)
+        };
+        let at = route.place();
 
         // 4. The reserved path is the Hub's and is never forwarded.
         if content_session::is_reserved(&path) {
@@ -482,7 +545,7 @@ impl ProxyService {
         // 7. Whether they may.
         let visitor = viewer.as_ref().map_or(Visitor::Anonymous, Visitor::Viewer);
         let page_request = request.method() == Method::GET && rq.html && !websocket;
-        match inner.access.may_open(visitor, route.space_id).await {
+        match inner.access.may_open(visitor, at).await {
             AccessDecision::Allow => {}
             AccessDecision::Unavailable => {
                 return self
@@ -509,14 +572,8 @@ impl ProxyService {
                     .uri()
                     .path_and_query()
                     .map_or("/", |target| target.as_str());
-                let begun = content_session::begin(
-                    inner.access.as_ref(),
-                    cookies,
-                    route.space_id,
-                    target,
-                    https,
-                )
-                .await;
+                let begun =
+                    content_session::begin(inner.access.as_ref(), cookies, at, target, https).await;
                 return match begun {
                     Ok(response) => response,
                     Err(error) => self.fail_code(rq, Page::Error, error.code, &error.message),
@@ -545,11 +602,7 @@ impl ProxyService {
             if content != StaticContent::NotAJob {
                 // Open to everyone: a shared cache may keep the answer.
                 let public = viewer.is_none()
-                    || inner
-                        .access
-                        .may_open(Visitor::Anonymous, route.space_id)
-                        .await
-                        == AccessDecision::Allow;
+                    || inner.access.may_open(Visitor::Anonymous, at).await == AccessDecision::Allow;
                 return self
                     .static_output(&request, rq, &content, &base, &path, public)
                     .await
@@ -630,7 +683,14 @@ impl ProxyService {
             parts.headers.insert(HOST, value);
         }
         // The instance is asked for the path inside the space: a prefix
-        // is removed, and stated in `X-Forwarded-Prefix`.
+        // is removed, unless the type's plan says it wants the path as the
+        // browser wrote it, and is stated in `X-Forwarded-Prefix`.
+        let stripped = !base.is_empty() && route.strip_prefix;
+        let path = if stripped || base.is_empty() {
+            path
+        } else {
+            format!("{base}{path}")
+        };
         let target = match parts.uri.query() {
             Some(query) => format!("{path}?{query}"),
             None => path,
@@ -678,6 +738,9 @@ impl ProxyService {
             let (mut parts, body) = response.into_parts();
             if !base.is_empty() {
                 rewrite::confine_to_prefix(&mut parts.headers, &base);
+            }
+            if stripped {
+                rewrite::prefix_location(&mut parts.headers, &base);
             }
             rewrite::response_headers(&mut parts.headers, &rq.id, &set_cookies, false);
             let finish = Finish {
@@ -893,7 +956,7 @@ impl ProxyService {
         let finished = content_session::finish(
             inner.access.as_ref(),
             cookies,
-            route.space_id,
+            route.place(),
             request.headers(),
             request.uri().query().unwrap_or(""),
             https,

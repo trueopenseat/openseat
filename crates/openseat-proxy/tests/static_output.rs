@@ -583,3 +583,66 @@ async fn under_a_path_prefix_a_directory_redirect_keeps_the_prefix() {
         400
     );
 }
+
+#[tokio::test]
+async fn in_host_mode_the_output_and_its_files_are_served_under_the_prefix_of_each_address() {
+    const HOST: &str = "apps.example-apps.com";
+    let dir = tempfile::tempdir().unwrap();
+    let slots = StubSlots::always(&dir.path().join("nobody"));
+    let hub = serve(slots, ProxyConfig::host_mode(HOST), true, dir).await;
+    let space = hub.resolver.add("report");
+    hub.resolver.alias("report", "weekly");
+    hub.access.public.lock().unwrap().insert(space);
+    let top = hub.dir.path().join("o1");
+    write(
+        &top,
+        "report.html",
+        "<script src=\"site_libs/app.js\"></script>",
+    );
+    write(&top, "site_libs/app.js", "let x = 1;");
+    write(&top, "chapters/index.html", "<p>chapters</p>");
+    hub.outputs.set(
+        space,
+        StaticContent::Output(OutputDir {
+            path: top,
+            index_file: "report.html".into(),
+            generation: "o1".into(),
+        }),
+    );
+    for prefix in ["/s/report", "/weekly"] {
+        // The bare prefix redirects, so that the page's relative
+        // addresses resolve beneath it.
+        let bare = get(HOST, prefix).send(hub.addr).await;
+        assert_eq!(bare.status, 308, "{prefix}");
+        assert_eq!(bare.header("location"), Some(format!("{prefix}/").as_str()));
+        let front = get(HOST, &format!("{prefix}/")).send(hub.addr).await;
+        assert_eq!(front.status, 200, "{prefix}");
+        assert!(front.text().contains("site_libs/app.js"));
+        let file = get(HOST, &format!("{prefix}/site_libs/app.js"))
+            .send(hub.addr)
+            .await;
+        assert_eq!(file.status, 200, "{prefix}");
+        assert_eq!(file.text(), "let x = 1;");
+        let dir = get(HOST, &format!("{prefix}/chapters"))
+            .send(hub.addr)
+            .await;
+        assert_eq!(dir.status, 307);
+        assert_eq!(
+            dir.header("location"),
+            Some(format!("{prefix}/chapters/").as_str())
+        );
+        // A path that would leave the output never reaches a file.
+        let escape = get(HOST, &format!("{prefix}/%2e%2e/%2e%2e/etc/passwd"))
+            .send(hub.addr)
+            .await;
+        assert_eq!(escape.status, 400, "{prefix}");
+    }
+    // The file of one address is not at the other form of path.
+    assert_eq!(
+        get(HOST, "/report/site_libs/app.js")
+            .send(hub.addr)
+            .await
+            .status,
+        404
+    );
+}

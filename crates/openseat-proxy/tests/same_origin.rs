@@ -54,7 +54,7 @@ async fn the_content_session_flow_runs_under_the_space_s_path_and_the_instance_s
     // The flow remembers the whole path, so that the way back is known.
     assert_eq!(
         hub.access.flows.lock().unwrap()[&state],
-        (space, "/s/sales/report?tab=2".to_owned())
+        (generated(space), "/s/sales/report?tab=2".to_owned())
     );
     assert!(upstream.seen().is_empty());
 
@@ -153,7 +153,7 @@ async fn a_return_path_outside_the_space_is_replaced_by_the_space_s_front_page()
             .flows
             .lock()
             .unwrap()
-            .insert(state.clone(), (space, path.to_owned()));
+            .insert(state.clone(), (generated(space), path.to_owned()));
         let callback = get(
             HUB,
             &format!("/s/sales/.openseat/callback?code={GOOD_CODE}&state={state}"),

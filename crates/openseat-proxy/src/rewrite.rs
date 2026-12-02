@@ -77,7 +77,9 @@ pub fn is_hub_cookie(name: &str) -> bool {
         .strip_prefix("__host-")
         .or_else(|| name.strip_prefix("__secure-"))
         .unwrap_or(&name);
-    COOKIE_BASES.contains(&base)
+    // In `host` mode the routing cookie is named after its space:
+    // `openseat_route_<space id>`.
+    COOKIE_BASES.contains(&base) || base.starts_with("openseat_route_")
 }
 
 /// The `Cookie` value an instance receives: what the client sent without
@@ -331,6 +333,31 @@ pub fn confine_to_prefix(headers: &mut HeaderMap, base: &str) {
     headers.remove(SET_COOKIE);
     for cookie in cookies {
         headers.append(SET_COOKIE, cookie);
+    }
+}
+
+/// Gives a `Location` that is a path on the same host the prefix the proxy
+/// removed from the request. An application that was asked for `/report`
+/// and redirects to `/login` means `<prefix>/login`: it never saw the
+/// prefix. A location that is a full address, one relative to the page,
+/// one with two leading slashes (another host), or one already under the
+/// prefix is left as it is.
+pub fn prefix_location(headers: &mut HeaderMap, base: &str) {
+    let Some(location) = headers.get(http::header::LOCATION) else {
+        return;
+    };
+    let value = location.as_bytes();
+    let is_path = value.first() == Some(&b'/') && value.get(1) != Some(&b'/');
+    let under = value
+        .strip_prefix(base.as_bytes())
+        .is_some_and(|rest| rest.is_empty() || matches!(rest[0], b'/' | b'?' | b'#'));
+    if !is_path || under || base.is_empty() {
+        return;
+    }
+    let mut prefixed = base.as_bytes().to_vec();
+    prefixed.extend_from_slice(value);
+    if let Ok(value) = HeaderValue::from_bytes(&prefixed) {
+        headers.insert(http::header::LOCATION, value);
     }
 }
 

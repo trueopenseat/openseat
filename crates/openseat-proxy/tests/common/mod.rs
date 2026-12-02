@@ -11,12 +11,14 @@ use openseat_proxy::{
     SpaceRoute,
 };
 use openseat_types::error::{Error, ErrorCode};
-use openseat_types::id::{ContentSessionId, InstanceId, SpaceId, SpaceName, TokenId, UserId};
+use openseat_types::id::{
+    AddressId, ContentSessionId, InstanceId, SpaceId, SpaceName, TokenId, UserId,
+};
 use openseat_types::plan::SlotUnit;
 use openseat_types::ports::{
     AccessDecider, AccessDecision, AuthCode, ContentSessionGrant, ContentSessionStart,
-    ContentSessionValue, Credential, OutputLocator, PortFuture, RedirectUrl, ReturnPath,
-    SignPurpose, Signer, StateValue, StaticContent, TokenValue, Viewer, Visitor,
+    ContentSessionValue, Credential, OutputLocator, Place, PortFuture, RedirectUrl, ReturnPath,
+    SessionScope, SignPurpose, Signer, StateValue, StaticContent, TokenValue, Viewer, Visitor,
 };
 use openseat_types::settings::Identity;
 use std::collections::{HashMap, HashSet};
@@ -71,6 +73,7 @@ impl Seen {
 /// * `/die-late`: promises 100 bytes, sends 10 and closes.
 /// * `/stream`: sends one chunk and then keeps the response open.
 /// * `/cookies`: sets cookies and headers an application should not.
+/// * `/go?<location>`: redirects to that location, as it is written.
 /// * a WebSocket upgrade: echoes every data frame.
 /// * anything else: `200` with the body `hello from <name>`.
 pub struct Upstream {
@@ -235,6 +238,12 @@ async fn serve_instance(
             .await?;
         return echo_frames(stream, pongs).await;
     }
+    // `/go?<location>`: a redirect to exactly that location.
+    if let Some(location) = path.strip_prefix("/go?") {
+        let answer =
+            format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n");
+        return stream.write_all(answer.as_bytes()).await;
+    }
     match path.as_str() {
         "/slow" => {
             if closed_within(&mut stream, Duration::from_secs(10)).await {
@@ -275,6 +284,8 @@ async fn serve_instance(
                       Set-Cookie: plain=2\r\n\
                       Set-Cookie: __Host-openseat_content=stolen; Path=/; Secure\r\n\
                       Set-Cookie: openseat_route=stolen\r\n\
+                      Set-Cookie: __Secure-openseat_route_0123=stolen; Path=/\r\n\
+                      Service-Worker-Allowed: /\r\n\
                       X-OpenSeat-Request-Id: forged\r\n\
                       X-OpenSeat-User: forged\r\n\
                       Connection: close, X-Private\r\n\
@@ -530,8 +541,10 @@ pub struct Access {
     pub grants: Mutex<HashSet<(UserId, SpaceId)>>,
     /// The database has been unreachable for too long.
     pub stale: AtomicBool,
-    /// Flows in progress: state to (space, return path).
-    pub flows: Mutex<HashMap<String, (SpaceId, String)>>,
+    /// Flows in progress: state to (address, return path).
+    pub flows: Mutex<HashMap<String, (Place, String)>>,
+    /// `host` mode: a flow ends in a session of the whole content host.
+    pub host_wide: AtomicBool,
     /// The user the Hub host would sign in.
     pub flow_user: Mutex<Option<(UserId, String)>>,
     counter: AtomicUsize,
@@ -557,11 +570,21 @@ impl Access {
         (user, self.session_for(user, name, space))
     }
 
+    /// A content session at the address made from the space's name.
     pub fn session_for(&self, user: UserId, name: &str, space: SpaceId) -> String {
+        self.session_with(user, name, SessionScope::Address(generated(space)))
+    }
+
+    /// A content session of the whole content host, as `host` mode has.
+    pub fn host_session(&self, user: UserId, name: &str) -> String {
+        self.session_with(user, name, SessionScope::Host)
+    }
+
+    pub fn session_with(&self, user: UserId, name: &str, scope: SessionScope) -> String {
         let value = format!("sess-{}", self.counter.fetch_add(1, Ordering::SeqCst));
         let credential = Credential::ContentSession {
             id: ContentSessionId::new(),
-            space_id: space,
+            scope,
         };
         self.sessions
             .lock()
@@ -590,12 +613,9 @@ impl AccessDecider for Access {
         Box::pin(async move { self.tokens.lock().unwrap().get(value.expose()).cloned() })
     }
 
-    fn may_open<'a>(
-        &'a self,
-        visitor: Visitor<'a>,
-        space_id: SpaceId,
-    ) -> PortFuture<'a, AccessDecision> {
+    fn may_open<'a>(&'a self, visitor: Visitor<'a>, at: Place) -> PortFuture<'a, AccessDecision> {
         Box::pin(async move {
+            let space_id = at.space_id;
             if self.public.lock().unwrap().contains(&space_id) {
                 return AccessDecision::Allow;
             }
@@ -606,10 +626,10 @@ impl AccessDecider for Access {
                 return AccessDecision::Deny;
             };
             if let Credential::ContentSession {
-                space_id: for_space,
+                scope: SessionScope::Address(issued_for),
                 ..
             } = viewer.credential
-                && for_space != space_id
+                && issued_for != at
             {
                 return AccessDecision::Deny;
             }
@@ -628,15 +648,16 @@ impl AccessDecider for Access {
 
     fn begin_content_session<'a>(
         &'a self,
-        space_id: SpaceId,
+        at: Place,
         return_path: &'a ReturnPath,
     ) -> PortFuture<'a, ContentSessionStart> {
         Box::pin(async move {
+            let space_id = at.space_id;
             let state = format!("state-{}", self.counter.fetch_add(1, Ordering::SeqCst));
             self.flows
                 .lock()
                 .unwrap()
-                .insert(state.clone(), (space_id, return_path.as_str().to_owned()));
+                .insert(state.clone(), (at, return_path.as_str().to_owned()));
             ContentSessionStart {
                 redirect: RedirectUrl::new(format!(
                     "https://hub.example.com/auth/authorize?space={space_id}&state={state}"
@@ -648,7 +669,7 @@ impl AccessDecider for Access {
 
     fn finish_content_session<'a>(
         &'a self,
-        space_id: SpaceId,
+        at: Place,
         code: &'a AuthCode,
         state: &'a StateValue,
     ) -> PortFuture<'a, openseat_types::error::Result<ContentSessionGrant>> {
@@ -660,17 +681,42 @@ impl AccessDecider for Access {
                 )
             };
             let flow = self.flows.lock().unwrap().remove(state.expose());
-            let (for_space, path) = flow.ok_or_else(refused)?;
-            if for_space != space_id || code.expose() != GOOD_CODE {
+            let (begun_at, path) = flow.ok_or_else(refused)?;
+            if begun_at != at || code.expose() != GOOD_CODE {
                 return Err(refused());
             }
             let (user, name) = self.flow_user.lock().unwrap().clone().ok_or_else(refused)?;
-            let session = self.session_for(user, &name, space_id);
+            let scope = if self.host_wide.load(Ordering::SeqCst) {
+                SessionScope::Host
+            } else {
+                SessionScope::Address(at)
+            };
+            let session = self.session_with(user, &name, scope);
             Ok(ContentSessionGrant {
                 session: ContentSessionValue::new(session),
                 return_path: ReturnPath::or_root(&path),
             })
         })
+    }
+
+    fn user_may_open<'a>(
+        &'a self,
+        user: UserId,
+        space_id: SpaceId,
+    ) -> PortFuture<'a, Option<bool>> {
+        Box::pin(async move {
+            (!self.stale.load(Ordering::SeqCst))
+                .then(|| self.grants.lock().unwrap().contains(&(user, space_id)))
+        })
+    }
+}
+
+/// The space at the address made from its name. In these tests that
+/// address has the id of the space, so that a test needs to keep one id.
+pub fn generated(space: SpaceId) -> Place {
+    Place {
+        space_id: space,
+        address_id: space.to_string().parse().unwrap(),
     }
 }
 
@@ -691,14 +737,29 @@ impl Resolver {
         id
     }
 
+    /// Gives a space a second address. Returns the address.
+    pub fn alias(&self, of: &str, alias: &str) -> Place {
+        let mut routes = self.routes.lock().unwrap();
+        let mut route = routes.get(of).unwrap().clone();
+        route.address_id = AddressId::new();
+        route.alias = true;
+        let at = route.place();
+        routes.insert(alias.to_owned(), route);
+        at
+    }
+
     pub fn change(&self, name: &str, change: impl FnOnce(&mut SpaceRoute)) {
         change(self.routes.lock().unwrap().get_mut(name).unwrap());
     }
 }
 
 pub fn route(name: &str) -> SpaceRoute {
+    let space_id = SpaceId::new();
     SpaceRoute {
-        space_id: SpaceId::new(),
+        space_id,
+        address_id: generated(space_id).address_id,
+        alias: false,
+        strip_prefix: true,
         name: name.parse::<SpaceName>().unwrap(),
         slot_unit: SlotUnit::Request,
         identity: Identity::Header,
@@ -752,6 +813,7 @@ impl OutputLocator for Outputs {
 // The proxy behind a real HTTP server.
 
 pub struct Hub {
+    pub proxy: ProxyService,
     pub outputs: Arc<Outputs>,
     pub addr: SocketAddr,
     pub access: Arc<Access>,
@@ -782,6 +844,7 @@ pub async fn serve(
     service.serve_outputs(outputs.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let proxy = service.clone();
     tokio::spawn(async move {
         loop {
             let Ok((stream, peer)) = listener.accept().await else {
@@ -803,6 +866,7 @@ pub async fn serve(
         }
     });
     Hub {
+        proxy,
         outputs,
         addr,
         access,

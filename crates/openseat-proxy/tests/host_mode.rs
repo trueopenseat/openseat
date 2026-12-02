@@ -1,0 +1,494 @@
+//! `content.mode = "host"`: every space on one content host, the address
+//! made from its name under `/s/<space>/` and an alias under `/<alias>/`.
+
+mod common;
+
+use common::*;
+use openseat_proxy::ProxyConfig;
+use openseat_types::id::UserId;
+use std::sync::atomic::Ordering;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+const HOST: &str = "apps.example-apps.com";
+const CONTENT: &str = "__Host-openseat_content";
+const STATE: &str = "__Host-openseat_state";
+
+async fn hub() -> (Hub, Upstream) {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start(dir.path(), "a");
+    let slots = StubSlots::always(&upstream.socket);
+    let hub = serve(slots, ProxyConfig::host_mode(HOST), true, dir).await;
+    hub.access.host_wide.store(true, Ordering::SeqCst);
+    (hub, upstream)
+}
+
+fn cookie_value(set_cookie: &str) -> &str {
+    set_cookie
+        .split(';')
+        .next()
+        .and_then(|pair| pair.split_once('='))
+        .map(|(_, value)| value)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_space_is_served_under_its_prefix_and_the_bare_prefix_redirects() {
+    let (hub, upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    hub.access.public.lock().unwrap().insert(space);
+
+    let bare = get(HOST, "/s/sales?x=1").send(hub.addr).await;
+    assert_eq!(bare.status, 308);
+    assert_eq!(bare.header("location"), Some("/s/sales/?x=1"));
+    assert!(upstream.seen().is_empty());
+
+    let page = get(HOST, "/s/sales/report/2?tab=1").send(hub.addr).await;
+    assert_eq!(page.status, 200, "{}", page.text());
+    let seen = upstream.last();
+    // The prefix is removed and stated.
+    assert_eq!(seen.request_line(), "GET /report/2?tab=1 HTTP/1.1");
+    assert_eq!(seen.headers("x-forwarded-prefix"), ["/s/sales"]);
+    assert_eq!(seen.header("x-forwarded-host").as_deref(), Some(HOST));
+    let front = get(HOST, "/s/sales/").send(hub.addr).await;
+    assert_eq!(front.status, 200);
+    assert_eq!(upstream.last().request_line(), "GET / HTTP/1.1");
+    // The host may carry a port, and its letters any case.
+    let cased = get("Apps.Example-Apps.com:8443", "/s/sales/x")
+        .send(hub.addr)
+        .await;
+    assert_eq!(cased.status, 200);
+}
+
+#[tokio::test]
+async fn an_alias_is_served_directly_under_the_root_and_a_name_only_under_s() {
+    let (hub, upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    hub.resolver.alias("sales", "shop");
+    hub.access.public.lock().unwrap().insert(space);
+
+    let bare = get(HOST, "/shop").send(hub.addr).await;
+    assert_eq!(bare.status, 308);
+    assert_eq!(bare.header("location"), Some("/shop/"));
+    let page = get(HOST, "/shop/cart").send(hub.addr).await;
+    assert_eq!(page.status, 200, "{}", page.text());
+    let seen = upstream.last();
+    assert_eq!(seen.request_line(), "GET /cart HTTP/1.1");
+    assert_eq!(seen.headers("x-forwarded-prefix"), ["/shop"]);
+    let forwarded = upstream.seen().len();
+
+    // Each address has one path: the name is not at the root, and the
+    // alias is not under `/s/`.
+    for target in ["/sales/", "/sales", "/s/shop/", "/s/shop"] {
+        let reply = get(HOST, target).send(hub.addr).await;
+        assert_eq!(reply.status, 404, "{target}");
+        assert_eq!(reply.json()["code"], "request.not_found", "{target}");
+    }
+    assert_eq!(upstream.seen().len(), forwarded);
+}
+
+#[tokio::test]
+async fn a_path_that_names_no_address_is_not_found_and_another_host_is_not_served() {
+    let (hub, upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    hub.access.public.lock().unwrap().insert(space);
+    for target in [
+        "/",
+        "/s",
+        "/s/",
+        "/s/nobody/",
+        "/nobody/",
+        "/s/Sales/",
+        "/s/%73ales/",
+        "/.openseat/callback",
+        "/s/.openseat/callback",
+        "/api/v1/meta",
+        "/auth/signin",
+        "/favicon.ico",
+    ] {
+        let reply = get(HOST, target).send(hub.addr).await;
+        assert_eq!(reply.status, 404, "{target}");
+        assert_eq!(reply.json()["code"], "request.not_found", "{target}");
+    }
+    // No other host is a space host in this mode: not a name under the
+    // content host, and not the Hub's.
+    for host in ["sales.apps.example-apps.com", "hub.example.com", "evil.net"] {
+        assert!(!hub.proxy.is_space_host(host), "{host}");
+        let reply = get(host, "/s/sales/").send(hub.addr).await;
+        assert_eq!(reply.status, 421, "{host}");
+    }
+    assert!(hub.proxy.is_space_host(HOST));
+    assert!(hub.proxy.is_space_host("APPS.example-apps.com:443"));
+    assert!(upstream.seen().is_empty());
+}
+
+#[tokio::test]
+async fn a_path_with_an_encoded_separator_or_a_dot_segment_is_refused_with_400() {
+    let (hub, upstream) = hub().await;
+    let sales = hub.resolver.add("sales");
+    hub.resolver.add("private");
+    hub.access.public.lock().unwrap().insert(sales);
+    for target in [
+        "/s/sales/../private/",
+        "/s/sales/%2e%2e/private/",
+        "/s/sales/.%2E/private/",
+        "/s/sales/./x",
+        "/s/sales/a%2Fb",
+        "/s/sales%2f../private/",
+        "/s/sales/a%5cb",
+        "/s/../s/private/",
+        "/s/sales/..",
+    ] {
+        let reply = get(HOST, target).send(hub.addr).await;
+        assert_eq!(reply.status, 400, "{target}: {}", reply.text());
+        assert_eq!(reply.json()["code"], "request.invalid", "{target}");
+    }
+    // Nothing reached an instance, of this space or of the private one.
+    assert!(upstream.seen().is_empty());
+    assert!(hub.slots.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_reserved_path_under_a_prefix_is_never_forwarded() {
+    let (hub, upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    hub.resolver.alias("sales", "shop");
+    hub.access.public.lock().unwrap().insert(space);
+    for target in [
+        "/s/sales/.openseat",
+        "/s/sales/.openseat/",
+        "/s/sales/.openseat/anything",
+        "/shop/.openseat/",
+        "/shop/.openseat/anything",
+    ] {
+        let reply = get(HOST, target).send(hub.addr).await;
+        assert_eq!(reply.status, 404, "{target}");
+    }
+    assert!(upstream.seen().is_empty());
+    // Deeper, the name is the application's.
+    let reply = get(HOST, "/s/sales/a/.openseat/callback")
+        .send(hub.addr)
+        .await;
+    assert_eq!(reply.status, 200);
+}
+
+#[tokio::test]
+async fn one_content_session_serves_the_host_and_access_is_checked_per_space() {
+    let (hub, upstream) = hub().await;
+    let sales = hub.resolver.add("sales");
+    let reports = hub.resolver.add("reports");
+    let secret = hub.resolver.add("secret");
+    hub.resolver.alias("reports", "weekly");
+    let alice = UserId::new();
+    for space in [sales, reports] {
+        hub.access.grants.lock().unwrap().insert((alice, space));
+    }
+    *hub.access.flow_user.lock().unwrap() = Some((alice, "alice".to_owned()));
+
+    // The flow: the state cookie is the content host's, and so is the
+    // session cookie it ends with.
+    let first = get(HOST, "/s/sales/report?tab=2")
+        .browser()
+        .send(hub.addr)
+        .await;
+    assert_eq!(first.status, 302, "{}", first.text());
+    let state_cookie = first.set_cookie(STATE).expect("a state cookie");
+    assert!(
+        state_cookie.ends_with("; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600"),
+        "{state_cookie}"
+    );
+    let state = cookie_value(state_cookie).to_owned();
+    let callback = get(
+        HOST,
+        &format!("/s/sales/.openseat/callback?code={GOOD_CODE}&state={state}"),
+    )
+    .browser()
+    .cookie(&format!("{STATE}={state}"))
+    .send(hub.addr)
+    .await;
+    assert_eq!(callback.status, 302, "{}", callback.text());
+    assert_eq!(callback.header("location"), Some("/s/sales/report?tab=2"));
+    let content = callback.set_cookie(CONTENT).expect("a content session");
+    assert!(
+        content.ends_with("; HttpOnly; Secure; SameSite=Lax; Path=/"),
+        "{content}"
+    );
+    let session = cookie_value(content).to_owned();
+    let cleared = callback.set_cookie(STATE).unwrap();
+    assert!(cleared.contains("Max-Age=0") && cleared.contains("Path=/;"));
+
+    // The one session opens every address of every space the viewer may
+    // open, without a second flow.
+    for target in ["/s/sales/", "/s/reports/", "/weekly/"] {
+        let page = get(HOST, target)
+            .browser()
+            .cookie(&format!("{CONTENT}={session}"))
+            .send(hub.addr)
+            .await;
+        assert_eq!(page.status, 200, "{target}: {}", page.text());
+        assert_eq!(
+            upstream.last().header("x-openseat-user").as_deref(),
+            Some("alice")
+        );
+        // The Hub's cookie is not passed to the application.
+        assert_eq!(upstream.last().header("cookie"), None);
+    }
+    // And never a space they may not open.
+    let forwarded = upstream.seen().len();
+    let denied = get(HOST, "/s/secret/")
+        .browser()
+        .cookie(&format!("{CONTENT}={session}"))
+        .send(hub.addr)
+        .await;
+    assert_eq!(denied.status, 403, "{}", denied.text());
+    assert_eq!(upstream.seen().len(), forwarded);
+    let _ = secret;
+}
+
+#[tokio::test]
+async fn a_flow_begun_at_one_address_cannot_be_finished_at_another() {
+    let (hub, upstream) = hub().await;
+    let sales = hub.resolver.add("sales");
+    let other = hub.resolver.add("other");
+    hub.resolver.alias("sales", "shop");
+    let alice = UserId::new();
+    for space in [sales, other] {
+        hub.access.grants.lock().unwrap().insert((alice, space));
+    }
+    *hub.access.flow_user.lock().unwrap() = Some((alice, "alice".to_owned()));
+    for callback_under in ["/s/other", "/shop"] {
+        let first = get(HOST, "/s/sales/").browser().send(hub.addr).await;
+        let state = cookie_value(first.set_cookie(STATE).unwrap()).to_owned();
+        let stolen = get(
+            HOST,
+            &format!("{callback_under}/.openseat/callback?code={GOOD_CODE}&state={state}"),
+        )
+        .browser()
+        .cookie(&format!("{STATE}={state}"))
+        .send(hub.addr)
+        .await;
+        assert_eq!(stolen.status, 403, "{callback_under}: {}", stolen.text());
+        assert!(stolen.set_cookie(CONTENT).is_none());
+    }
+    assert!(upstream.seen().is_empty());
+}
+
+#[tokio::test]
+async fn a_return_path_outside_the_address_is_replaced_by_its_front_page() {
+    let (hub, _upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    let at_alias = hub.resolver.alias("sales", "shop");
+    let alice = UserId::new();
+    hub.access.grants.lock().unwrap().insert((alice, space));
+    *hub.access.flow_user.lock().unwrap() = Some((alice, "alice".to_owned()));
+    for (n, (at, under, path, lands)) in [
+        (generated(space), "/s/sales", "/s/other/", "/s/sales/"),
+        (generated(space), "/s/sales", "/shop/x", "/s/sales/"),
+        (generated(space), "/s/sales", "/", "/s/sales/"),
+        (
+            generated(space),
+            "/s/sales",
+            "/s/sales/x?y=1",
+            "/s/sales/x?y=1",
+        ),
+        (at_alias, "/shop", "/s/sales/x", "/shop/"),
+        (at_alias, "/shop", "/shopping/", "/shop/"),
+        (at_alias, "/shop", "/shop/x", "/shop/x"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let state = format!("planted-{n}");
+        hub.access
+            .flows
+            .lock()
+            .unwrap()
+            .insert(state.clone(), (at, path.to_owned()));
+        let callback = get(
+            HOST,
+            &format!("{under}/.openseat/callback?code={GOOD_CODE}&state={state}"),
+        )
+        .browser()
+        .cookie(&format!("{STATE}={state}"))
+        .send(hub.addr)
+        .await;
+        assert_eq!(callback.status, 302, "{path}: {}", callback.text());
+        assert_eq!(callback.header("location"), Some(lands), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn an_application_s_cookies_stay_beneath_its_prefix_and_it_gets_no_service_worker_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start(dir.path(), "a");
+    let socket = upstream.socket.clone();
+    let slots = StubSlots::new(move |_| Plan::Grant {
+        socket: socket.clone(),
+        routing: Some("to-a".to_owned()),
+    });
+    let hub = serve(slots, ProxyConfig::host_mode(HOST), true, dir).await;
+    let space = hub.resolver.add("sales");
+    hub.resolver.alias("sales", "shop");
+    hub.access.public.lock().unwrap().insert(space);
+
+    for (target, prefix) in [("/s/sales/cookies", "/s/sales"), ("/shop/cookies", "/shop")] {
+        let reply = get(HOST, target).send(hub.addr).await;
+        assert_eq!(reply.status, 200);
+        let mut cookies = reply.headers("set-cookie");
+        cookies.sort_unstable();
+        // The application's cookie has its path forced beneath the prefix
+        // and no `Domain`; the Hub's names are not the application's to
+        // set; the routing cookie is the space's own, under the address.
+        assert_eq!(
+            cookies,
+            [
+                format!(
+                    "__Secure-openseat_route_{space}=to-a; HttpOnly; Secure; SameSite=Lax; Path={prefix}/"
+                ),
+                format!("app=1; Path={prefix}/; HttpOnly"),
+                "plain=2".to_owned(),
+            ],
+            "{target}"
+        );
+        assert_eq!(reply.header("service-worker-allowed"), None, "{target}");
+        assert_eq!(reply.header("x-app"), Some("kept"));
+    }
+    assert_eq!(hub.slots.held(), 0);
+}
+
+#[tokio::test]
+async fn the_routing_cookie_of_a_space_is_read_under_its_own_name_only() {
+    let (hub, _upstream) = hub().await;
+    let sales = hub.resolver.add("sales");
+    let other = hub.resolver.add("other");
+    for space in [sales, other] {
+        hub.access.public.lock().unwrap().insert(space);
+    }
+    let cookie = format!(
+        "__Secure-openseat_route_{sales}=for-sales; __Secure-openseat_route_{other}=for-other; \
+         __Secure-openseat_route=nameless; theme=dark"
+    );
+    get(HOST, "/s/sales/").cookie(&cookie).send(hub.addr).await;
+    assert_eq!(
+        hub.slots.last_request().routing.as_deref(),
+        Some("for-sales")
+    );
+    get(HOST, "/s/other/").cookie(&cookie).send(hub.addr).await;
+    assert_eq!(
+        hub.slots.last_request().routing.as_deref(),
+        Some("for-other")
+    );
+}
+
+#[tokio::test]
+async fn a_redirect_to_a_path_on_the_same_host_is_given_the_prefix_that_was_removed() {
+    let (hub, _upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    hub.resolver.alias("sales", "shop");
+    hub.access.public.lock().unwrap().insert(space);
+    for (asked, answered) in [
+        // A path the application wrote without knowing its prefix.
+        ("/s/sales/go?/login", "/s/sales/login"),
+        ("/s/sales/go?/", "/s/sales/"),
+        ("/s/sales/go?/a/b?x=1", "/s/sales/a/b?x=1"),
+        ("/shop/go?/login", "/shop/login"),
+        // A path that only begins like the prefix is not under it.
+        ("/s/sales/go?/s/salesman", "/s/sales/s/salesman"),
+        // One that is under the prefix already is the application's own
+        // doing: a type that knows its prefix writes it.
+        ("/s/sales/go?/s/sales/login", "/s/sales/login"),
+        ("/s/sales/go?/s/sales", "/s/sales"),
+        ("/s/sales/go?/s/sales?x=1", "/s/sales?x=1"),
+        // A full address, another host, and a location relative to the
+        // page are not paths on this host; they are left alone.
+        ("/s/sales/go?https://example.org/x", "https://example.org/x"),
+        ("/s/sales/go?//example.org/x", "//example.org/x"),
+        ("/s/sales/go?login", "login"),
+        ("/s/sales/go?../x", "../x"),
+        ("/s/sales/go??x=1", "?x=1"),
+    ] {
+        let reply = get(HOST, asked).send(hub.addr).await;
+        assert_eq!(reply.status, 302, "{asked}");
+        assert_eq!(reply.header("location"), Some(answered), "{asked}");
+    }
+}
+
+#[tokio::test]
+async fn a_type_that_keeps_the_prefix_is_asked_for_the_whole_path_and_its_redirects_are_its_own() {
+    let (hub, upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    hub.resolver
+        .change("sales", |route| route.strip_prefix = false);
+    hub.access.public.lock().unwrap().insert(space);
+
+    let page = get(HOST, "/s/sales/report?tab=2").send(hub.addr).await;
+    assert_eq!(page.status, 200);
+    let seen = upstream.last();
+    assert_eq!(seen.request_line(), "GET /s/sales/report?tab=2 HTTP/1.1");
+    assert_eq!(seen.headers("x-forwarded-prefix"), ["/s/sales"]);
+    // The bare prefix still redirects, and the reserved path is the Hub's.
+    assert_eq!(get(HOST, "/s/sales").send(hub.addr).await.status, 308);
+    let reserved = get(HOST, "/s/sales/.openseat/x").send(hub.addr).await;
+    assert_eq!(reserved.status, 404);
+}
+
+#[tokio::test]
+async fn a_request_from_a_page_of_another_site_is_refused_and_the_content_host_s_own_is_not() {
+    let (hub, upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    hub.access.public.lock().unwrap().insert(space);
+    for origin in [
+        "https://evil.net",
+        "https://hub.example.com",
+        "https://sales.apps.example-apps.com",
+        "null",
+    ] {
+        let reply = call("POST", HOST, "/s/sales/items")
+            .header("Origin", origin)
+            .body(b"x")
+            .send(hub.addr)
+            .await;
+        assert_eq!(reply.status, 403, "{origin}");
+        assert_eq!(reply.json()["code"], "auth.origin_refused");
+    }
+    assert!(upstream.seen().is_empty());
+    // Every space has the content host's origin: this the mode gives up.
+    let reply = call("POST", HOST, "/s/sales/items")
+        .header("Origin", "https://apps.example-apps.com")
+        .body(b"x")
+        .send(hub.addr)
+        .await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(upstream.last().request_line(), "POST /items HTTP/1.1");
+}
+
+#[tokio::test]
+async fn a_websocket_under_a_prefix_reaches_the_instance_at_the_path_inside_the_space() {
+    let (hub, upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    hub.access.public.lock().unwrap().insert(space);
+    let mut stream = TcpStream::connect(hub.addr).await.unwrap();
+    let request = format!(
+        "GET /s/sales/websocket/ HTTP/1.1\r\nHost: {HOST}\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\nOrigin: https://{HOST}\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        assert_eq!(stream.read(&mut byte).await.unwrap(), 1, "closed early");
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    stream
+        .write_all(&frame(0x1, b"ping me", true))
+        .await
+        .unwrap();
+    let (opcode, payload) = read_frame(&mut stream).await.unwrap();
+    assert_eq!((opcode, payload.as_slice()), (0x1, b"ping me".as_slice()));
+    let seen = upstream.last();
+    assert_eq!(seen.request_line(), "GET /websocket/ HTTP/1.1");
+    assert_eq!(seen.headers("x-forwarded-prefix"), ["/s/sales"]);
+}
