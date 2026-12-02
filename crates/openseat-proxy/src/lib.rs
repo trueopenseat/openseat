@@ -31,4 +31,4 @@ pub use framing::{FramingWatch, Guarded};
 pub use resolve::{Resolved, SpaceResolver, SpaceRoute};
 pub use service::{ConnInfo, ProxyConfig, ProxyService};
 pub use slots::{BoxIo, Connector, DispatcherSlots, Grant, Io, Slot, Slots};
-pub use upgrade::WebSocketOptions;
+pub use upgrade::{OpenAddresses, WebSocketOptions};

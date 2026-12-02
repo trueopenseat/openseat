@@ -384,6 +384,7 @@ pub async fn build_with_clock(
         resolver,
         metrics,
         signer,
+        open_addresses: Arc::default(),
         follows: Arc::default(),
     }))
 }
@@ -404,6 +405,7 @@ pub fn server(app: &Arc<App>) -> Arc<Server> {
     // A script or a document has no instance: the proxy serves what its
     // last run published.
     proxy.serve_outputs(Arc::new(app.deployer.outputs()));
+    proxy.close_with(Arc::clone(&app.open_addresses));
     Arc::new(Server {
         router: api::router(Arc::clone(app)),
         proxy,

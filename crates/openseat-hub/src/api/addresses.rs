@@ -6,6 +6,7 @@ use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_store::model;
+use openseat_store::repo::AddressRepo;
 use openseat_types::api::addresses::{AddAddress, Address, AddressKind};
 use openseat_types::api::tokens::Needed;
 use openseat_types::id::SpaceName;
@@ -72,6 +73,11 @@ pub async fn remove(
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
     let value = value_of(&value)?;
+    let before = app
+        .store
+        .address_by_value(value.as_str())
+        .await?
+        .filter(|address| address.space_id == granted.space.id);
     let removed = app
         .deployer
         .remove_alias(granted.space.id, caller.user_id(), &value)
@@ -80,6 +86,11 @@ pub async fn remove(
     // a removed alias stops serving at once.
     app.address_changed(&granted.space, value.as_str());
     removed?;
+    // What is open through the alias ends with it: from now on the
+    // address is not this space's, and may be another's tomorrow.
+    if let Some(address) = before {
+        app.open_addresses.close(address.id);
+    }
     Ok(no_content())
 }
 

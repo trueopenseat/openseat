@@ -74,6 +74,9 @@ pub struct App {
     pub signer: Arc<dyn Signer>,
     /// The Hub's own origin, as browsers see it.
     pub hub_origin: String,
+    /// The aliases with open WebSockets, which end when their alias is
+    /// removed.
+    pub open_addresses: Arc<openseat_proxy::OpenAddresses>,
     /// The streams users follow, to bound them.
     pub follows: Arc<crate::api::follow::Follows>,
 }
@@ -240,7 +243,8 @@ impl RouteCache {
 
     fn forget_space(&mut self, space: SpaceId) {
         self.generation += 1;
-        self.found.retain(|_, cached| cached.route.space_id != space);
+        self.found
+            .retain(|_, cached| cached.route.space_id != space);
         // A name that was not found may be an address of the space now.
         self.missing.clear();
     }

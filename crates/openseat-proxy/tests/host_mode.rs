@@ -617,3 +617,77 @@ async fn a_websocket_under_a_prefix_reaches_the_instance_at_the_path_inside_the_
     assert_eq!(seen.request_line(), "GET /websocket/ HTTP/1.1");
     assert_eq!(seen.headers("x-forwarded-prefix"), ["/s/sales"]);
 }
+
+/// Opens a WebSocket at `path` and checks that it echoes.
+async fn open_socket(hub: &Hub, path: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(hub.addr).await.unwrap();
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {HOST}\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\nOrigin: https://{HOST}\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        assert_eq!(stream.read(&mut byte).await.unwrap(), 1, "closed early");
+        head.push(byte[0]);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 101"));
+    stream.write_all(&frame(0x1, b"hello", true)).await.unwrap();
+    let (opcode, payload) = read_frame(&mut stream).await.unwrap();
+    assert_eq!((opcode, payload.as_slice()), (0x1, b"hello".as_slice()));
+    stream
+}
+
+#[tokio::test]
+async fn a_websocket_opened_through_an_alias_ends_when_the_alias_is_removed() {
+    let (hub, _upstream) = hub().await;
+    let open = std::sync::Arc::new(openseat_proxy::OpenAddresses::default());
+    hub.proxy.close_with(open.clone());
+    let space = hub.resolver.add("sales");
+    let at_alias = hub.resolver.alias("sales", "shop");
+    hub.access.public.lock().unwrap().insert(space);
+
+    let mut by_name = open_socket(&hub, "/s/sales/websocket/").await;
+    let mut by_alias = open_socket(&hub, "/shop/websocket/").await;
+    let mut second = open_socket(&hub, "/shop/websocket/").await;
+    assert_eq!(hub.slots.held(), 3);
+
+    // Removing some other address closes nothing.
+    open.close(generated(space).address_id);
+    by_alias
+        .write_all(&frame(0x1, b"still", true))
+        .await
+        .unwrap();
+    assert_eq!(read_frame(&mut by_alias).await.unwrap().1, b"still");
+
+    // The alias is removed: what is open through it ends, and its slots
+    // are given back.
+    open.close(at_alias.address_id);
+    for socket in [&mut by_alias, &mut second] {
+        let mut rest = Vec::new();
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            socket.read_to_end(&mut rest),
+        )
+        .await;
+        assert!(ended.is_ok(), "the WebSocket stayed open");
+    }
+    eventually("the slots to be given back", || hub.slots.held() == 1).await;
+    // The one through the name is not touched.
+    by_name.write_all(&frame(0x1, b"here", true)).await.unwrap();
+    assert_eq!(read_frame(&mut by_name).await.unwrap().1, b"here");
+
+    // The alias is added again, to this space or another: it starts with
+    // nothing open, and a later removal closes what was opened since.
+    let mut again = open_socket(&hub, "/shop/websocket/").await;
+    open.close(at_alias.address_id);
+    let mut rest = Vec::new();
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        again.read_to_end(&mut rest),
+    )
+    .await;
+    assert!(ended.is_ok(), "the WebSocket stayed open");
+}

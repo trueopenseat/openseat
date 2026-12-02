@@ -315,7 +315,10 @@ mod tests {
             }
         }
         for name in ["a--b", "abc--d", "ab-c-d", "a-b", "abc", "ab"] {
-            assert!(!name.parse::<SpaceName>().unwrap().has_encoded_form(), "{name}");
+            assert!(
+                !name.parse::<SpaceName>().unwrap().has_encoded_form(),
+                "{name}"
+            );
         }
     }
 

@@ -13,7 +13,7 @@ use crate::resolve::{
     self, ContentPathError, HostError, PathError, Resolved, SpaceResolver, SpaceRoute,
 };
 use crate::slots::{Connector, DispatcherSlots, Grant, Slot, Slots};
-use crate::upgrade::{self, WebSocketOptions};
+use crate::upgrade::{self, OpenAddresses, WebSocketOptions};
 use crate::{framing, origin, rewrite, static_output};
 use bytes::Bytes;
 use http::header::{
@@ -160,6 +160,8 @@ struct Inner {
     /// Where the outputs of job-kind spaces are. Unset: every space is
     /// forwarded to an instance.
     outputs: OnceLock<Arc<dyn OutputLocator>>,
+    /// The aliases with open WebSockets. Unset: none is watched.
+    open: OnceLock<Arc<OpenAddresses>>,
 }
 
 /// The proxy. Cheap to clone; one serves every connection.
@@ -237,6 +239,7 @@ impl ProxyService {
                 cookies,
                 metrics,
                 outputs: OnceLock::new(),
+                open: OnceLock::new(),
             }),
         }
     }
@@ -246,6 +249,13 @@ impl ProxyService {
     /// it listens.
     pub fn serve_outputs(&self, outputs: Arc<dyn OutputLocator>) {
         let _ = self.inner.outputs.set(outputs);
+    }
+
+    /// Makes the proxy close the WebSockets that are open through an alias
+    /// when `open` is told that the alias was removed. The first call
+    /// counts.
+    pub fn close_with(&self, open: Arc<OpenAddresses>) {
+        let _ = self.inner.open.set(open);
     }
 
     /// Whether a host is a space host: one label under the content
@@ -783,21 +793,38 @@ impl ProxyService {
             watch.set_opaque();
         }
         let options = inner.config.websocket;
+        // A WebSocket that came in through an alias ends when the alias
+        // is removed: from then on the address is not the space's.
+        let watched = inner
+            .open
+            .get()
+            .filter(|_| route.alias)
+            .map(|open| (Arc::clone(open), open.watch(route.address_id)));
+        let address_id = route.address_id;
         tokio::spawn(
             async move {
                 let joined = tokio::try_join!(client_upgrade, upstream_upgrade);
                 drop(connection);
                 match joined {
                     Ok((client, upstream)) => {
-                        upgrade::pump(
+                        let pump = upgrade::pump(
                             TokioIo::new(client),
                             TokioIo::new(upstream),
                             slot.as_ref(),
                             options,
-                        )
-                        .await;
+                        );
+                        match &watched {
+                            Some((_, closer)) => tokio::select! {
+                                () = pump => {}
+                                () = closer.closed() => {}
+                            },
+                            None => pump.await,
+                        }
                     }
                     Err(error) => tracing::debug!(%error, "a WebSocket upgrade did not complete"),
+                }
+                if let Some((open, closer)) = watched {
+                    open.done(address_id, closer);
                 }
                 // The slot is given back only now.
                 drop(slot);

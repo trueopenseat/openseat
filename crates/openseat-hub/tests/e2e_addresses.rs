@@ -123,7 +123,16 @@ fn an_alias_serves_its_space_and_follows_the_rules_for_addresses() {
         assert_eq!(code_of(&refused), "conflict.address_taken", "{taken}");
     }
     // What is not a name by the rule for space names is no address.
-    for bad in ["Shop", "a.b", "..", "a/b", "-x", "", "xn--80ak6aa92e", "ab--c"] {
+    for bad in [
+        "Shop",
+        "a.b",
+        "..",
+        "a/b",
+        "-x",
+        "",
+        "xn--80ak6aa92e",
+        "ab--c",
+    ] {
         let refused = add(&hub, OTHER, bad, &alice);
         assert_eq!(refused.status, 400, "{bad:?}: {}", refused.text());
     }
