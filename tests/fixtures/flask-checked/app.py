@@ -3,6 +3,7 @@
 of it, the header its path prefix arrived in, and what a build step left
 in its environment."""
 
+import json
 import os
 import sys
 import threading
@@ -33,6 +34,14 @@ def _built():
     try:
         with open(os.path.join(sys.prefix, "built.txt"), encoding="utf-8") as file:
             return file.read()
+    except OSError:
+        return None
+
+
+def _facts():
+    try:
+        with open(os.path.join(sys.prefix, "built-facts.json"), encoding="utf-8") as file:
+            return json.load(file)
     except OSError:
         return None
 
@@ -77,4 +86,6 @@ def info():
         forwarded_prefix=request.headers.get("X-Forwarded-Prefix"),
         path=request.path,
         built=_built(),
+        facts=_facts(),
+        uid=os.getuid(),
     )

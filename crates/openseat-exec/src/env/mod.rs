@@ -1338,6 +1338,238 @@ mod tests {
         }
     }
 
+    fn step(command: &[&str], env: &[(&str, &str)]) -> PlanStep {
+        PlanStep {
+            command: command.iter().map(|c| (*c).to_owned()).collect(),
+            env: env
+                .iter()
+                .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+                .collect(),
+        }
+    }
+
+    fn shared_spec(space: SpaceId) -> EnvironmentSpec {
+        EnvironmentSpec {
+            key: "a".repeat(64),
+            kind: EnvKind::PythonUvLock,
+            lockfile: "/data/bundles/s/b/uv.lock".into(),
+            interpreter: Interpreter {
+                version: "3.13.1".into(),
+                path: "/opt/python/3.13.1/bin/python3".into(),
+            },
+            build_id: BuildId::new(),
+            space_id: space,
+            private_space_id: None,
+            steps: Vec::new(),
+            bundle: None,
+        }
+    }
+
+    #[test]
+    fn build_steps_make_the_environment_private_to_the_space_and_the_bundle() {
+        let space = SpaceId::new();
+        let dir = Path::new("/data/bundles/s/b");
+        // Without steps nothing changes: the key every release computed.
+        let plain = with_steps(shared_spec(space), &[], dir, "b1");
+        assert_eq!(plain, shared_spec_like(&plain, space));
+        assert_eq!(plain.key, "a".repeat(64));
+        assert_eq!(plain.private_space_id, None);
+        assert_eq!(plain.bundle, None);
+
+        let steps = [step(
+            &["{env}/bin/python", "{bundle}/build.py"],
+            &[("A", "1")],
+        )];
+        let built = |space: SpaceId, steps: &[PlanStep], bundle: &str| {
+            with_steps(shared_spec(space), steps, dir, bundle)
+        };
+        let first = built(space, &steps, "b1");
+        assert!(is_key(&first.key));
+        assert_ne!(first.key, plain.key);
+        assert_eq!(first.private_space_id, Some(space));
+        assert_eq!(first.bundle.as_deref(), Some(dir));
+        assert_eq!(first.steps, steps);
+        // The same again is the same environment.
+        assert_eq!(built(space, &steps, "b1").key, first.key);
+        // Another space, another bundle, another step, another variable,
+        // another order: another environment.
+        let mut keys = vec![
+            first.key.clone(),
+            built(SpaceId::new(), &steps, "b1").key,
+            built(space, &steps, "b2").key,
+            built(
+                space,
+                &[step(
+                    &["{env}/bin/python", "{bundle}/other.py"],
+                    &[("A", "1")],
+                )],
+                "b1",
+            )
+            .key,
+            built(
+                space,
+                &[step(
+                    &["{env}/bin/python", "{bundle}/build.py"],
+                    &[("A", "2")],
+                )],
+                "b1",
+            )
+            .key,
+            built(
+                space,
+                &[step(&["{env}/bin/python", "{bundle}/build.py"], &[])],
+                "b1",
+            )
+            .key,
+            built(space, &[steps[0].clone(), steps[0].clone()], "b1").key,
+            // Parts cannot be shifted into each other.
+            built(
+                space,
+                &[step(&["{env}/bin/python {bundle}/build.py"], &[("A", "1")])],
+                "b1",
+            )
+            .key,
+            built(
+                space,
+                &[step(
+                    &["{env}/bin/python", "{bundle}/build.py", "A", "1"],
+                    &[],
+                )],
+                "b1",
+            )
+            .key,
+        ];
+        let all = keys.len();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), all);
+    }
+
+    fn shared_spec_like(spec: &EnvironmentSpec, space: SpaceId) -> EnvironmentSpec {
+        EnvironmentSpec {
+            build_id: spec.build_id,
+            ..shared_spec(space)
+        }
+    }
+
+    #[test]
+    fn the_steps_of_a_plan_are_placed_and_checked_before_anything_runs() {
+        let space = SpaceId::new();
+        let env_dir = Path::new("/data/envs/k");
+        let bundle = Path::new("/data/bundles/s/b");
+        let placed = |steps: &[PlanStep]| {
+            extra_steps(&with_steps(shared_spec(space), steps, bundle, "b"), env_dir)
+        };
+        let steps = placed(&[step(
+            &[
+                "{env}/bin/python",
+                "{bundle}/build.py",
+                "--out={env}/x",
+                "{{literal}}",
+            ],
+            &[("WHERE", "{bundle}/data")],
+        )])
+        .unwrap();
+        assert_eq!(
+            steps[0].command,
+            [
+                "/data/envs/k/bin/python",
+                "/data/bundles/s/b/build.py",
+                "--out=/data/envs/k/x",
+                "{literal}"
+            ]
+        );
+        assert_eq!(steps[0].env["WHERE"], "/data/bundles/s/b/data");
+        assert!(placed(&[]).unwrap().is_empty());
+        // A spec that was not made by a plan's check is checked here.
+        for program in ["make", "/bin/sh", "{env}/../x", "{socket}"] {
+            let error = placed(&[step(&[program], &[])]).unwrap_err();
+            assert_eq!(error.code, ErrorCode::PlanScriptError, "{program}");
+        }
+        let error = placed(&[step(&["/usr/bin/true"], &[("PATH", "/x")])]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PlanScriptError);
+        // Steps without a bundle to read.
+        let mut spec = with_steps(
+            shared_spec(space),
+            &[step(&["/usr/bin/true"], &[])],
+            bundle,
+            "b",
+        );
+        spec.bundle = None;
+        assert!(extra_steps(&spec, env_dir).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_local_runner_runs_the_steps_of_the_plan_after_its_own_and_says_which_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("build.log");
+        std::fs::write(&log, "").unwrap();
+        let job = |extra: Vec<PlanStep>| BuildJob {
+            build_id: BuildId::new(),
+            kind: EnvKind::PythonUvLock,
+            environment_key: "a".repeat(64),
+            interpreter: "/usr/bin/python3".into(),
+            proxy_port: 1,
+            steps: vec![BuildStep {
+                program: "/usr/bin/sh".into(),
+                args: vec!["-c".into(), "echo restore; echo first > order".into()],
+            }],
+            env: BTreeMap::from([
+                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+                ("OWNED".to_owned(), "by the build".to_owned()),
+            ]),
+            workdir: dir.path().to_path_buf(),
+            log: log.clone(),
+            timeout: Duration::from_secs(30),
+            extra,
+            bundle: Some(dir.path().to_path_buf()),
+        };
+        let good = job(vec![
+            step(
+                &["/usr/bin/sh", "-c", "echo \"$MODE $OWNED\" >> order"],
+                // The build's own variable is not replaced by a step's.
+                &[("MODE", "release"), ("OWNED", "by the step")],
+            ),
+            step(
+                &["/usr/bin/sh", "-c", "echo \"last ${MODE:-unset}\" >> order"],
+                &[],
+            ),
+        ]);
+        assert_eq!(
+            LocalRunner.run(&good).await.unwrap(),
+            BuildOutcome::Succeeded
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("order")).unwrap(),
+            "first\nrelease by the build\nlast unset\n"
+        );
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("openseat: build step 1 of 2 of the content type: /usr/bin/sh"));
+        assert_eq!(last_marked_step(&log), Some(2));
+
+        std::fs::write(&log, "").unwrap();
+        assert_eq!(last_marked_step(&log), None);
+        let bad = job(vec![
+            step(&["/usr/bin/true"], &[]),
+            step(&["/usr/bin/sh", "-c", "exit 7"], &[]),
+            step(&["/usr/bin/sh", "-c", "echo never >> order"], &[]),
+        ]);
+        // Step 2 of the plan is the third command of the build.
+        assert_eq!(
+            LocalRunner.run(&bad).await.unwrap(),
+            BuildOutcome::Failed {
+                step: 2,
+                code: Some(7)
+            }
+        );
+        assert_eq!(last_marked_step(&log), Some(2));
+        assert!(
+            !std::fs::read_to_string(dir.path().join("order"))
+                .unwrap()
+                .contains("never")
+        );
+    }
+
     #[test]
     fn the_key_is_stable() {
         let key = Parts::new().key();

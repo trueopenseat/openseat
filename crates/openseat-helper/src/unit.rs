@@ -2354,6 +2354,150 @@ mod tests {
         }
     }
 
+    fn plan_step(command: &[&str], env: &[(&str, &str)]) -> openseat_types::plan::PlanStep {
+        openseat_types::plan::PlanStep {
+            command: command.iter().map(|c| (*c).to_owned()).collect(),
+            env: env
+                .iter()
+                .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_steps_of_a_plan_run_after_the_restore_in_the_same_unit_with_the_bundle_read_only() {
+        let steps = [
+            plan_step(
+                &["/data/envs/k/bin/python", "/data/bundles/s/b/build.py"],
+                &[("MODE", "release")],
+            ),
+            plan_step(&["/usr/bin/make", "-C", "/data/bundles/s/b"], &[]),
+        ];
+        let plain = build(&host(), &build_params(Procedure::PythonUvLock, None)).unwrap();
+        let mut params = build_params(Procedure::PythonUvLock, None);
+        params.steps = &steps;
+        params.bundle = Some(dir("/data/bundles/s/b", 2049, 31));
+        let unit = build(&host(), &params).unwrap();
+        let commands = |unit: &Unit| match unit.get("ExecStartEx") {
+            Some(Value::Exec(commands)) => commands.clone(),
+            other => panic!("{other:?}"),
+        };
+        let (before, after) = (commands(&plain), commands(&unit));
+        // The restore's commands come first; the steps follow in order.
+        assert_eq!(after.len(), before.len() + 2);
+        for (with, without) in after.iter().zip(&before) {
+            assert_eq!(after_relay(with), after_relay(without));
+        }
+        let first = after_relay(&after[before.len()]);
+        assert_eq!(
+            first.argv[1..],
+            [
+                "relay",
+                "3128",
+                "/run/openseat/b/018f2b7e-0000-7000-8000-000000000001/p",
+                "step",
+                "1",
+                "2",
+                "MODE=release",
+                "--",
+                "/data/envs/k/bin/python",
+                "/data/bundles/s/b/build.py"
+            ]
+        );
+        let second = after_relay(&after[before.len() + 1]);
+        assert_eq!(
+            second.argv[4..],
+            [
+                "step",
+                "2",
+                "2",
+                "--",
+                "/usr/bin/make",
+                "-C",
+                "/data/bundles/s/b"
+            ]
+        );
+        // Every command, the restore's too, checks the bundle's mount.
+        for command in &after {
+            assert!(
+                command
+                    .argv
+                    .iter()
+                    .any(|a| a.ends_with("/data/bundles/s/b")),
+                "{command:?}"
+            );
+            // systemd expands nothing in a step's text.
+            assert_eq!(command.flags, ["no-env-expand"]);
+        }
+        // The bundle is read-only; what the unit may write is unchanged,
+        // and so is everything else about it.
+        assert!(binds(&unit, "BindReadOnlyPaths").contains(&"/data/bundles/s/b".to_owned()));
+        assert!(!binds(&plain, "BindReadOnlyPaths").contains(&"/data/bundles/s/b".to_owned()));
+        assert_eq!(binds(&unit, "BindPaths"), binds(&plain, "BindPaths"));
+        for property in &plain.properties {
+            if !["ExecStartEx", "BindReadOnlyPaths"].contains(&property.name) {
+                assert_eq!(
+                    unit.get(property.name),
+                    plain.get(property.name),
+                    "{}",
+                    property.name
+                );
+            }
+        }
+        assert_eq!(unit.properties.len(), plain.properties.len());
+    }
+
+    #[test]
+    fn a_step_whose_program_is_outside_the_environment_the_bundle_and_usr_makes_no_unit() {
+        let bundle = dir("/data/bundles/s/b", 2049, 31);
+        let unit_of = |steps: &[openseat_types::plan::PlanStep], with_bundle: bool| {
+            let mut params = build_params(Procedure::PythonUvLock, None);
+            params.steps = steps;
+            params.bundle = with_bundle.then_some(bundle);
+            build(&host(), &params).map(|_| ())
+        };
+        for program in [
+            "make",
+            "./x",
+            "/bin/sh",
+            "/etc/passwd",
+            "/usr",
+            "/data/envs/k",
+            "/data/envs/other/bin/python",
+            "/data/bundles/s/other/x",
+            "/data/envs/k/../../x",
+            "/usr/../bin/sh",
+            "/data/builds/b/project/x",
+            "/run/openseat/helper.sock",
+            "",
+        ] {
+            assert!(
+                unit_of(&[plan_step(&[program], &[])], true).is_err(),
+                "{program}"
+            );
+        }
+        unit_of(&[plan_step(&["/usr/bin/true"], &[])], true).unwrap();
+        // Steps without a bundle, a bundle without steps, too many steps,
+        // a variable the unit sets itself.
+        assert!(unit_of(&[plan_step(&["/usr/bin/true"], &[])], false).is_err());
+        assert!(unit_of(&[], true).is_err());
+        let many = vec![plan_step(&["/usr/bin/true"], &[]); 9];
+        assert!(unit_of(&many, true).is_err());
+        for name in [
+            "PATH",
+            "HTTPS_PROXY",
+            "LD_PRELOAD",
+            "UV_INDEX_URL",
+            "A=B",
+            "",
+        ] {
+            assert!(
+                unit_of(&[plan_step(&["/usr/bin/true"], &[(name, "x")])], true).is_err(),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn a_build_writes_to_its_two_directories_and_reaches_only_its_proxys_socket() {
         let unit = build(&host(), &build_params(Procedure::PythonUvLock, None)).unwrap();

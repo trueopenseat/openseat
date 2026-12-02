@@ -1116,6 +1116,127 @@ mod tests {
     }
 
     #[test]
+    fn the_steps_of_a_build_are_checked() {
+        let build_id = BuildId::new();
+        let key = "b".repeat(64);
+        let env = format!("/var/lib/openseat/envs/{key}");
+        let space = SpaceId::new();
+        let bundle = format!("/var/lib/openseat/bundles/{space}/{}", BuildId::new());
+        let step = |command: &[&str], env: &[(&str, &str)]| PlanStep {
+            command: command.iter().map(|c| (*c).to_owned()).collect(),
+            env: env
+                .iter()
+                .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+                .collect(),
+        };
+        let build = |steps: Vec<PlanStep>, bundle_path: Option<&str>| {
+            Operation::StartBuild {
+                steps,
+                bundle_path: bundle_path.map(PathBuf::from),
+                build_id,
+                lockfile: format!("/var/lib/openseat/builds/{build_id}/project/uv.lock").into(),
+                interpreter_path: "/opt/python/3.13.1/bin/python3".into(),
+                environment_key: key.clone(),
+                procedure: Procedure::PythonUvLock,
+                proxy_port: 40123,
+            }
+            .validate(&ctx())
+        };
+        let python = format!("{env}/bin/python");
+        let script = format!("{bundle}/build.py");
+        build(
+            vec![
+                step(&[&python, &script], &[("MODE", "release")]),
+                step(&["/usr/bin/make"], &[]),
+                step(&[&script], &[]),
+            ],
+            Some(&bundle),
+        )
+        .unwrap();
+        // The bundle: of a space, in the data directory, and only with
+        // steps.
+        for other in [
+            "/var/lib/openseat/bundles",
+            &format!("/var/lib/openseat/bundles/{space}"),
+            &format!("{bundle}/sub"),
+            &format!("/var/lib/openseat/bundles/{space}/../x/y"),
+            "/var/lib/openseat/db/a/b",
+            "/etc/a/b",
+            "bundles/a/b",
+        ] {
+            assert!(
+                build(vec![step(&["/usr/bin/make"], &[])], Some(other)).is_err(),
+                "{other}"
+            );
+        }
+        assert!(build(vec![step(&["/usr/bin/make"], &[])], None).is_err());
+        assert!(build(Vec::new(), Some(&bundle)).is_err());
+        // The program.
+        for program in [
+            "make",
+            "/bin/sh",
+            "/usr",
+            &env,
+            &bundle,
+            &format!("{env}/../x"),
+            &format!("/var/lib/openseat/envs/{}/bin/python", "c".repeat(64)),
+            "/var/lib/openseat/db/hub.sqlite",
+        ] {
+            assert!(
+                build(vec![step(&[program], &[])], Some(&bundle)).is_err(),
+                "{program}"
+            );
+        }
+        // The bounds.
+        assert!(build(vec![step(&[], &[])], Some(&bundle)).is_err());
+        assert!(build(vec![step(&["/usr/bin/make"], &[]); 9], Some(&bundle)).is_err());
+        build(vec![step(&["/usr/bin/make"], &[]); 8], Some(&bundle)).unwrap();
+        let long = "a".repeat(4097);
+        assert!(build(vec![step(&["/usr/bin/make", &long], &[])], Some(&bundle)).is_err());
+        assert!(build(vec![step(&["/usr/bin/make", "a\0b"], &[])], Some(&bundle)).is_err());
+        let arguments: Vec<&str> = std::iter::once("/usr/bin/make")
+            .chain(std::iter::repeat_n("a", 64))
+            .collect();
+        assert!(build(vec![step(&arguments, &[])], Some(&bundle)).is_err());
+        for name in [
+            "PATH",
+            "HOME",
+            "https_proxy",
+            "LD_LIBRARY_PATH",
+            "UV_CACHE_DIR",
+            "a b",
+        ] {
+            assert!(
+                build(
+                    vec![step(&["/usr/bin/make"], &[(name, "x")])],
+                    Some(&bundle)
+                )
+                .is_err(),
+                "{name}"
+            );
+        }
+        assert!(
+            build(
+                vec![step(&["/usr/bin/make"], &[("A", &long)])],
+                Some(&bundle)
+            )
+            .is_err()
+        );
+        // A request of an earlier Hub, without the fields, is read as a
+        // build without steps.
+        let old = serde_json::json!({"start_build": {"build_id": build_id,
+            "lockfile": format!("/var/lib/openseat/builds/{build_id}/project/uv.lock"),
+            "interpreter_path": "/opt/python/3.13.1/bin/python3",
+            "environment_key": key, "procedure": "python_uv_lock", "proxy_port": 40123}});
+        if let Ok(Operation::StartBuild {
+            steps, bundle_path, ..
+        }) = serde_json::from_value::<Operation>(old)
+        {
+            assert!(steps.is_empty() && bundle_path.is_none());
+        }
+    }
+
+    #[test]
     fn a_build_is_checked() {
         let build_id = BuildId::new();
         let good = |change: &dyn Fn(&mut Operation)| {

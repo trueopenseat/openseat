@@ -1538,3 +1538,136 @@ fn a_flask_space_of_an_operator_type_runs_in_a_sandboxed_unit_and_a_reload_leave
     delete_space(&hub, FLASK, &instance);
     let _ = std::fs::remove_file(types.join("flask.star"));
 }
+
+const BUILT: &str = "flask-built-on-systemd";
+
+/// An extra build step of an operator type (an unstable part of the
+/// content-type interface) on the systemd backend: the helper adds it to
+/// the build unit, so it runs as the build's user in the build's sandbox,
+/// reads the bundle, cannot write it, and reaches nothing but the build's
+/// proxy.
+#[test]
+fn a_build_step_of_an_operator_type_runs_in_the_build_unit_and_sees_only_what_a_build_sees() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Some(host) = host_or_skip() else { return };
+    let controllers = missing_controllers();
+    let five = [
+        "fs_isolation",
+        "distinct_identity",
+        "survives_hub_restart",
+        "network_policy",
+        "peer_isolation",
+    ];
+    let require = (!controllers.is_empty()).then_some(&five[..]);
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let types = PathBuf::from(TYPES_DIR);
+    assert!(
+        types.is_dir(),
+        "{TYPES_DIR} is missing; `scripts/host-tests.sh` makes it for the Hub's user"
+    );
+    let installed = types.join("flask-built.star");
+    std::fs::copy(fixtures.join("flask-checked/flask-built.star"), &installed).unwrap();
+    std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut hub = Hub::with_config(|_, port| {
+        format!(
+            "{}\n[content_types]\ndir = \"{TYPES_DIR}\"\n",
+            hub_config(&host, port, require),
+        )
+    });
+    let check = hub.operator(&["check"]);
+    assert_eq!(check.code, 0, "{}", check.all());
+    let otp = first_administrator(&hub);
+    hub.start();
+    sign_in_administrator(&hub, otp.as_deref());
+
+    let dir = hub.dir.path().join("projects").join(BUILT);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["pyproject.toml", "uv.lock"] {
+        std::fs::copy(fixtures.join("flask").join(name), dir.join(name)).unwrap();
+    }
+    for name in ["app.py", "build_step.py", "seed.txt"] {
+        std::fs::copy(fixtures.join("flask-checked").join(name), dir.join(name)).unwrap();
+    }
+    std::fs::write(
+        dir.join("openseat.toml"),
+        format!("schema_version = 1\n\n[space]\nname = \"{BUILT}\"\ntype = \"flask-built\"\n"),
+    )
+    .unwrap();
+    deploy(&hub, &dir);
+
+    let hub_jar = hub.browser_sign_in("admin", ADMIN_PASSWORD);
+    let (page, _jar) = hub.open_space(BUILT, "/info", &hub_jar);
+    assert_eq!(page.status, 200, "{}", page.text());
+    let info = page.json();
+    // The step ran, read the bundle's file and its own variable, and what
+    // it wrote into the environment is there for the instance.
+    assert_eq!(info["built"], "built-by-step:seed-1", "{info}");
+    let facts = &info["facts"];
+    // As a user of the helper's range: not root, not the Hub, and not the
+    // user the instance runs as.
+    let step_uid = facts["uid"].as_u64().unwrap();
+    let hub_uid = u64::from(std::fs::metadata(hub.data_dir()).unwrap().uid());
+    assert_ne!(step_uid, 0, "{facts}");
+    assert_ne!(step_uid, hub_uid, "{facts}");
+    assert_ne!(Some(step_uid), info["uid"].as_u64(), "{info}");
+    // The bundle was readable and not writable; of the space's bundles it
+    // saw this one alone.
+    assert_eq!(facts["bundle_writable"], false, "{facts}");
+    assert_eq!(
+        facts["bundles_of_the_space"].as_array().map(Vec::len),
+        Some(1),
+        "{facts}"
+    );
+    // An empty root with the system's directories and the few paths of a
+    // build: no home directories, nothing of the host's `/var` but what
+    // leads to the build's own directories.
+    let top: Vec<&str> = facts["top"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    for absent in ["home", "root", "boot", "srv", "mnt", "media"] {
+        assert!(!top.contains(&absent), "{absent} in {top:?}");
+    }
+    // No network of its own: the build's proxy is the only way out.
+    assert_eq!(facts["connects_directly"], false, "{facts}");
+    assert!(
+        facts["proxy"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("http://127.0.0.1:")),
+        "{facts}"
+    );
+    // Its home and its working directory are the build's scratch
+    // directory, which is gone.
+    let home = facts["home"].as_str().unwrap();
+    assert!(home.contains("/builds/"), "{facts}");
+    assert!(!Path::new(home).exists());
+    // The finished environment is read-only and the Hub's, the step's
+    // file included.
+    let envs = hub.data_dir().join("envs");
+    let built: Vec<PathBuf> = std::fs::read_dir(&envs)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path().join("built.txt"))
+        .filter(|p| p.exists())
+        .collect();
+    assert_eq!(built.len(), 1);
+    let meta = std::fs::metadata(&built[0]).unwrap();
+    assert_eq!(u64::from(meta.uid()), hub_uid);
+    assert_eq!(meta.mode() & 0o222, 0, "{:o}", meta.mode());
+
+    // A step that fails ends the build unit and the deployment, and the
+    // error names the step.
+    std::fs::write(dir.join("seed.txt"), "fail\n").unwrap();
+    let failed = hub.cli("admin", Some(&dir), &["deploy"], None);
+    assert_ne!(failed.code, 0, "{}", failed.all());
+    assert!(
+        failed.all().contains("build step 1 of the content type"),
+        "{}",
+        failed.all()
+    );
+    let instance = ready_instance(&hub, BUILT);
+    delete_space(&hub, BUILT, &instance);
+    let _ = std::fs::remove_file(&installed);
+}
