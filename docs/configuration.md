@@ -109,11 +109,15 @@ What the Hub does in this mode:
     `__Host-`, because a `__Host-` cookie cannot have such a path. The path
     is no protection against another space's page.
 *   `Set-Cookie` of an application: a `Path` outside `/s/<space>` gets the
-    prefix put in front. `Service-Worker-Allowed` is removed. A `Location`
-    header that is a path of the application's own, not under the prefix,
-    gets the prefix put in front.
+    prefix put in front. `Service-Worker-Allowed` and `Clear-Site-Data` are
+    removed. `Location`, `Content-Location`, the address in `Refresh` and
+    the targets in `Link` that are a path of the application's own, not
+    under the prefix, get the prefix put in front.
 *   An application that sets a cookie with the `__Host-` prefix loses it:
-    the browser refuses such a cookie with a path.
+    a browser accepts such a cookie only for the whole host, so the Hub
+    leaves it out and says so in its log once for each space.
+*   The details, and the same rules for `host` mode, are in
+    [addresses.md](./addresses.md#the-host-mode).
 
 ## `[isolation]`
 

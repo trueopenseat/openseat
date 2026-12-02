@@ -11,9 +11,13 @@
 use crate::slots::Slot;
 use http::header::{CONNECTION, UPGRADE};
 use http::{HeaderMap, Method};
-use std::sync::Mutex;
+use openseat_types::id::AddressId;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::Notify;
 use tokio::time::{Instant, MissedTickBehavior};
 
 /// A ping without a payload, as a server sends it: not masked.
@@ -127,6 +131,74 @@ impl Activity<'_> {
             *last = now;
             drop(last);
             self.slot.activity();
+        }
+    }
+}
+
+/// One address's signal to close.
+#[derive(Default)]
+pub(crate) struct Closer {
+    closed: AtomicBool,
+    notify: Notify,
+}
+
+impl Closer {
+    /// Returns once the address was closed, also when that happened
+    /// before the call.
+    pub(crate) async fn closed(&self) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        // Registered before the flag is read: a close in between is seen
+        // by one of the two.
+        notified.as_mut().enable();
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// The aliases that have WebSockets open, so that removing an alias can
+/// close them: a connection that was opened through an address does not
+/// outlive it. The hub creates one, gives it to the proxy and calls
+/// [`OpenAddresses::close`] when an alias is removed.
+#[derive(Default)]
+pub struct OpenAddresses(Mutex<HashMap<AddressId, Arc<Closer>>>);
+
+impl OpenAddresses {
+    /// Closes every WebSocket that is open through this address.
+    pub fn close(&self, address: AddressId) {
+        let closer = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&address);
+        if let Some(closer) = closer {
+            closer.closed.store(true, Ordering::SeqCst);
+            closer.notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn watch(&self, address: AddressId) -> Arc<Closer> {
+        Arc::clone(
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(address)
+                .or_default(),
+        )
+    }
+
+    /// Forgets an address nothing is open through any more.
+    pub(crate) fn done(&self, address: AddressId, closer: Arc<Closer>) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Two holders are left: this call's and the map's.
+        if Arc::strong_count(&closer) == 2
+            && map
+                .get(&address)
+                .is_some_and(|kept| Arc::ptr_eq(kept, &closer))
+        {
+            map.remove(&address);
         }
     }
 }

@@ -2849,31 +2849,146 @@ fn host_mode() -> crate::AuthConfig {
     config
 }
 
+/// What `authorize` answers in `host` mode: the form's target and its two
+/// fields.
+async fn posted(
+    hub: &Hub,
+    signed_in: &crate::session::SignIn,
+    space: &openseat_store::model::Space,
+    state: &StateValue,
+) -> (String, AuthCode, StateValue) {
+    let outcome = hub
+        .auth
+        .authorize(Some(&signed_in.value), space.id, state)
+        .await
+        .unwrap();
+    let Authorized::Post {
+        action,
+        code,
+        state,
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    (action.as_str().to_owned(), code, state)
+}
+
 #[tokio::test]
-async fn in_host_mode_the_flow_returns_under_the_prefix_of_the_address_on_the_content_host() {
+async fn in_host_mode_the_code_is_posted_to_the_root_of_the_content_host_and_is_in_no_address() {
     let hub = hub_with(host_mode()).await;
     let alice = hub.user("alice", ServerRole::Publisher).await;
     let space = hub.space("sales", &alice, Visibility::Private).await;
     let at_alias = hub.alias(&space, "shop").await;
     let signed_in = hub.sign_in("alice").await;
 
-    let start = hub
-        .auth
-        .begin_content_session(hub.at(&space).await, &ReturnPath::root());
-    let (address, _) = authorized(&hub, &signed_in, &space, &start.state).await;
-    assert_eq!(
-        address,
-        "https://apps.example-apps.com/s/sales/.openseat/callback"
+    let start = hub.auth.begin_content_session(
+        hub.at(&space).await,
+        &ReturnPath::new("/s/sales/report?x=1").unwrap(),
     );
+    let (action, code, state) = posted(&hub, &signed_in, &space, &start.state).await;
+    // The callback is outside every space's prefix, and carries nothing.
+    assert_eq!(action, "https://apps.example-apps.com/.openseat/callback");
+    assert_eq!(state, start.state);
+    let grant = hub.auth.finish_host_session(&code, &state).await.unwrap();
+    assert_eq!(grant.front, "/s/sales/");
+    assert_eq!(grant.return_path.as_str(), "/s/sales/report?x=1");
+
     // An alias is served directly under the root of the content host.
     let start = hub
         .auth
         .begin_content_session(at_alias, &ReturnPath::root());
-    let (address, _) = authorized(&hub, &signed_in, &space, &start.state).await;
-    assert_eq!(
-        address,
-        "https://apps.example-apps.com/shop/.openseat/callback"
-    );
+    let (action, code, state) = posted(&hub, &signed_in, &space, &start.state).await;
+    assert_eq!(action, "https://apps.example-apps.com/.openseat/callback");
+    let grant = hub.auth.finish_host_session(&code, &state).await.unwrap();
+    assert_eq!(grant.front, "/shop/");
+}
+
+#[tokio::test]
+async fn in_host_mode_a_code_is_used_up_by_its_first_presentation_whatever_came_with_it() {
+    use openseat_store::repo::AddressRepo;
+    let hub = hub_with(host_mode()).await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let space = hub.space("sales", &alice, Visibility::Private).await;
+    let other = hub.space("other", &alice, Visibility::Private).await;
+    let signed_in = hub.sign_in("alice").await;
+    let at = hub.at(&space).await;
+    let refused = |outcome: openseat_types::Result<openseat_types::ports::HostSessionGrant>| {
+        assert_eq!(outcome.unwrap_err().code, ErrorCode::AuthForbidden);
+    };
+
+    // With another flow's state, with no state, with a state nobody
+    // signed: refused, and the code is gone for the right state too.
+    let foreign = hub
+        .auth
+        .begin_content_session(hub.at(&other).await, &ReturnPath::root());
+    for wrong in [
+        foreign.state.clone(),
+        StateValue::new(""),
+        StateValue::new("made.up"),
+    ] {
+        let start = hub.auth.begin_content_session(at, &ReturnPath::root());
+        let (_, code, state) = posted(&hub, &signed_in, &space, &start.state).await;
+        refused(hub.auth.finish_host_session(&code, &wrong).await);
+        refused(hub.auth.finish_host_session(&code, &state).await);
+    }
+
+    // A second presentation of a code that worked.
+    let start = hub.auth.begin_content_session(at, &ReturnPath::root());
+    let (_, code, state) = posted(&hub, &signed_in, &space, &start.state).await;
+    hub.auth.finish_host_session(&code, &state).await.unwrap();
+    refused(hub.auth.finish_host_session(&code, &state).await);
+
+    // The callback of an address is no way in: it burns the code too.
+    let start = hub.auth.begin_content_session(at, &ReturnPath::root());
+    let (_, code, state) = posted(&hub, &signed_in, &space, &start.state).await;
+    let err = hub
+        .auth
+        .finish_content_session(at, &code, &state)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthForbidden);
+    refused(hub.auth.finish_host_session(&code, &state).await);
+
+    // Signed out between the two steps.
+    let start = hub.auth.begin_content_session(at, &ReturnPath::root());
+    let (_, code, state) = posted(&hub, &signed_in, &space, &start.state).await;
+    hub.auth.sign_out(signed_in.session.id).await.unwrap();
+    refused(hub.auth.finish_host_session(&code, &state).await);
+
+    // An alias removed between the two steps.
+    let signed_in = hub.sign_in("alice").await;
+    let at_alias = hub.alias(&space, "shop").await;
+    let start = hub
+        .auth
+        .begin_content_session(at_alias, &ReturnPath::root());
+    let (_, code, state) = posted(&hub, &signed_in, &space, &start.state).await;
+    hub.store
+        .delete_alias(space.id, "shop", hub.now())
+        .await
+        .unwrap();
+    refused(hub.auth.finish_host_session(&code, &state).await);
+}
+
+#[tokio::test]
+async fn where_spaces_have_hosts_of_their_own_nothing_is_exchanged_at_a_root_callback() {
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let space = hub.space("sales", &alice, Visibility::Private).await;
+    let signed_in = hub.sign_in("alice").await;
+    let (state, code) = hub.code_for(&signed_in, &space, "/").await;
+    let err = hub
+        .auth
+        .finish_host_session(&code, &state)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthForbidden);
+    // And the code is used up.
+    let err = hub
+        .auth
+        .finish_content_session(hub.at(&space).await, &code, &state)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthForbidden);
 }
 
 #[tokio::test]
@@ -2973,6 +3088,63 @@ async fn a_session_of_the_whole_host_opens_nothing_outside_host_mode() {
 }
 
 #[tokio::test]
+async fn a_change_of_a_group_or_of_an_account_through_the_api_is_not_hidden_by_the_cache() {
+    let hub = hub().await;
+    let root = hub.user("root", ServerRole::Admin).await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let bob = hub.user("bob", ServerRole::Viewer).await;
+    let cleo = hub.user("cleo", ServerRole::Viewer).await;
+    let team = hub.group("team", &[&bob, &cleo]).await;
+    let space = hub.space("sales", &alice, Visibility::Private).await;
+    hub.grant(&space, RulePrincipal::Group(team.id), SpaceRole::Viewer)
+        .await;
+    let admin = hub.principal(&root).await;
+    let decider = hub.auth.decider();
+    let at = hub.at(&space).await;
+
+    // Every entry concerned is in the cache and young.
+    let mut viewers = Vec::new();
+    for name in ["bob", "cleo"] {
+        let signed_in = hub.sign_in(name).await;
+        let content = hub.content_session(&signed_in, &space).await;
+        let viewer = decider.session(&content).await.unwrap();
+        assert_eq!(
+            decider.may_open(Visitor::Viewer(&viewer), at).await,
+            AccessDecision::Allow
+        );
+        viewers.push(viewer);
+    }
+
+    // Bob leaves the group: the next question, of a request or of the
+    // watch over the instances of single users, has the new answer.
+    hub.auth
+        .update_group(&admin, team.id, team.revision, "team", &[cleo.id])
+        .await
+        .unwrap();
+    assert_eq!(
+        decider.may_open(Visitor::Viewer(&viewers[0]), at).await,
+        AccessDecision::Deny
+    );
+    assert_eq!(decider.user_may_open(bob.id, space.id).await, Some(false));
+    assert_eq!(decider.user_may_open(cleo.id, space.id).await, Some(true));
+
+    // Cleo is disabled.
+    let change = UserChange {
+        disabled: Some(true),
+        ..UserChange::default()
+    };
+    hub.auth
+        .update_user(&admin, cleo.id, cleo.revision, change)
+        .await
+        .unwrap();
+    assert_eq!(decider.user_may_open(cleo.id, space.id).await, Some(false));
+    assert_eq!(
+        decider.may_open(Visitor::Viewer(&viewers[1]), at).await,
+        AccessDecision::Deny
+    );
+}
+
+#[tokio::test]
 async fn the_user_of_an_instance_is_checked_without_a_session() {
     let hub = hub().await;
     let alice = hub.user("alice", ServerRole::Publisher).await;
@@ -2999,7 +3171,16 @@ async fn the_user_of_an_instance_is_checked_without_a_session() {
     );
 
     // The rule is removed, and the account disabled, behind the cache's
-    // back: the answer changes when the entries are read again.
+    // back, as by another process. A request is decided on the entries
+    // read before for as long as they are young.
+    let bob_in = hub.sign_in("bob").await;
+    let bob_session = hub.content_session(&bob_in, &space).await;
+    let bob_viewer = cache.session(&bob_session).await.unwrap();
+    let at = hub.at(&space).await;
+    assert_eq!(
+        cache.may_open(Visitor::Viewer(&bob_viewer), at).await,
+        AccessDecision::Allow
+    );
     use openseat_store::repo::AccessRepo;
     hub.store
         .delete_access_rule(space.id, RulePrincipal::User(bob.id))
@@ -3008,15 +3189,24 @@ async fn the_user_of_an_instance_is_checked_without_a_session() {
     let mut disabled = hub.store.user(alice.id).await.unwrap().unwrap();
     disabled.disabled = true;
     hub.store.update_user(&disabled).await.unwrap();
-    hub.clock.advance(TTL - 1);
-    assert_eq!(cache.user_may_open(bob.id, space.id).await, Some(true));
-    hub.clock.advance(1);
+    assert_eq!(
+        cache.may_open(Visitor::Viewer(&bob_viewer), at).await,
+        AccessDecision::Allow
+    );
+    // This question is answered from the database, at once, and the
+    // answer is what the next request is decided on: a user whose
+    // instance is stopped on it does not get another on an old entry.
     assert_eq!(cache.user_may_open(bob.id, space.id).await, Some(false));
     assert_eq!(cache.user_may_open(alice.id, space.id).await, Some(false));
+    assert_eq!(
+        cache.may_open(Visitor::Viewer(&bob_viewer), at).await,
+        AccessDecision::Deny
+    );
 
     // Without the database, and past the time an entry is trusted, the
     // answer is not known. Nothing is stopped on such an answer.
     source.down.store(true, Ordering::SeqCst);
+    assert_eq!(cache.user_may_open(carol.id, space.id).await, Some(false));
     hub.clock.advance(MAX_STALE + 1);
     assert_eq!(cache.user_may_open(bob.id, space.id).await, None);
 }

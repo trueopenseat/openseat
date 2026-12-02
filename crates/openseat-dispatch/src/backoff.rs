@@ -98,6 +98,19 @@ impl Backoff {
         }
     }
 
+    /// Whether nothing would be lost by forgetting this history: no crash
+    /// within the window, and no back-off, or one whose probe has been due
+    /// for longer than the longest interval and was never asked for.
+    pub fn is_stale(&self, now: u64) -> bool {
+        match &self.active {
+            None => self
+                .crashes
+                .back()
+                .is_none_or(|at| now.saturating_sub(*at) > self.window),
+            Some(active) => !active.probing && now.saturating_sub(active.next_probe) > self.max,
+        }
+    }
+
     /// Ends the back-off and forgets earlier crashes. Returns true when a
     /// back-off was in effect.
     pub fn clear(&mut self) -> bool {

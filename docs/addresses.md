@@ -22,6 +22,12 @@ The rules:
 
 *   An alias follows the rule for space names: lower-case letters, digits and
     hyphens, at most 63 characters, starting with a letter.
+*   An alias, and the name of a new space, cannot have `--` as its third
+    and fourth characters, as in `xn--80ak6aa92e`. That is the form of an
+    encoded international host name, which a browser may show in another
+    script, so such an address could be made to look like another one. The
+    request is refused with `request.invalid`. A space that already has
+    such a name keeps it.
 *   An address belongs to one space at a time. An alias cannot be the name
     or an alias of another space, and no space can be created with a name
     that is an alias. When two people ask for the same alias at the same
@@ -53,12 +59,24 @@ $ openseat addresses remove sales shop
 | --- | --- |
 | `openseat addresses list [SPACE]` | Lists the addresses. Without a name it uses the space of `openseat.toml` in the current directory. |
 | `openseat addresses add <SPACE> <ALIAS>` | Adds an alias. It serves at once. |
-| `openseat addresses remove <SPACE> <ALIAS>` | Removes an alias. It stops serving at once: the address answers `404`, also for a browser that still has a session for it. The name is then free for any space. |
+| `openseat addresses remove <SPACE> <ALIAS>` | Removes an alias. It stops serving at once: the address answers `404`, also for a browser that still has a session for it, and the WebSockets opened through it are closed. The name is then free for any space. |
 | `openseat addresses set-primary <SPACE> <ADDRESS> [--no-wait]` | Makes an alias the primary address. Give the space's own name as `<ADDRESS>` to return to the address made from the name. |
 
 The address made from the name cannot be removed. The primary address cannot
 be removed either: choose another primary address first. Deleting a space
 removes all its addresses.
+
+There is no waiting time before a removed alias can be given to another
+space. A browser that visited the alias keeps what it stored for it:
+bookmarks, the cookies the earlier application set, and in `subdomain` mode
+everything else the browser keeps for a host, such as local storage and a
+registered service worker. The next holder of the alias receives those
+cookies and can read that storage, and a service worker of the earlier
+holder runs until the browser replaces it. The Hub's own content session
+for the address is not handed over: a session made for the removed alias
+is not accepted at the new one.
+Do not reuse an alias of a space whose application kept secrets in the
+browser for a space of another publisher.
 
 ### The primary address
 
@@ -87,6 +105,11 @@ made for one address is not accepted at another address, also not at another
 address of the same space.
 
 A new alias works at once on the Hub that made it. So does a removal.
+
+In every mode a path whose first segment inside the space is empty, such as
+`//example.org/x` on a space's host or `/s/sales//example.org/x` under a
+prefix, answers `404` and is not forwarded. An application that adds a
+closing `/` by redirect would otherwise send the browser to the other host.
 
 ## The `host` mode
 
@@ -131,20 +154,120 @@ What the Hub does in this mode:
 *   The application is asked for the path without the prefix. It receives
     the prefix in the `X-Forwarded-Prefix` header, in `OPENSEAT_BASE_PATH`
     and as `{base_path}` in its launch command.
-*   `.openseat/` directly under the prefix of an address is reserved for
-    the Hub and is never forwarded to the application.
+*   `.openseat/` directly under the prefix of an address, and `/.openseat/`
+    at the root of the content host, are reserved for the Hub and are never
+    forwarded to an application.
 *   There is one content session for the host, in a cookie for the whole
     host. It says who the browser is. Whether that user may open a space is
     checked for each space on every request.
+*   A browser without a content session is sent to the Hub. Once the user
+    is signed in there, the Hub shows a page with one button, "Continue".
+    The button sends a form to `/.openseat/callback` on the content host,
+    which sets the session cookie and redirects to the page asked for. The
+    button is needed once for each content session, not for each space. The
+    reason for this step is in
+    [How the content session is made](#how-the-content-session-is-made).
 *   The routing cookie of a space has the path of the address in use.
 *   `Set-Cookie` of an application: a `Path` outside the prefix gets the
-    prefix put in front, and `Domain` is removed. `Service-Worker-Allowed`
-    is removed. This keeps well-behaved applications apart. It does not
-    stop a script in a page from setting any cookie for the host.
-*   `Location` of an application: a redirect to a path of its own, such as
-    `/login`, gets the prefix put in front. A redirect that already starts
-    with the prefix, a relative one, and one to another site are not
-    changed.
+    prefix put in front, and `Domain` is removed. A cookie whose name
+    begins with `__Host-` is left out, because a browser accepts such a
+    cookie only for the whole host; the Hub's log says so once for each
+    space. Name the cookie differently, for example with `__Secure-`.
+*   `Service-Worker-Allowed` and `Clear-Site-Data` of an application are
+    removed. The first would let a space put a worker over other spaces,
+    the second would delete the cookies and the storage of every space.
+*   A header of an application that names a path of its own, such as
+    `/login`, gets the prefix put in front. The headers are `Location`,
+    `Content-Location`, the address in `Refresh`, and the targets in
+    `Link`. A value that already starts with the prefix in use, a relative
+    one, and one to another site are not changed. Through an alias, a path
+    that starts with the space's own address `/s/<space>` is written with
+    the alias instead, so that it does not come out as
+    `/<alias>/s/<space>/...`; a path that starts with another alias of the
+    space is not known to be the space's and gets the prefix like any
+    other path. Nothing in a body is changed.
+
+These rules keep well-behaved applications apart. They do not stop a script
+in a page: see the next section.
+
+### What a publisher can do to a viewer
+
+All spaces share one origin, and no header of the Hub changes that. A
+script in a page of one space, run in the browser of a viewer, can:
+
+*   send requests to every space that viewer may open and read the answers,
+    and so act as the viewer there for as long as the page is open, and
+    longer with a service worker under the space's own prefix;
+*   read and change what other spaces keep in local storage and in cookies
+    that are not `HttpOnly`;
+*   set a cookie for the whole host or for another space's path from
+    script. The rewriting of `Set-Cookie` covers headers only. An
+    application must not take a cookie's presence as proof of where it came
+    from;
+*   delete cookies and storage of the host from script.
+
+What it cannot do: read the content session cookie, which is `HttpOnly`;
+get a content session it could use outside the viewer's browser, as the
+next section explains; reach the Hub's pages or API as the viewer; or reach
+an instance of another user of a space with one instance per user from
+anywhere but that user's browser.
+
+### How the content session is made
+
+In `subdomain` mode the Hub hands the browser a one-time code in the address
+of a redirect to the space's host, and the space's host exchanges it for a
+session. The session is good for that one address, so a publisher gains
+nothing by getting hold of a code for an address of their own space.
+
+In `host` mode the session is good at every space of the host, and the
+content host is an origin that publishers' pages run on. A code in an
+address there could be read by such a page: by a service worker over the
+address, or from the error page a browser shows at that address when the
+request is made to fail before it reaches the Hub, which cookies of a
+sufficient size do. A publisher could start a flow on a machine of their
+own, send a viewer's browser to the Hub with that flow's state, read the
+code the Hub issues for the viewer, and exchange it on their own machine
+for the viewer's session. The Hub cannot tell that flow from one the
+viewer's browser started, because nothing the content host could mark the
+browser with is out of a publisher's reach.
+
+So in `host` mode the code is never in an address:
+
+*   The Hub's page holds the code in a form and the viewer sends it with
+    the button. The page is on the Hub's origin, which pages of the content
+    host cannot read. It cannot be framed (`X-Frame-Options: DENY`, and
+    `frame-ancestors 'none'`), and
+    `Cross-Origin-Opener-Policy: same-origin` cuts it off from a window
+    that opened it. It runs no script, which is why there is a button.
+*   The form goes to `/.openseat/callback` at the root of the content host.
+    No space's prefix covers the root, and `Service-Worker-Allowed` is
+    removed from every application's answer, so no worker of a space sees
+    the request. A page cannot read the body of a navigation.
+*   The content host takes the form only when the browser says it comes
+    from the Hub's origin (the `Origin` header). No page of a space can make
+    a browser deliver a code, so a publisher cannot sign a viewer in as
+    somebody else either.
+*   The code works once, for one minute. It is used up by the first
+    request that presents it, whatever else is wrong with that request.
+*   Every outcome of the callback is a redirect: to the page asked for, or
+    to `/.openseat/refused`, a page that says the sign-in did not complete.
+    No page is shown at an address or after a request that carried a code.
+*   The space and the address come from the state, which the Hub signed
+    when the flow began. The page the browser returns to is a path under
+    that address.
+*   The session reaches the browser in an `HttpOnly` cookie and is removed
+    from every request before it goes to an application.
+
+In this mode the content host sets no state cookie when a flow begins: a
+browser does not send such a cookie with a form from another site, and on
+this host a publisher's script could set it anyway. In `subdomain` and
+`same-origin` mode the callback also always answers with a redirect, a
+state that does not match the browser's cookie uses the code up, and the
+refusal is shown at `<address>/.openseat/refused`.
+
+Someone who holds a code and its state could exchange them without a
+browser; the `Origin` header is no secret. The protection is that a code
+never leaves the Hub's page and the request to the content host.
 
 A content type that cannot run under a prefix says so in its definition,
 and a deployment of it fails with `plan.mode_unsupported`. Every built-in
@@ -190,14 +313,28 @@ With `identity = "start"`:
     progress, for a type that counts requests.
 *   `max_instances` is the number of users served at once. When it is
     reached, or the host budget is, and a new user arrives, the Hub stops
-    the instance of a user who has nothing open, the one idle longest
-    first, and starts one for the new user. When every instance is in use
-    the new user gets the at-capacity page (`space.at_capacity`).
+    the instance of a user who has nothing open and was last served at
+    least 30 seconds ago, the one idle longest first, and starts one for
+    the new user. The 30 seconds are fixed. They keep a user who is between
+    two requests, or whose instance has just started, from losing it to
+    the next arrival. When no instance can be stopped the new user gets the
+    at-capacity page (`space.at_capacity`).
+*   `wait_limit` is counted for each user: the requests one user has
+    waiting do not use up the places of another.
 *   An instance whose user has had nothing open for `idle_timeout` is
     stopped. The next request of that user starts a new one.
 *   When a user is disabled, or may no longer open the space, their
-    instance is stopped and its connections are closed. This happens within
-    `access.cache_ttl`.
+    instance is stopped and its connections are closed. The Hub looks at
+    the database for this twice within `access.cache_ttl` and at least
+    every 15 seconds, so it happens within half of `access.cache_ttl`,
+    whoever made the change. The user's next request is refused and does
+    not start another instance.
+*   Once an instance of the current version and settings has become ready
+    for somebody, crashes are counted for each user: a user whose own
+    instance crashes `dispatch.crash_threshold` times within
+    `dispatch.crash_window` gets `space.crash_loop`, and one start is tried
+    for them after a growing pause. Other users are started for as before.
+    Until an instance has become ready, crashes count for the space.
 *   After a restart of the Hub each user reaches the instance they had. No
     instance is replaced by the restart.
 *   A request with no user cannot be served, because there is nobody to
@@ -228,8 +365,8 @@ The change is first tried when the next user arrives. If the new instance
 does not become ready, that user sees the error page, the event
 `settings.new_spec_not_ready` is recorded for the space, and users with a
 running instance keep it. The next request tries again. Instances that keep
-failing count towards the crash back-off of the space, as with any other
-space.
+failing before any has become ready count towards the crash back-off of the
+space, as with any other space.
 
 ### Where it is refused
 
@@ -253,8 +390,9 @@ backend:
     (`crates/openseat-hub/tests/e2e_addresses.rs`).
 *   `host` mode with FastAPI and Shiny for Python, the WebSocket of Shiny
     included, an alias, the cookie and `Location` rewriting, the refused
-    paths, the reserved path, the warnings, and a rendered Quarto document
-    whose files load under the prefix
+    paths, the reserved path, the warnings, a rendered Quarto document
+    whose files load under the prefix, and the attempt of a publisher to
+    get a viewer's code or to use one outside the viewer's browser
     (`crates/openseat-hub/tests/e2e_host_mode.rs`).
 *   `host` mode with Shiny for R and Plumber
     (`crates/openseat-hub/tests/e2e_r.rs`).
@@ -268,10 +406,20 @@ Tested on the `systemd` backend with the real helper (a host test in
 sandboxed units, each told its user, and after a restart of the Hub each
 user reaches the unit they had.
 
+Tested inside the Hub's parts, without the real programs: the rewriting of
+`Content-Location`, `Refresh` and `Link`, the `__Host-` cookie and
+`Clear-Site-Data`, the closing of WebSockets when an alias is removed
+(`crates/openseat-proxy/tests/host_mode.rs`), and the three per-user rules
+on waiting, crashes and making room
+(`crates/openseat-dispatch/tests/per_user.rs`).
+
 Not tested:
 
 *   `host` mode was not driven by a real browser. The tests send the
-    requests a browser would send.
+    requests a browser would send. In particular, that a browser sends the
+    Hub's origin with the form of the "Continue" page, and that it keeps a
+    publisher's page from reading that page or the request, rests on the
+    browsers' documented behaviour and was not observed.
 *   `host` mode over TLS with a real certificate. The tests use plain HTTP.
 *   Streamlit in `host` mode. It works under a prefix in `same-origin`
     mode, and the proxy treats the two alike, but it was not tried.

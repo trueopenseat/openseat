@@ -53,6 +53,9 @@ impl SpaceCore {
             self.arrivals.clear();
             self.start_failures.clear();
         }
+        // What a user's instances did under the earlier spec says nothing
+        // about this one.
+        self.user_backoff.clear();
         self.name = Some(spec.space_name.clone());
         self.current = Some(spec);
         self.generation += 1;

@@ -74,6 +74,9 @@ pub struct App {
     pub signer: Arc<dyn Signer>,
     /// The Hub's own origin, as browsers see it.
     pub hub_origin: String,
+    /// The aliases with open WebSockets, which end when their alias is
+    /// removed.
+    pub open_addresses: Arc<openseat_proxy::OpenAddresses>,
     /// The streams users follow, to bound them.
     pub follows: Arc<crate::api::follow::Follows>,
     /// Checks a submitted content type definition in a process of its
@@ -174,8 +177,86 @@ pub fn warnings(config: &HubConfig, caps: &Capabilities) -> Vec<String> {
 }
 
 struct Cached {
-    route: Option<SpaceRoute>,
+    route: SpaceRoute,
     at: Instant,
+}
+
+/// What the resolver remembers: the addresses it found, and apart from
+/// them the names it did not find.
+///
+/// The two are bounded apart. Anyone can ask for names that do not exist,
+/// without signing in; such names fill only their own part, and what is
+/// dropped when that is full are other names that do not exist, never the
+/// addresses of spaces.
+#[derive(Default)]
+struct RouteCache {
+    found: HashMap<String, Cached>,
+    missing: HashMap<String, Instant>,
+    /// Counts the invalidations. An answer that was read from the store
+    /// while one happened may be older than the change, and is not kept.
+    generation: u64,
+}
+
+impl RouteCache {
+    const FOUND: usize = 10_000;
+    const MISSING: usize = 2_000;
+
+    /// The answer for a name, if one no older than `age` is kept.
+    fn get(&self, key: &str, age: Duration) -> Option<Option<SpaceRoute>> {
+        if let Some(cached) = self.found.get(key) {
+            return (cached.at.elapsed() < age).then(|| Some(cached.route.clone()));
+        }
+        let at = self.missing.get(key)?;
+        (at.elapsed() < age).then_some(None)
+    }
+
+    /// Keeps an answer read from the store, unless something was
+    /// invalidated since `generation` was read: then the answer may show
+    /// the state before the change, such as an alias that was removed
+    /// meanwhile. Returns whether it was kept.
+    fn keep(&mut self, key: &str, route: Option<SpaceRoute>, generation: u64) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        let at = Instant::now();
+        match route {
+            Some(route) => {
+                self.missing.remove(key);
+                if self.found.len() >= Self::FOUND && !self.found.contains_key(key) {
+                    self.found.clear();
+                }
+                self.found.insert(key.to_owned(), Cached { route, at });
+            }
+            None => {
+                self.found.remove(key);
+                if self.missing.len() >= Self::MISSING && !self.missing.contains_key(key) {
+                    self.missing.clear();
+                }
+                self.missing.insert(key.to_owned(), at);
+            }
+        }
+        true
+    }
+
+    fn forget(&mut self, key: &str) {
+        self.generation += 1;
+        self.found.remove(key);
+        self.missing.remove(key);
+    }
+
+    fn forget_space(&mut self, space: SpaceId) {
+        self.generation += 1;
+        self.found
+            .retain(|_, cached| cached.route.space_id != space);
+        // A name that was not found may be an address of the space now.
+        self.missing.clear();
+    }
+
+    fn forget_all(&mut self) {
+        self.generation += 1;
+        self.found.clear();
+        self.missing.clear();
+    }
 }
 
 /// Finds a space by one of its addresses in the store. Answers are kept for a few
@@ -186,14 +267,13 @@ pub struct StoreResolver {
     deploy: DeployConfig,
     ttl: Duration,
     max_stale: Duration,
-    cache: Mutex<HashMap<String, Cached>>,
+    cache: Mutex<RouteCache>,
 }
 
 impl StoreResolver {
     /// How long an answer is used without asking the store again. Changes
     /// made through this Hub's API invalidate at once.
     pub const TTL: Duration = Duration::from_secs(5);
-    const CAPACITY: usize = 10_000;
 
     pub fn new(store: SqliteStore, deploy: DeployConfig, max_stale: Duration) -> Self {
         Self {
@@ -201,27 +281,26 @@ impl StoreResolver {
             deploy,
             ttl: Self::TTL,
             max_stale,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(RouteCache::default()),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Cached>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, RouteCache> {
         self.cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Forgets the answer for one address.
     pub fn invalidate(&self, address: &str) {
-        self.lock().remove(address);
+        self.lock().forget(address);
     }
 
     /// Forgets the answers for every address of a space.
     pub fn invalidate_space(&self, space: SpaceId) {
-        self.lock()
-            .retain(|_, cached| cached.route.as_ref().is_none_or(|r| r.space_id != space));
+        self.lock().forget_space(space);
     }
 
     pub fn invalidate_all(&self) {
-        self.lock().clear();
+        self.lock().forget_all();
     }
 
     async fn load(&self, value: &str) -> Result<Option<SpaceRoute>, ()> {
@@ -275,30 +354,24 @@ impl SpaceResolver for StoreResolver {
                 Some(route) => Resolved::Found(route.clone()),
                 None => Resolved::NotFound,
             };
-            if let Some(cached) = self.lock().get(key)
-                && cached.at.elapsed() < self.ttl
-            {
-                return answer(&cached.route);
-            }
+            // The generation is read before the store is: a change that
+            // is invalidated while the store is read is then noticed.
+            let generation = {
+                let cache = self.lock();
+                if let Some(route) = cache.get(key, self.ttl) {
+                    return answer(&route);
+                }
+                cache.generation
+            };
             match self.load(key).await {
                 Ok(route) => {
                     let resolved = answer(&route);
-                    let mut cache = self.lock();
-                    if cache.len() >= Self::CAPACITY {
-                        cache.clear();
-                    }
-                    cache.insert(
-                        key.to_owned(),
-                        Cached {
-                            route,
-                            at: Instant::now(),
-                        },
-                    );
+                    self.lock().keep(key, route, generation);
                     resolved
                 }
-                Err(()) => match self.lock().get(key) {
-                    Some(cached) if cached.at.elapsed() < self.max_stale => answer(&cached.route),
-                    _ => Resolved::Unavailable,
+                Err(()) => match self.lock().get(key, self.max_stale) {
+                    Some(route) => answer(&route),
+                    None => Resolved::Unavailable,
                 },
             }
         })
@@ -318,5 +391,77 @@ impl Connector for BackendConnector {
                 .map_err(|e| io::Error::other(e.message))?;
             Ok(Box::new(stream) as BoxIo)
         })
+    }
+}
+
+#[cfg(test)]
+mod route_cache_tests {
+    use super::*;
+    use openseat_types::id::AddressId;
+
+    fn route(name: &str, space: SpaceId) -> SpaceRoute {
+        SpaceRoute {
+            base_path_header: None,
+            space_id: space,
+            address_id: AddressId::new(),
+            alias: true,
+            name: name.parse().unwrap(),
+            strip_prefix: true,
+            slot_unit: SlotUnit::Request,
+            identity: Identity::Header,
+            request_timeout: Duration::from_secs(60),
+            allowed_origins: Vec::new(),
+        }
+    }
+
+    const LONG: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn an_answer_read_while_its_address_was_invalidated_is_not_kept() {
+        let space = SpaceId::new();
+        let mut cache = RouteCache::default();
+
+        // An alias is removed while a request reads it from the store:
+        // the answer of before the removal must not serve afterwards.
+        let read_at = cache.generation;
+        cache.forget("shop");
+        assert!(!cache.keep("shop", Some(route("sales", space)), read_at));
+        assert_eq!(cache.get("shop", LONG), None);
+
+        // An alias is added while a request found nothing: the "not
+        // found" of before must not hide it.
+        let read_at = cache.generation;
+        cache.forget_space(space);
+        assert!(!cache.keep("shop", None, read_at));
+        assert_eq!(cache.get("shop", LONG), None);
+        let read_at = cache.generation;
+        cache.forget_all();
+        assert!(!cache.keep("shop", None, read_at));
+
+        // Without a change in between, the answer is kept, and a later
+        // answer replaces an earlier one of the other kind.
+        let read_at = cache.generation;
+        assert!(cache.keep("shop", None, read_at));
+        assert_eq!(cache.get("shop", LONG), Some(None));
+        assert!(cache.keep("shop", Some(route("sales", space)), read_at));
+        assert!(matches!(cache.get("shop", LONG), Some(Some(_))));
+        assert!(cache.missing.is_empty());
+        assert_eq!(cache.get("shop", Duration::ZERO), None, "too old");
+        cache.forget_space(space);
+        assert_eq!(cache.get("shop", LONG), None);
+    }
+
+    #[test]
+    fn names_that_do_not_exist_never_push_out_the_addresses_of_spaces() {
+        let space = SpaceId::new();
+        let mut cache = RouteCache::default();
+        let generation = cache.generation;
+        cache.keep("sales", Some(route("sales", space)), generation);
+        for n in 0..3 * RouteCache::MISSING {
+            assert!(cache.keep(&format!("no-such-{n}"), None, generation));
+            assert!(cache.missing.len() <= RouteCache::MISSING);
+        }
+        assert!(matches!(cache.get("sales", LONG), Some(Some(_))));
+        assert_eq!(cache.found.len(), 1);
     }
 }

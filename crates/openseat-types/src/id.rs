@@ -157,6 +157,16 @@ impl SpaceName {
     pub fn is_reserved(&self) -> bool {
         RESERVED_SPACE_NAMES.contains(&self.0.as_str())
     }
+
+    /// Whether the name has `--` as its third and fourth characters, as
+    /// `xn--` names have: the form in which host names carry characters
+    /// outside ASCII. A browser may show such a label as other
+    /// characters, so one could pass for another name. No new space and
+    /// no alias takes such a name. A space that has one keeps it: the
+    /// name still parses.
+    pub fn has_encoded_form(&self) -> bool {
+        self.0.as_bytes().get(2..4) == Some(b"--")
+    }
 }
 
 impl fmt::Display for SpaceName {
@@ -292,6 +302,23 @@ mod tests {
             &"a".repeat(64),
         ] {
             assert!(bad.parse::<SpaceName>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_with_two_hyphens_in_third_place_parses_and_is_marked() {
+        for name in ["xn--80ak6aa92e", "ab--c", "zz--", "a1--b-c"] {
+            match name.parse::<SpaceName>() {
+                Ok(parsed) => assert!(parsed.has_encoded_form(), "{name}"),
+                // `zz--` ends with a hyphen, which no name may.
+                Err(_) => assert!(name.ends_with('-'), "{name}"),
+            }
+        }
+        for name in ["a--b", "abc--d", "ab-c-d", "a-b", "abc", "ab"] {
+            assert!(
+                !name.parse::<SpaceName>().unwrap().has_encoded_form(),
+                "{name}"
+            );
         }
     }
 

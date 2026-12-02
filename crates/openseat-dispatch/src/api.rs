@@ -445,6 +445,10 @@ pub struct AdoptionReport {
     pub stopped: Vec<(InstanceId, &'static str)>,
 }
 
+/// How long a user's own instance is safe from being stopped for another
+/// user's arrival after it last served its user: 30 seconds.
+pub const EVICTION_GUARD: Duration = Duration::from_secs(30);
+
 /// The server settings the dispatcher needs, and its fixed intervals.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DispatchOptions {
@@ -472,6 +476,12 @@ pub struct DispatchOptions {
     pub page_demand_ttl: Duration,
     /// The `Retry-After` of a refusal.
     pub retry_after: Duration,
+    /// One instance per user: how long an instance is kept for its user
+    /// after it last served them, or became ready, before it may be
+    /// stopped to make room for another user. Without it a user between
+    /// two requests, or one whose instance has just started, would lose it
+    /// to whoever arrives next.
+    pub eviction_guard: Duration,
 }
 
 impl Default for DispatchOptions {
@@ -494,6 +504,7 @@ impl DispatchOptions {
             page_retry: Duration::from_secs(2),
             page_demand_ttl: Duration::from_secs(10),
             retry_after: Duration::from_secs(10),
+            eviction_guard: EVICTION_GUARD,
         }
     }
 }

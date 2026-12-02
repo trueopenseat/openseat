@@ -13,12 +13,14 @@ use crate::resolve::{
     self, ContentPathError, HostError, PathError, Resolved, SpaceResolver, SpaceRoute,
 };
 use crate::slots::{Connector, DispatcherSlots, Grant, Slot, Slots};
-use crate::upgrade::{self, WebSocketOptions};
+use crate::upgrade::{self, OpenAddresses, WebSocketOptions};
 use crate::{framing, origin, rewrite, static_output};
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONNECTION, HOST, HeaderValue, LOCATION, WWW_AUTHENTICATE};
+use http::header::{
+    AUTHORIZATION, CONNECTION, HOST, HeaderValue, LOCATION, ORIGIN, WWW_AUTHENTICATE,
+};
 use http::{Method, Request, Response, StatusCode, Version};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Limited};
 use hyper::body::Body;
 use hyper_util::rt::TokioIo;
 use openseat_dispatch::Dispatcher;
@@ -79,6 +81,10 @@ pub struct ProxyConfig {
     /// served on it, the address made from its name under `/s/<space>/`
     /// and an alias under `/<alias>/`, and no other host is a space host.
     pub content_host: Option<String>,
+    /// The Hub's origin, such as `https://hub.example.com`. In `host` mode
+    /// the callback of the content-session flow is a form that only a
+    /// page of this origin may post. Unset: no such form is taken.
+    pub hub_origin: Option<String>,
     /// `server.trusted_proxies`.
     pub trusted_proxies: Vec<IpAddr>,
     /// `server.allow_insecure_cookies`.
@@ -94,6 +100,7 @@ impl ProxyConfig {
             content_domain: content_domain.into(),
             same_origin_host: None,
             content_host: None,
+            hub_origin: None,
             trusted_proxies: Vec::new(),
             allow_insecure_cookies: false,
             websocket: WebSocketOptions::default(),
@@ -119,8 +126,15 @@ impl ProxyConfig {
         }
     }
 
-    /// From the server configuration. Without a content domain no host is
-    /// a space host.
+    /// States the Hub's origin.
+    #[must_use]
+    pub fn with_hub_origin(mut self, origin: impl Into<String>) -> Self {
+        self.hub_origin = Some(origin.into());
+        self
+    }
+
+    /// From the server configuration, without the Hub's origin. Without a
+    /// content domain no host is a space host.
     pub fn from_config(config: &HubConfig) -> Self {
         let base = match config.content.mode {
             ContentMode::Subdomain => Self::new(config.content.domain.clone().unwrap_or_default()),
@@ -146,6 +160,11 @@ struct Inner {
     /// Where the outputs of job-kind spaces are. Unset: every space is
     /// forwarded to an instance.
     outputs: OnceLock<Arc<dyn OutputLocator>>,
+    /// The aliases with open WebSockets. Unset: none is watched.
+    open: OnceLock<Arc<OpenAddresses>>,
+    /// The spaces whose application was seen to set a `__Host-` cookie
+    /// under a path prefix: the log says so once for each.
+    host_cookies: std::sync::Mutex<std::collections::HashSet<openseat_types::id::SpaceId>>,
 }
 
 /// The proxy. Cheap to clone; one serves every connection.
@@ -223,6 +242,8 @@ impl ProxyService {
                 cookies,
                 metrics,
                 outputs: OnceLock::new(),
+                open: OnceLock::new(),
+                host_cookies: Default::default(),
             }),
         }
     }
@@ -232,6 +253,13 @@ impl ProxyService {
     /// it listens.
     pub fn serve_outputs(&self, outputs: Arc<dyn OutputLocator>) {
         let _ = self.inner.outputs.set(outputs);
+    }
+
+    /// Makes the proxy close the WebSockets that are open through an alias
+    /// when `open` is told that the alias was removed. The first call
+    /// counts.
+    pub fn close_with(&self, open: Arc<OpenAddresses>) {
+        let _ = self.inner.open.set(open);
     }
 
     /// Whether a host is a space host: one label under the content
@@ -440,6 +468,12 @@ impl ProxyService {
                 if asked.is_none() || asked != resolve::normalize_host(content_host) {
                     return misdirected(rq).into();
                 }
+                // The root's reserved path is the Hub's: the end of the
+                // content-session flow. It is no space's and is never
+                // forwarded.
+                if content_session::is_reserved(request.uri().path()) {
+                    return self.host_reserved(request, rq, https).await.into();
+                }
                 match resolve::address_of_content_path(request.uri().path()) {
                     Ok(found) => {
                         alias_path = Some(found.alias);
@@ -492,6 +526,15 @@ impl ProxyService {
         }
         rq.space = Some(route.name.as_str().to_owned());
         tracing::Span::current().record("openseat.space", route.name.as_str());
+
+        // A path that begins with two slashes is, to a browser that is
+        // sent there by a redirect, another host. An application that
+        // answers `/x` with a redirect to `/x/` would send `//evil.example/x`
+        // on to `evil.example`, so no such path is forwarded: there is nothing
+        // there, on a host of its own as under a prefix.
+        if path.starts_with("//") {
+            return self.nothing_here(rq).into();
+        }
 
         // Under a path prefix the space's front page is `<prefix>/`. A
         // page at `<prefix>` would resolve its relative links against the
@@ -740,10 +783,20 @@ impl ProxyService {
             }
             let (mut parts, body) = response.into_parts();
             if !base.is_empty() {
-                rewrite::confine_to_prefix(&mut parts.headers, &base);
-            }
-            if stripped {
-                rewrite::prefix_location(&mut parts.headers, &base);
+                self.confine(&mut parts.headers, &base, &route);
+                let own = format!(
+                    "{}/{}",
+                    openseat_types::api::meta::SAME_ORIGIN_PREFIX,
+                    route.name
+                );
+                rewrite::prefix_targets(
+                    &mut parts.headers,
+                    rewrite::Prefixes {
+                        used: &base,
+                        own: &own,
+                        stripped,
+                    },
+                );
             }
             rewrite::response_headers(&mut parts.headers, &rq.id, &set_cookies, false);
             let finish = Finish {
@@ -766,21 +819,38 @@ impl ProxyService {
             watch.set_opaque();
         }
         let options = inner.config.websocket;
+        // A WebSocket that came in through an alias ends when the alias
+        // is removed: from then on the address is not the space's.
+        let watched = inner
+            .open
+            .get()
+            .filter(|_| route.alias)
+            .map(|open| (Arc::clone(open), open.watch(route.address_id)));
+        let address_id = route.address_id;
         tokio::spawn(
             async move {
                 let joined = tokio::try_join!(client_upgrade, upstream_upgrade);
                 drop(connection);
                 match joined {
                     Ok((client, upstream)) => {
-                        upgrade::pump(
+                        let pump = upgrade::pump(
                             TokioIo::new(client),
                             TokioIo::new(upstream),
                             slot.as_ref(),
                             options,
-                        )
-                        .await;
+                        );
+                        match &watched {
+                            Some((_, closer)) => tokio::select! {
+                                () = pump => {}
+                                () = closer.closed() => {}
+                            },
+                            None => pump.await,
+                        }
                     }
                     Err(error) => tracing::debug!(%error, "a WebSocket upgrade did not complete"),
+                }
+                if let Some((open, closer)) = watched {
+                    open.done(address_id, closer);
                 }
                 // The slot is given back only now.
                 drop(slot);
@@ -789,10 +859,33 @@ impl ProxyService {
         );
         let (mut parts, _) = response.into_parts();
         if !base.is_empty() {
-            rewrite::confine_to_prefix(&mut parts.headers, &base);
+            self.confine(&mut parts.headers, &base, &route);
         }
         rewrite::response_headers(&mut parts.headers, &rq.id, &set_cookies, true);
         Response::from_parts(parts, pages::empty_body()).into()
+    }
+
+    /// Keeps an application's answer inside its path prefix, and says
+    /// once for each space that a `__Host-` cookie of its application was
+    /// left out: such a cookie cannot be limited to a path.
+    fn confine(&self, headers: &mut http::HeaderMap, base: &str, route: &SpaceRoute) {
+        if !rewrite::confine_to_prefix(headers, base) {
+            return;
+        }
+        let first = self
+            .inner
+            .host_cookies
+            .lock()
+            .is_ok_and(|mut seen| seen.insert(route.space_id));
+        if first {
+            tracing::warn!(
+                space = route.name.as_str(),
+                "The application set a cookie with the `__Host-` prefix. Under a path prefix it \
+                 cannot be kept, since such a cookie is for the whole host, so it was left out. \
+                 The application has to name its cookie differently, for example with \
+                 `__Secure-`. This is said once for each space."
+            );
+        }
     }
 
     /// A request for a job-kind space: a file of its output, or why not.
@@ -937,7 +1030,27 @@ impl ProxyService {
         inner.access.token(&TokenValue::new(token)).await
     }
 
-    /// A request under `/.openseat/`. `path` is the path inside the space.
+    /// The page a failed content-session flow ends at.
+    fn flow_refused(&self, rq: &Rq) -> Response<ProxyBody> {
+        self.fail_code(
+            rq,
+            Page::Denied,
+            ErrorCode::AuthForbidden,
+            content_session::REFUSED_MESSAGE,
+        )
+    }
+
+    fn nothing_here(&self, rq: &Rq) -> Response<ProxyBody> {
+        self.fail_code(
+            rq,
+            Page::Error,
+            ErrorCode::RequestNotFound,
+            "There is nothing at this address.",
+        )
+    }
+
+    /// A request under `/.openseat/` of an address. `path` is the path
+    /// inside the space.
     async fn reserved<B>(
         &self,
         request: &Request<B>,
@@ -948,31 +1061,71 @@ impl ProxyService {
         https: bool,
     ) -> Response<ProxyBody> {
         let inner = &*self.inner;
-        if path != CALLBACK_PATH || request.method() != Method::GET {
-            return self.fail_code(
-                rq,
-                Page::Error,
-                ErrorCode::RequestNotFound,
-                "There is nothing at this address.",
-            );
+        // On the content host the flow ends at the root, not here: an
+        // address's own path is within reach of its space's pages.
+        if inner.config.content_host.is_some() || request.method() != Method::GET {
+            return self.nothing_here(rq);
         }
-        let finished = content_session::finish(
+        match path {
+            CALLBACK_PATH => {
+                content_session::finish(
+                    inner.access.as_ref(),
+                    cookies,
+                    route.place(),
+                    request.headers(),
+                    request.uri().query().unwrap_or(""),
+                    https,
+                )
+                .await
+            }
+            content_session::REFUSED_PATH => self.flow_refused(rq),
+            _ => self.nothing_here(rq),
+        }
+    }
+
+    /// `host` mode: a request under `/.openseat/` at the root of the
+    /// content host.
+    async fn host_reserved<B>(
+        &self,
+        request: Request<B>,
+        rq: &Rq,
+        https: bool,
+    ) -> Response<ProxyBody>
+    where
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<BoxError>,
+    {
+        let inner = &*self.inner;
+        let path = request.uri().path().to_owned();
+        if path == content_session::REFUSED_PATH && request.method() == Method::GET {
+            return self.flow_refused(rq);
+        }
+        if path != CALLBACK_PATH || request.method() != Method::POST {
+            return self.nothing_here(rq);
+        }
+        // Only the Hub's own page may post the form. A browser states the
+        // origin of the page with every form posted across origins.
+        let origin_is_hub = {
+            let mut origins = request.headers().get_all(ORIGIN).iter();
+            let first = origins.next().and_then(|value| value.to_str().ok());
+            match (first, origins.next(), &inner.config.hub_origin) {
+                (Some(origin), None, Some(hub)) => origin.eq_ignore_ascii_case(hub),
+                _ => false,
+            }
+        };
+        let limited = Limited::new(request.into_body(), content_session::POSTED_LIMIT);
+        let body = match limited.collect().await {
+            Ok(body) => body.to_bytes(),
+            Err(_) => return content_session::refused("", StatusCode::SEE_OTHER),
+        };
+        content_session::finish_posted(
             inner.access.as_ref(),
-            cookies,
-            route.place(),
-            request.headers(),
-            request.uri().query().unwrap_or(""),
+            inner.cookies,
+            origin_is_hub,
+            &body,
             https,
         )
-        .await;
-        match finished {
-            Ok(response) => response,
-            Err(error) => {
-                let mut response = self.fail_code(rq, Page::Denied, error.code, &error.message);
-                content_session::clear_state(&mut response, cookies, https);
-                response
-            }
-        }
+        .await
     }
 }
 

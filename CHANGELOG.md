@@ -338,16 +338,35 @@ a run on a schedule. `openseat-hub backup` does not include outputs.
   and in `admin status`. One content session covers the host, and access is
   checked per space on every request. Paths with an encoded separator or a
   dot segment are refused with `400`.
-- Under a prefix the proxy now also puts the prefix in front of a `Location`
-  header that is a path of the application's own, and removes `Domain` from
-  an application's cookie. This applies in `same-origin` mode too.
+- In `host` mode the Hub's page hands the code of the content-session flow
+  to the content host in a posted form, sent by the viewer with a
+  "Continue" button, to `/.openseat/callback` at the root of that host. The
+  code is never in an address there, so a publisher's page cannot read one
+  and use a viewer's session outside the viewer's browser. In every mode the
+  callback answers with a redirect only, a code is used up by its first
+  presentation, and a refused sign-in is shown at `.openseat/refused`. The
+  Hub's own responses carry `Cross-Origin-Opener-Policy: same-origin`.
+- Under a prefix the proxy now also puts the prefix in front of the paths in
+  `Location`, `Content-Location`, `Refresh` and `Link` that are the
+  application's own, writes a path under the space's own address with the
+  alias in use, removes `Domain` from an application's cookie, leaves out a
+  cookie with the `__Host-` prefix (logged once for each space), and removes
+  `Clear-Site-Data`. This applies in `same-origin` mode too.
+- A path whose first segment inside a space is empty (`//host/x`) answers
+  `404` in every mode and is not forwarded.
+- An alias and the name of a new space cannot have `--` as third and fourth
+  characters. Existing names stay valid.
+- Removing an alias closes the WebSockets opened through it.
 - In `subdomain` mode the content-session flow returns to the address the
   request came in on, and a content session is good at that address only.
 - `identity = "start"`: one instance for each user, told its user in
   `OPENSEAT_USER` and `OPENSEAT_GROUPS`. `max_instances` users are served at
   once; an instance with nothing open makes room for a new user, and is
-  stopped after `idle_timeout`. A user who is disabled or loses access has
-  their instance stopped within `access.cache_ttl`. A changed spec replaces
+  stopped after `idle_timeout`, but not within 30 seconds of serving its
+  user. `wait_limit` and, once the spec has been seen to work, the crash
+  back-off are counted for each user. A user who is disabled or loses access
+  has their instance stopped within half of `access.cache_ttl`. A changed
+  spec replaces
   a user's instance when that user has nothing open. Refused on a public
   space, on a script or document, and with `min_instances` or `spare_slots`
   above 0.

@@ -8,7 +8,10 @@
 mod common;
 
 use common::{ADMIN_PASSWORD, Hub, Jar, Reply, project};
+use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const ALICE_PASSWORD: &str = "alice has a long password";
 const KIT: &str = "kit";
@@ -26,6 +29,30 @@ fn add_user(hub: &Hub, name: &str, role: &str, password: &str) {
     let user: serde_json::Value = serde_json::from_str(&made.stdout).unwrap();
     let otp = user["one_time_password"].as_str().unwrap();
     hub.login(name, name, otp, Some(password), false).ok();
+}
+
+type Socket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+/// Opens the fixture's WebSocket at an address of a space, as `user`, and
+/// reads the greeting.
+async fn socket(hub: &Hub, address: &str, user: &str) -> Socket {
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", hub.port))
+        .await
+        .unwrap();
+    let mut request = format!("ws://{}/ws", hub.space_host(address))
+        .into_client_request()
+        .unwrap();
+    let token = format!("Bearer {}", hub.token(user));
+    request
+        .headers_mut()
+        .insert("Authorization", token.parse().unwrap());
+    let (mut socket, response) = tokio_tungstenite::client_async(request, stream)
+        .await
+        .expect("the WebSocket opens through the proxy");
+    assert_eq!(response.status(), 101);
+    let greeting = tokio::time::timeout(Duration::from_secs(30), socket.next()).await;
+    assert!(matches!(greeting, Ok(Some(Ok(Message::Text(_))))));
+    socket
 }
 
 fn deploy(hub: &Hub, fixture: &str, space: &str) {
@@ -123,10 +150,27 @@ fn an_alias_serves_its_space_and_follows_the_rules_for_addresses() {
         assert_eq!(code_of(&refused), "conflict.address_taken", "{taken}");
     }
     // What is not a name by the rule for space names is no address.
-    for bad in ["Shop", "a.b", "..", "a/b", "-x", ""] {
+    for bad in [
+        "Shop",
+        "a.b",
+        "..",
+        "a/b",
+        "-x",
+        "",
+        "xn--80ak6aa92e",
+        "ab--c",
+    ] {
         let refused = add(&hub, OTHER, bad, &alice);
         assert_eq!(refused.status, 400, "{bad:?}: {}", refused.text());
     }
+    // Nor is a new space given a name in the encoded form.
+    let made = hub.api(
+        "POST",
+        "/api/v1/spaces",
+        Some(&alice),
+        Some("{\"name\":\"xn--80ak6aa92e\",\"type\":\"fastapi\"}"),
+    );
+    assert_eq!(made.status, 400, "{}", made.text());
     // And a space cannot be created under a name that is an alias.
     let made = hub.api(
         "POST",
@@ -255,10 +299,47 @@ fn an_alias_serves_its_space_and_follows_the_rules_for_addresses() {
     );
     assert_eq!(crossed.status, 403, "{}", crossed.text());
 
-    // --- remove stops serving the alias at once ---
+    // --- remove stops serving the alias at once, and what is open
+    //     through it closes; what is open through another address of
+    //     the space stays ---
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut through_shop = runtime.block_on(socket(&hub, "shop", "alice"));
+    let mut through_kit = runtime.block_on(socket(&hub, KIT, "alice"));
     hub.cli("alice", None, &["addresses", "remove", KIT, "shop"], None)
         .ok();
     assert_eq!(hub.space("shop", "GET", "/", &auth).status, 404);
+    runtime.block_on(async {
+        let ended = async {
+            loop {
+                match through_shop.next().await {
+                    None | Some(Err(_) | Ok(Message::Close(_))) => return,
+                    Some(Ok(_)) => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), ended)
+            .await
+            .expect("the WebSocket through the removed alias closes");
+        through_kit
+            .send(Message::Text("still here".into()))
+            .await
+            .unwrap();
+        let echoed = async {
+            loop {
+                match through_kit.next().await {
+                    Some(Ok(Message::Text(text))) => return text.as_str() == "still here",
+                    Some(Ok(_)) => {}
+                    _ => return false,
+                }
+            }
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), echoed)
+                .await
+                .unwrap_or(false),
+            "the WebSocket through the space's own address stayed open"
+        );
+    });
     let with_session = hub.space(
         "shop",
         "GET",

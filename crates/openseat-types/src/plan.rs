@@ -676,6 +676,9 @@ impl JobPlan {
 /// that every plan an earlier release wrote is still read.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
+// A plan is stored once per version and read whole; a box would only
+// move the bytes.
+#[allow(clippy::large_enum_variant)]
 pub enum VersionPlan {
     Job(JobPlan),
     Service(Plan),

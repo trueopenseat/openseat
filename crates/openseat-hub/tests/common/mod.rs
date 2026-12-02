@@ -726,6 +726,37 @@ impl Hub {
             &[("Accept", "text/html"), ("Cookie", &hub_cookie)],
             None,
         );
+        // `host` mode: the Hub's page holds a form, which the viewer
+        // sends to the root of the content host.
+        if second.status == 200
+            && let Some(form) = posted_form(&second.text())
+        {
+            assert_eq!(form.action, format!("http://{host}/.openseat/callback"));
+            let origin = self.hub_origin();
+            let body = format!("code={}&state={}", form.code, form.state);
+            // A browser sends no `SameSite=Lax` cookie with a form posted
+            // from another site.
+            let third = http(
+                self.port,
+                "POST",
+                host,
+                "/.openseat/callback",
+                &[
+                    ("Accept", "text/html"),
+                    ("Origin", &origin),
+                    ("Content-Type", "application/x-www-form-urlencoded"),
+                ],
+                Some(body.as_bytes()),
+            );
+            if third.status != 303 {
+                return third;
+            }
+            jar.take(&third);
+            let landing = third.header("location").unwrap().to_owned();
+            let last = get(&landing, jar);
+            jar.take(&last);
+            return last;
+        }
         if second.status != 302 {
             return second;
         }
@@ -781,6 +812,29 @@ impl Drop for Hub {
             .arg(self.dir.path())
             .status();
     }
+}
+
+/// The form of the Hub's page that ends the content-session flow in
+/// `host` mode.
+pub struct PostedForm {
+    pub action: String,
+    pub code: String,
+    pub state: String,
+}
+
+/// Reads that form from the Hub's page. `None` when the page has none.
+pub fn posted_form(html: &str) -> Option<PostedForm> {
+    let attribute = |after: &str, name: &str| {
+        let rest = &html[html.find(after)? + after.len()..];
+        let rest = &rest[rest.find(&format!("{name}=\""))? + name.len() + 2..];
+        Some(rest[..rest.find('"')?].to_owned())
+    };
+    Some(PostedForm {
+        action: attribute("<form method=\"post\"", "action")?,
+        code: attribute("name=\"code\"", "value")?,
+        state: attribute("name=\"state\"", "value")?,
+    })
+    .filter(|form| form.action.ends_with("/.openseat/callback"))
 }
 
 /// Copies a fixture's files into a new project directory named `name`.

@@ -597,8 +597,10 @@ Run `openseat deploy`, and look at `openseat events` if a deployment failed.
 HTTP 503. Fault: operator.
 
 Every slot of the space is in use, the space is at `max_instances`, and the
-request waited `wait_timeout` or the waiting line was at `wait_limit`. Try
-again shortly. A publisher who may change the space raises
+request waited `wait_timeout` or the waiting line was at `wait_limit`. In a
+space with one instance per user it also means that the space serves as many
+users as `max_instances` allows and none of them has been away for 30
+seconds. Try again shortly. A publisher who may change the space raises
 `[capacity] max_instances` or `slots_per_instance`, up to the operator's
 limits.
 
@@ -622,6 +624,12 @@ request and tries a probe start from time to time, with a growing pause.
 is. `openseat events` lists each crash with its reason and exit code, and
 `openseat logs` shows the output of the last instance. Correct the
 application and deploy, or go back with `openseat rollback`.
+
+In a space with one instance per user the code can concern one user only:
+their own instance kept crashing while the application starts for others.
+`openseat status` then does not show `crash_loop`. The event
+`space.crash_loop` has `per_user` and the user in its details, and
+`openseat logs` shows the output of that user's instances.
 
 ## The host
 

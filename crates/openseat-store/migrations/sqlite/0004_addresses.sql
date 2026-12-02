@@ -29,7 +29,7 @@ INSERT INTO addresses (id, created_at, updated_at, revision, space_id, kind, val
 SELECT
     lower(
         hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2)
-        || '-' || substr('89ab', 1 + (abs(random()) % 4), 1) || substr(hex(randomblob(2)), 2)
+        || '-' || substr('89ab', 1 + (random() & 3), 1) || substr(hex(randomblob(2)), 2)
         || '-' || hex(randomblob(6))
     ),
     created_at, created_at, 1, id, 'generated', name, 1

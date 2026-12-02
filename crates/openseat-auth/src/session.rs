@@ -12,8 +12,8 @@ use openseat_types::api::addresses::AddressKind;
 use openseat_types::event::Event;
 use openseat_types::id::{AddressId, SessionId, SpaceId};
 use openseat_types::ports::{
-    AuthCode, ContentSessionGrant, ContentSessionStart, ContentSessionValue, Place, RedirectUrl,
-    ReturnPath, SignPurpose, StateValue,
+    AuthCode, ContentSessionGrant, ContentSessionStart, ContentSessionValue, HostSessionGrant,
+    Place, RedirectUrl, ReturnPath, SignPurpose, StateValue,
 };
 use openseat_types::{Error, ErrorCode, Result};
 use std::net::IpAddr;
@@ -191,6 +191,15 @@ impl std::fmt::Debug for SignIn {
 pub enum Authorized {
     /// Send the browser back to the space's callback with a code.
     Redirect(RedirectUrl),
+    /// `host` mode: show a page of the Hub whose form posts the code to
+    /// the content host. The code is in no address; see
+    /// [`Auth::finish_host_session`] for why.
+    Post {
+        /// The callback at the root of the content host.
+        action: RedirectUrl,
+        code: AuthCode,
+        state: StateValue,
+    },
     /// Nobody is signed in: show the sign-in page, then authorize again.
     SignInRequired,
     /// The user may not open the space: show the "access denied" page.
@@ -354,6 +363,12 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// Verifies a `state`: the Hub signed it, for this space, not long ago,
     /// and its return path stays on the space's host.
     fn verify_state(&self, space_id: SpaceId, state: &StateValue) -> Option<State> {
+        self.read_state(state)
+            .filter(|verified| verified.space_id == space_id)
+    }
+
+    /// Verifies a `state` and tells which space it is for.
+    fn read_state(&self, state: &StateValue) -> Option<State> {
         let payload = self
             .inner
             .signer
@@ -370,7 +385,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let return_path = ReturnPath::new(parts.next()?)?.as_str().to_owned();
         let now = self.now();
         let current = issued_at <= now && now - issued_at < STATE_LIFE;
-        (for_space == space_id && current).then_some(State {
+        current.then_some(State {
             space_id: for_space,
             address_id,
             issued_at,
@@ -451,6 +466,16 @@ impl<S: Store + Clone + 'static> Auth<S> {
             used_at: None,
         };
         store.insert_auth_code(&row).await.map_err(db)?;
+        if self.inner.config.space_origins.host_wide_sessions() {
+            return Ok(Authorized::Post {
+                action: RedirectUrl::new(format!(
+                    "{}{CALLBACK_PATH}",
+                    self.inner.config.space_origins.origin(&address.value)
+                )),
+                code: AuthCode::new(code),
+                state: state.clone(),
+            });
+        }
         // The code and the state are base64url with a dot: safe in a query.
         Ok(Authorized::Redirect(RedirectUrl::new(format!(
             "{}{CALLBACK_PATH}?code={code}&state={}",
@@ -468,9 +493,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// with `auth.forbidden` when the code is unknown, used, expired, or
     /// was issued for another space, another address or another `state`.
     ///
-    /// The session is good at this address only. In `host` mode it is good
-    /// on the whole content host, where the browser sends its cookie to
-    /// every space anyway; access is decided per space on each request.
+    /// The session is good at this address only. In `host` mode no session
+    /// is made here: there the code arrives by
+    /// [`Auth::finish_host_session`] and nowhere else.
     pub async fn finish_content_session(
         &self,
         at: Place,
@@ -487,6 +512,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
         } else {
             None
         };
+        if self.inner.config.space_origins.host_wide_sessions() {
+            return Err(flow_refused());
+        }
         let (Some(verified), Some(used)) = (verified, used) else {
             return Err(flow_refused());
         };
@@ -513,7 +541,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             updated_at: now,
             revision: 1,
             session_id: session.id,
-            at: (!self.inner.config.space_origins.host_wide_sessions()).then_some(SessionAddress {
+            at: Some(SessionAddress {
                 space_id,
                 address_id: at.address_id,
             }),
@@ -527,6 +555,104 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .map_err(db)?;
         Ok(ContentSessionGrant {
             session: ContentSessionValue::new(value),
+            return_path,
+        })
+    }
+
+    /// Step 3 in `host` mode, at the root of the content host: exchanges
+    /// the code for the one content session of that host. The space and
+    /// the address are those the signed `state` names. The code is used up
+    /// by the first call, whatever that call's outcome.
+    ///
+    /// Why the code is posted and is never in an address. In `host` mode
+    /// every space shares one browser origin, and the session made here is
+    /// good at every address of it. A publisher's page there could start a
+    /// flow on a machine of its own, send the viewer's browser to the Hub
+    /// with that flow's `state`, and so have the Hub issue a code for the
+    /// viewer. Were the code in the address of the callback, the page
+    /// could read it: from a worker registered over the callback's path,
+    /// or from the error page a browser shows at that address when the
+    /// request is made to fail before the Hub sees it (cookies large
+    /// enough do that). With the code and its own `state` the publisher
+    /// would then hold the viewer's session outside the browser.
+    ///
+    /// So the Hub's own page posts the code in a form. A page of another
+    /// origin cannot read the Hub's page, and nothing on the content host
+    /// can read the body of a navigation to a path no worker covers: the
+    /// callback is at the root, outside every space's prefix, and
+    /// `Service-Worker-Allowed` is removed from every application's
+    /// answer. A request that fails before it arrives leaves the code
+    /// unseen and unused; it expires within a minute. The proxy takes the
+    /// form only from the Hub's origin, so nobody else can make a browser
+    /// redeem a code, and the Hub's page holds only the code of the
+    /// browser's own sign-in session. The session's value goes to the
+    /// browser in an `HttpOnly` cookie and is never sent to an application.
+    pub async fn finish_host_session(
+        &self,
+        code: &AuthCode,
+        state: &StateValue,
+    ) -> Result<HostSessionGrant> {
+        let store = &self.inner.store;
+        let now = self.now();
+        let verified = self.read_state(state);
+        let used = if code.expose().len() == 43 {
+            let hash = openseat_secrets::token_hash(code.expose());
+            store.use_auth_code(&hash, now).await.map_err(db)?
+        } else {
+            None
+        };
+        if !self.inner.config.space_origins.host_wide_sessions() {
+            return Err(flow_refused());
+        }
+        let (Some(verified), Some(used)) = (verified, used) else {
+            return Err(flow_refused());
+        };
+        let bound = used.space_id == verified.space_id
+            && used.address_id == Some(verified.address_id)
+            && verified.issued_at <= used.created_at
+            && openseat_secrets::token_hash_matches(state.expose(), &used.state_hash);
+        let Some(return_path) = ReturnPath::new(&verified.return_path).filter(|_| bound) else {
+            return Err(flow_refused());
+        };
+        // The address may have been removed, or given to another space,
+        // in the minute since the code was issued.
+        let address = store.address(verified.address_id).await.map_err(db)?;
+        let Some(address) = address.filter(|a| a.space_id == verified.space_id) else {
+            return Err(flow_refused());
+        };
+        let session = store.session(used.session_id).await.map_err(db)?;
+        let Some(session) = session.filter(|s| s.expires_at > now) else {
+            return Err(flow_refused());
+        };
+
+        let value = random_value()?;
+        let content_session = ContentSession {
+            id: ContentSessionId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            session_id: session.id,
+            // Good at every address of the host; access is decided for
+            // each space on each request.
+            at: None,
+            value_hash: openseat_secrets::token_hash(&value),
+            expires_at: session.created_at + self.session_max(),
+        };
+        store
+            .insert_content_session(&content_session)
+            .await
+            .map_err(db)?;
+        let front = format!(
+            "{}/",
+            self.inner
+                .config
+                .space_origins
+                .addressing
+                .base_path(address.value.as_str(), address.kind == AddressKind::Alias)
+        );
+        Ok(HostSessionGrant {
+            session: ContentSessionValue::new(value),
+            front,
             return_path,
         })
     }

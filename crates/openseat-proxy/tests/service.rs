@@ -114,7 +114,23 @@ async fn the_content_session_flow_completes_and_returns_to_the_page_asked_for() 
     .cookie(&format!("{STATE}={state}"))
     .send(hub.addr)
     .await;
-    assert_eq!(again.status, 403);
+    // No page is shown at the address with the code: the browser is sent
+    // to one that says the sign-in did not complete.
+    assert_eq!(again.status, 302);
+    assert_eq!(again.header("location"), Some("/.openseat/refused"));
+    assert!(again.set_cookie(CONTENT).is_none());
+    assert!(!again.text().contains(GOOD_CODE));
+    let told = get(SALES, "/.openseat/refused")
+        .browser()
+        .send(hub.addr)
+        .await;
+    assert_eq!(told.status, 403);
+    assert!(told.text().contains("Access denied"));
+    assert!(told.text().contains("did not complete"));
+    assert!(
+        upstream.seen().len() == 1,
+        "neither address reached the application"
+    );
 }
 
 #[tokio::test]
@@ -168,13 +184,28 @@ async fn a_callback_whose_state_does_not_match_the_cookie_is_refused() {
             call = call.cookie(cookie);
         }
         let reply = call.send(hub.addr).await;
-        assert_eq!(reply.status, 403, "{query} with {cookie:?}");
+        // Never a page at the address that carries the code.
+        assert_eq!(reply.status, 302, "{query} with {cookie:?}");
+        assert_eq!(
+            reply.header("location"),
+            Some("/.openseat/refused"),
+            "{query}"
+        );
+        assert!(reply.text().is_empty(), "{query}");
         assert!(reply.set_cookie(CONTENT).is_none(), "{query}");
-        assert!(reply.text().contains("Access denied"), "{query}");
+        let cleared = reply
+            .set_cookie(STATE)
+            .expect("the state cookie is cleared");
+        assert!(cleared.ends_with("Max-Age=0"), "{cleared}");
     }
-    // Both flows are still unused: none of the refusals reached the
-    // decider, so none of them spent a code.
+    // Neither flow was completed. Every code that came was presented to
+    // the decider all the same, with a state that fits no code: a code
+    // that was once in an address is used up, whatever came with it.
     assert_eq!(hub.access.flows.lock().unwrap().len(), 2);
+    assert_eq!(
+        *hub.access.presented.lock().unwrap(),
+        vec![(GOOD_CODE.to_owned(), String::new()); 5]
+    );
 
     let wrong_code = get(
         SALES,
@@ -183,8 +214,11 @@ async fn a_callback_whose_state_does_not_match_the_cookie_is_refused() {
     .cookie(&format!("{STATE}={victim_state}"))
     .send(hub.addr)
     .await;
-    assert_eq!(wrong_code.status, 403);
-    assert_eq!(wrong_code.json()["code"], "auth.forbidden");
+    assert_eq!(wrong_code.status, 302);
+    assert_eq!(wrong_code.header("location"), Some("/.openseat/refused"));
+    let told = get(SALES, "/.openseat/refused").send(hub.addr).await;
+    assert_eq!(told.status, 403);
+    assert_eq!(told.json()["code"], "auth.forbidden");
     assert!(upstream.seen().is_empty());
 }
 
@@ -208,6 +242,21 @@ async fn the_reserved_path_is_never_forwarded() {
     // A path that only looks similar belongs to the application.
     let reply = get(SALES, "/.openseatx").send(hub.addr).await;
     assert_eq!(reply.status, 200);
+}
+
+#[tokio::test]
+async fn a_path_that_begins_with_two_slashes_is_never_forwarded() {
+    let (hub, upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    hub.access.public.lock().unwrap().insert(space);
+    // An application that adds a slash by redirect would send a browser
+    // to another host.
+    for path in ["//evil.example/x", "//"] {
+        let reply = get(SALES, path).send(hub.addr).await;
+        assert_eq!(reply.status, 404, "{path}");
+    }
+    assert!(upstream.seen().is_empty());
+    assert_eq!(get(SALES, "/a//b").send(hub.addr).await.status, 200);
 }
 
 #[tokio::test]
@@ -1385,5 +1434,7 @@ async fn an_alias_is_a_host_of_its_own_with_a_content_session_of_its_own() {
         .cookie(&format!("__Host-openseat_state={state}"))
         .send(hub.addr)
         .await;
-    assert_eq!(elsewhere.status, 403);
+    assert_eq!(elsewhere.status, 302);
+    assert_eq!(elsewhere.header("location"), Some("/.openseat/refused"));
+    assert!(elsewhere.set_cookie("__Host-openseat_content").is_none());
 }

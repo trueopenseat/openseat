@@ -36,6 +36,9 @@ pub(crate) struct StartFailure {
     pub until: u64,
 }
 
+const USER_CRASH_MESSAGE: &str = "the application keeps crashing when it is started for you; it \
+                                   is tried again after a pause. If it goes on, ask the space's \
+                                   owner to read the instance's log";
 const FULL_MESSAGE: &str = "you have as many sessions open on this space as `slots_per_instance` \
                             allows for one user; close one and try again";
 const NO_USER_MESSAGE: &str = "this space starts one instance for each signed-in user; sign in \
@@ -108,8 +111,10 @@ impl SpaceCore {
     }
 
     /// An instance that may be stopped to make room: its user has no open
-    /// session. The one that has been idle longest.
+    /// session and has not been served for `eviction_guard`. The one that
+    /// has been idle longest.
     fn evictable(&self, now: u64) -> Option<InstanceId> {
+        let guard = ms(self.ctx.options.eviction_guard);
         self.instances
             .values()
             .filter(|i| {
@@ -118,6 +123,13 @@ impl SpaceCore {
                     // Sessions from before a Hub restart get their time
                     // to return first.
                     && now >= i.hold_until
+                    // A user between two requests, or one whose instance
+                    // became ready while they looked at the starting
+                    // page, keeps it: otherwise every arrival would take
+                    // the instance of whoever is not in a request at that
+                    // moment, and two users could take turns for ever.
+                    && i.idle_since
+                        .is_some_and(|since| now.saturating_sub(since) >= guard)
             })
             .min_by_key(|i| (i.idle_since.unwrap_or(u64::MAX), i.started_wall, &i.id))
             .map(|i| i.id.clone())
@@ -131,8 +143,18 @@ impl SpaceCore {
         })
     }
 
+    /// Holds the request until its user's instance has a free slot.
+    /// `wait_limit` is counted for each user: nobody waits behind another
+    /// user here, so one user's held requests must not use up the places
+    /// of the others. A user is held only once there is, or will be, an
+    /// instance of their own, so `max_instances` bounds the users.
     fn queue(&mut self, request: &Request, spec: &WantedSpec) -> Attempt {
-        if self.waiters.len() as u64 >= u64::from(spec.settings.wait_limit) {
+        let theirs = self
+            .waiters
+            .iter()
+            .filter(|w| !w.tx.is_closed() && w.request.user == request.user)
+            .count();
+        if theirs as u64 >= u64::from(spec.settings.wait_limit) {
             return Attempt::Done(Acquired::AtCapacity(self.capacity_refusal()));
         }
         let (tx, rx) = oneshot::channel();
@@ -243,6 +265,15 @@ impl SpaceCore {
         if self.backoff.is_active() && !self.backoff.probe_due(now) {
             return done(Acquired::AtCapacity(self.capacity_refusal()));
         }
+        if self
+            .user_backoff
+            .get(&user)
+            .is_some_and(|b| b.is_active() && !b.probe_due(now))
+        {
+            return done(Acquired::AtCapacity(
+                self.refusal(ErrorCode::SpaceCrashLoop, USER_CRASH_MESSAGE),
+            ));
+        }
         let s = &spec.settings;
         // Those that arrived before and whose instance is not counted yet.
         let ahead = self
@@ -298,6 +329,7 @@ impl SpaceCore {
         let s = &spec.settings;
         self.node_blocked = false;
         self.start_failures.retain(|_, f| f.until > now);
+        self.user_backoff.retain(|_, b| !b.is_stale(now));
         // Whoever is held in the queue still wants their instance.
         let held: Vec<UserId> = self
             .waiters
@@ -368,6 +400,15 @@ impl SpaceCore {
             if self.have() >= u64::from(s.max_instances) {
                 break;
             }
+            // A user whose own instances keep crashing is started for once
+            // per interval. Those behind them are not held up.
+            if self
+                .user_backoff
+                .get(&bound.user)
+                .is_some_and(|b| b.is_active() && !b.probe_due(now))
+            {
+                continue;
+            }
             if !self.ctx.host().try_reserve(s.memory.as_bytes()) {
                 self.node_blocked = true;
                 break;
@@ -378,6 +419,10 @@ impl SpaceCore {
             } else {
                 Role::Normal
             };
+            if let Some(theirs) = self.user_backoff.get_mut(&bound.user) {
+                // The one start of this interval.
+                theirs.probe_started();
+            }
             self.start_instance_for(&spec, self.generation, role, Some(bound), now);
         }
     }
@@ -426,6 +471,74 @@ impl SpaceCore {
             }
         }
         self.waiters = kept;
+    }
+
+    /// Counts the crash of one user's instance against that user alone,
+    /// if the spec has been seen to work: an instance of this generation
+    /// has become ready. Then the crash says something about this user,
+    /// or about what they do to their instance, and not about the
+    /// application, and it must not stop the application from being
+    /// started for others; a user could otherwise deny the space to
+    /// everybody by making their own instance crash. Returns false where
+    /// the crash is the space's: no user, or a spec that never worked.
+    ///
+    /// After `crash_threshold` crashes within `crash_window` the user's
+    /// instance is started once per interval, as for a space.
+    pub(crate) fn crash_is_the_user_s(&mut self, id: &InstanceId, now: u64) -> bool {
+        let Some(instance) = self.instances.get(id) else {
+            return false;
+        };
+        let Some(user) = instance.user else {
+            return false;
+        };
+        if instance.generation > self.proven || !self.per_user() {
+            return false;
+        }
+        let o = &self.ctx.options;
+        let fresh = crate::backoff::Backoff::new(
+            o.crash_threshold,
+            ms(o.crash_window),
+            ms(o.backoff_initial),
+            ms(o.backoff_max),
+        );
+        let theirs = self.user_backoff.entry(user).or_insert(fresh);
+        let entered = if theirs.is_active() {
+            theirs.probe_failed(now);
+            false
+        } else {
+            theirs.record_crash(now)
+        };
+        if entered {
+            let next = theirs.interval();
+            self.event(
+                "space.crash_loop",
+                Some(ErrorCode::SpaceCrashLoop),
+                json!({
+                    "cause": "entered",
+                    "per_user": true,
+                    "user": user,
+                    "next_probe_in_ms": next,
+                }),
+            );
+            let refusal = self.refusal(ErrorCode::SpaceCrashLoop, USER_CRASH_MESSAGE);
+            let (theirs, kept): (Vec<Waiter>, Vec<Waiter>) = std::mem::take(&mut self.waiters)
+                .into_iter()
+                .partition(|w| w.request.user == Some(user));
+            self.waiters = kept.into();
+            for waiter in theirs {
+                let _ = waiter.tx.send(Err(refusal.clone()));
+            }
+            self.arrivals.retain(|a| a.bound.user != user);
+        }
+        true
+    }
+
+    /// A user's instance became ready: a back-off of theirs is over. The
+    /// crashes counted before one began stay counted, as for a space.
+    pub(crate) fn user_instance_ready(&mut self, user: UserId) {
+        if self.user_backoff.get(&user).is_some_and(|b| b.is_active()) {
+            self.user_backoff.remove(&user);
+        }
     }
 
     /// An instance did not get through its start. If it was one user's,

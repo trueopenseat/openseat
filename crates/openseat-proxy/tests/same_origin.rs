@@ -125,8 +125,17 @@ async fn a_session_or_a_flow_of_one_space_is_worth_nothing_at_another_space_s_pa
     .cookie(&format!("{STATE}={state}"))
     .send(hub.addr)
     .await;
-    assert_eq!(stolen.status, 403, "{}", stolen.text());
+    assert_eq!(stolen.status, 302, "{}", stolen.text());
+    assert_eq!(
+        stolen.header("location"),
+        Some("/s/other/.openseat/refused")
+    );
     assert!(stolen.set_cookie(CONTENT).is_none());
+    let told = get(HUB, "/s/other/.openseat/refused")
+        .browser()
+        .send(hub.addr)
+        .await;
+    assert_eq!(told.status, 403, "{}", told.text());
     assert!(upstream.seen().is_empty());
 }
 

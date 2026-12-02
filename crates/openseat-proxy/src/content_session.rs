@@ -8,6 +8,18 @@
 //! honoured only if the `state` in its query equals the one in the cookie;
 //! then the code is exchanged for the content-session cookie and the
 //! browser goes to the path the verified state names.
+//!
+//! Whatever the callback decides, it answers with a redirect to an address
+//! without the code, and the code is used up: no page is ever shown at an
+//! address that carries a code. A flow that failed ends at
+//! `/.openseat/refused`.
+//!
+//! In `host` mode the session is good on the whole content host, which
+//! every space shares, so the code must not be readable by a space's page.
+//! There the Hub's own page posts the code to `/.openseat/callback` at the
+//! root of the content host, outside every space, and the proxy takes the
+//! form only from the Hub's origin ([`finish_posted`]). The reasons are
+//! with `finish_host_session` in `openseat-auth`.
 
 use crate::forward::ProxyBody;
 use crate::pages::empty_body;
@@ -23,6 +35,17 @@ pub const RESERVED_PREFIX: &str = "/.openseat";
 
 /// Where the Hub host sends the browser back to.
 pub const CALLBACK_PATH: &str = "/.openseat/callback";
+
+/// Where a flow that failed ends: a page that says so, at an address
+/// without a code.
+pub const REFUSED_PATH: &str = "/.openseat/refused";
+
+/// What the page at [`REFUSED_PATH`] says.
+pub const REFUSED_MESSAGE: &str =
+    "The sign-in for this space did not complete or has expired. Open the space again.";
+
+/// The most bytes of a posted callback that are read.
+pub const POSTED_LIMIT: usize = 8 * 1024;
 
 /// Seconds a flow may take: the life of the state cookie.
 const STATE_LIFE_S: u64 = 600;
@@ -249,8 +272,12 @@ pub fn same(a: &str, b: &str) -> bool {
 }
 
 fn redirect(location: &str) -> Option<Response<ProxyBody>> {
+    redirect_with(StatusCode::FOUND, location)
+}
+
+fn redirect_with(status: StatusCode, location: &str) -> Option<Response<ProxyBody>> {
     let mut response = Response::new(empty_body());
-    *response.status_mut() = StatusCode::FOUND;
+    *response.status_mut() = status;
     let headers = response.headers_mut();
     headers.insert(LOCATION, HeaderValue::from_str(location).ok()?);
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -291,18 +318,38 @@ pub async fn begin(
             "Sign-in could not be started. Try again in a moment.",
         )
     };
-    let cookie = cookies
-        .set(CookieKind::State, start.state.expose(), https)
-        .ok_or_else(broken)?;
     let mut response = redirect(start.redirect.as_str()).ok_or_else(broken)?;
-    add_cookie(&mut response, &cookie);
+    // On the content host the callback is a form the Hub's page posts,
+    // which a browser sends without this cookie; nothing reads it there.
+    if cookies.on_content_host.is_none() {
+        let cookie = cookies
+            .set(CookieKind::State, start.state.expose(), https)
+            .ok_or_else(broken)?;
+        add_cookie(&mut response, &cookie);
+    }
     Ok(response)
 }
 
-/// Ends the flow at the callback: checks the state against the cookie,
-/// exchanges the code, sets the content-session cookie and redirects to
-/// the path the verified state names. On failure the state cookie is
-/// cleared by the caller with [`clear_state`].
+/// The answer to a callback that failed: a redirect to the page at
+/// [`REFUSED_PATH`] under `base`, so that no page is shown at an address
+/// with a code in it. `status` is `302` after a `GET` and `303` after a
+/// form.
+pub fn refused(base: &str, status: StatusCode) -> Response<ProxyBody> {
+    redirect_with(status, &format!("{base}{REFUSED_PATH}")).unwrap_or_else(|| {
+        let mut response = Response::new(empty_body());
+        *response.status_mut() = StatusCode::FORBIDDEN;
+        response
+    })
+}
+
+/// Ends the flow at the callback of an address: checks the state against
+/// the cookie, exchanges the code, sets the content-session cookie and
+/// redirects to the path the verified state names.
+///
+/// Every outcome is a redirect to an address without the code, and a code
+/// that came is used up whatever else is wrong with the request, also
+/// when the state cookie is missing or another: a code that was shown to
+/// this address once is good for nothing afterwards.
 pub async fn finish(
     access: &dyn AccessDecider,
     cookies: Cookies<'_>,
@@ -310,33 +357,46 @@ pub async fn finish(
     headers: &HeaderMap,
     query: &str,
     https: bool,
-) -> Result<Response<ProxyBody>, Error> {
-    if cookies.name(CookieKind::State, https).is_none() {
-        return Err(no_cookies());
-    }
-    let refused = || {
-        Error::new(
-            ErrorCode::AuthForbidden,
-            "The sign-in for this space did not complete or has expired. Open the space again.",
-        )
+) -> Response<ProxyBody> {
+    let mut response = match exchange(access, cookies, at, headers, query, https).await {
+        Some(response) => response,
+        None => refused(cookies.base(), StatusCode::FOUND),
     };
-    let code = query_param(query, "code").ok_or_else(refused)?;
-    let state = query_param(query, "state").ok_or_else(refused)?;
-    let cookie = cookies
-        .read(headers, CookieKind::State, https)
-        .ok_or_else(refused)?;
+    clear_state(&mut response, cookies, https);
+    response
+}
+
+async fn exchange(
+    access: &dyn AccessDecider,
+    cookies: Cookies<'_>,
+    at: Place,
+    headers: &HeaderMap,
+    query: &str,
+    https: bool,
+) -> Option<Response<ProxyBody>> {
+    let code = query_param(query, "code").filter(|code| !code.is_empty());
+    let state = query_param(query, "state");
+    let cookie = cookies.read(headers, CookieKind::State, https);
     // The state in the query must be the one this browser was given.
     // Without this, a link made by someone else could sign the viewer in
     // to a session of that person's choosing.
-    if code.is_empty() || !same(&state, &cookie) {
-        return Err(refused());
+    let matching = match (&state, &cookie) {
+        (Some(state), Some(cookie)) => same(state, cookie),
+        _ => false,
+    };
+    let code = AuthCode::new(code?);
+    if !matching {
+        // Used up, with a state that fits no code.
+        let _ = access
+            .finish_content_session(at, &code, &StateValue::new(""))
+            .await;
+        return None;
     }
     let grant = access
-        .finish_content_session(at, &AuthCode::new(code), &StateValue::new(cookie))
-        .await?;
-    let session = cookies
-        .set(CookieKind::Content, grant.session.expose(), https)
-        .ok_or_else(refused)?;
+        .finish_content_session(at, &code, &StateValue::new(cookie?))
+        .await
+        .ok()?;
+    let session = cookies.set(CookieKind::Content, grant.session.expose(), https)?;
     // `ReturnPath` is a path on this host by construction. Where spaces
     // share a host it must also be inside this space; anything else goes
     // to the space's front page.
@@ -347,10 +407,56 @@ pub async fn finish(
     } else {
         &front
     };
-    let mut response = redirect(landing).ok_or_else(refused)?;
+    let mut response = redirect(landing)?;
     add_cookie(&mut response, &session);
-    clear_state(&mut response, cookies, https);
-    Ok(response)
+    Some(response)
+}
+
+/// Ends the flow in `host` mode: the form the Hub's page posted to the
+/// root of the content host. `origin_is_hub` says whether the request's
+/// one `Origin` header is the Hub's origin; a browser sends that header
+/// with every form posted across origins, so a form from any other page,
+/// of a space or of another site, is not taken. `body` is the form.
+///
+/// A code that came is used up whatever else is wrong, and every outcome
+/// is a `303` to an address that carries nothing.
+pub async fn finish_posted(
+    access: &dyn AccessDecider,
+    cookies: Cookies<'_>,
+    origin_is_hub: bool,
+    body: &[u8],
+    https: bool,
+) -> Response<ProxyBody> {
+    let form = std::str::from_utf8(body).unwrap_or("");
+    let code = query_param(form, "code").filter(|code| !code.is_empty());
+    let state = query_param(form, "state").unwrap_or_default();
+    let Some(code) = code else {
+        return refused("", StatusCode::SEE_OTHER);
+    };
+    let code = AuthCode::new(code);
+    if !origin_is_hub {
+        let _ = access
+            .finish_host_session(&code, &StateValue::new(""))
+            .await;
+        return refused("", StatusCode::SEE_OTHER);
+    }
+    let granted = access
+        .finish_host_session(&code, &StateValue::new(state))
+        .await
+        .ok()
+        .and_then(|grant| {
+            let session = cookies.set(CookieKind::Content, grant.session.expose(), https)?;
+            let wanted = grant.return_path.as_str();
+            let landing = if stays_under(wanted, &grant.front) {
+                wanted
+            } else {
+                &grant.front
+            };
+            let mut response = redirect_with(StatusCode::SEE_OTHER, landing)?;
+            add_cookie(&mut response, &session);
+            Some(response)
+        });
+    granted.unwrap_or_else(|| refused("", StatusCode::SEE_OTHER))
 }
 
 /// Whether a browser sent to `target` arrives under `front`, the space's

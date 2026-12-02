@@ -6,8 +6,9 @@ use common::TestSigner;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use openseat_proxy::forward::Forwarded;
 use openseat_proxy::rewrite::{
-    Outgoing, bearer, confine_set_cookie, confine_to_prefix, identity_token, is_hub_cookie,
-    request_headers, response_headers, rewrite_set_cookie, strip_hub_cookies,
+    Outgoing, Prefixes, bearer, confine_set_cookie, confine_to_prefix, identity_token,
+    is_hub_cookie, prefix_targets, request_headers, response_headers, rewrite_set_cookie,
+    strip_hub_cookies,
 };
 use openseat_types::id::{ContentSessionId, SpaceId, TokenId, UserId};
 use openseat_types::ports::{Credential, SessionScope, SignPurpose, Signer, Viewer};
@@ -628,7 +629,7 @@ fn under_a_path_prefix_an_application_s_cookies_stay_inside_the_prefix() {
         ("service-worker-allowed", "/"),
         ("content-type", "text/html"),
     ]);
-    confine_to_prefix(&mut map, "/s/sales");
+    assert!(!confine_to_prefix(&mut map, "/s/sales"));
     response_headers(&mut map, "req-9", &[], false);
     let cookies: Vec<&str> = map
         .get_all("set-cookie")
@@ -638,4 +639,81 @@ fn under_a_path_prefix_an_application_s_cookies_stay_inside_the_prefix() {
     assert_eq!(cookies, ["app=1; Path=/s/sales/"]);
     assert!(!map.contains_key("service-worker-allowed"));
     assert_eq!(get(&map, "content-type"), Some("text/html"));
+}
+
+#[test]
+fn a_cookie_for_the_whole_host_and_an_order_to_clear_the_host_are_left_out() {
+    let mut map = headers(&[
+        ("set-cookie", "__Host-app=1; Path=/; Secure"),
+        ("set-cookie", " __HOST-shout=1; Path=/; Secure"),
+        ("set-cookie", "__Secure-app=1; Path=/; Secure"),
+        ("set-cookie", "not__Host-=1"),
+        ("clear-site-data", "\"*\""),
+    ]);
+    assert!(confine_to_prefix(&mut map, "/shop"), "the caller is told");
+    let cookies: Vec<&str> = map
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(
+        cookies,
+        ["__Secure-app=1; Path=/shop/; Secure", "not__Host-=1"]
+    );
+    assert!(!map.contains_key("clear-site-data"));
+}
+
+#[test]
+fn the_address_in_a_refresh_and_the_targets_of_a_link_are_found_in_every_form() {
+    let prefixes = Prefixes {
+        used: "/shop",
+        own: "/s/sales",
+        stripped: true,
+    };
+    let one = |name: &'static str, value: &str| {
+        let mut map = headers(&[(name, value)]);
+        prefix_targets(&mut map, prefixes);
+        get(&map, name).unwrap().to_owned()
+    };
+    assert_eq!(one("refresh", "0;url=/a"), "0;url=/shop/a");
+    assert_eq!(one("refresh", "0; URL = '/a b'"), "0; URL = '/shop/a b'");
+    assert_eq!(one("refresh", "0; \"/a\""), "0; \"/shop/a\"");
+    assert_eq!(one("refresh", "3, /s/sales/a"), "3, /shop/a");
+    assert_eq!(one("refresh", "3; /a"), "3; /shop/a");
+    // Nothing to change: no address, another host, a relative one.
+    for kept in [
+        "5",
+        "0; url=https://example.org/a",
+        "0; url=//x/a",
+        "0;url=a",
+    ] {
+        assert_eq!(one("refresh", kept), kept);
+    }
+    assert_eq!(one("link", "</a>"), "</shop/a>");
+    assert_eq!(
+        one("link", "<a>; rel=next, </b>; rel=\"x, </c>\", <//h/d>"),
+        "<a>; rel=next, </shop/b>; rel=\"x, </c>\", <//h/d>"
+    );
+    assert_eq!(one("link", "</unfinished"), "</unfinished");
+    // Every value of a header that came more than once.
+    let mut map = headers(&[("location", "/a"), ("location", "/shop/b")]);
+    prefix_targets(&mut map, prefixes);
+    let all: Vec<&str> = map
+        .get_all("location")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(all, ["/shop/a", "/shop/b"]);
+
+    // A type that is asked for the whole path writes its prefix itself:
+    // nothing is put in front, but the space's own address, which it may
+    // know from its start, is still turned into the one in use.
+    let kept = Prefixes {
+        stripped: false,
+        ..prefixes
+    };
+    let mut map = headers(&[("location", "/a"), ("content-location", "/s/sales/b")]);
+    prefix_targets(&mut map, kept);
+    assert_eq!(get(&map, "location"), Some("/a"));
+    assert_eq!(get(&map, "content-location"), Some("/shop/b"));
 }

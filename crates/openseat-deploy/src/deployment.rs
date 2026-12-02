@@ -177,6 +177,18 @@ impl<S: Store + 'static> Deployer<S> {
                     ),
                 ));
             };
+            // Only a new space is refused such a name; one that has it
+            // was found above and keeps it.
+            if name.has_encoded_form() {
+                return Err(Error::new(
+                    ErrorCode::RequestInvalid,
+                    format!(
+                        "`{name}` cannot be the name of a new space: a name with `--` as its \
+                         third and fourth characters is the form of an encoded international \
+                         name. Choose another."
+                    ),
+                ));
+            }
             let now = self.now();
             let space = Space {
                 id: SpaceId::new(),

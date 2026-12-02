@@ -821,9 +821,9 @@ fn a_build_step_names_its_program_by_a_path_and_cannot_set_what_the_sandbox_sets
         );
     }
     // The bounds: steps, arguments, bytes.
-    let many = vec!["step(command = [\"/usr/bin/true\"])"; 9].join(", ");
+    let many = ["step(command = [\"/usr/bin/true\"])"; 9].join(", ");
     refused(&format!("[{many}]"), "at most 8");
-    let eight = vec!["step(command = [\"/usr/bin/true\"])"; 8].join(", ");
+    let eight = ["step(command = [\"/usr/bin/true\"])"; 8].join(", ");
     steps(&format!("[{eight}]")).unwrap();
     let arguments = vec!["\"a\""; 64].join(", ");
     refused(
