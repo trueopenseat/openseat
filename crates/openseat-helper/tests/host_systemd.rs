@@ -104,6 +104,18 @@ impl World {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let data = dir.path().join("data");
         // Short: an instance's socket path has little room.
+        // The tests of this program run at the same time, and each world
+        // removes and makes directories named by its range. Two worlds
+        // with one range would remove each other's.
+        static TAKEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        {
+            let mut taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !taken.contains(&first_id),
+                "the range that starts at {first_id} is used by another test of this program"
+            );
+            taken.push(first_id);
+        }
         let run = PathBuf::from(format!("/run/openseat-ht-{first_id}"));
         let _ = std::fs::remove_dir_all(&run);
         for sub in [
@@ -2106,7 +2118,7 @@ impl Holder {
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
         let meta = std::fs::metadata(output).unwrap();
-        assert!((61200..61300).contains(&meta.uid()), "{}", meta.uid());
+        assert!((61400..61500).contains(&meta.uid()), "{}", meta.uid());
         let dir = std::fs::File::open(output).unwrap();
         let mut child = Command::new("/bin/sh")
             .arg("-c")
@@ -2179,7 +2191,7 @@ fn a_process_that_holds_the_output_open_cannot_change_what_was_handed_over() {
     if !should_run() {
         return;
     }
-    let world = World::new(61200, None, Vec::new());
+    let world = World::new(61400, None, Vec::new());
     let script = "mkdir \"$OUT/sub\"\necho '<p>page</p>' > \"$OUT/index.html\"\n\
                   echo data > \"$OUT/sub/data.txt\"\n";
 
