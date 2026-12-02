@@ -278,6 +278,9 @@ pub struct DeviceCode {
     pub label: String,
     /// The address the request came from.
     pub client_addr: IpAddr,
+    /// What the address is counted as when starts are limited: the
+    /// address, or the network of an IPv6 address. The caller decides.
+    pub client_net: String,
     /// The scopes asked for; once approved, the scopes granted.
     pub scopes: Vec<String>,
     /// Who decided. Unset while pending.
@@ -285,6 +288,27 @@ pub struct DeviceCode {
     pub state: DeviceCodeState,
     pub last_polled_at: Option<Millis>,
     pub expires_at: Millis,
+}
+
+/// The limits a new device code is stored within.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceStartLimit {
+    /// Codes created at or after this time count for `max_from_net`.
+    pub since: Millis,
+    /// The most codes one `client_net` may have created since then.
+    pub max_from_net: u64,
+    /// The most codes of all clients that may be pending at one time.
+    pub max_pending: u64,
+}
+
+/// What became of the attempt to store a new device code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceStart {
+    Stored,
+    /// The code's `client_net` has created its share already.
+    TooManyFromNet,
+    /// Too many codes of all clients are pending.
+    TooManyPending,
 }
 
 /// What a poll with a device code finds.
@@ -301,7 +325,7 @@ pub enum DevicePoll {
     Pending,
     Denied,
     /// Approved, and from this moment used: no later poll gets it again.
-    Granted(DeviceCode),
+    Granted(Box<DeviceCode>),
 }
 
 /// A sign-in identity of an account at an external provider.

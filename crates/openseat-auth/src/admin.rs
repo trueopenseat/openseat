@@ -197,6 +197,29 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(())
     }
 
+    /// Refuses a name for a local group that the `group_map` of a
+    /// configured provider yields: the provider's group of that name is
+    /// created at a sign-in if it does not exist, and a group has one
+    /// source.
+    fn not_a_provider_group_name(&self, name: &str) -> Result<()> {
+        let owner = self
+            .inner
+            .providers
+            .iter()
+            .find(|p| p.config.group_map.values().any(|mapped| mapped == name));
+        match owner {
+            None => Ok(()),
+            Some(provider) => Err(Error::new(
+                ErrorCode::ConflictNameTaken,
+                format!(
+                    "The name `{name}` is the name of a group of the sign-in provider `{}`, \
+                     by the `group_map` of the Hub's configuration. Choose another name.",
+                    provider.id()
+                ),
+            )),
+        }
+    }
+
     /// Creates a group with the given members.
     pub async fn create_group(
         &self,
@@ -206,6 +229,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     ) -> Result<Group> {
         require_admin(actor)?;
         check_name("group", name)?;
+        self.not_a_provider_group_name(name)?;
         let now = self.now();
         let group = Group {
             id: GroupId::new(),
@@ -256,6 +280,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     group.name, group.source
                 ),
             ));
+        }
+        if group.name != name {
+            self.not_a_provider_group_name(name)?;
         }
         let now = self.now();
         group.name = name.to_owned();

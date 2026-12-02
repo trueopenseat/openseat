@@ -117,6 +117,13 @@ pub fn auth_config(config: &HubConfig) -> AuthConfig {
 /// The longest client secret read.
 const MAX_SECRET_BYTES: u64 = 4096;
 
+/// Whether a file of `owner` may hold a secret of a Hub that runs as
+/// `hub`: the Hub's own user, or root, who can read and change every
+/// file anyway. Anyone else could put another secret there.
+fn owner_may_hold_secret(owner: u32, hub: u32) -> bool {
+    owner == hub || owner == 0
+}
+
 /// Reads a provider's client secret. The file must be one that only its
 /// owner can read: a secret that others on the host can read is no secret.
 /// A failure makes the one provider unusable; the Hub starts all the same,
@@ -132,7 +139,15 @@ pub fn read_client_secret(path: &Path) -> Result<String, String> {
     }
     #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt;
         use std::os::unix::fs::PermissionsExt;
+        if !owner_may_hold_secret(meta.uid(), rustix::process::geteuid().as_raw()) {
+            return Err(format!(
+                "its `client_secret_file` {shown} belongs to another user (uid {}), who can \
+                 change it; make the Hub's user its owner with `chown`",
+                meta.uid()
+            ));
+        }
         if meta.permissions().mode() & 0o077 != 0 {
             return Err(format!(
                 "its `client_secret_file` {shown} can be read by other users of the host; \
@@ -373,6 +388,22 @@ mod tests {
         assert!(read_client_secret(&path).is_err());
         write(&"x".repeat(5000), 0o600);
         assert!(read_client_secret(&path).is_err());
+        // The owner: the Hub's user, or root.
+        assert!(owner_may_hold_secret(998, 998));
+        assert!(owner_may_hold_secret(0, 998));
+        assert!(owner_may_hold_secret(0, 0));
+        assert!(!owner_may_hold_secret(1000, 998));
+        assert!(!owner_may_hold_secret(998, 0));
+        // Only root can give a file away, so only root can try it here.
+        write("the secret\n", 0o600);
+        if rustix::process::geteuid().is_root() {
+            std::os::unix::fs::chown(&path, Some(65534), None).unwrap();
+            let why = read_client_secret(&path).unwrap_err();
+            assert!(why.contains("belongs to another user"), "{why}");
+            assert!(!why.contains("the secret"), "{why}");
+            std::os::unix::fs::chown(&path, Some(0), None).unwrap();
+        }
+        assert_eq!(read_client_secret(&path).unwrap(), "the secret");
         assert!(read_client_secret(dir.path()).is_err());
         let missing = read_client_secret(&dir.path().join("none")).unwrap_err();
         assert!(missing.contains("cannot be read"), "{missing}");

@@ -103,6 +103,9 @@ struct Inner {
     codes: Mutex<HashMap<String, Code>>,
     access: Mutex<HashMap<String, Person>>,
     key_fetches: AtomicU32,
+    discovery_fetches: AtomicU32,
+    /// How long the configuration takes to be answered, in milliseconds.
+    discovery_delay: AtomicU32,
     serial: AtomicU32,
     /// The query of the last authorize request.
     last_authorize: Mutex<HashMap<String, String>>,
@@ -138,6 +141,8 @@ impl Idp {
             codes: Mutex::new(HashMap::new()),
             access: Mutex::new(HashMap::new()),
             key_fetches: AtomicU32::new(0),
+            discovery_fetches: AtomicU32::new(0),
+            discovery_delay: AtomicU32::new(0),
             serial: AtomicU32::new(0),
             last_authorize: Mutex::new(HashMap::new()),
         });
@@ -193,6 +198,18 @@ impl Idp {
         *self.inner.key.lock().unwrap() = new_key(&format!("key-{n}"));
     }
 
+    /// How often the published configuration was fetched.
+    pub fn discovery_fetches(&self) -> u32 {
+        self.inner.discovery_fetches.load(Ordering::Relaxed)
+    }
+
+    /// Makes the provider take this long to answer with its configuration.
+    pub fn slow_discovery(&self, milliseconds: u32) {
+        self.inner
+            .discovery_delay
+            .store(milliseconds, Ordering::Relaxed);
+    }
+
     /// How often the keys were fetched.
     pub fn key_fetches(&self) -> u32 {
         self.inner.key_fetches.load(Ordering::Relaxed)
@@ -216,6 +233,11 @@ impl Drop for Idp {
 }
 
 async fn discovery(State(idp): State<Arc<Inner>>) -> Response {
+    idp.discovery_fetches.fetch_add(1, Ordering::Relaxed);
+    let delay = idp.discovery_delay.load(Ordering::Relaxed);
+    if delay > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(u64::from(delay))).await;
+    }
     let issuer = &idp.issuer;
     axum::Json(json!({
         "issuer": issuer,

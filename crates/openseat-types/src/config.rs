@@ -614,12 +614,19 @@ impl ProviderConfig {
     }
 
     /// What identifies the provider besides its `id`, recorded at first
-    /// use and compared ever after: the issuer of an `oidc` provider, the
-    /// token address of an `oauth2` one.
-    pub fn recorded_issuer(&self) -> &str {
+    /// use and compared ever after: the issuer of an `oidc` provider; of
+    /// an `oauth2` one the token address and the user-info address, with
+    /// a space between them. The user-info address is the one that says
+    /// who signed in, so another one under the same id is another
+    /// provider.
+    pub fn recorded_issuer(&self) -> String {
         match self.kind {
-            ProviderKind::Oidc => self.issuer.as_deref().unwrap_or_default(),
-            ProviderKind::Oauth2 => self.token_url.as_deref().unwrap_or_default(),
+            ProviderKind::Oidc => self.issuer.clone().unwrap_or_default(),
+            ProviderKind::Oauth2 => format!(
+                "{} {}",
+                self.token_url.as_deref().unwrap_or_default(),
+                self.userinfo_url.as_deref().unwrap_or_default()
+            ),
         }
     }
 }
@@ -1636,8 +1643,15 @@ path = "/usr/bin/python3.12"
         assert_eq!(code.subject_claim(), "id");
         assert_eq!(
             code.recorded_issuer(),
-            "https://code.example.com/login/oauth/access_token"
+            "https://code.example.com/login/oauth/access_token https://code.example.com/api/user"
         );
+        // Either address of an `oauth2` provider changed is another provider.
+        let mut moved = code.clone();
+        moved.userinfo_url = Some("https://evil.example/api/user".to_owned());
+        assert_ne!(moved.recorded_issuer(), code.recorded_issuer());
+        let mut moved = code.clone();
+        moved.token_url = Some("https://evil.example/token".to_owned());
+        assert_ne!(moved.recorded_issuer(), code.recorded_issuer());
         // What the example spells out for `corp` are the defaults.
         let minimal = HubConfig::parse(&with_provider(
             "id = \"corp\"\nname = \"Example Corp\"\ntype = \"oidc\"\n\

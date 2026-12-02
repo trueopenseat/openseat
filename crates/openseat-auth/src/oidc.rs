@@ -14,6 +14,8 @@ use serde_json::{Map, Value};
 
 /// How long what was discovered from the issuer is used.
 const DISCOVERY_LIFE: Millis = HOUR;
+/// How long it counts as just read, at the start of a sign-in.
+pub const DISCOVERY_FRESH: Millis = 5 * SECOND;
 /// Keys are fetched again for a token that names an unknown key at most
 /// this often.
 pub const KEY_REFETCH_INTERVAL: Millis = MINUTE;
@@ -62,6 +64,40 @@ pub(crate) enum IdTokenError {
 
 fn invalid(why: &str) -> IdTokenError {
     IdTokenError::Invalid(why.to_owned())
+}
+
+/// Whether what an issuer publishes can be used. `Err` says why not.
+///
+/// An address over plain HTTP is accepted only on the loopback interface,
+/// and only when the configured issuer is such an address itself: a
+/// provider reached over HTTPS must not be able to send the client secret
+/// to a port of the Hub's own machine.
+pub(crate) fn check_discovery(
+    discovery: &Discovery,
+    issuer: &str,
+) -> std::result::Result<(), String> {
+    if discovery.issuer != issuer {
+        return Err(format!(
+            "the provider at `{issuer}` says its issuer is `{}`; set `issuer` to exactly what \
+             the provider publishes",
+            discovery.issuer
+        ));
+    }
+    let loopback = is_loopback_http_url(issuer);
+    for address in [
+        &discovery.authorization_endpoint,
+        &discovery.token_endpoint,
+        &discovery.jwks_uri,
+    ] {
+        let allowed =
+            address.starts_with("https://") || (loopback && is_loopback_http_url(address));
+        if !allowed {
+            return Err(format!(
+                "the provider publishes the address `{address}`, which is not HTTPS"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The keys of a JWKS document. A key this release cannot read is left
@@ -131,17 +167,25 @@ pub(crate) fn verify_id_token(
     let now_seconds = now / SECOND;
     let leeway = CLOCK_LEEWAY / SECOND;
     match seconds("exp") {
-        Some(exp) if exp + leeway > now_seconds => {}
+        Some(exp) if exp.saturating_add(leeway) > now_seconds => {}
         _ => return Err(invalid("the ID token has expired")),
     }
-    if seconds("nbf").is_some_and(|nbf| nbf > now_seconds + leeway) {
+    if seconds("nbf").is_some_and(|nbf| nbf > now_seconds.saturating_add(leeway)) {
         return Err(invalid("the ID token is not valid yet"));
     }
-    // A token for several audiences says which one it was issued to.
-    if let Some(azp) = claims.get("azp")
-        && azp.as_str() != Some(client_id)
-    {
-        return Err(invalid("the ID token was issued to another client"));
+    // A token for several audiences must say which one it was issued to,
+    // and that must be this client; a token for one audience may say it.
+    let several = matches!(claims.get("aud"), Some(Value::Array(all)) if all.len() > 1);
+    match claims.get("azp") {
+        Some(azp) if azp.as_str() != Some(client_id) => {
+            return Err(invalid("the ID token was issued to another client"));
+        }
+        None if several => {
+            return Err(invalid(
+                "the ID token is for several clients and does not say it was issued to this one",
+            ));
+        }
+        _ => {}
     }
     let sent = claims.get("nonce").and_then(Value::as_str).unwrap_or("");
     if sent.is_empty()
@@ -161,17 +205,32 @@ impl External {
 
     /// What the issuer publishes. At the start of a sign-in (`fresh`) it
     /// is read again, so that a provider that is down is reported here,
-    /// by the Hub, and not by a browser that finds no page. The steps
-    /// after it use what was read, for at most an hour.
+    /// by the Hub, and not by a browser that finds no page; what was read
+    /// in the last few seconds counts as fresh, so that many starts cause
+    /// few requests. The steps after it use what was read, for at most an
+    /// hour.
+    ///
+    /// The lock is not held while the provider is asked: a provider that
+    /// answers slowly must not hold up the callbacks of other sign-ins,
+    /// which only need what is known already.
     pub(crate) async fn discovered(&self, now: Millis, fresh: bool) -> Result<Discovery> {
-        let mut cached = self.discovery.lock().await;
-        if let Some((discovery, at)) = cached.as_ref()
-            && !fresh
-            && now - at < DISCOVERY_LIFE
+        let life = if fresh {
+            DISCOVERY_FRESH
+        } else {
+            DISCOVERY_LIFE
+        };
+        if let Some((discovery, at)) = self.discovery.lock().await.as_ref()
             && now >= *at
+            && now - at < life
         {
             return Ok(discovery.clone());
         }
+        let discovery = self.discover().await?;
+        *self.discovery.lock().await = Some((discovery.clone(), now));
+        Ok(discovery)
+    }
+
+    async fn discover(&self) -> Result<Discovery> {
         let issuer = self.issuer();
         let address = format!(
             "{}/.well-known/openid-configuration",
@@ -182,25 +241,7 @@ impl External {
             .await?;
         let discovery: Discovery = serde_json::from_value(Value::Object(document))
             .map_err(|_| self.unavailable("its published configuration is incomplete"))?;
-        if discovery.issuer != issuer {
-            return Err(self.misconfigured(format!(
-                "the provider at `{issuer}` says its issuer is `{}`; set `issuer` to exactly \
-                 what the provider publishes",
-                discovery.issuer
-            )));
-        }
-        for address in [
-            &discovery.authorization_endpoint,
-            &discovery.token_endpoint,
-            &discovery.jwks_uri,
-        ] {
-            if !address.starts_with("https://") && !is_loopback_http_url(address) {
-                return Err(self.misconfigured(format!(
-                    "the provider publishes the address `{address}`, which is not HTTPS"
-                )));
-            }
-        }
-        *cached = Some((discovery.clone(), now));
+        check_discovery(&discovery, issuer).map_err(|why| self.misconfigured(why))?;
         Ok(discovery)
     }
 
@@ -427,6 +468,21 @@ mod tests {
             &keys,
             "issued to another client",
         );
+        // For several clients, and silent about which one it was issued to.
+        refused(
+            &with("aud", json!([CLIENT, "another"])),
+            &keys,
+            "several clients",
+        );
+        // A list of one is one audience.
+        check(&with("aud", json!([CLIENT])), &keys).unwrap();
+        // Times at the edge of what a number can hold are refused or
+        // accepted, and never overflow.
+        let _ = check(&with("exp", json!(i64::MAX)), &keys);
+        let _ = check(&with("exp", json!(u64::MAX)), &keys);
+        check(&with("exp", json!(i64::MIN)), &keys).unwrap_err();
+        refused(&with("nbf", json!(i64::MAX)), &keys, "not valid yet");
+        check(&with("nbf", json!(i64::MIN)), &keys).unwrap();
         refused(&with("nonce", json!("another nonce")), &keys, "nonce");
         refused(&with("nonce", json!("")), &keys, "nonce");
         refused(&without("nonce"), &keys, "nonce");
@@ -520,6 +576,37 @@ mod tests {
         assert_eq!(keys[0].common.key_id.as_deref(), Some("k1"));
         assert!(parse_keys(json!({"keys": "none"}).as_object().unwrap()).is_empty());
         assert!(parse_keys(json!({}).as_object().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn plain_http_addresses_are_accepted_only_from_an_issuer_on_this_machine() {
+        let published = |issuer: &str, token: &str| Discovery {
+            issuer: issuer.to_owned(),
+            authorization_endpoint: format!("{issuer}/authorize"),
+            token_endpoint: token.to_owned(),
+            jwks_uri: format!("{issuer}/keys"),
+        };
+        let https = "https://login.example.com";
+        let local = "http://127.0.0.1:5556";
+        check_discovery(&published(https, "https://login.example.com/token"), https).unwrap();
+        check_discovery(&published(local, "http://127.0.0.1:5556/token"), local).unwrap();
+        // An issuer over HTTPS that names a port of the Hub's own machine.
+        let why = check_discovery(&published(https, "http://127.0.0.1:6379/"), https).unwrap_err();
+        assert!(why.contains("not HTTPS"), "{why}");
+        let why = check_discovery(&published(https, "http://localhost/token"), https).unwrap_err();
+        assert!(why.contains("not HTTPS"), "{why}");
+        // Plain HTTP elsewhere, whatever the issuer.
+        for issuer in [https, local] {
+            check_discovery(&published(issuer, "http://login.example.com/token"), issuer)
+                .unwrap_err();
+        }
+        // Another issuer than the configured one.
+        let why = check_discovery(
+            &published("https://evil.example", "https://evil.example/t"),
+            https,
+        )
+        .unwrap_err();
+        assert!(why.contains("says its issuer is"), "{why}");
     }
 
     #[test]

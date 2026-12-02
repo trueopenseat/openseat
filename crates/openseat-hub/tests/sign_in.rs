@@ -1647,6 +1647,8 @@ fn with_the_provider_stopped_the_local_administrator_signs_in_and_sessions_keep_
 
     world.idp.stop();
     std::thread::sleep(Duration::from_millis(200));
+    // What the Hub read from the provider seconds ago counts as just read.
+    world.clock.0.fetch_add(6_000, Ordering::Relaxed);
 
     // The local administrator signs in.
     let mut admin = world.browser();
@@ -1664,4 +1666,288 @@ fn with_the_provider_stopped_the_local_administrator_signs_in_and_sessions_keep_
             .status,
         200
     );
+}
+
+// ----- limits and corner cases found in review -----
+
+#[test]
+fn a_slow_provider_does_not_hold_up_the_callbacks_of_other_sign_ins() {
+    let world = World::start();
+    world.idp.person(ada());
+    let mut browser = world.browser();
+    let callback = browser.go_to_provider_and_back("corp", "sub-ada", "/");
+    assert_eq!(world.idp.discovery_fetches(), 1);
+    // A start seconds later asks the provider nothing.
+    world
+        .browser()
+        .go_to_provider_and_back("corp", "sub-ada", "/");
+    assert_eq!(world.idp.discovery_fetches(), 1);
+
+    // Later the provider is asked again, and it answers slowly.
+    world.clock.0.fetch_add(6_000, Ordering::Relaxed);
+    world.idp.slow_discovery(3_000);
+    let (port, host) = (world.port, world.host());
+    std::thread::scope(|scope| {
+        let slow = scope.spawn(|| {
+            let began = std::time::Instant::now();
+            let reply = http(port, "GET", &host, "/auth/signin/corp", &[], None);
+            (reply.status, began.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        // Meanwhile the sign-in that is under way completes.
+        let began = std::time::Instant::now();
+        let reply = browser.get(&callback);
+        assert_eq!(reply.status, 303, "{}", reply.text());
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "the callback waited for the provider's configuration: {:?}",
+            began.elapsed()
+        );
+        let (status, took) = slow.join().unwrap();
+        assert_eq!(status, 302);
+        assert!(took >= Duration::from_millis(2_500), "{took:?}");
+    });
+    assert_eq!(world.idp.discovery_fetches(), 2);
+}
+
+#[test]
+fn one_address_starts_a_bounded_number_of_sign_ins_a_minute() {
+    let world = World::start();
+    for n in 1..=30 {
+        let reply = world.browser().get("/auth/signin/corp");
+        assert_eq!(reply.status, 302, "start {n}: {}", reply.text());
+    }
+    let reply = world.browser().get("/auth/signin/corp");
+    refused(&reply, 429, "auth.throttled");
+    // The plain OAuth provider, which is asked nothing at a start, counts
+    // the same.
+    refused(
+        &world.browser().get("/auth/signin/plain"),
+        429,
+        "auth.throttled",
+    );
+    // However many starts, the provider was asked a few times at most.
+    assert!(
+        world.idp.discovery_fetches() <= 3,
+        "{}",
+        world.idp.discovery_fetches()
+    );
+    // The sign-in page and local sign-in are not held up.
+    let mut admin = world.browser();
+    assert_eq!(admin.get("/auth/signin").status, 200);
+    assert_eq!(admin.sign_in_with_password("admin", PASSWORD).status, 303);
+    // A minute later the address may start again.
+    world.clock.0.fetch_add(60_000, Ordering::Relaxed);
+    assert_eq!(world.browser().get("/auth/signin/corp").status, 302);
+}
+
+#[test]
+fn a_right_code_between_wrong_ones_does_not_spare_the_user_the_delay() {
+    let world = World::start();
+    world.idp.person(ada());
+    let mut browser = world.browser();
+    assert_eq!(browser.sign_in("corp", "sub-ada").status, 303);
+    // The user's own request, which they look up again and again.
+    let (_, own) = world.device_start(None);
+    for guess in 1..=5 {
+        let reply = browser.post("/auth/device", &[("user_code", "ZZZZ-ZZZZ")]);
+        assert_eq!(reply.status, 400, "guess {guess}: {}", reply.text());
+        let reply = browser.post("/auth/device", &[("user_code", &own)]);
+        if guess < 5 {
+            assert_eq!(reply.status, 200, "after guess {guess}: {}", reply.text());
+        } else {
+            // Five wrong codes were typed: now the user waits, as without
+            // the right ones in between.
+            assert_eq!(reply.status, 429, "{}", reply.text());
+        }
+    }
+    let reply = browser.post("/auth/device", &[("user_code", "ZZZZ-ZZZY")]);
+    assert_eq!(reply.status, 429, "{}", reply.text());
+
+    // A decision clears the count: the user is done with what they typed.
+    world.clock.0.fetch_add(5 * 60 * 1000, Ordering::Relaxed);
+    let reply = browser.post("/auth/device", &[("user_code", &own), ("action", "deny")]);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    for guess in 1..=5 {
+        let reply = browser.post("/auth/device", &[("user_code", "ZZZZ-ZZZZ")]);
+        assert_eq!(reply.status, 400, "guess {guess}: {}", reply.text());
+    }
+}
+
+#[test]
+fn a_token_that_only_starts_runs_does_not_manage_tokens() {
+    let world = World::start();
+    let create = |token: &str, scopes: &str| {
+        world.api(
+            "POST",
+            "/api/v1/tokens",
+            Some(token),
+            Some(&format!(
+                "{{\"label\":\"made in a test\",\"scopes\":{scopes}}}"
+            )),
+        )
+    };
+    let made = |scopes: &str| -> (String, String) {
+        let reply = create(&world.admin, scopes);
+        assert_eq!(reply.status, 201, "{}", reply.text());
+        let json = reply.json();
+        (
+            json["value"].as_str().unwrap().to_owned(),
+            json["id"].as_str().unwrap().to_owned(),
+        )
+    };
+    let (other, other_id) = made("[\"read\"]");
+    for scopes in [
+        "[\"run\"]",
+        "[\"run:reports\"]",
+        "[\"run\",\"run:reports\"]",
+        "[\"run\",\"deploy:reports\"]",
+    ] {
+        let (run, _) = made(scopes);
+        // It cannot list its owner's tokens, make one, or revoke one.
+        let listed = world.api("GET", "/api/v1/tokens", Some(&run), None);
+        assert_eq!(listed.status, 403, "{scopes}: {}", listed.text());
+        assert_eq!(listed.json()["code"], "auth.forbidden");
+        assert_eq!(create(&run, "[\"run\"]").status, 403, "{scopes}");
+        assert_eq!(create(&run, "[\"read\"]").status, 403, "{scopes}");
+        let revoked = world.api(
+            "DELETE",
+            &format!("/api/v1/tokens/{other_id}"),
+            Some(&run),
+            None,
+        );
+        assert_eq!(revoked.status, 403, "{scopes}: {}", revoked.text());
+    }
+    // An unlimited `run` token still reads what its user may read.
+    let (run, _) = made("[\"run\"]");
+    assert_eq!(
+        world
+            .api("GET", "/api/v1/users/me", Some(&run), None)
+            .status,
+        200
+    );
+    assert_eq!(
+        world.api("GET", "/api/v1/spaces", Some(&run), None).status,
+        200
+    );
+    // The other token was not revoked.
+    assert_eq!(
+        world
+            .api("GET", "/api/v1/users/me", Some(&other), None)
+            .status,
+        200
+    );
+
+    // As in stage 1: `read`, and `deploy` for every space, manage tokens;
+    // `deploy` for one space does not.
+    for scopes in ["[\"read\"]", "[\"deploy\"]", "[\"read\",\"run\"]"] {
+        let (token, _) = made(scopes);
+        let listed = world.api("GET", "/api/v1/tokens", Some(&token), None);
+        assert_eq!(listed.status, 200, "{scopes}: {}", listed.text());
+    }
+    let (limited, _) = made("[\"deploy:reports\"]");
+    assert_eq!(
+        world
+            .api("GET", "/api/v1/tokens", Some(&limited), None)
+            .status,
+        403
+    );
+    // A `deploy` token cannot make a `run` token: it lacks the scope.
+    let (deploy, _) = made("[\"deploy\"]");
+    assert_eq!(create(&deploy, "[\"run\"]").status, 403);
+    assert_eq!(create(&deploy, "[\"deploy\"]").status, 201);
+}
+
+#[test]
+fn a_local_group_cannot_take_the_name_of_a_providers_group() {
+    let world = World::start();
+    world.idp.person(ada());
+    assert_eq!(world.browser().sign_in("corp", "sub-ada").status, 303);
+    assert_eq!(world.groups_of("ada"), ["analysts", "traders"]);
+
+    // An administrator may delete a provider's group.
+    world
+        .admin_cli(&["admin", "groups", "delete", "analysts", "-y"])
+        .ok();
+    assert_eq!(world.groups_of("ada"), ["traders"]);
+    // Its name stays the provider's: no local group can take it.
+    let refused = world.admin_cli(&["admin", "groups", "create", "analysts"]);
+    assert_ne!(refused.code, 0, "{}", refused.all());
+    assert!(
+        refused.all().contains("conflict.name_taken"),
+        "{}",
+        refused.all()
+    );
+    assert!(
+        refused.all().contains("sign-in provider `corp`"),
+        "{}",
+        refused.all()
+    );
+    // Nor one that was never created (`other-traders` is of the provider
+    // `other`, which nobody signed in through).
+    let refused = world.admin_cli(&["admin", "groups", "create", "other-traders"]);
+    assert_ne!(refused.code, 0, "{}", refused.all());
+    // Another name is free.
+    world
+        .admin_cli(&["admin", "groups", "create", "locals"])
+        .ok();
+    // The next sign-in makes the provider's group again.
+    assert_eq!(world.browser().sign_in("corp", "sub-ada").status, 303);
+    assert_eq!(world.groups_of("ada"), ["analysts", "traders"]);
+}
+
+#[test]
+fn a_group_conflict_found_at_sign_in_fails_that_sign_in_and_not_the_provider() {
+    use openseat_store::repo::GroupRepo;
+    let world = World::start();
+    world.idp.person(ada());
+    assert_eq!(world.browser().sign_in("corp", "sub-ada").status, 303);
+    // A local group under a name of the map, as a database from before
+    // the rule, or one changed by hand, could hold.
+    let squatter = world.runtime.block_on(async {
+        let store = &world.app.store;
+        let taken = store.group_by_name("analysts").await.unwrap().unwrap();
+        store.delete_group(taken.id, taken.revision).await.unwrap();
+        let now = world.clock.now();
+        let group = openseat_store::model::Group {
+            id: openseat_types::id::GroupId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            name: "analysts".to_owned(),
+            source: openseat_store::model::LOCAL_SOURCE.to_owned(),
+        };
+        store.insert_group(&group).await.unwrap();
+        group
+    });
+    let reply = world.browser().sign_in("corp", "sub-ada");
+    refused(&reply, 503, "auth.provider_misconfigured");
+    assert!(
+        world
+            .event_kinds()
+            .contains(&"sign_in.group_conflict".to_owned())
+    );
+    // Nobody was put into the local group.
+    let members = world
+        .runtime
+        .block_on(world.app.store.list_group_members(squatter.id))
+        .unwrap();
+    assert!(members.is_empty());
+    // The provider is still offered, and a sign-in that reports no groups,
+    // for which nothing is compared, succeeds.
+    let meta = world.api("GET", "/api/v1/meta", None, None).json();
+    assert_eq!(meta["providers"][0]["id"], "corp");
+    let mut silent = ada();
+    silent.groups = None;
+    world.idp.person(silent);
+    assert_eq!(world.browser().sign_in("corp", "sub-ada").status, 303);
+    world.idp.person(ada());
+
+    // With the group gone, sign-in works again, without a restart.
+    world
+        .runtime
+        .block_on(world.app.store.delete_group(squatter.id, squatter.revision))
+        .unwrap();
+    assert_eq!(world.browser().sign_in("corp", "sub-ada").status, 303);
+    assert_eq!(world.groups_of("ada"), ["analysts", "traders"]);
 }

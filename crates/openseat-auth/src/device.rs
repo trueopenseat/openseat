@@ -8,13 +8,14 @@
 
 use crate::accounts::{Callback, ProviderStart, seconds};
 use crate::flow::Reauthentication;
+use crate::limit::client_net;
 use crate::local::{FREE_FAILURES, POLICY, delay_after, throttled};
 use crate::provider::{External, ExternalIdentity};
-use crate::token::{DEFAULT_TOKEN_LIFE, MAX_LABEL_BYTES, token_detail};
+use crate::token::{DEFAULT_TOKEN_LIFE, token_detail};
 use crate::{Auth, MINUTE, Principal, SECOND, db, random_value};
 use openseat_store::model::{
-    DeviceCode, DeviceCodeId, DeviceCodeState, DevicePoll, LoginReservation, Millis, ServerRole,
-    User,
+    DeviceCode, DeviceCodeId, DeviceCodeState, DevicePoll, DeviceStart, DeviceStartLimit,
+    LoginAttempt, LoginReservation, Millis, ServerRole, User,
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::Timestamp;
@@ -34,9 +35,12 @@ pub const DEVICE_CODE_LIFE: Millis = EXPIRES_IN_SECONDS as Millis * SECOND;
 /// The fewest milliseconds between two polls.
 pub const POLL_INTERVAL: Millis = INTERVAL_SECONDS as Millis * SECOND;
 /// One client address may start this many sign-ins within
-/// [`START_WINDOW`].
+/// [`START_WINDOW`]. An IPv6 address is counted with its /64 network.
 pub const STARTS_PER_WINDOW: u64 = 10;
 pub const START_WINDOW: Millis = 10 * MINUTE;
+/// The most device codes of all clients that may wait for a decision at
+/// one time. A code waits ten minutes at most.
+pub const MAX_PENDING: u64 = 10_000;
 /// A sign-in again at the provider counts for this long.
 pub const FRESH_SIGN_IN: Millis = 5 * MINUTE;
 /// The most scopes one request may ask for.
@@ -97,6 +101,12 @@ fn wrong_code() -> Error {
     )
 }
 
+/// The name a user's wrong codes are counted under. Not a user name:
+/// those have no `:`.
+fn wrong_codes_of(actor: &Principal) -> String {
+    format!("device:{}", actor.user.id)
+}
+
 fn parse_scopes(stored: &[String]) -> Vec<TokenScope> {
     stored.iter().filter_map(|s| s.parse().ok()).collect()
 }
@@ -121,30 +131,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     ) -> Result<DeviceResponse> {
         let store = &self.inner.store;
         let now = self.now();
-        let recent = store
-            .count_device_codes_from(client_addr, now - START_WINDOW)
-            .await
-            .map_err(db)?;
-        if recent >= STARTS_PER_WINDOW {
-            let seconds = START_WINDOW / SECOND;
-            return Err(Error::new(
-                ErrorCode::AuthThrottled,
-                format!(
-                    "Too many sign-ins were started from your address. Wait up to {seconds} \
-                     seconds and try again."
-                ),
-            )
-            .with_detail(json!({ "retry_after_seconds": seconds })));
-        }
-        let label = match request.label.trim() {
-            "" => "openseat login",
-            label => label,
-        };
-        let label: String = label
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(MAX_LABEL_BYTES / 4)
-            .collect();
+        let label = crate::token::clean_label(&request.label, "openseat login");
         let mut scopes = match &request.scopes {
             None => vec![TokenScope::Read, TokenScope::DEPLOY, TokenScope::RUN],
             Some(asked) if asked.is_empty() || asked.len() > MAX_SCOPES => {
@@ -171,14 +158,42 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 user_code_hash: openseat_secrets::token_hash(&user_code),
                 label: label.clone(),
                 client_addr,
+                client_net: client_net(client_addr),
                 scopes: scopes.iter().map(ToString::to_string).collect(),
                 user_id: None,
                 state: DeviceCodeState::Pending,
                 last_polled_at: None,
                 expires_at: now + DEVICE_CODE_LIFE,
             };
-            match store.insert_device_code(&row).await {
-                Ok(()) => {
+            let limit = DeviceStartLimit {
+                since: now - START_WINDOW,
+                max_from_net: STARTS_PER_WINDOW,
+                max_pending: MAX_PENDING,
+            };
+            match store.start_device_code(&row, now, limit).await {
+                Ok(DeviceStart::TooManyFromNet) => {
+                    let seconds = START_WINDOW / SECOND;
+                    return Err(Error::new(
+                        ErrorCode::AuthThrottled,
+                        format!(
+                            "Too many sign-ins were started from your address. Wait up to \
+                             {seconds} seconds and try again."
+                        ),
+                    )
+                    .with_detail(json!({ "retry_after_seconds": seconds })));
+                }
+                Ok(DeviceStart::TooManyPending) => {
+                    let seconds = DEVICE_CODE_LIFE / SECOND;
+                    return Err(Error::new(
+                        ErrorCode::AuthThrottled,
+                        format!(
+                            "Too many sign-ins from the CLI are waiting for approval on this \
+                             Hub. Try again within {seconds} seconds, or use a token."
+                        ),
+                    )
+                    .with_detail(json!({ "retry_after_seconds": seconds })));
+                }
+                Ok(DeviceStart::Stored) => {
                     return Ok(DeviceResponse {
                         device_code,
                         user_code: display_user_code(&user_code),
@@ -197,9 +212,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Err(crate::internal("no unused user code was found"))
     }
 
-    /// The pending request a signed-in user's typed code names. Wrong
-    /// codes are counted per user and client address; after five the user
-    /// must wait, with the growing delay of failed sign-ins.
+    /// The pending request a signed-in user's typed code names, and the
+    /// name under which the user's wrong codes are counted.
+    ///
+    /// Wrong codes are counted per user and client address; after five
+    /// the user must wait, with the growing delay of failed sign-ins. A
+    /// right code is not counted, and does not clear the count either:
+    /// looking a request up does not use it up, so a user with one right
+    /// code could otherwise guess at others for ever. Only a decision
+    /// clears the count ([`Auth::device_decide`]).
     async fn pending_device_code(
         &self,
         actor: &Principal,
@@ -214,14 +235,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
         let store = &self.inner.store;
         let now = self.now();
-        // Not a user name: those have no `:`.
-        let counted_as = format!("device:{}", actor.user.id);
+        let counted_as = wrong_codes_of(actor);
+        // Counted before the look-up, so that of many tries at one moment
+        // no more pass than one after the other would.
         let reserved = store
             .reserve_login_attempt(&counted_as, client_addr, now, POLICY)
             .await
             .map_err(db)?;
-        let failures = match reserved {
-            LoginReservation::Allowed(attempt) => attempt.failures,
+        let attempt = match reserved {
+            LoginReservation::Allowed(attempt) => attempt,
             LoginReservation::Refused(attempt) => {
                 return Err(throttled(attempt.next_allowed_at - now));
             }
@@ -237,22 +259,40 @@ impl<S: Store + Clone + 'static> Auth<S> {
         };
         match found {
             Some(found) => {
-                store
-                    .delete_login_attempt(&counted_as, client_addr)
-                    .await
-                    .map_err(db)?;
+                // Give the one count back. If another try changed the
+                // row meanwhile, it stays counted: that errs on the side
+                // of the delay.
+                let back = LoginAttempt {
+                    failures: attempt.failures.saturating_sub(1),
+                    next_allowed_at: now,
+                    updated_at: now,
+                    ..attempt
+                };
+                match store.put_login_attempt(&back).await {
+                    Ok(_) | Err(StoreError::Conflict) => {}
+                    Err(other) => return Err(db(other)),
+                }
                 Ok(found)
             }
             None => {
                 let mut event = self.event_by("device.wrong_code", actor);
                 event.source_addr = Some(client_addr);
                 self.record(event);
-                if failures > FREE_FAILURES {
-                    return Err(throttled(delay_after(failures)));
+                if attempt.failures > FREE_FAILURES {
+                    return Err(throttled(delay_after(attempt.failures)));
                 }
                 Err(wrong_code())
             }
         }
+    }
+
+    /// Forgets the user's wrong codes: they decided about a request.
+    async fn clear_wrong_codes(&self, actor: &Principal, client_addr: IpAddr) -> Result<()> {
+        self.inner
+            .store
+            .delete_login_attempt(&wrong_codes_of(actor), client_addr)
+            .await
+            .map_err(db)
     }
 
     async fn admin_grant(&self, user: &User, scopes: &[TokenScope]) -> Result<AdminGrant> {
@@ -322,6 +362,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             event.source_addr = Some(client_addr);
             event.detail = json!({ "label": row.label, "from": row.client_addr.to_string() });
             self.record(event);
+            self.clear_wrong_codes(actor, client_addr).await?;
             return Ok(DeviceDecision::Denied);
         }
         let scopes = parse_scopes(&row.scopes);
@@ -355,7 +396,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let approved = self
             .approve_device_code(&row, actor.user.id, &actor.user.name, client_addr)
             .await?;
-        approved.map(DeviceDecision::Approved).ok_or_else(gone)
+        let approved = approved.ok_or_else(gone)?;
+        self.clear_wrong_codes(actor, client_addr).await?;
+        Ok(DeviceDecision::Approved(approved))
     }
 
     async fn approve_device_code(
@@ -406,8 +449,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
         let now = self.now();
         let fresh = identity.auth_time.is_some_and(|at| {
-            let age = seconds(now) - at;
-            (-(crate::oidc::CLOCK_LEEWAY / SECOND)..=FRESH_SIGN_IN / SECOND).contains(&age)
+            // A time no clock can show is not a recent one.
+            seconds(now).checked_sub(at).is_some_and(|age| {
+                (-(crate::oidc::CLOCK_LEEWAY / SECOND)..=FRESH_SIGN_IN / SECOND).contains(&age)
+            })
         });
         if !fresh {
             return Err(refused(

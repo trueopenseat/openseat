@@ -272,7 +272,7 @@ accounts only.
 | `issuer` | URL | required for `oidc` | The issuer. The Hub reads `<issuer>/.well-known/openid-configuration`; the issuer named there must be this value exactly. Not used by `oauth2`. |
 | `authorize_url`, `token_url`, `userinfo_url` | URL | required for `oauth2` | The three addresses of a service without OIDC. Not used by `oidc`. |
 | `client_id` | text | required | The client id registered at the provider. |
-| `client_secret_file` | path | required | A file with the client secret. Absolute. It must not be readable by its group or by others, and holds at most 4096 bytes. |
+| `client_secret_file` | path | required | A file with the client secret. Absolute. It must belong to the Hub's user or to root, must not be readable by its group or by others, and holds at most 4096 bytes. |
 | `scopes` | list of text | `["openid", "profile", "email"]` | The scopes asked for. Must include `openid` for `oidc`. |
 | `subject_claim` | text | `"sub"`; required for `oauth2` | The claim that identifies a user for good. Names of values that can change (`email`, `login`, `name`, `preferred_username` and the like) are refused. |
 | `username_claim` | text | `"preferred_username"` | The claim a created account's user name is made from. |
@@ -283,11 +283,13 @@ accounts only.
 | `group_map` | table | empty | Provider group = Hub group. A Hub group may be named by one provider only. |
 
 Addresses must be `https`, without a fragment; `http` is accepted for a
-loopback address only. Claims are read from the top level of the ID token
+loopback address only, and an `oidc` issuer may publish such addresses only
+if it is one itself. Claims are read from the top level of the ID token
 (`oidc`) or of the user-info answer (`oauth2`).
 
 A provider whose secret cannot be read, whose issuer differs from the one
-recorded for its id, or whose `group_map` names a Hub group of another
+recorded for its id (for `oauth2`: whose `token_url` or `userinfo_url`
+differs), or whose `group_map` names a Hub group of another
 source is not used: the Hub starts without it and logs a warning.
 `openseat-hub check` reports each provider.
 

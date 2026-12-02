@@ -2447,3 +2447,120 @@ async fn with_local_passwords_for_administrators_only_a_right_password_is_refuse
 
     hub.auth.sign_in("root", PASSWORD, addr(B)).await.unwrap();
 }
+
+// ----- stage 2a: limits found in review -----
+
+#[tokio::test]
+async fn device_starts_are_limited_per_network_of_an_ipv6_address() {
+    use crate::device::{START_WINDOW, STARTS_PER_WINDOW};
+    use openseat_types::api::device::DeviceRequest;
+    let hub = hub().await;
+    let request = DeviceRequest {
+        label: "laptop".into(),
+        scopes: None,
+    };
+    // Every start from another address of one /64 network.
+    for n in 0..STARTS_PER_WINDOW {
+        hub.auth
+            .device_start(&request, addr(&format!("2001:db8:1:2::{n:x}")))
+            .await
+            .unwrap();
+    }
+    let err = hub
+        .auth
+        .device_start(&request, addr("2001:db8:1:2:ffff::1"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthThrottled);
+    // Another network, and an IPv4 address, are other clients.
+    hub.auth
+        .device_start(&request, addr("2001:db8:1:3::1"))
+        .await
+        .unwrap();
+    hub.auth.device_start(&request, addr(A)).await.unwrap();
+    // After the window the network may start again.
+    hub.clock.advance(START_WINDOW + 1);
+    hub.auth
+        .device_start(&request, addr("2001:db8:1:2::1"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_label_with_invisible_characters_is_stored_without_them() {
+    use openseat_store::repo::ProviderRepo;
+    use openseat_types::api::device::{DeviceRequest, normalize_user_code};
+    let hub = hub().await;
+    let request = DeviceRequest {
+        label: "ci\u{202E}nimda\u{200B}  server\n".into(),
+        scopes: None,
+    };
+    let started = hub.auth.device_start(&request, addr(A)).await.unwrap();
+    let code = normalize_user_code(&started.user_code).unwrap();
+    let row = hub
+        .store
+        .device_code_by_user_code(&openseat_secrets::token_hash(&code))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.label, "cinimda server");
+    // A token's label that its owner chooses is refused with them.
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let principal = hub.principal(&alice).await;
+    let err = hub
+        .auth
+        .create_token(
+            &principal,
+            NewToken {
+                label: "ci\u{202E}".into(),
+                scopes: vec![TokenScope::Read],
+                expires_at: None,
+                user: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RequestInvalid);
+}
+
+#[tokio::test]
+async fn only_a_session_or_a_token_that_reads_or_deploys_everywhere_manages_tokens() {
+    // The API asks this before it lists, creates or revokes a token.
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let session = hub.principal(&alice).await;
+    assert!(session.may_manage_tokens());
+    let space: openseat_types::id::SpaceName = "reports".parse().unwrap();
+    let with = |scopes: Vec<TokenScope>| {
+        let mut principal = session.clone();
+        principal.scopes = Some(scopes);
+        principal
+    };
+    let run_one = TokenScope::Run {
+        space: Some(space.clone()),
+    };
+    let deploy_one = TokenScope::Deploy {
+        space: Some(space.clone()),
+    };
+    for (scopes, may) in [
+        (vec![TokenScope::Read], true),
+        (vec![TokenScope::DEPLOY], true),
+        (vec![TokenScope::Read, TokenScope::RUN], true),
+        (vec![TokenScope::RUN], false),
+        (vec![run_one.clone()], false),
+        (vec![TokenScope::RUN, run_one.clone()], false),
+        (vec![TokenScope::RUN, deploy_one.clone()], false),
+        (vec![deploy_one], false),
+        (vec![], false),
+    ] {
+        let principal = with(scopes.clone());
+        assert_eq!(principal.may_manage_tokens(), may, "{scopes:?}");
+        assert_eq!(
+            principal.require_token_management().is_ok(),
+            may,
+            "{scopes:?}"
+        );
+    }
+    // A run token still reads.
+    assert!(with(vec![TokenScope::RUN]).allows(Needed::Read, None));
+}

@@ -14,9 +14,10 @@
 
 use crate::model::{
     AccessRule, AttemptPolicy, AuthCode, Bundle, Change, ChangeState, ContentSession, Deployment,
-    DeploymentState, DeviceCode, DeviceCodeId, DevicePoll, Environment, EnvironmentState, Group,
-    Identity, IdentityId, Lease, LoginAttempt, LoginReservation, Millis, Principal, ProviderRecord,
-    Secret, SecretChange, Session, Space, Token, User, Version,
+    DeploymentState, DeviceCode, DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit,
+    Environment, EnvironmentState, Group, Identity, IdentityId, Lease, LoginAttempt,
+    LoginReservation, Millis, Principal, ProviderRecord, Secret, SecretChange, Session, Space,
+    Token, User, Version,
 };
 use openseat_types::event::Event;
 use openseat_types::id::{
@@ -214,13 +215,18 @@ pub trait ProviderRepo: Send + Sync {
         &self,
         user_code_hash: &str,
     ) -> impl Future<Output = StoreResult<Option<DeviceCode>>> + Send;
-    /// How many device codes were created from the address at or after
-    /// `since`, whatever became of them.
-    fn count_device_codes_from(
+    /// Stores a device code if the limits allow it, in one step: of
+    /// several callers at the same moment, no more are stored than the
+    /// limits allow. Counted are the codes with the same `client_net`
+    /// created at or after `limit.since`, whatever became of them, and
+    /// the codes of everyone that are pending and not expired at `now`.
+    /// [`StoreError::NameTaken`] as for [`ProviderRepo::insert_device_code`].
+    fn start_device_code(
         &self,
-        client_addr: IpAddr,
-        since: Millis,
-    ) -> impl Future<Output = StoreResult<u64>> + Send;
+        code: &DeviceCode,
+        now: Millis,
+        limit: DeviceStartLimit,
+    ) -> impl Future<Output = StoreResult<DeviceStart>> + Send;
     /// Decides a pending code that has not expired: approves it with the
     /// scopes granted, or denies it, for `user`. Returns the row as
     /// stored. Of several callers exactly one decides; the others, and a

@@ -16,6 +16,59 @@ use std::net::IpAddr;
 /// How long a token lives when no expiry is given, and a CLI token always.
 pub const DEFAULT_TOKEN_LIFE: Millis = 30 * DAY;
 pub(crate) const MAX_LABEL_BYTES: usize = 200;
+/// The most characters of a label that the requester of a sign-in gives.
+pub(crate) const MAX_GIVEN_LABEL_CHARS: usize = MAX_LABEL_BYTES / 4;
+
+/// Whether a character shows nothing and changes how its neighbours are
+/// shown: the marks that reverse the direction of text, join or split
+/// letters invisibly, or tag text. In a label that a person reads before
+/// approving something, they can make one text look like another.
+pub(crate) fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00AD}'                   // soft hyphen
+            | '\u{034F}'                 // combining grapheme joiner
+            | '\u{061C}'                 // Arabic letter mark
+            | '\u{115F}' | '\u{1160}'    // Hangul fillers
+            | '\u{17B4}' | '\u{17B5}'
+            | '\u{180B}'..='\u{180F}'    // Mongolian selectors and separator
+            | '\u{200B}'..='\u{200F}'    // zero width, direction marks
+            | '\u{2028}'..='\u{202E}'    // separators, embeddings, overrides
+            | '\u{2060}'..='\u{206F}'    // word joiner, isolates, deprecated formats
+            | '\u{3164}' | '\u{FFA0}'    // more fillers
+            | '\u{FE00}'..='\u{FE0F}'    // variation selectors
+            | '\u{FEFF}'                 // byte order mark
+            | '\u{FFF0}'..='\u{FFFB}'    // specials and interlinear annotation
+            | '\u{1BCA0}'..='\u{1BCA3}'  // shorthand format controls
+            | '\u{1D173}'..='\u{1D17A}'  // musical format controls
+            | '\u{E0000}'..='\u{E0FFF}'  // tags and variation selectors
+        )
+}
+
+/// A label as a requester gave it, made fit to show: without characters
+/// that are invisible, with every white space a single space, and cut to
+/// 50 characters. `default` when nothing is left.
+pub(crate) fn clean_label(given: &str, default: &str) -> String {
+    let visible: String = given
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !is_invisible(*c))
+        .collect();
+    let label: String = visible
+        .split(' ')
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_GIVEN_LABEL_CHARS)
+        .collect();
+    let label = label.trim_end();
+    if label.is_empty() {
+        default.to_owned()
+    } else {
+        label.to_owned()
+    }
+}
 
 /// What to create.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,8 +155,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     pub async fn create_token(&self, actor: &Principal, new: NewToken) -> Result<IssuedToken> {
         let now = self.now();
         let label = new.label.trim();
-        if label.is_empty() || label.len() > MAX_LABEL_BYTES || label.chars().any(char::is_control)
-        {
+        if label.is_empty() || label.len() > MAX_LABEL_BYTES || label.chars().any(is_invisible) {
             return Err(Error::new(
                 ErrorCode::RequestInvalid,
                 "Give the token a label of 1 to 200 characters that says what it is for.",
@@ -229,15 +281,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             }
             scopes.push(TokenScope::Admin);
         }
-        let label = match request.label.trim() {
-            "" => "openseat login",
-            label => label,
-        };
-        let label: String = label
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(MAX_LABEL_BYTES / 4)
-            .collect();
+        let label = clean_label(&request.label, "openseat login");
         let expires_at = self.now() + DEFAULT_TOKEN_LIFE;
         let issued = self.insert_token(&user, &label, scopes, expires_at).await?;
         let event = Event::new("token.created", self.now())
@@ -249,5 +293,42 @@ impl<S: Store + Clone + 'static> Auth<S> {
             token: issued.value,
             expires_at: Timestamp::from_millis(expires_at),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_given_label_is_made_fit_to_show() {
+        assert_eq!(clean_label("  ada's laptop ", "d"), "ada's laptop");
+        assert_eq!(clean_label("", "openseat login"), "openseat login");
+        assert_eq!(clean_label(" \t\n", "openseat login"), "openseat login");
+        // Text that would be shown in another order than it is stored.
+        assert_eq!(clean_label("build\u{202E}revres", "d"), "buildrevres");
+        assert_eq!(clean_label("\u{2066}ci\u{2069}\u{200F}", "d"), "ci");
+        // Letters that are not there.
+        assert_eq!(clean_label("ad\u{200B}min\u{FEFF}\u{00AD}", "d"), "admin");
+        assert_eq!(clean_label("\u{200B}\u{2060}", "d"), "d");
+        assert_eq!(clean_label("tag\u{E0041}\u{E007F}", "d"), "tag");
+        // Lines and runs of space are one space.
+        assert_eq!(
+            clean_label("one\r\ntwo\u{2028}three   four", "d"),
+            "one two three four"
+        );
+        assert_eq!(
+            clean_label("wide\u{3000}space\u{00A0}here", "d"),
+            "wide space here"
+        );
+        // Other scripts are text.
+        assert_eq!(clean_label("笔记本 λ ноутбук", "d"), "笔记本 λ ноутбук");
+        // Cut by characters, not in the middle of one.
+        let long = clean_label(&"é".repeat(300), "d");
+        assert_eq!(long.chars().count(), MAX_GIVEN_LABEL_CHARS);
+        assert_eq!(
+            clean_label(&format!("{} x", "a".repeat(49)), "d"),
+            "a".repeat(49)
+        );
     }
 }

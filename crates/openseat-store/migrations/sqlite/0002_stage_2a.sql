@@ -70,6 +70,8 @@ CREATE TABLE device_codes (
     user_code_hash TEXT NOT NULL UNIQUE,
     label TEXT NOT NULL,
     client_addr TEXT NOT NULL,
+    -- What the address is counted as when starts are limited.
+    client_net TEXT NOT NULL,
     scopes TEXT NOT NULL,
     user_id TEXT REFERENCES users (id),
     state TEXT NOT NULL,
@@ -77,7 +79,8 @@ CREATE TABLE device_codes (
     expires_at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX device_codes_user_id ON device_codes (user_id);
-CREATE INDEX device_codes_client_addr ON device_codes (client_addr);
+CREATE INDEX device_codes_client_net ON device_codes (client_net, created_at);
+CREATE INDEX device_codes_expires_at ON device_codes (expires_at);
 
 -- The value `run` is added to token scopes. Scopes are JSON text in
 -- `tokens.scopes`, so the schema does not change.

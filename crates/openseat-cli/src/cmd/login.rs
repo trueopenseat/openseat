@@ -146,6 +146,12 @@ pub fn login(ctx: &Ctx, args: LoginArgs) -> Result<()> {
         }
         with_password(&client, &args, label)?
     } else {
+        if server.starts_with("http://") {
+            eprintln!(
+                "warning: {server} is not an https address; the token is sent unencrypted, and \
+                 so is what you type on its sign-in page"
+            );
+        }
         through_the_browser(&client, args.admin, label)?
     };
 
@@ -257,6 +263,11 @@ fn with_password(client: &Client, args: &LoginArgs, label: String) -> Result<Sig
 
 /// The shortest pause between two polls, whatever the server says.
 const MIN_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// The longest pause between two polls, whatever the server says.
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(60);
+/// The longest the command waits for the approval, whatever the server
+/// says.
+const MAX_EXPIRES_IN: Duration = Duration::from_secs(30 * 60);
 /// What `slow_down` adds to the pause (RFC 8628).
 const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
 
@@ -284,7 +295,12 @@ fn through_the_browser(client: &Client, admin: bool, label: String) -> Result<Si
             Auth::None,
         )?
         .parse()?;
-    let minutes = started.expires_in.div_ceil(60).max(1);
+    // The server's numbers are taken within limits: a time no clock can
+    // hold, or a pause of a year, is a fault of the server and not a wish.
+    let expires_in = started.expires_in.clamp(1, MAX_EXPIRES_IN.as_secs());
+    let interval =
+        Duration::from_secs(started.interval).clamp(MIN_POLL_INTERVAL, MAX_POLL_INTERVAL);
+    let minutes = expires_in.div_ceil(60).max(1);
     eprintln!("To sign in, open this page in a browser and sign in there:");
     eprintln!();
     eprintln!("    {}", output::clean(&started.verification_uri));
@@ -302,8 +318,8 @@ fn through_the_browser(client: &Client, admin: bool, label: String) -> Result<Si
     }
     eprintln!("Waiting for the approval; the code is valid for {minutes} minutes.");
 
-    let deadline = Instant::now() + Duration::from_secs(started.expires_in);
-    let mut pause = Duration::from_secs(started.interval).max(MIN_POLL_INTERVAL);
+    let deadline = Instant::now() + Duration::from_secs(expires_in);
+    let mut pause = interval;
     let request = DeviceTokenRequest {
         device_code: started.device_code.clone(),
     };
@@ -330,7 +346,9 @@ fn through_the_browser(client: &Client, admin: bool, label: String) -> Result<Si
             }
             Err(answer) => match answer.error {
                 DevicePollError::AuthorizationPending => {}
-                DevicePollError::SlowDown => pause += SLOW_DOWN_STEP,
+                DevicePollError::SlowDown => {
+                    pause = (pause + SLOW_DOWN_STEP).min(MAX_POLL_INTERVAL);
+                }
                 DevicePollError::ExpiredToken => return Err(expired()),
                 DevicePollError::AccessDenied => {
                     return Err(Failure::NotSignedIn(

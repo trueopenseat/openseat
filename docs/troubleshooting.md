@@ -83,6 +83,11 @@ HTTP 429. Fault: caller.
 Too many failed sign-in attempts. Wait, then try again with the right
 password. The response says when.
 
+The same code answers too many wrong codes on the page of `openseat login`,
+too many sign-ins started from one address (through a provider: 30 a
+minute; from the CLI: 10 in 10 minutes), and too many CLI sign-ins of all
+clients waiting for approval. Wait and try again.
+
 ### `auth.password_change_required`
 
 HTTP 403. Fault: caller.
@@ -203,6 +208,8 @@ HTTP 409. Fault: caller.
 
 The name of the space, user or group is in use, or a space name is reserved.
 Choose another name. For a space, change `[space] name` in `openseat.toml`.
+A group name that the `group_map` of a sign-in provider yields belongs to
+that provider, whether the group exists yet or not.
 
 ## Settings
 

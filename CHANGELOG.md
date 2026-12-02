@@ -132,6 +132,11 @@ the other parts of that stage do not exist yet.
   accounts sign in through a provider.
 - `auth.local = "admin_only"`: local passwords for administrators only.
   `auth.session_max`: the longest a sign-in session lasts (default 7 days).
+- Limits: one client address starts 30 provider sign-ins a minute and 10
+  CLI sign-ins in 10 minutes (an IPv6 address counts with its /64); at
+  most 10 000 CLI sign-ins wait for approval at one time.
+- A token whose scopes are only `run` cannot list, create or revoke
+  tokens.
 - The token scope `run` and `run:<space>`. Nothing needs it yet. A token
   from `openseat login` now has `read`, `deploy` and `run`.
 - New error codes: `auth.provider_unavailable`,

@@ -41,8 +41,9 @@ provider, and report them.
     sudoedit /etc/openseat/provider-corp.secret
     ```
 
-    The Hub does not use a secret file that its group or others can read;
-    it starts without that provider and says why.
+    The Hub does not use a secret file that its group or others can read,
+    or one that belongs to another user than the Hub's own or root. It
+    starts without that provider and says why.
 
 4.  Add the provider to `hub.toml`:
 
@@ -79,13 +80,20 @@ For `type = "oidc"` the Hub uses the authorization code flow with PKCE
 the client id and secret in the `Authorization` header
 (`client_secret_basic`). It checks the ID token's signature against the
 provider's published keys, and its issuer, audience, expiry and nonce, with
-60 seconds of tolerance for the clocks. It accepts RS256, RS384, PS256,
+60 seconds of tolerance for the clocks. A token for several audiences must
+name this client in `azp`. It accepts RS256, RS384, PS256,
 PS384, ES256, ES384 and EdDSA. It reads the claims from the ID token only;
 it does not ask the user-info address. If your provider puts groups only in
 the user-info answer, the Hub does not see them.
 
 When a token is signed with a key the Hub has not seen, the Hub fetches the
 provider's keys again, at most once a minute.
+
+At the start of each sign-in the Hub reads the provider's published
+configuration, unless it read it in the last 5 seconds. One client address
+can start 30 sign-ins through providers a minute; after that it gets
+`auth.throttled` until the minute has passed. An IPv6 address is counted
+with its /64 network. The count is kept in memory by the one Hub process.
 
 For `type = "oauth2"` there is no signed token. The Hub exchanges the code
 and asks `userinfo_url` who signed in, with the access token. `subject_claim`
@@ -95,7 +103,8 @@ numeric id. The names `email`, `login`, `name`, `nickname`,
 another person.
 
 The provider's addresses must be `https`. `http` is accepted for a loopback
-address only, for tests.
+address only, for tests. An `oidc` provider may publish loopback `http`
+addresses only when its configured issuer is such an address itself.
 
 ## How accounts come to exist
 
@@ -177,9 +186,17 @@ just then:
 
 A Hub group belongs to one source: one provider, or the administrators
 (`local`). An administrator cannot add members to a provider's group, remove
-them or rename it, and a provider never touches a local group. The Hub does
-not use a provider whose `group_map` names a Hub group that is local or
-belongs to another provider. Groups of a provider that was removed from the
+them or rename it, and a provider never touches a local group. An
+administrator may delete a provider's group; the next sign-in that needs it
+creates it again. A local group cannot be created under, or renamed to, a
+name that a configured provider's `group_map` yields
+(`conflict.name_taken`).
+
+The Hub does not start using a provider whose `group_map` names a Hub group
+that is local or belongs to another provider. If such a group appears while
+the Hub runs, each sign-in through the provider that reports groups fails
+with `auth.provider_misconfigured` and records the event
+`sign_in.group_conflict`, until the group is deleted; no restart is needed. Groups of a provider that was removed from the
 configuration stay, with their members, until an administrator deletes them.
 
 ### The limit: membership can be out of date
@@ -227,7 +244,8 @@ The person opens the page, signs in if they are not signed in, types the
 code, sees what is asking, and chooses Approve or Deny. The CLI does not
 open a browser itself. The CLI then gets a
 token for that person that lasts 30 days, with the scopes `read`, `deploy`
-and `run`. `openseat login --password` uses a local password instead.
+and `run`. The CLI waits at most 30 minutes and polls at least once a
+minute, whatever the server says. `openseat login --password` uses a local password instead.
 
 What the Hub does about the weak points of this grant:
 
@@ -238,7 +256,14 @@ What the Hub does about the weak points of this grant:
     from, the scopes asked for, and the account that would be granted.
     Only the Approve button grants.
 *   Five wrong codes delay the person's next try, as failed passwords do.
-*   One address can start 10 sign-ins in 10 minutes.
+    Typing a right code in between does not reset the count; only a
+    decision, Approve or Deny, does.
+*   One address can start 10 sign-ins in 10 minutes. An IPv6 address is
+    counted with its /64 network. At most 10 000 sign-ins of all clients
+    wait for approval at one time; beyond that `openseat login` gets
+    `auth.throttled`.
+*   The label is shown without invisible characters and characters that
+    change the direction of text, and is cut to 50 characters.
 *   The `admin` scope (`openseat login --admin`) can be approved only by an
     account with the `admin` role, and only after proving presence again:
     by typing the local password, or by a new sign-in at the provider that
@@ -276,7 +301,7 @@ within one provider. If the id `corp` pointed at another provider tomorrow,
 a person there with the same subject would sign in as an existing account.
 
 So the Hub records the issuer of each provider id when it first sees it
-(for `oauth2`, the token address). When the configuration later names
+(for `oauth2`, the token address and the user-info address). When the configuration later names
 another issuer under the same id, the Hub does not use the provider:
 sign-ins through it fail with `auth.provider_misconfigured`, and
 `openseat-hub check` reports it with the recorded issuer. Restore the

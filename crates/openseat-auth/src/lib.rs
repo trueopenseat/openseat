@@ -10,6 +10,7 @@ pub mod admin;
 pub mod cache;
 pub mod device;
 pub mod flow;
+pub mod limit;
 pub mod local;
 pub mod oauth2;
 pub mod oidc;
@@ -201,6 +202,40 @@ impl Principal {
         }
     }
 
+    /// Whether the credential may list, create and revoke tokens of its
+    /// user through the API: a session may, and a token whose scopes other than `run`
+    /// cover reading outside any space, as in stage 1 (`read`, `deploy`
+    /// for every space, `admin`). A token that only starts runs is handed
+    /// to a scheduler or a script; it must not be able to make itself a
+    /// longer life or revoke its owner's other tokens.
+    pub fn may_manage_tokens(&self) -> bool {
+        match &self.scopes {
+            None => true,
+            Some(held) => {
+                let without_run: Vec<TokenScope> = held
+                    .iter()
+                    .filter(|s| !matches!(s, TokenScope::Run { .. }))
+                    .cloned()
+                    .collect();
+                TokenScope::allows(&without_run, Needed::Read, None)
+            }
+        }
+    }
+
+    /// As [`Principal::may_manage_tokens`], with `auth.forbidden` for a
+    /// refusal.
+    pub fn require_token_management(&self) -> Result<()> {
+        if self.may_manage_tokens() {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorCode::AuthForbidden,
+                "This token cannot list, create or revoke tokens: it needs the scope `read`, \
+                 `deploy` or `admin` for that. Sign in with `openseat login`.",
+            ))
+        }
+    }
+
     /// As [`Principal::allows`], with `auth.forbidden` for a refusal.
     pub fn require(&self, needed: Needed, space: Option<&SpaceName>) -> Result<()> {
         if self.allows(needed, space) {
@@ -231,6 +266,8 @@ pub(crate) struct Inner<S> {
     /// Seals the cookie of a sign-in through a provider.
     pub(crate) sealer: Sealer,
     pub(crate) providers: Vec<Arc<External>>,
+    /// Counts the sign-ins each client address starts at a provider.
+    pub(crate) starts: limit::StartLimiter,
 }
 
 /// Everything about sign-in and access, over one store.
@@ -279,6 +316,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 cache,
                 sealer,
                 providers,
+                starts: limit::StartLimiter::default(),
                 config,
             }),
         })

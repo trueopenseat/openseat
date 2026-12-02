@@ -5,12 +5,12 @@ use super::{
     repeated_insert, word,
 };
 use crate::model::{
-    DeviceCode, DeviceCodeId, DeviceCodeState, DevicePoll, IdentityId, Millis, ProviderRecord,
+    DeviceCode, DeviceCodeId, DeviceCodeState, DevicePoll, DeviceStart, DeviceStartLimit,
+    IdentityId, Millis, ProviderRecord,
 };
-use crate::repo::{ProviderRepo, StoreResult};
+use crate::repo::{ProviderRepo, StoreError, StoreResult};
 use openseat_types::id::UserId;
 use sqlx::sqlite::SqliteRow;
-use std::net::IpAddr;
 
 fn record_from(row: &SqliteRow) -> StoreResult<ProviderRecord> {
     Ok(ProviderRecord {
@@ -30,12 +30,39 @@ fn device_code_from(row: &SqliteRow) -> StoreResult<DeviceCode> {
         user_code_hash: get(row, "user_code_hash")?,
         label: get(row, "label")?,
         client_addr: parsed(row, "client_addr")?,
+        client_net: get(row, "client_net")?,
         scopes: json(row, "scopes")?,
         user_id: parsed_opt(row, "user_id")?,
         state: word(row, "state", DeviceCodeState::parse)?,
         last_polled_at: get(row, "last_polled_at")?,
         expires_at: get(row, "expires_at")?,
     })
+}
+
+fn insert_device_code_query(
+    code: &DeviceCode,
+) -> sqlx::query::Query<'static, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'static>> {
+    sqlx::query(
+        "INSERT INTO device_codes (id, created_at, updated_at, revision,
+            device_code_hash, user_code_hash, label, client_addr, client_net, scopes, user_id,
+            state, last_polled_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(code.id.to_string())
+    .bind(code.created_at)
+    .bind(code.updated_at)
+    .bind(code.revision)
+    .bind(code.device_code_hash.clone())
+    .bind(code.user_code_hash.clone())
+    .bind(code.label.clone())
+    .bind(code.client_addr.to_string())
+    .bind(code.client_net.clone())
+    .bind(scopes_text(&code.scopes))
+    .bind(code.user_id.map(|u| u.to_string()))
+    .bind(code.state.as_str())
+    .bind(code.last_polled_at)
+    .bind(code.expires_at)
 }
 
 fn scopes_text(scopes: &[String]) -> String {
@@ -174,34 +201,50 @@ impl ProviderRepo for SqliteStore {
     }
 
     async fn insert_device_code(&self, code: &DeviceCode) -> StoreResult<()> {
-        let changed = execute(
-            sqlx::query(
-                "INSERT INTO device_codes (id, created_at, updated_at, revision,
-                    device_code_hash, user_code_hash, label, client_addr, scopes, user_id,
-                    state, last_polled_at, expires_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT (id) DO NOTHING",
-            )
-            .bind(code.id.to_string())
-            .bind(code.created_at)
-            .bind(code.updated_at)
-            .bind(code.revision)
-            .bind(&code.device_code_hash)
-            .bind(&code.user_code_hash)
-            .bind(&code.label)
-            .bind(code.client_addr.to_string())
-            .bind(scopes_text(&code.scopes))
-            .bind(code.user_id.map(|u| u.to_string()))
-            .bind(code.state.as_str())
-            .bind(code.last_polled_at)
-            .bind(code.expires_at),
-            &self.writer,
-        )
-        .await?;
+        let changed = execute(insert_device_code_query(code), &self.writer).await?;
         if changed == 0 {
             return repeated_insert(self.device_code_on(&self.writer, code.id).await?, code);
         }
         Ok(())
+    }
+
+    async fn start_device_code(
+        &self,
+        code: &DeviceCode,
+        now: Millis,
+        limit: DeviceStartLimit,
+    ) -> StoreResult<DeviceStart> {
+        // The writer has one connection, so the counts and the insert of
+        // this transaction are one step for every other start.
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let from_net: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM device_codes WHERE client_net = ? AND created_at >= ?",
+        )
+        .bind(&code.client_net)
+        .bind(limit.since)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        if u64::try_from(from_net).unwrap_or(u64::MAX) >= limit.max_from_net {
+            return Ok(DeviceStart::TooManyFromNet);
+        }
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM device_codes WHERE state = 'pending' AND expires_at > ?",
+        )
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        if u64::try_from(pending).unwrap_or(u64::MAX) >= limit.max_pending {
+            return Ok(DeviceStart::TooManyPending);
+        }
+        let changed = execute(insert_device_code_query(code), &mut *tx).await?;
+        if changed == 0 {
+            // The id is new for every start; a row under it is not this one.
+            return Err(StoreError::NameTaken);
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(DeviceStart::Stored)
     }
 
     async fn device_code(&self, id: DeviceCodeId) -> StoreResult<Option<DeviceCode>> {
@@ -218,22 +261,6 @@ impl ProviderRepo for SqliteStore {
             device_code_from,
         )
         .await
-    }
-
-    async fn count_device_codes_from(
-        &self,
-        client_addr: IpAddr,
-        since: Millis,
-    ) -> StoreResult<u64> {
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM device_codes WHERE client_addr = ? AND created_at >= ?",
-        )
-        .bind(client_addr.to_string())
-        .bind(since)
-        .fetch_one(&self.readers)
-        .await
-        .map_err(map_error)?;
-        Ok(u64::try_from(count).unwrap_or(0))
     }
 
     async fn decide_device_code(
@@ -274,6 +301,22 @@ impl ProviderRepo for SqliteStore {
         now: Millis,
         min_interval: Millis,
     ) -> StoreResult<DevicePoll> {
+        // Anyone can poll with any text. A poll that changes nothing must
+        // not take the one writer: only a code that exists, is not used up
+        // and has not expired is polled in earnest.
+        let seen = fetch_opt(
+            sqlx::query("SELECT * FROM device_codes WHERE device_code_hash = ?")
+                .bind(device_code_hash),
+            &self.readers,
+            device_code_from,
+        )
+        .await?;
+        match seen {
+            None => return Ok(DevicePoll::Unknown),
+            Some(code) if code.state == DeviceCodeState::Used => return Ok(DevicePoll::Unknown),
+            Some(code) if code.expires_at <= now => return Ok(DevicePoll::Expired),
+            Some(_) => {}
+        }
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let Some(code) = fetch_opt(
             sqlx::query("SELECT * FROM device_codes WHERE device_code_hash = ?")
@@ -320,13 +363,13 @@ impl ProviderRepo for SqliteStore {
             match code.state {
                 DeviceCodeState::Pending => DevicePoll::Pending,
                 DeviceCodeState::Denied => DevicePoll::Denied,
-                DeviceCodeState::Approved => DevicePoll::Granted(DeviceCode {
+                DeviceCodeState::Approved => DevicePoll::Granted(Box::new(DeviceCode {
                     updated_at: now,
                     revision: code.revision + 1,
                     state: DeviceCodeState::Used,
                     last_polled_at: Some(now),
                     ..code
-                }),
+                })),
                 DeviceCodeState::Used => DevicePoll::Unknown,
             }
         })

@@ -9,7 +9,7 @@ use axum::response::Response;
 use openseat_auth::token::NewToken;
 use openseat_store::model;
 use openseat_store::repo::UserRepo;
-use openseat_types::api::tokens::{CreateToken, Needed, Token, TokenListQuery, TokenScope};
+use openseat_types::api::tokens::{CreateToken, Token, TokenListQuery, TokenScope};
 use openseat_types::api::{Page, Timestamp};
 use openseat_types::id::TokenId;
 use std::sync::Arc;
@@ -37,7 +37,7 @@ pub async fn list(
     caller: Caller,
     Query(query): Query<TokenListQuery>,
 ) -> ApiResult<Response> {
-    caller.p.require(Needed::Read, None)?;
+    caller.p.require_token_management()?;
     let (user_id, name) = match &query.user {
         Some(name) => {
             let user = app
@@ -71,10 +71,11 @@ pub async fn create(
     caller: Caller,
     Json(body): Json<CreateToken>,
 ) -> ApiResult<Response> {
-    caller.p.require(Needed::Read, None)?;
+    caller.p.require_token_management()?;
     if body.scopes.is_empty() {
         return Err(invalid(
-            "Give the token at least one scope: `read`, `deploy`, `deploy:<space>` or `admin`.",
+            "Give the token at least one scope: `read`, `deploy`, `deploy:<space>`, `run`, \
+             `run:<space>` or `admin`.",
         ));
     }
     let user = match &body.user {
@@ -108,7 +109,7 @@ pub async fn delete(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    caller.p.require(Needed::Read, None)?;
+    caller.p.require_token_management()?;
     let id: TokenId = id.parse().map_err(|_| not_found("token with this id"))?;
     app.auth.revoke_token(&caller.p, id).await?;
     Ok(no_content())
