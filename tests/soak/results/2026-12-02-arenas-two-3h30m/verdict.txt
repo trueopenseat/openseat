@@ -1,0 +1,30 @@
+Samples: 216 (2 before the load, 210 under load, 4 after it).
+Load: ran 12600 s; the Hub was restarted at [1400, 2800, 4200] s.
+Measured stretch: 130 samples over 129 minutes, Hub process 4340, after a warm-up of 600 s; first and last window 33 and 33 samples.
+
+                            before     first      last       min       max     after
+hub_rss_kb                   41964     28724     30856     26476     30868     30888
+hub_fds                         18        22        25        21        28        22
+hub_threads                      8         9        10         7        10        10
+helper_rss_kb                    -         -         -         -         -         -
+run_dirs                         0         3         3         3         5         0
+instance_procs                   0         3         3         3         5         0
+units_failed                     0         0         0         0         0         0
+events                           3       414       751       353       814       824
+log_files                        0        76       136        65       147       122
+log_kb                           0      1014      2005       850      2169      2129
+db_kb                          498      4487      4643      4411      4643      4643
+(before: the last sample before the first deployment; first, last, min, max: over
+ the measured stretch, first and last as medians; after: the last sample, spaces deleted)
+
+Not judged: events grew by 766 rows in 209 minutes of load (220 an hour); logs: 147 files, 2169 kB; database 4643 kB.
+
+FAIL  memory slope: +1775 kB/hour, which is +3816 kB over the stretch; allowed 1474 kB (the larger of 512 kB/hour and 5 % of the median 29474 kB)
+PASS  memory level: median 28724 kB at first, 30856 kB at last: +7.4 %; allowed +10 %
+PASS  descriptors: median 22 at first, 25 at last; allowed +8
+PASS  threads: median 9 at first, 10 at last; allowed +8
+PASS  held resources: none of runtime directories, processes of instances grew by more than 2
+PASS  back to baseline: after the spaces were deleted nothing is held beyond what was there before
+PASS  load: 62217 requests and sessions succeeded, 0 failed (0.000 %; allowed 0.1 %); 21 redeploy, 14 settings, 40 cold, 3 restart; none of these failed; 1 failed while the Hub was restarting, which is expected
+
+VERDICT: FAILED (memory slope)

@@ -133,7 +133,9 @@ See the status and the known limitations in the [README](./README.md).
 - The Hub's resident memory rose by about 5 MB an hour under light load
   (found by the five-hour run on the installed package). The memory in use
   was level; the C library kept freed memory in per-thread arenas. The
-  packaged unit now sets `MALLOC_ARENA_MAX=2`. See `docs/performance.md`.
+  packaged unit now sets `MALLOC_ARENA_MAX=2`, which made the rise about a
+  third as large in a run of 3 hours 30 minutes (1.8 MB an hour, flattening);
+  that the rise ends is not shown. See `docs/performance.md`.
 
 ### Not in this state
 

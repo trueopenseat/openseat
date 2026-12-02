@@ -318,9 +318,20 @@ backend, side by side:
 | Hub memory, median of first and last | 31.7 MB, 36.5 MB (+15.1 %) | 32.1 MB, 33.1 MB (+3.2 %) |
 | Memory slope | +25.4 MB an hour: failed | +5.5 MB an hour, at twenty times the load: passed |
 
+**A run of 3 hours 30 minutes with the fix**, at the ordinary load, on the
+development machine, `process` backend: 62,217 requests and sessions, none
+failed; every rule passed but one. The memory slope **failed, narrowly**:
++1.8 MB an hour over the 129 minutes after the last restart, against
+1.5 MB allowed. That is about a third of the slope without the setting.
+The level passed (28.7 MB at first, 30.9 MB at last, +7.4 %). The curve
+flattens: 23.3 MB at the restart, 29.2 MB after 50 minutes, 30.6 MB after
+100, 30.9 MB after 138, and +0.2 MB in the last 40 minutes. So the setting
+makes the rise much smaller; this run does not show that the rise ends.
+
 **What is not shown.** The five-hour run has not been made again with the
 fix: the hosted machines stopped taking jobs the same day (a billing limit
-of the account). The effect of the setting on throughput was not measured.
+of the account). Whether the Hub's memory is level after more than two
+hours is not shown. The effect of the setting on throughput was not measured.
 A Hub started by hand, without the unit, does not have the setting unless
 it is given in the environment.
 
