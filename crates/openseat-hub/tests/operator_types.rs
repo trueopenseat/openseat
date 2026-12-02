@@ -5,11 +5,14 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
+use openseat_content::{DefinitionSource, Platform, Registry, SpaceInfo};
 use openseat_hub::api::{self, Ctx};
 use openseat_hub::eval_child::Checker;
 use openseat_hub::startup;
 use openseat_hub::state::App;
+use openseat_types::ErrorCode;
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
+use openseat_types::api::content_types::{DetectFile, DetectRequest};
 use openseat_types::config::HubConfig;
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
@@ -101,6 +104,8 @@ async fn fixture(before: impl FnOnce(&Path)) -> Fixture {
     Arc::get_mut(&mut app)
         .expect("nothing else holds the Hub's state yet")
         .checker = Checker::new(env!("CARGO_BIN_EXE_openseat-hub"));
+    app.registry
+        .evaluate_operator_types_outside(app.checker.outside());
     // What `before` put into the directory is loaded now: at the start
     // above, the child was this test program, which is no Hub. That a
     // Hub loads its directory when it starts is shown with the real
@@ -645,10 +650,10 @@ async fn a_child_of_a_running_hub_inherits_nothing_but_its_three_pipes() {
 
 /// Measured, not gating: the specification's target is a reload of 50
 /// definitions within a second. Each new text is first tried in a
-/// process of its own, so the time is mostly that of starting fifty
-/// processes; an unchanged file starts none.
+/// process, one for all the new files of a reload; an unchanged file
+/// starts none.
 #[tokio::test(flavor = "multi_thread")]
-async fn fifty_new_definitions_are_loaded_each_through_a_child_and_the_time_is_printed() {
+async fn fifty_new_definitions_are_loaded_through_one_child_and_the_time_is_printed() {
     let fixture = fixture(|_| {}).await;
     for n in 0..50 {
         std::fs::write(
@@ -685,4 +690,223 @@ async fn fifty_new_definitions_are_loaded_each_through_a_child_and_the_time_is_p
     );
     // No child is started for a text that is in use.
     assert!(again < first, "{again:?} and {first:?}");
+}
+
+/// A definition that loads, and whose `detect` and `plan` build a value
+/// inside itself so many times that the process holding it ends.
+fn deep_star(name: &str) -> String {
+    format!(
+        "content_type(name = \"{name}\", api_version = 1, definition_version = \"1\", \
+         kind = \"service\", slot_unit = \"request\")\n\
+         def _nest():\n    x = []\n    for i in range(200000):\n        x = [x]\n    return x\n\
+         def detect(bundle):\n    return match(reason = str(_nest())[:5])\n\
+         def plan(ctx):\n    fail(\"plan.lockfile_missing\", str(_nest())[:5])\n"
+    )
+}
+
+fn flask_project() -> DetectRequest {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/flask");
+    let lock = std::fs::read_to_string(fixture.join("uv.lock")).unwrap();
+    DetectRequest {
+        files: vec![DetectFile {
+            path: "uv.lock".to_owned(),
+            size: lock.len() as u64,
+            mode: 0o644,
+        }],
+        contents: [("uv.lock".to_owned(), lock)].into(),
+    }
+}
+
+async fn plan_of(
+    fixture: &Fixture,
+    content_type: &str,
+) -> Result<openseat_types::plan::VersionPlan, openseat_types::Error> {
+    let registry = Arc::clone(&fixture.app.registry);
+    let content_type = content_type.to_owned();
+    tokio::task::spawn_blocking(move || {
+        registry.plan(
+            &content_type,
+            &flask_project().into_facts(),
+            &Default::default(),
+            &SpaceInfo {
+                name: "api".into(),
+                base_path: String::new(),
+            },
+            &Platform::default(),
+        )
+    })
+    .await
+    .unwrap()
+}
+
+/// `detect` and `plan` of an operator's type run in a child at every
+/// call. A definition that would end the process that evaluates it ends
+/// that child: the caller gets an error with the limit's code, the other
+/// types answer, and this process, which stands for the Hub, goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_type_whose_detect_or_plan_would_end_the_hub_ends_a_child_and_the_other_types_answer() {
+    let fixture = fixture(|types| {
+        std::fs::write(types.join("flask.star"), flask_star()).unwrap();
+        std::fs::write(types.join("deep.star"), deep_star("deep")).unwrap();
+        std::fs::write(types.join("deeper.star"), deep_star("deeper")).unwrap();
+    })
+    .await;
+    let (_, list) = send(
+        &fixture,
+        "GET",
+        "/api/v1/content-types",
+        Some(&fixture.admin),
+        None,
+    )
+    .await;
+    let loaded = names(&list);
+    for name in ["flask", "deep", "deeper"] {
+        assert!(loaded.contains(&name.to_owned()), "{list}");
+    }
+
+    // --- detect: one child for the three, then one each ---
+    let registry = Arc::clone(&fixture.app.registry);
+    let report =
+        tokio::task::spawn_blocking(move || registry.detect_report(&flask_project().into_facts()))
+            .await
+            .unwrap();
+    let matched: Vec<&str> = report
+        .matches
+        .iter()
+        .map(|m| m.content_type.as_str())
+        .collect();
+    assert!(matched.contains(&"flask"), "{report:?}");
+    let skipped: Vec<&str> = report
+        .skipped
+        .iter()
+        .map(|s| s.content_type.as_str())
+        .collect();
+    assert_eq!(skipped, ["deep", "deeper"], "{report:?}");
+    for skipped in &report.skipped {
+        assert_eq!(
+            skipped.error.code,
+            ErrorCode::PlanScriptLimit,
+            "{skipped:?}"
+        );
+        assert!(
+            skipped.error.message.contains("used up its stack")
+                && skipped.error.message.contains(&skipped.content_type),
+            "{skipped:?}"
+        );
+    }
+    // The API's answer names the type that fits.
+    let (status, answer) = send(
+        &fixture,
+        "POST",
+        "/api/v1/content-types/detect",
+        Some(&fixture.admin),
+        Some(serde_json::to_value(flask_project()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(
+        answer["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["type"] == "flask"),
+        "{answer}"
+    );
+
+    // --- plan ---
+    let refused = plan_of(&fixture, "deep").await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::PlanScriptLimit, "{refused:?}");
+    assert!(refused.message.contains("used up its stack"), "{refused:?}");
+    assert!(
+        refused.message.contains("`deep` (`deep.star`)"),
+        "{refused:?}"
+    );
+    // The plan a child made is the plan this process would have made.
+    let outside = plan_of(&fixture, "flask").await.unwrap();
+    let here = Registry::load(
+        &[DefinitionSource::new("flask.star", flask_star()).unverified()],
+        fixture.app.registry.limits().clone(),
+    )
+    .unwrap()
+    .plan(
+        "flask",
+        &flask_project().into_facts(),
+        &Default::default(),
+        &SpaceInfo {
+            name: "api".into(),
+            base_path: String::new(),
+        },
+        &Platform::default(),
+    )
+    .unwrap();
+    assert_eq!(outside, here);
+    // What the child costs a deployment: the time of one plan.
+    let started = std::time::Instant::now();
+    for _ in 0..10 {
+        plan_of(&fixture, "flask").await.unwrap();
+    }
+    let in_a_child = started.elapsed() / 10;
+    let started = std::time::Instant::now();
+    for _ in 0..10 {
+        let _ = plan_of(&fixture, "fastapi").await;
+    }
+    let in_the_hub = started.elapsed() / 10;
+    eprintln!(
+        "MEASURED: `plan` of an operator's type, in a child, took {} ms; `plan` of a built-in \
+         type, in the Hub's process, took {} us",
+        in_a_child.as_millis(),
+        in_the_hub.as_micros()
+    );
+    // What a definition says with `fail` comes through with its code.
+    let mut bare = flask_project();
+    bare.contents.clear();
+    bare.files.clear();
+    let registry = Arc::clone(&fixture.app.registry);
+    let told = tokio::task::spawn_blocking(move || {
+        registry.plan(
+            "flask",
+            &bare.into_facts(),
+            &Default::default(),
+            &SpaceInfo {
+                name: "api".into(),
+                base_path: String::new(),
+            },
+            &Platform::default(),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(told.code, ErrorCode::PlanLockfileMissing, "{told:?}");
+    assert!(told.message.contains("flask needs uv.lock"), "{told:?}");
+}
+
+/// One new file that ends the child that loads the files of a reload is
+/// found by loading each in a child of its own: it alone is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_the_new_files_of_a_reload_the_one_that_ends_the_child_is_the_only_one_refused() {
+    let fixture = fixture(|_| {}).await;
+    for n in 0..4 {
+        std::fs::write(
+            fixture.types().join(format!("type-{n}.star")),
+            flask_star().replace("name = \"flask\"", &format!("name = \"type-{n}\"")),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        fixture.types().join("type-2a.star"),
+        format!("{}\n_x = _nest()\n", deep_star("inside")),
+    )
+    .unwrap();
+    let (_, answer) = reload(&fixture).await;
+    let items = answer["items"].as_array().unwrap();
+    assert_eq!(items.len(), 5, "{answer}");
+    for item in items {
+        if item["file"] == "type-2a.star" {
+            assert_ne!(item["result"], "loaded", "{answer}");
+            assert!(item.to_string().contains("used up its stack"), "{answer}");
+        } else {
+            assert_eq!(item["result"], "loaded", "{answer}");
+        }
+    }
 }

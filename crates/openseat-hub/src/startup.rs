@@ -388,6 +388,10 @@ pub async fn build_with_clock(
         follows: Arc::default(),
         checker: crate::eval_child::Checker::of_this_program(),
     });
+    // `detect` and `plan` of the operator's definitions run in a process
+    // of their own, at every call.
+    app.registry
+        .evaluate_operator_types_outside(app.checker.outside());
     // The operator's own content types. A file with a mistake is skipped
     // and reported; the Hub starts all the same, and spaces of a type
     // that is missing keep running from the plans their versions hold.

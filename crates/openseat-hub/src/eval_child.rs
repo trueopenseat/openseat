@@ -24,6 +24,22 @@
 //! files are still loaded through a child, which the parent stops by
 //! time and the kernel ends first when memory runs out.
 //!
+//! `detect` and `plan` of an operator's definition are evaluated in a
+//! child as well, at every call: for a deployment, for `content-types
+//! detect` and wherever else the registry is asked (see
+//! `openseat_content::Outside`). A text that loaded can still build, when
+//! one of its functions is called with a particular bundle, a value that
+//! uses up the stack of the process that holds it. Up to
+//! `MAX_OUTSIDE` such children run at a time, apart from the one turn of
+//! the checks, so that a check does not hold up a deployment. They are
+//! started also where a child cannot lower its limits: the definitions
+//! are the operator's own, and the parent's time limit holds everywhere.
+//! The built-in definitions are evaluated in the Hub's process.
+//!
+//! The new or changed files of one reload are loaded by one child, all
+//! of them. Only if that child ends without a result is each file tried
+//! in a child of its own, which finds the one that ended it.
+//!
 //! What the child inherits: nothing but its three pipes. The Hub opens
 //! every file, socket and database with the close-on-exec flag: the
 //! standard library, tokio, rustix (`OFlags::CLOEXEC` where this crate
@@ -32,8 +48,12 @@
 //! `unsafe` and forbidden here. A test of this crate lists the
 //! descriptors a child of a running Hub has.
 
-use openseat_content::{CheckInput, Limits, Platform};
-use openseat_types::api::content_types::{CheckError, CheckRequest, CheckResult, DetectRequest};
+use openseat_content::{CheckInput, Limits, Outside, OutsideAnswer, OutsideCall, Platform};
+use openseat_types::api::content_types::{
+    CheckError, CheckRequest, CheckResult, DetectFile, DetectRequest, MAX_DETECT_CONTENT_BYTES,
+};
+use openseat_types::ports::BundleFacts;
+use openseat_types::{Error, ErrorCode};
 use rustix::process::{Resource, Rlimit, setrlimit};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -41,6 +61,7 @@ use std::io::{Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -73,6 +94,24 @@ const MAX_WAITING: usize = 4;
 /// The longest a check waits for its turn.
 const MAX_WAIT: Duration = Duration::from_secs(30);
 
+/// The most calls of `detect` and `plan` of operator types that run at a
+/// time, each in a child.
+const MAX_OUTSIDE: usize = 4;
+
+/// The most text of new files handed to one child at a reload; more is
+/// spread over several children.
+const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// A file whose text a child loads, to say whether it loads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewFile {
+    pub file_name: String,
+    pub source: String,
+}
+
+/// Why a text did not load: the message, and the line where one is known.
+pub type Refusal = (String, Option<u32>);
+
 /// What the parent writes to the child.
 #[derive(Debug, Serialize, Deserialize)]
 struct ChildRequest {
@@ -92,6 +131,54 @@ struct ChildRequest {
     cpu_seconds: u64,
     /// Whether the child may lower its own resource limits here.
     set_limits: bool,
+    /// Texts to load one after another, instead of `source`. The child
+    /// answers with one entry per text: nothing, or why it did not load.
+    #[serde(default)]
+    load_many: Vec<NewFile>,
+    /// A call of `detect` or `plan` of an operator's definition, instead
+    /// of a check. The child answers with an `OutsideAnswer`.
+    #[serde(default)]
+    outside: Option<OutsideCall>,
+    /// Several such calls about the same bundle, instead of one. The
+    /// child answers with one `OutsideAnswer` per call.
+    #[serde(default)]
+    outside_many: Vec<OutsideCall>,
+    /// The unpacked bundle the call is about, which the child lists and
+    /// reads itself. Without it the call is about `project`.
+    #[serde(default)]
+    bundle_dir: Option<PathBuf>,
+}
+
+impl ChildRequest {
+    /// A request with nothing in it but whether limits are set.
+    fn empty(set_limits: bool) -> ChildRequest {
+        ChildRequest {
+            file_name: String::new(),
+            source: String::new(),
+            load_only: false,
+            project: None,
+            builtin: Vec::new(),
+            space_kinds: BTreeMap::new(),
+            platform: Platform::default(),
+            eval_timeout_ms: 0,
+            eval_memory: 0,
+            max_file: 0,
+            cpu_seconds: 0,
+            set_limits,
+            load_many: Vec::new(),
+            outside: None,
+            outside_many: Vec::new(),
+            bundle_dir: None,
+        }
+    }
+
+    fn limits(&self) -> Limits {
+        Limits {
+            eval_timeout: Duration::from_millis(self.eval_timeout_ms),
+            eval_memory: self.eval_memory,
+            max_file: self.max_file,
+        }
+    }
 }
 
 /// Lowers the limits of this process. Each is tried; one that the kernel
@@ -122,12 +209,50 @@ fn prefer_as_oom_victim() {
     let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
 }
 
-fn evaluate(request: &ChildRequest) -> CheckResult {
-    let limits = Limits {
-        eval_timeout: Duration::from_millis(request.eval_timeout_ms),
-        eval_memory: request.eval_memory,
-        max_file: request.max_file,
+/// Whether each text of the request loads.
+fn load_many(request: &ChildRequest) -> Vec<Option<CheckError>> {
+    let limits = request.limits();
+    request
+        .load_many
+        .iter()
+        .map(|file| {
+            openseat_content::load_error(&file.file_name, &file.source, &limits)
+                .map(|(message, line)| CheckError { line, message })
+        })
+        .collect()
+}
+
+/// Calls of `detect` or `plan` of the operator's definitions, about the
+/// bundle of the request.
+fn answers(request: &ChildRequest, calls: &[OutsideCall]) -> Vec<OutsideAnswer> {
+    let limits = request.limits();
+    let all = |facts: &dyn BundleFacts| {
+        calls
+            .iter()
+            .map(|call| openseat_content::answer_outside(call, facts, &limits))
+            .collect()
     };
+    match &request.bundle_dir {
+        Some(dir) => match openseat_deploy::bundle::UnpackedBundle::open(dir) {
+            Ok(bundle) => all(&bundle),
+            Err(error) => calls
+                .iter()
+                .map(|call| match call.work {
+                    openseat_content::OutsideWork::Detect => {
+                        OutsideAnswer::Detect(Err(error.clone()))
+                    }
+                    openseat_content::OutsideWork::Plan { .. } => {
+                        OutsideAnswer::Plan(Err(error.clone()))
+                    }
+                })
+                .collect(),
+        },
+        None => all(&request.project.clone().unwrap_or_default().into_facts()),
+    }
+}
+
+fn evaluate(request: &ChildRequest) -> CheckResult {
+    let limits = request.limits();
     if request.load_only {
         let errors = openseat_content::load_error(&request.file_name, &request.source, &limits)
             .map(|(message, line)| CheckError { line, message })
@@ -187,8 +312,16 @@ pub fn run(probe: bool) -> ExitCode {
     if request.set_limits {
         lower_limits(&request);
     }
-    let result = evaluate(&request);
-    let Ok(output) = serde_json::to_vec(&result) else {
+    let output = if let Some(call) = &request.outside {
+        serde_json::to_vec(&answers(&request, std::slice::from_ref(call)).pop())
+    } else if !request.outside_many.is_empty() {
+        serde_json::to_vec(&answers(&request, &request.outside_many))
+    } else if !request.load_many.is_empty() {
+        serde_json::to_vec(&load_many(&request))
+    } else {
+        serde_json::to_vec(&evaluate(&request))
+    };
+    let Ok(output) = output else {
         return ExitCode::FAILURE;
     };
     let mut stdout = std::io::stdout();
@@ -276,69 +409,17 @@ fn died(status: std::process::ExitStatus, diagnostic: &str) -> ChildFailure {
     }
 }
 
-/// Runs evaluations of texts that are new to the Hub, one at a time,
-/// each in a child process.
-pub struct Checker {
-    program: PathBuf,
-    turn: tokio::sync::Mutex<()>,
-    /// Checks that wait for `turn`.
-    waiting: AtomicUsize,
+/// The program that is started as the child, and what is known of it.
+struct Program {
+    path: PathBuf,
     /// Whether a child may lower its resource limits, once a child that
     /// tried has said so.
     may_limit: tokio::sync::Mutex<Option<bool>>,
-    /// Held while the operator's directory is read and its definitions
-    /// replaced, so that two reloads cannot install in the wrong order.
-    loading: tokio::sync::Mutex<()>,
 }
 
-/// One fewer waiting when dropped, however the wait ends.
-struct Waiting<'a>(&'a AtomicUsize);
-
-impl Drop for Waiting<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-impl Checker {
-    /// A checker that starts the Hub's own program: the one that is
-    /// running, also after its file was replaced by an upgrade.
-    pub fn of_this_program() -> Checker {
-        let running = Path::new("/proc/self/exe");
-        let program = if running.exists() {
-            running.to_path_buf()
-        } else {
-            std::env::current_exe().unwrap_or_else(|_| running.to_path_buf())
-        };
-        Self::new(program)
-    }
-
-    /// A checker that starts `program` as the child. For tests, which run
-    /// in a program that is not the Hub's.
-    pub fn new(program: impl Into<PathBuf>) -> Checker {
-        Checker {
-            program: program.into(),
-            turn: tokio::sync::Mutex::new(()),
-            waiting: AtomicUsize::new(0),
-            may_limit: tokio::sync::Mutex::new(None),
-            loading: tokio::sync::Mutex::new(()),
-        }
-    }
-
-    /// The lock of a reload: see `content_dir::load`.
-    pub fn loading(&self) -> &tokio::sync::Mutex<()> {
-        &self.loading
-    }
-
-    /// The hard time limit of one check: the three evaluations it may
-    /// make (the load, `detect` and `plan`), each with the grace the
-    /// engine gives, and the start of the process.
-    pub fn time_limit(limits: &Limits) -> Duration {
-        limits.eval_timeout * 4 + Duration::from_secs(5)
-    }
-
+impl Program {
     fn command(&self, args: &[&str]) -> tokio::process::Command {
-        let mut command = tokio::process::Command::new(&self.program);
+        let mut command = tokio::process::Command::new(&self.path);
         command
             .arg(COMMAND)
             .args(args)
@@ -356,7 +437,7 @@ impl Checker {
     /// Whether a child may lower its own limits under the Hub's sandbox.
     /// A probe that could not be started says nothing, and the next call
     /// tries again.
-    pub async fn limits_available(&self) -> bool {
+    async fn limits_available(&self) -> bool {
         let mut known = self.may_limit.lock().await;
         if let Some(allowed) = *known {
             return allowed;
@@ -465,13 +546,13 @@ impl Checker {
         }
     }
 
-    /// One evaluation in a child, when it is this one's turn.
-    async fn evaluate(
+    /// One evaluation in a child, which the parent stops after `limit`.
+    async fn evaluate<T: serde::de::DeserializeOwned>(
         &self,
         mut request: ChildRequest,
         limits: &Limits,
-    ) -> Result<CheckResult, ChildFailure> {
-        let limit = Self::time_limit(limits);
+        limit: Duration,
+    ) -> Result<T, ChildFailure> {
         request.eval_timeout_ms =
             u64::try_from(limits.eval_timeout.as_millis()).unwrap_or(u64::MAX);
         request.eval_memory = limits.eval_memory;
@@ -480,9 +561,99 @@ impl Checker {
         let input = serde_json::to_vec(&request)
             .map_err(|e| ChildFailure::Broken(format!("the request could not be written ({e})")))?;
         let output = self.run_child(&input, limit).await?;
-        serde_json::from_slice::<CheckResult>(&output).map_err(|e| {
+        serde_json::from_slice::<T>(&output).map_err(|e| {
             ChildFailure::Broken(format!("the evaluating process wrote no result ({e})"))
         })
+    }
+}
+
+/// Runs evaluations of texts that are new to the Hub, one at a time,
+/// each in a child process.
+pub struct Checker {
+    program: Arc<Program>,
+    turn: tokio::sync::Mutex<()>,
+    /// Checks that wait for `turn`.
+    waiting: AtomicUsize,
+    /// Held while the operator's directory is read and its definitions
+    /// replaced, so that two reloads cannot install in the wrong order.
+    loading: tokio::sync::Mutex<()>,
+}
+
+/// One fewer waiting when dropped, however the wait ends.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Checker {
+    /// A checker that starts the Hub's own program: the one that is
+    /// running, also after its file was replaced by an upgrade.
+    pub fn of_this_program() -> Checker {
+        let running = Path::new("/proc/self/exe");
+        let program = if running.exists() {
+            running.to_path_buf()
+        } else {
+            std::env::current_exe().unwrap_or_else(|_| running.to_path_buf())
+        };
+        Self::new(program)
+    }
+
+    /// A checker that starts `program` as the child. For tests, which run
+    /// in a program that is not the Hub's.
+    pub fn new(program: impl Into<PathBuf>) -> Checker {
+        Checker {
+            program: Arc::new(Program {
+                path: program.into(),
+                may_limit: tokio::sync::Mutex::new(None),
+            }),
+            turn: tokio::sync::Mutex::new(()),
+            waiting: AtomicUsize::new(0),
+            loading: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Where the registry sends `detect` and `plan` of the operator's
+    /// definitions: children of the same program as this checker's.
+    pub fn outside(&self) -> Arc<dyn Outside> {
+        Arc::new(OutsideChild {
+            program: Arc::clone(&self.program),
+            slots: tokio::sync::Semaphore::new(MAX_OUTSIDE),
+        })
+    }
+
+    /// The lock of a reload: see `content_dir::load`.
+    pub fn loading(&self) -> &tokio::sync::Mutex<()> {
+        &self.loading
+    }
+
+    /// The hard time limit of one check: the three evaluations it may
+    /// make (the load, `detect` and `plan`), each with the grace the
+    /// engine gives, and the start of the process.
+    pub fn time_limit(limits: &Limits) -> Duration {
+        limits.eval_timeout * 4 + Duration::from_secs(5)
+    }
+
+    /// Whether a child may lower its own limits under the Hub's sandbox.
+    pub async fn limits_available(&self) -> bool {
+        self.program.limits_available().await
+    }
+
+    #[cfg(test)]
+    async fn run_child(&self, input: &[u8], limit: Duration) -> Result<Vec<u8>, ChildFailure> {
+        self.program.run_child(input, limit).await
+    }
+
+    async fn evaluate(
+        &self,
+        request: ChildRequest,
+        limits: &Limits,
+    ) -> Result<CheckResult, ChildFailure> {
+        self.program
+            .evaluate(request, limits, Self::time_limit(limits))
+            .await
     }
 
     /// Whether the text of a file of the operator's directory loads,
@@ -501,15 +672,7 @@ impl Checker {
             file_name: file_name.to_owned(),
             source: source.to_owned(),
             load_only: true,
-            project: None,
-            builtin: Vec::new(),
-            space_kinds: BTreeMap::new(),
-            platform: Platform::default(),
-            eval_timeout_ms: 0,
-            eval_memory: 0,
-            max_file: 0,
-            cpu_seconds: 0,
-            set_limits,
+            ..ChildRequest::empty(set_limits)
         };
         match self.evaluate(request, limits).await {
             Ok(result) => match result.errors.into_iter().next() {
@@ -522,6 +685,87 @@ impl Checker {
                     "the definition `{file_name}` was not loaded: {failure:?}"
                 );
                 Err((failure.message(Self::time_limit(limits)), None))
+            }
+        }
+    }
+
+    /// Whether each of `files` loads, found out by one child that loads
+    /// them all, one after another. If that child ends without a result,
+    /// one of the texts ended it: each is then tried in a child of its
+    /// own, as [`Checker::vet`] does, and only that one is refused.
+    pub async fn vet_many(&self, files: &[NewFile], limits: &Limits) -> Vec<Result<(), Refusal>> {
+        let mut results = Vec::with_capacity(files.len());
+        let mut rest = files;
+        while !rest.is_empty() {
+            // As many as fit in one message, and at least one.
+            let mut bytes = 0;
+            let mut count = 0;
+            for file in rest {
+                bytes += file.file_name.len() + file.source.len();
+                if count > 0 && bytes > MAX_BATCH_BYTES {
+                    break;
+                }
+                count += 1;
+            }
+            let (batch, later) = rest.split_at(count);
+            rest = later;
+            if batch.len() == 1 {
+                let file = &batch[0];
+                results.push(self.vet(&file.file_name, &file.source, limits).await);
+                continue;
+            }
+            match self.vet_batch(batch, limits).await {
+                Some(answers) => results.extend(answers),
+                None => {
+                    for file in batch {
+                        results.push(self.vet(&file.file_name, &file.source, limits).await);
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    /// One child for all of `batch`. `None` if it gave no result.
+    async fn vet_batch(
+        &self,
+        batch: &[NewFile],
+        limits: &Limits,
+    ) -> Option<Vec<Result<(), Refusal>>> {
+        let set_limits = self.limits_available().await;
+        let _turn = self.turn.lock().await;
+        let request = ChildRequest {
+            load_many: batch.to_vec(),
+            ..ChildRequest::empty(set_limits)
+        };
+        // Each text may take the evaluation limit.
+        let count = u32::try_from(batch.len()).unwrap_or(u32::MAX);
+        let limit = Self::time_limit(limits) + limits.eval_timeout.saturating_mul(count);
+        let answers: Result<Vec<Option<CheckError>>, ChildFailure> =
+            self.program.evaluate(request, limits, limit).await;
+        match answers {
+            Ok(answers) if answers.len() == batch.len() => Some(
+                answers
+                    .into_iter()
+                    .map(|answer| match answer {
+                        None => Ok(()),
+                        Some(error) => Err((error.message, error.line)),
+                    })
+                    .collect(),
+            ),
+            Ok(_) => {
+                tracing::warn!(
+                    "the process that loaded {} new definitions answered for another number;                      each is tried on its own",
+                    batch.len()
+                );
+                None
+            }
+            Err(failure) => {
+                tracing::warn!(
+                    "the process that loaded {} new definitions gave no result ({failure:?});                      each is tried on its own",
+                    batch.len()
+                );
+                None
             }
         }
     }
@@ -588,11 +832,7 @@ impl Checker {
             builtin: setting.builtin,
             space_kinds: setting.space_kinds,
             platform: setting.platform,
-            eval_timeout_ms: 0,
-            eval_memory: 0,
-            max_file: 0,
-            cpu_seconds: 0,
-            set_limits,
+            ..ChildRequest::empty(set_limits)
         };
         match self.evaluate(child_request, &setting.limits).await {
             Ok(result) => result,
@@ -601,6 +841,234 @@ impl Checker {
                 failed(failure.message(Self::time_limit(&setting.limits)))
             }
         }
+    }
+}
+
+/// Calls of `detect` and `plan` of the operator's definitions, each in a
+/// child. See the module's text.
+struct OutsideChild {
+    program: Arc<Program>,
+    slots: tokio::sync::Semaphore,
+}
+
+/// What a child is told of facts that are not a directory: the list of
+/// files, and the text of as many as a detect request may carry.
+fn described(facts: &dyn BundleFacts, limits: &Limits) -> DetectRequest {
+    let mut request = DetectRequest::default();
+    let mut bytes = 0;
+    for file in facts.files() {
+        request.files.push(DetectFile {
+            path: file.path.clone(),
+            size: file.size,
+            mode: file.mode,
+        });
+        if file.size > limits.max_file {
+            continue;
+        }
+        let Some(content) = facts.read(&file.path, limits.max_file) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(content) else {
+            continue;
+        };
+        if bytes + file.path.len() + text.len() > MAX_DETECT_CONTENT_BYTES {
+            continue;
+        }
+        bytes += file.path.len() + text.len();
+        request.contents.insert(file.path.clone(), text);
+    }
+    request
+}
+
+impl OutsideChild {
+    /// What is said when the child gave no answer.
+    fn failed(call: &OutsideCall, failure: &ChildFailure, limit: Duration) -> Error {
+        let code = match failure {
+            ChildFailure::Broken(_) => ErrorCode::PlanScriptError,
+            _ => ErrorCode::PlanScriptLimit,
+        };
+        tracing::warn!(
+            content_type = call.content_type,
+            "the content type `{}` gave no answer: {failure:?}",
+            call.content_type
+        );
+        Error::new(
+            code,
+            format!(
+                "the content type `{}` (`{}`): {}",
+                call.content_type,
+                call.file_name,
+                failure.message(limit)
+            ),
+        )
+    }
+
+    fn busy(call: &OutsideCall) -> Error {
+        Error::new(
+            ErrorCode::PlanScriptLimit,
+            format!(
+                "the content type `{}` was not evaluated: the server was evaluating other \
+                 definitions for more than {} s; try again in a minute",
+                call.content_type,
+                MAX_WAIT.as_secs()
+            ),
+        )
+    }
+
+    /// One child for one call.
+    async fn one(
+        &self,
+        call: &OutsideCall,
+        bundle_dir: Option<&Path>,
+        project: Option<&DetectRequest>,
+        limits: &Limits,
+    ) -> Result<OutsideAnswer, Error> {
+        let limit = Checker::time_limit(limits);
+        let request = ChildRequest {
+            file_name: call.file_name.clone(),
+            project: project.cloned(),
+            outside: Some(call.clone()),
+            bundle_dir: bundle_dir.map(Path::to_path_buf),
+            ..ChildRequest::empty(self.program.limits_available().await)
+        };
+        match self
+            .program
+            .evaluate::<Option<OutsideAnswer>>(request, limits, limit)
+            .await
+        {
+            Ok(Some(answer)) => Ok(answer),
+            Ok(None) => Err(Self::failed(
+                call,
+                &ChildFailure::Broken("the evaluating process wrote no answer".to_owned()),
+                limit,
+            )),
+            Err(failure) => Err(Self::failed(call, &failure, limit)),
+        }
+    }
+
+    /// One child for all the calls; if it gives no result, a child for
+    /// each, so that the definition that ended it is the only one
+    /// without an answer.
+    async fn ask(
+        &self,
+        calls: &[OutsideCall],
+        bundle_dir: Option<&Path>,
+        project: Option<&DetectRequest>,
+        limits: &Limits,
+    ) -> Vec<Result<OutsideAnswer, Error>> {
+        let Ok(_slot) = tokio::time::timeout(MAX_WAIT, self.slots.acquire()).await else {
+            return calls.iter().map(|call| Err(Self::busy(call))).collect();
+        };
+        if let [call] = calls {
+            return vec![self.one(call, bundle_dir, project, limits).await];
+        }
+        let count = u32::try_from(calls.len()).unwrap_or(u32::MAX);
+        let limit = Checker::time_limit(limits) + limits.eval_timeout.saturating_mul(count);
+        let request = ChildRequest {
+            project: project.cloned(),
+            outside_many: calls.to_vec(),
+            bundle_dir: bundle_dir.map(Path::to_path_buf),
+            ..ChildRequest::empty(self.program.limits_available().await)
+        };
+        match self
+            .program
+            .evaluate::<Vec<OutsideAnswer>>(request, limits, limit)
+            .await
+        {
+            Ok(answers) if answers.len() == calls.len() => answers.into_iter().map(Ok).collect(),
+            outcome => {
+                tracing::warn!(
+                    "the process that asked {} content types gave no result ({}); each is \
+                     asked on its own",
+                    calls.len(),
+                    match outcome {
+                        Ok(_) => "another number of answers".to_owned(),
+                        Err(failure) => format!("{failure:?}"),
+                    }
+                );
+                let mut answers = Vec::with_capacity(calls.len());
+                for call in calls {
+                    answers.push(self.one(call, bundle_dir, project, limits).await);
+                }
+                answers
+            }
+        }
+    }
+
+    /// Waits for `ask` on a thread of its own with a runtime of its own:
+    /// the registry is called from threads that may block, inside a
+    /// runtime or not.
+    fn wait(
+        &self,
+        calls: &[OutsideCall],
+        facts: &dyn BundleFacts,
+        limits: &Limits,
+    ) -> Vec<Result<OutsideAnswer, Error>> {
+        let cannot = |why: &str| -> Vec<Result<OutsideAnswer, Error>> {
+            calls
+                .iter()
+                .map(|call| {
+                    Err(Error::new(
+                        ErrorCode::PlanScriptError,
+                        format!(
+                            "the content type `{}` could not be evaluated: {why}. The Hub's \
+                             log says more",
+                            call.content_type
+                        ),
+                    ))
+                })
+                .collect()
+        };
+        let project = match facts.directory() {
+            Some(_) => None,
+            None => Some(described(facts, limits)),
+        };
+        let bundle_dir = facts.directory();
+        let outcome = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| {
+                            tracing::warn!("no runtime to wait for a process: {e}");
+                        })?;
+                    Ok::<_, ()>(runtime.block_on(self.ask(
+                        calls,
+                        bundle_dir,
+                        project.as_ref(),
+                        limits,
+                    )))
+                })
+                .join()
+        });
+        match outcome {
+            Ok(Ok(answers)) => answers,
+            Ok(Err(())) => cannot("the Hub could not wait for a process"),
+            Err(_) => cannot("the Hub's wait for the evaluating process failed"),
+        }
+    }
+}
+
+impl Outside for OutsideChild {
+    fn call(
+        &self,
+        call: &OutsideCall,
+        facts: &dyn BundleFacts,
+        limits: &Limits,
+    ) -> Result<OutsideAnswer, Error> {
+        self.wait(std::slice::from_ref(call), facts, limits)
+            .pop()
+            .unwrap_or_else(|| Err(Self::busy(call)))
+    }
+
+    fn call_many(
+        &self,
+        calls: &[OutsideCall],
+        facts: &dyn BundleFacts,
+        limits: &Limits,
+    ) -> Vec<Result<OutsideAnswer, Error>> {
+        self.wait(calls, facts, limits)
     }
 }
 

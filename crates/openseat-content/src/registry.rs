@@ -385,19 +385,46 @@ impl Registry {
     pub fn detect_report(&self, facts: &dyn BundleFacts) -> Detection {
         let listing = Listing::of(facts);
         let mut detection = Detection::default();
-        for (name, definition) in &self.snapshot().types {
-            let subject = format!("the content type `{name}`");
-            let outcome = if let Some(outside) = self.outside_for(definition) {
-                let call = crate::outside::OutsideCall {
+        let set = self.snapshot();
+        // The operator's definitions are asked together, elsewhere.
+        let mut elsewhere = BTreeMap::new();
+        let outside = self
+            .outside
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(outside) = outside {
+            let calls: Vec<crate::outside::OutsideCall> = set
+                .types
+                .iter()
+                .filter(|(_, definition)| definition.origin == Origin::Operator)
+                .map(|(name, definition)| crate::outside::OutsideCall {
+                    content_type: name.clone(),
                     file_name: definition.file_name.clone(),
                     source: definition.text.clone(),
                     work: crate::outside::OutsideWork::Detect,
-                };
-                match outside.call(&call, facts, &self.limits) {
-                    Ok(crate::outside::OutsideAnswer::Detect(found)) => found,
-                    Ok(_) => Err(crate::outside::mismatched()),
-                    Err(error) => Err(error),
+                })
+                .collect();
+            if !calls.is_empty() {
+                let answers = outside.call_many(&calls, facts, &self.limits);
+                for (call, answer) in calls.into_iter().zip(answers) {
+                    let found = match answer {
+                        Ok(crate::outside::OutsideAnswer::Detect(found)) => found,
+                        Ok(_) => Err(crate::outside::mismatched()),
+                        Err(error) => Err(error),
+                    };
+                    elsewhere.insert(call.content_type, found);
                 }
+            }
+        }
+        for (name, definition) in &set.types {
+            let subject = format!("the content type `{name}`");
+            let outcome = if let Some(found) = elsewhere.remove(name) {
+                found
+            } else if self.outside_for(definition).is_some() {
+                // Asked above; an answer is missing only by a fault of
+                // the other side.
+                Err(crate::outside::mismatched())
             } else {
                 engine::detect(&definition.module, listing.clone(), facts, &self.limits)
                     .map_err(|failed| definition_error(&subject, failed.failure))
@@ -476,6 +503,7 @@ impl Registry {
         };
         if let Some(outside) = self.outside_for(definition) {
             let call = crate::outside::OutsideCall {
+                content_type: content_type.to_owned(),
                 file_name: definition.file_name.clone(),
                 source: definition.text.clone(),
                 work: crate::outside::OutsideWork::Plan {

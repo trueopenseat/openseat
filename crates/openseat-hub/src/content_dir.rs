@@ -18,7 +18,7 @@
 //! through that one descriptor, so that what was examined is what is
 //! read, also if the path is changed meanwhile.
 
-use crate::eval_child::Checker;
+use crate::eval_child::{Checker, NewFile};
 use crate::state::App;
 use openseat_content::{FileOutcome, FileResult, MAX_OPERATOR_DEFINITIONS, OperatorFile, Registry};
 use openseat_store::model::SpaceKind;
@@ -260,8 +260,8 @@ pub fn read_as(dir: &Path, hub: u32) -> Result<Vec<OperatorFile>, String> {
     Ok(files)
 }
 
-/// Tries each text that is new to `registry` in a process of its own,
-/// and hands on only the texts that loaded there. A text that did not is
+/// Tries the texts that are new to `registry` in another process, all
+/// in one unless that one ends without a result, and hands on only the texts that loaded there. A text that did not is
 /// handed on as a file with the reason, which the registry then skips,
 /// keeping the definition it had from that file.
 ///
@@ -273,22 +273,30 @@ pub async fn vet(
     registry: &Registry,
     files: Vec<OperatorFile>,
 ) -> Vec<OperatorFile> {
-    let mut vetted = Vec::with_capacity(files.len());
-    for file in files {
-        let Ok(text) = &file.text else {
-            vetted.push(file);
-            continue;
-        };
-        if registry.is_loaded(&file.file_name, text) {
-            vetted.push(file);
-            continue;
-        }
-        match checker.vet(&file.file_name, text, registry.limits()).await {
-            Ok(()) => vetted.push(file),
-            Err((why, line)) => vetted.push(OperatorFile::refused(file.file_name, why, line)),
+    // The texts that are new, with their places in `files`.
+    let mut places = Vec::new();
+    let mut new = Vec::new();
+    for (place, file) in files.iter().enumerate() {
+        if let Ok(text) = &file.text
+            && !registry.is_loaded(&file.file_name, text)
+        {
+            places.push(place);
+            new.push(NewFile {
+                file_name: file.file_name.clone(),
+                source: text.clone(),
+            });
         }
     }
-    vetted
+    let answers = checker.vet_many(&new, registry.limits()).await;
+    let mut vetted: Vec<Option<OperatorFile>> = files.into_iter().map(Some).collect();
+    for (place, answer) in places.into_iter().zip(answers) {
+        if let Err((why, line)) = answer
+            && let Some(file) = vetted[place].take()
+        {
+            vetted[place] = Some(OperatorFile::refused(file.file_name, why, line));
+        }
+    }
+    vetted.into_iter().flatten().collect()
 }
 
 /// One file's result as the API gives it.

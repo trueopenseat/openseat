@@ -34,6 +34,8 @@ pub enum OutsideWork {
 /// One call of an operator's definition.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OutsideCall {
+    /// The type's name, for what is said when there is no answer.
+    pub content_type: String,
     pub file_name: String,
     /// The definition's text, as the Hub loaded it.
     pub source: String,
@@ -62,6 +64,21 @@ pub trait Outside: Send + Sync {
         facts: &dyn BundleFacts,
         limits: &Limits,
     ) -> Result<OutsideAnswer, Error>;
+
+    /// Several calls about the same bundle, answered in their order: as
+    /// many answers as calls. One process may answer them all, as long as
+    /// a definition that ends it costs only its own answer.
+    fn call_many(
+        &self,
+        calls: &[OutsideCall],
+        facts: &dyn BundleFacts,
+        limits: &Limits,
+    ) -> Vec<Result<OutsideAnswer, Error>> {
+        calls
+            .iter()
+            .map(|call| self.call(call, facts, limits))
+            .collect()
+    }
 }
 
 /// Answers a call, in the process that was started for it. The text is
