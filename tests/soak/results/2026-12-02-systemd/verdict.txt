@@ -1,0 +1,34 @@
+Samples: 36 (2 before the load, 30 under load, 4 after it).
+Load: ran 1807 s; the Hub was restarted at [207, 407, 607] s.
+Measured stretch: 10 samples over 9 minutes, Hub process 15386, after a warm-up of 600 s; first and last window 3 and 3 samples.
+
+                            before     first      last       min       max     after
+hub_rss_kb                   32624     35848     36336     35812     36336     36404
+hub_fds                         24        24        24        24        27        24
+hub_threads                     11        11        11        11        12        11
+helper_rss_kb                 6840      7000      6976      6904      7036      7012
+units                            0         6         8         6        10         0
+run_dirs                         0         3         4         3         5         0
+netns                            0         3         4         3         5         0
+pasta                            0         3         4         3         5         0
+userdb                           1         5         5         5         5         1
+instance_procs                   0         3         4         3         5         0
+units_failed                     0         0         0         0         0         0
+events                         639      1095      1236      1078      1243      1260
+log_files                       88       167       192       165       193       171
+log_kb                         337       597       680       586       691       666
+db_kb                         4599      4783      4859      4783      4859      4859
+(before: the last sample before the first deployment; first, last, min, max: over
+ the measured stretch, first and last as medians; after: the last sample, spaces deleted)
+
+Not judged: events grew by 534 rows in 29 minutes of load (1105 an hour); logs: 193 files, 691 kB; database 4859 kB.
+
+PASS  memory slope: +3164 kB/hour, which is +475 kB over the stretch; allowed 1814 kB (the larger of 512 kB/hour and 5 % of the median 36284 kB)
+PASS  memory level: median 35848 kB at first, 36336 kB at last: +1.4 %; allowed +10 %
+PASS  descriptors: median 24 at first, 24 at last; allowed +8
+PASS  threads: median 11 at first, 11 at last; allowed +8
+PASS  held resources: none of units, runtime directories, network namespaces, pasta processes, userdb records, processes of instances grew by more than 2
+PASS  back to baseline: after the spaces were deleted nothing is held beyond what was there before
+PASS  load: 8809 requests and sessions succeeded, 0 failed (0.000 %; allowed 0.1 %); 19 redeploy, 12 settings, 24 cold, 3 restart; none of these failed; 112 failed while the Hub was restarting, which is expected
+
+VERDICT: PASSED

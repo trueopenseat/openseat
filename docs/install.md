@@ -2,46 +2,21 @@
 
 ## Read this first
 
-The Hub is not ready for production. Today it is suitable for evaluation and
-development on a machine where every publisher is trusted.
+Nothing has been released: you build from source, or build the package
+yourself. The [README](../README.md#status) says what has been verified and
+what has not; [platforms.md](./platforms.md) says on which systems.
 
-*   **The `process` backend is for testing only.** It runs every application,
-    and every package installation, as the Hub's own user. It gives no
-    isolation between applications, and none between an application and the
-    Hub. An application can read the Hub's database, its keys, and the files
-    and secrets of every space. It is the only backend that has been run.
-*   **The `systemd` backend establishes its protections by test on each
-    host, and has been run on Ubuntu 24.04 with systemd 255 only.**
-    `openseat-hub check` has the root helper, `openseat-helper`, attempt
-    every forbidden action in probe units, and says "NOT FIT FOR
-    UNTRUSTED CODE ON THIS HOST" where one succeeded. The filesystem
-    view, separate users, the hand-over of secrets, the socket and
-    resource limits were shown on a normally booted host in CI. The
-    network namespaces every unit now has (through `pasta`, package
-    `passt`) were shown on systemd in private namespaces of a virtual
-    machine only, so far. The packaged unit files were started in such
-    namespaces too, not yet on a normally booted host. Not verified
-    anywhere: AppArmor profiles for instances, IPv6, other distributions, a second
-    person's reading of the helper and the build proxy, a 24-hour run.
-*   **R Shiny and Plumber were run with Ubuntu 24.04's R packages only.**
-    See [content-types.md](./content-types.md#r-types) for the versions.
-    R content needs R on the host and `repositories.r` set; see
-    [R content](#r-content). On the `systemd` backend they were deployed
-    in a systemd booted in private namespaces only, not yet on a normally
-    booted host.
-*   **No release has been published.** `scripts/build-release.sh` builds a
-    `.deb` for Ubuntu 24.04 and an archive of the client. The installation
-    is a script, `tests/e2e/install.sh`; see
-    [The tested path](#the-tested-path) for where it has run and where not.
-    You build from source.
-*   `content.mode = "same-origin"` serves spaces under `/s/<space>/` on the
-    Hub's own host. It is for a development machine only: every space then
-    shares a browser origin with the Hub. See
-    [configuration.md](./configuration.md#same-origin-mode).
-*   The listener speaks HTTP/1.1 only.
-
-The full list is in the "Known limitations" section of the
-[README](../README.md#known-limitations).
+*   **The `systemd` backend is the one for real use.** It needs systemd 252
+    or later, and the packages `passt` and `libnss-systemd`. `openseat-hub
+    check` has the root helper attempt every forbidden action on your host
+    and tells you which protections hold there; the Hub refuses deployments
+    that need one that does not. "Installing on a server" below is the
+    tested path.
+*   **The `process` backend is for testing only.** It runs every
+    application, and every package installation, as the Hub's own user. It
+    gives no isolation between applications, and none between an application
+    and the Hub. The quick start uses it because it needs no root and no
+    systemd.
 
 ## Quick start for evaluation
 
@@ -604,6 +579,11 @@ instance to answer, takes a backup, deletes one space, removes the package
 while a second space still runs, and requires that nothing of the Hub is
 left running. It prints the time of each step; the specification asks for
 an installation in under 30 minutes (target T-1).
+
+With `--keep` it stops after the backup and leaves the package installed
+and the Hub serving. `tests/e2e/upgrade.sh` (see [upgrade.md](./upgrade.md))
+and the long run (`tests/soak/soak.sh`, see
+[performance.md](./performance.md)) go on from there.
 
 Where it has run (2026-12-01):
 

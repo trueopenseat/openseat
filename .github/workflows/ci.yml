@@ -189,5 +189,17 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build the package
         run: scripts/build-release.sh
+      # With a throwaway key: signing and verifying work, and a changed
+      # file, checksum or key is refused.
+      - name: Sign and verify
+        run: tests/e2e/signing.sh
       - name: Install, deploy, remove
         run: tests/e2e/install.sh
+      - name: Clear what the installation left
+        run: sudo rm -rf /var/lib/openseat /etc/openseat /var/backups/openseat
+      - name: Build the next version of the package
+        run: OPENSEAT_RELEASE_VERSION=0.1.1 scripts/build-release.sh --out target/dist-next
+      # Install one version, deploy, upgrade to the next while the
+      # application serves, then roll back from the backup.
+      - name: Upgrade and roll back
+        run: tests/e2e/upgrade.sh target/dist target/dist-next

@@ -1,0 +1,57 @@
+{
+  "done": {
+    "http soak-shiny": 359,
+    "http soak-streamlit": 899,
+    "http soak-fastapi": 7137,
+    "websocket shiny": 360,
+    "websocket streamlit": 164,
+    "cold": 24,
+    "redeploy": 20,
+    "settings": 12,
+    "restart": 3
+  },
+  "failed": {},
+  "failed_while_the_hub_restarted": {
+    "http soak-shiny": 1,
+    "http soak-fastapi": 1
+  },
+  "first_failures": [],
+  "seconds": 1800.0,
+  "ran_seconds": 1800,
+  "restarts_at_s": [
+    200,
+    400,
+    600
+  ],
+  "cold_start_seconds": [
+    0.71,
+    0.63,
+    0.67,
+    0.62,
+    0.63,
+    0.63,
+    0.71,
+    0.64,
+    0.65,
+    0.62,
+    0.71,
+    0.6,
+    0.63,
+    0.71,
+    0.64,
+    0.62,
+    0.66,
+    0.62,
+    0.66,
+    0.62,
+    0.6,
+    0.71,
+    0.66,
+    0.66
+  ],
+  "every_s": {
+    "redeploy": 90.0,
+    "settings": 150.0,
+    "cold": 60.0
+  }
+}

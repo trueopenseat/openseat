@@ -70,6 +70,45 @@ fn removing_the_package_stops_every_kind_of_unit_the_helper_starts() {
 }
 
 #[test]
+fn an_upgrade_restarts_the_helper_and_the_hub_in_that_order_and_stops_no_unit() {
+    // What tests/e2e/upgrade.sh sees on a host, as far as the files say it.
+    // The old package's `prerm upgrade` does nothing: instances keep running.
+    let prerm = packaged("deb/prerm");
+    let upgrade = prerm
+        .lines()
+        .find(|line| line.starts_with("upgrade"))
+        .expect("prerm has a branch for an upgrade");
+    assert_eq!(upgrade.trim(), "upgrade | failed-upgrade) ;;");
+    // The new package's postinst restarts the two services, and those only.
+    let postinst = packaged("deb/postinst");
+    let restarts: Vec<&str> = postinst
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains("restart") && line.starts_with("systemctl"))
+        .collect();
+    assert_eq!(
+        restarts,
+        ["systemctl try-restart openseat-helper.service openseat-hub.service"]
+    );
+    for script in [&prerm, &postinst] {
+        let before_removal = script.split("remove | deconfigure)").next().unwrap();
+        assert!(
+            !before_removal.contains("openseat-i-") && !before_removal.contains("openseat-n-"),
+            "an upgrade must not touch the units of instances"
+        );
+    }
+    // Both are restarted in one transaction; the order makes the new Hub
+    // start against the new helper.
+    let after = values(&packaged("openseat-hub.service"), "After").join(" ");
+    assert!(
+        after
+            .split_whitespace()
+            .any(|unit| unit == "openseat-helper.service"),
+        "{after}"
+    );
+}
+
+#[test]
 fn the_hub_runs_unprivileged_with_one_capability_and_the_helper_under_usr() {
     let hub = packaged("openseat-hub.service");
     assert_eq!(values(&hub, "User"), ["openseat"]);

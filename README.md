@@ -47,8 +47,10 @@ from source, or build the package yourself.
 Before it is used for code you do not trust, know what has **not** been
 done: no person but its authors has read the helper and the proxy; it has
 run on Ubuntu 24.04 x86_64 only, never on another distribution, on aarch64,
-or with AppArmor confining `pasta`; instances have IPv4 only; there has
-been no long run; nothing is signed. Two independent readings by an
+or with AppArmor confining `pasta`; instances have IPv4 only; the longest
+run under load was 30 minutes, not the 24 hours a release needs
+([docs/performance.md](./docs/performance.md)); nothing is signed, because
+the project has no release key yet. Two independent readings by an
 automated reviewer, one of the running code and one of the helper and the
 proxy's request handling, found no critical or high defect; their findings
 are fixed. They are recorded, with what they did not reach, in
@@ -133,9 +135,13 @@ Isolation and the host:
     writes the accounts of unit users to `/run/userdb`; `pasta` gives
     each instance with network access its own network namespace.
 *   The package that `scripts/build-release.sh` builds from `packaging/`
-    is installed, used and removed by that test. It cannot be signed yet:
-    there is no release key. An upgrade from one package version to the
-    next has not been tried: there is only one version.
+    is installed, used and removed by that test. Signing works and is
+    tested with a throwaway key (`tests/e2e/signing.sh`), but no release
+    is signed: the project has no release key yet. An upgrade from one
+    package version to the next, and the way back, is tested by
+    `tests/e2e/upgrade.sh` with two builds of one source; it has been
+    rehearsed in a systemd in private namespaces only, not run with
+    `apt-get`.
     See [packaging/README.md](./packaging/README.md).
 *   The client is built and packaged for Linux on x86_64 only. For the
     other platforms the specification names, see
@@ -181,8 +187,10 @@ Accounts and storage:
 
 The project:
 
-*   No release has been made, so no upgrade and no restore from a backup has
-    been carried out. `openseat-hub backup` itself was run.
+*   No release has been made. An upgrade between two builds of one source
+    and a restore from a backup were carried out in a rehearsal
+    ([docs/upgrade.md](./docs/upgrade.md)); an upgrade that migrates the
+    database has not happened, because there is one schema.
 *   There is no end-to-end test crate as the specification plans it (`e2e/`).
     The end-to-end tests are in `crates/openseat-hub/tests/` and
     `crates/openseat-deploy/tests/`, and use the `process` backend.

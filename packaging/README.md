@@ -80,7 +80,16 @@ start and in `admin status`. Where all six hold, it says no such thing.
 *   IPv6. Instances with `network = "allow"` have IPv4 only.
 *   Other distributions.
 *   A reading of the helper and the build proxy by a second person.
-*   A 24-hour run.
+*   A 24-hour run. The longest run under load was 30 minutes on each
+    backend (`tests/soak/soak.sh`; `docs/performance.md`, "The long run").
+*   An upgrade with `apt-get` on a normally booted host.
+    `tests/e2e/upgrade.sh` does it: one version installed over another
+    with a space serving, then the old version again with the backup
+    restored. Rehearsed in the namespaced systemd only (2026-12-01), with
+    the maintainer scripts run in dpkg's order for an upgrade: the
+    instance's unit and its network unit kept their main process and start
+    time, the Hub and the helper were new processes of the new programs,
+    and nothing under `/etc/openseat` changed. See `docs/upgrade.md`.
 
 The record of the experiments, with the exact properties and what was
 observed, is `docs/research/experiments-systemd.md` in the specification
