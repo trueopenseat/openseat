@@ -373,6 +373,22 @@ impl SpaceResolver for StoreResolver {
     }
 }
 
+/// Opens connections to instances through the backend.
+pub struct BackendConnector(pub Arc<dyn DynBackend>);
+
+impl Connector for BackendConnector {
+    fn connect<'a>(&'a self, lease: &'a Lease) -> PortFuture<'a, io::Result<BoxIo>> {
+        Box::pin(async move {
+            let stream = self
+                .0
+                .connect(lease.instance())
+                .await
+                .map_err(|e| io::Error::other(e.message))?;
+            Ok(Box::new(stream) as BoxIo)
+        })
+    }
+}
+
 #[cfg(test)]
 mod route_cache_tests {
     use super::*;
@@ -441,21 +457,5 @@ mod route_cache_tests {
         }
         assert!(matches!(cache.get("sales", LONG), Some(Some(_))));
         assert_eq!(cache.found.len(), 1);
-    }
-}
-
-/// Opens connections to instances through the backend.
-pub struct BackendConnector(pub Arc<dyn DynBackend>);
-
-impl Connector for BackendConnector {
-    fn connect<'a>(&'a self, lease: &'a Lease) -> PortFuture<'a, io::Result<BoxIo>> {
-        Box::pin(async move {
-            let stream = self
-                .0
-                .connect(lease.instance())
-                .await
-                .map_err(|e| io::Error::other(e.message))?;
-            Ok(Box::new(stream) as BoxIo)
-        })
     }
 }
