@@ -595,3 +595,52 @@ async fn a_project_file_cannot_ask_for_one_instance_per_user_on_a_public_space()
 fn project_file(space: &str, more: &str) -> String {
     project(space, more)
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_instance_per_user_is_refused_on_a_script_or_a_document() {
+    let hub = Hub::new().await;
+    hub.deployer.start_runner();
+    let space = hub
+        .deployer
+        .ensure_space(&name("nightly"), "script-bash", None, None, hub.user)
+        .await
+        .unwrap()
+        .0;
+    let project = |more: &str| {
+        format!(
+            "schema_version = 1\n\n[space]\nname = \"nightly\"\ntype = \"script-bash\"\n\n{more}"
+        )
+    };
+
+    // In the project file of the first deployment.
+    let asks = project("[session]\nidentity = \"start\"\n");
+    let begun = hub
+        .begin(
+            space.id,
+            &[("openseat.toml", &asks), ("main.sh", "echo hello\n")],
+        )
+        .await;
+    let ended = hub.finish(begun.id).await;
+    let error = hub
+        .assert_failed(&ended, ErrorCode::PlanInvalidProjectFile, Phase::Plan)
+        .await;
+    assert!(error.message.contains("identity"), "{}", error.message);
+
+    // And as a setting of a deployed job.
+    let plain = project("");
+    hub.deploy(
+        space.id,
+        &[("openseat.toml", &plain), ("main.sh", "echo hello\n")],
+    )
+    .await;
+    let mut settings = hub.reload(space.id).await.settings;
+    settings.session.identity = Some(Identity::Start);
+    let error = hub
+        .deployer
+        .change_settings(space.id, hub.user, settings, None, false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::SettingsInvalid);
+    assert!(error.message.contains("no user"), "{}", error.message);
+    assert_eq!(hub.reload(space.id).await.settings.session.identity, None);
+}

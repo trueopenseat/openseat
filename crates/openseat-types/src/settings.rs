@@ -369,6 +369,12 @@ pub fn resolve_for(
              documents only",
         ));
     }
+    if kind == SettingsFor::Job && s.session.identity == Some(Identity::Start) {
+        return Err(invalid(
+            "`identity = \"start\"` cannot be used on a script or a document: a run has no \
+             viewer, so there is no user to start it for",
+        ));
+    }
     let e = EffectiveSettings {
         min_instances: c.min_instances.unwrap_or(0),
         max_instances: c.max_instances.unwrap_or(3),
@@ -705,6 +711,32 @@ mod tests {
                 "case {n}"
             );
         }
+    }
+
+    #[test]
+    fn identity_start_is_refused_for_a_script_or_a_document() {
+        let mut s = SpaceSettings::default();
+        s.session.identity = Some(Identity::Start);
+        let error = resolve_for(
+            SettingsFor::Job,
+            &s,
+            &SpaceSettings::default(),
+            &ServerDefaults::default(),
+            &OperatorLimits::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::SettingsInvalid);
+        assert!(error.message.contains("no user"), "{}", error.message);
+        // The identity headers a job never gets are no error.
+        s.session.identity = Some(Identity::Header);
+        resolve_for(
+            SettingsFor::Job,
+            &s,
+            &SpaceSettings::default(),
+            &ServerDefaults::default(),
+            &OperatorLimits::default(),
+        )
+        .unwrap();
     }
 
     #[test]
