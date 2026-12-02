@@ -282,6 +282,15 @@ impl Check {
             },
         }
     }
+
+    /// The one warm-up request of a plan.
+    pub fn from_warmup(warmup: &openseat_types::plan::Warmup) -> Self {
+        Self {
+            path: warmup.path.clone(),
+            expect_status: warmup.expect_status.clone(),
+            timeout: warmup.timeout.map_or(Self::DEFAULT_TIMEOUT, |t| t.as_std()),
+        }
+    }
 }
 
 /// The result of a check.

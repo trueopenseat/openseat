@@ -330,6 +330,8 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
         version: inputs.version_number,
         slot_unit: inputs.plan.slot_unit,
         readiness: inputs.plan.readiness.clone(),
+        health: inputs.plan.health.clone(),
+        warmup: inputs.plan.warmup.clone(),
         settings: effective,
         template: Arc::new(template),
     })

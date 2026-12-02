@@ -203,6 +203,8 @@ struct Inner {
     calls: Vec<Call>,
     handler: Handler,
     prepare_error: Option<Error>,
+    /// Paths whose probes fail whatever the instance does.
+    failing_paths: Vec<String>,
     prepared: Vec<EnvironmentSpec>,
     spaces: Vec<SpaceId>,
     run_behaviour: RunBehaviour,
@@ -246,6 +248,7 @@ impl FakeBackend {
                 calls: Vec::new(),
                 handler: http_handler(200, "ok"),
                 prepare_error: None,
+                failing_paths: Vec::new(),
                 prepared: Vec::new(),
                 spaces: Vec::new(),
                 run_behaviour: RunBehaviour::succeeds(&[("index.html", "<p>fake</p>")]),
@@ -261,6 +264,17 @@ impl FakeBackend {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         // A panic in another test thread must not hide this test's result.
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Makes every probe of `path` fail, or pass again as the instance's
+    /// behaviour says: for a health check or a warm-up request of its own
+    /// path.
+    pub fn fail_probes_of(&self, path: &str, fail: bool) {
+        let mut inner = self.lock();
+        inner.failing_paths.retain(|p| p != path);
+        if fail {
+            inner.failing_paths.push(path.to_owned());
+        }
     }
 
     /// How instances behave when nothing is queued.
@@ -541,11 +555,15 @@ impl Backend for FakeBackend {
             instance: instance.instance_id.clone(),
             path: check.path.clone(),
         });
+        let failing = inner.failing_paths.contains(&check.path);
         let Some(found) = inner.instances.get_mut(&instance.instance_id) else {
             return ProbeResult::Failed("no such instance".to_owned());
         };
         if found.exited.is_some() {
             return ProbeResult::Failed("the instance has exited".to_owned());
+        }
+        if failing {
+            return ProbeResult::Failed(format!("`{}` answered 503", check.path));
         }
         found.probes += 1;
         match found.behaviour {

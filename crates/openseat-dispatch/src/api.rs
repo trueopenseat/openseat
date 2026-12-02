@@ -61,6 +61,12 @@ pub struct WantedSpec {
     pub version: u32,
     pub slot_unit: SlotUnit,
     pub readiness: Readiness,
+    /// A check repeated while an instance is ready. An instance that
+    /// fails it `health_failures` times in a row counts as crashed.
+    pub health: Option<Readiness>,
+    /// One request sent to an instance after its readiness check passed
+    /// and before it is marked ready.
+    pub warmup: Option<openseat_types::plan::Warmup>,
     /// Capacity, session and resource settings. A change to these alone
     /// (same spec hash) applies at once and restarts nothing.
     pub settings: EffectiveSettings,

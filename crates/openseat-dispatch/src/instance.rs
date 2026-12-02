@@ -59,6 +59,11 @@ pub(crate) struct Instance {
     pub launched: bool,
     /// A check or a stop is in flight.
     pub busy: bool,
+    /// What the check in flight asks, beyond the status.
+    pub asked: Asked,
+    /// The readiness check has passed; the warm-up request, if the plan
+    /// has one, has not been answered yet.
+    pub readiness_passed: bool,
     /// When the next check, or the next attempt to stop, is due.
     pub next_check: u64,
     pub health_failures: u32,
@@ -90,11 +95,24 @@ fn ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// What a check asks of an instance, beyond its status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// Nothing: the status alone.
+    #[default]
+    Status,
+    Readiness,
+    /// The one warm-up request.
+    Warmup,
+    /// The plan's health check.
+    Health,
+}
+
 /// What a pass decides for one instance.
 enum Todo {
     Nothing,
     Crash(Option<ErrorCode>, &'static str),
-    Check(Option<Check>),
+    Check(Asked, Option<Check>),
     Drain(&'static str),
     Stop(&'static str),
     SendStop,
@@ -166,6 +184,8 @@ impl SpaceCore {
             started: now,
             launched: false,
             busy: false,
+            asked: Asked::Status,
+            readiness_passed: false,
             next_check: now,
             health_failures: 0,
             idle_since: None,
@@ -210,7 +230,15 @@ impl SpaceCore {
                     if now.saturating_sub(instance.started) >= limit {
                         Todo::Crash(Some(ErrorCode::InstanceReadinessTimeout), "startup_timeout")
                     } else if instance.launched && due {
-                        Todo::Check(spec.map(|s| Check::from_readiness(&s.readiness)))
+                        match spec.and_then(|s| s.warmup.as_ref()) {
+                            Some(warmup) if instance.readiness_passed => {
+                                Todo::Check(Asked::Warmup, Some(Check::from_warmup(warmup)))
+                            }
+                            _ => Todo::Check(
+                                Asked::Readiness,
+                                spec.map(|s| Check::from_readiness(&s.readiness)),
+                            ),
+                        }
                     } else {
                         Todo::Nothing
                     }
@@ -224,7 +252,14 @@ impl SpaceCore {
                     if too_old {
                         Todo::Drain("max_lifetime")
                     } else if due {
-                        Todo::Check(None)
+                        // With a health check in the plan, every check of
+                        // a ready instance makes it.
+                        match spec.and_then(|s| s.health.as_ref()) {
+                            Some(health) => {
+                                Todo::Check(Asked::Health, Some(Check::from_readiness(health)))
+                            }
+                            None => Todo::Check(Asked::Status, None),
+                        }
                     } else {
                         Todo::Nothing
                     }
@@ -235,7 +270,7 @@ impl SpaceCore {
                     } else if now >= instance.drain_deadline {
                         Todo::Stop("drain_timeout")
                     } else if due {
-                        Todo::Check(None)
+                        Todo::Check(Asked::Status, None)
                     } else {
                         Todo::Nothing
                     }
@@ -252,9 +287,10 @@ impl SpaceCore {
                 Todo::Stop(cause) => {
                     self.stop(&id, cause, now);
                 }
-                Todo::Check(probe) => {
+                Todo::Check(asked, probe) => {
                     if let Some(instance) = self.instances.get_mut(&id) {
                         instance.busy = true;
+                        instance.asked = asked;
                         self.effects.push(Effect::Check {
                             instance: instance.iref.clone(),
                             probe,
@@ -346,8 +382,14 @@ impl SpaceCore {
             InstanceState::Starting => {
                 spec.map_or(health_interval, |s| ms(probe_interval(&s.readiness)))
             }
+            // The plan's health check sets its own pace.
+            InstanceState::Ready => spec
+                .and_then(|s| s.health.as_ref())
+                .map_or(health_interval, |health| ms(probe_interval(health))),
             _ => health_interval,
         };
+        let asked = instance.asked;
+        let has_warmup = spec.is_some_and(|s| s.warmup.is_some());
         let state = instance.state;
         let serving = matches!(state, InstanceState::Ready | InstanceState::Draining);
         let Some(instance) = self.instances.get_mut(id) else {
@@ -374,9 +416,50 @@ impl SpaceCore {
                 };
                 self.crash(id, code, if oom { "oom_killed" } else { "exited" }, now);
             }
-            Ok(_) if state == InstanceState::Starting => {
-                if probe.is_some_and(|p| p.passed()) {
-                    self.make_ready(id, now);
+            Ok(_) if state == InstanceState::Starting => match (asked, probe) {
+                (Asked::Warmup, Some(ProbeResult::Passed)) => self.make_ready(id, now),
+                // One request, and it was not answered as the plan
+                // expects: the instance did not become ready.
+                (Asked::Warmup, Some(ProbeResult::Failed(why))) => {
+                    self.event(
+                        "instance.warmup_failed",
+                        Some(ErrorCode::InstanceReadinessTimeout),
+                        json!({ "instance": id.as_str(), "message": why }),
+                    );
+                    self.crash(
+                        id,
+                        Some(ErrorCode::InstanceReadinessTimeout),
+                        "warmup_failed",
+                        now,
+                    );
+                }
+                (_, Some(ProbeResult::Passed)) if has_warmup => {
+                    // The warm-up follows at once.
+                    instance.readiness_passed = true;
+                    instance.next_check = now;
+                }
+                (_, Some(ProbeResult::Passed)) => self.make_ready(id, now),
+                _ => {}
+            },
+            // The plan's health check did not pass.
+            Ok(Status::Running)
+                if state == InstanceState::Ready
+                    && asked == Asked::Health
+                    && !probe.as_ref().is_some_and(ProbeResult::passed) =>
+            {
+                instance.health_failures += 1;
+                let failures = instance.health_failures;
+                let why = match probe {
+                    Some(ProbeResult::Failed(why)) => why,
+                    _ => "the check was not made".to_owned(),
+                };
+                self.event(
+                    "instance.health_check_failed",
+                    None,
+                    json!({ "instance": id.as_str(), "failures": failures, "message": why }),
+                );
+                if failures >= allowed {
+                    self.crash(id, None, "unhealthy", now);
                 }
             }
             Ok(Status::Running) => instance.health_failures = 0,

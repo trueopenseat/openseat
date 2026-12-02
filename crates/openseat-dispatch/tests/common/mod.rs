@@ -345,6 +345,9 @@ pub struct App {
     pub version: VersionId,
     pub unit: SlotUnit,
     pub settings: SpaceSettings,
+    /// The plan's health check and warm-up request, if any.
+    pub health: Option<Readiness>,
+    pub warmup: Option<openseat_types::plan::Warmup>,
 }
 
 impl App {
@@ -356,7 +359,32 @@ impl App {
             version: VersionId::new(),
             unit,
             settings,
+            health: None,
+            warmup: None,
         }
+    }
+
+    /// With a health check of `path`, repeated at `interval`.
+    #[must_use]
+    pub fn with_health(mut self, path: &str, interval: Duration) -> Self {
+        self.health = Some(Readiness::HttpGet {
+            path: path.to_owned(),
+            expect_status: vec![200],
+            interval: units::Duration::from_millis(interval.as_millis() as u64),
+            timeout: None,
+        });
+        self
+    }
+
+    /// With a warm-up request of `path`.
+    #[must_use]
+    pub fn with_warmup(mut self, path: &str) -> Self {
+        self.warmup = Some(openseat_types::plan::Warmup {
+            path: path.to_owned(),
+            expect_status: vec![200],
+            timeout: None,
+        });
+        self
     }
 
     pub fn session() -> Self {
@@ -384,6 +412,8 @@ impl App {
         )
         .expect("the test's settings are valid");
         WantedSpec {
+            health: self.health.clone(),
+            warmup: self.warmup.clone(),
             space_name: "demo".to_owned(),
             content_type: "test".to_owned(),
             spec_hash: hash.to_owned(),

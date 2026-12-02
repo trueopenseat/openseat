@@ -2,7 +2,7 @@
 //! left running and route to them again (core specification, section 8).
 
 use crate::api::{AdoptionReport, Dispatcher, WantedSpec};
-use crate::instance::{Instance, Role};
+use crate::instance::{Asked, Instance, Role};
 use openseat_exec::{Check, InstanceRef, ListedInstance};
 use openseat_types::api::instances::InstanceState;
 use openseat_types::error::{ErrorCode, Result};
@@ -199,6 +199,8 @@ impl Dispatcher {
                         started: now,
                         launched: true,
                         busy: false,
+                        asked: Asked::Status,
+                        readiness_passed: false,
                         next_check: now,
                         health_failures: 0,
                         // The idle timer starts at adoption.
