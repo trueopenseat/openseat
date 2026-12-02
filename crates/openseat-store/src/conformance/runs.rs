@@ -191,13 +191,10 @@ pub async fn runs<S: Store>(store: &S) {
     // A deployment records the run it started.
     let mut deploy = deployment(&w.files, &w.ada);
     store.lock_space(&deploy).await.unwrap();
-    store
-        .set_deployment_run(deploy.id, retry.id, T0 + 2)
-        .await
-        .unwrap();
+    store.set_deployment_run(deploy.id, retry.id).await.unwrap();
     let stored = store.deployment(deploy.id).await.unwrap().unwrap();
     assert_eq!(stored.run_id, Some(retry.id));
-    assert_eq!(stored.revision, 2);
+    assert_eq!(stored.revision, 1);
     // Later updates of the deployment leave it.
     deploy = stored;
     deploy.state = crate::model::DeploymentState::Starting;
@@ -208,7 +205,7 @@ pub async fn runs<S: Store>(store: &S) {
     assert_eq!(moved.run_id, Some(retry.id));
     assert_eq!(
         store
-            .set_deployment_run(openseat_types::id::DeploymentId::new(), retry.id, T0)
+            .set_deployment_run(openseat_types::id::DeploymentId::new(), retry.id)
             .await,
         Err(StoreError::NotFound)
     );
@@ -459,7 +456,7 @@ pub async fn pruning_runs<S: Store>(store: &S) {
     let deploy = deployment(&w.files, &w.ada);
     store.lock_space(&deploy).await.unwrap();
     store
-        .set_deployment_run(deploy.id, all[1].id, T0)
+        .set_deployment_run(deploy.id, all[1].id)
         .await
         .unwrap();
 

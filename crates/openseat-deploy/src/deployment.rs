@@ -926,18 +926,14 @@ impl<S: Store + 'static> Deployer<S> {
                     &version,
                     RunTrigger::Deploy,
                     run.row.user_id,
-                    Some(&log),
-                    Some(&cancel),
+                    Some(crate::runner::RenderOf {
+                        deployment: run.row.id,
+                        log: &log,
+                        cancel: &cancel,
+                    }),
                 )
                 .await?;
-            let _ = inner
-                .store
-                .set_deployment_run(run.row.id, rendered.id, self.now())
-                .await;
-            // The row changed under this task: read it again.
-            if let Ok(Some(row)) = inner.store.deployment(run.row.id).await {
-                run.row = row;
-            }
+            run.row.run_id = Some(rendered.id);
             let Some(output) = output else {
                 return Err(internal(
                     "the run succeeded and its output is not stored; deploy again",

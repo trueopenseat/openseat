@@ -1,0 +1,1166 @@
+//! Jobs: runs of scripts, renders of documents, which output a space
+//! serves, and what a failure leaves as it was.
+
+mod common;
+
+use common::*;
+use openseat_deploy::{DeployConfig, RunLimits};
+use openseat_exec::fake::{Call, FakeOutput, RunBehaviour};
+use openseat_store::model::{ChangeState, DeploymentState, Output, Run, Space, SpaceKind};
+use openseat_store::repo::{DeploymentRepo, RunRepo};
+use openseat_types::api::runs::{RunState, RunTrigger};
+use openseat_types::api::spaces::SpaceState;
+use openseat_types::error::{Error, ErrorCode};
+use openseat_types::id::{RunId, SpaceId};
+use openseat_types::ports::{OutputLocator, StaticContent};
+use openseat_types::spec::RunEnd;
+use std::time::Duration;
+
+fn with_runs(runs: RunLimits) -> DeployConfig {
+    DeployConfig { runs, ..config() }
+}
+
+fn job_project(name: &str, content_type: &str, more: &str) -> String {
+    format!("schema_version = 1\n\n[space]\nname = \"{name}\"\ntype = \"{content_type}\"\n\n{more}")
+}
+
+async fn job_space(hub: &Hub, name: &str, content_type: &str) -> Space {
+    hub.deployer.start_runner();
+    hub.deployer
+        .ensure_space(&name.parse().unwrap(), content_type, None, None, hub.user)
+        .await
+        .unwrap()
+        .0
+}
+
+/// A deployed `script-bash` space.
+async fn script(hub: &Hub, name: &str, more: &str) -> Space {
+    let space = job_space(hub, name, "script-bash").await;
+    let project = job_project(name, "script-bash", more);
+    hub.deploy(
+        space.id,
+        &[("openseat.toml", &project), ("main.sh", "echo hello\n")],
+    )
+    .await;
+    hub.reload(space.id).await
+}
+
+fn document_files<'a>(project: &'a str, text: &'a str) -> Vec<(&'a str, &'a str)> {
+    vec![("openseat.toml", project), ("report.qmd", text)]
+}
+
+/// Moves the clock by one look of the runner and lets the Hub work.
+async fn tick(hub: &Hub) {
+    hub.clock.advance(Duration::from_millis(500));
+    hub.breathe().await;
+}
+
+/// Waits, while time passes, until the run is over.
+async fn ended(hub: &Hub, id: RunId) -> Run {
+    for _ in 0..4000 {
+        let run = hub.deployer.run(id).await.unwrap();
+        if run.state.is_terminal() {
+            return run;
+        }
+        tick(hub).await;
+    }
+    panic!("run {id} did not end");
+}
+
+async fn until_running(hub: &Hub, id: RunId) -> Run {
+    for _ in 0..4000 {
+        let run = hub.deployer.run(id).await.unwrap();
+        if run.state == RunState::Running && hub.fake.running_runs().contains(&id) {
+            return run;
+        }
+        assert!(!run.state.is_terminal(), "{run:?}");
+        hub.breathe().await;
+    }
+    panic!("run {id} did not start");
+}
+
+/// The runs of a space, newest first, once there are `count` of them: a
+/// retry is stored a moment after the run it follows has ended.
+async fn runs_of(hub: &Hub, space: SpaceId, count: usize) -> Vec<Run> {
+    hub.until("the runs to be stored", || async {
+        hub.store.list_runs(space, None, 50).await.unwrap().len() >= count
+    })
+    .await;
+    let runs = hub.store.list_runs(space, None, 50).await.unwrap();
+    assert_eq!(runs.len(), count, "{runs:?}");
+    runs
+}
+
+async fn request(hub: &Hub, space: SpaceId) -> Run {
+    hub.deployer
+        .request_run(space, Some(hub.user))
+        .await
+        .unwrap()
+}
+
+async fn refused(hub: &Hub, space: SpaceId) -> Error {
+    hub.deployer
+        .request_run(space, Some(hub.user))
+        .await
+        .unwrap_err()
+}
+
+fn served(hub: &Hub, space: SpaceId) -> StaticContent {
+    hub.deployer.outputs().current(space)
+}
+
+/// The text of a file of the output the space serves.
+fn page(hub: &Hub, space: SpaceId, name: &str) -> String {
+    match served(hub, space) {
+        StaticContent::Output(dir) => std::fs::read_to_string(dir.path.join(name)).unwrap(),
+        other => panic!("the space serves no output: {other:?}"),
+    }
+}
+
+async fn current(hub: &Hub, space: SpaceId) -> Option<Output> {
+    hub.store.current_output(space).await.unwrap()
+}
+
+async fn state(hub: &Hub, space: SpaceId) -> SpaceState {
+    let space = hub.reload(space).await;
+    hub.deployer
+        .job_status(&space)
+        .await
+        .unwrap()
+        .unwrap()
+        .state
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_is_deployed_without_a_run_and_runs_when_asked() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "nightly", "script-bash").await;
+    assert_eq!(space.kind, SpaceKind::Job);
+    assert_eq!(state(&hub, space.id).await, SpaceState::NotDeployed);
+    assert_eq!(
+        refused(&hub, space.id).await.code,
+        ErrorCode::SpaceNotDeployed
+    );
+
+    let space = script(&hub, "nightly", "").await;
+    let version = hub.active_version(space.id).await;
+    assert!(version.plan.job().is_some());
+    assert_eq!(version.environment_id, None);
+    // Deploying a script runs nothing and starts no instance.
+    assert!(hub.fake.run_specs().is_empty());
+    assert_eq!(hub.starts(), 0);
+    assert_eq!(state(&hub, space.id).await, SpaceState::NoOutput);
+    assert_eq!(served(&hub, space.id), StaticContent::NoOutput);
+
+    let run = request(&hub, space.id).await;
+    assert_eq!(run.state, RunState::Queued);
+    assert_eq!(run.trigger, RunTrigger::Api);
+    assert_eq!(run.requested_by, Some(hub.user));
+    assert_eq!(run.version_id, version.id);
+    assert_eq!(run.version_number, version.number);
+    let run = ended(&hub, run.id).await;
+    assert_eq!(run.state, RunState::Succeeded, "{run:?}");
+    assert_eq!(run.exit_code, Some(0));
+    assert!(run.started_at.is_some() && run.finished_at.is_some());
+
+    let specs = hub.fake.run_specs();
+    assert_eq!(specs.len(), 1);
+    let spec = &specs[0];
+    assert_eq!(spec.run_id, run.id);
+    assert_eq!(spec.command, ["/bin/bash", "main.sh"]);
+    assert_eq!(spec.env["HOME"], "/tmp/home");
+    assert_eq!(spec.env["OPENSEAT_RUN"], run.id.to_string());
+    assert_eq!(spec.env["OPENSEAT_SPACE"], "nightly");
+    assert_eq!(spec.env_path, None);
+    assert_eq!(spec.work_path, None);
+    assert_eq!(spec.output_path, None);
+    assert_eq!(
+        spec.bundle_path,
+        hub.layout.bundle(space.id, version.bundle_id)
+    );
+    assert_eq!(spec.workdir, spec.bundle_path);
+    // A script has no output: the space serves none.
+    assert_eq!(state(&hub, space.id).await, SpaceState::NoOutput);
+    assert!(hub.store.list_outputs(space.id).await.unwrap().is_empty());
+    // The run is gone from the backend.
+    assert_eq!(hub.fake.removed_runs(), vec![run.id]);
+    assert!(hub.fake.running_runs().is_empty());
+
+    let kinds = hub.events.kinds("run.");
+    assert_eq!(kinds, ["run.queued", "run.started", "run.succeeded"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_has_no_runs() {
+    let hub = Hub::new().await;
+    hub.deployer.start_runner();
+    let space = hub.space("sales").await;
+    assert_eq!(
+        refused(&hub, space.id).await.code,
+        ErrorCode::RequestInvalid
+    );
+    assert_eq!(served(&hub, space.id), StaticContent::NotAJob);
+    assert_eq!(hub.deployer.job_status(&space).await.unwrap(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_run_says_how_it_failed() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+
+    hub.fake.push_run_behaviour(RunBehaviour::fails(3));
+    let run = ended(&hub, request(&hub, space.id).await.id).await;
+    assert_eq!(run.state, RunState::Failed);
+    assert_eq!(run.reason, Some(ErrorCode::RunFailed));
+    assert_eq!(run.exit_code, Some(3));
+    assert!(run.message.unwrap().contains("code 3"));
+
+    hub.fake.push_run_behaviour(RunBehaviour::Ends {
+        end: RunEnd::TimedOut,
+        exit_code: None,
+        output: FakeOutput::Files(Vec::new()),
+    });
+    let run = ended(&hub, request(&hub, space.id).await.id).await;
+    assert_eq!(run.state, RunState::TimedOut);
+    assert_eq!(run.reason, Some(ErrorCode::RunTimedOut));
+    assert!(run.message.unwrap().contains("run_timeout"));
+
+    hub.fake.push_run_behaviour(RunBehaviour::Ends {
+        end: RunEnd::OomKilled,
+        exit_code: None,
+        output: FakeOutput::Files(Vec::new()),
+    });
+    let run = ended(&hub, request(&hub, space.id).await.id).await;
+    assert_eq!(run.state, RunState::Failed);
+    assert_eq!(run.reason, Some(ErrorCode::RunOomKilled));
+
+    hub.fake.push_run_behaviour(RunBehaviour::Lost);
+    let run = ended(&hub, request(&hub, space.id).await.id).await;
+    assert_eq!(run.state, RunState::Lost);
+    assert_eq!(run.reason, Some(ErrorCode::RunLost));
+
+    hub.fake
+        .push_run_behaviour(RunBehaviour::SetupFails("no such directory".into()));
+    let run = ended(&hub, request(&hub, space.id).await.id).await;
+    assert_eq!(run.state, RunState::Lost);
+    assert!(run.message.unwrap().contains("no such directory"));
+
+    hub.fake
+        .push_run_behaviour(RunBehaviour::StartFails(Error::new(
+            ErrorCode::StorageDatabaseUnavailable,
+            "the helper does not answer",
+        )));
+    let run = ended(&hub, request(&hub, space.id).await.id).await;
+    assert_eq!(run.state, RunState::Lost);
+    assert!(run.message.unwrap().contains("the helper does not answer"));
+
+    // Each of them is gone from the backend, and nothing is left going.
+    assert!(hub.fake.running_runs().is_empty());
+    assert_eq!(state(&hub, space.id).await, SpaceState::NoOutput);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_run_time_limit_and_the_limits_reach_the_backend() {
+    let hub = Hub::new().await;
+    let space = script(
+        &hub,
+        "nightly",
+        "[job]\nrun_timeout = \"90s\"\n\n[resources]\nmemory = \"256MiB\"\n\n[launch.env]\nMODE = \"full\"\n",
+    )
+    .await;
+    hub.deployer
+        .set_secret(space.id, hub.user, "TOKEN", "s3cret", false)
+        .await
+        .unwrap();
+    ended(&hub, request(&hub, space.id).await.id).await;
+    let spec = hub.fake.run_specs().pop().unwrap();
+    assert_eq!(spec.timeout, openseat_types::units::Duration::from_secs(90));
+    assert_eq!(spec.limits.memory.as_bytes(), 256 << 20);
+    assert_eq!(spec.env["MODE"], "full");
+    assert_eq!(spec.env["TOKEN"], "s3cret");
+    assert!(!spec.loopback);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skip_refuses_a_second_run_while_one_is_active() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let first = request(&hub, space.id).await;
+    // Refused while the first waits, and while it runs.
+    let error = refused(&hub, space.id).await;
+    assert_eq!(error.code, ErrorCode::RunAlreadyActive);
+    assert_eq!(error.detail.unwrap()["run"], first.id.to_string());
+    until_running(&hub, first.id).await;
+    assert_eq!(state(&hub, space.id).await, SpaceState::Running);
+    assert_eq!(
+        refused(&hub, space.id).await.code,
+        ErrorCode::RunAlreadyActive
+    );
+
+    assert!(hub.fake.end_run(first.id, RunEnd::Success, Some(0)));
+    assert_eq!(ended(&hub, first.id).await.state, RunState::Succeeded);
+    let second = request(&hub, space.id).await;
+    until_running(&hub, second.id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_runs_one_after_the_other_and_the_queue_has_an_end() {
+    let hub = Hub::with(with_runs(RunLimits {
+        queue: 2,
+        ..RunLimits::default()
+    }))
+    .await;
+    let space = script(&hub, "nightly", "[job]\nconcurrency = \"queue\"\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let first = request(&hub, space.id).await;
+    until_running(&hub, first.id).await;
+    let second = request(&hub, space.id).await;
+    let third = request(&hub, space.id).await;
+    let error = refused(&hub, space.id).await;
+    assert_eq!(error.code, ErrorCode::RunQueueFull);
+    assert!(error.message.contains("limits.run_queue"));
+    for _ in 0..5 {
+        tick(&hub).await;
+    }
+    // One at a time, though the server would allow four.
+    assert_eq!(hub.fake.running_runs(), vec![first.id]);
+    assert_eq!(
+        hub.deployer.run(second.id).await.unwrap().state,
+        RunState::Queued
+    );
+
+    hub.fake.end_run(first.id, RunEnd::Success, Some(0));
+    ended(&hub, first.id).await;
+    // In the order they were asked for.
+    until_running(&hub, second.id).await;
+    assert_eq!(
+        hub.deployer.run(third.id).await.unwrap().state,
+        RunState::Queued
+    );
+    hub.fake.end_run(second.id, RunEnd::Failed, Some(1));
+    ended(&hub, second.id).await;
+    until_running(&hub, third.id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allow_runs_side_by_side_up_to_the_limit_of_a_space() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nconcurrency = \"allow\"\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let first = request(&hub, space.id).await;
+    let second = request(&hub, space.id).await;
+    let third = request(&hub, space.id).await;
+    until_running(&hub, first.id).await;
+    until_running(&hub, second.id).await;
+    for _ in 0..5 {
+        tick(&hub).await;
+    }
+    // `limits.runs_per_space` is 2.
+    assert_eq!(hub.fake.running_runs().len(), 2);
+    assert_eq!(
+        hub.deployer.run(third.id).await.unwrap().state,
+        RunState::Queued
+    );
+    hub.fake.end_run(second.id, RunEnd::Success, Some(0));
+    ended(&hub, second.id).await;
+    until_running(&hub, third.id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spaces_take_turns_when_the_server_is_at_its_limit() {
+    let hub = Hub::with(with_runs(RunLimits {
+        concurrent: 1,
+        ..RunLimits::default()
+    }))
+    .await;
+    let busy = script(&hub, "busy", "[job]\nconcurrency = \"queue\"\n").await;
+    let quiet = script(&hub, "quiet", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let first = request(&hub, busy.id).await;
+    until_running(&hub, first.id).await;
+    let more: Vec<Run> = vec![request(&hub, busy.id).await, request(&hub, busy.id).await];
+    // Asked for last, and still not last to run.
+    let other = request(&hub, quiet.id).await;
+    for _ in 0..3 {
+        tick(&hub).await;
+    }
+    assert_eq!(hub.fake.running_runs(), vec![first.id]);
+
+    hub.fake.end_run(first.id, RunEnd::Success, Some(0));
+    ended(&hub, first.id).await;
+    until_running(&hub, other.id).await;
+    assert_eq!(hub.fake.running_runs(), vec![other.id]);
+    hub.fake.end_run(other.id, RunEnd::Success, Some(0));
+    ended(&hub, other.id).await;
+    until_running(&hub, more[0].id).await;
+    hub.fake.end_run(more[0].id, RunEnd::Success, Some(0));
+    ended(&hub, more[0].id).await;
+    until_running(&hub, more[1].id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_run_is_retried_after_a_wait_that_doubles() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nretries = 2\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::fails(1));
+    let first = ended(&hub, request(&hub, space.id).await.id).await;
+    assert_eq!(first.state, RunState::Failed);
+    let failed_at = hub.now();
+
+    let runs = runs_of(&hub, space.id, 2).await;
+    let retry = runs[0].clone();
+    assert_eq!(retry.trigger, RunTrigger::Retry);
+    assert_eq!(retry.retry_of, Some(first.id));
+    assert_eq!(retry.attempt, 2);
+    assert_eq!(retry.state, RunState::Queued);
+    assert_eq!(retry.version_id, first.version_id);
+    assert_eq!(retry.not_before, Some(failed_at + 30_000));
+    // A run that waits to be retried counts as active.
+    assert_eq!(
+        refused(&hub, space.id).await.code,
+        ErrorCode::RunAlreadyActive
+    );
+
+    // Not before its time.
+    hub.clock.advance(Duration::from_secs(28));
+    for _ in 0..5 {
+        hub.breathe().await;
+    }
+    assert_eq!(
+        hub.deployer.run(retry.id).await.unwrap().state,
+        RunState::Queued
+    );
+    let second = ended(&hub, retry.id).await;
+    assert_eq!(second.state, RunState::Failed);
+    let failed_at = hub.now();
+
+    let runs = runs_of(&hub, space.id, 3).await;
+    let last = runs[0].clone();
+    assert_eq!(last.attempt, 3);
+    assert_eq!(last.retry_of, Some(second.id));
+    assert_eq!(last.not_before, Some(failed_at + 60_000));
+    hub.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
+    hub.clock.advance(Duration::from_secs(60));
+    let last = ended(&hub, last.id).await;
+    assert_eq!(last.state, RunState::Succeeded);
+    // It succeeded: no further attempt.
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
+        3
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retries_end_and_some_ends_are_never_retried() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nretries = 1\n").await;
+    // Out of attempts: the first and one retry.
+    hub.fake.set_run_behaviour(RunBehaviour::fails(1));
+    let first = ended(&hub, request(&hub, space.id).await.id).await;
+    let retry = runs_of(&hub, space.id, 2).await[0].clone();
+    assert_eq!(retry.retry_of, Some(first.id));
+    hub.clock.advance(Duration::from_secs(30));
+    ended(&hub, retry.id).await;
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
+        2
+    );
+
+    // A run that took too long is not tried again.
+    hub.fake.set_run_behaviour(RunBehaviour::Ends {
+        end: RunEnd::TimedOut,
+        exit_code: None,
+        output: FakeOutput::Files(Vec::new()),
+    });
+    ended(&hub, request(&hub, space.id).await.id).await;
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
+        3
+    );
+
+    // Nor one that was cancelled.
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let run = request(&hub, space.id).await;
+    until_running(&hub, run.id).await;
+    hub.deployer
+        .cancel_run(run.id, Some(hub.user))
+        .await
+        .unwrap();
+    assert_eq!(ended(&hub, run.id).await.state, RunState::Cancelled);
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
+        4
+    );
+
+    // A lost run is.
+    hub.fake.set_run_behaviour(RunBehaviour::Lost);
+    let lost = ended(&hub, request(&hub, space.id).await.id).await;
+    assert_eq!(lost.state, RunState::Lost);
+    let retry = runs_of(&hub, space.id, 6).await[0].clone();
+    assert_eq!(retry.retry_of, Some(lost.id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_is_cancelled_while_it_waits_and_while_it_runs() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nconcurrency = \"queue\"\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    let waiting = request(&hub, space.id).await;
+
+    let cancelled = hub
+        .deployer
+        .cancel_run(waiting.id, Some(hub.user))
+        .await
+        .unwrap();
+    assert_eq!(cancelled.state, RunState::Cancelled);
+    assert_eq!(cancelled.reason, Some(ErrorCode::RunCancelled));
+    assert_eq!(cancelled.started_at, None);
+    // It never reached the backend.
+    assert_eq!(hub.fake.run_specs().len(), 1);
+
+    let marked = hub
+        .deployer
+        .cancel_run(going.id, Some(hub.user))
+        .await
+        .unwrap();
+    // Still going until its processes are gone.
+    assert_eq!(marked.state, RunState::Running);
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Cancelled);
+    assert_eq!(run.reason, Some(ErrorCode::RunCancelled));
+    assert!(
+        hub.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::StopRun { run } if *run == going.id))
+    );
+    assert!(hub.fake.running_runs().is_empty());
+    // Cancelling again changes nothing.
+    let again = hub.deployer.cancel_run(going.id, None).await.unwrap();
+    assert_eq!(again.state, RunState::Cancelled);
+    assert_eq!(
+        hub.deployer
+            .cancel_run(RunId::new(), None)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::RequestNotFound
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_document_is_rendered_by_its_deployment_and_served_when_it_succeeds() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("report.html", "<p>one</p>")]));
+    let deployment = hub
+        .deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+
+    let version = hub.active_version(space.id).await;
+    let output = current(&hub, space.id).await.unwrap();
+    assert_eq!(output.version_id, version.id);
+    assert_eq!(output.version_number, 1);
+    // The only page is the index, whatever its name.
+    assert_eq!(output.index_file, "report.html");
+    assert_eq!(output.file_count, 1);
+    assert_eq!(page(&hub, space.id, "report.html"), "<p>one</p>");
+    assert_eq!(state(&hub, space.id).await, SpaceState::Ready);
+
+    let run = hub.deployer.run(deployment.run_id.unwrap()).await.unwrap();
+    assert_eq!(run.trigger, RunTrigger::Deploy);
+    assert_eq!(run.state, RunState::Succeeded);
+    assert_eq!(run.version_id, version.id);
+    assert_eq!(output.run_id, run.id);
+
+    let spec = hub.fake.run_specs().pop().unwrap();
+    assert_eq!(
+        spec.command,
+        [
+            "/opt/quarto/bin/quarto",
+            "render",
+            "report.qmd",
+            "--output-dir",
+            hub.layout.run_output(run.id).to_str().unwrap()
+        ]
+    );
+    // The document is rendered in a copy of the bundle it may write to.
+    assert_eq!(spec.work_path, Some(hub.layout.run_work(run.id)));
+    assert_eq!(spec.workdir, hub.layout.run_work(run.id));
+    assert_eq!(spec.output_path, Some(hub.layout.run_output(run.id)));
+    assert_eq!(
+        spec.tool_paths,
+        [std::path::PathBuf::from("/opt/quarto/bin")]
+    );
+    assert_eq!(spec.env["HOME"], "/tmp/home");
+    // The output is where outputs are kept, not where the run wrote it.
+    let StaticContent::Output(dir) = served(&hub, space.id) else {
+        panic!("no output");
+    };
+    assert_eq!(dir.path, hub.layout.output(space.id, output.id));
+    assert_eq!(dir.index_file, "report.html");
+    assert!(!hub.layout.run_output(run.id).exists());
+    assert_eq!(hub.starts(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_render_that_fails_leaves_what_was_served() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+
+    // The first deployment fails: the space has no version at all.
+    hub.fake.push_run_behaviour(RunBehaviour::fails(1));
+    let begun = hub
+        .begin(space.id, &document_files(&project, "# Bad\n"))
+        .await;
+    let failed = hub.finish_as_time_passes(begun.id).await;
+    assert_eq!(failed.state, DeploymentState::Failed);
+    let error = hub.deployer.deployment_error(&failed).unwrap();
+    assert_eq!(error.code, ErrorCode::RunFailed);
+    assert!(error.message.contains("code 1"), "{}", error.message);
+    assert_eq!(hub.reload(space.id).await.active_version_id, None);
+    assert_eq!(state(&hub, space.id).await, SpaceState::NotDeployed);
+    assert_eq!(served(&hub, space.id), StaticContent::NoOutput);
+    let run = hub.deployer.run(failed.run_id.unwrap()).await.unwrap();
+    assert_eq!(run.state, RunState::Failed);
+    // A deployment's render is not retried.
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
+        1
+    );
+
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "good")]));
+    hub.deploy(space.id, &document_files(&project, "# Good\n"))
+        .await;
+    let version = hub.active_version(space.id).await;
+    let output = current(&hub, space.id).await.unwrap();
+
+    // Then each way a render can go wrong, one after the other.
+    let ways: Vec<(RunBehaviour, ErrorCode)> = vec![
+        (RunBehaviour::fails(2), ErrorCode::RunFailed),
+        (
+            RunBehaviour::Ends {
+                end: RunEnd::TimedOut,
+                exit_code: None,
+                output: FakeOutput::Files(Vec::new()),
+            },
+            ErrorCode::RunTimedOut,
+        ),
+        (
+            RunBehaviour::Ends {
+                end: RunEnd::Success,
+                exit_code: Some(0),
+                output: FakeOutput::Refused("`a/link` is a symbolic link".into()),
+            },
+            ErrorCode::RunOutputRefused,
+        ),
+        (
+            RunBehaviour::Ends {
+                end: RunEnd::Success,
+                exit_code: Some(0),
+                output: FakeOutput::TooLarge("more than 1 GiB".into()),
+            },
+            ErrorCode::RunOutputTooLarge,
+        ),
+        (RunBehaviour::Lost, ErrorCode::RunLost),
+        // A render that leaves no page at all.
+        (RunBehaviour::succeeds(&[]), ErrorCode::RunOutputRefused),
+    ];
+    for (behaviour, code) in ways {
+        hub.fake.push_run_behaviour(behaviour);
+        let begun = hub
+            .begin(space.id, &document_files(&project, "# Worse\n"))
+            .await;
+        let failed = hub.finish_as_time_passes(begun.id).await;
+        assert_eq!(failed.state, DeploymentState::Failed, "{code:?}");
+        assert_eq!(
+            hub.deployer.deployment_error(&failed).unwrap().code,
+            code,
+            "{:?}",
+            hub.deployer.deployment_error(&failed)
+        );
+        // The version, the output and the page are those of before.
+        assert_eq!(hub.active_version(space.id).await.id, version.id);
+        assert_eq!(current(&hub, space.id).await.unwrap().id, output.id);
+        assert_eq!(page(&hub, space.id, "index.html"), "good");
+        assert_eq!(state(&hub, space.id).await, SpaceState::Ready);
+    }
+    assert!(hub.fake.running_runs().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_that_is_cancelled_while_it_renders_stops_the_render() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    let version = hub.active_version(space.id).await;
+
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let begun = hub
+        .begin(space.id, &document_files(&project, "# Two\n"))
+        .await;
+    hub.until("the render to start", || async {
+        hub.fake.running_runs().len() == 1
+    })
+    .await;
+    let run = hub.fake.running_runs()[0];
+    // A render does not stand in the way of a run of the active version,
+    // nor is it refused because of one.
+    assert_eq!(state(&hub, space.id).await, SpaceState::Running);
+    hub.deployer.cancel_deployment(begun.id).await.unwrap();
+    let ended_deployment = hub.finish_as_time_passes(begun.id).await;
+    assert_eq!(ended_deployment.state, DeploymentState::Cancelled);
+    assert_eq!(
+        hub.deployer.run(run).await.unwrap().state,
+        RunState::Cancelled
+    );
+    assert!(hub.fake.running_runs().is_empty());
+    assert_eq!(hub.active_version(space.id).await.id, version.id);
+    assert_eq!(page(&hub, space.id, "index.html"), "<p>fake</p>");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_publishes_its_output_and_a_failed_one_does_not() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    let first = current(&hub, space.id).await.unwrap();
+
+    hub.fake.push_run_behaviour(RunBehaviour::succeeds(&[
+        ("index.html", "two"),
+        ("site/data.csv", "a,b\n"),
+    ]));
+    let run = ended(&hub, request(&hub, space.id).await.id).await;
+    assert_eq!(run.state, RunState::Succeeded);
+    let second = current(&hub, space.id).await.unwrap();
+    assert_eq!(second.run_id, run.id);
+    assert_eq!(page(&hub, space.id, "index.html"), "two");
+    assert_eq!(page(&hub, space.id, "site/data.csv"), "a,b\n");
+    assert_eq!(
+        hub.events.kinds("output.").last().unwrap(),
+        "output.published"
+    );
+    // The one before is kept, and marked as superseded.
+    let kept = hub.store.output(first.id).await.unwrap().unwrap();
+    assert!(kept.superseded_at.is_some());
+    assert!(hub.layout.output(space.id, first.id).is_dir());
+
+    hub.fake.push_run_behaviour(RunBehaviour::fails(1));
+    let run = ended(&hub, request(&hub, space.id).await.id).await;
+    assert_eq!(run.state, RunState::Failed);
+    assert_eq!(current(&hub, space.id).await.unwrap().id, second.id);
+    assert_eq!(page(&hub, space.id, "index.html"), "two");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_run_that_ends_later_does_not_replace_newer_output() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "[job]\nconcurrency = \"allow\"\n");
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let older = request(&hub, space.id).await;
+    until_running(&hub, older.id).await;
+    let newer = request(&hub, space.id).await;
+    until_running(&hub, newer.id).await;
+    hub.fake.end_run(newer.id, RunEnd::Success, Some(0));
+    assert_eq!(ended(&hub, newer.id).await.state, RunState::Succeeded);
+    let published = current(&hub, space.id).await.unwrap();
+    assert_eq!(published.run_id, newer.id);
+
+    hub.fake.end_run(older.id, RunEnd::Success, Some(0));
+    let older = ended(&hub, older.id).await;
+    // It succeeded, and says why nobody sees its output.
+    assert_eq!(older.state, RunState::Succeeded);
+    assert!(older.message.unwrap().contains("not published"));
+    assert_eq!(current(&hub, space.id).await.unwrap().id, published.id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_of_a_version_that_is_no_longer_active_publishes_nothing() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+
+    hub.fake.push_run_behaviour(RunBehaviour::Hangs);
+    let run = request(&hub, space.id).await;
+    until_running(&hub, run.id).await;
+    // Meanwhile a new version is deployed and rendered.
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "two")]));
+    let begun = hub
+        .begin(space.id, &document_files(&project, "# Two\n"))
+        .await;
+    let done = hub.finish_as_time_passes(begun.id).await;
+    assert_eq!(done.state, DeploymentState::Succeeded);
+    let second = hub.active_version(space.id).await;
+    assert_eq!(second.number, 2);
+
+    hub.fake.end_run(run.id, RunEnd::Success, Some(0));
+    let run = ended(&hub, run.id).await;
+    assert_eq!(run.state, RunState::Succeeded);
+    assert_eq!(run.version_number, 1);
+    assert!(run.message.unwrap().contains("not published"));
+    let served = current(&hub, space.id).await.unwrap();
+    assert_eq!(served.version_id, second.id);
+    assert_eq!(page(&hub, space.id, "index.html"), "two");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_serves_the_output_the_version_had() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    let first = hub.active_version(space.id).await;
+    let first_output = current(&hub, space.id).await.unwrap();
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "two")]));
+    hub.deploy(space.id, &document_files(&project, "# Two\n"))
+        .await;
+    assert_eq!(page(&hub, space.id, "index.html"), "two");
+    let renders = hub.fake.run_specs().len();
+
+    let change = hub
+        .deployer
+        .activate_version(
+            space.id,
+            hub.user,
+            u32::try_from(first.number).unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hub.succeeded(&change).await.state, ChangeState::Succeeded);
+    assert_eq!(hub.active_version(space.id).await.id, first.id);
+    assert_eq!(current(&hub, space.id).await.unwrap().id, first_output.id);
+    assert_eq!(page(&hub, space.id, "index.html"), "one");
+    // Nothing was rendered for it.
+    assert_eq!(hub.fake.run_specs().len(), renders);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_to_a_version_without_output_renders_it_first() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "[retention]\noutputs_kept = 1\n");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    let first = hub.active_version(space.id).await;
+    let first_output = current(&hub, space.id).await.unwrap();
+    for text in ["two", "three"] {
+        hub.fake
+            .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", text)]));
+        hub.deploy(space.id, &document_files(&project, text)).await;
+    }
+    let third = hub.active_version(space.id).await;
+    // The first version's output is beyond what is kept, once the time
+    // a page may still be loading from it has passed.
+    hub.clock.advance(Duration::from_secs(11 * 60));
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert_eq!(report.outputs, 1, "{report:?}");
+    assert_eq!(hub.store.output(first_output.id).await.unwrap(), None);
+    assert!(!hub.layout.output(space.id, first_output.id).exists());
+
+    // A render that fails: the rollback fails and nothing changes.
+    hub.fake.push_run_behaviour(RunBehaviour::fails(1));
+    let change = hub
+        .deployer
+        .activate_version(
+            space.id,
+            hub.user,
+            u32::try_from(first.number).unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    let failed = loop {
+        let now = hub.store.change(change.id).await.unwrap().unwrap();
+        if now.state.is_terminal() {
+            break now;
+        }
+        tick(&hub).await;
+    };
+    assert_eq!(failed.state, ChangeState::Failed);
+    assert_eq!(
+        hub.deployer.change_error(&failed).unwrap().code,
+        ErrorCode::RunFailed
+    );
+    assert_eq!(hub.active_version(space.id).await.id, third.id);
+    assert_eq!(page(&hub, space.id, "index.html"), "three");
+
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one again")]));
+    let change = hub
+        .deployer
+        .activate_version(
+            space.id,
+            hub.user,
+            u32::try_from(first.number).unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    let done = loop {
+        let now = hub.store.change(change.id).await.unwrap().unwrap();
+        if now.state.is_terminal() {
+            break now;
+        }
+        tick(&hub).await;
+    };
+    assert_eq!(
+        done.state,
+        ChangeState::Succeeded,
+        "{:?}",
+        hub.deployer.change_error(&done)
+    );
+    assert_eq!(hub.active_version(space.id).await.id, first.id);
+    assert_eq!(page(&hub, space.id, "index.html"), "one again");
+    let output = current(&hub, space.id).await.unwrap();
+    assert_eq!(output.version_id, first.id);
+    let run = hub.deployer.run(output.run_id).await.unwrap();
+    assert_eq!(run.trigger, RunTrigger::Rollback);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outputs_beyond_what_is_kept_are_deleted_but_never_the_last_two() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "[retention]\noutputs_kept = 1\n");
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    let mut outputs = vec![current(&hub, space.id).await.unwrap()];
+    for _ in 0..3 {
+        let run = ended(&hub, request(&hub, space.id).await.id).await;
+        assert_eq!(run.state, RunState::Succeeded);
+        outputs.push(current(&hub, space.id).await.unwrap());
+    }
+    // Four outputs and none is old enough to go.
+    hub.deployer.run_once(hub.now()).await;
+    assert_eq!(hub.store.list_outputs(space.id).await.unwrap().len(), 4);
+
+    hub.clock.advance(Duration::from_secs(11 * 60));
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert_eq!(report.outputs, 2, "{report:?}");
+    let kept: Vec<_> = hub
+        .store
+        .list_outputs(space.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|o| o.id)
+        .collect();
+    // The current one and the one before it, though one is to be kept.
+    assert_eq!(kept.len(), 2);
+    assert!(kept.contains(&outputs[3].id) && kept.contains(&outputs[2].id));
+    for gone in &outputs[..2] {
+        assert!(!hub.layout.output(space.id, gone.id).exists());
+    }
+    assert!(hub.layout.output(space.id, outputs[2].id).is_dir());
+    assert_eq!(page(&hub, space.id, "index.html"), "<p>fake</p>");
+    assert_eq!(hub.events.kinds("output.deleted").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_records_beyond_what_is_kept_are_deleted() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[retention]\nruns_kept = 3\n").await;
+    let mut runs = Vec::new();
+    for _ in 0..5 {
+        runs.push(ended(&hub, request(&hub, space.id).await.id).await.id);
+    }
+    hub.deployer.run_once(hub.now()).await;
+    let kept: Vec<RunId> = hub
+        .store
+        .list_runs(space.id, None, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|run| run.id)
+        .collect();
+    assert_eq!(kept, [runs[4], runs[3], runs[2]]);
+    assert_eq!(
+        hub.deployer.run(runs[0]).await.unwrap_err().code,
+        ErrorCode::RequestNotFound
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_hub_takes_up_the_runs_it_finds() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nconcurrency = \"queue\"\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    let waiting = request(&hub, space.id).await;
+
+    // The Hub stops; the run goes on and ends while nobody looks.
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    host.fake.end_run(going.id, RunEnd::Failed, Some(7));
+
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    let report = hub.deployer.resume_runs().await.unwrap();
+    assert_eq!(report.watched, vec![going.id]);
+    assert!(report.abandoned.is_empty());
+    assert_eq!(report.waiting, 1);
+    hub.deployer.load_outputs().await.unwrap();
+    hub.deployer.start_runner();
+
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Failed);
+    assert_eq!(run.exit_code, Some(7));
+    // It was started once only.
+    let starts = hub.fake.run_specs();
+    assert_eq!(starts.iter().filter(|s| s.run_id == going.id).count(), 1);
+    until_running(&hub, waiting.id).await;
+    hub.fake.end_run(waiting.id, RunEnd::Success, Some(0));
+    assert_eq!(ended(&hub, waiting.id).await.state, RunState::Succeeded);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_hub_serves_the_output_and_ends_a_render_left_behind() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    let version = hub.active_version(space.id).await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let begun = hub
+        .begin(space.id, &document_files(&project, "# Two\n"))
+        .await;
+    hub.until("the render to start", || async {
+        hub.fake.running_runs().len() == 1
+    })
+    .await;
+    let render = hub.fake.running_runs()[0];
+
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    let report = hub.deployer.resume_runs().await.unwrap();
+    assert_eq!(report.abandoned, vec![render]);
+    hub.deployer.load_outputs().await.unwrap();
+    hub.deployer.start_runner();
+
+    let run = hub.deployer.run(render).await.unwrap();
+    assert_eq!(run.state, RunState::Cancelled);
+    assert!(hub.fake.running_runs().is_empty());
+    assert_eq!(
+        hub.deployment(begun.id).await.state,
+        DeploymentState::Failed
+    );
+    assert_eq!(hub.active_version(space.id).await.id, version.id);
+    assert_eq!(page(&hub, space.id, "index.html"), "one");
+    assert_eq!(state(&hub, space.id).await, SpaceState::Ready);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_was_lost_with_its_host_is_recorded_as_lost() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    // The host restarted: neither a unit nor a result.
+    host.fake.lose_run(going.id);
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    hub.deployer.resume_runs().await.unwrap();
+    hub.deployer.start_runner();
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Lost);
+    assert_eq!(run.reason, Some(ErrorCode::RunLost));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_of_a_job_change_without_a_render() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    let output = current(&hub, space.id).await.unwrap();
+    let renders = hub.fake.run_specs().len();
+
+    let change = hub
+        .deployer
+        .set_secret(space.id, hub.user, "TOKEN", "abc", false)
+        .await
+        .unwrap();
+    assert_eq!(hub.succeeded(&change).await.state, ChangeState::Succeeded);
+    assert_eq!(hub.reload(space.id).await.secrets_revision, 1);
+    // What is served is what was served; the next run sees the secret.
+    assert_eq!(hub.fake.run_specs().len(), renders);
+    assert_eq!(current(&hub, space.id).await.unwrap().id, output.id);
+    ended(&hub, request(&hub, space.id).await.id).await;
+    assert_eq!(hub.fake.run_specs().pop().unwrap().env["TOKEN"], "abc");
+
+    // A job has no instances to restart.
+    let error = hub.deployer.restart(space.id, hub.user).await.unwrap_err();
+    assert!(error.message.contains("run"), "{}", error.message);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_job_space_ends_its_runs_and_removes_its_outputs() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let run = request(&hub, space.id).await;
+    until_running(&hub, run.id).await;
+    let outputs = hub.layout.outputs(space.id);
+    assert!(outputs.is_dir());
+
+    let deleting = {
+        let deployer = hub.deployer.clone();
+        let user = hub.user;
+        let id = space.id;
+        tokio::spawn(async move { deployer.delete_space(id, Some(user)).await })
+    };
+    for _ in 0..4000 {
+        if deleting.is_finished() {
+            break;
+        }
+        tick(&hub).await;
+    }
+    deleting.await.unwrap().unwrap();
+    assert!(hub.fake.running_runs().is_empty());
+    assert!(!outputs.exists());
+    assert_eq!(hub.store.run(run.id).await.unwrap(), None);
+    assert_eq!(served(&hub, space.id), StaticContent::NotAJob);
+}

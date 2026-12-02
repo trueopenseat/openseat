@@ -24,7 +24,7 @@ use openseat_types::api::LogStream;
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::spaces::SpaceState;
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::id::{InstanceId, OutputId, RunId, SpaceId, UserId};
+use openseat_types::id::{DeploymentId, InstanceId, OutputId, RunId, SpaceId, UserId};
 use openseat_types::plan::JobPlan;
 use openseat_types::settings::{
     Concurrency, EffectiveSettings, SettingsFor, SpaceSettings, resolve_for,
@@ -58,6 +58,8 @@ pub(crate) struct Jobs {
     /// The space whose run was started last, for taking turns.
     turn: Mutex<Option<SpaceId>>,
     started: AtomicBool,
+    /// Set when this process is to stop looking after runs.
+    released: AtomicBool,
     pub index: OutputIndex,
 }
 
@@ -71,6 +73,7 @@ impl Jobs {
             watched: Mutex::new(HashSet::new()),
             turn: Mutex::new(None),
             started: AtomicBool::new(false),
+            released: AtomicBool::new(false),
             index: OutputIndex::default(),
         }
     }
@@ -355,7 +358,7 @@ impl<S: Store + 'static> Deployer<S> {
             json!({ "run": run.id.to_string(), "version": run.version_number, "trigger": "api" }),
         );
         inner.jobs.wake.notify_one();
-        Ok(inner.store.run(run.id).await?.unwrap_or(run))
+        Ok(run)
     }
 
     pub async fn run(&self, id: RunId) -> Result<Run> {
@@ -486,6 +489,9 @@ impl<S: Store + 'static> Deployer<S> {
         let deployer = self.clone();
         tokio::spawn(async move {
             loop {
+                if deployer.inner.jobs.released.load(Ordering::SeqCst) {
+                    return;
+                }
                 deployer.schedule().await;
                 tokio::select! {
                     () = deployer.inner.jobs.wake.notified() => {}
@@ -494,6 +500,14 @@ impl<S: Store + 'static> Deployer<S> {
                 }
             }
         });
+    }
+
+    /// Stops looking after runs, as a Hub that stops does: no waiting run
+    /// is started any more and no end is recorded. The runs themselves go
+    /// on; the next Hub takes them up with [`Deployer::resume_runs`].
+    pub fn release_runs(&self) {
+        self.inner.jobs.released.store(true, Ordering::SeqCst);
+        self.inner.jobs.wake.notify_one();
     }
 
     /// Takes up the runs a Hub before this one left: those that were
@@ -598,25 +612,29 @@ impl<S: Store + 'static> Deployer<S> {
                     continue;
                 };
                 let run = waiting[at].clone();
-                if !contexts.contains_key(&run.id) {
-                    let context = match self.context(&run).await {
-                        Ok(context) => Some(context),
-                        Err(error) => {
-                            // It can never start: say why and move on.
-                            let reason = if error.code == ErrorCode::RunLost {
-                                ErrorCode::RunLost
-                            } else {
-                                ErrorCode::RunFailed
-                            };
-                            let _ = self
-                                .record_end(run.id, Ending::failed(reason, error.message))
-                                .await;
-                            None
-                        }
-                    };
-                    contexts.insert(run.id, context);
-                }
-                let Some(Some(context)) = contexts.get(&run.id) else {
+                let context = match contexts.get(&run.id) {
+                    Some(known) => known.clone(),
+                    None => {
+                        let context = match self.context(&run).await {
+                            Ok(context) => Some(context),
+                            Err(error) => {
+                                // It can never start: say why and move on.
+                                let reason = if error.code == ErrorCode::RunLost {
+                                    ErrorCode::RunLost
+                                } else {
+                                    ErrorCode::RunFailed
+                                };
+                                let _ = self
+                                    .record_end(run.id, Ending::failed(reason, error.message))
+                                    .await;
+                                None
+                            }
+                        };
+                        contexts.insert(run.id, context.clone());
+                        context
+                    }
+                };
+                let Some(context) = context else {
                     waiting.remove(at);
                     started = true;
                     continue;
@@ -752,6 +770,9 @@ impl<S: Store + 'static> Deployer<S> {
                 Err(_) => {}
             }
             inner.clock.sleep(inner.config.runs.poll).await;
+            if inner.jobs.released.load(Ordering::SeqCst) {
+                return;
+            }
         };
         let cancelled = self
             .run(run.id)
@@ -1148,9 +1169,12 @@ impl<S: Store + 'static> Deployer<S> {
         version: &Version,
         trigger: RunTrigger,
         user: UserId,
-        log: Option<&DeployLog>,
-        cancel: Option<&watch::Receiver<bool>>,
+        of: Option<RenderOf<'_>>,
     ) -> Result<(Run, Option<Output>)> {
+        let (log, cancel, deployment) = match of {
+            Some(of) => (Some(of.log), Some(of.cancel), Some(of.deployment)),
+            None => (None, None, None),
+        };
         let inner = &self.inner;
         let run = self.new_run(space, version, trigger, Some(user));
         locked(&inner.jobs.versions).insert(run.id, version.clone());
@@ -1159,6 +1183,11 @@ impl<S: Store + 'static> Deployer<S> {
         if let Err(error) = inner.store.insert_run(&run).await {
             self.run_done(run.id);
             return Err(error.into());
+        }
+        if let Some(deployment) = deployment {
+            // Recorded now, so that a render that fails can be found
+            // from its deployment.
+            let _ = inner.store.set_deployment_run(deployment, run.id).await;
         }
         self.event(
             "run.queued",
@@ -1263,6 +1292,15 @@ impl<S: Store + 'static> Deployer<S> {
         inner.jobs.index.forget(space);
         Ok(())
     }
+}
+
+/// The deployment a run renders for.
+pub(crate) struct RenderOf<'a> {
+    pub deployment: DeploymentId,
+    /// The run's output is copied here as it appears.
+    pub log: &'a DeployLog,
+    /// Becomes true when the deployment is cancelled.
+    pub cancel: &'a watch::Receiver<bool>,
 }
 
 fn exit_code_of(status: &RunStatus) -> Option<i32> {

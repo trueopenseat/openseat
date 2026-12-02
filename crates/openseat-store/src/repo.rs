@@ -697,12 +697,13 @@ pub trait RunRepo: Send + Sync {
         now: Millis,
     ) -> impl Future<Output = StoreResult<Vec<RunId>>> + Send;
 
-    /// Records the run a deployment started.
+    /// Records the run a deployment started. The deployment's revision
+    /// stays as it is: the task that carries the deployment out holds the
+    /// row and goes on updating it.
     fn set_deployment_run(
         &self,
         deployment: DeploymentId,
         run: RunId,
-        now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
 
     fn insert_output(&self, output: &Output) -> impl Future<Output = StoreResult<()>> + Send;

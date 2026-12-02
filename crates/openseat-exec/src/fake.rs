@@ -209,6 +209,7 @@ struct Inner {
     queued_runs: VecDeque<RunBehaviour>,
     runs: BTreeMap<RunId, FakeRun>,
     removed_runs: Vec<RunId>,
+    started_runs: Vec<RunSpec>,
 }
 
 /// The in-memory backend. Clones share one state, so a test can keep one
@@ -250,6 +251,7 @@ impl FakeBackend {
                 queued_runs: VecDeque::new(),
                 runs: BTreeMap::new(),
                 removed_runs: Vec::new(),
+                started_runs: Vec::new(),
             })),
         }
     }
@@ -388,10 +390,10 @@ impl FakeBackend {
         }
     }
 
-    /// The specs of the runs that were started and not removed, oldest
-    /// first by id.
+    /// The specs of every run that was started, in the order they were
+    /// started.
     pub fn run_specs(&self) -> Vec<RunSpec> {
-        self.lock().runs.values().map(|r| r.spec.clone()).collect()
+        self.lock().started_runs.clone()
     }
 
     /// The runs that have not ended.
@@ -629,7 +631,11 @@ impl Backend for FakeBackend {
                 exit_code,
                 output,
             } => (RunStatus::Ended { end, exit_code }, output),
-            RunBehaviour::Hangs => (RunStatus::Running, FakeOutput::Files(Vec::new())),
+            // If a test ends it with success, it leaves one page.
+            RunBehaviour::Hangs => (
+                RunStatus::Running,
+                FakeOutput::Files(vec![("index.html".to_owned(), "<p>fake</p>".to_owned())]),
+            ),
             RunBehaviour::SetupFails(message) => (
                 RunStatus::SetupFailed { message },
                 FakeOutput::Files(Vec::new()),
@@ -640,6 +646,7 @@ impl Backend for FakeBackend {
             run_id: spec.run_id,
             instance_id: spec.instance_id.clone(),
         };
+        inner.started_runs.push(spec.clone());
         inner.runs.insert(
             spec.run_id,
             FakeRun {

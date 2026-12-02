@@ -229,20 +229,11 @@ impl RunRepo for SqliteStore {
         Ok(pruned)
     }
 
-    async fn set_deployment_run(
-        &self,
-        deployment: DeploymentId,
-        run: RunId,
-        now: Millis,
-    ) -> StoreResult<()> {
+    async fn set_deployment_run(&self, deployment: DeploymentId, run: RunId) -> StoreResult<()> {
         let changed = execute(
-            sqlx::query(
-                "UPDATE deployments SET run_id = ?, updated_at = ?, revision = revision + 1
-                 WHERE id = ?",
-            )
-            .bind(run.to_string())
-            .bind(now)
-            .bind(deployment.to_string()),
+            sqlx::query("UPDATE deployments SET run_id = ? WHERE id = ?")
+                .bind(run.to_string())
+                .bind(deployment.to_string()),
             &self.writer,
         )
         .await?;

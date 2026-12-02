@@ -465,14 +465,7 @@ impl<S: Store + 'static> Deployer<S> {
                     Some(output) => Some(output.id),
                     None if job.run_on_deploy => {
                         let (_, output) = self
-                            .run_for(
-                                space,
-                                &target,
-                                RunTrigger::Rollback,
-                                change.user_id,
-                                None,
-                                None,
-                            )
+                            .run_for(space, &target, RunTrigger::Rollback, change.user_id, None)
                             .await?;
                         match output {
                             Some(output) => Some(output.id),

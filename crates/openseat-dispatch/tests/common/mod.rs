@@ -86,6 +86,31 @@ impl Backend for Scripted {
     async fn remove_space(&self, space: SpaceId) -> Result<()> {
         Backend::remove_space(&self.fake, space).await
     }
+    async fn start_run(
+        &self,
+        spec: openseat_types::spec::RunSpec,
+    ) -> Result<openseat_exec::RunRef> {
+        Backend::start_run(&self.fake, spec).await
+    }
+    async fn run_status(
+        &self,
+        run: &openseat_exec::RunRef,
+    ) -> Result<openseat_types::spec::RunStatus> {
+        Backend::run_status(&self.fake, run).await
+    }
+    async fn stop_run(&self, run: &openseat_exec::RunRef, grace: Duration) -> Result<()> {
+        Backend::stop_run(&self.fake, run, grace).await
+    }
+    async fn finish_run(
+        &self,
+        run: &openseat_exec::RunRef,
+        keep_output: bool,
+    ) -> Result<openseat_types::spec::RunFinished> {
+        Backend::finish_run(&self.fake, run, keep_output).await
+    }
+    async fn remove_run(&self, run: &openseat_exec::RunRef) -> Result<()> {
+        Backend::remove_run(&self.fake, run).await
+    }
 }
 
 /// Signs with a keyed checksum. Enough to tell the Hub's own values from
