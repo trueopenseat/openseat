@@ -1217,7 +1217,7 @@ fn a_document_is_rendered_in_a_unit_and_served_and_hostile_output_is_refused() {
             }
         }
     }
-    find(&host.server.data_dir.join("spaces"), &id, &mut found);
+    find(&host.server.data_dir.join("outputs"), &id, &mut found);
     let tree = found.first().expect("the output is on disk");
     let report = std::fs::metadata(tree.join("report.html")).unwrap();
     assert_eq!(report.uid(), my_user_id());
