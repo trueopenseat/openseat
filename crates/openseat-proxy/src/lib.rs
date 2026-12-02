@@ -5,7 +5,9 @@
 //! through the [`openseat_types::ports::AccessDecider`], asks the
 //! dispatcher for a slot, and forwards the request over a new connection
 //! to the instance, with the Hub's cookies and tokens removed and the
-//! viewer's identity added.
+//! viewer's identity added. A script or a document has no instance: its
+//! published output is served as files by [`static_output`], after the
+//! same checks.
 //!
 //! What the hub provides: a [`SpaceResolver`] (space by name, from the
 //! store with a cache), a [`Connector`] (the backend's `connect` for a
@@ -21,6 +23,7 @@ pub mod resolve;
 pub mod rewrite;
 mod service;
 mod slots;
+pub mod static_output;
 pub mod upgrade;
 
 pub use forward::{BoxError, ProxyBody};

@@ -15,8 +15,8 @@ use openseat_types::id::{ContentSessionId, InstanceId, SpaceId, SpaceName, Token
 use openseat_types::plan::SlotUnit;
 use openseat_types::ports::{
     AccessDecider, AccessDecision, AuthCode, ContentSessionGrant, ContentSessionStart,
-    ContentSessionValue, Credential, PortFuture, RedirectUrl, ReturnPath, SignPurpose, Signer,
-    StateValue, TokenValue, Viewer, Visitor,
+    ContentSessionValue, Credential, OutputLocator, PortFuture, RedirectUrl, ReturnPath,
+    SignPurpose, Signer, StateValue, StaticContent, TokenValue, Viewer, Visitor,
 };
 use openseat_types::settings::Identity;
 use std::collections::{HashMap, HashSet};
@@ -722,9 +722,37 @@ impl SpaceResolver for Resolver {
 }
 
 // ---------------------------------------------------------------------------
+// The outputs of job-kind spaces.
+
+/// What each space serves instead of an application. A space that is not
+/// listed is a service.
+#[derive(Default)]
+pub struct Outputs {
+    pub by_space: Mutex<HashMap<SpaceId, StaticContent>>,
+}
+
+impl Outputs {
+    pub fn set(&self, space: SpaceId, content: StaticContent) {
+        self.by_space.lock().unwrap().insert(space, content);
+    }
+}
+
+impl OutputLocator for Outputs {
+    fn current(&self, space: SpaceId) -> StaticContent {
+        self.by_space
+            .lock()
+            .unwrap()
+            .get(&space)
+            .cloned()
+            .unwrap_or(StaticContent::NotAJob)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The proxy behind a real HTTP server.
 
 pub struct Hub {
+    pub outputs: Arc<Outputs>,
     pub addr: SocketAddr,
     pub access: Arc<Access>,
     pub resolver: Arc<Resolver>,
@@ -750,6 +778,8 @@ pub async fn serve(
         config,
         None,
     );
+    let outputs = Arc::new(Outputs::default());
+    service.serve_outputs(outputs.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -773,6 +803,7 @@ pub async fn serve(
         }
     });
     Hub {
+        outputs,
         addr,
         access,
         resolver,

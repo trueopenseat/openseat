@@ -12,7 +12,7 @@ use crate::pages::{self, Page, PageText};
 use crate::resolve::{self, HostError, PathError, Resolved, SpaceResolver, SpaceRoute};
 use crate::slots::{Connector, DispatcherSlots, Grant, Slot, Slots};
 use crate::upgrade::{self, WebSocketOptions};
-use crate::{framing, origin, rewrite};
+use crate::{framing, origin, rewrite, static_output};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONNECTION, HOST, HeaderValue, LOCATION, WWW_AUTHENTICATE};
 use http::{Method, Request, Response, StatusCode, Version};
@@ -26,11 +26,12 @@ use openseat_types::api::meta::ContentMode;
 use openseat_types::config::HubConfig;
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::ports::{
-    AccessDecider, AccessDecision, ContentSessionValue, Signer, TokenValue, Viewer, Visitor,
+    AccessDecider, AccessDecision, ContentSessionValue, OutputLocator, Signer, StaticContent,
+    TokenValue, Viewer, Visitor,
 };
 use openseat_types::settings::Identity;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 use tracing::Instrument;
@@ -125,6 +126,9 @@ struct Inner {
     config: ProxyConfig,
     cookies: Cookies<'static>,
     metrics: Option<Metrics>,
+    /// Where the outputs of job-kind spaces are. Unset: every space is
+    /// forwarded to an instance.
+    outputs: OnceLock<Arc<dyn OutputLocator>>,
 }
 
 /// The proxy. Cheap to clone; one serves every connection.
@@ -201,8 +205,16 @@ impl ProxyService {
                 config,
                 cookies,
                 metrics,
+                outputs: OnceLock::new(),
             }),
         }
+    }
+
+    /// Makes the proxy serve the published output of scripts and
+    /// documents. The first call counts; the hub makes it once, before
+    /// it listens.
+    pub fn serve_outputs(&self, outputs: Arc<dyn OutputLocator>) {
+        let _ = self.inner.outputs.set(outputs);
     }
 
     /// Whether a host is a space host: one label under the content
@@ -525,7 +537,27 @@ impl ProxyService {
             }
         }
 
-        // 8. A slot on an instance.
+        // 8. A script or a document has no instance: its published
+        // output is served as files. Access was checked just above, also
+        // for a request that is answered with `304`.
+        if let Some(outputs) = inner.outputs.get() {
+            let content = outputs.current(route.space_id);
+            if content != StaticContent::NotAJob {
+                // Open to everyone: a shared cache may keep the answer.
+                let public = viewer.is_none()
+                    || inner
+                        .access
+                        .may_open(Visitor::Anonymous, route.space_id)
+                        .await
+                        == AccessDecision::Allow;
+                return self
+                    .static_output(&request, rq, &content, &base, &path, public)
+                    .await
+                    .into();
+            }
+        }
+
+        // 9. A slot on an instance.
         let mut wanted = openseat_dispatch::Request {
             routing: cookies.read(request.headers(), CookieKind::Route, https),
             page: page_request,
@@ -575,7 +607,7 @@ impl ProxyService {
         };
         tracing::Span::current().record("openseat.instance", slot.instance_id().as_str());
 
-        // 9. Rewrite and forward.
+        // 10. Rewrite and forward.
         let client_upgrade = websocket.then(|| hyper::upgrade::on(&mut request));
         let (mut parts, body) = request.into_parts();
         rewrite::request_headers(
@@ -627,7 +659,7 @@ impl ProxyService {
             Err(error) => return self.gateway(rq, &route, slot.as_ref(), &error).into(),
         };
 
-        // 10. The answer.
+        // 11. The answer.
         let mut set_cookies = Vec::new();
         if let Some(cookie) = slot
             .routing_value()
@@ -695,6 +727,78 @@ impl ProxyService {
         }
         rewrite::response_headers(&mut parts.headers, &rq.id, &set_cookies, true);
         Response::from_parts(parts, pages::empty_body()).into()
+    }
+
+    /// A request for a job-kind space: a file of its output, or why not.
+    async fn static_output<B>(
+        &self,
+        request: &Request<B>,
+        rq: &Rq,
+        content: &StaticContent,
+        base: &str,
+        path: &str,
+        public: bool,
+    ) -> Response<ProxyBody> {
+        let output = match content {
+            StaticContent::Output(output) => output,
+            StaticContent::NotAJob | StaticContent::NoOutput => {
+                return self.fail_code(
+                    rq,
+                    Page::Error,
+                    ErrorCode::RequestNotFound,
+                    "This space has no output yet. It shows a page once a run of it has succeeded.",
+                );
+            }
+        };
+        let asked = static_output::StaticRequest {
+            method: request.method(),
+            headers: request.headers(),
+            path,
+            query: request.uri().query(),
+            base,
+            public,
+        };
+        // The Hub's own pages are never kept by a cache.
+        match static_output::serve(output, asked).await {
+            Ok(response) => response,
+            Err(static_output::Refusal::Malformed) => self.fail_code(
+                rq,
+                Page::Error,
+                ErrorCode::RequestInvalid,
+                "The request's path is not valid.",
+            ),
+            Err(static_output::Refusal::NotFound) => self.fail_code(
+                rq,
+                Page::Error,
+                ErrorCode::RequestNotFound,
+                "There is no such page in this space. Check the address.",
+            ),
+            Err(static_output::Refusal::MethodNotAllowed) => {
+                let error = Error::new(
+                    ErrorCode::RequestInvalid,
+                    "This space serves files: only GET and HEAD are answered.",
+                );
+                let mut response =
+                    self.fail(rq, Page::Error, StatusCode::METHOD_NOT_ALLOWED, error, None);
+                static_output::allow(response.headers_mut());
+                response
+            }
+            Err(static_output::Refusal::Failed(why)) => {
+                // The Hub's fault. The client is told no more than that
+                // the page is not there; the log says why.
+                tracing::error!(
+                    space = rq.space.as_deref().unwrap_or(""),
+                    cause = %why,
+                    "a file of a space's output could not be served",
+                );
+                self.fail_code(
+                    rq,
+                    Page::Error,
+                    ErrorCode::RequestNotFound,
+                    "The Hub could not read this page of the space's output. Its owner can run the space again; the Hub's log says more.",
+                )
+            }
+        }
     }
 
     fn no_space(&self, rq: &Rq) -> Response<ProxyBody> {
