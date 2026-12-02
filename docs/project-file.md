@@ -175,7 +175,7 @@ them.
 ## `[job]`
 
 For scripts and documents only; see [jobs.md](./jobs.md). A service with a
-`[job]` table is refused with `plan.invalid_project_file`.
+`[job]` table is refused with `settings.invalid`.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
