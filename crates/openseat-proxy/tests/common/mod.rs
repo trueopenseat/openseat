@@ -760,6 +760,7 @@ pub fn route(name: &str) -> SpaceRoute {
         address_id: generated(space_id).address_id,
         alias: false,
         strip_prefix: true,
+        base_path_header: None,
         name: name.parse::<SpaceName>().unwrap(),
         slot_unit: SlotUnit::Request,
         identity: Identity::Header,

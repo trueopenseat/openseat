@@ -22,6 +22,9 @@ pub struct SpaceRoute {
     /// Whether a path prefix is removed before the request is forwarded:
     /// true unless the content type's plan says otherwise.
     pub strip_prefix: bool,
+    /// A request header in which the proxy passes the path prefix to the
+    /// application, if the content type's plan names one.
+    pub base_path_header: Option<String>,
     pub slot_unit: SlotUnit,
     /// With `Header`, the identity headers are added to each request.
     pub identity: Identity,

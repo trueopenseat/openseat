@@ -433,6 +433,52 @@ async fn a_type_that_keeps_the_prefix_is_asked_for_the_whole_path_and_its_redire
 }
 
 #[tokio::test]
+async fn a_type_that_names_a_base_path_header_gets_the_prefix_in_it_and_never_the_client_s_value() {
+    let (hub, upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    hub.resolver.change("sales", |route| {
+        route.base_path_header = Some("X-Script-Name".to_owned());
+    });
+    hub.access.public.lock().unwrap().insert(space);
+
+    // The prefix is removed from the path and stated in the header. What
+    // the browser sent under the name is gone.
+    let page = get(HOST, "/s/sales/report?tab=2")
+        .header("X-Script-Name", "/admin")
+        .header("x-script-name", "/other")
+        .send(hub.addr)
+        .await;
+    assert_eq!(page.status, 200);
+    let seen = upstream.last();
+    assert_eq!(seen.request_line(), "GET /report?tab=2 HTTP/1.1");
+    assert_eq!(seen.headers("x-script-name"), ["/s/sales"]);
+    assert_eq!(seen.headers("x-forwarded-prefix"), ["/s/sales"]);
+
+    // A space whose type names no header: the browser's header passes as
+    // any other header does, and the proxy adds none.
+    let other = hub.resolver.add("plain");
+    hub.access.public.lock().unwrap().insert(other);
+    let page = get(HOST, "/s/plain/").send(hub.addr).await;
+    assert_eq!(page.status, 200);
+    assert!(upstream.last().headers("x-script-name").is_empty());
+
+    // A name the plan could not have named is not written, should a
+    // stored plan ever hold one.
+    hub.resolver.change("sales", |route| {
+        route.base_path_header = Some("X-Forwarded-User".to_owned());
+    });
+    let page = get(HOST, "/s/sales/").send(hub.addr).await;
+    assert_eq!(page.status, 200);
+    let written = upstream.last();
+    assert!(
+        written
+            .headers("x-forwarded-user")
+            .iter()
+            .all(|value| value != "/s/sales")
+    );
+}
+
+#[tokio::test]
 async fn a_request_from_a_page_of_another_site_is_refused_and_the_content_host_s_own_is_not() {
     let (hub, upstream) = hub().await;
     let space = hub.resolver.add("sales");

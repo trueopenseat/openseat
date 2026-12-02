@@ -682,6 +682,9 @@ impl ProxyService {
         if let Ok(value) = HeaderValue::from_str(&forwarded.host) {
             parts.headers.insert(HOST, value);
         }
+        if let Some(name) = &route.base_path_header {
+            crate::base_path::set(&mut parts.headers, name, &base);
+        }
         // The instance is asked for the path inside the space: a prefix
         // is removed, unless the type's plan says it wants the path as the
         // browser wrote it, and is stated in `X-Forwarded-Prefix`.

@@ -245,6 +245,7 @@ impl StoreResolver {
             alias: address.kind == AddressKind::Alias,
             name: space.name.clone(),
             strip_prefix: true,
+            base_path_header: None,
             slot_unit: SlotUnit::Request,
             identity: Identity::Header,
             request_timeout: Duration::from_secs(60),
@@ -256,6 +257,7 @@ impl StoreResolver {
         if let Some(plan) = version.as_ref().and_then(|version| version.plan.service()) {
             route.slot_unit = plan.slot_unit;
             route.strip_prefix = plan.routing.strip_prefix;
+            route.base_path_header = plan.routing.base_path_header.clone();
             if let Ok(settings) = effective_settings(&space.settings, plan, &self.deploy) {
                 route.identity = settings.identity;
                 route.request_timeout = settings.request_timeout.as_std();

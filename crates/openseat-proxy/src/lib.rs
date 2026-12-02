@@ -14,6 +14,7 @@
 //! lease), and for each HTTP/1 connection a [`framing::Guarded`] wrapper
 //! whose watch goes into [`ConnInfo`].
 
+pub mod base_path;
 pub mod content_session;
 pub mod forward;
 pub mod framing;
