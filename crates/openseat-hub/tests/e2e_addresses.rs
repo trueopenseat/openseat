@@ -123,10 +123,18 @@ fn an_alias_serves_its_space_and_follows_the_rules_for_addresses() {
         assert_eq!(code_of(&refused), "conflict.address_taken", "{taken}");
     }
     // What is not a name by the rule for space names is no address.
-    for bad in ["Shop", "a.b", "..", "a/b", "-x", ""] {
+    for bad in ["Shop", "a.b", "..", "a/b", "-x", "", "xn--80ak6aa92e", "ab--c"] {
         let refused = add(&hub, OTHER, bad, &alice);
         assert_eq!(refused.status, 400, "{bad:?}: {}", refused.text());
     }
+    // Nor is a new space given a name in the encoded form.
+    let made = hub.api(
+        "POST",
+        "/api/v1/spaces",
+        Some(&alice),
+        Some("{\"name\":\"xn--80ak6aa92e\",\"type\":\"fastapi\"}"),
+    );
+    assert_eq!(made.status, 400, "{}", made.text());
     // And a space cannot be created under a name that is an alias.
     let made = hub.api(
         "POST",

@@ -915,6 +915,15 @@ impl<S: Store + 'static> Deployer<S> {
                 format!("`{value}` is a reserved name and cannot be an address of a space"),
             ));
         }
+        if value.has_encoded_form() {
+            return Err(Error::new(
+                ErrorCode::RequestInvalid,
+                format!(
+                    "`{value}` cannot be an alias: a name with `--` as its third and fourth \
+                     characters is the form of an encoded international name. Choose another."
+                ),
+            ));
+        }
         let now = self.now();
         let alias = Address {
             id: AddressId::new(),

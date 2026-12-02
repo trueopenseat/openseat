@@ -150,7 +150,41 @@ async fn an_alias_that_is_another_space_s_name_or_alias_or_a_reserved_name_is_re
         assert_eq!(error.code, ErrorCode::ConflictAddressTaken, "{reserved}");
         assert!(error.message.contains("reserved"), "{}", error.message);
     }
-    assert_eq!(values(&hub, &sales).await.len(), 1);
+    // A name in the form of an encoded international name, which a
+    // browser may show as other characters.
+    for encoded in ["xn--80ak6aa92e", "ab--c"] {
+        let error = hub
+            .deployer
+            .add_alias(sales.id, hub.user, &name(encoded))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::RequestInvalid, "{encoded}");
+    }
+    // Two hyphens elsewhere are an ordinary name.
+    hub.deployer
+        .add_alias(sales.id, hub.user, &name("a--b"))
+        .await
+        .unwrap();
+    assert_eq!(values(&hub, &sales).await.len(), 2);
+
+    // A new space is refused such a name too; one that has it keeps it.
+    let error = hub
+        .deployer
+        .ensure_space(&name("xn--new"), "fastapi", None, None, hub.user)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RequestInvalid);
+    let mut old = hub.store.space(other.id).await.unwrap().unwrap();
+    old.id = openseat_types::id::SpaceId::new();
+    old.name = name("xn--old");
+    hub.store.insert_space(&old).await.unwrap();
+    let (kept, created) = hub
+        .deployer
+        .ensure_space(&name("xn--old"), &old.content_type, None, None, hub.user)
+        .await
+        .unwrap();
+    assert!(!created);
+    assert_eq!(kept.id, old.id);
 
     // And a new space cannot take a name that is an alias.
     let error = hub
