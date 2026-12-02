@@ -268,10 +268,14 @@ async fn the_run_time_limit_and_the_limits_reach_the_backend() {
         "[job]\nrun_timeout = \"90s\"\n\n[resources]\nmemory = \"256MiB\"\n\n[launch.env]\nMODE = \"full\"\n",
     )
     .await;
-    hub.deployer
+    // The secret is stored by a change that works in the background; a
+    // run asked for before that change has ended may start without it.
+    let change = hub
+        .deployer
         .set_secret(space.id, hub.user, "TOKEN", "s3cret", false)
         .await
         .unwrap();
+    hub.succeeded(&change).await;
     ended(&hub, request(&hub, space.id).await.id).await;
     let spec = hub.fake.run_specs().pop().unwrap();
     assert_eq!(spec.timeout, openseat_types::units::Duration::from_secs(90));

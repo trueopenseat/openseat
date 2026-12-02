@@ -41,7 +41,10 @@ const REPOSITORY_VARIABLE: &str = "OPENSEAT_TEST_R_REPOSITORY";
 const RENV_VARIABLE: &str = "OPENSEAT_TEST_RENV_VERSION";
 const DEFAULT_REPOSITORY: &str = "https://packagemanager.posit.co/cran/latest";
 const BOB_PASSWORD: &str = "bob has a long password too";
-const LONG: Duration = Duration::from_secs(120);
+/// The longest a test waits for something the Hub does. A limit and not
+/// an expectation: on a machine whose processors were all busy, a test of
+/// this file that takes 12 seconds alone was seen to take 215.
+const LONG: Duration = Duration::from_secs(300);
 
 // ---------------------------------------------------------------- tools
 
@@ -506,11 +509,24 @@ fn a_run_longer_than_its_time_limit_is_ended_also_when_the_hub_is_stopped_during
     assert_eq!(ended["reason"], "run.timed_out");
     assert!(ended["exit_code"].is_null(), "{ended}");
 
-    // The Hub is away while the limit passes.
+    // The Hub is away while the limit passes. This run has a longer
+    // limit: the test must see it running and stop the Hub before the
+    // limit passes, and on a busy machine three seconds can pass between
+    // two looks at the run, which then is never seen running.
+    let away = "takes-too-long-while-away";
+    bash_space(
+        &hub,
+        away,
+        "echo started\nsleep 300\n",
+        &[("run_timeout", "20s".into())],
+    );
+    let space = away;
     let run = request_run(&hub, space);
     wait_state(&hub, &id_of(&run), "running");
     hub.stop();
-    std::thread::sleep(Duration::from_secs(5));
+    // The run began before the Hub stopped, so its limit has passed
+    // when this time is over.
+    std::thread::sleep(Duration::from_secs(22));
     hub.start();
     let ended = wait_state(&hub, &id_of(&run), "timed_out");
     assert_eq!(ended["reason"], "run.timed_out");

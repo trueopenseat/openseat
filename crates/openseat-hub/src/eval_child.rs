@@ -861,7 +861,7 @@ mod tests {
         // away at once, and each that was let in gets its result.
         assert_eq!(done + refused, results.len(), "{results:?}");
         assert!(refused >= 5, "{refused} of {} were refused", results.len());
-        assert!(done >= 1 && done <= MAX_WAITING + 1, "{done} were done");
+        assert!((1..=MAX_WAITING + 1).contains(&done), "{done} were done");
     }
 
     #[test]
