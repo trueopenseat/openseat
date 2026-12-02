@@ -584,6 +584,117 @@ async fn a_run_that_writes_more_than_the_limit_to_its_log_is_stopped_and_its_log
     assert!(last.starts_with("[openseat] the log ends here"), "{last}");
 }
 
+fn removals_of(hub: &Hub, id: RunId) -> usize {
+    hub.fake
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, Call::RemoveRun { run } if *run == id))
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_removal_of_a_run_that_fails_is_tried_again_later() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    // As the helper answers while another request still works on the run.
+    hub.fake.fail_run_removals(3);
+    let run = request(&hub, space.id).await;
+    let run = ended(&hub, run.id).await;
+    assert_eq!(run.state, RunState::Succeeded);
+    // The end of the run did not wait for the removal.
+    assert!(removals_of(&hub, run.id) < 4);
+    for _ in 0..200 {
+        if removals_of(&hub, run.id) == 4 {
+            break;
+        }
+        tick(&hub).await;
+    }
+    assert_eq!(
+        removals_of(&hub, run.id),
+        4,
+        "three failed, the fourth did not"
+    );
+    assert_eq!(hub.fake.removed_runs(), [run.id]);
+    // It is not tried without end.
+    hub.fake.fail_run_removals(100);
+    let run = request(&hub, space.id).await;
+    let run = ended(&hub, run.id).await;
+    for _ in 0..600 {
+        tick(&hub).await;
+    }
+    assert_eq!(removals_of(&hub, run.id), 7, "once, and six more times");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_removes_the_directories_of_runs_that_are_over_or_unknown() {
+    let hub = Hub::with(with_runs(RunLimits {
+        sweep_batch: 2,
+        ..RunLimits::default()
+    }))
+    .await;
+    let space = script(&hub, "nightly", "[job]\nconcurrency = \"allow\"\n").await;
+    let over = request(&hub, space.id).await;
+    let over = ended(&hub, over.id).await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    // What was left behind: of a run that is over, of two runs the
+    // database does not know, and of the run that is going. And something
+    // that is no run's.
+    let (unknown, other) = (RunId::new(), RunId::new());
+    let dir = |id: RunId| hub.layout.run_scratch(id);
+    for id in [over.id, unknown, other, going.id] {
+        std::fs::create_dir_all(dir(id).join("output")).unwrap();
+        std::fs::write(dir(id).join("output/index.html"), "left").unwrap();
+    }
+    let stray = dir(over.id).with_file_name("not-a-run");
+    std::fs::create_dir_all(&stray).unwrap();
+    hub.fake.clear_calls();
+
+    // One sweep removes no more than it is allowed.
+    let first = hub.deployer.sweep_runs().await.unwrap();
+    assert_eq!(first.removed.len(), 2, "{first:?}");
+    assert_eq!(first.postponed, 1, "{first:?}");
+    assert_eq!(first.unknown, 1);
+    assert!(first.failed.is_empty(), "{first:?}");
+    // A removal that fails is reported and tried by the next sweep.
+    hub.fake.fail_run_removals(1);
+    let second = hub.deployer.sweep_runs().await.unwrap();
+    assert!(second.removed.is_empty(), "{second:?}");
+    assert_eq!(second.failed.len(), 1, "{second:?}");
+    let third = hub.deployer.sweep_runs().await.unwrap();
+    assert_eq!(third.removed.len(), 1, "{third:?}");
+
+    let mut removed: Vec<RunId> = first
+        .removed
+        .iter()
+        .chain(&third.removed)
+        .copied()
+        .collect();
+    removed.sort();
+    let mut expected = vec![over.id, unknown, other];
+    expected.sort();
+    assert_eq!(removed, expected);
+    for id in [over.id, unknown, other] {
+        assert!(!dir(id).exists(), "{id}");
+        // Through the backend, which on systemd is the helper.
+        assert!(removals_of(&hub, id) >= 1, "{id}");
+    }
+    // The run that is going keeps its directory, and what is not a run's
+    // is not touched.
+    assert!(dir(going.id).join("output/index.html").exists());
+    assert_eq!(removals_of(&hub, going.id), 0);
+    assert!(stray.exists());
+    let again = hub.deployer.sweep_runs().await.unwrap();
+    assert!(
+        again.removed.is_empty() && again.failed.is_empty(),
+        "{again:?}"
+    );
+
+    hub.deployer.cancel_run(going.id, None).await.unwrap();
+    ended(&hub, going.id).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_document_is_rendered_by_its_deployment_and_served_when_it_succeeds() {
     let hub = Hub::new().await;

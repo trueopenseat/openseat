@@ -119,6 +119,16 @@ ends with a line that says that it was cut. Between two looks a run can
 write more than the limit to the disk; that part is removed with the cut.
 A program that writes much should write to a file in the data directory.
 
+A known limit: only the Hub enforces this. The unit itself has no limit on
+its log. While the Hub is stopped, a run on the `systemd` backend goes on
+and can write to its log until its time limit (`run_timeout`, at most the
+operator's `limits.run_timeout`) ends it or the disk is full. When the Hub
+is back it stops such a run if it still goes, and cuts the log. A limit in
+the unit was looked at and not built: systemd's file size limit
+(`LimitFSIZE`) would also limit every file of the output and of the data
+directory, and a program between the run and its log would be one more
+process to keep alive for every run.
+
 ### What a run sees
 
 A run has the sandbox of an instance, with these differences:
@@ -179,6 +189,23 @@ On the `systemd` backend a run is a unit of systemd, and the time limit is a
 property of that unit. A run goes on while the Hub is stopped or restarted.
 It is ended at its limit whether the Hub runs or not, and its exit code is
 written to a file that the Hub reads when it is back.
+
+After a restart of the host there are no units and no results. A run that
+was going then ends as `lost` when the Hub is back, and its working copy
+and unfinished output are removed. The helper can do that because it wrote
+the run's instance id into the run's directory on the disk when it started
+the run.
+
+### Directories of runs that are left behind
+
+Each run has a directory `runs/<run id>` in the data directory, which is
+removed when the run is over. If the removal fails, the Hub tries again six
+times, first after 2 seconds and then after twice as long each time. A Hub
+also looks through `runs/` when it starts and once an hour, and removes the
+directory of every run that is over or that the database does not know, at
+most 100 in one pass. It logs what it removed and what it could not remove.
+Entries of `runs/` that are not named by a run's id are left alone and
+logged.
 
 A Hub that is stopped at the moment it starts a run can leave a run that is
 recorded as `running` and has no unit. When the Hub is back, that run ends

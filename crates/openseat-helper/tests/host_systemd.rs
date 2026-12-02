@@ -2057,6 +2057,25 @@ fn a_run_goes_to_its_end_in_a_unit_of_the_spaces_user_and_its_output_is_handed_o
     stopped.finish(&world, false);
     stopped.remove(&world);
 
+    // --- what a restart of the host leaves: no unit, nothing in /run ---
+    let cut_off = HostRun::new(
+        &world,
+        "echo x > \"$OUT/index.html\"\necho written > beside.txt\n",
+    );
+    cut_off.start(&world, Duration::from_secs(60));
+    assert_eq!(cut_off.ended(&world), SUCCESS);
+    let _ = std::process::Command::new("systemctl")
+        .args(["reset-failed", &run_unit(&cut_off.instance)])
+        .status();
+    std::fs::remove_dir_all(&cut_off.run_dir).unwrap();
+    assert_eq!(cut_off.status(&world), RunStatus::Lost);
+    assert!(cut_off.scratch.join("work/beside.txt").exists());
+    let (status, output) = cut_off.finish(&world, true);
+    assert_eq!(status, RunStatus::Lost);
+    assert_eq!(output, OutputTree::None);
+    cut_off.remove(&world);
+    assert_eq!(std::fs::read_dir(&cut_off.scratch).unwrap().count(), 0);
+
     // --- a run nobody started ---
     let never = Operation::RunStatus {
         run_id: RunId::new(),

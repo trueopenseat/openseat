@@ -40,7 +40,7 @@ pub use deploy_log::{DeployLog, DeployLogs, LogFollower, LogRecord};
 pub use deployment::{RecoveryReport, StartupSpecs};
 pub use output::OutputIndex;
 pub use retention::RetentionReport;
-pub use runner::{JobStatus, ResumeReport};
+pub use runner::{JobStatus, ResumeReport, SweepReport};
 
 use openseat_content::Registry;
 use openseat_dispatch::{Clock, Dispatcher, WantedSpec};

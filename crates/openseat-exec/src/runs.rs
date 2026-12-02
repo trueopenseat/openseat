@@ -91,6 +91,49 @@ fn copy_tree(from: &Path, to: &Path, depth: usize) -> io::Result<()> {
     Ok(())
 }
 
+/// The instance id a run's unit was started under, from the file the
+/// helper leaves in the run's directory. `None` on a backend without a
+/// helper, and for a run that was never started.
+pub fn started_instance(layout: &Layout, run: RunId) -> Option<openseat_types::id::InstanceId> {
+    use std::io::Read;
+    let path = layout
+        .run_scratch(run)
+        .join(openseat_types::paths::RUN_STARTED_FILE_NAME);
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(128)
+        .read_to_string(&mut text)
+        .ok()?;
+    text.trim().parse().ok()
+}
+
+/// The ids of the runs that have a directory, in no order, and how many
+/// entries of the runs directory are not named by a run's id.
+pub fn scratch_directories(layout: &Layout) -> io::Result<(Vec<RunId>, usize)> {
+    let top = layout.run_scratch(RunId::new());
+    let Some(top) = top.parent() else {
+        return Ok((Vec::new(), 0));
+    };
+    let entries = match std::fs::read_dir(top) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+        Err(e) => return Err(e),
+    };
+    let (mut runs, mut other) = (Vec::new(), 0);
+    for entry in entries {
+        match entry?
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        {
+            Some(run) => runs.push(run),
+            None => other += 1,
+        }
+    }
+    Ok((runs, other))
+}
+
 /// Removes a run's directory. Succeeds when there is none. Read-only
 /// directories in it, as an accepted output has them, are made writable
 /// first.
