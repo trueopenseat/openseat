@@ -1100,3 +1100,35 @@ fn files_that_would_end_the_evaluating_process_are_reported_at_start_at_reload_a
     assert_eq!(pids(&serving), hub_at_start, "{}", site.hub.log());
     assert_eq!(site.listed("flask").unwrap()["origin"], "operator");
 }
+
+/// `plan` of an operator's type runs in a child of the Hub at every
+/// deployment. A bundle that makes the definition build a value which
+/// ends the process holding it fails its own deployment, with the
+/// limit's code; the Hub serves on, and the same type deploys a bundle
+/// that does not.
+#[test]
+fn a_bundle_that_makes_plan_end_its_process_fails_its_deployment_and_the_hub_and_the_type_go_on() {
+    let mut site = Site::start("", |_| {});
+    let star = flask_star().replace(
+        "def plan(ctx):\n",
+        "def _nest():\n    x = []\n    for i in range(200000):\n        x = [x]\n    return x\n\n\
+         def plan(ctx):\n    if ctx.bundle.has(\"deep.txt\"):\n        fail(\"plan.missing_package\", str(_nest())[:5])\n",
+    );
+    assert!(star.contains("_nest"));
+    site.install("flask.star", &star);
+    site.reload().ok();
+    let dir = site.flask_project("flask-deep");
+    std::fs::write(dir.join("deep.txt"), "deep\n").unwrap();
+    let failed = site.deploy(&dir);
+    assert_ne!(failed.code, 0, "{}", failed.all());
+    assert!(
+        failed.all().contains("plan.script_limit") && failed.all().contains("used up its stack"),
+        "{}",
+        failed.all()
+    );
+    // The Hub is there, and the type is.
+    assert!(site.listed("flask").is_some());
+    std::fs::remove_file(dir.join("deep.txt")).unwrap();
+    site.deploy(&dir).ok();
+    site.serves_the_marker("flask-deep");
+}
