@@ -89,6 +89,21 @@ See the status and the known limitations in the [README](./README.md).
   operator type on the `process` backend and in a sandboxed unit on the
   `systemd` backend. Measured: a reload of 50 definitions takes 0.22 s.
   See `docs/content-type-authoring.md`.
+- Operator content types, after an independent review. A definition that
+  is new to the Hub is evaluated in a child process before the Hub
+  evaluates it: at start, at a reload and in `openseat-hub check`, as it
+  already was for `content-types check`. A text that nests more than 100
+  levels is refused before it is parsed; such a text, or a value built
+  inside itself, used to end the Hub. The child's address space is 256 MiB
+  plus twice `eval_memory`; where the Hub cannot set limits,
+  `content-types check` is refused unless the new key
+  `content_types.check_without_limits` allows it; the packaged unit has
+  `OOMPolicy=continue`. The directory of types must not be below a
+  directory that others can write (`/tmp`), and no link on the way to it is
+  followed. A plan whose kind differs from its space's is refused at
+  deployment. The list of types gives file names and load errors to
+  administrators only, and a publisher no longer receives lines of an
+  operator's definition when its `plan` fails.
 - The documentation in `docs/`, and a test that fails when an error code
   has no entry in `docs/troubleshooting.md`.
 - `content.mode = "same-origin"`, the development mode: every space under

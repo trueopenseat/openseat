@@ -357,6 +357,20 @@ pub async fn check_content_types(
                     file.file_name,
                     file.error.as_deref().unwrap_or("not loaded")
                 );
+                // The database is not opened here, so whether spaces of
+                // the name exist is not known; say what it would mean.
+                if file
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("is a built-in type of the Hub"))
+                {
+                    let _ = writeln!(
+                        out,
+                        "    if this file defined the type before the Hub was upgraded: spaces \
+                         of the type are now deployed with the built-in definition, not with \
+                         this file. See docs/upgrade.md"
+                    );
+                }
             }
             _ => {
                 let _ = writeln!(out, "  {}: type `{name}`", file.file_name);

@@ -874,3 +874,58 @@ fn a_text_at_the_bounds_of_nesting_is_parsed_and_evaluated_on_the_stack_a_defini
         }
     }
 }
+
+#[test]
+fn a_file_with_a_builtin_name_is_told_what_became_of_the_spaces_of_that_name() {
+    let registry = Registry::builtin().unwrap();
+    // After an upgrade that brought a built-in `quarto`: the operator's
+    // file of that name, and the spaces deployed with it before.
+    let spaces = BTreeMap::from([("quarto".to_owned(), "job".to_owned())]);
+    let files = [OperatorFile::new(
+        "quarto.star",
+        definition("quarto", "job"),
+    )];
+    let results = registry.replace(&files, &spaces);
+    assert_eq!(results[0].outcome, FileOutcome::Skipped);
+    let why = results[0].error.as_deref().unwrap();
+    assert!(why.contains("is a built-in type of the Hub"), "{why}");
+    assert!(
+        why.contains("spaces of the type `quarto`")
+            && why.contains("deployed with the built-in definition")
+            && why.contains("docs/upgrade.md"),
+        "{why}"
+    );
+    // Without such spaces there is nothing to say about them.
+    let results = registry.replace(&files, &no_spaces());
+    let why = results[0].error.as_deref().unwrap();
+    assert!(!why.contains("upgrade"), "{why}");
+    assert_eq!(
+        registry.get("quarto").unwrap().origin,
+        openseat_content::Origin::Builtin
+    );
+}
+
+#[test]
+fn a_text_the_hub_tried_elsewhere_and_refuses_keeps_the_earlier_definition_with_its_line() {
+    let registry = Registry::builtin().unwrap();
+    replace(&registry, &[("flask.star", &flask_star())]);
+    let results = registry.replace(
+        &[OperatorFile::refused(
+            "flask.star",
+            "the process that evaluated it was ended",
+            Some(7),
+        )],
+        &no_spaces(),
+    );
+    assert_eq!(results[0].outcome, FileOutcome::Skipped);
+    assert_eq!(results[0].line, Some(7));
+    assert_eq!(results[0].content_type.as_deref(), Some("flask"));
+    assert!(registry.get("flask").unwrap().load_error.is_some());
+    // What is in use is the text that loaded, and no other.
+    assert!(!registry.is_loaded("flask.star", &flask_star()));
+    let registry = Registry::builtin().unwrap();
+    replace(&registry, &[("flask.star", &flask_star())]);
+    assert!(registry.is_loaded("flask.star", &flask_star()));
+    assert!(!registry.is_loaded("other.star", &flask_star()));
+    assert!(!registry.is_loaded("flask.star", "x = 1\n"));
+}

@@ -642,3 +642,47 @@ async fn a_child_of_a_running_hub_inherits_nothing_but_its_three_pipes() {
     }
     assert_eq!(pipes, 2, "{listed}");
 }
+
+/// Measured, not gating: the specification's target is a reload of 50
+/// definitions within a second. Each new text is first tried in a
+/// process of its own, so the time is mostly that of starting fifty
+/// processes; an unchanged file starts none.
+#[tokio::test(flavor = "multi_thread")]
+async fn fifty_new_definitions_are_loaded_each_through_a_child_and_the_time_is_printed() {
+    let fixture = fixture(|_| {}).await;
+    for n in 0..50 {
+        std::fs::write(
+            fixture.types().join(format!("type-{n:02}.star")),
+            flask_star().replace("name = \"flask\"", &format!("name = \"type-{n:02}\"")),
+        )
+        .unwrap();
+    }
+    let started = std::time::Instant::now();
+    let (_, answer) = reload(&fixture).await;
+    let first = started.elapsed();
+    let items = answer["items"].as_array().unwrap();
+    assert_eq!(items.len(), 50);
+    assert!(
+        items.iter().all(|item| item["result"] == "loaded"),
+        "{answer}"
+    );
+    let started = std::time::Instant::now();
+    let (_, answer) = reload(&fixture).await;
+    let again = started.elapsed();
+    assert!(
+        answer["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["result"] == "unchanged"),
+        "{answer}"
+    );
+    eprintln!(
+        "MEASURED: a reload of 50 new definitions took {} ms; a reload of the same 50, \
+         unchanged, took {} ms",
+        first.as_millis(),
+        again.as_millis()
+    );
+    // No child is started for a text that is in use.
+    assert!(again < first, "{again:?} and {first:?}");
+}

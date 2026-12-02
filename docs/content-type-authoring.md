@@ -32,13 +32,24 @@ have read.
 *   One type per file. A file is named `<something>.star`: letters of the
     English alphabet, digits, `.`, `_` and `-`, starting with a letter or a
     digit, at most 100 characters. Other files and hidden files are ignored.
-*   The directory and each file must belong to root or to the Hub's user,
-    and nobody else may be able to write them (no write permission for the
-    group or for others). A directory that fails this is not used at all,
-    and what was loaded before stays in use. A file that fails this is
-    skipped.
-*   A symbolic link is not followed. Copy the file into the directory.
-*   At most 200 files, each at most 256 KiB.
+*   The directory, every directory above it up to `/`, and each file must
+    belong to root or to the Hub's user, and nobody else may be able to
+    write them (no write permission for the group or for others). So the
+    directory cannot be below `/tmp` or in the home directory of another
+    user: whoever can write a directory on the way can put other
+    definitions in its place. A directory that fails this is not used at
+    all, and what was loaded before stays in use. A file that fails this
+    is skipped.
+*   The Hub's user is trusted here beside root, because a process of that
+    user can already do everything the Hub can: it reads the Hub's keys
+    and database and speaks to the helper. The package makes the directory
+    root's, which also keeps a fault in the Hub from changing a
+    definition.
+*   No symbolic link is followed: not for a file, not for the directory,
+    and not for a directory on the way to it. Name the real path in
+    `content_types.dir`, and copy files into the directory.
+*   At most 200 files, each at most 256 KiB. Further files, in the order of
+    their names, are reported and not read.
 *   A directory that does not exist means no operator types.
 
 ## Check, install, reload
@@ -57,9 +68,15 @@ known, and the declaration. With `--project` it also runs `detect` and
 command ends with status 1 when there are errors.
 
 The server evaluates the text in a separate short-lived process with the
-evaluation limits of `[content_types]`, a hard time limit, and one check at
-a time. A definition that never ends or uses too much memory ends that
-process and not the Hub.
+evaluation limits of `[content_types]`, a hard time limit, a limit on its
+address space, and one check at a time. A definition that never ends, nests
+too deeply or asks for too much memory ends that process and not the Hub,
+and the check says which it was. A few checks may wait for their turn; a
+further one is told to come back later.
+
+Where the Hub cannot limit the memory and processor time of that process,
+the check is refused, unless `content_types.check_without_limits` is set.
+The packaged service can; `openseat-hub check` says when a host cannot.
 
 Then copy the file into the directory and load it:
 
@@ -83,11 +100,19 @@ open connections go on. For each file it says one of:
 | `skipped` | The file was not loaded; the reason follows. A definition loaded from this file before stays in use. |
 | `removed` | The file is gone, and its type with it. |
 
+A file that is new or changed is first evaluated in a separate process, as
+a check is, and by the Hub itself only after it loaded there. A file whose
+evaluation ends that process is skipped with the reason, at a reload and
+when the Hub starts; the Hub goes on.
+
 The command ends with status 1 when a file was skipped. The Hub also reads
 the directory when it starts; what it skips then is in its log, and
-`openseat content-types list` shows it. `openseat-hub check` loads the
-directory too and counts a file that does not load as a problem; run it as
-the Hub's user.
+`openseat content-types list` shows it to an administrator. Other users see
+the types and not the names of the server's files or their errors.
+`openseat-hub check` loads the directory too and counts a file that does
+not load as a problem. It judges the owners of the files by the Hub's user,
+which it takes to be the owner of the Hub's data directory, whoever runs
+the check.
 
 ## Rules at load
 
@@ -101,6 +126,23 @@ A file is skipped when:
 *   another file names the same type. Both are skipped;
 *   its `kind` (`service` or `job`) differs from the kind of the spaces
     that already use the type. Delete those spaces first, or keep the kind.
+    The same rule is held when a space is deployed: a plan of another kind
+    than the space has fails with `plan.script_error`;
+*   its text nests too deeply: an expression of more than 100 levels
+    (brackets inside brackets, or one chain of that many operators), a
+    line indented by more than 100 characters, or an `if` with more than
+    100 `elif` branches. The built-in definitions keep the same bounds.
+
+### A name that a later release takes
+
+A later release of the Hub may bring a built-in type with the name of one
+of your types. Your file is then refused at the first start after the
+upgrade, and the spaces of that name are deployed with the built-in
+definition from then on; the versions they run keep the plans they have.
+The reload report and `openseat-hub check` say so. To keep your own
+definition, give it another name and move the spaces to it by deploying
+them as new spaces. Names with a prefix of your organisation, such as
+`acme-flask`, do not meet this. See [upgrade.md](./upgrade.md).
 
 ## What a change means for spaces
 
@@ -169,6 +211,16 @@ that takes.
     `flask.star` passes `--umask 0o007`. Check the mode of
     `/run/openseat/i/<instance>/s` after the first deployment of a
     new type; it must not be writable by others.
+*   **What a publisher sees of a fault in your definition.** When `plan`
+    fails with an error of the definition itself, the publisher gets the
+    first line of the error and not the lines of your file; the whole is in
+    the Hub's log, and `openseat content-types check <file> --project
+    <dir>` shows it to you.
+*   **Values built at run time.** The bounds on nesting are checked on the
+    text. A `plan` or `detect` that builds a value inside itself many
+    thousand times in a loop can still use up the stack of the process
+    that evaluates it, which for a deployment is the Hub. Do not build
+    such values.
 *   **Errors a publisher sees.** `fail("plan.missing_package", "...")` with
     one of the `plan.*` codes of [troubleshooting.md](./troubleshooting.md)
     and a message that says what to change in the project.
@@ -183,6 +235,19 @@ that takes.
 The end-to-end tests run a real Hub with `flask.star` installed through
 `reload`: the Flask fixture is deployed and served, with a WebSocket that
 stays open across a reload, on the `process` backend, and in a sandboxed
-unit on the `systemd` backend. The other parts tested are named in the
-changelog. Not tested: the directory under the packaged unit on a normally
-booted host, and any framework other than Flask with gunicorn.
+unit on the `systemd` backend. They also install files that would end the
+process evaluating them (100 000 nested brackets, a chain of 100 000 terms,
+a value built inside itself, one expression asking for 16 GiB) and find
+them reported at start, at a reload, by `content-types check` and by
+`openseat-hub check`, with the Hub still running. The other parts tested
+are named in the changelog.
+
+Measured with the unoptimized program: a reload of 50 new definitions takes
+about 1.8 s, since each is first evaluated in a process of its own; a
+reload of 50 unchanged ones takes 3 ms.
+
+Not tested: the directory under the packaged unit on a normally booted
+host, the kernel ending a child for memory under the packaged unit
+(`OOMPolicy=continue` was accepted by systemd 255 and the limits were seen
+to hold under the unit's system call filter), and any framework other than
+Flask with gunicorn.

@@ -335,14 +335,17 @@ evaluating a content type's definition.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `dir` | path | `"/etc/openseat/content-types"` | The directory of the operator's definitions, one `<name>.star` file per type. An absolute path. The directory and its files must belong to root or to the Hub's user and be writable by nobody else. A directory that does not exist means no operator types. Read at start and by `openseat content-types reload`. See [content-type-authoring.md](./content-type-authoring.md). |
+| `dir` | path | `"/etc/openseat/content-types"` | The directory of the operator's definitions, one `<name>.star` file per type. An absolute path without links. The directory, every directory above it and its files must belong to root or to the Hub's user and be writable by nobody else. A directory that does not exist means no operator types. Read at start and by `openseat content-types reload`. See [content-type-authoring.md](./content-type-authoring.md). |
+| `check_without_limits` | boolean | `false` | Whether `openseat content-types check` may evaluate a definition where the Hub cannot limit the memory and processor time of the process that does it. The packaged service can limit them, and the key changes nothing there. |
 | `eval_timeout` | duration | `"2s"` | The longest one evaluation may take. Beyond it: `plan.script_limit`. |
 | `eval_memory` | size | `"64MiB"` | The most memory one evaluation may use. |
 | `max_file` | size | `"1MiB"` | The largest file of a bundle a definition may read. |
 
-`openseat content-types check` evaluates a definition in a process of its
-own with these limits. That process is ended after four times
-`eval_timeout` plus five seconds, whatever it does.
+A definition that is new to the Hub (the text of `openseat content-types
+check`, and each new or changed file of `dir`) is evaluated in a process of
+its own with these limits. That process may have 256 MiB of address space
+plus twice `eval_memory`, and is ended after four times `eval_timeout` plus
+five seconds, whatever it does.
 
 ## `[retention]`
 

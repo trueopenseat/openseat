@@ -1329,6 +1329,7 @@ fn without_a_host_the_test_fails_unless_the_skip_is_asked_for_by_name() {
 }
 
 const FLASK: &str = "flask-on-systemd";
+const TYPES_DIR: &str = "/run/openseat-test-types";
 
 /// G-9 on the systemd backend: a type the operator defined runs in the
 /// same sandbox as a built-in one, and a reload does not disturb its unit.
@@ -1349,17 +1350,20 @@ fn a_flask_space_of_an_operator_type_runs_in_a_sandboxed_unit_and_a_reload_leave
     let flask = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/flask");
     let definition = std::fs::read_to_string(flask.join("flask.star")).unwrap();
     // The directory of types is the Hub's user's, as the files in it are.
-    let mut hub = Hub::with_config(|dir, port| {
-        let types = dir.join("types");
-        std::fs::create_dir(&types).unwrap();
-        std::fs::set_permissions(&types, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // `scripts/host-tests.sh` makes it, in a place where no directory on
+    // the way can be written by another user.
+    let types = PathBuf::from(TYPES_DIR);
+    assert!(
+        types.is_dir(),
+        "{TYPES_DIR} is missing; `scripts/host-tests.sh` makes it for the Hub's user"
+    );
+    let _ = std::fs::remove_file(types.join("flask.star"));
+    let mut hub = Hub::with_config(|_, port| {
         format!(
-            "{}\n[content_types]\ndir = \"{}\"\n",
+            "{}\n[content_types]\ndir = \"{TYPES_DIR}\"\n",
             hub_config(&host, port, require),
-            types.display()
         )
     });
-    let types = hub.dir.path().join("types");
     let check = hub.operator(&["check"]);
     assert_eq!(check.code, 0, "{}", check.all());
     let otp = first_administrator(&hub);
@@ -1440,4 +1444,5 @@ fn a_flask_space_of_an_operator_type_runs_in_a_sandboxed_unit_and_a_reload_leave
     hub.start();
     assert_eq!(ready_instance(&hub, FLASK), instance);
     delete_space(&hub, FLASK, &instance);
+    let _ = std::fs::remove_file(types.join("flask.star"));
 }

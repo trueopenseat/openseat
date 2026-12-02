@@ -148,6 +148,22 @@ What happens, and what the test checks:
 *   **The new Hub works with the new helper**: a second version of the
     space is deployed after the upgrade and served by a new instance.
 
+*   **Content types of the operator.** The files of
+    `/etc/openseat/content-types` are not touched and are loaded again when
+    the new Hub starts. A new release may bring a built-in type with the
+    name of one of them. That file is then refused, since an operator's
+    definition cannot replace a built-in one, and the spaces of that name
+    are deployed with the built-in definition from then on. Instances that
+    run, and a rollback to an earlier version, keep the plan the version
+    was deployed with. `openseat-hub check` with the new program, and
+    `openseat content-types reload` after the upgrade, name the file and
+    say that the server has spaces of that type. Read the release notes
+    for new built-in types before you upgrade; to keep your own
+    definition, give it another name and deploy the content as spaces of
+    that type. This was tested as a rule of loading
+    (`a_file_with_a_builtin_name_is_told_what_became_of_the_spaces_of_that_name`),
+    not with two packages.
+
 The socket of the helper, `openseat-helper.socket`, is not restarted by an
 upgrade. A release that changes that unit will say so in its notes.
 

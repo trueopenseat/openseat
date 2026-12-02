@@ -255,6 +255,11 @@ TOML
   done
   install -d -o openseat -g openseat -m 0711 /run/openseat /run/openseat/i /run/openseat-hostile /run/openseat-hostile/i
   install -d -o root -g openseat -m 0750 /run/openseat-helper
+  # A directory of operator content types for the test that installs one.
+  # The Hub refuses such a directory below one that other users may write,
+  # so it cannot be under /tmp or in the checkout of another user.
+  rm -rf /run/openseat-test-types
+  install -d -o openseat -g openseat -m 0755 /run/openseat-test-types
 
   helper=$target/debug/openseat-helper
   # What an operator behind a TLS-inspecting network sets on the helper's unit.
