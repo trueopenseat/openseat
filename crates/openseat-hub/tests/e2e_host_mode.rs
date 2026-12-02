@@ -319,17 +319,9 @@ fn applications_are_served_under_their_prefix_on_the_one_content_host() {
     let asked = format!("{kit}/?from=test");
     let first = get(&hub, &asked, &[("Accept", "text/html")]);
     assert_eq!(first.status, 302, "{}", first.text());
-    let state = first
-        .headers
-        .iter()
-        .filter(|(n, _)| n.eq_ignore_ascii_case("set-cookie"))
-        .map(|(_, v)| v.clone())
-        .find(|c| c.starts_with("openseat_state="))
-        .expect("a state cookie");
-    assert!(
-        state.contains("Path=/;") || state.ends_with("Path=/"),
-        "{state}"
-    );
+    // The flow ends with a form the Hub's page posts; no state cookie
+    // is part of it on the content host.
+    assert!(first.set_cookies().is_empty(), "{:?}", first.headers);
     let page = hub.open_at(&content_host(&hub), &asked, &hub_jar, &mut jar);
     assert_eq!(page.status, 200, "{}", page.text());
     assert_eq!(page.json()["fixture"], "per-user");
@@ -420,6 +412,127 @@ fn applications_are_served_under_their_prefix_on_the_one_content_host() {
         common::computed_by_shiny_at(&hub, &content_host(&hub), &shiny, &jar, 6),
         "computed:42"
     );
+}
+
+/// The review's attack on `host` mode: a publisher starts a flow on a
+/// machine of their own and has the viewer's browser carry its `state` to
+/// the Hub, to get hold of the code the Hub issues for the viewer and
+/// redeem it elsewhere for the viewer's session, which is good on the
+/// whole content host.
+#[test]
+fn a_publisher_cannot_get_a_viewer_s_code_or_use_one_outside_the_viewer_s_browser() {
+    let hub = started(host_hub());
+    deploy(&hub, "per-user", KIT);
+    add_user(&hub, "bob", "viewer", BOB_PASSWORD);
+    hub.cli(
+        "alice",
+        None,
+        &[
+            "access", "grant", "--user", "bob", "--role", "viewer", "--space", KIT,
+        ],
+        None,
+    )
+    .ok();
+    let kit = format!("/s/{KIT}");
+    let content = content_host(&hub);
+
+    // 1. The attacker, on their own machine: a flow of their own.
+    let begun = get(&hub, &format!("{kit}/"), &[("Accept", "text/html")]);
+    assert_eq!(begun.status, 302);
+    let to_hub = begun.header("location").unwrap().to_owned();
+    let authorize = to_hub.strip_prefix(&hub.hub_origin()).unwrap().to_owned();
+
+    // 2. The viewer's browser is sent to that address of the Hub. Bob is
+    //    signed in and may open the space, so the Hub issues a code.
+    let bob_hub = hub.browser_sign_in("bob", BOB_PASSWORD);
+    let bob_cookie = bob_hub.header();
+    let answer = http(
+        hub.port,
+        "GET",
+        &hub.hub_host(),
+        &authorize,
+        &[("Accept", "text/html"), ("Cookie", &bob_cookie)],
+        None,
+    );
+    // The code is in no address: the Hub answers with a page of its own,
+    // not with a redirect to the content host. Before the fix the code
+    // was in `Location`, at an address under the attacker's space.
+    assert_eq!(answer.status, 200, "{}", answer.text());
+    assert!(answer.header("location").is_none(), "{:?}", answer.headers);
+    let form = common::posted_form(&answer.text()).expect("the Hub's form");
+    assert_eq!(form.action, format!("http://{content}/.openseat/callback"));
+    assert!(!form.action.contains(&form.code));
+    // No other origin can read that page, frame it, or keep a handle on
+    // its window, and it tells the content host its origin and no more.
+    assert_eq!(answer.header("x-frame-options"), Some("DENY"));
+    assert_eq!(
+        answer.header("cross-origin-opener-policy"),
+        Some("same-origin")
+    );
+    assert_eq!(
+        answer.header("cross-origin-resource-policy"),
+        Some("same-origin")
+    );
+    assert_eq!(answer.header("referrer-policy"), Some("strict-origin"));
+    let policy = answer.header("content-security-policy").unwrap();
+    assert!(policy.contains("frame-ancestors 'none'"), "{policy}");
+    assert!(policy.contains("default-src 'none'"), "{policy}");
+    assert!(answer.header("access-control-allow-origin").is_none());
+    assert!(!answer.text().contains("<script"));
+
+    // 3. Suppose the attacker had the code all the same. The address of
+    //    their space has no callback, so nothing shows it there.
+    let old_way = get(
+        &hub,
+        &format!(
+            "{kit}/.openseat/callback?code={}&state={}",
+            form.code, form.state
+        ),
+        &[("Accept", "text/html")],
+    );
+    assert_eq!(old_way.status, 404, "{}", old_way.text());
+    assert!(old_way.set_cookies().is_empty());
+    //    A form sent by a page of theirs, in any browser, states that
+    //    page's origin: it is not taken, and the code is used up.
+    let body = format!("code={}&state={}", form.code, form.state);
+    let post = |origin: &str| {
+        http(
+            hub.port,
+            "POST",
+            &content,
+            "/.openseat/callback",
+            &[
+                ("Accept", "text/html"),
+                ("Origin", origin),
+                ("Content-Type", "application/x-www-form-urlencoded"),
+            ],
+            Some(body.as_bytes()),
+        )
+    };
+    let from_space = post(&content_origin(&hub));
+    assert_eq!(from_space.status, 303, "{}", from_space.text());
+    assert_eq!(from_space.header("location"), Some("/.openseat/refused"));
+    assert!(
+        from_space.set_cookies().is_empty(),
+        "{:?}",
+        from_space.headers
+    );
+    //    Now even the Hub's own page could not redeem it.
+    let spent = post(&hub.hub_origin());
+    assert_eq!(spent.status, 303);
+    assert_eq!(spent.header("location"), Some("/.openseat/refused"));
+    assert!(spent.set_cookies().is_empty());
+    let told = get(&hub, "/.openseat/refused", &[("Accept", "text/html")]);
+    assert_eq!(told.status, 403);
+    assert!(told.text().contains("did not complete"), "{}", told.text());
+
+    // 4. The viewer's own flow is not disturbed: their browser gets the
+    //    session, in a cookie no script reads.
+    let mut bob_jar = Jar::default();
+    let page = hub.open_at(&content, &format!("{kit}/"), &bob_hub, &mut bob_jar);
+    assert_eq!(page.status, 200, "{}", page.text());
+    assert_eq!(page.json()["fixture"], "per-user");
+    assert!(bob_jar.has("openseat_content"));
 }
 
 // ------------------------------------------------------------ documents

@@ -1,6 +1,6 @@
 //! `/auth/authorize`: the Hub host's step of the content-session flow.
 
-use super::{Note, SIGNIN_PATH, page, redirect};
+use super::{Note, SIGNIN_PATH, escape, page, redirect};
 use crate::api::{Ctx, session_cookie};
 use crate::state::App;
 use axum::extract::{Query, State};
@@ -52,6 +52,38 @@ pub async fn authorize(
             response.headers_mut().insert(
                 header::REFERRER_POLICY,
                 HeaderValue::from_static("no-referrer"),
+            );
+            response
+        }
+        Ok(Authorized::Post {
+            action,
+            code,
+            state,
+        }) => {
+            // `host` mode. The code goes to the content host in the body
+            // of a form, never in an address: every space shares that
+            // host's origin, and an address there can be read by a
+            // space's page. This page is the Hub's, which no other origin
+            // can read or frame, and it runs no script, so the viewer
+            // sends the form with the button.
+            let body = format!(
+                "<form method=\"post\" action=\"{}\">\
+                 <input type=\"hidden\" name=\"code\" value=\"{}\">\
+                 <input type=\"hidden\" name=\"state\" value=\"{}\">\
+                 <p>You are signed in. Continue to open the space.</p>\
+                 <button type=\"submit\" autofocus>Continue</button></form>",
+                escape(action.as_str()),
+                escape(code.expose()),
+                escape(state.expose()),
+            );
+            let mut response = page(&app, &ctx, StatusCode::OK, "Continue", Note::None, &body);
+            // A browser states the origin of this page with the form only
+            // under a policy that lets it; `same-origin` and `no-referrer`
+            // make it send `Origin: null`, and the content host takes the
+            // form from the Hub's origin only. The origin is all it tells.
+            response.headers_mut().insert(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("strict-origin"),
             );
             response
         }

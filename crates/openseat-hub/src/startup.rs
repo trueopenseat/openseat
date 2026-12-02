@@ -397,7 +397,8 @@ pub fn server(app: &Arc<App>) -> Arc<Server> {
         app.auth.decider(),
         Arc::clone(&app.signer),
         app.resolver.clone(),
-        ProxyConfig::from_config(&app.config),
+        ProxyConfig::from_config(&app.config)
+            .with_hub_origin(crate::config::hub_origin(&app.config)),
         app.metrics.clone(),
     );
     // A script or a document has no instance: the proxy serves what its

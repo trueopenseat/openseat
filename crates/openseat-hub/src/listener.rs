@@ -202,6 +202,14 @@ fn secure(headers: &mut HeaderMap, https: bool) {
         HeaderName::from_static("cross-origin-resource-policy"),
         "same-origin",
     );
+    // A window another origin opened keeps no handle on a page of the
+    // Hub, and a page of the Hub none on a window it is sent on to: a
+    // page of a space cannot watch the Hub's part of a sign-in.
+    set(
+        headers,
+        HeaderName::from_static("cross-origin-opener-policy"),
+        "same-origin",
+    );
     if https {
         set(
             headers,
@@ -537,6 +545,7 @@ mod tests {
         secure(&mut h, true);
         assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
         assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(h["cross-origin-opener-policy"], "same-origin");
         assert_eq!(h[header::REFERRER_POLICY], "same-origin");
         assert_eq!(h[header::CACHE_CONTROL], "no-store");
         assert!(
