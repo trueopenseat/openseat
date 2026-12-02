@@ -107,3 +107,39 @@ jobs:
       - name: Logs
         if: failure()
         run: sh -c 'tail -n 200 target/host-tests/run-*/*.log target/host-tests/boot.log' || true
+
+  # The client archive on each platform of the specification's P4: built,
+  # run once, its unit tests run, and packed with its checksum.
+  client:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+          - windows-latest
+          - windows-11-arm
+          - macos-15
+          - macos-15-intel
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          command -v cargo >/dev/null 2>&1 || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          }
+      - name: Unit tests
+        run: cargo test --locked -p openseat-cli --bins
+      - name: Build, run and pack the client
+        run: scripts/build-cli-archive.sh --out dist-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openseat-client-${{ matrix.os }}
+          path: dist-cli/
+          if-no-files-found: error
