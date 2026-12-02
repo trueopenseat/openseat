@@ -39,6 +39,7 @@ where
     crud::groups_of_a_source(&open().await).await;
     crud::provider_records(&open().await).await;
     crud::device_codes(&open().await).await;
+    crud::device_code_starts(&open().await).await;
     crud::tokens(&open().await).await;
     crud::login_attempts(&open().await).await;
     crud::reserved_login_attempts(&open().await).await;
@@ -63,6 +64,7 @@ where
     concurrency::two_deployments_to_one_space(&open().await).await;
     concurrency::one_code_used_twice(&open().await).await;
     concurrency::one_device_code_decided_and_polled_by_many(&open().await).await;
+    concurrency::device_codes_started_at_one_moment_stay_within_the_limit(&open().await).await;
     concurrency::version_numbers_are_distinct_and_consecutive(&open().await).await;
     concurrency::no_failed_sign_in_is_lost(&open().await).await;
     concurrency::attempts_at_one_moment_pass_only_while_free(&open().await).await;
@@ -127,6 +129,7 @@ pub(crate) fn device_code(device_hash: &str, user_hash: &str) -> DeviceCode {
         user_code_hash: user_hash.to_owned(),
         label: "ada's laptop".to_owned(),
         client_addr: "192.0.2.7".parse().expect("an address"),
+        client_net: "192.0.2.7".to_owned(),
         scopes: vec!["read".to_owned(), "deploy".to_owned(), "run".to_owned()],
         user_id: None,
         state: DeviceCodeState::Pending,

@@ -5,9 +5,10 @@ use super::{
     session, space, token, user, version,
 };
 use crate::model::{
-    AccessRule, AttemptPolicy, ChangeKind, ChangeState, DeploymentState, DeviceCodeState,
-    DevicePoll, EnvironmentKind, EnvironmentState, Group, Identity, IdentityId, LoginAttempt,
-    LoginReservation, Principal, SecretChange, ServerRole, SpaceRole,
+    AccessRule, AttemptPolicy, ChangeKind, ChangeState, DeploymentState, DeviceCode,
+    DeviceCodeState, DevicePoll, DeviceStart, DeviceStartLimit, EnvironmentKind, EnvironmentState,
+    Group, Identity, IdentityId, LoginAttempt, LoginReservation, Principal, SecretChange,
+    ServerRole, SpaceRole,
 };
 use crate::repo::{Store, StoreError};
 use openseat_types::event::Event;
@@ -554,11 +555,90 @@ pub async fn provider_records<S: Store>(store: &S) {
     assert_eq!(store.list_provider_records().await.unwrap(), [other, first]);
 }
 
+/// Device codes are started within limits, and no more than they allow.
+pub async fn device_code_starts<S: Store>(store: &S) {
+    // A start within limits: per network since a time, and for everyone
+    // that is pending.
+    let limit = DeviceStartLimit {
+        since: T0,
+        max_from_net: 2,
+        max_pending: 3,
+    };
+    let from = |device: &str, user: &str, net: &str| DeviceCode {
+        client_net: net.to_owned(),
+        ..device_code(device, user)
+    };
+    // One code of this network exists; the second is the last.
+    store
+        .insert_device_code(&device_code("device-1", "user-1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .start_device_code(&from("device-s1", "user-s1", "192.0.2.7"), T0, limit)
+            .await
+            .unwrap(),
+        DeviceStart::Stored
+    );
+    let refused = from("device-s2", "user-s2", "192.0.2.7");
+    assert_eq!(
+        store.start_device_code(&refused, T0, limit).await.unwrap(),
+        DeviceStart::TooManyFromNet
+    );
+    assert_eq!(store.device_code(refused.id).await.unwrap(), None);
+    // Codes from before `since` do not count.
+    let later = DeviceStartLimit {
+        since: T0 + 1,
+        ..limit
+    };
+    assert_eq!(
+        store
+            .start_device_code(&from("device-s3", "user-s3", "192.0.2.7"), T0, later)
+            .await
+            .unwrap(),
+        DeviceStart::Stored
+    );
+    // Three are pending now: nobody starts another, from wherever.
+    assert_eq!(
+        store
+            .start_device_code(&from("device-s4", "user-s4", "2001:db8::/64"), T0, limit)
+            .await
+            .unwrap(),
+        DeviceStart::TooManyPending
+    );
+    // Expired codes are not pending.
+    assert_eq!(
+        store
+            .start_device_code(
+                &DeviceCode {
+                    created_at: T0 + 600_000,
+                    expires_at: T0 + 1_200_000,
+                    ..from("device-s4", "user-s4", "2001:db8::/64")
+                },
+                T0 + 600_000,
+                limit
+            )
+            .await
+            .unwrap(),
+        DeviceStart::Stored
+    );
+    // A hash that is taken is reported, as for a plain insert.
+    assert_eq!(
+        store
+            .start_device_code(
+                &from("device-s4", "user-s9", "198.51.100.1"),
+                T0 + 600_000,
+                limit
+            )
+            .await,
+        Err(StoreError::NameTaken)
+    );
+}
+
 /// Device codes: stored, decided once, handed out once.
 pub async fn device_codes<S: Store>(store: &S) {
     let ada = user("ada");
     store.insert_user(&ada).await.unwrap();
-    let addr: IpAddr = "192.0.2.7".parse().unwrap();
     const INTERVAL: i64 = 5_000;
 
     let code = device_code("device-1", "user-1");
@@ -589,19 +669,6 @@ pub async fn device_codes<S: Store>(store: &S) {
             .await,
         Err(StoreError::NameTaken)
     );
-    assert_eq!(store.count_device_codes_from(addr, T0).await.unwrap(), 1);
-    assert_eq!(
-        store.count_device_codes_from(addr, T0 + 1).await.unwrap(),
-        0
-    );
-    assert_eq!(
-        store
-            .count_device_codes_from("192.0.2.8".parse().unwrap(), T0)
-            .await
-            .unwrap(),
-        0
-    );
-
     // Polling: unknown, pending, too soon.
     assert_eq!(
         store
@@ -675,7 +742,7 @@ pub async fn device_codes<S: Store>(store: &S) {
             assert_eq!(row.user_id, Some(ada.id));
             assert_eq!(row.scopes, granted);
             assert_eq!(row.state, DeviceCodeState::Used);
-            assert_eq!(store.device_code(code.id).await.unwrap(), Some(row));
+            assert_eq!(store.device_code(code.id).await.unwrap(), Some(*row));
         }
         other => panic!("expected the grant, got {other:?}"),
     }

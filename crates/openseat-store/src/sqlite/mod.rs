@@ -227,17 +227,35 @@ async fn migrate(writer: &SqlitePool, now: Millis) -> StoreResult<()> {
             break;
         }
     }
-    let enforced = sqlx::query("PRAGMA foreign_keys = ON")
-        .execute(&mut *conn)
-        .await
-        .map_err(map_error);
+    let enforced = enforce_references(&mut conn).await;
     if enforced.is_err() {
         // A connection that does not enforce references must not go back
         // to the pool.
         drop(conn.detach());
     }
     done?;
-    enforced.map(|_| ())
+    enforced
+}
+
+/// Turns the enforcement of references on for a connection, and reads the
+/// setting back: SQLite ignores the statement without an error where it
+/// cannot follow it, as inside a transaction.
+async fn enforce_references(conn: &mut sqlx::SqliteConnection) -> StoreResult<()> {
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *conn)
+        .await
+        .map_err(map_error)?;
+    let on: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_error)?;
+    if on == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::Unavailable(
+            "the database connection does not enforce references after the migrations".to_owned(),
+        ))
+    }
 }
 
 /// Applies one migration. The schema change and its record are one
@@ -396,5 +414,36 @@ fn unmatched<T>(stored: Option<T>) -> StoreError {
     match stored {
         Some(_) => StoreError::Conflict,
         None => StoreError::NotFound,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::Connection;
+
+    #[tokio::test]
+    async fn a_connection_that_does_not_enforce_references_is_found_out() {
+        let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        enforce_references(&mut conn).await.unwrap();
+
+        // Inside a transaction SQLite takes the statement and does
+        // nothing. That must not pass for enforcement.
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
+        let refused = enforce_references(&mut conn).await.unwrap_err();
+        assert!(
+            matches!(&refused, StoreError::Unavailable(why) if why.contains("enforce references")),
+            "{refused:?}"
+        );
     }
 }

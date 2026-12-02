@@ -59,6 +59,11 @@ pub struct Callback<'a> {
     pub client_addr: IpAddr,
 }
 
+/// One client address may start this many sign-ins at a provider within
+/// [`START_WINDOW`].
+pub const STARTS_PER_WINDOW: u32 = 30;
+pub const START_WINDOW: Millis = crate::MINUTE;
+
 /// How a callback ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 // One value exists per callback, and it is taken apart at once.
@@ -145,7 +150,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Ok(Some(issuer_changed(
                 provider.id(),
                 &record.issuer,
-                configured,
+                &configured,
             )));
         }
         Ok(self.provider_groups(provider).await?.err())
@@ -238,12 +243,23 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// `GET /auth/signin/<id>`: the address at the provider and the flow
     /// cookie. `return_to` is where the browser goes afterwards; the hub
     /// has checked that it is a place the Hub may send a browser to.
+    ///
+    /// One client address may start [`STARTS_PER_WINDOW`] sign-ins a
+    /// minute: each start can cost a request to the provider.
     pub async fn begin_provider_sign_in(
         &self,
         provider_id: &str,
         return_to: &str,
+        client_addr: IpAddr,
     ) -> Result<ProviderStart> {
         let provider = Arc::clone(self.provider(provider_id)?);
+        if !self
+            .inner
+            .starts
+            .allow(client_addr, self.now(), START_WINDOW, STARTS_PER_WINDOW)
+        {
+            return Err(crate::local::throttled(START_WINDOW));
+        }
         self.start_flow(&provider, return_to, None).await
     }
 
@@ -382,11 +398,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let record = self
             .inner
             .store
-            .record_provider(provider.id(), configured, self.now())
+            .record_provider(provider.id(), &configured, self.now())
             .await
             .map_err(db)?;
         if record.issuer != configured {
-            let why = issuer_changed(provider.id(), &record.issuer, configured);
+            let why = issuer_changed(provider.id(), &record.issuer, &configured);
             provider.set_fault(Some(why.clone()));
             return Err(provider.misconfigured(why));
         }
@@ -550,7 +566,16 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let groups = match self.provider_groups(provider).await? {
             Ok(groups) => groups,
             Err(why) => {
-                provider.set_fault(Some(why.clone()));
+                // A group of another source took a name of the map since
+                // the Hub started. This sign-in fails and says why. The
+                // provider is not switched off: once the group is gone,
+                // sign-ins work again without a restart.
+                let mut event =
+                    Event::new("sign_in.group_conflict", now).actor(user.id, Some(client_addr));
+                event.detail = json!({
+                    "user": user.name, "provider": provider.id(), "problem": why,
+                });
+                self.record(event);
                 return Err(provider.misconfigured(why));
             }
         };
@@ -766,7 +791,7 @@ pub fn conflict_with_database(
     if let Some(recorded) = recorded_issuer
         && recorded != configured
     {
-        return Some(issuer_changed(&config.id, recorded, configured));
+        return Some(issuer_changed(&config.id, recorded, &configured));
     }
     config.group_map.values().find_map(|name| {
         groups

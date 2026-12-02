@@ -324,7 +324,11 @@ Your own tokens.
 
 `--scope` is `read`, `deploy`, `deploy:<space>`, `run` or `run:<space>`, and
 may be repeated. `run` is for starting runs of jobs and documents, which a
-later milestone adds; nothing needs it yet.
+later milestone adds; nothing needs it yet. A token with `run` reads what
+its user may read, in the spaces the scope names, and does not deploy. A
+token whose scopes are only `run` or `run:<space>` cannot list, create or
+revoke tokens; for that a token needs `read`, `deploy` for every space, or
+`admin`, as before.
 `--expires <TIME>` sets when the token expires, like `2027-01-31T00:00:00Z`;
 by default in 30 days.
 

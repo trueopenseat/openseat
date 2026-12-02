@@ -70,7 +70,11 @@ pub async fn begin(
     // Only a path on this host; the content-session flow of a space is
     // one, at `/auth/authorize`.
     let return_to = safe_return(query.return_to.as_deref().unwrap_or("/"));
-    let start = match app.auth.begin_provider_sign_in(&id, &return_to).await {
+    let start = match app
+        .auth
+        .begin_provider_sign_in(&id, &return_to, ctx.client)
+        .await
+    {
         Ok(start) => start,
         Err(error) => return failed(&app, &ctx, &error, &return_to),
     };

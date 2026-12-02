@@ -119,12 +119,16 @@ pub fn page(
         ),
         None => String::new(),
     };
-    let html = TEMPLATE
-        .replace("{{title}}", &escape(title))
-        .replace("{{warning}}", &warning)
-        .replace("{{note}}", &note)
-        .replace("{{body}}", body)
-        .replace("{{request_id}}", &escape(&ctx.request_id));
+    let html = fill(
+        TEMPLATE,
+        &[
+            ("title", &escape(title)),
+            ("warning", &warning),
+            ("note", &note),
+            ("body", body),
+            ("request_id", &escape(&ctx.request_id)),
+        ],
+    );
     let mut response = Response::new(axum::body::Body::from(html));
     *response.status_mut() = status;
     let headers = response.headers_mut();
@@ -144,6 +148,35 @@ pub fn status_of(code: openseat_types::ErrorCode) -> StatusCode {
     code.http_status()
         .and_then(|s| StatusCode::from_u16(s).ok())
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// The template with each `{{name}}` replaced by its value, in one pass
+/// over the template: a value is never read for placeholders, so one that
+/// holds `{{body}}` is shown as it is. A placeholder without a value
+/// stays.
+fn fill(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len() + 1024);
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let known = after.find("}}").and_then(|end| {
+            let value = values.iter().find(|(name, _)| *name == &after[..end])?;
+            Some((end, value.1))
+        });
+        match known {
+            Some((end, value)) => {
+                out.push_str(value);
+                rest = &after[end + 2..];
+            }
+            None => {
+                out.push_str("{{");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Adds a `Set-Cookie` header, beside any the response has.
@@ -167,6 +200,35 @@ pub fn redirect(status: StatusCode, to: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_that_holds_a_placeholder_is_shown_as_it_is() {
+        let template = "<h1>{{title}}</h1>{{note}}<main>{{body}}</main><i>{{request_id}}</i>";
+        let html = fill(
+            template,
+            &[
+                ("title", "{{body}}"),
+                ("note", "{{request_id}} {{title}}"),
+                ("body", "<p>{{note}}{{request_id}}</p>"),
+                ("request_id", "r-1"),
+            ],
+        );
+        assert_eq!(
+            html,
+            "<h1>{{body}}</h1>{{request_id}} {{title}}<main><p>{{note}}{{request_id}}</p></main>\
+             <i>r-1</i>"
+        );
+        // What is no placeholder of the template stays.
+        assert_eq!(
+            fill("a {{ b {{x}} }} {{unknown}} {{", &[("x", "1")]),
+            "a {{ b 1 }} {{unknown}} {{"
+        );
+        assert_eq!(fill("{{x}}{{x}}", &[("x", "é")]), "éé");
+        // Every placeholder of the real template has a value in `page`.
+        for name in ["title", "warning", "note", "body", "request_id"] {
+            assert!(TEMPLATE.contains(&format!("{{{{{name}}}}}")), "{name}");
+        }
+    }
 
     #[test]
     fn the_page_loads_nothing_and_runs_nothing() {

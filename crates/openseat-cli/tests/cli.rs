@@ -2204,6 +2204,66 @@ mod browser_sign_in {
     }
 
     #[test]
+    fn numbers_of_the_server_that_no_clock_can_hold_do_not_break_the_command() {
+        // A life of the code beyond what a time can be added to, and no
+        // pause at all.
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mock = Mock::start_with_meta(with_a_provider(), move |r| {
+            if r.is("POST", "/api/v1/auth/device") {
+                return json(
+                    200,
+                    &DeviceResponse {
+                        device_code: DEVICE_CODE.into(),
+                        user_code: "KDPX-7M2R".into(),
+                        verification_uri: "https://hub.example.com/auth/device".into(),
+                        expires_in: u64::MAX,
+                        interval: 0,
+                    },
+                );
+            }
+            if r.is("POST", "/api/v1/auth/device/token") {
+                return match polls.fetch_add(1, Ordering::SeqCst) {
+                    0 => pending(DevicePollError::AuthorizationPending),
+                    _ => granted(),
+                };
+            }
+            None
+        });
+        let home = Home::new();
+        let ran = run(home.command().args(["login", "--server", &mock.url]), "").expect(0);
+        assert!(ran.stderr.contains("valid for 30 minutes"), "{ran:#?}");
+        // The server is reached over plain HTTP here, and the command says so.
+        assert!(ran.stderr.contains("is not an https address"), "{ran:#?}");
+
+        // A pause of years is cut to a minute; with a code that lives
+        // half a minute, the command gives up at once instead of sleeping.
+        let mock = Mock::start_with_meta(with_a_provider(), |r| {
+            if r.is("POST", "/api/v1/auth/device") {
+                return json(
+                    200,
+                    &DeviceResponse {
+                        device_code: DEVICE_CODE.into(),
+                        user_code: "KDPX-7M2R".into(),
+                        verification_uri: "https://hub.example.com/auth/device".into(),
+                        expires_in: 30,
+                        interval: u64::MAX,
+                    },
+                );
+            }
+            None
+        });
+        let began = Instant::now();
+        let ran = run(home.command().args(["login", "--server", &mock.url]), "").expect(3);
+        assert!(ran.stderr.contains("expired"), "{ran:#?}");
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            began.elapsed()
+        );
+        assert!(mock.calls("POST", "/api/v1/auth/device/token").is_empty());
+    }
+
+    #[test]
     fn login_with_password_uses_the_password_where_the_server_has_a_provider() {
         let mock = Mock::start_with_meta(with_a_provider(), |r| {
             if r.is("POST", "/api/v1/auth/token") {

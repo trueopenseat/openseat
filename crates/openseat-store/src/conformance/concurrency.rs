@@ -186,6 +186,41 @@ pub async fn one_code_used_twice<S: Store + Clone + 'static>(store: &S) {
     );
 }
 
+/// Many starts of a device code at one moment: no more are stored than
+/// the limit allows.
+pub async fn device_codes_started_at_one_moment_stay_within_the_limit<
+    S: Store + Clone + 'static,
+>(
+    store: &S,
+) {
+    use crate::model::{DeviceCode, DeviceStart, DeviceStartLimit};
+    let limit = DeviceStartLimit {
+        since: T0,
+        max_from_net: 3,
+        max_pending: 1000,
+    };
+    let mut starters = Vec::new();
+    for n in 0..WRITERS * 4 {
+        let store = store.clone();
+        starters.push(tokio::spawn(async move {
+            let code = DeviceCode {
+                client_net: "2001:db8:1:2::/64".to_owned(),
+                ..device_code(&format!("device-{n}"), &format!("user-{n}"))
+            };
+            store.start_device_code(&code, T0, limit).await.unwrap()
+        }));
+    }
+    let mut stored = 0;
+    for starter in starters {
+        match starter.await.unwrap() {
+            DeviceStart::Stored => stored += 1,
+            DeviceStart::TooManyFromNet => {}
+            DeviceStart::TooManyPending => panic!("the limit on pending codes was not reached"),
+        }
+    }
+    assert_eq!(stored, 3);
+}
+
 /// Many callers decide one device code at once, and then many poll with
 /// it at once. Exactly one decides and exactly one gets the grant.
 pub async fn one_device_code_decided_and_polled_by_many<S: Store + Clone + 'static>(store: &S) {

@@ -2317,6 +2317,7 @@ dependencies = [
  "openseat-telemetry",
  "openseat-types",
  "rcgen",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
