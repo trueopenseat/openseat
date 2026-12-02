@@ -2,7 +2,7 @@
 //! settings, the secrets and the variables the Hub provides become a
 //! `WantedSpec`, whose template makes the spec of each instance.
 
-use crate::config::{DeployConfig, SpaceAddress};
+use crate::config::{DeployConfig, PrimaryAddress, SpaceAddress};
 use crate::util::{internal, io_error};
 use openseat_content::{ENV_SCRIPT_DIR, RUNTIME_SCRIPTS};
 use openseat_dispatch::{SpecTemplate, WantedSpec};
@@ -69,6 +69,8 @@ impl EnvSources {
 pub struct SpecInputs {
     pub space_id: SpaceId,
     pub space_name: String,
+    /// The space's primary address.
+    pub address: PrimaryAddress,
     pub content_type: String,
     /// The space's own settings, before defaults.
     pub settings: SpaceSettings,
@@ -256,7 +258,7 @@ impl SpecTemplate for Template {
 /// Errors: those of [`effective_settings`].
 pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Result<WantedSpec> {
     let effective = effective_settings(&inputs.settings, &inputs.plan, config)?;
-    let address = config.address.address(&inputs.space_name);
+    let address = config.address.address(&inputs.address);
     let (kind_fixed, kind_soft) = kind_env(
         &inputs.plan.environment,
         &inputs.env_path,
@@ -346,6 +348,8 @@ pub struct RunInputs {
     pub instance_id: InstanceId,
     pub space_id: SpaceId,
     pub space_name: String,
+    /// The space's primary address.
+    pub address: PrimaryAddress,
     pub content_type: String,
     pub version_id: VersionId,
     pub version_number: u32,
@@ -369,7 +373,7 @@ pub struct RunInputs {
 pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Result<RunSpec> {
     let text = |path: &Path| path.to_string_lossy().into_owned();
     let job = &inputs.job;
-    let address = config.address.address(&inputs.space_name);
+    let address = config.address.address(&inputs.address);
     let space_data_path = layout.space_data(inputs.space_id);
     let work_path = (job.run.workdir == Workdir::Copy).then(|| layout.run_work(inputs.run_id));
     let output_path = job
@@ -574,6 +578,7 @@ mod tests {
                 .map(|(name, path)| (name.to_owned(), PathBuf::from(path)))
                 .collect(),
             runs: crate::config::RunLimits::default(),
+            aliases_per_space: 5,
         }
     }
 
@@ -622,6 +627,7 @@ mod tests {
         SpecInputs {
             space_id: SpaceId::new(),
             space_name: "api".into(),
+            address: PrimaryAddress::generated("api"),
             content_type: "fastapi".into(),
             settings: SpaceSettings::default(),
             version_id: VersionId::new(),

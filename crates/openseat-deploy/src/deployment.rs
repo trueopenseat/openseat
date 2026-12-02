@@ -655,9 +655,10 @@ impl<S: Store + 'static> Deployer<S> {
         check_project(space, &project)?;
 
         let registry = inner.registry.clone();
+        let primary = self.primary_address(space).await?;
         let info = SpaceInfo {
             name: space.name.to_string(),
-            base_path: inner.config.address.address(space.name.as_str()).base_path,
+            base_path: inner.config.address.address(&primary).base_path,
         };
         let platform = inner.config.platform.clone();
         let content_type = space.content_type.clone();
@@ -678,6 +679,24 @@ impl<S: Store + 'static> Deployer<S> {
             .map(|t| t.definition_version)
             .unwrap_or_default();
         log.hub(&format!("content type {} {definition}", space.content_type));
+        // A type that cannot run under a path prefix is refused where
+        // every space is served under one. Only the operator can change
+        // that, by the content mode.
+        if let VersionPlan::Service(plan) = &plan
+            && !plan.routing.path_prefix
+            && inner.config.address.under_prefix()
+        {
+            return Err(Error::new(
+                ErrorCode::PlanModeUnsupported,
+                format!(
+                    "the content type `{}` cannot run under a path prefix, and this server \
+                     serves every space under one (`content.mode` is \"host\" or \
+                     \"same-origin\"). It can be deployed only where spaces have a host name \
+                     of their own: `content.mode = \"subdomain\"`",
+                    space.content_type
+                ),
+            ));
+        }
         // A setting of the project file that breaks a rule is a fault of
         // the project file.
         let decided = match &plan {
@@ -695,8 +714,20 @@ impl<S: Store + 'static> Deployer<S> {
             }
             e
         })?;
+        // The visibility the space has once this deployment is active:
+        // the first deployment applies the project file's.
+        let first = space.active_version_id.is_none();
+        let visibility = match project.access.visibility {
+            Some(asked) if first => asked,
+            _ => space.visibility,
+        };
+        crate::change::per_user_needs_sign_in(settings.identity, visibility).map_err(|e| {
+            Error::new(
+                ErrorCode::PlanInvalidProjectFile,
+                format!("{}: {}", project::FILE_NAME, e.message),
+            )
+        })?;
         if let Some(asked) = project.access.visibility {
-            let first = space.active_version_id.is_none();
             if !first && asked != space.visibility {
                 log.hub(
                     "notice: `[access]` in the project file differs from the space's access \
