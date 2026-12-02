@@ -105,7 +105,7 @@ impl Tab {
             let Message::Text(text) = first else {
                 panic!("not a text message: {first:?}");
             };
-            let hello: Value = serde_json::from_str(&text.to_string()).unwrap();
+            let hello: Value = serde_json::from_str(text.as_str()).unwrap();
             (socket, hello)
         });
         Tab {
@@ -131,7 +131,7 @@ impl Tab {
                 loop {
                     match socket.next().await {
                         Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                        Some(Ok(Message::Text(text))) => return text.to_string() == word,
+                        Some(Ok(Message::Text(text))) => return text.as_str() == word,
                         _ => return false,
                     }
                 }

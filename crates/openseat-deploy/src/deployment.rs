@@ -727,14 +727,15 @@ impl<S: Store + 'static> Deployer<S> {
                 format!("{}: {}", project::FILE_NAME, e.message),
             )
         })?;
-        if let Some(asked) = project.access.visibility {
-            if !first && asked != space.visibility {
-                log.hub(
-                    "notice: `[access]` in the project file differs from the space's access \
-                     and is ignored; it applies only when a space is created. Use \
-                     `openseat access` to change who may open the space",
-                );
-            }
+        if let Some(asked) = project.access.visibility
+            && !first
+            && asked != space.visibility
+        {
+            log.hub(
+                "notice: `[access]` in the project file differs from the space's access \
+                 and is ignored; it applies only when a space is created. Use \
+                 `openseat access` to change who may open the space",
+            );
         }
         Ok(Planned {
             project,

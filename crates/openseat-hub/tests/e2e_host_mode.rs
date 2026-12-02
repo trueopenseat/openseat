@@ -210,7 +210,7 @@ fn applications_are_served_under_their_prefix_on_the_one_content_host() {
         format!("{base}/..%2f{KIT}/"),
         format!("{base}/x%2Fy"),
         format!("{base}/a%5cb"),
-        format!("/s/%2e%2e/api/v1/meta"),
+        "/s/%2e%2e/api/v1/meta".to_owned(),
     ] {
         let reply = get(&hub, &path, &auth);
         assert_eq!(reply.status, 400, "{path}: {}", reply.text());

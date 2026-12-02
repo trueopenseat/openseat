@@ -2357,7 +2357,7 @@ pub async fn addresses<S: Store>(store: &S) {
     assert_eq!(generated.created_at, sales.created_at);
     assert_eq!(
         store.addresses_of_space(sales.id).await.unwrap(),
-        [generated.clone()]
+        std::slice::from_ref(&generated)
     );
     assert_eq!(
         store.address(generated.id).await.unwrap(),
