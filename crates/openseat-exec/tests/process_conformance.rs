@@ -341,3 +341,54 @@ async fn instance_logs_are_rotated_by_size() {
         .await
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_process_backend_passes_the_run_cases() {
+    use openseat_exec::conformance::runs;
+    let fixture = Fixture::new();
+    let backend = fixture.backend();
+    runs::run_all(&backend, &fixture.harness).await;
+    runs::outlives_the_backend_object(|| fixture.backend(), &fixture.harness).await;
+    let left: Vec<_> = std::fs::read_dir(fixture.layout.data_dir().join("runs"))
+        .unwrap()
+        .collect();
+    assert!(left.is_empty(), "nothing is left behind: {left:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_past_its_time_limit_is_ended_by_the_next_hub_that_looks() {
+    use openseat_exec::conformance::runs;
+    use openseat_types::spec::{RunEnd, RunStatus};
+    let fixture = Fixture::new();
+    // The first "Hub" runs on a runtime of its own, which ends with it:
+    // nobody is left to apply the time limit.
+    let mut spec = fixture.harness.run_spec("sleep 300");
+    spec.timeout = openseat_types::units::Duration::from_secs(1);
+    let first = fixture.backend();
+    let run = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(first.start_run(spec)).unwrap()
+            })
+            .join()
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let second = fixture.backend();
+    let status = runs::wait_ended(&second, &run, Duration::from_secs(20)).await;
+    assert!(
+        matches!(
+            status,
+            RunStatus::Ended {
+                end: RunEnd::TimedOut,
+                ..
+            }
+        ),
+        "{status:?}"
+    );
+    second.remove_run(&run).await.unwrap();
+}

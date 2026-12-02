@@ -94,6 +94,27 @@ pub fn create(
     Ok(dir)
 }
 
+/// Creates the runtime directory of a run with its environment file.
+/// The helper adds the result directory, which is root's. Fails if the
+/// directory exists: an id is used once.
+pub fn create_for_run(
+    layout: &Layout,
+    instance: &InstanceId,
+    env: &BTreeMap<String, String>,
+) -> io::Result<PathBuf> {
+    let dir = layout.run_run_dir(instance);
+    let env_bytes = encode_env(env)?;
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    if let Err(e) = write_private(&dir.join(ENV_FILE_NAME), &env_bytes) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    Ok(dir)
+}
+
 /// The metadata of an instance, or `None` when it cannot be read or names
 /// another instance.
 pub fn read_metadata(layout: &Layout, instance: &InstanceId) -> Option<InstanceMetadata> {

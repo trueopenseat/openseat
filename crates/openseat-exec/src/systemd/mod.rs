@@ -17,16 +17,17 @@ pub mod runtime_dir;
 use crate::backend::{
     Backend, Capabilities, Check, EnvKind, EnvironmentRef, EnvironmentSpec, Established,
     ExitReason, InstanceRef, ListedInstance, LogSink, ProbeResult, Protection, ProtectionReport,
-    Status, io_error, unknown_instance,
+    RunRef, Status, io_error, unknown_instance,
 };
 use crate::env::{BuildJob, BuildOutcome, BuildRunner, BuildSettings, EnvBuilder};
 use crate::logs::{self, LogStream};
 use crate::probe;
+use crate::runs;
 use helper_client::{HelperClient, HelperError};
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{InstanceId, SpaceId};
-use openseat_types::paths::{Layout, build_unit, instance_unit};
-use openseat_types::spec::InstanceSpec;
+use openseat_types::paths::{Layout, build_unit, instance_unit, run_unit};
+use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
 use protocol::{
     ENV_FILE_NAME, Operation, ProbeCheck, ProbeOutcome, ProbeScope, Procedure, UnitInfo, UnitState,
 };
@@ -410,6 +411,93 @@ impl Backend for SystemdBackend {
             .await
         {
             Err(e) if !e.is_not_found() => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
+        let run = RunRef {
+            run_id: spec.run_id,
+            instance_id: spec.instance_id.clone(),
+        };
+        if spec.command.is_empty() {
+            return Err(Error::new(ErrorCode::RunFailed, "the run command is empty"));
+        }
+        // The run is the space's user, the owner of the space's data
+        // directory, which only the helper can make.
+        Backend::prepare_space(self, spec.space_id).await?;
+        // The secrets go into a file of the Hub, never into the request
+        // for a unit, whose properties any local process can read.
+        let run_dir = runtime_dir::create_for_run(&self.layout, &spec.instance_id, &spec.env)
+            .map_err(|e| io_error("cannot create the run's runtime directory", &e))?;
+        // The working copy is made here, as the Hub's user, from a bundle
+        // the Hub's user owns. The helper then gives it to the space's
+        // user; it copies nothing itself.
+        if let Err(e) = runs::prepare_scratch(&self.layout, &spec) {
+            let _ = std::fs::remove_dir_all(&run_dir);
+            return Err(io_error("cannot make the run's directories", &e));
+        }
+        let operation = Operation::StartRun {
+            run_id: spec.run_id,
+            instance_id: spec.instance_id.clone(),
+            space_id: spec.space_id,
+            bundle_path: spec.bundle_path,
+            env_path: spec.env_path,
+            interpreter_path: spec.interpreter_path,
+            tool_paths: spec.tool_paths,
+            command: spec.command,
+            workdir: spec.workdir,
+            limits: spec.limits,
+            network: spec.network,
+            loopback: spec.loopback,
+            timeout_ms: spec.timeout.as_millis(),
+            copy: spec.work_path.is_some(),
+            output: spec.output_path.is_some(),
+            env_file: run_dir.join(ENV_FILE_NAME),
+        };
+        if let Err(e) = self.client.start(operation).await {
+            // The helper may have given directories to the space's user
+            // before it failed; only it can remove those.
+            let _ = Backend::remove_run(self, &run).await;
+            return Err(e.into());
+        }
+        Ok(run)
+    }
+
+    async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
+        Ok(self.client.run_status(&run.instance_id).await?)
+    }
+
+    async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
+        match self.client.stop(&run_unit(&run.instance_id), grace).await {
+            Err(e) if !e.is_not_found() => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    async fn finish_run(&self, run: &RunRef, keep_output: bool) -> Result<RunFinished> {
+        Ok(self
+            .client
+            .finish_run(run.run_id, &run.instance_id, keep_output)
+            .await?)
+    }
+
+    async fn remove_run(&self, run: &RunRef) -> Result<()> {
+        let operation = Operation::RemoveRun {
+            run_id: run.run_id,
+            instance_id: run.instance_id.clone(),
+        };
+        match self.client.perform(operation).await {
+            Err(e) if !e.is_not_found() => return Err(e.into()),
+            _ => {}
+        }
+        // What the helper left is the Hub's own.
+        runs::remove_scratch(&self.layout, run.run_id)
+            .map_err(|e| io_error("cannot remove the run's directory", &e))?;
+        match std::fs::remove_dir_all(self.layout.run_run_dir(&run.instance_id)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(io_error("cannot remove the run's runtime directory", &e))
+            }
             _ => Ok(()),
         }
     }

@@ -3,12 +3,15 @@
 
 use crate::backend::{
     Backend, BoxFuture, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Established,
-    ExitReason, InstanceRef, ListedInstance, LogSink, ProbeResult, Status, unknown_instance,
+    ExitReason, InstanceRef, ListedInstance, LogSink, ProbeResult, RunRef, Status,
+    unknown_instance,
 };
 use crate::logs::LogStream;
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::id::{InstanceId, SpaceId};
-use openseat_types::spec::{InstanceMetadata, InstanceSpec};
+use openseat_types::id::{InstanceId, RunId, SpaceId};
+use openseat_types::spec::{
+    InstanceMetadata, InstanceSpec, OutputTree, RunEnd, RunFinished, RunSpec, RunStatus,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -28,6 +31,71 @@ pub enum Behaviour {
     ExitsAtStart { code: i32 },
     /// `start` fails with this error.
     StartFails(Error),
+}
+
+/// How a run on the fake backend goes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RunBehaviour {
+    /// The run has ended by the time anyone looks. If it ended with
+    /// success and the spec has an output directory, `output` says what
+    /// the run left there.
+    Ends {
+        end: RunEnd,
+        exit_code: Option<i32>,
+        output: FakeOutput,
+    },
+    /// The run goes on until a test ends it with
+    /// [`FakeBackend::end_run`] or the Hub stops it.
+    Hangs,
+    /// The unit failed before the program was started.
+    SetupFails(String),
+    /// Neither a result nor a unit.
+    Lost,
+    /// `start_run` fails with this error.
+    StartFails(Error),
+}
+
+impl RunBehaviour {
+    /// A run that exits with code 0 and leaves these files.
+    pub fn succeeds(files: &[(&str, &str)]) -> Self {
+        Self::Ends {
+            end: RunEnd::Success,
+            exit_code: Some(0),
+            output: FakeOutput::Files(
+                files
+                    .iter()
+                    .map(|(name, text)| ((*name).to_owned(), (*text).to_owned()))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// A run that exits with this code.
+    pub fn fails(code: i32) -> Self {
+        Self::Ends {
+            end: RunEnd::Failed,
+            exit_code: Some(code),
+            output: FakeOutput::Files(Vec::new()),
+        }
+    }
+}
+
+/// What a run of the fake backend leaves in its output directory. The
+/// files are really written, below the spec's `output_path`, when the run
+/// is finished with `keep_output`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FakeOutput {
+    /// Relative path and content of each file.
+    Files(Vec<(String, String)>),
+    Refused(String),
+    TooLarge(String),
+}
+
+struct FakeRun {
+    spec: RunSpec,
+    status: RunStatus,
+    output: FakeOutput,
+    finished: Option<RunFinished>,
 }
 
 /// One call made to the fake backend.
@@ -63,6 +131,19 @@ pub enum Call {
     },
     RemoveSpace {
         space: SpaceId,
+    },
+    StartRun {
+        run: RunId,
+    },
+    StopRun {
+        run: RunId,
+    },
+    FinishRun {
+        run: RunId,
+        keep_output: bool,
+    },
+    RemoveRun {
+        run: RunId,
     },
 }
 
@@ -124,6 +205,10 @@ struct Inner {
     prepare_error: Option<Error>,
     prepared: Vec<EnvironmentSpec>,
     spaces: Vec<SpaceId>,
+    run_behaviour: RunBehaviour,
+    queued_runs: VecDeque<RunBehaviour>,
+    runs: BTreeMap<RunId, FakeRun>,
+    removed_runs: Vec<RunId>,
 }
 
 /// The in-memory backend. Clones share one state, so a test can keep one
@@ -161,6 +246,10 @@ impl FakeBackend {
                 prepare_error: None,
                 prepared: Vec::new(),
                 spaces: Vec::new(),
+                run_behaviour: RunBehaviour::succeeds(&[("index.html", "<p>fake</p>")]),
+                queued_runs: VecDeque::new(),
+                runs: BTreeMap::new(),
+                removed_runs: Vec::new(),
             })),
         }
     }
@@ -265,6 +354,77 @@ impl FakeBackend {
     pub fn instance_count(&self) -> usize {
         self.lock().instances.len()
     }
+
+    /// How runs go when nothing is queued.
+    pub fn set_run_behaviour(&self, behaviour: RunBehaviour) {
+        self.lock().run_behaviour = behaviour;
+    }
+
+    /// How the next run goes. Queued behaviours are used first, in order.
+    pub fn push_run_behaviour(&self, behaviour: RunBehaviour) {
+        self.lock().queued_runs.push_back(behaviour);
+    }
+
+    /// Ends a run that is still going. Answers whether there was one.
+    pub fn end_run(&self, run: RunId, end: RunEnd, exit_code: Option<i32>) -> bool {
+        match self.lock().runs.get_mut(&run) {
+            Some(held) if held.status == RunStatus::Running => {
+                held.status = RunStatus::Ended { end, exit_code };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Makes a run vanish as a restart of the host does: no result and
+    /// no unit.
+    pub fn lose_run(&self, run: RunId) -> bool {
+        match self.lock().runs.get_mut(&run) {
+            Some(held) => {
+                held.status = RunStatus::Lost;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The specs of the runs that were started and not removed, oldest
+    /// first by id.
+    pub fn run_specs(&self) -> Vec<RunSpec> {
+        self.lock().runs.values().map(|r| r.spec.clone()).collect()
+    }
+
+    /// The runs that have not ended.
+    pub fn running_runs(&self) -> Vec<RunId> {
+        self.lock()
+            .runs
+            .iter()
+            .filter(|(_, r)| r.status == RunStatus::Running)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// The runs that were removed, in order.
+    pub fn removed_runs(&self) -> Vec<RunId> {
+        self.lock().removed_runs.clone()
+    }
+}
+
+fn write_fake_output(
+    top: &std::path::Path,
+    files: &[(String, String)],
+) -> std::io::Result<(u64, u64)> {
+    std::fs::create_dir_all(top)?;
+    let mut size = 0u64;
+    for (name, text) in files {
+        let path = top.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, text)?;
+        size += text.len() as u64;
+    }
+    Ok((size, files.len() as u64))
 }
 
 impl Backend for FakeBackend {
@@ -446,6 +606,151 @@ impl Backend for FakeBackend {
         let mut inner = self.lock();
         inner.calls.push(Call::RemoveSpace { space });
         inner.spaces.retain(|s| *s != space);
+        Ok(())
+    }
+
+    async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::StartRun { run: spec.run_id });
+        if inner.runs.contains_key(&spec.run_id) {
+            return Err(Error::new(
+                ErrorCode::RunLost,
+                format!("run `{}` was started twice", spec.run_id),
+            ));
+        }
+        let behaviour = inner
+            .queued_runs
+            .pop_front()
+            .unwrap_or_else(|| inner.run_behaviour.clone());
+        let (status, output) = match behaviour {
+            RunBehaviour::StartFails(error) => return Err(error),
+            RunBehaviour::Ends {
+                end,
+                exit_code,
+                output,
+            } => (RunStatus::Ended { end, exit_code }, output),
+            RunBehaviour::Hangs => (RunStatus::Running, FakeOutput::Files(Vec::new())),
+            RunBehaviour::SetupFails(message) => (
+                RunStatus::SetupFailed { message },
+                FakeOutput::Files(Vec::new()),
+            ),
+            RunBehaviour::Lost => (RunStatus::Lost, FakeOutput::Files(Vec::new())),
+        };
+        let run = RunRef {
+            run_id: spec.run_id,
+            instance_id: spec.instance_id.clone(),
+        };
+        inner.runs.insert(
+            spec.run_id,
+            FakeRun {
+                spec,
+                status,
+                output,
+                finished: None,
+            },
+        );
+        Ok(run)
+    }
+
+    async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
+        let inner = self.lock();
+        Ok(inner
+            .runs
+            .get(&run.run_id)
+            .map_or(RunStatus::Lost, |held| held.status.clone()))
+    }
+
+    async fn stop_run(&self, run: &RunRef, _grace: Duration) -> Result<()> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::StopRun { run: run.run_id });
+        if let Some(held) = inner.runs.get_mut(&run.run_id)
+            && held.status == RunStatus::Running
+        {
+            // What a stopped unit reports: no exit code of its own.
+            held.status = RunStatus::Ended {
+                end: RunEnd::Failed,
+                exit_code: None,
+            };
+        }
+        Ok(())
+    }
+
+    async fn finish_run(&self, run: &RunRef, keep_output: bool) -> Result<RunFinished> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::FinishRun {
+            run: run.run_id,
+            keep_output,
+        });
+        let Some(held) = inner.runs.get_mut(&run.run_id) else {
+            return Ok(RunFinished {
+                status: RunStatus::Lost,
+                output: OutputTree::None,
+            });
+        };
+        if let Some(finished) = &held.finished {
+            return Ok(finished.clone());
+        }
+        if held.status == RunStatus::Running {
+            return Err(Error::new(
+                ErrorCode::RunLost,
+                format!("run `{run}` is still running; a run is finished after it ended"),
+            ));
+        }
+        let succeeded = matches!(
+            held.status,
+            RunStatus::Ended {
+                end: RunEnd::Success,
+                ..
+            }
+        );
+        let output = match (&held.spec.output_path, &held.output) {
+            (Some(path), output) if keep_output && succeeded => match output {
+                FakeOutput::Files(files) => match write_fake_output(path, files) {
+                    Ok((size, files)) => OutputTree::Accepted {
+                        path: path.clone(),
+                        size,
+                        files,
+                    },
+                    Err(e) => {
+                        return Err(Error::new(
+                            ErrorCode::RunLost,
+                            format!("the fake backend cannot write an output: {e}"),
+                        ));
+                    }
+                },
+                FakeOutput::Refused(reason) => OutputTree::Refused {
+                    reason: reason.clone(),
+                },
+                FakeOutput::TooLarge(reason) => OutputTree::TooLarge {
+                    reason: reason.clone(),
+                },
+            },
+            _ => OutputTree::None,
+        };
+        let finished = RunFinished {
+            status: held.status.clone(),
+            output,
+        };
+        held.finished = Some(finished.clone());
+        Ok(finished)
+    }
+
+    async fn remove_run(&self, run: &RunRef) -> Result<()> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::RemoveRun { run: run.run_id });
+        if inner
+            .runs
+            .get(&run.run_id)
+            .is_some_and(|held| held.status == RunStatus::Running)
+        {
+            return Err(Error::new(
+                ErrorCode::RunLost,
+                format!("run `{run}` is still running; stop it first"),
+            ));
+        }
+        if inner.runs.remove(&run.run_id).is_some() {
+            inner.removed_runs.push(run.run_id);
+        }
         Ok(())
     }
 }

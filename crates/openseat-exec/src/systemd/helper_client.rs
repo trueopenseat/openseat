@@ -6,6 +6,8 @@ use super::protocol::{
     Reply, Request, Response, UnitInfo, decode_body, decode_len, encode_frame,
 };
 use openseat_types::error::{Error, ErrorCode};
+use openseat_types::id::{InstanceId, RunId};
+use openseat_types::spec::{RunFinished, RunStatus};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -172,7 +174,9 @@ impl HelperClient {
     pub async fn start(&self, operation: Operation) -> std::result::Result<(), HelperError> {
         debug_assert!(matches!(
             operation,
-            Operation::StartInstance { .. } | Operation::StartBuild { .. }
+            Operation::StartInstance { .. }
+                | Operation::StartBuild { .. }
+                | Operation::StartRun { .. }
         ));
         self.done(operation).await
     }
@@ -226,6 +230,40 @@ impl HelperClient {
         match self.call_within(Operation::Probe {}, limit).await? {
             Reply::Probes { checks } => Ok(checks),
             other => Err(unexpected("probe", &other)),
+        }
+    }
+
+    /// Asks what is known about a run.
+    pub async fn run_status(
+        &self,
+        instance_id: &InstanceId,
+    ) -> std::result::Result<RunStatus, HelperError> {
+        let operation = Operation::RunStatus {
+            instance_id: instance_id.clone(),
+        };
+        match self.call(operation).await? {
+            Reply::Run { status } => Ok(status),
+            other => Err(unexpected("run_status", &other)),
+        }
+    }
+
+    /// Finishes a run. The helper waits for the unit to be gone and walks
+    /// the output tree twice, so the answer is given more time.
+    pub async fn finish_run(
+        &self,
+        run_id: RunId,
+        instance_id: &InstanceId,
+        keep_output: bool,
+    ) -> std::result::Result<RunFinished, HelperError> {
+        let operation = Operation::FinishRun {
+            run_id,
+            instance_id: instance_id.clone(),
+            keep_output,
+        };
+        let limit = self.timeout + Duration::from_secs(120);
+        match self.call_within(operation, limit).await? {
+            Reply::RunFinished { finished } => Ok(finished),
+            other => Err(unexpected("finish_run", &other)),
         }
     }
 

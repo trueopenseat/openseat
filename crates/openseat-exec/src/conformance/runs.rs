@@ -1,0 +1,330 @@
+//! What every backend must do for runs of jobs. The cases run small shell
+//! scripts; a host needs `/bin/sh` and the usual tools in `/usr/bin`.
+
+use super::Harness;
+use crate::backend::{Backend, RunRef};
+use crate::runs::run_log;
+use openseat_types::id::{InstanceId, RunId, VersionId};
+use openseat_types::settings::Network;
+use openseat_types::spec::{Limits, OutputTree, RunEnd, RunFinished, RunSpec, RunStatus};
+use openseat_types::units::ByteSize;
+use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
+use std::time::{Duration, Instant};
+
+const LIMIT: Duration = Duration::from_secs(60);
+
+impl Harness {
+    /// A spec that runs this shell script in the harness's space, with a
+    /// working copy of the bundle and an output directory, named by the
+    /// variable `OUT`.
+    pub fn run_spec(&self, script: &str) -> RunSpec {
+        let run_id = RunId::new();
+        let work = self.layout.run_work(run_id);
+        let output = self.layout.run_output(run_id);
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());
+        env.insert("HOME".to_owned(), "/tmp/home".to_owned());
+        env.insert("OUT".to_owned(), output.to_string_lossy().into_owned());
+        env.insert("CONFORMANCE_MARK".to_owned(), "from the spec".to_owned());
+        RunSpec {
+            run_id,
+            instance_id: InstanceId::new(),
+            space_id: self.space,
+            version_id: VersionId::new(),
+            command: vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()],
+            env,
+            workdir: work.clone(),
+            bundle_path: self.bundle.clone(),
+            env_path: None,
+            interpreter_path: None,
+            space_data_path: self.layout.space_data(self.space),
+            work_path: Some(work),
+            output_path: Some(output),
+            tool_paths: Vec::new(),
+            limits: Limits {
+                cpu: 1.0,
+                memory: ByteSize::from_gib(1),
+                pids: 64,
+            },
+            network: Network::Deny,
+            loopback: false,
+            timeout: openseat_types::units::Duration::from_secs(120),
+        }
+    }
+}
+
+/// Waits until the run is no longer running and answers what it is then.
+pub async fn wait_ended<B: Backend>(backend: &B, run: &RunRef, limit: Duration) -> RunStatus {
+    let deadline = Instant::now() + limit;
+    loop {
+        let status = backend.run_status(run).await.expect("a run's status");
+        if status != RunStatus::Running {
+            return status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "run `{run}` is still running after {limit:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn log_of(harness: &Harness, run: &RunRef) -> String {
+    std::fs::read(run_log(harness.layout(), run.run_id))
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default()
+}
+
+/// Every case, one after the other.
+pub async fn run_all<B: Backend>(backend: &B, harness: &Harness) {
+    succeeds_and_hands_over_its_output(backend, harness).await;
+    reports_the_exit_code_of_a_failure(backend, harness).await;
+    ends_a_run_at_its_time_limit(backend, harness).await;
+    stops_a_run(backend, harness).await;
+    refuses_an_output_with_a_link(backend, harness).await;
+    drops_an_output_that_is_not_kept(backend, harness).await;
+    knows_nothing_of_a_run_it_never_had(backend).await;
+}
+
+pub async fn succeeds_and_hands_over_its_output<B: Backend>(backend: &B, harness: &Harness) {
+    let spec = harness.run_spec(
+        "set -e\n\
+         echo \"mark: $CONFORMANCE_MARK\"\n\
+         test -f test_server.py\n\
+         echo scratch > made-here.txt\n\
+         mkdir \"$OUT/sub\"\n\
+         echo '<p>hello</p>' > \"$OUT/index.html\"\n\
+         echo data > \"$OUT/sub/a.txt\"\n\
+         chmod 777 \"$OUT/sub/a.txt\"\n",
+    );
+    let output_path = spec.output_path.clone().unwrap();
+    let work_path = spec.work_path.clone().unwrap();
+    let run = backend
+        .start_run(spec.clone())
+        .await
+        .expect("the run starts");
+    assert_eq!(run.run_id, spec.run_id);
+    let status = wait_ended(backend, &run, LIMIT).await;
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            exit_code: Some(0)
+        },
+        "log: {}",
+        log_of(harness, &run)
+    );
+    assert!(
+        log_of(harness, &run).contains("mark: from the spec"),
+        "the run's output is in its log, and its environment is the spec's: {}",
+        log_of(harness, &run)
+    );
+    // The bundle itself was not written to.
+    assert!(!harness.bundle().join("made-here.txt").exists());
+
+    let finished = backend
+        .finish_run(&run, true)
+        .await
+        .expect("the run is finished");
+    assert_eq!(finished.status, status);
+    assert_eq!(
+        finished.output,
+        OutputTree::Accepted {
+            path: output_path.clone(),
+            size: 18,
+            files: 2
+        }
+    );
+    // The tree is the Hub's now, and nothing in it can be written.
+    let me = std::fs::metadata(harness.layout().data_dir())
+        .unwrap()
+        .uid();
+    for (path, mode) in [
+        (output_path.clone(), 0o700),
+        (output_path.join("sub"), 0o500),
+        (output_path.join("index.html"), 0o400),
+        (output_path.join("sub/a.txt"), 0o400),
+    ] {
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(meta.uid(), me, "{}", path.display());
+        assert_eq!(meta.mode() & 0o7777, mode, "{}", path.display());
+    }
+    assert_eq!(
+        std::fs::read_to_string(output_path.join("index.html")).unwrap(),
+        "<p>hello</p>\n"
+    );
+    assert!(!work_path.exists(), "the working copy is removed");
+
+    // Asked again, the answer is the same.
+    let again = backend.finish_run(&run, true).await.unwrap();
+    assert_eq!(again, finished);
+
+    backend.remove_run(&run).await.expect("the run is removed");
+    assert!(!harness.layout().run_scratch(run.run_id).exists());
+    assert!(!harness.layout().run_run_dir(&run.instance_id).exists());
+    assert_eq!(backend.run_status(&run).await.unwrap(), RunStatus::Lost);
+    backend
+        .remove_run(&run)
+        .await
+        .expect("removing twice is fine");
+    assert!(
+        run_log(harness.layout(), run.run_id).exists(),
+        "the log outlives the run"
+    );
+}
+
+pub async fn reports_the_exit_code_of_a_failure<B: Backend>(backend: &B, harness: &Harness) {
+    let spec = harness.run_spec("echo partial > \"$OUT/index.html\"; echo broken >&2; exit 3");
+    let output_path = spec.output_path.clone().unwrap();
+    let run = backend.start_run(spec).await.unwrap();
+    let status = wait_ended(backend, &run, LIMIT).await;
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Failed,
+            exit_code: Some(3)
+        }
+    );
+    assert!(log_of(harness, &run).contains("broken"));
+    // The output of a failed run is never handed over.
+    let finished = backend.finish_run(&run, true).await.unwrap();
+    assert_eq!(
+        finished,
+        RunFinished {
+            status,
+            output: OutputTree::None
+        }
+    );
+    assert!(!output_path.exists());
+    backend.remove_run(&run).await.unwrap();
+}
+
+pub async fn ends_a_run_at_its_time_limit<B: Backend>(backend: &B, harness: &Harness) {
+    let mut spec = harness.run_spec("echo started; sleep 300");
+    spec.timeout = openseat_types::units::Duration::from_secs(2);
+    let run = backend.start_run(spec).await.unwrap();
+    let started = Instant::now();
+    let status = wait_ended(backend, &run, LIMIT).await;
+    assert!(
+        matches!(
+            status,
+            RunStatus::Ended {
+                end: RunEnd::TimedOut,
+                ..
+            }
+        ),
+        "{status:?}"
+    );
+    assert!(started.elapsed() >= Duration::from_millis(1500));
+    let finished = backend.finish_run(&run, true).await.unwrap();
+    assert_eq!(finished.output, OutputTree::None);
+    backend.remove_run(&run).await.unwrap();
+}
+
+pub async fn stops_a_run<B: Backend>(backend: &B, harness: &Harness) {
+    let run = backend
+        .start_run(harness.run_spec("echo started; sleep 300"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(backend.run_status(&run).await.unwrap(), RunStatus::Running);
+    assert!(
+        backend.remove_run(&run).await.is_err(),
+        "a run that is going is not removed"
+    );
+    backend
+        .stop_run(&run, Duration::from_secs(2))
+        .await
+        .expect("the run is stopped");
+    let status = wait_ended(backend, &run, LIMIT).await;
+    // A stopped run never reads as a success with an exit code of 0: the
+    // Hub records the cancellation before it stops the run, and must not
+    // publish what a stopped run left.
+    assert!(
+        matches!(
+            status,
+            RunStatus::Ended { end, exit_code }
+                if end != RunEnd::Success && exit_code != Some(0)
+        ),
+        "{status:?}"
+    );
+    backend
+        .stop_run(&run, Duration::ZERO)
+        .await
+        .expect("stopping twice is fine");
+    let finished = backend.finish_run(&run, false).await.unwrap();
+    assert_eq!(finished.output, OutputTree::None);
+    backend.remove_run(&run).await.unwrap();
+}
+
+pub async fn refuses_an_output_with_a_link<B: Backend>(backend: &B, harness: &Harness) {
+    let spec =
+        harness.run_spec("echo ok > \"$OUT/index.html\"; ln -s /etc/passwd \"$OUT/passwd.html\"");
+    let output_path = spec.output_path.clone().unwrap();
+    let run = backend.start_run(spec).await.unwrap();
+    let status = wait_ended(backend, &run, LIMIT).await;
+    assert!(matches!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            ..
+        }
+    ));
+    let finished = backend.finish_run(&run, true).await.unwrap();
+    assert!(
+        matches!(&finished.output, OutputTree::Refused { reason } if reason.contains("passwd.html")),
+        "{finished:?}"
+    );
+    assert!(!output_path.exists(), "a refused output is removed");
+    backend.remove_run(&run).await.unwrap();
+}
+
+pub async fn drops_an_output_that_is_not_kept<B: Backend>(backend: &B, harness: &Harness) {
+    let spec = harness.run_spec("echo ok > \"$OUT/index.html\"");
+    let output_path = spec.output_path.clone().unwrap();
+    let run = backend.start_run(spec).await.unwrap();
+    wait_ended(backend, &run, LIMIT).await;
+    let finished = backend.finish_run(&run, false).await.unwrap();
+    assert_eq!(finished.output, OutputTree::None);
+    assert!(!output_path.exists());
+    backend.remove_run(&run).await.unwrap();
+}
+
+pub async fn knows_nothing_of_a_run_it_never_had<B: Backend>(backend: &B) {
+    let run = RunRef {
+        run_id: RunId::new(),
+        instance_id: InstanceId::new(),
+    };
+    assert_eq!(backend.run_status(&run).await.unwrap(), RunStatus::Lost);
+    backend.stop_run(&run, Duration::ZERO).await.unwrap();
+    backend.remove_run(&run).await.unwrap();
+}
+
+/// A run goes on while no Hub is there, and a new backend object reads
+/// how it ended.
+pub async fn outlives_the_backend_object<B: Backend>(make: impl Fn() -> B, harness: &Harness) {
+    let first = make();
+    let run = first
+        .start_run(harness.run_spec("sleep 2; echo late > \"$OUT/index.html\""))
+        .await
+        .unwrap();
+    assert_eq!(first.run_status(&run).await.unwrap(), RunStatus::Running);
+    drop(first);
+    let second = make();
+    assert_eq!(second.run_status(&run).await.unwrap(), RunStatus::Running);
+    let status = wait_ended(&second, &run, LIMIT).await;
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            exit_code: Some(0)
+        }
+    );
+    let finished = second.finish_run(&run, true).await.unwrap();
+    assert!(matches!(
+        finished.output,
+        OutputTree::Accepted { files: 1, .. }
+    ));
+    second.remove_run(&run).await.unwrap();
+}

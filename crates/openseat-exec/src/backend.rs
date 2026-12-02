@@ -3,9 +3,9 @@
 
 use crate::logs::LogStream;
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::id::{BuildId, InstanceId, SpaceId};
+use openseat_types::id::{BuildId, InstanceId, RunId, SpaceId};
 use openseat_types::plan::Readiness;
-use openseat_types::spec::{InstanceMetadata, InstanceSpec};
+use openseat_types::spec::{InstanceMetadata, InstanceSpec, RunFinished, RunSpec, RunStatus};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::future::Future;
@@ -192,6 +192,20 @@ impl InstanceRef {
 impl fmt::Display for InstanceRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.instance_id.fmt(f)
+    }
+}
+
+/// A run a backend was asked to start. A run has an instance id of its
+/// own, which names its unit and its runtime directory.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RunRef {
+    pub run_id: RunId,
+    pub instance_id: InstanceId,
+}
+
+impl fmt::Display for RunRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.run_id.fmt(f)
     }
 }
 
@@ -435,6 +449,36 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Removes a space's data directory. Succeeds when it does not exist.
     fn remove_space(&self, space: SpaceId) -> impl Future<Output = Result<()>> + Send;
+
+    /// Starts one run of a job. The backend makes the run's directories,
+    /// the working copy included, and gives the run its time limit. A run
+    /// is started once.
+    fn start_run(&self, spec: RunSpec) -> impl Future<Output = Result<RunRef>> + Send;
+
+    /// What is known about a run: running, ended and how, never got to
+    /// its program, or lost. It can be asked at any time, also by a Hub
+    /// that did not start the run.
+    fn run_status(&self, run: &RunRef) -> impl Future<Output = Result<RunStatus>> + Send;
+
+    /// Ends a run that is still going: asks, then ends it by force after
+    /// the grace period. A run that has ended already is left as it is.
+    fn stop_run(&self, run: &RunRef, grace: Duration) -> impl Future<Output = Result<()>> + Send;
+
+    /// Called once a run has ended. Answers how it ended and, if
+    /// `keep_output` is set and the run exited with code 0, checks the
+    /// output tree and hands it to the Hub read-only. The working copy,
+    /// and an output that is not kept or not accepted, are removed.
+    /// Asking again gives the same answer.
+    fn finish_run(
+        &self,
+        run: &RunRef,
+        keep_output: bool,
+    ) -> impl Future<Output = Result<RunFinished>> + Send;
+
+    /// Removes everything a run left on the host but its log. The Hub
+    /// asks for it once the run's end is in its database and an accepted
+    /// output was moved to its place.
+    fn remove_run(&self, run: &RunRef) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// A boxed future, as the object-safe interface returns.
@@ -464,6 +508,15 @@ pub trait DynBackend: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<LogStream>>;
     fn prepare_space(&self, space: SpaceId) -> BoxFuture<'_, Result<PathBuf>>;
     fn remove_space(&self, space: SpaceId) -> BoxFuture<'_, Result<()>>;
+    fn start_run(&self, spec: RunSpec) -> BoxFuture<'_, Result<RunRef>>;
+    fn run_status<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Result<RunStatus>>;
+    fn stop_run<'a>(&'a self, run: &'a RunRef, grace: Duration) -> BoxFuture<'a, Result<()>>;
+    fn finish_run<'a>(
+        &'a self,
+        run: &'a RunRef,
+        keep_output: bool,
+    ) -> BoxFuture<'a, Result<RunFinished>>;
+    fn remove_run<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Result<()>>;
 }
 
 impl<T: Backend> DynBackend for T {
@@ -512,6 +565,25 @@ impl<T: Backend> DynBackend for T {
     }
     fn remove_space(&self, space: SpaceId) -> BoxFuture<'_, Result<()>> {
         Box::pin(Backend::remove_space(self, space))
+    }
+    fn start_run(&self, spec: RunSpec) -> BoxFuture<'_, Result<RunRef>> {
+        Box::pin(Backend::start_run(self, spec))
+    }
+    fn run_status<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Result<RunStatus>> {
+        Box::pin(Backend::run_status(self, run))
+    }
+    fn stop_run<'a>(&'a self, run: &'a RunRef, grace: Duration) -> BoxFuture<'a, Result<()>> {
+        Box::pin(Backend::stop_run(self, run, grace))
+    }
+    fn finish_run<'a>(
+        &'a self,
+        run: &'a RunRef,
+        keep_output: bool,
+    ) -> BoxFuture<'a, Result<RunFinished>> {
+        Box::pin(Backend::finish_run(self, run, keep_output))
+    }
+    fn remove_run<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Result<()>> {
+        Box::pin(Backend::remove_run(self, run))
     }
 }
 

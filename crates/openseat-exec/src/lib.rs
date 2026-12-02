@@ -8,6 +8,7 @@
 //!   helper.
 //! * [`env`]: environment keys and builds; [`build_proxy`]: the proxy that
 //!   limits a build's network.
+//! * [`runs`]: what the backends share for runs of jobs.
 //! * [`conformance`]: the tests every backend must pass.
 
 pub mod backend;
@@ -19,11 +20,12 @@ pub mod logs;
 pub mod probe;
 mod proc;
 pub mod process;
+pub mod runs;
 pub mod systemd;
 
 pub use backend::{
     Backend, BoxFuture, Capabilities, Check, DynBackend, EnvKind, EnvironmentRef, EnvironmentSpec,
     Established, ExitReason, InstanceRef, Interpreter, ListedInstance, ListenMode, LogSink,
-    ProbeResult, Protection, ProtectionReport, Status,
+    ProbeResult, Protection, ProtectionReport, RunRef, Status,
 };
 pub use logs::{LogLine, LogStream};

@@ -14,16 +14,19 @@
 
 use crate::backend::{
     Backend, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Established, ExitReason,
-    InstanceRef, ListedInstance, LogSink, ProbeResult, Status, io_error, unknown_instance,
+    InstanceRef, ListedInstance, LogSink, ProbeResult, RunRef, Status, io_error, unknown_instance,
 };
 use crate::env::{BuildSettings, EnvBuilder, LocalRunner};
 use crate::logs::{self, LogStream};
 use crate::probe;
 use crate::proc::{Liveness, liveness, read_stat, signal_group};
+use crate::runs::{self, OutputLimits};
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{InstanceId, SpaceId};
 use openseat_types::paths::Layout;
-use openseat_types::spec::{InstanceMetadata, InstanceSpec};
+use openseat_types::spec::{
+    InstanceMetadata, InstanceSpec, OutputTree, RunEnd, RunFinished, RunSpec, RunStatus,
+};
 use rustix::process::{Pid, Signal};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -86,6 +89,7 @@ pub struct ProcessBackend {
     /// The instances this process started and whose exit it has yet to
     /// record. For these, "the process is gone" is not yet "lost".
     recording: Arc<Mutex<HashSet<InstanceId>>>,
+    output_limits: OutputLimits,
 }
 
 impl ProcessBackend {
@@ -100,7 +104,16 @@ impl ProcessBackend {
             options,
             builder,
             recording: Arc::new(Mutex::new(HashSet::new())),
+            output_limits: OutputLimits::default(),
         }
+    }
+
+    /// Sets the largest output a run may publish (`limits.output_size`,
+    /// `limits.output_files`).
+    #[must_use]
+    pub fn with_output_limits(mut self, limits: OutputLimits) -> Self {
+        self.output_limits = limits;
+        self
     }
 
     /// The environment builder, for planning a build before `prepare`.
@@ -403,6 +416,251 @@ impl Backend for ProcessBackend {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(io_error("cannot remove the space's data directory", &e)),
         }
+    }
+
+    async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
+        let run = RunRef {
+            run_id: spec.run_id,
+            instance_id: spec.instance_id.clone(),
+        };
+        let Some((program, args)) = spec.command.split_first() else {
+            return Err(Error::new(ErrorCode::RunFailed, "the run command is empty"));
+        };
+        let dir = self.layout.run_run_dir(&spec.instance_id);
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| io_error("cannot create the runtime directory", &e))?;
+        }
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| io_error("cannot create the run's runtime directory", &e))?;
+        let started = runs::prepare_scratch(&self.layout, &spec)
+            .map_err(|e| io_error("cannot make the run's directories", &e))
+            .and_then(|()| self.spawn_run(&spec, program, args, &dir));
+        if started.is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = runs::remove_scratch(&self.layout, spec.run_id);
+        }
+        started.map(|()| run)
+    }
+
+    async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
+        let dir = self.layout.run_run_dir(&run.instance_id);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            if let Some(result) = read_json::<RunResultFile>(&dir.join(RUN_RESULT_FILE)) {
+                return Ok(RunStatus::Ended {
+                    end: result.end,
+                    exit_code: result.exit_code,
+                });
+            }
+            let Some(state) = read_json::<RunStateFile>(&dir.join(RUN_STATE_FILE)) else {
+                return Ok(RunStatus::Lost);
+            };
+            match liveness(state.pid, state.start_time) {
+                Liveness::Alive => {
+                    // A run whose Hub went away has nobody to end it at
+                    // its time limit. This backend is for testing only;
+                    // the limit is applied when the run is next looked at.
+                    if !self.is_recording(&run.instance_id) && now_ms() > state.deadline_ms {
+                        end_process(state.pid, state.start_time, Duration::ZERO).await?;
+                        let result = RunResultFile {
+                            end: RunEnd::TimedOut,
+                            exit_code: None,
+                        };
+                        write_json(&dir.join(RUN_RESULT_FILE), &result)
+                            .map_err(|e| io_error("cannot record the run's result", &e))?;
+                        continue;
+                    }
+                    return Ok(RunStatus::Running);
+                }
+                // Ended, and the record of it is being written.
+                _ if self.is_recording(&run.instance_id) && Instant::now() < deadline => {
+                    tokio::time::sleep(POLL).await;
+                }
+                _ => return Ok(RunStatus::Lost),
+            }
+        }
+    }
+
+    async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
+        let dir = self.layout.run_run_dir(&run.instance_id);
+        if let Some(state) = read_json::<RunStateFile>(&dir.join(RUN_STATE_FILE))
+            && read_json::<RunResultFile>(&dir.join(RUN_RESULT_FILE)).is_none()
+        {
+            end_process(state.pid, state.start_time, grace).await?;
+        }
+        Ok(())
+    }
+
+    async fn finish_run(&self, run: &RunRef, keep_output: bool) -> Result<RunFinished> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut status = Backend::run_status(self, run).await?;
+        while status == RunStatus::Running {
+            if Instant::now() >= deadline {
+                return Err(Error::new(
+                    ErrorCode::RunLost,
+                    format!("run `{run}` is still running; a run is finished after it ended"),
+                ));
+            }
+            tokio::time::sleep(POLL).await;
+            status = Backend::run_status(self, run).await?;
+        }
+        let _ = runs::remove_tree(&self.layout.run_work(run.run_id));
+        let output = self.layout.run_output(run.run_id);
+        let succeeded = matches!(
+            status,
+            RunStatus::Ended {
+                end: RunEnd::Success,
+                ..
+            }
+        );
+        let output = if !output.exists() {
+            OutputTree::None
+        } else if keep_output && succeeded {
+            runs::check_output(&output, self.output_limits)
+        } else {
+            let _ = runs::remove_tree(&output);
+            OutputTree::None
+        };
+        Ok(RunFinished { status, output })
+    }
+
+    async fn remove_run(&self, run: &RunRef) -> Result<()> {
+        if Backend::run_status(self, run).await? == RunStatus::Running {
+            return Err(Error::new(
+                ErrorCode::RunLost,
+                format!("run `{run}` is still running; stop it first"),
+            ));
+        }
+        runs::remove_scratch(&self.layout, run.run_id)
+            .map_err(|e| io_error("cannot remove the run's directory", &e))?;
+        match std::fs::remove_dir_all(self.layout.run_run_dir(&run.instance_id)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(io_error("cannot remove the run's runtime directory", &e))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+const RUN_STATE_FILE: &str = "run.json";
+const RUN_RESULT_FILE: &str = "result.json";
+
+/// What is kept about a run that was started.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct RunStateFile {
+    pid: i32,
+    start_time: u64,
+    /// When the run's time is up: milliseconds since the Unix epoch.
+    deadline_ms: u64,
+}
+
+/// How a run ended, written by the process that started it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RunResultFile {
+    end: RunEnd,
+    exit_code: Option<i32>,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+impl ProcessBackend {
+    fn spawn_run(&self, spec: &RunSpec, program: &str, args: &[String], dir: &Path) -> Result<()> {
+        let log_path = runs::run_log(&self.layout, spec.run_id);
+        let open_log = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .map_err(|e| io_error("cannot open the run's log file", &e))
+        };
+        let mut command = tokio::process::Command::new(program);
+        command
+            .args(args)
+            .env_clear()
+            .envs(&spec.env)
+            .current_dir(&spec.workdir)
+            .stdin(Stdio::null())
+            .stdout(open_log()?)
+            .stderr(open_log()?)
+            .process_group(0)
+            .kill_on_drop(false);
+        let mut child = command.spawn().map_err(|e| {
+            Error::new(
+                ErrorCode::RunFailed,
+                format!(
+                    "cannot run `{program}` in `{}`: {e}",
+                    spec.workdir.display()
+                ),
+            )
+        })?;
+        let pid = child.id().and_then(|pid| i32::try_from(pid).ok());
+        let identity = pid.and_then(|pid| read_stat(pid).map(|stat| (pid, stat.start_time)));
+        let Some((pid, start_time)) = identity else {
+            let _ = child.start_kill();
+            return Err(Error::new(
+                ErrorCode::RunLost,
+                "cannot read the new process's start time from /proc",
+            ));
+        };
+        let timeout = spec.timeout.as_std();
+        let state = RunStateFile {
+            pid,
+            start_time,
+            deadline_ms: now_ms().saturating_add(spec.timeout.as_millis()),
+        };
+        if let Err(e) = write_json(&dir.join(RUN_STATE_FILE), &state) {
+            signal_group(pid, Signal::KILL);
+            return Err(io_error("cannot write the run's state file", &e));
+        }
+        if self.options.limit_address_space {
+            limit_address_space(pid, spec.limits.memory.as_bytes());
+        }
+        let result_path = dir.join(RUN_RESULT_FILE);
+        let state_path = dir.join(RUN_STATE_FILE);
+        let recording = Arc::clone(&self.recording);
+        let id = spec.instance_id.clone();
+        lock(&recording).insert(id.clone());
+        tokio::spawn(async move {
+            use std::os::unix::process::ExitStatusExt;
+            let result = match tokio::time::timeout(timeout, child.wait()).await {
+                Ok(Ok(status)) => Some(RunResultFile {
+                    end: if status.code() == Some(0) {
+                        RunEnd::Success
+                    } else {
+                        RunEnd::Failed
+                    },
+                    exit_code: status.code().filter(|_| status.signal().is_none()),
+                }),
+                Ok(Err(_)) => None,
+                Err(_) => {
+                    // The time limit: the whole group, by force.
+                    signal_group(pid, Signal::KILL);
+                    let _ = child.wait().await;
+                    Some(RunResultFile {
+                        end: RunEnd::TimedOut,
+                        exit_code: None,
+                    })
+                }
+            };
+            // What the run left running in its group ends with it, as the
+            // processes of a unit do.
+            signal_group(pid, Signal::KILL);
+            if let Some(result) = result
+                && read_json::<RunStateFile>(&state_path).is_some_and(|s| s == state)
+                && read_json::<RunResultFile>(&result_path).is_none()
+            {
+                let _ = write_json(&result_path, &result);
+            }
+            lock(&recording).remove(&id);
+        });
+        Ok(())
     }
 }
 
