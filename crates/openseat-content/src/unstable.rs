@@ -10,17 +10,14 @@
 /// in a notice.
 const ARGUMENTS: &[(&str, &str)] = &[
     ("loopback", "run(loopback = ...)"),
-    ("build", "build = [...] (not provided by this release)"),
-    ("health", "health = ... (not provided by this release)"),
-    ("warmup", "warmup = ... (not provided by this release)"),
-    (
-        "base_path_header",
-        "routing(base_path_header = ...) (not provided by this release)",
-    ),
+    ("build", "build = [step(...)]"),
+    ("health", "health = http_get(...)"),
+    ("warmup", "warmup = http_get(...)"),
+    ("base_path_header", "routing(base_path_header = ...)"),
 ];
 
 /// The functions that are unstable parts.
-const CALLS: &[(&str, &str)] = &[("step", "step() (not provided by this release)")];
+const CALLS: &[(&str, &str)] = &[("step", "build = [step(...)]")];
 
 /// Skips a string literal that starts at `at`, where `bytes[at]` is its
 /// quote. Returns the index after it.
@@ -119,14 +116,11 @@ mod tests {
         let text = "p = service_plan(\n    health=http_get(path = \"/\"),\n    warmup = None,\n)";
         assert_eq!(
             scan(text),
-            [
-                "health = ... (not provided by this release)",
-                "warmup = ... (not provided by this release)"
-            ]
+            ["health = http_get(...)", "warmup = http_get(...)"]
         );
         assert_eq!(
             scan("x = [step(command = [\"make\"])]"),
-            ["step() (not provided by this release)"]
+            ["build = [step(...)]"]
         );
     }
 

@@ -226,6 +226,9 @@ mod tests {
 
     fn plan() -> Plan {
         Plan {
+            health: None,
+            warmup: None,
+            build: Vec::new(),
             plan_version: PLAN_VERSION,
             slot_unit: SlotUnit::Session,
             environment: EnvironmentPlan::PythonUv {

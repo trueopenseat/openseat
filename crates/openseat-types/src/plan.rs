@@ -79,7 +79,7 @@ pub enum Readiness {
 }
 
 /// What the proxy must support for the type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Routing {
     pub websocket: bool,
@@ -95,6 +95,12 @@ pub struct Routing {
     /// deployment fails with `plan.mode_unsupported`.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub path_prefix: bool,
+    /// A request header in which the proxy passes the path prefix of the
+    /// space's address to the application: the value is the prefix
+    /// without a slash at its end, and empty where the space is served
+    /// at the root of a host. Unstable part of the interface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_path_header: Option<String>,
 }
 
 impl Routing {
@@ -105,8 +111,272 @@ impl Routing {
             websocket,
             strip_prefix: true,
             path_prefix: true,
+            base_path_header: None,
         }
     }
+}
+
+/// The request headers a plan may not name as its base-path header:
+/// those of one connection, those the Hub sets or reads itself, and
+/// those that carry who is asking.
+const RESERVED_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+    "content-length",
+    "content-type",
+    "content-encoding",
+    "expect",
+    "cookie",
+    "set-cookie",
+    "authorization",
+    "forwarded",
+    "via",
+    "origin",
+    "referer",
+    "range",
+    "accept",
+    "accept-encoding",
+    "accept-language",
+    "user-agent",
+    "traceparent",
+    "tracestate",
+    "baggage",
+];
+
+/// Why `name` cannot be a plan's base-path header, or `None` if it can.
+/// A name is a token of RFC 9110 of at most 64 bytes. It is not a header
+/// of one connection, not one the Hub sets or reads (`X-Forwarded-*`,
+/// `X-Openseat-*`, `X-Request-Id`, `Sec-*`, `Proxy-*`), and not one that
+/// carries who is asking (`Authorization`, `Cookie`, `X-Remote-*`,
+/// `X-Auth-*`, `X-User*`).
+pub fn base_path_header_refused(name: &str) -> Option<&'static str> {
+    let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    if name.is_empty() || name.len() > 64 || !name.bytes().all(token) {
+        return Some("is not a header name: a name is letters, digits and `-`, at most 64 bytes");
+    }
+    let lower = name.to_ascii_lowercase();
+    if RESERVED_HEADERS.contains(&lower.as_str()) {
+        return Some("is a header with a meaning of its own, which the proxy does not replace");
+    }
+    const HUB: &[&str] = &["x-forwarded-", "x-openseat-", "sec-", "proxy-", "x-real-ip"];
+    if HUB.iter().any(|p| lower.starts_with(p)) || lower == "x-request-id" {
+        return Some("is a header the Hub sets or reads itself");
+    }
+    const IDENTITY: &[&str] = &["x-remote-", "x-auth-", "x-user", "remote-", "x-webauth-"];
+    if IDENTITY.iter().any(|p| lower.starts_with(p)) {
+        return Some("is a header that says who is asking");
+    }
+    None
+}
+
+/// One request the Hub sends to an instance after its readiness check
+/// passed and before it is marked ready. Unstable part of the interface.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Warmup {
+    pub path: String,
+    pub expect_status: Vec<u16>,
+    /// How long the one request may take. `None`: five seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<Duration>,
+}
+
+/// One extra command of an environment's build, run in the build sandbox
+/// after the environment is restored. Texts may contain `{env}` and
+/// `{bundle}`. Unstable part of the interface.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanStep {
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+/// The most extra build steps of one plan.
+pub const MAX_BUILD_STEPS: usize = 8;
+/// The most arguments of one build step, the program included.
+pub const MAX_STEP_ARGUMENTS: usize = 64;
+/// The most bytes of one argument or one value of a build step.
+pub const MAX_STEP_TEXT: usize = 4096;
+/// The most variables of one build step.
+pub const MAX_STEP_VARIABLES: usize = 32;
+
+/// The shortest and the longest interval of a health check.
+pub const HEALTH_INTERVAL_MIN_MS: u64 = 1000;
+pub const HEALTH_INTERVAL_MAX_MS: u64 = 3_600_000;
+/// The longest time one health check may take.
+pub const HEALTH_TIMEOUT_MAX_MS: u64 = 60_000;
+/// The longest time the warm-up request may take.
+pub const WARMUP_TIMEOUT_MAX_MS: u64 = 600_000;
+
+/// Whether a build step may set the variable `name`. A step cannot
+/// replace what the build sandbox sets itself: where its home and its
+/// temporary files are, where programs are looked for, the proxy that is
+/// its only way out, and what steers the restore tools and the loader.
+pub fn step_variable_allowed(name: &str) -> bool {
+    let mut chars = name.chars();
+    let named = name.len() <= 255
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let upper = name.to_ascii_uppercase();
+    const EXACT: &[&str] = &["HOME", "TMPDIR", "PATH", "LANG", "CURL_CA_BUNDLE", "USER"];
+    const PREFIXES: &[&str] = &[
+        "LD_",
+        "UV_",
+        "RENV_",
+        "R_",
+        "PIP_",
+        "SSL_CERT_",
+        "OPENSEAT_",
+    ];
+    named
+        && !EXACT.contains(&upper.as_str())
+        && !upper.ends_with("_PROXY")
+        && !PREFIXES.iter().any(|p| upper.starts_with(p))
+}
+
+/// The values of the placeholders of a build step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepPlaces<'a> {
+    /// `{env}`: the environment's directory.
+    pub env: &'a str,
+    /// `{bundle}`: the directory of the unpacked bundle, which a step can
+    /// read and not write.
+    pub bundle: &'a str,
+}
+
+impl StepPlaces<'_> {
+    /// Replaces `{env}` and `{bundle}`; `{{` and `}}` stand for the
+    /// braces. Any other placeholder is an error.
+    pub fn substitute(&self, text: &str) -> Result<String> {
+        let places = Placeholders {
+            socket: None,
+            base_path: String::new(),
+            env: self.env.to_owned(),
+            bundle: self.bundle.to_owned(),
+            space_data: String::new(),
+            r: None,
+            output: None,
+            tools: Tools::default(),
+        };
+        let bad = |message: String| Error::new(ErrorCode::PlanScriptError, message);
+        let plain = text.replace("{{", "");
+        for other in ["{base_path}", "{space_data}", "{socket}", "{output}", "{r}"] {
+            if plain.contains(other) {
+                return Err(bad(format!(
+                    "`{text}` uses `{other}`; a build step knows `{{env}}` and `{{bundle}}` only"
+                )));
+            }
+        }
+        if plain.contains("{tool:") {
+            return Err(bad(format!(
+                "`{text}` names a tool; a build step knows `{{env}}` and `{{bundle}}` only"
+            )));
+        }
+        places.substitute(text)
+    }
+}
+
+/// Checks the extra build steps of a plan: how many, how long, which
+/// variables, and that every program is named by a path that starts with
+/// `{env}`, `{bundle}` or `/usr/`, so that no step depends on where
+/// programs are looked for.
+pub fn validate_steps(steps: &[PlanStep]) -> Result<()> {
+    let bad = |message: String| Error::new(ErrorCode::PlanScriptError, message);
+    if steps.len() > MAX_BUILD_STEPS {
+        return Err(bad(format!(
+            "the plan has {} build steps; at most {MAX_BUILD_STEPS} are allowed",
+            steps.len()
+        )));
+    }
+    let probe = StepPlaces {
+        env: "/e",
+        bundle: "/b",
+    };
+    for (n, step) in steps.iter().enumerate() {
+        let n = n + 1;
+        if step.command.is_empty() || step.command.len() > MAX_STEP_ARGUMENTS {
+            return Err(bad(format!(
+                "build step {n} has {} arguments; 1 to {MAX_STEP_ARGUMENTS} are allowed",
+                step.command.len()
+            )));
+        }
+        if step.env.len() > MAX_STEP_VARIABLES {
+            return Err(bad(format!(
+                "build step {n} sets more than {MAX_STEP_VARIABLES} variables"
+            )));
+        }
+        for text in step.command.iter().chain(step.env.values()) {
+            if text.len() > MAX_STEP_TEXT || text.contains('\0') {
+                return Err(bad(format!(
+                    "build step {n} has a text that is longer than {MAX_STEP_TEXT} bytes or \
+                     holds a NUL character"
+                )));
+            }
+            probe.substitute(text)?;
+        }
+        for name in step.env.keys() {
+            if !step_variable_allowed(name) {
+                return Err(bad(format!(
+                    "build step {n} sets `{}`, which a build step may not set: the build \
+                     sandbox sets it itself, or it is not a name for a variable",
+                    name.escape_default()
+                )));
+            }
+        }
+        let program = &step.command[0];
+        let placed = ["{env}/", "{bundle}/", "/usr/"]
+            .iter()
+            .any(|start| program.starts_with(start));
+        let resolved = probe.substitute(program)?;
+        if !placed || !is_plain_absolute(&resolved) {
+            return Err(bad(format!(
+                "the program of build step {n} is `{}`; it must be a path that starts with \
+                 `{{env}}/`, `{{bundle}}/` or `/usr/`, without `..`",
+                program.escape_default()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `path` is absolute with plain parts: no `..`, no `.`, no empty
+/// part.
+pub fn is_plain_absolute(path: &str) -> bool {
+    path.strip_prefix('/').is_some_and(is_plain_relative)
+}
+
+fn check_http(what: &str, path: &str, expect_status: &[u16]) -> Result<()> {
+    let bad = |message: String| Error::new(ErrorCode::PlanScriptError, message);
+    if !path.starts_with('/') || path.starts_with("//") {
+        return Err(bad(format!(
+            "the {what} path `{path}` does not start with one `/`"
+        )));
+    }
+    if path.len() > 1024 || path.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(bad(format!(
+            "the {what} path must be at most 1024 bytes, without spaces or control characters"
+        )));
+    }
+    if expect_status.is_empty()
+        || expect_status.len() > 64
+        || expect_status.iter().any(|s| !(100..600).contains(s))
+    {
+        return Err(bad(format!(
+            "the {what} needs between 1 and 64 statuses, each between 100 and 599"
+        )));
+    }
+    Ok(())
 }
 
 const fn yes() -> bool {
@@ -131,6 +401,20 @@ pub struct Plan {
     /// The content type's defaults for space settings.
     #[serde(default)]
     pub defaults: SpaceSettings,
+    /// A check repeated while an instance is ready. An instance that
+    /// fails it `health_failures` times in a row counts as crashed.
+    /// Unstable part of the interface; left out when there is none, so
+    /// that a plan without one keeps its spec hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<Readiness>,
+    /// One request before an instance is marked ready. Unstable part of
+    /// the interface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup: Option<Warmup>,
+    /// Extra commands of the environment's build. Unstable part of the
+    /// interface.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build: Vec<PlanStep>,
 }
 
 impl Plan {
@@ -168,6 +452,51 @@ impl Plan {
                 "the readiness interval and timeout must be greater than zero".to_owned(),
             ));
         }
+        if let Some(Readiness::HttpGet {
+            path,
+            expect_status,
+            interval,
+            timeout,
+        }) = &self.health
+        {
+            check_http("health check", path, expect_status)?;
+            if !(HEALTH_INTERVAL_MIN_MS..=HEALTH_INTERVAL_MAX_MS).contains(&interval.as_millis()) {
+                return Err(bad(
+                    "the interval of the health check must be between 1 second and 1 hour"
+                        .to_owned(),
+                ));
+            }
+            if timeout.is_some_and(|t| t.as_millis() == 0 || t.as_millis() > HEALTH_TIMEOUT_MAX_MS)
+            {
+                return Err(bad(
+                    "the timeout of the health check must be greater than zero and at most 60 \
+                     seconds"
+                        .to_owned(),
+                ));
+            }
+        }
+        if let Some(warmup) = &self.warmup {
+            check_http("warm-up", &warmup.path, &warmup.expect_status)?;
+            if warmup
+                .timeout
+                .is_some_and(|t| t.as_millis() == 0 || t.as_millis() > WARMUP_TIMEOUT_MAX_MS)
+            {
+                return Err(bad(
+                    "the timeout of the warm-up request must be greater than zero and at most \
+                     10 minutes"
+                        .to_owned(),
+                ));
+            }
+        }
+        if let Some(header) = &self.routing.base_path_header
+            && let Some(why) = base_path_header_refused(header)
+        {
+            return Err(bad(format!(
+                "the base-path header `{}` {why}",
+                header.escape_default()
+            )));
+        }
+        validate_steps(&self.build)?;
         // Every placeholder must be known, whatever its value will be.
         let probe = Placeholders::probe();
         for text in self.texts() {
@@ -252,6 +581,10 @@ pub struct JobPlan {
     /// The content type's defaults for space settings.
     #[serde(default)]
     pub defaults: SpaceSettings,
+    /// Extra commands of the environment's build. Unstable part of the
+    /// interface.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build: Vec<PlanStep>,
 }
 
 /// Whether `path` is a relative path of plain parts: no `..`, no `.`, no
@@ -289,6 +622,14 @@ impl JobPlan {
                 index.escape_default()
             )));
         }
+        if !self.build.is_empty() && self.environment.is_none() {
+            return Err(bad(
+                "the plan has build steps but no environment; build steps run after an \
+                 environment is restored"
+                    .to_owned(),
+            ));
+        }
+        validate_steps(&self.build)?;
         if self.run_on_deploy && self.outputs.is_none() {
             return Err(bad(
                 "`run_on_deploy` is set, but the plan declares no outputs".to_owned(),
@@ -371,6 +712,14 @@ impl VersionPlan {
         match self {
             VersionPlan::Service(plan) => &plan.defaults,
             VersionPlan::Job(plan) => &plan.defaults,
+        }
+    }
+
+    /// The extra build steps of the plan's environment.
+    pub fn build(&self) -> &[PlanStep] {
+        match self {
+            VersionPlan::Service(plan) => &plan.build,
+            VersionPlan::Job(plan) => &plan.build,
         }
     }
 
@@ -570,6 +919,9 @@ mod tests {
 
     pub(crate) fn fastapi_plan() -> Plan {
         Plan {
+            health: None,
+            warmup: None,
+            build: Vec::new(),
             plan_version: PLAN_VERSION,
             slot_unit: SlotUnit::Request,
             environment: EnvironmentPlan::PythonUv {
@@ -714,6 +1066,7 @@ mod tests {
 
     pub(crate) fn quarto_plan() -> JobPlan {
         JobPlan {
+            build: Vec::new(),
             kind: JobMark::Job,
             plan_version: PLAN_VERSION,
             environment: Some(EnvironmentPlan::RRenv {

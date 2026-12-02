@@ -6,7 +6,7 @@ use crate::builtins::{CAPACITY_SETTINGS, KIND, SESSION_SETTINGS};
 use crate::engine::Listing;
 use openseat_types::plan::{
     EnvironmentPlan, JobMark, JobPlan, LaunchPlan, Listen, OutputsPlan, PLAN_VERSION, Plan,
-    Readiness, Routing, RunPlan, SlotUnit, VersionPlan, Workdir,
+    PlanStep, Readiness, Routing, RunPlan, SlotUnit, VersionPlan, Warmup, Workdir,
 };
 use openseat_types::project::RuntimeTable;
 use openseat_types::settings::{CapacitySettings, SessionSettings, SpaceSettings};
@@ -617,6 +617,7 @@ fn job_plan_from(value: &Json, listing: &Listing) -> Result<JobPlan, Error> {
         outputs,
         run_on_deploy,
         defaults,
+        build: steps(object, "job_plan").map_err(script)?,
     };
     plan.validate()?;
     Ok(plan)
@@ -656,7 +657,58 @@ fn launch(object: &Object) -> Result<LaunchPlan, String> {
     })
 }
 
+/// The extra build steps of a plan: `build`, a list of `step(...)`.
+fn steps(object: &Object, function: &str) -> Result<Vec<PlanStep>, String> {
+    let list = match object.get("build") {
+        None | Some(Json::Null) => return Ok(Vec::new()),
+        Some(Json::Array(list)) => list,
+        Some(_) => return Err(format!("{function}(): `build` must be a list of step(...)")),
+    };
+    if list.len() > openseat_types::plan::MAX_BUILD_STEPS {
+        return Err(format!(
+            "{function}(): `build` has {} steps; at most {} are allowed",
+            list.len(),
+            openseat_types::plan::MAX_BUILD_STEPS
+        ));
+    }
+    list.iter()
+        .map(|step| {
+            let step = made_by(Some(step), &["step"], "build")
+                .map_err(|_| format!("{function}(): `build` must be a list of step(...)"))?;
+            Ok(PlanStep {
+                command: command(step, "step")?,
+                env: variables(step, "step")?,
+            })
+        })
+        .collect()
+}
+
+/// The one warm-up request: `http_get` without an interval.
+fn warmup(object: &Object) -> Result<Warmup, String> {
+    if object.get("interval").is_some_and(|v| !v.is_null()) {
+        return Err(
+            "http_get(): the warm-up is one request and has no `interval`; leave it out".to_owned(),
+        );
+    }
+    let mut with_interval = object.clone();
+    with_interval.insert("interval".to_owned(), Json::String("1s".to_owned()));
+    let Readiness::HttpGet {
+        path,
+        expect_status,
+        timeout,
+        ..
+    } = readiness(&with_interval)?;
+    Ok(Warmup {
+        path,
+        expect_status,
+        timeout,
+    })
+}
+
 fn readiness(object: &Object) -> Result<Readiness, String> {
+    if object.get("interval").is_none_or(Json::is_null) {
+        return Err("http_get() needs `interval` here: how often the check is repeated".to_owned());
+    }
     let path = text(object, "http_get", "path")?;
     if path.len() > 1024 || path.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(
@@ -763,12 +815,30 @@ fn service_plan_from(slot_unit: SlotUnit, value: &Json, listing: &Listing) -> Re
         .ok_or_else(|| script("routing(): `websocket` must be True or False".to_owned()))?;
     // Both are true unless the type says otherwise.
     let unless_false = |name: &str| routing.get(name).and_then(Json::as_bool).unwrap_or(true);
+    let base_path_header = optional_text(routing, "routing", "base_path_header")
+        .map_err(script)?
+        .map(str::to_owned);
     let routing = Routing {
         websocket,
         strip_prefix: unless_false("strip_prefix"),
         path_prefix: unless_false("path_prefix"),
+        base_path_header,
     };
     let defaults = defaults(object.get("defaults")).map_err(script)?;
+    let health = match object.get("health") {
+        None | Some(Json::Null) => None,
+        some => Some(
+            self::readiness(made_by(some, &["http_get"], "health").map_err(in_plan)?)
+                .map_err(script)?,
+        ),
+    };
+    let warmup = match object.get("warmup") {
+        None | Some(Json::Null) => None,
+        some => {
+            Some(warmup(made_by(some, &["http_get"], "warmup").map_err(in_plan)?).map_err(script)?)
+        }
+    };
+    let build = steps(object, "service_plan").map_err(script)?;
 
     let plan = Plan {
         plan_version: PLAN_VERSION,
@@ -778,6 +848,9 @@ fn service_plan_from(slot_unit: SlotUnit, value: &Json, listing: &Listing) -> Re
         readiness,
         routing,
         defaults,
+        health,
+        warmup,
+        build,
     };
     plan.validate()?;
     // `{r}` has a value only where the environment is R.

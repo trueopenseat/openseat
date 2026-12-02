@@ -68,24 +68,6 @@ fn list_of(names: &[&str]) -> String {
         .join(", ")
 }
 
-/// Unstable parts of the interface that this release names and does not
-/// provide: a definition that passes one is told so, and not that the
-/// argument is unknown.
-const NOT_PROVIDED: &[(&str, &str)] = &[
-    ("service_plan", "build"),
-    ("service_plan", "health"),
-    ("service_plan", "warmup"),
-    ("job_plan", "build"),
-    ("routing", "base_path_header"),
-];
-
-fn not_provided(what: &str) -> String {
-    format!(
-        "{what} is an unstable part of the content-type interface that this release does not \
-         provide; leave it out"
-    )
-}
-
 /// Checks the names of keyword arguments and builds the struct. A missing
 /// optional argument becomes `None`, so that every struct of one kind has
 /// the same fields.
@@ -97,9 +79,6 @@ fn construct<'v>(
     optional: &[&str],
 ) -> starlark::Result<Value<'v>> {
     for name in given.keys() {
-        if NOT_PROVIDED.contains(&(function, name.as_str())) {
-            return ScriptFault::err(not_provided(&format!("{function}(): `{name}`")));
-        }
         if !required.contains(&name.as_str()) && !optional.contains(&name.as_str()) {
             let all: Vec<&str> = required.iter().chain(optional).copied().collect();
             return ScriptFault::err(format!(
@@ -138,6 +117,22 @@ fn want<'v>(
             value.get_type()
         )),
         _ => Ok(()),
+    }
+}
+
+/// Whether the value is a list of what `step(...)` makes, or None.
+fn is_steps(value: Value<'_>) -> bool {
+    value.is_none()
+        || ListRef::from_value(value)
+            .is_some_and(|list| list.iter().all(|v| kind_of(v).as_deref() == Some("step")))
+}
+
+/// Marks the unstable arguments of a plan that are given and not None.
+fn mark_given(kwargs: &SmallMap<String, Value<'_>>, parts: &[(&str, &str)]) {
+    for (name, part) in parts {
+        if kwargs.get(*name).is_some_and(|v| !v.is_none()) {
+            Host::current().mark_unstable(part);
+        }
     }
 }
 
@@ -289,11 +284,13 @@ fn interface(builder: &mut GlobalsBuilder) {
             ("readiness", &["http_get"][..]),
             ("routing", &["routing"][..]),
             ("defaults", &["capacity"][..]),
+            ("health", &["http_get"][..]),
+            ("warmup", &["http_get"][..]),
         ] {
             let Some(value) = kwargs.get(name) else {
                 continue;
             };
-            if name == "defaults" && value.is_none() {
+            if ["defaults", "health", "warmup"].contains(&name) && value.is_none() {
                 continue;
             }
             let kind = kind_of(*value);
@@ -307,12 +304,27 @@ fn interface(builder: &mut GlobalsBuilder) {
                 ));
             }
         }
+        want(
+            "service_plan",
+            &kwargs,
+            "build",
+            "a list of step(...)",
+            is_steps,
+        )?;
+        mark_given(
+            &kwargs,
+            &[
+                ("health", "health = http_get(...)"),
+                ("warmup", "warmup = http_get(...)"),
+                ("build", "build = [step(...)]"),
+            ],
+        );
         construct(
             heap,
             "service_plan",
             &kwargs,
             &["environment", "launch", "readiness", "routing"],
-            &["defaults"],
+            &["defaults", "health", "warmup", "build"],
         )
     }
 
@@ -379,7 +391,10 @@ fn interface(builder: &mut GlobalsBuilder) {
         construct(heap, "unix_socket", &SmallMap::new(), &[], &[])
     }
 
-    /// A readiness check: a GET request repeated until a status fits.
+    /// A check: a GET request and the statuses that pass it. As
+    /// `readiness` it is repeated until a status fits; as `health` it is
+    /// repeated while the instance is ready; as `warmup` it is sent once,
+    /// and needs no `interval`.
     fn http_get<'v>(
         #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
         heap: Heap<'v>,
@@ -397,7 +412,7 @@ fn interface(builder: &mut GlobalsBuilder) {
             &kwargs,
             "interval",
             "a duration such as \"500ms\"",
-            is_text,
+            is_text_or_none,
         )?;
         want(
             "http_get",
@@ -410,8 +425,8 @@ fn interface(builder: &mut GlobalsBuilder) {
             heap,
             "http_get",
             &kwargs,
-            &["path", "expect_status", "interval"],
-            &["timeout"],
+            &["path", "expect_status"],
+            &["interval", "timeout"],
         )
     }
 
@@ -425,12 +440,23 @@ fn interface(builder: &mut GlobalsBuilder) {
                 v.unpack_bool().is_some()
             })?;
         }
+        want(
+            "routing",
+            &kwargs,
+            "base_path_header",
+            "a header name or None",
+            is_text_or_none,
+        )?;
+        mark_given(
+            &kwargs,
+            &[("base_path_header", "routing(base_path_header = ...)")],
+        );
         construct(
             heap,
             "routing",
             &kwargs,
             &["websocket"],
-            &["strip_prefix", "path_prefix"],
+            &["strip_prefix", "path_prefix", "base_path_header"],
         )
     }
 
@@ -470,12 +496,20 @@ fn interface(builder: &mut GlobalsBuilder) {
         want("job_plan", &kwargs, "run_on_deploy", "True or False", |v| {
             v.is_none() || v.unpack_bool().is_some()
         })?;
+        want(
+            "job_plan",
+            &kwargs,
+            "build",
+            "a list of step(...)",
+            is_steps,
+        )?;
+        mark_given(&kwargs, &[("build", "build = [step(...)]")]);
         construct(
             heap,
             "job_plan",
             &kwargs,
             &["environment", "run"],
-            &["outputs", "run_on_deploy", "defaults"],
+            &["outputs", "run_on_deploy", "defaults", "build"],
         )
     }
 
@@ -522,14 +556,29 @@ fn interface(builder: &mut GlobalsBuilder) {
         )
     }
 
-    /// A build step: an unstable part of the interface that this release
-    /// does not provide. The name is taken so that a definition is told
-    /// so.
+    /// One extra command of the environment's build, run in the build
+    /// sandbox after the environment is restored. An unstable part of the
+    /// interface.
     fn step<'v>(
         #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
-    ) -> starlark::Result<NoneType> {
-        let _ = kwargs;
-        ScriptFault::err(not_provided("step()"))
+        heap: Heap<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        want("step", &kwargs, "command", "a list of strings", |v| {
+            ListRef::from_value(v).is_some_and(|list| list.iter().all(is_text))
+        })?;
+        want(
+            "step",
+            &kwargs,
+            "env",
+            "a dict of strings to strings",
+            |v| {
+                v.is_none()
+                    || DictRef::from_value(v)
+                        .is_some_and(|dict| dict.iter().all(|(k, v)| is_text(k) && is_text(v)))
+            },
+        )?;
+        Host::current().mark_unstable("build = [step(...)]");
+        construct(heap, "step", &kwargs, &["command"], &["env"])
     }
 
     /// That what a run writes to `{output}` is published. `index` names

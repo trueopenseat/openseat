@@ -499,32 +499,357 @@ fn a_definition_cannot_name_a_sandbox_a_path_a_user_or_a_limit() {
     assert!(serde_json::from_value::<VersionPlan>(stored).is_err());
 }
 
-#[test]
-fn a_part_this_release_does_not_provide_is_refused_by_name() {
+/// A service definition whose plan is the good one with `change` applied
+/// to its text, loaded as `probe.star`; and its plan for a Python bundle.
+fn planned(change: impl Fn(&str) -> String) -> (FileResult, openseat_types::Result<VersionPlan>) {
     let registry = Registry::builtin().unwrap();
-    let with_health = GOOD_PLAN.replacen(
-        "service_plan(",
-        "service_plan(health = http_get(path = \"/\", expect_status = [200], interval = \"1s\"), ",
-        1,
-    );
-    let text = definition("probe", "service").replace(GOOD_PLAN, &with_health);
+    let text = definition("probe", "service").replace(GOOD_PLAN, &change(GOOD_PLAN));
     let results = replace(&registry, &[("probe.star", &text)]);
-    // It loads, with a notice that names the part.
-    assert_eq!(results[0].outcome, FileOutcome::Loaded);
-    assert_eq!(
-        results[0].unstable,
-        ["health = ... (not provided by this release)"]
-    );
     let bundle = MemoryBundle::new().with_file("uv.lock", "version = 1\n");
-    let error = registry
-        .plan("probe", &bundle, &runtime(&[]), &space(), &platform())
-        .unwrap_err();
+    let plan = registry.plan("probe", &bundle, &runtime(&[]), &space(), &platform());
+    (results[0].clone(), plan)
+}
+
+fn with_argument(function: &str, argument: &str) -> impl Fn(&str) -> String {
+    let open = format!("{function}(");
+    let replaced = format!("{function}({argument}, ");
+    move |plan: &str| {
+        assert!(plan.contains(&open), "{plan}");
+        plan.replacen(&open, &replaced, 1)
+    }
+}
+
+#[test]
+fn a_health_check_and_a_warm_up_load_with_a_notice_and_reach_the_plan() {
+    let (file, plan) = planned(with_argument(
+        "service_plan",
+        "health = http_get(path = \"/healthz\", expect_status = [200, 204], interval = \"10s\", \
+         timeout = \"2s\"), warmup = http_get(path = \"/warm?x=1\", expect_status = [200])",
+    ));
+    assert_eq!(file.outcome, FileOutcome::Loaded, "{file:?}");
+    assert_eq!(
+        file.unstable,
+        ["health = http_get(...)", "warmup = http_get(...)"]
+    );
+    let plan = plan.unwrap().into_service();
+    let stored = serde_json::to_value(&plan).unwrap();
+    assert_eq!(
+        stored["health"],
+        serde_json::json!({"kind": "http_get", "path": "/healthz", "expect_status": [200, 204],
+            "interval": "10s", "timeout": "2s"})
+    );
+    assert_eq!(
+        stored["warmup"],
+        serde_json::json!({"path": "/warm?x=1", "expect_status": [200]})
+    );
+    // A plan without them is stored as before: no field, the same hash.
+    let (_, plain) = planned(str::to_owned);
+    let stored = serde_json::to_value(plain.unwrap()).unwrap();
+    for field in ["health", "warmup", "build"] {
+        assert!(stored.get(field).is_none(), "{stored}");
+    }
+    assert!(stored["routing"].get("base_path_header").is_none());
+}
+
+#[test]
+fn a_health_check_or_a_warm_up_outside_its_bounds_is_refused_in_the_plan_phase() {
+    let health = |arguments: &str| {
+        planned(with_argument(
+            "service_plan",
+            &format!("health = http_get({arguments})"),
+        ))
+        .1
+    };
+    let warmup = |arguments: &str| {
+        planned(with_argument(
+            "service_plan",
+            &format!("warmup = http_get({arguments})"),
+        ))
+        .1
+    };
+    let refused = |plan: openseat_types::Result<VersionPlan>, words: &str| {
+        let error = plan.unwrap_err();
+        assert_eq!(error.code, ErrorCode::PlanScriptError, "{}", error.message);
+        assert!(error.message.contains(words), "{}", error.message);
+    };
+    // The path: of the instance only, one line, bounded.
+    for path in ["healthz", "//other.example/x", "/a b", "/a\\nb", ""] {
+        refused(
+            health(&format!(
+                "path = \"{path}\", expect_status = [200], interval = \"5s\""
+            )),
+            "path",
+        );
+        refused(
+            warmup(&format!("path = \"{path}\", expect_status = [200]")),
+            "path",
+        );
+    }
+    let long = format!("/{}", "a".repeat(1024));
+    refused(
+        health(&format!(
+            "path = \"{long}\", expect_status = [200], interval = \"5s\""
+        )),
+        "1024",
+    );
+    // The statuses.
+    refused(
+        health("path = \"/\", expect_status = [], interval = \"5s\""),
+        "status",
+    );
+    refused(
+        health("path = \"/\", expect_status = [99], interval = \"5s\""),
+        "status",
+    );
+    refused(warmup("path = \"/\", expect_status = [600]"), "status");
+    // The interval of a health check: one second to one hour, and needed.
+    for interval in ["999ms", "61m", "0s"] {
+        refused(
+            health(&format!(
+                "path = \"/\", expect_status = [200], interval = \"{interval}\""
+            )),
+            "interval",
+        );
+    }
+    refused(health("path = \"/\", expect_status = [200]"), "interval");
+    health("path = \"/\", expect_status = [200], interval = \"1s\"").unwrap();
+    health("path = \"/\", expect_status = [200], interval = \"1h\"").unwrap();
+    // The timeouts.
+    for timeout in ["0s", "61s"] {
+        refused(
+            health(&format!(
+                "path = \"/\", expect_status = [200], interval = \"5s\", timeout = \"{timeout}\""
+            )),
+            "timeout",
+        );
+    }
+    for timeout in ["0s", "11m"] {
+        refused(
+            warmup(&format!(
+                "path = \"/\", expect_status = [200], timeout = \"{timeout}\""
+            )),
+            "timeout",
+        );
+    }
+    warmup("path = \"/\", expect_status = [200], timeout = \"10m\"").unwrap();
+    // A warm-up is one request.
+    refused(
+        warmup("path = \"/\", expect_status = [200], interval = \"1s\""),
+        "one request",
+    );
+    // Neither is anything but http_get(...).
+    refused(
+        planned(with_argument("service_plan", "health = \"/healthz\"")).1,
+        "http_get",
+    );
+}
+
+#[test]
+fn a_base_path_header_loads_with_a_notice_and_only_a_harmless_name_is_accepted() {
+    let header = |name: &str| {
+        planned(with_argument(
+            "routing",
+            &format!("base_path_header = \"{name}\""),
+        ))
+    };
+    let (file, plan) = header("X-Script-Name");
+    assert_eq!(file.outcome, FileOutcome::Loaded, "{file:?}");
+    assert_eq!(file.unstable, ["routing(base_path_header = ...)"]);
+    assert_eq!(
+        plan.unwrap()
+            .into_service()
+            .routing
+            .base_path_header
+            .as_deref(),
+        Some("X-Script-Name")
+    );
+    for name in ["SCRIPT_NAME", "X-Forwarded-Prefix-Of-Mine"] {
+        // The second starts with a prefix the Hub keeps for itself.
+        let plan = header(name).1;
+        if name == "SCRIPT_NAME" {
+            plan.unwrap();
+        } else {
+            plan.unwrap_err();
+        }
+    }
+    for name in [
+        "",
+        "X Script",
+        "X-Script:Name",
+        "X-Script\\r\\nHost",
+        "Host",
+        "Connection",
+        "transfer-encoding",
+        "Content-Length",
+        "Upgrade",
+        "TE",
+        "Cookie",
+        "Authorization",
+        "X-Forwarded-For",
+        "x-forwarded-user",
+        "X-Openseat-User",
+        "X-Remote-User",
+        "X-Auth-Request-Email",
+        "X-User",
+        "Sec-WebSocket-Key",
+        "Proxy-Authorization",
+        "X-Request-Id",
+        "traceparent",
+    ] {
+        let error = header(name).1.unwrap_err();
+        assert_eq!(error.code, ErrorCode::PlanScriptError, "{name}");
+        assert!(
+            error.message.contains("base-path header"),
+            "{}",
+            error.message
+        );
+    }
+    let long = "X-".to_owned() + &"a".repeat(63);
+    header(&long).1.unwrap_err();
+}
+
+#[test]
+fn build_steps_load_with_a_notice_and_reach_the_plan_of_a_service_and_of_a_job() {
+    let (file, plan) = planned(with_argument(
+        "service_plan",
+        "build = [step(command = [\"{env}/bin/python\", \"{bundle}/build.py\", \"--out\", \
+         \"{env}/built\"], env = {\"MODE\": \"release\"}), step(command = [\"/usr/bin/true\"])]",
+    ));
+    assert_eq!(file.outcome, FileOutcome::Loaded, "{file:?}");
+    assert_eq!(file.unstable, ["build = [step(...)]"]);
+    let plan = plan.unwrap().into_service();
+    assert_eq!(plan.build.len(), 2);
+    assert_eq!(plan.build[0].command[0], "{env}/bin/python");
+    assert_eq!(plan.build[0].env["MODE"], "release");
+    assert!(plan.build[1].env.is_empty());
+
+    // A job: with an environment it has steps, without one it cannot.
+    let registry = Registry::builtin().unwrap();
+    let job = |environment: &str| {
+        let text = definition("stepped", "job").replace(
+            "environment = no_environment(), ",
+            &format!(
+                "environment = {environment}, build = [step(command = [\"/usr/bin/true\"])], "
+            ),
+        );
+        let results = replace(&registry, &[("stepped.star", &text)]);
+        assert_eq!(results[0].outcome, FileOutcome::Loaded, "{results:?}");
+        assert_eq!(results[0].unstable, ["build = [step(...)]"]);
+        let bundle = MemoryBundle::new().with_file("uv.lock", "version = 1\n");
+        registry.plan("stepped", &bundle, &runtime(&[]), &space(), &platform())
+    };
+    assert_eq!(
+        job("python_uv(lockfile = \"uv.lock\")")
+            .unwrap()
+            .build()
+            .len(),
+        1
+    );
+    let error = job("no_environment()").unwrap_err();
     assert_eq!(error.code, ErrorCode::PlanScriptError);
     assert!(
-        error.message.contains("does not provide"),
+        error.message.contains("no environment"),
         "{}",
         error.message
     );
+}
+
+#[test]
+fn a_build_step_names_its_program_by_a_path_and_cannot_set_what_the_sandbox_sets() {
+    let steps = |list: &str| planned(with_argument("service_plan", &format!("build = {list}"))).1;
+    let refused = |list: &str, words: &str| {
+        let error = steps(list).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PlanScriptError, "{list}");
+        assert!(error.message.contains(words), "{list}: {}", error.message);
+    };
+    // The program: a path in the environment, the bundle or /usr.
+    for program in [
+        "make",
+        "./build.sh",
+        "/bin/sh",
+        "/etc/passwd",
+        "/usr/../bin/sh",
+        "{env}/../x",
+        "{env}",
+        "{bundle}",
+        "/usr/",
+        "",
+    ] {
+        refused(
+            &format!("[step(command = [\"{program}\"])]"),
+            "program of build step 1",
+        );
+    }
+    for program in ["/usr/bin/make", "{env}/bin/python", "{bundle}/build.sh"] {
+        steps(&format!("[step(command = [\"{program}\"])]")).unwrap();
+    }
+    refused("[step(command = [])]", "arguments");
+    // Only the two placeholders a build has.
+    for text in [
+        "{socket}",
+        "{space_data}/x",
+        "{base_path}",
+        "{output}",
+        "{tool:quarto}",
+        "{r}",
+        "{nope}",
+    ] {
+        let error = steps(&format!(
+            "[step(command = [\"/usr/bin/true\", \"{text}\"])]"
+        ))
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::PlanScriptError, "{text}");
+    }
+    // Variables the sandbox sets itself.
+    for name in [
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "NO_PROXY",
+        "LD_PRELOAD",
+        "UV_INDEX_URL",
+        "PIP_INDEX_URL",
+        "RENV_CONFIG_REPOS_OVERRIDE",
+        "R_LIBS",
+        "SSL_CERT_FILE",
+    ] {
+        refused(
+            &format!("[step(command = [\"/usr/bin/true\"], env = {{\"{name}\": \"x\"}})]"),
+            "may not set",
+        );
+    }
+    // The bounds: steps, arguments, bytes.
+    let many = vec!["step(command = [\"/usr/bin/true\"])"; 9].join(", ");
+    refused(&format!("[{many}]"), "at most 8");
+    let eight = vec!["step(command = [\"/usr/bin/true\"])"; 8].join(", ");
+    steps(&format!("[{eight}]")).unwrap();
+    let arguments = vec!["\"a\""; 64].join(", ");
+    refused(
+        &format!("[step(command = [\"/usr/bin/true\", {arguments}])]"),
+        "arguments",
+    );
+    let long = "a".repeat(4097);
+    steps(&format!(
+        "[step(command = [\"/usr/bin/true\", \"{long}\"])]"
+    ))
+    .unwrap_err();
+    // Not a list of steps.
+    refused("[\"make\"]", "step(...)");
+    refused("step(command = [\"/usr/bin/true\"])", "step(...)");
+    // A step has a command and variables, and nothing else.
+    for argument in [
+        "user = \"root\"",
+        "network = True",
+        "workdir = \"/\"",
+        "timeout = \"1h\"",
+    ] {
+        refused(
+            &format!("[step(command = [\"/usr/bin/true\"], {argument})]"),
+            "has no argument",
+        );
+    }
 }
 
 #[test]
