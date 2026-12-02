@@ -203,6 +203,12 @@ With `identity = "start"`:
 *   A request with no user cannot be served, because there is nobody to
     start an instance for.
 
+The instances of one space run the same code as the same system user, as
+they do without this setting. What keeps one user's data from another is
+that the Hub sends each user only to their own instance. An application
+that writes one user's data where another instance of the space can read it
+is not stopped by the Hub.
+
 Having something open means: for a type that counts sessions, an open
 session; for a type that counts requests, a request in progress or an open
 WebSocket.
@@ -257,6 +263,11 @@ backend:
     change of settings while a WebSocket is open
     (`crates/openseat-hub/tests/e2e_per_user.rs`).
 
+Tested on the `systemd` backend with the real helper (a host test in
+`crates/openseat-hub/tests/e2e_systemd.rs`): two users are served from two
+sandboxed units, each told its user, and after a restart of the Hub each
+user reaches the unit they had.
+
 Not tested:
 
 *   `host` mode was not driven by a real browser. The tests send the
@@ -267,7 +278,5 @@ Not tested:
 *   One instance per user with a type that counts sessions, such as Shiny,
     against the real programs. The dispatcher's own tests cover it with a
     fake backend.
-*   One instance per user on the `systemd` backend beyond what the host
-    tests state in the [README](../README.md).
 *   More than one Hub process. An alias made on one node would reach
     another only after `access.cache_ttl`; this release runs one node.

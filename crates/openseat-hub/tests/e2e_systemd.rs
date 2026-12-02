@@ -1275,6 +1275,98 @@ fn a_document_is_rendered_in_a_unit_and_served_and_hostile_output_is_refused() {
     delete_job_space(&hub, space);
 }
 
+/// One instance per user on this backend: each user's unit is told who
+/// its user is, and a restarted Hub finds each user's unit again.
+#[test]
+fn each_user_is_served_from_a_unit_of_their_own_that_survives_a_restart_of_the_hub() {
+    const PER_USER: &str = "per-user-on-systemd";
+    let Some(host) = host_or_skip() else { return };
+    let mut hub = serving_hub(&host);
+    // The tests of one run share the data directory: names of this test.
+    let users = [format!("pu-a-{}", hub.port), format!("pu-b-{}", hub.port)];
+    for name in &users {
+        let made = hub
+            .cli(
+                "admin",
+                None,
+                &[
+                    "--json", "admin", "users", "create", name, "--role", "viewer",
+                ],
+                None,
+            )
+            .ok();
+        let user: serde_json::Value = serde_json::from_str(&made.stdout).unwrap();
+        let otp = user["one_time_password"].as_str().unwrap();
+        hub.login(
+            name,
+            name,
+            otp,
+            Some("a long password of a test user"),
+            false,
+        )
+        .ok();
+    }
+
+    let dir = project(&hub, "per-user", PER_USER);
+    hub.cli("admin", Some(&dir), &["init"], None).ok();
+    set_in_project(&dir, "session", "identity", "start");
+    deploy(&hub, &dir);
+    for name in &users {
+        hub.cli(
+            "admin",
+            None,
+            &[
+                "access", "grant", "--user", name, "--role", "viewer", "--space", PER_USER,
+            ],
+            None,
+        )
+        .ok();
+    }
+
+    let seen = |hub: &Hub, user: &str| {
+        let bearer = format!("Bearer {}", hub.token(user));
+        hub.wait_for("the user's instance", Duration::from_secs(90), || {
+            let reply = hub.space(PER_USER, "GET", "/", &[("Authorization", &bearer)]);
+            (reply.status == 200).then(|| reply.json())
+        })
+    };
+    let mut instances = Vec::new();
+    for name in &users {
+        let said = seen(&hub, name);
+        assert_eq!(said["user"], name.as_str(), "{said}");
+        let instance = said["instance"].as_str().unwrap().to_owned();
+        assert_sandboxed_unit(&host, &instance);
+        instances.push(instance);
+    }
+    assert_ne!(instances[0], instances[1]);
+
+    // --- a restarted Hub gives each user the unit they had ---
+    hub.stop();
+    hub.start();
+    for (name, instance) in users.iter().zip(&instances) {
+        let said = seen(&hub, name);
+        assert_eq!(said["user"], name.as_str(), "{said}");
+        assert_eq!(said["instance"], instance.as_str(), "{said}");
+        assert_sandboxed_unit(&host, instance);
+    }
+
+    hub.cli(
+        "admin",
+        None,
+        &["delete", "--space", PER_USER, "--yes"],
+        None,
+    )
+    .ok();
+    for instance in &instances {
+        let unit = format!("openseat-i-{instance}.service");
+        hub.wait_for("the units to stop", Duration::from_secs(60), || {
+            let state = systemctl(&["show", &unit, "-p", "ActiveState", "-p", "LoadState"]);
+            (state.contains("ActiveState=inactive") || state.contains("LoadState=not-found"))
+                .then_some(())
+        });
+    }
+}
+
 #[test]
 fn the_streamlit_fixture_is_refused_a_python_older_than_its_lockfile() {
     assert!(python_is_at_least("3.13.18", 3, 13));

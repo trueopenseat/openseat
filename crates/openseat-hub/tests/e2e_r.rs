@@ -153,7 +153,10 @@ fn configure_repository(hub: &Hub) {
 /// A Hub with R and its repository, started, with the administrator
 /// signed in.
 fn hub_with_r(r: &R) -> Hub {
-    let mut hub = Hub::new();
+    hub_with_r_in(r, Hub::new())
+}
+
+fn hub_with_r_in(r: &R, mut hub: Hub) -> Hub {
     configure_r(&hub, r);
     configure_repository(&hub);
     let check = hub.operator(&["check"]);
@@ -418,6 +421,81 @@ fn a_plumber_project_is_detected_deployed_and_answers_with_json() {
     assert!(second.all().contains("version 2"), "{}", second.all());
     assert_eq!(environments(&hub), built);
     assert_eq!(get("/").json()["answer"], 54);
+}
+
+/// `content.mode = "host"`: both R types under `/s/<space>/` of the one
+/// content host, where the application is asked without the prefix.
+#[test]
+fn the_r_types_are_served_under_a_prefix_on_the_one_content_host() {
+    let Some(r) = r_or_skip() else { return };
+    let hub = hub_with_r_in(
+        &r,
+        Hub::with_content("mode = \"host\"\nhost = \"content.test\"\n"),
+    );
+    let host = format!("content.test:{}", hub.port);
+    let hub_jar = hub.browser_sign_in("admin", ADMIN_PASSWORD);
+
+    // --- Shiny for R: the page, its script, and the WebSocket ---
+    let dir = init(&hub, &r, "shiny-r", SHINY);
+    let deployed = first_deploy(&hub, &dir);
+    let base = format!("/s/{SHINY}");
+    let url = format!("http://{host}{base}/");
+    assert!(deployed.all().contains(&url), "{}", deployed.all());
+    let mut jar = common::Jar::default();
+    let page = hub.open_at(&host, &format!("{base}/"), &hub_jar, &mut jar);
+    assert_eq!(page.status, 200, "{}", page.text());
+    assert!(page.text().contains("shiny"), "{}", page.text());
+    // Nothing in the page names a path from the root of the host.
+    assert!(!page.text().contains("=\"/shared"), "{}", page.text());
+    let cookie = jar.header();
+    let script = common::http(
+        hub.port,
+        "GET",
+        &host,
+        &format!("{base}/shared/shiny.min.js"),
+        &[("Cookie", &cookie)],
+        None,
+    );
+    assert_eq!(script.status, 200);
+    assert_eq!(
+        common::computed_by_shiny_at(&hub, &host, &base, &jar, 6),
+        "computed:42 profile:not run"
+    );
+
+    // --- Plumber: answers under its prefix ---
+    let bearer = format!("Bearer {}", hub.token("admin"));
+    let dir = init(&hub, &r, "plumber", PLUMBER);
+    first_deploy(&hub, &dir);
+    let get = |path: &str| {
+        common::http(
+            hub.port,
+            "GET",
+            &host,
+            &format!("/s/{PLUMBER}{path}"),
+            &[("Authorization", &bearer)],
+            None,
+        )
+    };
+    let root = get("/");
+    assert_eq!(root.status, 200, "{}", root.text());
+    assert_eq!(root.json()["fixture"], "plumber");
+    let sum = get("/sum?a=2&b=40");
+    assert_eq!(sum.json(), serde_json::json!({"sum": 42}), "{}", sum.text());
+    assert_eq!(get("/nothing-here").status, 404);
+    // Without its closing stroke the address redirects to the one with it.
+    let bare = common::http(
+        hub.port,
+        "GET",
+        &host,
+        &format!("/s/{PLUMBER}"),
+        &[("Authorization", &bearer)],
+        None,
+    );
+    assert!(
+        matches!(bare.status, 301 | 302 | 307 | 308),
+        "{}",
+        bare.status
+    );
 }
 
 #[test]
