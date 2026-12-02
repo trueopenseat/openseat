@@ -157,6 +157,12 @@ pub fn status(ctx: &Ctx, args: StatusArgs) -> Result<()> {
             println!("title:    {}", output::clean(title));
         }
         println!("type:     {}", output::clean(&space.content_type));
+        if space.type_missing {
+            println!(
+                "          The server no longer has this content type. The space keeps running; \
+                 it cannot be deployed again until the operator installs the type again."
+            );
+        }
         println!("state:    {}", state_text(space.state));
         if let Some(at) = space.next_probe_at {
             println!("next try: {at}");

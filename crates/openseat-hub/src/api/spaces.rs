@@ -102,6 +102,7 @@ pub async fn space_out(app: &App, space: model::Space) -> ApiResult<Space> {
         });
     Ok(Space {
         id: space.id,
+        type_missing: app.registry.get(&space.content_type).is_none(),
         current_output,
         last_run,
         url: url_of(app, &space),

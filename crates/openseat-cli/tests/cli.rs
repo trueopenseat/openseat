@@ -71,6 +71,7 @@ fn space(revision: i64, active_version: Option<u32>) -> Space {
         revision,
         created_at: ts(),
         updated_at: ts(),
+        type_missing: false,
     }
 }
 

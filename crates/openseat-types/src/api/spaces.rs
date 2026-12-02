@@ -115,6 +115,16 @@ pub struct Space {
     pub revision: i64,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+    /// True when the server no longer has the space's content type: an
+    /// operator's definition was removed. The space keeps running and
+    /// serving, and cannot be deployed again until the type is back.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub type_missing: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A space in a list.
@@ -306,6 +316,7 @@ mod tests {
             revision: 12,
             created_at: ts("2026-11-01T08:00:00Z"),
             updated_at: ts("2026-11-29T12:00:00Z"),
+            type_missing: false,
         }
     }
 
@@ -326,6 +337,15 @@ mod tests {
     #[test]
     fn a_space_has_the_shape_of_the_specification() {
         round_trip(&space(), space_json());
+    }
+
+    #[test]
+    fn a_space_whose_type_is_gone_says_so() {
+        let mut gone = space();
+        gone.type_missing = true;
+        let mut json = space_json();
+        json["type_missing"] = json!(true);
+        round_trip(&gone, json);
     }
 
     #[test]
