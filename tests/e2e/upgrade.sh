@@ -234,6 +234,12 @@ diff "$work/operator-files.before" "$work/operator-files.after" ||
     fail "the upgrade changed the configuration or the keys"
 
 say "what the client saw"
+# A request that began while the Hub restarted may still be open; the
+# client must be seen to succeed again before it is stopped.
+client_recovered() {
+    [ "$(tail -n 1 "$work/client.log" | awk '{print $2}')" = ok ]
+}
+wait_for 30 "the client's requests succeed again" client_recovered
 kill "$client"
 wait "$client" 2>/dev/null || true
 client=
