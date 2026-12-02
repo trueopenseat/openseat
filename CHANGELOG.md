@@ -279,7 +279,9 @@ a run on a schedule. `openseat-hub backup` does not include outputs.
   third as large in a run of 3 hours 30 minutes (1.8 MB an hour, flattening);
   that the rise ends is not shown. The unit also fixes the C library's trim
   and mmap thresholds at 128 kB, with which a run of 3 hours
-  30 minutes passed every rule (0.43 MB an hour, `process` backend). See `docs/performance.md`.
+  30 minutes passed every rule (0.43 MB an hour, `process` backend), and so
+  did the five-hour run on the installed package when made again (0.34 MB an
+  hour, level +1.9 %). See `docs/performance.md`.
 
 ### Addresses and users (stage 2a, third milestone)
 

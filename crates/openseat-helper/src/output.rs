@@ -147,6 +147,42 @@ fn failed(what: &str, at: &[OsString], e: Errno) -> OutputError {
     OutputError::Failed(format!("cannot {what} `{}`: {e}", shown(at)))
 }
 
+/// What became of the run's tree under the walk.
+const CHANGED: &str = "changed while the output was taken over";
+
+/// An error from the run's own tree. The tree may change under the walk:
+/// a process of the same user can still be going. An entry that is gone,
+/// or is something else than it was a moment ago, is the output's fault
+/// and the output is refused. Only what the tree cannot cause is a
+/// failure of the helper.
+fn from_tree(what: &str, at: &[OsString], e: Errno) -> OutputError {
+    match e {
+        Errno::XDEV => refused(at, "is a mount point"),
+        Errno::NOENT
+        | Errno::NOTDIR
+        | Errno::LOOP
+        | Errno::ISDIR
+        | Errno::NXIO
+        | Errno::STALE
+        | Errno::ACCESS
+        | Errno::PERM => refused(at, CHANGED),
+        e => failed(what, at, e),
+    }
+}
+
+/// Where a test may change the tree under the walk.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Moment {
+    /// A name was read from its directory; nothing was looked at yet.
+    Read,
+    /// The entry was looked at and is about to be opened.
+    Seen,
+}
+
+#[cfg(test)]
+type Meddler = Box<dyn FnMut(Moment, &[OsString])>;
+
 fn refused(at: &[OsString], why: impl std::fmt::Display) -> OutputError {
     OutputError::Refused(format!("`{}` {why}", shown(at)))
 }
@@ -174,9 +210,29 @@ struct Walk {
     /// checks.
     to: Option<Owner>,
     seen: Counted,
+    #[cfg(test)]
+    meddler: Option<Meddler>,
 }
 
 impl Walk {
+    fn new(limits: OutputLimits, owner: u32, to: Option<Owner>) -> Self {
+        Self {
+            limits,
+            owner,
+            to,
+            seen: Counted::default(),
+            #[cfg(test)]
+            meddler: MEDDLER.with(|slot| slot.borrow_mut().take()),
+        }
+    }
+
+    #[cfg(test)]
+    fn at_moment(&mut self, moment: Moment, at: &[OsString]) {
+        if let Some(meddler) = &mut self.meddler {
+            meddler(moment, at);
+        }
+    }
+
     fn owned(&self, stat: &Stat, at: &[OsString]) -> Verdict<()> {
         if stat.st_uid != self.owner {
             return Err(refused(
@@ -243,7 +299,7 @@ impl Walk {
                 Ok(0) => break,
                 Ok(read) => read,
                 Err(Errno::INTR) => continue,
-                Err(e) => return Err(failed("read", at, e)),
+                Err(e) => return Err(from_tree("read", at, e)),
             };
             self.seen.bytes = self.seen.bytes.saturating_add(read as u64);
             self.within()?;
@@ -271,30 +327,29 @@ impl Walk {
                 "the output is deeper than {MAX_DEPTH} directories"
             )));
         }
-        let reader = Dir::read_from(dir).map_err(|e| failed("read", at, e))?;
+        let reader = Dir::read_from(dir).map_err(|e| from_tree("read", at, e))?;
         for entry in reader {
-            let entry = entry.map_err(|e| failed("read", at, e))?;
+            let entry = entry.map_err(|e| from_tree("read", at, e))?;
             let name = entry.file_name().to_bytes();
             if name == b"." || name == b".." {
                 continue;
             }
             let name = OsString::from_vec(name.to_vec());
             at.push(name.clone());
+            #[cfg(test)]
+            self.at_moment(Moment::Read, at);
             let hint = rustix::fs::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|e| failed("look at", at, e))?;
+                .map_err(|e| from_tree("look at", at, e))?;
+            #[cfg(test)]
+            self.at_moment(Moment::Seen, at);
             match FileType::from_raw_mode(hint.st_mode) {
                 FileType::Directory => {
                     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK;
-                    let child = open_in(dir, &name, flags).map_err(|e| match e {
-                        Errno::XDEV => refused(at, "is a mount point"),
-                        Errno::LOOP | Errno::NOTDIR => {
-                            refused(at, "was swapped for something else")
-                        }
-                        e => failed("open the directory", at, e),
-                    })?;
+                    let child = open_in(dir, &name, flags)
+                        .map_err(|e| from_tree("open the directory", at, e))?;
                     let stat = rustix::fs::fstat(&child).map_err(|e| failed("look at", at, e))?;
                     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
-                        return Err(refused(at, "was swapped for something else"));
+                        return Err(refused(at, CHANGED));
                     }
                     self.owned(&stat, at)?;
                     self.seen.directories += 1;
@@ -317,16 +372,12 @@ impl Walk {
                         // `NONBLOCK`, so that a pipe swapped in cannot
                         // hold the helper.
                         let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY;
-                        let file = open_in(dir, &name, flags).map_err(|e| match e {
-                            Errno::LOOP | Errno::XDEV => {
-                                refused(at, "was swapped for something else")
-                            }
-                            e => failed("open", at, e),
-                        })?;
+                        let file =
+                            open_in(dir, &name, flags).map_err(|e| from_tree("open", at, e))?;
                         let stat =
                             rustix::fs::fstat(&file).map_err(|e| failed("look at", at, e))?;
                         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-                            return Err(refused(at, "was swapped for something else"));
+                            return Err(refused(at, CHANGED));
                         }
                         // The same rules again, now on the open file.
                         self.file_rules(&stat, at)?;
@@ -392,14 +443,15 @@ fn open_owned_top(parent: BorrowedFd<'_>, name: &OsStr, from: u32) -> Verdict<Ow
 /// `from`, and changes nothing. Returns what it holds.
 pub fn check(parent: impl AsFd, name: &OsStr, from: u32, limits: OutputLimits) -> Verdict<Counted> {
     let top = open_owned_top(parent.as_fd(), name, from)?;
-    let mut walk = Walk {
-        limits,
-        owner: from,
-        to: None,
-        seen: Counted::default(),
-    };
+    let mut walk = Walk::new(limits, from, None);
     walk.directory(top.as_fd(), None, &mut Vec::new())?;
     Ok(walk.seen)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What the next walk of this thread calls at each [`Moment`].
+    static MEDDLER: std::cell::RefCell<Option<Meddler>> = const { std::cell::RefCell::new(None) };
 }
 
 fn system(what: &str, e: impl std::fmt::Display) -> OutputError {
@@ -427,12 +479,7 @@ pub fn copy(
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK;
     let made =
         open_in(parent, &staging, flags).map_err(|e| system("open the copy of the output", e))?;
-    let mut walk = Walk {
-        limits,
-        owner: from,
-        to: Some(to),
-        seen: Counted::default(),
-    };
+    let mut walk = Walk::new(limits, from, Some(to));
     walk.directory(top.as_fd(), Some(made.as_fd()), &mut Vec::new())?;
     // Last: a top that is the Hub's is a copy that is complete.
     change(&made, to, TOP_MODE, &[])?;
@@ -865,5 +912,150 @@ mod tests {
         std::fs::rename(&tree.top, tree.top.with_file_name("output.handed")).unwrap();
         put_in_place(&tree.parent, name).unwrap();
         assert_eq!(mode(&tree.top), TOP_MODE);
+    }
+
+    /// Runs `change` once, at `moment` of the entry `entry`, in the next
+    /// walk of this thread.
+    fn meddle(moment: Moment, entry: &'static str, change: impl FnOnce() + 'static) {
+        let mut change = Some(change);
+        MEDDLER.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |now, at| {
+                if now == moment
+                    && shown(at) == entry
+                    && let Some(change) = change.take()
+                {
+                    change();
+                }
+            }));
+        });
+    }
+
+    fn assert_changed(result: Verdict<Counted>, what: &str) {
+        let error = result.expect_err(what);
+        assert!(
+            matches!(&error, OutputError::Refused(m) if m.contains(CHANGED)),
+            "{what}: {error}"
+        );
+    }
+
+    /// A process of the run's user can still change the tree while the
+    /// helper walks it. Whatever it does, at whichever moment, the output
+    /// is refused; it is never a failure of the helper, and nothing of it
+    /// is put in place.
+    #[test]
+    fn a_tree_that_changes_under_the_walk_is_refused_in_both_passes() {
+        type Change = fn(&Path);
+        let gone_file: Change = |top| std::fs::remove_file(top.join("index.html")).unwrap();
+        let gone_dir: Change = |top| std::fs::remove_dir_all(top.join("site_libs")).unwrap();
+        let file_to_dir: Change = |top| {
+            std::fs::remove_file(top.join("index.html")).unwrap();
+            std::fs::create_dir(top.join("index.html")).unwrap();
+        };
+        let file_to_link: Change = |top| {
+            std::fs::remove_file(top.join("index.html")).unwrap();
+            symlink("/etc/passwd", top.join("index.html")).unwrap();
+        };
+        let dir_to_file: Change = |top| {
+            std::fs::remove_dir_all(top.join("site_libs")).unwrap();
+            std::fs::write(top.join("site_libs"), "x").unwrap();
+        };
+        let dir_to_link: Change = |top| {
+            std::fs::remove_dir_all(top.join("site_libs")).unwrap();
+            symlink("/etc", top.join("site_libs")).unwrap();
+        };
+        let cases: [(&str, Moment, &'static str, Change); 8] = [
+            (
+                "a file gone before it is looked at",
+                Moment::Read,
+                "index.html",
+                gone_file,
+            ),
+            (
+                "a file gone before it is opened",
+                Moment::Seen,
+                "index.html",
+                gone_file,
+            ),
+            (
+                "a directory gone before it is looked at",
+                Moment::Read,
+                "site_libs",
+                gone_dir,
+            ),
+            (
+                "a directory gone before it is opened",
+                Moment::Seen,
+                "site_libs",
+                gone_dir,
+            ),
+            (
+                "a file that becomes a directory",
+                Moment::Seen,
+                "index.html",
+                file_to_dir,
+            ),
+            (
+                "a file that becomes a link",
+                Moment::Seen,
+                "index.html",
+                file_to_link,
+            ),
+            (
+                "a directory that becomes a file",
+                Moment::Seen,
+                "site_libs",
+                dir_to_file,
+            ),
+            (
+                "a directory that becomes a link",
+                Moment::Seen,
+                "site_libs",
+                dir_to_link,
+            ),
+        ];
+        let name = OsStr::new("output");
+        for (what, moment, entry, change) in cases {
+            // In the pass that copies.
+            let held = tree();
+            let top = held.top.clone();
+            meddle(moment, entry, move || change(&top));
+            assert_changed(copy(&held.parent, name, me().uid, me(), LIMITS), what);
+            // Nothing took the output's place.
+            assert!(
+                !held.top.with_file_name("output.replaced").exists(),
+                "{what}"
+            );
+
+            // In the pass that only checks. There a file is not opened:
+            // one that goes after it was looked at is found by the copy.
+            if moment == Moment::Seen && entry == "index.html" {
+                continue;
+            }
+            let held = tree();
+            let top = held.top.clone();
+            meddle(moment, entry, move || change(&top));
+            assert_changed(check(&held.parent, name, me().uid, LIMITS), what);
+            // And through the whole hand-over, where the check is first.
+            let held = tree();
+            let top = held.top.clone();
+            meddle(moment, entry, move || change(&top));
+            assert_changed(run(&held), what);
+            assert_ne!(mode(&held.top), TOP_MODE, "{what}");
+        }
+    }
+
+    #[test]
+    fn an_entry_that_comes_and_goes_under_the_walk_is_a_refusal_not_a_failure() {
+        // As the process in the host test does: a directory is made and
+        // removed again while its parent is read.
+        let tree = tree();
+        std::fs::create_dir(tree.top.join("made")).unwrap();
+        let top = tree.top.clone();
+        meddle(Moment::Read, "made", move || {
+            std::fs::remove_dir(top.join("made")).unwrap();
+        });
+        assert_changed(run(&tree), "a directory made and removed");
+        // The same tree, left alone, is handed over.
+        run(&tree).unwrap();
     }
 }
