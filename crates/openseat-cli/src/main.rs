@@ -38,6 +38,10 @@ enum Command {
     Init(cmd::init::InitArgs),
     /// Bundle the project, upload it, deploy it and follow it to the end.
     Deploy(cmd::deploy::DeployArgs),
+    /// Start a run of a script or a document.
+    Run(cmd::runs::RunArgs),
+    /// List the runs of a space; show, cancel or read one.
+    Runs(cmd::runs::RunsArgs),
     /// Show a space and its instances, or every space with --all.
     Status(cmd::space::StatusArgs),
     /// Print what a space's instances wrote.
@@ -81,6 +85,8 @@ fn main() -> ExitCode {
         Command::Whoami => cmd::login::whoami(&ctx),
         Command::Init(args) => cmd::init::init(&ctx, args),
         Command::Deploy(args) => cmd::deploy::deploy(&ctx, args),
+        Command::Run(args) => cmd::runs::run(&ctx, args),
+        Command::Runs(args) => cmd::runs::runs(&ctx, args),
         Command::Status(args) => cmd::space::status(&ctx, args),
         Command::Logs(args) => cmd::space::logs(&ctx, args),
         Command::Events(args) => cmd::space::events(&ctx, args),

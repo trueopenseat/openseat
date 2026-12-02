@@ -53,6 +53,7 @@ const CONTENT_FILES: &[&str] = &[
     "manifest.json",
     "DESCRIPTION",
     ".python-version",
+    "_quarto.yml",
 ];
 
 /// The lockfiles a Python type accepts.
@@ -302,8 +303,13 @@ pub fn runtime_for(content_type: &str, foreign: &Foreign, tree: &Tree) -> Runtim
         runtime.insert("entrypoint".to_owned(), entrypoint);
     }
     let (key, version) = match content_type {
-        "shiny-r" | "plumber" => ("r", &foreign.r),
-        "fastapi" | "shiny-python" | "streamlit" => ("python", &foreign.python),
+        "shiny-r" | "plumber" | "script-r" | "rmarkdown" => ("r", &foreign.r),
+        "fastapi" | "shiny-python" | "streamlit" | "script-python" => ("python", &foreign.python),
+        // A Quarto document runs R or Python, by the lockfile beside it.
+        "quarto" if tree.has("renv.lock") => ("r", &foreign.r),
+        "quarto" if PYTHON_LOCKFILES.iter().any(|lock| tree.has(lock)) => {
+            ("python", &foreign.python)
+        }
         _ => return runtime,
     };
     if let Some(version) = version {
@@ -545,6 +551,7 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
         capacity: Default::default(),
         session: Default::default(),
         launch: Default::default(),
+        job: Default::default(),
         resources: Default::default(),
         retention: Default::default(),
         access: AccessTable::default(),
@@ -555,9 +562,18 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
     std::fs::write(&path, &text)
         .map_err(|e| Failure::usage(format!("cannot write {}: {e}", path.display())))?;
 
-    let is_r = matches!(content_type.as_str(), "shiny-r" | "plumber");
+    let is_r = matches!(
+        content_type.as_str(),
+        "shiny-r" | "plumber" | "script-r" | "rmarkdown"
+    );
+    // A shell script has no environment, and a Quarto document needs one
+    // only if it runs code.
+    let no_lock = matches!(content_type.as_str(), "script-bash" | "quarto");
+    // A script is deployed and then run; a document is rendered by its
+    // deployment.
+    let is_script = content_type.starts_with("script-");
     let has_lock = PYTHON_LOCKFILES.iter().any(|l| dir.join(l).is_file());
-    let lockfile = if !is_r && !has_lock && dir.join("requirements.txt").is_file() {
+    let lockfile = if !is_r && !no_lock && !has_lock && dir.join("requirements.txt").is_file() {
         offer_lockfile(dir, args.yes, ctx.out.json)?
     } else {
         Lockfile::NotNeeded
@@ -588,7 +604,11 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
         if is_r && !dir.join("renv.lock").is_file() {
             println!("There is no renv.lock yet; write one in R with `renv::snapshot()`.");
         }
-        println!("Deploy with `openseat deploy`.");
+        if is_script {
+            println!("Deploy with `openseat deploy`, then start a run with `openseat run`.");
+        } else {
+            println!("Deploy with `openseat deploy`.");
+        }
     });
     Ok(())
 }

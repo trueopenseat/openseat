@@ -14,7 +14,8 @@ use openseat_types::api::secrets::{
     DeleteSecretQuery, PutSecret, SecretSummary, secret_path, secrets_path,
 };
 use openseat_types::api::spaces::{
-    self, Space, SpaceListQuery, SpaceState, SpaceSummary, SpaceUpdated, UpdateSpace, space_path,
+    self, Space, SpaceKind, SpaceListQuery, SpaceState, SpaceSummary, SpaceUpdated, UpdateSpace,
+    space_path,
 };
 use openseat_types::api::versions::{ActivateVersion, Version, activate_path, versions_path};
 use openseat_types::api::{Method, Page, PageQuery, PrincipalKind, SpaceRole, SseFrame, Timestamp};
@@ -91,6 +92,9 @@ fn state_text(state: SpaceState) -> &'static str {
         SpaceState::AtCapacity => "at capacity; every slot is in use",
         SpaceState::CrashLoop => "crash loop; see `openseat logs` and `openseat events`",
         SpaceState::PlatformChanged => "platform changed; deploy it again",
+        SpaceState::NoOutput => "deployed; no output yet. Start a run with `openseat run`",
+        SpaceState::Ready => "ready; serving the output of its last successful run",
+        SpaceState::Running => "running",
     }
 }
 
@@ -158,10 +162,32 @@ pub fn status(ctx: &Ctx, args: StatusArgs) -> Result<()> {
             println!("next try: {at}");
         }
         println!("version:  {}", opt(space.active_version.as_ref()));
+        if space.kind == SpaceKind::Job {
+            match &space.current_output {
+                Some(current) => println!(
+                    "output:   of run {} (version {})",
+                    current.run_id, current.version
+                ),
+                None => println!("output:   none"),
+            }
+            match &space.last_run {
+                Some(run) => println!(
+                    "last run: {} {}{}",
+                    run.id,
+                    word(&run.state),
+                    run.reason.map(|r| format!(" ({r})")).unwrap_or_default()
+                ),
+                None => println!("last run: none"),
+            }
+        }
         println!("url:      {}", output::clean(&space.url));
         println!("owner:    {}", output::clean(&space.owner));
         println!("access:   {}", word(&space.visibility));
         match &instances {
+            // A script or a document has no instances, ever.
+            Some(_) if space.kind == SpaceKind::Job => {
+                println!("\nSee its runs with `openseat runs {}`.", space.name);
+            }
             Some(list) if list.is_empty() => println!("\nNo instances."),
             Some(list) => {
                 println!();

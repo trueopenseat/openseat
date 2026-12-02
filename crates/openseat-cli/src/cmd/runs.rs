@@ -1,0 +1,433 @@
+//! `openseat run` and `openseat runs`: start a run of a script or a
+//! document, follow it, and look at the runs and outputs of a space.
+
+use super::{Ctx, space_name};
+use crate::client::Client;
+use crate::output::{self, Failure, Result, opt, table, word};
+use openseat_types::api::deployments::DeploymentLogQuery;
+use openseat_types::api::runs::{
+    Output, Run, RunLogEvent, RunResultEvent, RunState, cancel_path, cli_exit_code, log_path,
+    outputs_path, run_path, runs_path,
+};
+use openseat_types::api::{Method, Page, PageQuery};
+use openseat_types::id::{RunId, SpaceName};
+use std::time::Duration;
+
+/// Reconnections in a row that may fail before following is given up.
+const MAX_FAILED_CONNECTS: u32 = 8;
+
+/// How often `--wait` asks how the run is doing.
+const WAIT_POLL: Duration = Duration::from_secs(1);
+
+#[derive(clap::Args)]
+pub struct RunArgs {
+    /// The space; by default the one of openseat.toml in this directory.
+    #[arg(value_name = "SPACE")]
+    space: Option<String>,
+    /// Print what the run writes, and exit with its exit code.
+    #[arg(short, long)]
+    follow: bool,
+    /// Wait quietly until the run has ended, and exit with its exit code.
+    #[arg(long, conflicts_with = "follow")]
+    wait: bool,
+}
+
+#[derive(clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct RunsArgs {
+    /// The space; by default the one of openseat.toml in this directory.
+    #[arg(value_name = "SPACE")]
+    space: Option<String>,
+    /// At most this many, newest first (default 20).
+    #[arg(short = 'n', long)]
+    limit: Option<u32>,
+    #[command(subcommand)]
+    command: Option<RunsCommand>,
+}
+
+#[derive(clap::Subcommand)]
+pub enum RunsCommand {
+    /// Show one run.
+    Show {
+        #[arg(value_name = "ID")]
+        id: RunId,
+    },
+    /// Cancel a run that waits or is going.
+    Cancel {
+        #[arg(value_name = "ID")]
+        id: RunId,
+    },
+    /// Print what a run wrote.
+    Log {
+        #[arg(value_name = "ID")]
+        id: RunId,
+        /// Keep printing until the run has ended, and exit with its exit code.
+        #[arg(short, long)]
+        follow: bool,
+    },
+    /// List the outputs a space keeps, and which one it serves.
+    Outputs {
+        /// The space; by default the one of openseat.toml in this directory.
+        #[arg(value_name = "SPACE")]
+        space: Option<String>,
+    },
+}
+
+/// How a run that is over ended, as a failure of the command when it did
+/// not succeed. The command's exit code is the run's.
+fn ended(run_id: RunId, result: &RunResultEvent) -> Result<()> {
+    if result.state == RunState::Succeeded {
+        return Ok(());
+    }
+    let code = cli_exit_code(result.state, result.exit_code);
+    let mut message = format!("run {run_id} {}", state_text(result.state));
+    if let Some(reason) = result.reason {
+        message.push_str(&format!(" ({reason})"));
+    }
+    if let Some(text) = &result.message {
+        message.push_str(&format!(": {}", output::clean(text)));
+    }
+    Err(Failure::RunEnded {
+        // A process exit code is one byte.
+        code: u8::try_from(code).unwrap_or(1).max(1),
+        message,
+    })
+}
+
+fn state_text(state: RunState) -> &'static str {
+    match state {
+        RunState::Queued => "is queued",
+        RunState::Running => "is running",
+        RunState::Succeeded => "succeeded",
+        RunState::Failed => "failed",
+        RunState::TimedOut => "took too long and was ended",
+        RunState::Cancelled => "was cancelled",
+        RunState::Lost => "was lost",
+    }
+}
+
+fn result_of(run: &Run) -> RunResultEvent {
+    RunResultEvent {
+        state: run.state,
+        reason: run.reason,
+        exit_code: run.exit_code,
+        message: run.message.clone(),
+    }
+}
+
+/// Follows a run's log to its `result` event, printing each line once.
+/// The server resumes after the id of the last line it sent, so a broken
+/// connection loses nothing and repeats nothing.
+fn follow_log(client: &Client, id: RunId, json: bool) -> Result<RunResultEvent> {
+    let path = format!(
+        "{}{}",
+        log_path(id),
+        DeploymentLogQuery { follow: Some(true) }.to_query()
+    );
+    let mut last_id: Option<String> = None;
+    let mut failed_connects = 0;
+    loop {
+        match client.stream(&path, last_id.as_deref()) {
+            Ok(mut stream) => {
+                failed_connects = 0;
+                while let Ok(Some(frame)) = stream.next_frame() {
+                    let Ok(Some(event)) = RunLogEvent::from_frame(&frame) else {
+                        // An event type of a later release: skipped.
+                        continue;
+                    };
+                    match event {
+                        RunLogEvent::Result(result) => return Ok(result),
+                        RunLogEvent::Line(line) => {
+                            if frame.id.is_some() {
+                                last_id = frame.id.clone();
+                            }
+                            if json {
+                                println!("{}", serde_json::to_string(&line).unwrap_or_default());
+                            } else {
+                                println!("{}", output::clean(&line.text));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(failure @ Failure::Unreachable(_)) => {
+                failed_connects += 1;
+                if failed_connects > MAX_FAILED_CONNECTS {
+                    return Err(failure);
+                }
+            }
+            Err(other) => return Err(other),
+        }
+        // The stream ended without a result: the Hub restarted, or the
+        // connection broke. The record says whether the run is over.
+        let pause = Duration::from_millis(200 * (1 << failed_connects.min(5)));
+        std::thread::sleep(pause.min(Duration::from_secs(5)));
+        match client.get::<Run>(&run_path(id)) {
+            Ok(_) => {}
+            Err(failure @ Failure::Unreachable(_)) => {
+                failed_connects += 1;
+                if failed_connects > MAX_FAILED_CONNECTS {
+                    return Err(failure);
+                }
+            }
+            Err(other) => return Err(other),
+        }
+    }
+}
+
+fn continue_hint(id: RunId) -> String {
+    format!(
+        "Run {id} continues on the server. Follow it with `openseat runs log {id} --follow`, \
+         or end it with `openseat runs cancel {id}`."
+    )
+}
+
+/// Ctrl-C ends the CLI, not the run.
+fn keep_running_on_interrupt(id: RunId) {
+    let hint = continue_hint(id);
+    let _ = ctrlc::set_handler(move || {
+        eprintln!("\nStopped following. {hint}");
+        std::process::exit(130);
+    });
+}
+
+pub fn run(ctx: &Ctx, args: RunArgs) -> Result<()> {
+    let name = space_name(args.space.as_deref())?;
+    let client = ctx.client()?;
+    let run: Run = client.call_empty(Method::Post, &runs_path(&name))?;
+    if !args.follow && !args.wait {
+        ctx.out.emit(&run, || {
+            println!(
+                "Run {} of `{}` is {}. Follow it with `openseat runs log {} --follow`.",
+                run.id,
+                run.space,
+                word(&run.state),
+                run.id
+            );
+        });
+        return Ok(());
+    }
+    keep_running_on_interrupt(run.id);
+    if args.follow {
+        eprintln!("Run {} of `{}`:", run.id, run.space);
+        let result = follow_log(&client, run.id, ctx.out.json).inspect_err(|_| {
+            eprintln!("{}", continue_hint(run.id));
+        })?;
+        return finish(ctx, &client, run.id, &result);
+    }
+    let mut failed = 0;
+    loop {
+        std::thread::sleep(WAIT_POLL);
+        match client.get::<Run>(&run_path(run.id)) {
+            Ok(now) if now.state.is_terminal() => {
+                return finish(ctx, &client, now.id, &result_of(&now));
+            }
+            Ok(_) => failed = 0,
+            // A Hub that restarts does not end the run: ask again.
+            Err(failure @ Failure::Unreachable(_)) => {
+                failed += 1;
+                if failed > MAX_FAILED_CONNECTS * 4 {
+                    eprintln!("{}", continue_hint(run.id));
+                    return Err(failure);
+                }
+            }
+            Err(other) => return Err(other),
+        }
+    }
+}
+
+/// Reports a run that has ended: its record with `--json`, a sentence
+/// otherwise, and the run's exit code as the command's.
+fn finish(ctx: &Ctx, client: &Client, id: RunId, result: &RunResultEvent) -> Result<()> {
+    let record = client.get::<Run>(&run_path(id)).ok();
+    if ctx.out.json
+        && let Some(record) = &record
+    {
+        output::print_json(record);
+    }
+    ended(id, result)?;
+    if !ctx.out.json {
+        match record {
+            Some(run) if run.output_id.is_some() => match &run.message {
+                // It succeeded and nobody sees its output: say why.
+                Some(note) => eprintln!("Run {id} succeeded. Note: {}.", output::clean(note)),
+                None => eprintln!("Run {id} succeeded; its output is published."),
+            },
+            _ => eprintln!("Run {id} succeeded."),
+        }
+    }
+    Ok(())
+}
+
+fn print_run(run: &Run) {
+    println!("run:       {}", run.id);
+    println!("space:     {}", run.space);
+    println!("state:     {}", word(&run.state));
+    println!("version:   {}", opt(run.version.as_ref()));
+    println!("trigger:   {}", word(&run.trigger));
+    println!("attempt:   {}", run.attempt);
+    if let Some(of) = run.retry_of {
+        println!("retry of:  {of}");
+    }
+    if let Some(user) = &run.requested_by {
+        println!("asked by:  {}", output::clean(user));
+    }
+    println!("exit code: {}", opt(run.exit_code.as_ref()));
+    if let Some(reason) = run.reason {
+        println!("reason:    {reason}");
+    }
+    if let Some(message) = &run.message {
+        println!("message:   {}", output::clean(message));
+    }
+    println!(
+        "output:    {}",
+        if run.output_id.is_some() {
+            "kept"
+        } else {
+            "none"
+        }
+    );
+    println!("created:   {}", run.created_at);
+    println!("started:   {}", opt(run.started_at.as_ref()));
+    println!("finished:  {}", opt(run.finished_at.as_ref()));
+}
+
+fn list(ctx: &Ctx, name: &SpaceName, limit: Option<u32>) -> Result<()> {
+    let client = ctx.client()?;
+    let page: Page<Run> = client.get(&format!(
+        "{}{}",
+        runs_path(name),
+        PageQuery {
+            limit: Some(limit.unwrap_or(20)),
+            after: None
+        }
+        .to_query()
+    ))?;
+    ctx.out.emit(&page, || {
+        if page.items.is_empty() {
+            println!("No runs. Start one with `openseat run {name}`.");
+            return;
+        }
+        let rows: Vec<_> = page
+            .items
+            .iter()
+            .map(|run| {
+                vec![
+                    run.id.to_string(),
+                    word(&run.state),
+                    opt(run.version.as_ref()),
+                    word(&run.trigger),
+                    run.attempt.to_string(),
+                    opt(run.exit_code.as_ref()),
+                    run.reason.map(|r| r.to_string()).unwrap_or_default(),
+                    run.created_at.to_string(),
+                ]
+            })
+            .collect();
+        table(
+            &[
+                "RUN", "STATE", "VERSION", "TRIGGER", "ATTEMPT", "EXIT", "REASON", "CREATED",
+            ],
+            &rows,
+        );
+        if page.next.is_some() {
+            println!("Older runs exist; raise `--limit` to see more.");
+        }
+    });
+    Ok(())
+}
+
+fn outputs(ctx: &Ctx, name: &SpaceName) -> Result<()> {
+    let client = ctx.client()?;
+    let page: Page<Output> = client.list_all(|after| {
+        format!(
+            "{}{}",
+            outputs_path(name),
+            PageQuery {
+                limit: Some(200),
+                after
+            }
+            .to_query()
+        )
+    })?;
+    ctx.out.emit(&page, || {
+        if page.items.is_empty() {
+            println!("No output is kept.");
+            return;
+        }
+        let rows: Vec<_> = page
+            .items
+            .iter()
+            .map(|o| {
+                vec![
+                    o.run_id.to_string(),
+                    o.version.to_string(),
+                    if o.current { "yes" } else { "no" }.to_owned(),
+                    o.file_count.to_string(),
+                    crate::bundle::human_size(o.size),
+                    output::clean(&o.index_file),
+                    o.created_at.to_string(),
+                ]
+            })
+            .collect();
+        table(
+            &[
+                "RUN", "VERSION", "SERVED", "FILES", "SIZE", "INDEX", "CREATED",
+            ],
+            &rows,
+        );
+    });
+    Ok(())
+}
+
+pub fn runs(ctx: &Ctx, args: RunsArgs) -> Result<()> {
+    let Some(command) = args.command else {
+        let name = space_name(args.space.as_deref())?;
+        return list(ctx, &name, args.limit);
+    };
+    match command {
+        RunsCommand::Show { id } => {
+            let client = ctx.client()?;
+            let run: Run = client.get(&run_path(id))?;
+            ctx.out.emit(&run, || print_run(&run));
+            Ok(())
+        }
+        RunsCommand::Cancel { id } => {
+            let client = ctx.client()?;
+            let run: Run = client.call_empty(Method::Post, &cancel_path(id))?;
+            ctx.out.emit(&run, || match run.state {
+                RunState::Cancelled => println!("Run {id} is cancelled."),
+                RunState::Running => {
+                    println!(
+                        "Run {id} is being stopped; it is `cancelled` when its processes are gone."
+                    );
+                }
+                state => println!("Run {id} had ended already: it {}.", state_text(state)),
+            });
+            Ok(())
+        }
+        RunsCommand::Log { id, follow } => {
+            let client = ctx.client()?;
+            if follow {
+                keep_running_on_interrupt(id);
+                let result = follow_log(&client, id, ctx.out.json)?;
+                return ended(id, &result);
+            }
+            let mut stream = client.stream(&log_path(id), None)?;
+            while let Ok(Some(frame)) = stream.next_frame() {
+                if let Ok(Some(RunLogEvent::Line(line))) = RunLogEvent::from_frame(&frame) {
+                    if ctx.out.json {
+                        println!("{}", serde_json::to_string(&line).unwrap_or_default());
+                    } else {
+                        println!("{}", output::clean(&line.text));
+                    }
+                }
+            }
+            Ok(())
+        }
+        RunsCommand::Outputs { space } => {
+            let name = space_name(space.as_deref())?;
+            outputs(ctx, &name)
+        }
+    }
+}

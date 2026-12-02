@@ -33,6 +33,9 @@ pub enum Failure {
     NotSignedIn(String),
     /// The server did not answer, or speaks another API version.
     Unreachable(String),
+    /// A run that the command followed or waited for did not succeed.
+    /// The command ends with the run's own exit code.
+    RunEnded { code: u8, message: String },
 }
 
 pub type Result<T> = std::result::Result<T, Failure>;
@@ -55,6 +58,7 @@ impl Failure {
             Failure::Usage(_) => EXIT_USAGE,
             Failure::NotSignedIn(_) => EXIT_NOT_ALLOWED,
             Failure::Unreachable(_) => EXIT_UNREACHABLE,
+            Failure::RunEnded { code, .. } => *code,
         }
     }
 }
@@ -116,6 +120,20 @@ pub fn suggestion(code: ErrorCode) -> Option<&'static str> {
         }
         ErrorCode::InstanceOomKilled => "Raise `resources.memory` with `openseat settings set`.",
         ErrorCode::SpaceNotDeployed => "Deploy it first with `openseat deploy`.",
+        ErrorCode::RunAlreadyActive => {
+            "Wait for the run, or cancel it with `openseat runs cancel`; `[job] concurrency` decides what a second request does."
+        }
+        ErrorCode::RunQueueFull => "Try again when a waiting run has started.",
+        ErrorCode::RunFailed => "Read the run's output: `openseat runs log <id>`.",
+        ErrorCode::RunTimedOut => "Raise `[job] run_timeout` if the run needs longer.",
+        ErrorCode::RunOomKilled => "Raise `resources.memory` with `openseat settings set`.",
+        ErrorCode::RunOutputRefused => {
+            "An output may hold only regular files and directories: no links, pipes or set-user-id files."
+        }
+        ErrorCode::RunOutputTooLarge => {
+            "Write less output, or ask the operator to raise `limits.output_size` or `limits.output_files`."
+        }
+        ErrorCode::RunLost => "Start the run again with `openseat run`.",
         _ => return None,
     })
 }
@@ -163,6 +181,8 @@ impl Output {
                 Failure::Usage(m) | Failure::NotSignedIn(m) | Failure::Unreachable(m) => {
                     serde_json::json!({ "error": { "message": m } })
                 }
+                // The run's record was printed as the result.
+                Failure::RunEnded { .. } => return,
             };
             eprintln!("{value}");
             return;
@@ -182,6 +202,7 @@ impl Output {
             Failure::Usage(m) | Failure::NotSignedIn(m) | Failure::Unreachable(m) => {
                 eprintln!("error: {m}");
             }
+            Failure::RunEnded { message, .. } => eprintln!("{message}"),
         }
     }
 }

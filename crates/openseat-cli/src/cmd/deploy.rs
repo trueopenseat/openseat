@@ -9,7 +9,7 @@ use openseat_types::api::deployments::{
     CreateDeployment, Deployment, DeploymentLogEvent, DeploymentLogQuery, DeploymentState,
     PhaseStatus, ResultEvent, deployment_path, deployments_path, log_path,
 };
-use openseat_types::api::spaces::{self, CreateSpace, Space, space_path};
+use openseat_types::api::spaces::{self, CreateSpace, Space, SpaceState, space_path};
 use openseat_types::api::{ErrorBody, Method, Phase};
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::id::DeploymentId;
@@ -293,6 +293,11 @@ fn follow(ctx: &Ctx, client: &Client, deployment: &Deployment, had_version: bool
             None => println!("Deployed `{}`.", record.space),
         }
         match space {
+            // A script is deployed and then run; it has no page to show.
+            Ok(space) if space.state == SpaceState::NoOutput => println!(
+                "Nothing has run yet. Start a run with `openseat run {}`.",
+                space.name
+            ),
             Ok(space) => println!("{}", output::clean(&space.url)),
             Err(failure) => {
                 eprintln!("The deployment succeeded, but the space's address could not be read:");
@@ -321,7 +326,10 @@ fn follow(ctx: &Ctx, client: &Client, deployment: &Deployment, had_version: bool
         error.log_tail = state.tail.into_iter().collect();
     }
     if had_version && !ctx.out.json {
-        eprintln!("The deployment failed. The version that was active before keeps serving.");
+        eprintln!(
+            "The deployment failed. The version that was active before stays active, and \
+             the space serves what it served."
+        );
     }
     Err(error.into())
 }

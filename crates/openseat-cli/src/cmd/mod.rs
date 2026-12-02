@@ -5,6 +5,7 @@ pub mod content_types;
 pub mod deploy;
 pub mod init;
 pub mod login;
+pub mod runs;
 pub mod space;
 
 use crate::client::Client;
