@@ -6,6 +6,7 @@ mod deploys;
 mod environments;
 mod events;
 mod leases;
+mod providers;
 mod sessions;
 mod spaces;
 
@@ -26,7 +27,10 @@ use std::time::Duration;
 
 /// The migrations, in order. Forward-only: a file is never changed after a
 /// release contains it.
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../../migrations/sqlite/0001_initial.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../../migrations/sqlite/0001_initial.sql")),
+    (2, include_str!("../../migrations/sqlite/0002_stage_2a.sql")),
+];
 
 /// A store over one SQLite file.
 #[derive(Clone)]
@@ -201,23 +205,74 @@ async fn migrate(writer: &SqlitePool, now: Millis) -> StoreResult<()> {
              it was written by a newer release"
         )));
     }
-    for (number, sql) in MIGRATIONS.iter().filter(|(n, _)| *n > applied) {
-        // The schema change and its record are one transaction: a crash
-        // leaves the migration either applied and recorded, or neither.
-        let mut tx = writer.begin().await.map_err(map_error)?;
-        sqlx::raw_sql(sql)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_error)?;
-        sqlx::query("INSERT INTO schema_migrations (number, applied_at) VALUES (?, ?)")
-            .bind(number)
-            .bind(now)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_error)?;
-        tx.commit().await.map_err(map_error)?;
+    let pending: Vec<&(i64, &str)> = MIGRATIONS.iter().filter(|(n, _)| *n > applied).collect();
+    if pending.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    // A migration may rebuild a table that others refer to, which SQLite
+    // allows only while foreign keys are not enforced. The setting belongs
+    // to the connection and cannot change inside a transaction, so one
+    // connection is held for all of it.
+    let mut conn = writer.acquire().await.map_err(map_error)?;
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *conn)
+        .await
+        .map_err(map_error)?;
+    let mut done = Ok(());
+    for (number, sql) in pending {
+        done = apply(&mut conn, *number, sql, now).await;
+        if done.is_err() {
+            break;
+        }
+    }
+    let enforced = sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *conn)
+        .await
+        .map_err(map_error);
+    if enforced.is_err() {
+        // A connection that does not enforce references must not go back
+        // to the pool.
+        drop(conn.detach());
+    }
+    done?;
+    enforced.map(|_| ())
+}
+
+/// Applies one migration. The schema change and its record are one
+/// transaction: a crash leaves the migration either applied and recorded,
+/// or neither. Every reference in the database is checked before the
+/// commit, because nothing enforced them meanwhile.
+async fn apply(
+    conn: &mut sqlx::SqliteConnection,
+    number: i64,
+    sql: &str,
+    now: Millis,
+) -> StoreResult<()> {
+    use sqlx::Connection;
+    let mut tx = conn.begin().await.map_err(map_error)?;
+    sqlx::raw_sql(sql)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?;
+    let broken = sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_error)?;
+    if let Some(row) = broken.first() {
+        let table: String = row.try_get(0).map_err(map_error)?;
+        return Err(StoreError::Unavailable(format!(
+            "migration {number} would leave {} rows that refer to nothing, the first in \
+             `{table}`; nothing was changed",
+            broken.len()
+        )));
+    }
+    sqlx::query("INSERT INTO schema_migrations (number, applied_at) VALUES (?, ?)")
+        .bind(number)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?;
+    tx.commit().await.map_err(map_error)
 }
 
 /// SQLite's primary result codes for a full disk and a failed write.

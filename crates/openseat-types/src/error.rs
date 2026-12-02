@@ -113,6 +113,13 @@ codes! {
     IsolationProtectionMissing => "isolation.protection_missing", Some(503), Operator;
     StorageNoSpace => "storage.no_space", Some(503), Operator;
     StorageDatabaseUnavailable => "storage.database_unavailable", Some(503), Operator;
+    // Stage 2a, sign-in through a provider.
+    AuthNoAccount => "auth.no_account", Some(403), Caller;
+    AuthUsernameTaken => "auth.username_taken", Some(403), Caller;
+    AuthAccountDisabled => "auth.account_disabled", Some(403), Caller;
+    AuthProviderUnavailable => "auth.provider_unavailable", Some(503), Operator;
+    AuthProviderMisconfigured => "auth.provider_misconfigured", Some(503), Operator;
+    AuthProviderError => "auth.provider_error", Some(400), Caller;
 }
 
 /// A text that is not one of the known codes.
@@ -195,7 +202,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 53);
+        assert_eq!(seen.len(), 59);
     }
 
     #[test]
@@ -219,6 +226,16 @@ mod tests {
         assert_eq!(PlanLimitExceeded.fault(), Fault::Operator);
         assert_eq!(SpaceCrashLoop.fault(), Fault::Bundle);
         assert_eq!(SpaceNotDeployed.http_status(), Some(404));
+        for code in [AuthNoAccount, AuthUsernameTaken, AuthAccountDisabled] {
+            assert_eq!(code.http_status(), Some(403));
+            assert_eq!(code.fault(), Fault::Caller);
+        }
+        for code in [AuthProviderUnavailable, AuthProviderMisconfigured] {
+            assert_eq!(code.http_status(), Some(503));
+            assert_eq!(code.fault(), Fault::Operator);
+        }
+        assert_eq!(AuthProviderError.http_status(), Some(400));
+        assert_eq!(AuthProviderError.fault(), Fault::Caller);
     }
 
     #[test]

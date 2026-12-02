@@ -3,6 +3,8 @@
 //! resource, and a policy that forbids both.
 
 pub mod authorize;
+pub mod device;
+pub mod provider;
 pub mod signin;
 
 use crate::api::Ctx;
@@ -22,6 +24,13 @@ const TEMPLATE: &str = include_str!("pages/signin.html");
 pub const SIGNIN_PATH: &str = "/auth/signin";
 pub const SIGNOUT_PATH: &str = "/auth/signout";
 pub const CHANGE_PATH: &str = "/auth/password";
+/// Where the browser is sent to a provider: `/auth/signin/<id>`.
+pub const PROVIDER_SIGNIN_ROUTE: &str = "/auth/signin/{id}";
+/// Where a provider sends the browser back: `/auth/callback/<id>`. This
+/// address, on the Hub's host, is the one registered at the provider.
+pub const PROVIDER_CALLBACK_ROUTE: &str = "/auth/callback/{id}";
+/// The page where a signed-in user types the code of a CLI sign-in.
+pub const DEVICE_PATH: &str = openseat_types::api::device::VERIFICATION_PATH;
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -30,6 +39,9 @@ pub fn routes() -> Router<Arc<App>> {
         .route(CHANGE_PATH, post(signin::change))
         .route(SIGNOUT_PATH, post(signin::sign_out))
         .route(AUTHORIZE_PATH, get(authorize::authorize))
+        .route(PROVIDER_SIGNIN_ROUTE, get(provider::begin))
+        .route(PROVIDER_CALLBACK_ROUTE, get(provider::callback))
+        .route(DEVICE_PATH, get(device::show).post(device::submit))
 }
 
 /// Text as it may stand in HTML, in an element or a quoted attribute.
@@ -125,6 +137,20 @@ pub fn page(
         headers.insert(header::CONTENT_SECURITY_POLICY, policy);
     }
     response
+}
+
+/// The status an error is shown with.
+pub fn status_of(code: openseat_types::ErrorCode) -> StatusCode {
+    code.http_status()
+        .and_then(|s| StatusCode::from_u16(s).ok())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// Adds a `Set-Cookie` header, beside any the response has.
+pub fn add_cookie(response: &mut Response, cookie: Option<String>) {
+    if let Some(value) = cookie.and_then(|c| HeaderValue::from_str(&c).ok()) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
 }
 
 /// A redirect to another address. `303` after a form was posted, so that

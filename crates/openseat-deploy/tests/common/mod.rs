@@ -326,7 +326,7 @@ impl Hub {
             name: "alice".into(),
             email: None,
             role: ServerRole::Publisher,
-            password_hash: "x".into(),
+            password_hash: Some("x".into()),
             must_change_password: false,
             otp_expires_at: None,
             disabled: false,

@@ -116,6 +116,7 @@ pub async fn hub_with(config: AuthConfig) -> Hub {
     let auth = Auth::new(
         store.clone(),
         Arc::clone(&signer),
+        keys.sealer(),
         events.clone(),
         clock.clone(),
         config,
@@ -146,7 +147,7 @@ impl Hub {
             name: name.to_owned(),
             email: None,
             role,
-            password_hash: self.auth.inner.hasher.hash(PASSWORD).unwrap(),
+            password_hash: Some(self.auth.inner.hasher.hash(PASSWORD).unwrap()),
             must_change_password: false,
             otp_expires_at: None,
             disabled: false,
@@ -162,6 +163,7 @@ impl Hub {
             updated_at: self.now(),
             revision: 1,
             name: name.to_owned(),
+            source: openseat_store::model::LOCAL_SOURCE.to_owned(),
         };
         self.store.insert_group(&group).await.unwrap();
         for member in members {

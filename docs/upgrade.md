@@ -136,6 +136,13 @@ What happens, and what the test checks:
 *   **The database.** The new Hub applies the migrations it has and the
     database lacks; here there were none, and the list of applied
     migrations and `layout_version` are the same before and after.
+    A Hub with sign-in through a provider has a second migration, which
+    rebuilds the tables of users, groups and identities. It is applied to a
+    stage 1 database when the Hub starts; a test of the store does this
+    with a database of the first layout
+    (`a_stage_1_database_is_upgraded_in_place`). It was not rehearsed with
+    two packages. The old Hub does not start on the migrated database, so
+    the way back is the backup.
 *   **The configuration and the keys are untouched**: content, owner, mode
     and time of change of every file under `/etc/openseat`.
 *   **The new Hub works with the new helper**: a second version of the

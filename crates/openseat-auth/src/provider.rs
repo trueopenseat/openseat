@@ -1,17 +1,23 @@
 //! The provider interface and account look-up.
 //!
 //! A provider turns a credential or a callback into an external identity.
-//! The Hub then finds the account linked to that identity. Stage 1 has one
-//! provider, the local password; OIDC, SAML and PAM come later and
-//! implement the same trait.
+//! The Hub then finds the account linked to that identity. The local
+//! password is one provider; the configured `oidc` and `oauth2` providers
+//! are [`External`], which also signs a person in again on request
+//! (`prompt=login`), for the `admin` scope of the device flow.
 
+use crate::oidc::{Discovery, KeyCache};
 use crate::{Auth, db};
 use openseat_store::model::{Identity, IdentityId, Millis, User};
 use openseat_store::repo::{Store, StoreResult};
-use openseat_types::Result;
+use openseat_types::config::{ProviderConfig, ProviderKind};
 use openseat_types::id::UserId;
 use openseat_types::ports::PortFuture;
+use openseat_types::{Error, ErrorCode, Result};
+use serde_json::{Map, Value};
 use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// The name of the local password provider.
 pub const LOCAL_PROVIDER: &str = "local";
@@ -23,9 +29,16 @@ pub struct ExternalIdentity {
     /// The provider's stable name for the person.
     pub subject: String,
     pub display_name: Option<String>,
+    /// The value of the provider's `username_claim`.
+    pub username: Option<String>,
     pub email: Option<String>,
-    /// Group names as the provider reports them at this sign-in.
-    pub groups: Vec<String>,
+    /// Group values as the provider reports them at this sign-in. `None`
+    /// when the provider sent no groups claim, which is not the same as an
+    /// empty list.
+    pub groups: Option<Vec<String>>,
+    /// When the person last proved who they are to the provider, in
+    /// seconds since the Unix epoch, if the provider says.
+    pub auth_time: Option<i64>,
 }
 
 /// What a person presents to a provider.
@@ -143,9 +156,328 @@ impl<S: Store + Clone + 'static> Provider for LocalProvider<S> {
                 provider: LOCAL_PROVIDER.to_owned(),
                 subject: user.name.clone(),
                 display_name: None,
+                username: Some(user.name.clone()),
                 email: user.email,
-                groups: groups.into_iter().map(|g| g.name).collect(),
+                groups: Some(groups.into_iter().map(|g| g.name).collect()),
+                auth_time: None,
             })
         })
     }
+}
+
+/// One configured provider and its client secret, as the hub read them.
+#[derive(Clone)]
+pub struct ProviderSetup {
+    pub config: ProviderConfig,
+    /// The content of `client_secret_file`, or why it could not be read.
+    pub client_secret: std::result::Result<String, String>,
+}
+
+// The secret must not reach a log.
+impl std::fmt::Debug for ProviderSetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderSetup")
+            .field("id", &self.config.id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the sign-in page and `openseat-hub check` say about a provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderStatus {
+    pub id: String,
+    pub name: String,
+    pub kind: ProviderKind,
+    /// Why the provider is not used, if it is not.
+    pub problem: Option<String>,
+}
+
+/// Asks an `oidc` provider for its published configuration, as a sign-in
+/// would, and says what was found. For `openseat-hub check`. An `oauth2`
+/// provider publishes nothing to ask for.
+pub async fn probe(setup: ProviderSetup, now: Millis) -> std::result::Result<String, Error> {
+    let kind = setup.config.kind;
+    let provider = External::build(vec![setup])
+        .pop()
+        .ok_or_else(|| crate::internal("no provider was built"))?;
+    match kind {
+        ProviderKind::Oidc => {
+            let found = provider.discovered(now, true).await?;
+            Ok(format!(
+                "its configuration was read; sign-in at {}",
+                found.authorization_endpoint
+            ))
+        }
+        ProviderKind::Oauth2 => Ok("its addresses are given; it was not contacted".to_owned()),
+    }
+}
+
+/// The longest answer read from a provider.
+const MAX_BODY: usize = 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A configured `oidc` or `oauth2` provider.
+pub(crate) struct External {
+    pub(crate) config: ProviderConfig,
+    secret: std::result::Result<String, String>,
+    http: std::result::Result<reqwest::Client, String>,
+    pub(crate) discovery: tokio::sync::Mutex<Option<(Discovery, Millis)>>,
+    pub(crate) keys: tokio::sync::Mutex<KeyCache>,
+    /// Why the provider must not be used: what the database holds does
+    /// not fit the configuration.
+    fault: Mutex<Option<String>>,
+}
+
+impl External {
+    pub(crate) fn build(setups: Vec<ProviderSetup>) -> Vec<Arc<External>> {
+        if setups.is_empty() {
+            return Vec::new();
+        }
+        // The Hub installs the same provider at start; whoever is first
+        // wins, and the other call changes nothing.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let http = reqwest::Client::builder()
+            // A redirect could lead a request that carries the client
+            // secret or a code somewhere else.
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .user_agent(concat!("openseat-hub/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| format!("the HTTP client could not be set up: {e}"));
+        setups
+            .into_iter()
+            .map(|setup| {
+                Arc::new(External {
+                    config: setup.config,
+                    secret: setup.client_secret,
+                    http: http.clone(),
+                    discovery: tokio::sync::Mutex::new(None),
+                    keys: tokio::sync::Mutex::new(KeyCache::default()),
+                    fault: Mutex::new(None),
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.config.id
+    }
+
+    pub(crate) fn set_fault(&self, why: Option<String>) {
+        *self.fault.lock().unwrap_or_else(|e| e.into_inner()) = why;
+    }
+
+    pub(crate) fn fault(&self) -> Option<String> {
+        if let Err(why) = &self.secret {
+            return Some(why.clone());
+        }
+        self.fault.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn status(&self) -> ProviderStatus {
+        ProviderStatus {
+            id: self.config.id.clone(),
+            name: self.config.name.clone(),
+            kind: self.config.kind,
+            problem: self.fault(),
+        }
+    }
+
+    /// `auth.provider_misconfigured` if the provider must not be used.
+    pub(crate) fn usable(&self) -> Result<()> {
+        match self.fault() {
+            Some(why) => Err(self.misconfigured(&why)),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn secret(&self) -> Result<&str> {
+        self.secret
+            .as_deref()
+            .map_err(|why| self.misconfigured(why))
+    }
+
+    pub(crate) fn unavailable(&self, why: impl std::fmt::Display) -> Error {
+        Error::new(
+            ErrorCode::AuthProviderUnavailable,
+            format!(
+                "The sign-in provider `{}` cannot be used at the moment ({why}). Try again \
+                 later. Existing sessions and tokens keep working.",
+                self.config.name
+            ),
+        )
+    }
+
+    pub(crate) fn misconfigured(&self, why: impl std::fmt::Display) -> Error {
+        Error::new(
+            ErrorCode::AuthProviderMisconfigured,
+            format!(
+                "The sign-in provider `{}` is not used: {why}. The operator finds the reason \
+                 with `openseat-hub check`.",
+                self.config.name
+            ),
+        )
+    }
+
+    pub(crate) fn refused(&self, why: impl std::fmt::Display) -> Error {
+        Error::new(
+            ErrorCode::AuthProviderError,
+            format!(
+                "The sign-in through `{}` was not accepted: {why}. Start again from the \
+                 sign-in page.",
+                self.config.name
+            ),
+        )
+    }
+
+    pub(crate) fn client(&self) -> Result<&reqwest::Client> {
+        self.http.as_ref().map_err(|why| self.unavailable(why))
+    }
+
+    /// Sends a request to the provider and reads the answer, of bounded
+    /// size. A failure to get any answer is `auth.provider_unavailable`.
+    pub(crate) async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+        what: &str,
+    ) -> Result<(u16, Vec<u8>)> {
+        let mut response = request
+            .send()
+            .await
+            .map_err(|e| self.unavailable(format!("{what}: {}", plain_cause(&e))))?;
+        let status = response.status().as_u16();
+        let mut body = Vec::new();
+        loop {
+            let chunk = response
+                .chunk()
+                .await
+                .map_err(|e| self.unavailable(format!("{what}: {}", plain_cause(&e))))?;
+            let Some(chunk) = chunk else { break };
+            if body.len() + chunk.len() > MAX_BODY {
+                return Err(self.unavailable(format!("{what}: the answer is too large")));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if status >= 500 {
+            return Err(self.unavailable(format!("{what}: the provider answered {status}")));
+        }
+        Ok((status, body))
+    }
+
+    /// As [`External::send`], for an answer that must be `200` with a JSON
+    /// object.
+    pub(crate) async fn send_for_object(
+        &self,
+        request: reqwest::RequestBuilder,
+        what: &str,
+    ) -> Result<Map<String, Value>> {
+        let (status, body) = self.send(request, what).await?;
+        if status != 200 {
+            return Err(self.unavailable(format!("{what}: the provider answered {status}")));
+        }
+        serde_json::from_slice(&body)
+            .map_err(|_| self.unavailable(format!("{what}: the answer is not a JSON object")))
+    }
+
+    /// What the claims say about the person, by the configured claim
+    /// names. Only top-level claims are read.
+    pub(crate) fn identity_from(
+        &self,
+        claims: &Map<String, Value>,
+        auth_time: Option<i64>,
+    ) -> Result<ExternalIdentity> {
+        let config = &self.config;
+        let subject = match claims.get(config.subject_claim()) {
+            Some(Value::String(text)) => text.clone(),
+            // A numeric id, as some services give.
+            Some(Value::Number(n)) if n.is_i64() || n.is_u64() => n.to_string(),
+            _ => String::new(),
+        };
+        if subject.is_empty() || subject.len() > MAX_SUBJECT_BYTES {
+            return Err(self.refused(format!(
+                "the provider sent no usable `{}`, which identifies the person",
+                config.subject_claim()
+            )));
+        }
+        let text = |name: &str| match claims.get(name) {
+            Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+            _ => None,
+        };
+        let groups = match claims.get(&config.groups_claim) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(one)) => Some(vec![one.clone()]),
+            Some(Value::Array(values)) => {
+                let mut groups = Vec::with_capacity(values.len());
+                for value in values {
+                    match value {
+                        Value::String(text) => groups.push(text.clone()),
+                        Value::Number(n) => groups.push(n.to_string()),
+                        _ => {
+                            return Err(self.refused(format!(
+                                "the claim `{}` is not a list of group names",
+                                config.groups_claim
+                            )));
+                        }
+                    }
+                }
+                Some(groups)
+            }
+            Some(_) => {
+                return Err(self.refused(format!(
+                    "the claim `{}` is not a list of group names",
+                    config.groups_claim
+                )));
+            }
+        };
+        Ok(ExternalIdentity {
+            provider: config.id.clone(),
+            subject,
+            display_name: text("name"),
+            username: text(&config.username_claim),
+            email: text(&config.email_claim),
+            groups,
+            auth_time,
+        })
+    }
+}
+
+/// The longest subject stored.
+pub(crate) const MAX_SUBJECT_BYTES: usize = 255;
+
+/// The cause of a failed request in a few words, without the address,
+/// which may carry a code.
+fn plain_cause(e: &reqwest::Error) -> &'static str {
+    if e.is_timeout() {
+        "no answer in time"
+    } else if e.is_connect() {
+        "no connection"
+    } else if e.is_redirect() {
+        "the provider answered with a redirect"
+    } else {
+        "the request failed"
+    }
+}
+
+/// `text` as a query or form value.
+pub(crate) fn url_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// `name=value` pairs joined for a query or a form body.
+pub(crate) fn url_pairs(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(name, value)| format!("{}={}", url_encode(name), url_encode(value)))
+        .collect::<Vec<_>>()
+        .join("&")
 }

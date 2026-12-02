@@ -3,6 +3,7 @@
 
 use crate::config::Target;
 use crate::output::{Failure, Result};
+use openseat_types::api::device::{DeviceTokenError, DeviceTokenRequest, DeviceTokenResponse};
 use openseat_types::api::meta::Meta;
 use openseat_types::api::{
     self, API_VERSION, AUTHORIZATION, ErrorBody, IF_MATCH, Method, Page, SseDecoder, SseFrame,
@@ -130,6 +131,7 @@ impl Client {
                 content_domain: None,
                 features: Vec::new(),
                 limits: None,
+                providers: Vec::new(),
             },
         };
         let reply = client.send(
@@ -213,6 +215,70 @@ impl Client {
         headers: &[(&str, String)],
         auth: Auth<'_>,
     ) -> Result<http::Response<ureq::Body>> {
+        let response = self.open_any(long, method, path, payload, headers, auth)?;
+        let status = response.status().as_u16();
+        if status < 300 {
+            return Ok(response);
+        }
+        Err(self.error(status, response))
+    }
+
+    /// One poll of the sign-in through the browser. The answers of the
+    /// grant (`authorization_pending` and the others) come with status
+    /// `400` and a shape of their own; they are `Ok(Err(..))` here.
+    pub fn device_token(
+        &self,
+        request: &DeviceTokenRequest,
+    ) -> Result<std::result::Result<DeviceTokenResponse, DeviceTokenError>> {
+        let headers = [("Accept", "application/json".to_owned())];
+        let mut response = self.open_any(
+            false,
+            Method::Post,
+            api::device::TOKEN.path,
+            Payload::json(request)?,
+            &headers,
+            Auth::None,
+        )?;
+        let status = response.status().as_u16();
+        if status != 200 && status != 400 {
+            return Err(self.error(status, response));
+        }
+        let text = response
+            .body_mut()
+            .with_config()
+            .limit(1024 * 1024)
+            .read_to_string()
+            .unwrap_or_default();
+        if status == 200 {
+            return serde_json::from_str(&text).map(Ok).map_err(|_| {
+                Failure::unreachable(format!(
+                    "the server at {} answered the sign-in with something this CLI cannot read",
+                    self.server
+                ))
+            });
+        }
+        if let Ok(answer) = serde_json::from_str::<DeviceTokenError>(&text) {
+            return Ok(Err(answer));
+        }
+        if let Ok(body) = serde_json::from_str::<ErrorBody>(&text) {
+            return Err(body.into());
+        }
+        Err(Failure::unreachable(format!(
+            "the server at {} answered 400 without an error this CLI can read",
+            self.server
+        )))
+    }
+
+    /// Sends a request and returns the answer, whatever its status.
+    fn open_any(
+        &self,
+        long: bool,
+        method: Method,
+        path: &str,
+        payload: Payload<'_>,
+        headers: &[(&str, String)],
+        auth: Auth<'_>,
+    ) -> Result<http::Response<ureq::Body>> {
         let mut request = http::Request::builder()
             .method(method.as_str())
             .uri(format!("{}{path}", self.server));
@@ -247,11 +313,7 @@ impl Client {
             ),
         }
         .map_err(|e| self.transport(&e))?;
-        let status = response.status().as_u16();
-        if status < 300 {
-            return Ok(response);
-        }
-        Err(self.error(status, response))
+        Ok(response)
     }
 
     /// Turns an answer that is not a success into a failure.

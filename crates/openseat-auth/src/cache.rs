@@ -243,6 +243,8 @@ pub struct AccessCache<D> {
     clock: Arc<dyn Clock>,
     ttl: Millis,
     max_stale: Millis,
+    /// `auth.session_max`.
+    session_max: Millis,
     /// By the hash of the cookie value.
     sessions: Entries<String, SessionEntry>,
     /// By the hash of the token value.
@@ -275,6 +277,7 @@ impl<D: AccessSource> AccessCache<D> {
             // An entry is never trusted for less long without the database
             // than with it.
             max_stale: millis(max_stale).max(ttl),
+            session_max: crate::session::SESSION_MAX,
             sessions: Entries::new(capacity),
             tokens: Entries::new(capacity),
             token_hashes: Mutex::new(HashMap::new()),
@@ -282,6 +285,12 @@ impl<D: AccessSource> AccessCache<D> {
             spaces: Entries::new(capacity),
             database_down: AtomicBool::new(false),
         }
+    }
+
+    /// Sets the longest a sign-in session lasts: `auth.session_max`.
+    pub fn with_session_max(mut self, session_max: Duration) -> Self {
+        self.session_max = millis(session_max);
+        self
     }
 
     /// Reads `key` through `entries`: a fresh entry as it is, otherwise
@@ -338,7 +347,7 @@ impl<D: AccessSource> AccessCache<D> {
         // does. A failed write only means the next read tries again.
         let mut sign_in_ends = session.expires_at;
         if now - session.last_seen_at >= TOUCH_INTERVAL {
-            let extended = session_expiry(session.created_at, now);
+            let extended = session_expiry(session.created_at, now, self.session_max);
             if self
                 .source
                 .touch_session(session.id, now, extended)

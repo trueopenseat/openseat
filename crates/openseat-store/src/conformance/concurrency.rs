@@ -1,7 +1,9 @@
 //! Cases with more than one writer.
 
-use super::{T0, auth_code, bundle, deployment, session, space, user, version};
-use crate::model::{AttemptPolicy, DeploymentState, LoginAttempt, LoginReservation, SecretChange};
+use super::{T0, auth_code, bundle, deployment, device_code, session, space, user, version};
+use crate::model::{
+    AttemptPolicy, DeploymentState, DevicePoll, LoginAttempt, LoginReservation, SecretChange,
+};
 use crate::repo::{Store, StoreError};
 use std::net::IpAddr;
 
@@ -182,6 +184,62 @@ pub async fn one_code_used_twice<S: Store + Clone + 'static>(store: &S) {
         store.auth_code_by_hash("code-1").await.unwrap(),
         Some(given.remove(0))
     );
+}
+
+/// Many callers decide one device code at once, and then many poll with
+/// it at once. Exactly one decides and exactly one gets the grant.
+pub async fn one_device_code_decided_and_polled_by_many<S: Store + Clone + 'static>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let code = device_code("device-1", "user-1");
+    store.insert_device_code(&code).await.unwrap();
+
+    let mut deciders = Vec::new();
+    for n in 0..WRITERS {
+        let store = store.clone();
+        let scopes = vec!["read".to_owned()];
+        deciders.push(tokio::spawn(async move {
+            let scopes = (n % 2 == 0).then_some(scopes);
+            store
+                .decide_device_code(code.id, ada.id, scopes.as_deref(), T0 + 1)
+                .await
+                .unwrap()
+        }));
+    }
+    let mut decided = 0;
+    for decider in deciders {
+        decided += usize::from(decider.await.unwrap().is_some());
+    }
+    assert_eq!(decided, 1, "exactly one caller decides");
+    // Whatever was decided, make it an approval for the second half.
+    let fresh = device_code("device-2", "user-2");
+    store.insert_device_code(&fresh).await.unwrap();
+    store
+        .decide_device_code(fresh.id, ada.id, Some(&["read".to_owned()]), T0 + 1)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut polls = Vec::new();
+    for _ in 0..WRITERS {
+        let store = store.clone();
+        polls.push(tokio::spawn(async move {
+            // No interval, so that only the single use decides.
+            store.poll_device_code("device-2", T0 + 2, 0).await.unwrap()
+        }));
+    }
+    let mut granted = 0;
+    for poll in polls {
+        match poll.await.unwrap() {
+            DevicePoll::Granted(row) => {
+                assert_eq!(row.id, fresh.id);
+                granted += 1;
+            }
+            DevicePoll::Unknown => {}
+            other => panic!("unexpected answer: {other:?}"),
+        }
+    }
+    assert_eq!(granted, 1, "exactly one caller gets the grant");
 }
 
 /// Many versions of one space are stored at once. Their numbers are

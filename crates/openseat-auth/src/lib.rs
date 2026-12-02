@@ -5,9 +5,14 @@
 //! working for a while when the database does not.
 
 pub mod access;
+pub mod accounts;
 pub mod admin;
 pub mod cache;
+pub mod device;
+pub mod flow;
 pub mod local;
+pub mod oauth2;
+pub mod oidc;
 pub mod provider;
 pub mod session;
 pub mod token;
@@ -20,9 +25,12 @@ mod tests;
 use crate::access::Subject;
 use crate::cache::{AccessCache, Decider, StoreSource, TokenLookup};
 use crate::local::{HashParams, Hasher};
+use crate::provider::{External, ProviderSetup};
+use openseat_secrets::Sealer;
 use openseat_store::model::{Group, Millis, ServerRole, User};
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::tokens::{Needed, TokenScope};
+use openseat_types::config::LocalSignIn;
 use openseat_types::event::{Event, EventSink};
 use openseat_types::id::{SessionId, SpaceName, TokenId};
 use openseat_types::ports::{AccessDecider, Signer};
@@ -115,6 +123,12 @@ pub struct AuthConfig {
     /// How long a request waits for its turn to hash before it is turned
     /// away with `auth.throttled`.
     pub hash_wait: Duration,
+    /// `auth.local`: who may sign in with a local password.
+    pub local: LocalSignIn,
+    /// `auth.session_max`: the longest a sign-in session lasts.
+    pub session_max: Duration,
+    /// The sign-in providers, in the order of the configuration.
+    pub providers: Vec<ProviderSetup>,
 }
 
 /// The most passwords hashed at once, however many processors there are.
@@ -141,6 +155,9 @@ impl AuthConfig {
             hash: HashParams::default(),
             hash_parallelism: default_hash_parallelism(),
             hash_wait: Duration::from_secs(10),
+            local: LocalSignIn::All,
+            session_max: Duration::from_secs(7 * 24 * 60 * 60),
+            providers: Vec::new(),
         }
     }
 }
@@ -211,6 +228,9 @@ pub(crate) struct Inner<S> {
     /// name takes as long as a wrong password.
     pub(crate) dummy_hash: String,
     pub(crate) cache: AccessCache<StoreSource<S>>,
+    /// Seals the cookie of a sign-in through a provider.
+    pub(crate) sealer: Sealer,
+    pub(crate) providers: Vec<Arc<External>>,
 }
 
 /// Everything about sign-in and access, over one store.
@@ -231,9 +251,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
     pub fn new(
         store: S,
         signer: Arc<dyn Signer>,
+        sealer: Sealer,
         events: Arc<dyn EventSink>,
         clock: Arc<dyn Clock>,
-        config: AuthConfig,
+        mut config: AuthConfig,
     ) -> Result<Self> {
         let hasher = Hasher::new(config.hash);
         let dummy_hash = hasher.hash(&random_value()?)?;
@@ -243,7 +264,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
             config.cache_ttl,
             config.max_stale,
             config.cache_capacity,
-        );
+        )
+        .with_session_max(config.session_max);
+        let providers = External::build(std::mem::take(&mut config.providers));
         Ok(Self {
             inner: Arc::new(Inner {
                 store,
@@ -254,6 +277,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 hash_slots: Arc::new(tokio::sync::Semaphore::new(config.hash_parallelism.max(1))),
                 dummy_hash,
                 cache,
+                sealer,
+                providers,
                 config,
             }),
         })
@@ -346,6 +371,12 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .map_err(db)?;
         store.delete_expired_sessions(now).await.map_err(db)?;
         store.delete_expired_tokens(now).await.map_err(db)?;
+        // An expired device code is kept a while, so that a CLI still
+        // polling learns that it expired.
+        store
+            .delete_expired_device_codes(now - HOUR)
+            .await
+            .map_err(db)?;
         // A count is remembered for a while after its delay has passed, so
         // that the delay keeps growing for someone who keeps guessing.
         store

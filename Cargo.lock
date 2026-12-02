@@ -1367,8 +1367,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "wasi",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1582,6 +1584,21 @@ dependencies = [
  "smallvec",
  "tokio",
  "want",
+]
+
+[[package]]
+name = "hyper-rustls"
+version = "0.27.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dfa8e654703247911e29c23fbeaa261834bd9bb74efba2f9acddc37bfb127f53"
+dependencies = [
+ "http",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "tokio",
+ "tokio-rustls",
+ "tower-service",
 ]
 
 [[package]]
@@ -1849,6 +1866,19 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "jsonwebtoken"
+version = "9.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a87cc7a48537badeae96744432de36f4be2b4a34a05a5ef32e9dd8a1c169dde"
+dependencies = [
+ "base64 0.22.1",
+ "js-sys",
+ "ring",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2150,11 +2180,18 @@ name = "openseat-auth"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "base64 0.22.1",
  "getrandom 0.3.4",
+ "jsonwebtoken",
  "openseat-secrets",
  "openseat-store",
  "openseat-types",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]
@@ -2262,11 +2299,13 @@ dependencies = [
  "clap",
  "flate2",
  "futures-util",
+ "getrandom 0.3.4",
  "http",
  "http-body-util",
  "httparse",
  "hyper",
  "hyper-util",
+ "jsonwebtoken",
  "openseat-auth",
  "openseat-content",
  "openseat-deploy",
@@ -2349,6 +2388,7 @@ dependencies = [
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "rustls",
  "tempfile",
  "tokio",
  "tracing",
@@ -2902,13 +2942,18 @@ dependencies = [
  "http-body",
  "http-body-util",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
  "js-sys",
  "log",
  "percent-encoding",
  "pin-project-lite",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-platform-verifier",
  "sync_wrapper",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tower-http",
  "tower-service",

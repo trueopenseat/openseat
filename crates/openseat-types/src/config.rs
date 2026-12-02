@@ -519,6 +519,249 @@ pub struct BackendConfig {
     pub default: bool,
 }
 
+/// Who may sign in with a local password: `auth.local`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalSignIn {
+    /// Anyone whose account has a local password.
+    #[default]
+    All,
+    /// Only accounts with the `admin` role, so that an operator can sign
+    /// in when a provider cannot be used.
+    AdminOnly,
+}
+
+/// The kind of a sign-in provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// OpenID Connect: endpoints and keys are discovered from the issuer.
+    Oidc,
+    /// Plain OAuth 2.0, for a service without OIDC.
+    Oauth2,
+}
+
+impl ProviderKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ProviderKind::Oidc => "oidc",
+            ProviderKind::Oauth2 => "oauth2",
+        }
+    }
+}
+
+/// Whether an account is created at a person's first sign-in through a
+/// provider. Written as `"never"`, `"always"`, or a list of provider
+/// groups whose members get an account.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CreateAccounts {
+    #[default]
+    Never,
+    Always,
+    Groups(Vec<String>),
+}
+
+impl Serialize for CreateAccounts {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            CreateAccounts::Never => s.serialize_str("never"),
+            CreateAccounts::Always => s.serialize_str("always"),
+            CreateAccounts::Groups(groups) => groups.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CreateAccounts {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Written {
+            Word(String),
+            Groups(Vec<String>),
+        }
+        match Written::deserialize(d).map_err(|_| {
+            serde::de::Error::custom(
+                "create_accounts must be \"never\", \"always\" or a list of provider groups",
+            )
+        })? {
+            Written::Word(word) if word == "never" => Ok(CreateAccounts::Never),
+            Written::Word(word) if word == "always" => Ok(CreateAccounts::Always),
+            Written::Word(word) => Err(serde::de::Error::custom(format!(
+                "create_accounts is `{word}`; use \"never\", \"always\" or a list of provider groups"
+            ))),
+            Written::Groups(groups) => Ok(CreateAccounts::Groups(groups)),
+        }
+    }
+}
+
+/// The server role of an account created at first sign-in. Never `admin`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreatedRole {
+    #[default]
+    Viewer,
+    Publisher,
+}
+
+fn default_provider_scopes() -> Vec<String> {
+    ["openid", "profile", "email"].map(str::to_owned).to_vec()
+}
+
+fn default_username_claim() -> String {
+    "preferred_username".to_owned()
+}
+
+fn default_email_claim() -> String {
+    "email".to_owned()
+}
+
+fn default_groups_claim() -> String {
+    "groups".to_owned()
+}
+
+/// One `[[auth.providers]]` entry: a sign-in provider.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderConfig {
+    /// A fixed identifier, used in the callback address and stored with
+    /// identities. Never reuse it for a different provider.
+    pub id: String,
+    /// Shown on the sign-in page.
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: ProviderKind,
+    /// `oidc`: the issuer URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// `oauth2`: the three addresses, given explicitly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorize_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userinfo_url: Option<String>,
+    pub client_id: String,
+    /// The file that holds the client secret. Only the Hub may read it.
+    pub client_secret_file: PathBuf,
+    #[serde(default = "default_provider_scopes")]
+    pub scopes: Vec<String>,
+    /// Where the person's unchanging identifier is found. `sub` for
+    /// `oidc`; required for `oauth2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_claim: Option<String>,
+    #[serde(default = "default_username_claim")]
+    pub username_claim: String,
+    #[serde(default = "default_email_claim")]
+    pub email_claim: String,
+    #[serde(default = "default_groups_claim")]
+    pub groups_claim: String,
+    #[serde(default)]
+    pub create_accounts: CreateAccounts,
+    #[serde(default)]
+    pub default_role: CreatedRole,
+    /// Provider group value to Hub group name. Values not listed are
+    /// ignored.
+    #[serde(default)]
+    pub group_map: BTreeMap<String, String>,
+}
+
+impl ProviderConfig {
+    /// The claim that holds the subject: the configured one, or `sub`.
+    pub fn subject_claim(&self) -> &str {
+        self.subject_claim.as_deref().unwrap_or("sub")
+    }
+
+    /// What identifies the provider besides its `id`, recorded at first
+    /// use and compared ever after: the issuer of an `oidc` provider, the
+    /// token address of an `oauth2` one.
+    pub fn recorded_issuer(&self) -> &str {
+        match self.kind {
+            ProviderKind::Oidc => self.issuer.as_deref().unwrap_or_default(),
+            ProviderKind::Oauth2 => self.token_url.as_deref().unwrap_or_default(),
+        }
+    }
+}
+
+/// The `[auth]` table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuthSection {
+    /// Who may sign in with a local password.
+    pub local: LocalSignIn,
+    /// The longest a sign-in session lasts, however it is used.
+    pub session_max: Duration,
+    /// The sign-in providers, in the order the sign-in page lists them.
+    pub providers: Vec<ProviderConfig>,
+}
+
+impl Default for AuthSection {
+    fn default() -> Self {
+        Self {
+            local: LocalSignIn::All,
+            session_max: Duration::from_secs(7 * 24 * 3600),
+            providers: Vec::new(),
+        }
+    }
+}
+
+/// Claims that name a person today and may name another tomorrow. None of
+/// them may identify an account.
+const CHANGEABLE_CLAIMS: &[&str] = &[
+    "email",
+    "mail",
+    "login",
+    "name",
+    "nickname",
+    "preferred_username",
+    "upn",
+    "user_name",
+    "username",
+];
+
+/// The shortest and longest `auth.session_max`.
+const SESSION_MAX_RANGE: (u64, u64) = (5 * 60, 30 * 24 * 3600);
+
+/// Whether `url` is `https`, or `http` to this machine itself. Plain HTTP
+/// is accepted for a loopback address only, for a provider that runs
+/// beside the Hub on a development machine.
+fn is_provider_url(url: &str) -> bool {
+    if !is_http_url(url) || url.contains('#') {
+        return false;
+    }
+    url.starts_with("https://") || is_loopback_http_url(url)
+}
+
+/// Whether `url` is an `http` URL whose host is this machine.
+pub fn is_loopback_http_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _)| host),
+    };
+    host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether `name` can be the name of a Hub group: the rule of the API.
+fn is_group_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+}
+
+fn is_claim_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 fn one_systemd_backend() -> Vec<BackendConfig> {
     vec![BackendConfig {
         name: DEFAULT_BACKEND_NAME.to_owned(),
@@ -545,6 +788,7 @@ pub struct HubConfig {
     pub content_types: ContentTypesConfig,
     pub retention: RetentionConfig,
     pub telemetry: TelemetryConfig,
+    pub auth: AuthSection,
     /// Without the table: one backend named `default` of kind `systemd`.
     pub backends: Vec<BackendConfig>,
 }
@@ -568,6 +812,7 @@ impl Default for HubConfig {
             content_types: ContentTypesConfig::default(),
             retention: RetentionConfig::default(),
             telemetry: TelemetryConfig::default(),
+            auth: AuthSection::default(),
             backends: one_systemd_backend(),
         }
     }
@@ -701,6 +946,7 @@ impl HubConfig {
         self.validate_builds_and_tools()?;
         self.validate_interpreters()?;
         self.validate_rest()?;
+        self.validate_auth()?;
         self.validate_backends()
     }
 
@@ -1099,6 +1345,183 @@ impl HubConfig {
         Ok(())
     }
 
+    fn validate_auth(&self) -> Check {
+        let auth = &self.auth;
+        let seconds = auth.session_max.as_millis() / 1000;
+        ensure(
+            (SESSION_MAX_RANGE.0..=SESSION_MAX_RANGE.1).contains(&seconds),
+            "auth.session_max",
+            "must be between 5 minutes and 30 days, for example \"7d\"",
+        )?;
+        let mut ids: Vec<&str> = Vec::new();
+        // Hub group name to the provider whose map names it.
+        let mut mapped: BTreeMap<&str, &str> = BTreeMap::new();
+        for provider in &auth.providers {
+            let id = provider.id.as_str();
+            let key = |name: &str| format!("auth.providers[{id}].{name}");
+            let id_ok = !id.is_empty()
+                && id.len() <= 32
+                && id.starts_with(|c: char| c.is_ascii_lowercase())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            ensure(
+                id_ok,
+                "auth.providers.id",
+                &format!(
+                    "`{id}` cannot be a provider id; use 1 to 32 lower-case letters, digits and `-`, starting with a letter"
+                ),
+            )?;
+            ensure(
+                id != "local",
+                "auth.providers.id",
+                "`local` is the name of the Hub's own passwords; give the provider another id",
+            )?;
+            ensure(
+                !ids.contains(&id),
+                "auth.providers.id",
+                &format!("the id `{id}` is used twice; every provider needs an id of its own"),
+            )?;
+            ids.push(id);
+            ensure(
+                !provider.name.trim().is_empty()
+                    && provider.name.len() <= 100
+                    && !provider.name.chars().any(char::is_control),
+                &key("name"),
+                "must be 1 to 100 characters: it is shown on the sign-in page",
+            )?;
+            ensure(
+                !provider.client_id.is_empty() && !provider.client_id.chars().any(char::is_control),
+                &key("client_id"),
+                "is required: the client id registered at the provider",
+            )?;
+            absolute(&key("client_secret_file"), &provider.client_secret_file)?;
+            let url = |name: &str, value: Option<&String>, wanted: bool| -> Check {
+                match (value, wanted) {
+                    (Some(value), true) => ensure(
+                        is_provider_url(value),
+                        &key(name),
+                        "must be an https URL without a fragment (http is accepted for a loopback address only)",
+                    ),
+                    (None, true) => Err(fail(
+                        &key(name),
+                        format!(
+                            "is required for a provider of type \"{}\"",
+                            provider.kind.as_str()
+                        ),
+                    )),
+                    (Some(_), false) => Err(fail(
+                        &key(name),
+                        format!(
+                            "is not used by a provider of type \"{}\"; remove it",
+                            provider.kind.as_str()
+                        ),
+                    )),
+                    (None, false) => Ok(()),
+                }
+            };
+            let oidc = provider.kind == ProviderKind::Oidc;
+            url("issuer", provider.issuer.as_ref(), oidc)?;
+            url("authorize_url", provider.authorize_url.as_ref(), !oidc)?;
+            url("token_url", provider.token_url.as_ref(), !oidc)?;
+            url("userinfo_url", provider.userinfo_url.as_ref(), !oidc)?;
+            if let Some(issuer) = &provider.issuer {
+                ensure(
+                    !issuer.contains('?'),
+                    &key("issuer"),
+                    "must not have a query",
+                )?;
+            }
+            for scope in &provider.scopes {
+                ensure(
+                    !scope.is_empty()
+                        && scope
+                            .bytes()
+                            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\'),
+                    &key("scopes"),
+                    "each scope is a word without spaces, for example [\"openid\", \"profile\", \"email\"]",
+                )?;
+            }
+            if oidc {
+                ensure(
+                    provider.scopes.iter().any(|s| s == "openid"),
+                    &key("scopes"),
+                    "must include \"openid\" for a provider of type \"oidc\"",
+                )?;
+            } else {
+                ensure(
+                    provider.subject_claim.is_some(),
+                    &key("subject_claim"),
+                    "is required for a provider of type \"oauth2\": name a value that never changes for a user, such as a numeric id",
+                )?;
+                // Without a signed token nothing says who the provider
+                // lets in; an administrator links each account.
+                ensure(
+                    provider.create_accounts != CreateAccounts::Always,
+                    &key("create_accounts"),
+                    "\"always\" is not allowed for a provider of type \"oauth2\"; use \"never\" or a list of groups",
+                )?;
+            }
+            let subject = provider.subject_claim();
+            ensure(
+                is_claim_name(subject),
+                &key("subject_claim"),
+                "must be the name of a claim",
+            )?;
+            ensure(
+                !CHANGEABLE_CLAIMS.contains(&subject.to_ascii_lowercase().as_str()),
+                &key("subject_claim"),
+                &format!(
+                    "`{subject}` can change or be given to another person; name a value that never changes for a user, such as `sub` or a numeric id"
+                ),
+            )?;
+            for (name, claim) in [
+                ("username_claim", &provider.username_claim),
+                ("email_claim", &provider.email_claim),
+                ("groups_claim", &provider.groups_claim),
+            ] {
+                ensure(
+                    is_claim_name(claim),
+                    &key(name),
+                    "must be the name of a claim",
+                )?;
+            }
+            if let CreateAccounts::Groups(groups) = &provider.create_accounts {
+                ensure(
+                    !groups.is_empty() && groups.iter().all(|g| !g.is_empty()),
+                    &key("create_accounts"),
+                    "the list of groups is empty or has an empty name; use \"never\" to create no accounts",
+                )?;
+            }
+            for (theirs, ours) in &provider.group_map {
+                ensure(
+                    !theirs.is_empty(),
+                    &key("group_map"),
+                    "a provider group has an empty name",
+                )?;
+                ensure(
+                    is_group_name(ours),
+                    &key("group_map"),
+                    &format!(
+                        "`{ours}` cannot be a Hub group name; use 1 to 64 letters, digits, `.`, `_`, `-` or `@`, starting with a letter or digit"
+                    ),
+                )?;
+                // A Hub group has one source.
+                if let Some(other) = mapped.insert(ours.as_str(), id)
+                    && other != id
+                {
+                    return Err(fail(
+                        &key("group_map"),
+                        format!(
+                            "the Hub group `{ours}` is also mapped by provider `{other}`; a Hub group belongs to one provider"
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate_backends(&self) -> Check {
         let key = "backends";
         ensure(
@@ -1175,6 +1598,26 @@ impl HubConfig {
             warnings.push(format!(
                 "server.hub_host and content.domain are both under `{parent}`: unless `{parent}` is a public suffix, a space can set a cookie for `{parent}` that browsers also send to the Hub, and browsers treat spaces and the Hub as one site. Use a content domain under another registered domain, for example \"hub.example.com\" with \"example-apps.com\"."
             ));
+        }
+        for provider in &self.auth.providers {
+            let urls = [
+                provider.issuer.as_deref(),
+                provider.authorize_url.as_deref(),
+                provider.token_url.as_deref(),
+                provider.userinfo_url.as_deref(),
+            ];
+            if urls.into_iter().flatten().any(is_loopback_http_url) {
+                warnings.push(format!(
+                    "auth provider `{}` is reached over plain HTTP on this machine. For development only.",
+                    provider.id
+                ));
+            }
+            if provider.create_accounts == CreateAccounts::Always {
+                warnings.push(format!(
+                    "auth provider `{}` has create_accounts = \"always\": everyone the provider lets sign in gets an account.",
+                    provider.id
+                ));
+            }
         }
         for backend in &self.backends {
             if backend.kind.testing_only() {
@@ -1311,6 +1754,245 @@ path = "/usr/bin/python3.12"
             path: "/usr/bin/python3.12".into(),
         }];
         want
+    }
+
+    /// The example with its commented provider blocks enabled.
+    fn example_with_providers() -> String {
+        EXAMPLE
+            .lines()
+            .map(|line| line.strip_prefix("#   ").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_provider_blocks_of_the_example_are_valid_when_enabled() {
+        let config = HubConfig::parse(&example_with_providers()).unwrap();
+        assert_eq!(config.auth.local, LocalSignIn::All);
+        assert_eq!(config.auth.session_max, Duration::from_secs(7 * 24 * 3600));
+        let [corp, code] = &config.auth.providers[..] else {
+            panic!("two providers: {:?}", config.auth.providers);
+        };
+        assert_eq!(corp.id, "corp");
+        assert_eq!(corp.kind, ProviderKind::Oidc);
+        assert_eq!(corp.subject_claim(), "sub");
+        assert_eq!(corp.recorded_issuer(), "https://login.example.com");
+        assert_eq!(corp.create_accounts, CreateAccounts::Never);
+        assert_eq!(corp.default_role, CreatedRole::Viewer);
+        assert_eq!(corp.group_map["data-team"], "data");
+        assert_eq!(code.kind, ProviderKind::Oauth2);
+        assert_eq!(code.subject_claim(), "id");
+        assert_eq!(
+            code.recorded_issuer(),
+            "https://code.example.com/login/oauth/access_token"
+        );
+        // What the example spells out for `corp` are the defaults.
+        let minimal = HubConfig::parse(&with_provider(
+            "id = \"corp\"\nname = \"Example Corp\"\ntype = \"oidc\"\n\
+             issuer = \"https://login.example.com\"\nclient_id = \"openseat\"\n\
+             client_secret_file = \"/etc/openseat/provider-corp.secret\"\n",
+        ))
+        .unwrap();
+        let mut spelled = corp.clone();
+        spelled.subject_claim = None;
+        spelled.group_map.clear();
+        assert_eq!(minimal.auth.providers, [spelled]);
+        assert!(config.warnings().is_empty(), "{:?}", config.warnings());
+    }
+
+    fn with_provider(provider: &str) -> String {
+        format!("{}\n[[auth.providers]]\n{provider}", minimal())
+    }
+
+    fn minimal() -> &'static str {
+        "[server]\nhub_host = \"hub.example.com\"\n[content]\nmode = \"subdomain\"\n\
+         domain = \"example-apps.com\"\n[[interpreters.python]]\nversion = \"3.12\"\n\
+         path = \"/usr/bin/python3.12\"\n"
+    }
+
+    const OIDC: &str = "id = \"corp\"\nname = \"Corp\"\ntype = \"oidc\"\n\
+        issuer = \"https://login.example.com\"\nclient_id = \"openseat\"\n\
+        client_secret_file = \"/etc/openseat/corp.secret\"\n";
+    const OAUTH2: &str = "id = \"code\"\nname = \"Code\"\ntype = \"oauth2\"\n\
+        authorize_url = \"https://code.example.com/authorize\"\n\
+        token_url = \"https://code.example.com/token\"\n\
+        userinfo_url = \"https://code.example.com/user\"\nclient_id = \"openseat\"\n\
+        client_secret_file = \"/etc/openseat/code.secret\"\nscopes = [\"read:user\"]\n";
+
+    fn provider_error(provider: &str) -> String {
+        HubConfig::parse(&with_provider(provider))
+            .expect_err("the provider is refused")
+            .message
+    }
+
+    #[test]
+    fn an_oauth2_provider_may_not_create_every_account_and_must_name_a_fixed_subject() {
+        let ok = format!("{OAUTH2}subject_claim = \"id\"\n");
+        HubConfig::parse(&with_provider(&ok)).unwrap();
+        let listed = format!("{ok}create_accounts = [\"staff\"]\n");
+        let config = HubConfig::parse(&with_provider(&listed)).unwrap();
+        assert_eq!(
+            config.auth.providers[0].create_accounts,
+            CreateAccounts::Groups(vec!["staff".into()])
+        );
+
+        let always = provider_error(&format!("{ok}create_accounts = \"always\"\n"));
+        assert!(
+            always.starts_with("auth.providers[code].create_accounts: \"always\" is not allowed"),
+            "{always}"
+        );
+        let missing = provider_error(OAUTH2);
+        assert!(
+            missing.starts_with("auth.providers[code].subject_claim: is required"),
+            "{missing}"
+        );
+        // A login name or an email address can pass to another person.
+        for claim in ["login", "email", "preferred_username", "Username"] {
+            let err = provider_error(&format!("{OAUTH2}subject_claim = \"{claim}\"\n"));
+            assert!(
+                err.contains("can change or be given to another person"),
+                "{err}"
+            );
+        }
+        let err = provider_error(&format!("{OIDC}subject_claim = \"email\"\n"));
+        assert!(err.contains("auth.providers[corp].subject_claim"), "{err}");
+        // An oidc provider may create every account; the Hub warns.
+        let config = HubConfig::parse(&with_provider(&format!(
+            "{OIDC}create_accounts = \"always\"\n"
+        )))
+        .unwrap();
+        assert!(config.warnings()[0].contains("create_accounts = \"always\""));
+        let err = provider_error(&format!("{OIDC}create_accounts = \"sometimes\"\n"));
+        assert!(err.contains("create_accounts"), "{err}");
+        let err = provider_error(&format!("{OIDC}default_role = \"admin\"\n"));
+        assert!(
+            err.contains("default_role") || err.contains("admin"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_provider_s_keys_are_checked_and_the_message_names_the_key() {
+        for (provider, expected) in [
+            (
+                OIDC.replace("id = \"corp\"", "id = \"Corp\""),
+                "auth.providers.id: `Corp` cannot be a provider id",
+            ),
+            (
+                OIDC.replace("id = \"corp\"", "id = \"local\""),
+                "auth.providers.id: `local` is the name of the Hub's own passwords",
+            ),
+            (
+                OIDC.replace("https://login.example.com", "http://login.example.com"),
+                "auth.providers[corp].issuer: must be an https URL",
+            ),
+            (
+                OIDC.replace(
+                    "https://login.example.com",
+                    "https://login.example.com/?x=1",
+                ),
+                "auth.providers[corp].issuer: must not have a query",
+            ),
+            (
+                OIDC.replace("issuer = \"https://login.example.com\"\n", ""),
+                "auth.providers[corp].issuer: is required for a provider of type \"oidc\"",
+            ),
+            (
+                format!("{OIDC}token_url = \"https://login.example.com/token\"\n"),
+                "auth.providers[corp].token_url: is not used by a provider of type \"oidc\"",
+            ),
+            (
+                format!("{OIDC}scopes = [\"profile\"]\n"),
+                "auth.providers[corp].scopes: must include \"openid\"",
+            ),
+            (
+                OIDC.replace("/etc/openseat/corp.secret", "corp.secret"),
+                "auth.providers[corp].client_secret_file: `corp.secret` must be an absolute path",
+            ),
+            (
+                OIDC.replace("client_id = \"openseat\"", "client_id = \"\""),
+                "auth.providers[corp].client_id: is required",
+            ),
+            (
+                format!("{OIDC}[auth.providers.group_map]\n\"staff\" = \"not a name\"\n"),
+                "auth.providers[corp].group_map: `not a name` cannot be a Hub group name",
+            ),
+            (
+                format!("{OIDC}client_secret = \"in the file\"\n"),
+                "unknown field `client_secret`",
+            ),
+        ] {
+            let err = provider_error(&provider);
+            assert!(err.contains(expected), "{expected}\n got: {err}");
+        }
+        // The secret itself is never a key of the file.
+        // Two providers need two ids, and a Hub group has one source.
+        let twice = format!("{}\n[[auth.providers]]\n{OIDC}", with_provider(OIDC));
+        let err = HubConfig::parse(&twice).unwrap_err().message;
+        assert!(err.contains("the id `corp` is used twice"), "{err}");
+        let shared = format!(
+            "{}[auth.providers.group_map]\n\"a\" = \"data\"\n\n[[auth.providers]]\n{OAUTH2}\
+             subject_claim = \"id\"\n[auth.providers.group_map]\n\"b\" = \"data\"\n",
+            with_provider(OIDC)
+        );
+        let err = HubConfig::parse(&shared).unwrap_err().message;
+        assert!(
+            err.contains("the Hub group `data` is also mapped by provider `corp`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn plain_http_reaches_a_provider_on_this_machine_only_and_is_warned_about() {
+        for url in [
+            "http://127.0.0.1:5556/dex",
+            "http://localhost:5556",
+            "http://[::1]:5556/x",
+        ] {
+            assert!(is_loopback_http_url(url), "{url}");
+            let config = HubConfig::parse(&with_provider(
+                &OIDC.replace("https://login.example.com", url),
+            ))
+            .unwrap();
+            let warnings = config.warnings();
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("plain HTTP on this machine")),
+                "{warnings:?}"
+            );
+        }
+        for url in [
+            "http://127.0.0.1.example.com/",
+            "http://localhost.example.com/",
+            "http://10.0.0.1/",
+            "https://127.0.0.1/",
+        ] {
+            assert!(!is_loopback_http_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_auth_table_takes_two_words_and_a_bounded_session_length() {
+        let parse = |auth: &str| HubConfig::parse(&format!("{}\n[auth]\n{auth}\n", minimal()));
+        assert_eq!(
+            parse("local = \"admin_only\"").unwrap().auth.local,
+            LocalSignIn::AdminOnly
+        );
+        assert!(parse("local = \"nobody\"").is_err());
+        assert_eq!(
+            parse("session_max = \"12h\"").unwrap().auth.session_max,
+            Duration::from_secs(12 * 3600)
+        );
+        for bad in ["1m", "31d", "0s"] {
+            let err = parse(&format!("session_max = \"{bad}\""))
+                .unwrap_err()
+                .message;
+            assert!(
+                err.starts_with("auth.session_max: must be between"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

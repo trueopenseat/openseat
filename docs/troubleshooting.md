@@ -112,6 +112,65 @@ the `openseat` client. Behind a reverse proxy, the operator checks that the
 proxy passes the `Host`, and that its address is in
 `server.trusted_proxies`.
 
+### `auth.no_account`
+
+HTTP 403. Fault: caller.
+
+You signed in at a provider, and no Hub account is linked to that identity.
+The Hub does not match accounts by email address or by name. An administrator
+links your identity to an account with `openseat admin users link`, or
+allows the provider to create accounts (`create_accounts`). See
+[sign-in.md](sign-in.md).
+
+### `auth.username_taken`
+
+HTTP 403. Fault: caller.
+
+The provider may create accounts, but the user name it reports for you is
+already the name of another account, or is empty after the Hub's rule for
+names is applied. Nothing was created. An administrator creates an account
+under another name, or links your identity to the existing account, with
+`openseat admin users link`.
+
+### `auth.account_disabled`
+
+HTTP 403. Fault: caller.
+
+The account linked to your identity at the provider is disabled. An
+administrator enables it with `openseat admin users update <NAME> --enable`.
+
+### `auth.provider_unavailable`
+
+HTTP 503. Fault: operator.
+
+The Hub could not reach the sign-in provider, or the provider did not answer
+as a provider does. Existing sessions and tokens keep working, and a local
+administrator can sign in with a password. The operator checks that the
+provider runs and that the Hub's host can reach its address; `openseat-hub
+check` tries it.
+
+### `auth.provider_misconfigured`
+
+HTTP 503. Fault: operator.
+
+The Hub refuses to use this provider as it is configured: the same `id` now
+names a different issuer than the one recorded at first use, its
+`client_secret_file` cannot be read, the provider refused the Hub's client
+id or secret, or its `group_map` names a Hub group that is local or belongs
+to another provider. `openseat-hub check` says which. Other providers and
+local passwords are not affected.
+
+### `auth.provider_error`
+
+HTTP 400. Fault: caller.
+
+The sign-in at the provider did not complete: it was cancelled there, the
+link was used twice or is older than ten minutes, it came back on another
+provider's address, or what the provider sent failed a check (signature,
+issuer, audience, expiry or `nonce`). Start again from the Hub's sign-in
+page. If it happens every time, the operator reads the Hub's log for the
+event `sign_in.provider_refused`, which names the check that failed.
+
 ## Requests
 
 ### `request.invalid`

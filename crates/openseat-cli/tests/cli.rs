@@ -2010,3 +2010,328 @@ fn admin_commands_send_the_request_types() {
     .expect(2);
     assert!(mock.calls("DELETE", "/api/v1/users/bob").is_empty());
 }
+
+// ----- sign-in through the browser, and identities -----
+
+mod browser_sign_in {
+    use super::common::{Home, Mock, Recorded, Reply, TOKEN, json, meta, run};
+    use super::{PASSWORD, ts};
+    use openseat_types::api::auth::{TokenRequest, TokenResponse};
+    use openseat_types::api::device::{
+        DevicePollError, DeviceRequest, DeviceResponse, DeviceTokenError, DeviceTokenRequest,
+        DeviceTokenResponse,
+    };
+    use openseat_types::api::identities::{Identity, LinkIdentity};
+    use openseat_types::api::meta::{Meta, ProviderInfo};
+    use openseat_types::api::tokens::TokenScope;
+    use openseat_types::id::TokenId;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    const DEVICE_CODE: &str = "device-code-0123456789abcdef-never-shown";
+
+    fn with_a_provider() -> Meta {
+        Meta {
+            providers: vec![ProviderInfo {
+                id: "corp".into(),
+                name: "Example Corp".into(),
+            }],
+            ..meta()
+        }
+    }
+
+    fn started(r: &Recorded) -> Option<Reply> {
+        assert_eq!(r.header("authorization"), None);
+        json(
+            200,
+            &DeviceResponse {
+                device_code: DEVICE_CODE.into(),
+                user_code: "KDPX-7M2R".into(),
+                verification_uri: "https://hub.example.com/auth/device".into(),
+                expires_in: 600,
+                interval: 1,
+            },
+        )
+    }
+
+    fn pending(error: DevicePollError) -> Option<Reply> {
+        json(
+            400,
+            &DeviceTokenError {
+                error,
+                error_description: "Not yet.".into(),
+            },
+        )
+    }
+
+    fn granted() -> Option<Reply> {
+        json(
+            200,
+            &DeviceTokenResponse {
+                id: TokenId::new(),
+                token: TOKEN.into(),
+                expires_at: ts(),
+                scopes: vec![TokenScope::Read, TokenScope::DEPLOY, TokenScope::RUN],
+                user: "alice".into(),
+            },
+        )
+    }
+
+    /// A server with a provider that answers the polls in order.
+    fn mock(answers: Vec<fn() -> Option<Reply>>) -> Mock {
+        let polls = Arc::new(AtomicUsize::new(0));
+        Mock::start_with_meta(with_a_provider(), move |r| {
+            if r.is("POST", "/api/v1/auth/device") {
+                return started(r);
+            }
+            if r.is("POST", "/api/v1/auth/device/token") {
+                let request: DeviceTokenRequest = r.json();
+                assert_eq!(request.device_code, DEVICE_CODE);
+                assert_eq!(r.header("authorization"), None);
+                let n = polls.fetch_add(1, Ordering::SeqCst);
+                return answers.get(n).copied().unwrap_or(granted)();
+            }
+            None
+        })
+    }
+
+    #[test]
+    fn login_goes_through_the_browser_where_the_server_has_a_provider() {
+        let mock = mock(vec![
+            || pending(DevicePollError::AuthorizationPending),
+            granted,
+        ]);
+        let home = Home::new();
+        let ran = run(
+            home.command()
+                .args(["login", "--server", &mock.url, "--label", "laptop"]),
+            "",
+        )
+        .expect(0);
+        // The page and the code go to the person, on standard error.
+        assert!(
+            ran.stderr.contains("https://hub.example.com/auth/device"),
+            "{ran:#?}"
+        );
+        assert!(ran.stderr.contains("KDPX-7M2R"), "{ran:#?}");
+        assert!(ran.stderr.contains("`laptop`"), "{ran:#?}");
+        assert!(ran.stdout.contains("as alice"), "{ran:#?}");
+        // Neither the token nor the device code is ever printed.
+        assert!(
+            !ran.all().contains(TOKEN) && !ran.all().contains(DEVICE_CODE),
+            "{ran:#?}"
+        );
+        let stored = std::fs::read_to_string(home.config_path()).unwrap();
+        assert!(stored.contains(TOKEN), "{stored}");
+
+        let starts = mock.calls("POST", "/api/v1/auth/device");
+        assert_eq!(starts.len(), 1);
+        let request: DeviceRequest = starts[0].json();
+        assert_eq!(request.label, "laptop");
+        // Without `--admin` the server chooses the scopes.
+        assert_eq!(request.scopes, None);
+        assert_eq!(mock.calls("POST", "/api/v1/auth/device/token").len(), 2);
+        // No password was asked for or sent.
+        assert!(mock.calls("POST", "/api/v1/auth/token").is_empty());
+    }
+
+    #[test]
+    fn login_with_admin_asks_for_the_admin_scope_through_the_browser() {
+        let mock = mock(vec![granted]);
+        let home = Home::new();
+        let ran = run(
+            home.command()
+                .args(["login", "--server", &mock.url, "--admin"]),
+            "",
+        )
+        .expect(0);
+        assert!(ran.stderr.contains("sign in again"), "{ran:#?}");
+        let request: DeviceRequest = mock.calls("POST", "/api/v1/auth/device")[0].json();
+        assert_eq!(
+            request.scopes,
+            Some(vec![
+                TokenScope::Read,
+                TokenScope::DEPLOY,
+                TokenScope::RUN,
+                TokenScope::Admin
+            ])
+        );
+    }
+
+    #[test]
+    fn a_denied_sign_in_fails_and_stores_nothing() {
+        let mock = mock(vec![|| pending(DevicePollError::AccessDenied)]);
+        let home = Home::new();
+        let ran = run(home.command().args(["login", "--server", &mock.url]), "").expect(3);
+        assert!(ran.stderr.contains("access_denied"), "{ran:#?}");
+        assert!(
+            !std::fs::read_to_string(home.config_path())
+                .unwrap_or_default()
+                .contains("token"),
+            "nothing is stored"
+        );
+        // It does not ask again after the refusal.
+        assert_eq!(mock.calls("POST", "/api/v1/auth/device/token").len(), 1);
+    }
+
+    #[test]
+    fn an_expired_code_fails_and_says_to_start_again() {
+        let mock = mock(vec![|| pending(DevicePollError::ExpiredToken)]);
+        let home = Home::new();
+        let ran = run(home.command().args(["login", "--server", &mock.url]), "").expect(3);
+        assert!(ran.stderr.contains("expired"), "{ran:#?}");
+        assert!(ran.stderr.contains("openseat login"), "{ran:#?}");
+        assert_eq!(mock.calls("POST", "/api/v1/auth/device/token").len(), 1);
+    }
+
+    #[test]
+    fn slow_down_makes_the_next_poll_wait_five_seconds_longer() {
+        let mock = mock(vec![|| pending(DevicePollError::SlowDown), granted]);
+        let home = Home::new();
+        let began = Instant::now();
+        run(home.command().args(["login", "--server", &mock.url]), "").expect(0);
+        // One second before the first poll, six before the second.
+        assert!(
+            began.elapsed() >= Duration::from_secs(7),
+            "{:?}",
+            began.elapsed()
+        );
+        assert_eq!(mock.calls("POST", "/api/v1/auth/device/token").len(), 2);
+    }
+
+    #[test]
+    fn login_with_password_uses_the_password_where_the_server_has_a_provider() {
+        let mock = Mock::start_with_meta(with_a_provider(), |r| {
+            if r.is("POST", "/api/v1/auth/token") {
+                let request: TokenRequest = r.json();
+                assert_eq!(request.username, "alice");
+                assert_eq!(request.password, PASSWORD);
+                return json(
+                    200,
+                    &TokenResponse {
+                        id: None,
+                        token: TOKEN.into(),
+                        expires_at: ts(),
+                    },
+                );
+            }
+            None
+        });
+        for flags in [
+            &["--password", "--password-stdin"][..],
+            &["--password-stdin"][..],
+        ] {
+            let home = Home::new();
+            run(
+                home.command()
+                    .args(["login", "--server", &mock.url, "-u", "alice"])
+                    .args(flags),
+                &format!("{PASSWORD}\n"),
+            )
+            .expect(0);
+            assert!(
+                std::fs::read_to_string(home.config_path())
+                    .unwrap()
+                    .contains(TOKEN)
+            );
+        }
+        assert!(mock.calls("POST", "/api/v1/auth/device").is_empty());
+        assert_eq!(mock.calls("POST", "/api/v1/auth/token").len(), 2);
+    }
+
+    #[test]
+    fn admin_users_link_unlink_and_identities_speak_the_identities_api() {
+        let identity = || Identity {
+            id: "identity-1".into(),
+            provider: "corp".into(),
+            subject: "8f2c1d7e".into(),
+        };
+        let mock = Mock::start(move |r| {
+            if r.is("POST", "/api/v1/users/alice/identities") {
+                return json(201, &identity());
+            }
+            if r.is("GET", "/api/v1/users/alice/identities") {
+                return json(200, &vec![identity()]);
+            }
+            if r.is("DELETE", "/api/v1/users/alice/identities/identity-1") {
+                return Some(Reply::Empty(204));
+            }
+            None
+        });
+        let home = Home::new();
+        let link = [
+            "admin",
+            "users",
+            "link",
+            "alice",
+            "--provider",
+            "corp",
+            "--subject",
+            "8f2c1d7e",
+        ];
+        let ran = run(home.signed_in(&mock).args(link), "").expect(0);
+        assert!(ran.stdout.contains("signs in as alice"), "{ran:#?}");
+        assert!(!ran.stdout.contains("password"), "{ran:#?}");
+        let ran = run(
+            home.signed_in(&mock).args(link).arg("--remove-password"),
+            "",
+        )
+        .expect(0);
+        assert!(ran.stdout.contains("local password is removed"), "{ran:#?}");
+        let sent: Vec<LinkIdentity> = mock
+            .calls("POST", "/api/v1/users/alice/identities")
+            .iter()
+            .map(Recorded::json)
+            .collect();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            (sent[0].provider.as_str(), sent[0].subject.as_str()),
+            ("corp", "8f2c1d7e")
+        );
+        assert!(!sent[0].remove_password);
+        assert!(sent[1].remove_password);
+
+        let ran = run(
+            home.signed_in(&mock)
+                .args(["admin", "users", "identities", "alice"]),
+            "",
+        )
+        .expect(0);
+        assert!(
+            ran.stdout.contains("corp") && ran.stdout.contains("8f2c1d7e"),
+            "{ran:#?}"
+        );
+
+        // Unlinking finds the identity by provider and subject.
+        let unlink = |subject: &str| {
+            run(
+                home.signed_in(&mock).args([
+                    "admin",
+                    "users",
+                    "unlink",
+                    "alice",
+                    "--provider",
+                    "corp",
+                    "--subject",
+                    subject,
+                ]),
+                "",
+            )
+        };
+        unlink("8f2c1d7e").expect(0);
+        assert_eq!(
+            mock.calls("DELETE", "/api/v1/users/alice/identities/identity-1")
+                .len(),
+            1
+        );
+        // An identity that is not linked is not deleted.
+        let ran = unlink("another").expect(2);
+        assert!(ran.stderr.contains("has no identity"), "{ran:#?}");
+        assert_eq!(
+            mock.calls("DELETE", "/api/v1/users/alice/identities/identity-1")
+                .len(),
+            1
+        );
+    }
+}

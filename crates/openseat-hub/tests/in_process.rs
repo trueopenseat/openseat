@@ -180,7 +180,7 @@ fn concrete(template: &str) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_route_of_the_api_is_mounted() {
     let fixture = fixture().await;
-    assert_eq!(ROUTES.len(), 43);
+    assert_eq!(ROUTES.len(), 48);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];
@@ -275,6 +275,10 @@ async fn nothing_but_meta_and_sign_in_answers_without_a_credential() {
             openseat_types::api::meta::GET.path,
             // Takes a user name and password in its body instead.
             openseat_types::api::auth::TOKEN.path,
+            // The CLI's sign-in through the browser: the caller has no
+            // credential yet, and the device code is one.
+            openseat_types::api::device::START.path,
+            openseat_types::api::device::TOKEN.path,
         ]
         .contains(&route.path);
         for token in [None, Some("ost_not-a-token"), Some("")] {
@@ -1270,6 +1274,8 @@ async fn the_api_refuses_the_session_cookie_which_only_the_pages_take() {
         let open = [
             openseat_types::api::meta::GET.path,
             openseat_types::api::auth::TOKEN.path,
+            openseat_types::api::device::START.path,
+            openseat_types::api::device::TOKEN.path,
         ]
         .contains(&route.path);
         if open {

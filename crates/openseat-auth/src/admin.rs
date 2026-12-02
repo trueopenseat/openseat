@@ -6,7 +6,7 @@ use crate::access::{self, SpaceAccess};
 use crate::local::{ONE_TIME_PASSWORD_LIFE, OneTimePassword};
 use crate::{Auth, Principal, db};
 use openseat_store::model::{
-    AccessRule, Group, Principal as RulePrincipal, ServerRole, Space, SpaceRole, User,
+    AccessRule, Group, LOCAL_SOURCE, Principal as RulePrincipal, ServerRole, Space, SpaceRole, User,
 };
 use openseat_store::repo::Store;
 use openseat_types::api::tokens::Needed;
@@ -48,7 +48,7 @@ pub(crate) fn check_name(what: &str, name: &str) -> Result<()> {
     }
 }
 
-fn require_admin(actor: &Principal) -> Result<()> {
+pub(crate) fn require_admin(actor: &Principal) -> Result<()> {
     if access::may_administer(&actor.subject()) && actor.allows(Needed::Admin, None) {
         Ok(())
     } else {
@@ -59,7 +59,7 @@ fn require_admin(actor: &Principal) -> Result<()> {
     }
 }
 
-fn not_found(what: &str) -> Error {
+pub(crate) fn not_found(what: &str) -> Error {
     Error::new(
         ErrorCode::RequestNotFound,
         format!("The {what} does not exist."),
@@ -95,7 +95,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         };
         let now = self.now();
         let (password, hash) = self.new_one_time_password().await?;
-        user.password_hash = hash;
+        user.password_hash = Some(hash);
         user.must_change_password = true;
         user.otp_expires_at = Some(now + ONE_TIME_PASSWORD_LIFE);
         user.updated_at = now;
@@ -213,6 +213,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             updated_at: now,
             revision: 1,
             name: name.to_owned(),
+            source: LOCAL_SOURCE.to_owned(),
         };
         let store = &self.inner.store;
         store.insert_group(&group).await.map_err(db)?;
@@ -244,6 +245,18 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Some(mut group) = store.group(group).await.map_err(db)? else {
             return Err(not_found("group"));
         };
+        if !group.is_local() {
+            return Err(Error::new(
+                ErrorCode::RequestInvalid,
+                format!(
+                    "The group `{}` belongs to the sign-in provider `{}`: its name comes from \
+                     the provider's `group_map` and its members from sign-ins through the \
+                     provider. Change the group at the provider, or the map in the Hub's \
+                     configuration.",
+                    group.name, group.source
+                ),
+            ));
+        }
         let now = self.now();
         group.name = name.to_owned();
         group.revision = revision;

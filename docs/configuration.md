@@ -250,6 +250,47 @@ openseat-hub detect-interpreters
 | `cache_ttl` | duration | `"30s"` | A revoked session, token or access rule stops working within this time. |
 | `max_stale` | duration | `"5m"` | How long cached entries are trusted while the database cannot be reached. Not shorter than `cache_ttl`. |
 
+## `[auth]`
+
+Who may sign in, and how. The guide is [sign-in.md](./sign-in.md).
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `local` | text | `"all"` | Who may sign in with a local password. `"all"`: every account that has one. `"admin_only"`: accounts with the `admin` role only; for others a password is refused with `auth.invalid_credentials`. |
+| `session_max` | duration | `"7d"` | The longest a sign-in session lasts, counted from the sign-in. Between 5 minutes and 30 days. A session also ends after 12 hours without use, as before. |
+
+### `[[auth.providers]]`
+
+One table for each sign-in provider. Without any, the Hub has local
+accounts only.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `id` | text | required | The provider's fixed name at the Hub: 1 to 32 lower-case letters, digits and `-`, starting with a letter; not `local`. It is part of the redirect address `https://<hub_host>/auth/callback/<id>` and is recorded with every identity. Never reuse it for another provider. |
+| `name` | text | required | Shown on the sign-in page. 1 to 100 characters. |
+| `type` | text | required | `"oidc"` or `"oauth2"`. |
+| `issuer` | URL | required for `oidc` | The issuer. The Hub reads `<issuer>/.well-known/openid-configuration`; the issuer named there must be this value exactly. Not used by `oauth2`. |
+| `authorize_url`, `token_url`, `userinfo_url` | URL | required for `oauth2` | The three addresses of a service without OIDC. Not used by `oidc`. |
+| `client_id` | text | required | The client id registered at the provider. |
+| `client_secret_file` | path | required | A file with the client secret. Absolute. It must not be readable by its group or by others, and holds at most 4096 bytes. |
+| `scopes` | list of text | `["openid", "profile", "email"]` | The scopes asked for. Must include `openid` for `oidc`. |
+| `subject_claim` | text | `"sub"`; required for `oauth2` | The claim that identifies a user for good. Names of values that can change (`email`, `login`, `name`, `preferred_username` and the like) are refused. |
+| `username_claim` | text | `"preferred_username"` | The claim a created account's user name is made from. |
+| `email_claim` | text | `"email"` | The claim with the email address. It is stored with a created account and never used to find an account. |
+| `groups_claim` | text | `"groups"` | The claim with the list of the user's groups at the provider. |
+| `create_accounts` | text or list | `"never"` | `"never"`, `"always"` (not with `oauth2`), or a list of provider groups whose members get an account at their first sign-in. |
+| `default_role` | text | `"viewer"` | The role of a created account: `"viewer"` or `"publisher"`. |
+| `group_map` | table | empty | Provider group = Hub group. A Hub group may be named by one provider only. |
+
+Addresses must be `https`, without a fragment; `http` is accepted for a
+loopback address only. Claims are read from the top level of the ID token
+(`oidc`) or of the user-info answer (`oauth2`).
+
+A provider whose secret cannot be read, whose issuer differs from the one
+recorded for its id, or whose `group_map` names a Hub group of another
+source is not used: the Hub starts without it and logs a warning.
+`openseat-hub check` reports each provider.
+
 ## `[dispatch]`
 
 | Key | Type | Default | Meaning |

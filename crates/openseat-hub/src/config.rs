@@ -1,5 +1,6 @@
 //! The configuration file, and what each crate takes from it.
 
+use openseat_auth::provider::ProviderSetup;
 use openseat_auth::{AuthConfig, SpaceOrigins};
 use openseat_content::{BuiltinOptions, Limits, Registry, ScriptLanguage};
 use openseat_deploy::{AddressRule, DeployConfig};
@@ -99,7 +100,55 @@ pub fn auth_config(config: &HubConfig) -> AuthConfig {
     auth.allow_insecure_cookies = config.server.allow_insecure_cookies;
     auth.cache_ttl = config.access.cache_ttl.as_std();
     auth.max_stale = config.access.max_stale.as_std();
+    auth.local = config.auth.local;
+    auth.session_max = config.auth.session_max.as_std();
+    auth.providers = config
+        .auth
+        .providers
+        .iter()
+        .map(|provider| ProviderSetup {
+            config: provider.clone(),
+            client_secret: read_client_secret(&provider.client_secret_file),
+        })
+        .collect();
     auth
+}
+
+/// The longest client secret read.
+const MAX_SECRET_BYTES: u64 = 4096;
+
+/// Reads a provider's client secret. The file must be one that only its
+/// owner can read: a secret that others on the host can read is no secret.
+/// A failure makes the one provider unusable; the Hub starts all the same,
+/// so that the local administrator can sign in.
+pub fn read_client_secret(path: &Path) -> Result<String, String> {
+    let shown = path.display();
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("its `client_secret_file` {shown} cannot be read ({e})"))?;
+    if !meta.is_file() || meta.len() > MAX_SECRET_BYTES {
+        return Err(format!(
+            "its `client_secret_file` {shown} is not a file that holds a client secret"
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(format!(
+                "its `client_secret_file` {shown} can be read by other users of the host; \
+                 run `chmod 600 {shown}` and make the Hub's user its owner"
+            ));
+        }
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("its `client_secret_file` {shown} cannot be read ({e})"))?;
+    let secret = text.trim();
+    if secret.is_empty() || secret.chars().any(char::is_control) {
+        return Err(format!(
+            "its `client_secret_file` {shown} must hold the client secret on one line"
+        ));
+    }
+    Ok(secret.to_owned())
 }
 
 /// The hosts of spaces as a source expression of a content security
@@ -293,5 +342,39 @@ mod tests {
     fn a_missing_file_says_how_to_name_one() {
         let err = load(Path::new("/nonexistent/hub.toml")).unwrap_err();
         assert!(err.contains("--config"), "{err}");
+    }
+
+    #[test]
+    fn a_client_secret_is_read_only_from_a_file_of_its_owner_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret");
+        let write = |text: &str, mode: u32| {
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        write("the secret\n", 0o600);
+        assert_eq!(read_client_secret(&path).unwrap(), "the secret");
+        write("the secret", 0o400);
+        assert_eq!(read_client_secret(&path).unwrap(), "the secret");
+        for mode in [0o640, 0o604, 0o660, 0o644] {
+            write("the secret\n", mode);
+            let why = read_client_secret(&path).unwrap_err();
+            assert!(why.contains("chmod 600"), "{mode:o}: {why}");
+            // What the file holds is never part of the message.
+            assert!(!why.contains("the secret"), "{why}");
+        }
+        for empty in ["", "\n", "  \n"] {
+            write(empty, 0o600);
+            let why = read_client_secret(&path).unwrap_err();
+            assert!(why.contains("on one line"), "{why}");
+        }
+        write("two\nlines\n", 0o600);
+        assert!(read_client_secret(&path).is_err());
+        write(&"x".repeat(5000), 0o600);
+        assert!(read_client_secret(&path).is_err());
+        assert!(read_client_secret(dir.path()).is_err());
+        let missing = read_client_secret(&dir.path().join("none")).unwrap_err();
+        assert!(missing.contains("cannot be read"), "{missing}");
     }
 }

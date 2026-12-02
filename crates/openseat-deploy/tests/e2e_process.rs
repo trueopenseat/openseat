@@ -253,7 +253,7 @@ async fn a_fastapi_bundle_is_deployed_served_and_replaced_by_real_processes() {
         name: "alice".into(),
         email: None,
         role: ServerRole::Publisher,
-        password_hash: "x".into(),
+        password_hash: Some("x".into()),
         must_change_password: false,
         otp_expires_at: None,
         disabled: false,
