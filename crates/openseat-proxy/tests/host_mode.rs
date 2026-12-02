@@ -539,6 +539,94 @@ async fn a_redirect_to_a_path_on_the_same_host_is_given_the_prefix_that_was_remo
 }
 
 #[tokio::test]
+async fn through_an_alias_a_redirect_under_the_space_s_own_address_stays_under_the_alias() {
+    let (hub, _upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    hub.resolver.alias("sales", "shop");
+    hub.access.public.lock().unwrap().insert(space);
+    for (asked, answered) in [
+        ("/shop/go?/s/sales/login", "/shop/login"),
+        ("/shop/go?/s/sales", "/shop"),
+        ("/shop/go?/s/sales?x=1", "/shop?x=1"),
+        ("/shop/go?/shop/login", "/shop/login"),
+        // Another space's address is a path like any other.
+        ("/shop/go?/s/salesman/x", "/shop/s/salesman/x"),
+        ("/shop/go?/s/other/x", "/shop/s/other/x"),
+    ] {
+        let reply = get(HOST, asked).send(hub.addr).await;
+        assert_eq!(reply.header("location"), Some(answered), "{asked}");
+    }
+}
+
+#[tokio::test]
+async fn every_header_that_names_a_path_on_the_host_gets_the_prefix() {
+    let (hub, _upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    hub.resolver.alias("sales", "shop");
+    hub.access.public.lock().unwrap().insert(space);
+
+    let reply = get(HOST, "/s/sales/beyond").send(hub.addr).await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(
+        reply.header("content-location"),
+        Some("/s/sales/report.json")
+    );
+    assert_eq!(reply.header("refresh"), Some("5; url=/s/sales/next"));
+    assert_eq!(
+        reply.headers("link"),
+        [
+            "</s/sales/style.css>; rel=preload; as=style, <https://cdn.example/x.js>; rel=preload",
+            "</s/sales/app.js>; rel=preload; title=\"a <b>\"",
+        ]
+    );
+
+    let reply = get(HOST, "/shop/beyond").send(hub.addr).await;
+    assert_eq!(reply.header("content-location"), Some("/shop/report.json"));
+    assert_eq!(reply.header("refresh"), Some("5; url=/shop/next"));
+    assert_eq!(
+        reply.headers("link"),
+        [
+            "</shop/style.css>; rel=preload; as=style, <https://cdn.example/x.js>; rel=preload",
+            "</shop/app.js>; rel=preload; title=\"a <b>\"",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_application_cannot_clear_the_host_s_data_or_set_a_cookie_for_the_whole_host() {
+    let (hub, _upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    hub.access.public.lock().unwrap().insert(space);
+
+    let reply = get(HOST, "/s/sales/beyond").send(hub.addr).await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.header("clear-site-data"), None);
+    // A `__Host-` cookie is for the whole host and cannot be limited to a
+    // path, so it is left out; the others are limited.
+    assert_eq!(reply.headers("set-cookie"), ["kept=1; Path=/s/sales/"]);
+}
+
+#[tokio::test]
+async fn a_path_whose_first_segment_inside_the_space_is_empty_is_refused() {
+    let (hub, upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    hub.resolver.alias("sales", "shop");
+    hub.access.public.lock().unwrap().insert(space);
+    for path in [
+        "/s/sales//evil.example/x",
+        "/s/sales//",
+        "/shop//evil.example/x",
+    ] {
+        let reply = get(HOST, path).send(hub.addr).await;
+        assert_eq!(reply.status, 404, "{path}");
+    }
+    assert!(upstream.seen().is_empty(), "nothing was forwarded");
+    // Empty segments further in are the application's business.
+    let reply = get(HOST, "/s/sales/a//b").send(hub.addr).await;
+    assert_eq!(reply.status, 200);
+}
+
+#[tokio::test]
 async fn a_type_that_keeps_the_prefix_is_asked_for_the_whole_path_and_its_redirects_are_its_own() {
     let (hub, upstream) = hub().await;
     let space = hub.resolver.add("sales");

@@ -277,6 +277,23 @@ async fn serve_instance(
             closed_within(&mut stream, Duration::from_secs(10)).await;
             Ok(())
         }
+        // What an application may answer with that reaches beyond its
+        // own path on a host it shares.
+        "/beyond" => {
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\
+                      Set-Cookie: __Host-app=1; Path=/; Secure\r\n\
+                      Set-Cookie: __host-lower=1; Path=/; Secure\r\n\
+                      Set-Cookie: kept=1; Path=/\r\n\
+                      Clear-Site-Data: \"cookies\", \"storage\"\r\n\
+                      Content-Location: /report.json\r\n\
+                      Refresh: 5; url=/next\r\n\
+                      Link: </style.css>; rel=preload; as=style, <https://cdn.example/x.js>; rel=preload\r\n\
+                      Link: </s/sales/app.js>; rel=preload; title=\"a <b>\"\r\n\r\nok",
+                )
+                .await
+        }
         "/cookies" => {
             stream
                 .write_all(

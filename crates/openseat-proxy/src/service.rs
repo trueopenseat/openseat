@@ -162,6 +162,9 @@ struct Inner {
     outputs: OnceLock<Arc<dyn OutputLocator>>,
     /// The aliases with open WebSockets. Unset: none is watched.
     open: OnceLock<Arc<OpenAddresses>>,
+    /// The spaces whose application was seen to set a `__Host-` cookie
+    /// under a path prefix: the log says so once for each.
+    host_cookies: std::sync::Mutex<std::collections::HashSet<openseat_types::id::SpaceId>>,
 }
 
 /// The proxy. Cheap to clone; one serves every connection.
@@ -240,6 +243,7 @@ impl ProxyService {
                 metrics,
                 outputs: OnceLock::new(),
                 open: OnceLock::new(),
+                host_cookies: Default::default(),
             }),
         }
     }
@@ -523,6 +527,15 @@ impl ProxyService {
         rq.space = Some(route.name.as_str().to_owned());
         tracing::Span::current().record("openseat.space", route.name.as_str());
 
+        // A path that begins with two slashes is, to a browser that is
+        // sent there by a redirect, another host. An application that
+        // answers `/x` with a redirect to `/x/` would send `//evil.example/x`
+        // on to `evil.example`, so no such path is forwarded: there is nothing
+        // there, on a host of its own as under a prefix.
+        if path.starts_with("//") {
+            return self.nothing_here(rq).into();
+        }
+
         // Under a path prefix the space's front page is `<prefix>/`. A
         // page at `<prefix>` would resolve its relative links against the
         // parent directory, outside the space.
@@ -767,10 +780,20 @@ impl ProxyService {
             }
             let (mut parts, body) = response.into_parts();
             if !base.is_empty() {
-                rewrite::confine_to_prefix(&mut parts.headers, &base);
-            }
-            if stripped {
-                rewrite::prefix_location(&mut parts.headers, &base);
+                self.confine(&mut parts.headers, &base, &route);
+                let own = format!(
+                    "{}/{}",
+                    openseat_types::api::meta::SAME_ORIGIN_PREFIX,
+                    route.name
+                );
+                rewrite::prefix_targets(
+                    &mut parts.headers,
+                    rewrite::Prefixes {
+                        used: &base,
+                        own: &own,
+                        stripped,
+                    },
+                );
             }
             rewrite::response_headers(&mut parts.headers, &rq.id, &set_cookies, false);
             let finish = Finish {
@@ -833,10 +856,33 @@ impl ProxyService {
         );
         let (mut parts, _) = response.into_parts();
         if !base.is_empty() {
-            rewrite::confine_to_prefix(&mut parts.headers, &base);
+            self.confine(&mut parts.headers, &base, &route);
         }
         rewrite::response_headers(&mut parts.headers, &rq.id, &set_cookies, true);
         Response::from_parts(parts, pages::empty_body()).into()
+    }
+
+    /// Keeps an application's answer inside its path prefix, and says
+    /// once for each space that a `__Host-` cookie of its application was
+    /// left out: such a cookie cannot be limited to a path.
+    fn confine(&self, headers: &mut http::HeaderMap, base: &str, route: &SpaceRoute) {
+        if !rewrite::confine_to_prefix(headers, base) {
+            return;
+        }
+        let first = self
+            .inner
+            .host_cookies
+            .lock()
+            .is_ok_and(|mut seen| seen.insert(route.space_id));
+        if first {
+            tracing::warn!(
+                space = route.name.as_str(),
+                "The application set a cookie with the `__Host-` prefix. Under a path prefix it \
+                 cannot be kept, since such a cookie is for the whole host, so it was left out. \
+                 The application has to name its cookie differently, for example with \
+                 `__Secure-`. This is said once for each space."
+            );
+        }
     }
 
     /// A request for a job-kind space: a file of its output, or why not.

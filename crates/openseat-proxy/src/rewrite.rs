@@ -316,16 +316,41 @@ pub fn confine_set_cookie(value: &[u8], base: &str) -> Vec<u8> {
     out
 }
 
+/// Whether a `Set-Cookie` value names its cookie with the `__Host-` prefix.
+/// Browsers compare the prefix without regard to case.
+fn is_host_prefixed(value: &[u8]) -> bool {
+    let pair = value.split(|&b| b == b';').next().unwrap_or_default();
+    let name = pair.split(|&b| b == b'=').next().unwrap_or(pair);
+    name.trim_ascii()
+        .get(..7)
+        .is_some_and(|start| start.eq_ignore_ascii_case(b"__Host-"))
+}
+
 /// What is done to an instance's answer where spaces share a host, as the
 /// core specification has it for its `host` mode: cookies are limited to
 /// the space's path, and `Service-Worker-Allowed` is removed so that a
-/// space cannot register a worker over other paths of the host. Call it
-/// before [`response_headers`].
-pub fn confine_to_prefix(headers: &mut HeaderMap, base: &str) {
+/// space cannot register a worker over other paths of the host.
+/// `Clear-Site-Data` is removed too: it would clear the cookies and the
+/// storage of the whole host, which are other spaces' and the Hub's.
+///
+/// A cookie with the `__Host-` prefix cannot be kept: a browser takes one
+/// only with `Path=/`, which is the whole host, and refuses it with the
+/// space's path. It is left out, and the answer is `true` so that the
+/// caller can say so in the log.
+///
+/// Call it before [`response_headers`].
+pub fn confine_to_prefix(headers: &mut HeaderMap, base: &str) -> bool {
     headers.remove("service-worker-allowed");
+    headers.remove("clear-site-data");
+    let mut dropped = false;
     let cookies: Vec<HeaderValue> = headers
         .get_all(SET_COOKIE)
         .iter()
+        .filter(|value| {
+            let host_prefixed = is_host_prefixed(value.as_bytes());
+            dropped |= host_prefixed;
+            !host_prefixed
+        })
         .filter_map(|value| {
             HeaderValue::from_bytes(&confine_set_cookie(value.as_bytes(), base)).ok()
         })
@@ -334,30 +359,152 @@ pub fn confine_to_prefix(headers: &mut HeaderMap, base: &str) {
     for cookie in cookies {
         headers.append(SET_COOKIE, cookie);
     }
+    dropped
 }
 
-/// Gives a `Location` that is a path on the same host the prefix the proxy
-/// removed from the request. An application that was asked for `/report`
-/// and redirects to `/login` means `<prefix>/login`: it never saw the
-/// prefix. A location that is a full address, one relative to the page,
-/// one with two leading slashes (another host), or one already under the
-/// prefix is left as it is.
-pub fn prefix_location(headers: &mut HeaderMap, base: &str) {
-    let Some(location) = headers.get(http::header::LOCATION) else {
-        return;
-    };
-    let value = location.as_bytes();
-    let is_path = value.first() == Some(&b'/') && value.get(1) != Some(&b'/');
-    let under = value
-        .strip_prefix(base.as_bytes())
-        .is_some_and(|rest| rest.is_empty() || matches!(rest[0], b'/' | b'?' | b'#'));
-    if !is_path || under || base.is_empty() {
-        return;
+/// The prefixes that matter when an answer names a path on the same host.
+#[derive(Clone, Copy, Debug)]
+pub struct Prefixes<'a> {
+    /// The prefix the request came in under, such as `/shop` or
+    /// `/s/sales`. Never empty.
+    pub used: &'a str,
+    /// The prefix of the address made from the space's name, `/s/<name>`.
+    /// A path under it is a path of the same space; where the request came
+    /// in under an alias it is written with the alias instead.
+    pub own: &'a str,
+    /// Whether the proxy removed the prefix from the request, so that a
+    /// path the application wrote is a path inside the space.
+    pub stripped: bool,
+}
+
+impl Prefixes<'_> {
+    /// The path as the browser must be given it, or `None` where the value
+    /// is left as it is: a full address, a value relative to the page, one
+    /// with two leading slashes (another host), or a path already under
+    /// the prefix in use.
+    fn target(&self, value: &[u8]) -> Option<Vec<u8>> {
+        let under = |prefix: &str| {
+            value
+                .strip_prefix(prefix.as_bytes())
+                .filter(|rest| rest.is_empty() || matches!(rest[0], b'/' | b'?' | b'#'))
+        };
+        let is_path = value.first() == Some(&b'/') && value.get(1) != Some(&b'/');
+        if !is_path || self.used.is_empty() || under(self.used).is_some() {
+            return None;
+        }
+        let mut out = self.used.as_bytes().to_vec();
+        if let Some(rest) = under(self.own).filter(|_| !self.own.is_empty()) {
+            // The space's other address: the same place, under the address
+            // in use. Without this an alias would answer
+            // `/shop/s/sales/login`.
+            out.extend_from_slice(rest);
+        } else if self.stripped {
+            out.extend_from_slice(value);
+        } else {
+            return None;
+        }
+        Some(out)
     }
-    let mut prefixed = base.as_bytes().to_vec();
-    prefixed.extend_from_slice(value);
-    if let Ok(value) = HeaderValue::from_bytes(&prefixed) {
-        headers.insert(http::header::LOCATION, value);
+
+    /// The value of a `Refresh` header: `5; url=/next`, where `url=` and
+    /// quotes around the address may be missing.
+    fn refresh(&self, value: &[u8]) -> Option<Vec<u8>> {
+        let after = value.iter().position(|&b| b == b';' || b == b',')? + 1;
+        let blank = |at: usize| {
+            at + value[at..]
+                .iter()
+                .take_while(|b| b.is_ascii_whitespace())
+                .count()
+        };
+        let mut start = blank(after);
+        if value
+            .get(start..start + 3)
+            .is_some_and(|word| word.eq_ignore_ascii_case(b"url"))
+        {
+            let equals = blank(start + 3);
+            if value.get(equals) == Some(&b'=') {
+                start = blank(equals + 1);
+            }
+        }
+        let mut end = value.len();
+        if let Some(quote @ (b'"' | b'\'')) = value.get(start).copied() {
+            start += 1;
+            end = start + value[start..].iter().position(|&b| b == quote)?;
+        }
+        let target = self.target(&value[start..end])?;
+        Some([&value[..start], &target, &value[end..]].concat())
+    }
+
+    /// The value of a `Link` header: each target between `<` and `>`.
+    fn link(&self, value: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(value.len());
+        let mut changed = false;
+        let mut quoted = false;
+        let mut at = 0;
+        while at < value.len() {
+            let byte = value[at];
+            out.push(byte);
+            at += 1;
+            match byte {
+                b'"' => quoted = !quoted,
+                b'<' if !quoted => {
+                    let Some(len) = value[at..].iter().position(|&b| b == b'>') else {
+                        continue;
+                    };
+                    let inside = &value[at..at + len];
+                    match self.target(inside) {
+                        Some(target) => {
+                            changed = true;
+                            out.extend_from_slice(&target);
+                        }
+                        None => out.extend_from_slice(inside),
+                    }
+                    at += len;
+                }
+                _ => {}
+            }
+        }
+        changed.then_some(out)
+    }
+}
+
+/// Gives the paths on the same host that an answer names the prefix the
+/// browser knows the space under. An application that was asked for
+/// `/report` and redirects to `/login` means `<prefix>/login`: it never
+/// saw the prefix. The headers looked at are every `Location` and
+/// `Content-Location`, the address in `Refresh`, and the targets of
+/// `Link`. Nothing in a body is changed.
+pub fn prefix_targets(headers: &mut HeaderMap, prefixes: Prefixes<'_>) {
+    type Rewrite = for<'a> fn(&Prefixes<'a>, &[u8]) -> Option<Vec<u8>>;
+    let each: [(HeaderName, Rewrite); 4] = [
+        (header::LOCATION, |p, v| p.target(v)),
+        (header::CONTENT_LOCATION, |p, v| p.target(v)),
+        (header::REFRESH, |p, v| p.refresh(v)),
+        (header::LINK, |p, v| p.link(v)),
+    ];
+    for (name, rewrite) in each {
+        let values: Vec<HeaderValue> = headers.get_all(&name).iter().cloned().collect();
+        let mut changed = false;
+        let rewritten: Vec<HeaderValue> = values
+            .into_iter()
+            .map(|value| {
+                match rewrite(&prefixes, value.as_bytes())
+                    .and_then(|new| HeaderValue::from_bytes(&new).ok())
+                {
+                    Some(new) => {
+                        changed = true;
+                        new
+                    }
+                    None => value,
+                }
+            })
+            .collect();
+        if changed {
+            headers.remove(&name);
+            for value in rewritten {
+                headers.append(&name, value);
+            }
+        }
     }
 }
 

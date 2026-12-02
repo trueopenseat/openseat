@@ -245,6 +245,21 @@ async fn the_reserved_path_is_never_forwarded() {
 }
 
 #[tokio::test]
+async fn a_path_that_begins_with_two_slashes_is_never_forwarded() {
+    let (hub, upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    hub.access.public.lock().unwrap().insert(space);
+    // An application that adds a slash by redirect would send a browser
+    // to another host.
+    for path in ["//evil.example/x", "//"] {
+        let reply = get(SALES, path).send(hub.addr).await;
+        assert_eq!(reply.status, 404, "{path}");
+    }
+    assert!(upstream.seen().is_empty());
+    assert_eq!(get(SALES, "/a//b").send(hub.addr).await.status, 200);
+}
+
+#[tokio::test]
 async fn sign_in_is_not_started_over_plain_http_where_no_cookie_can_be_set() {
     let dir = tempfile::tempdir().unwrap();
     let upstream = Upstream::start(dir.path(), "a");
