@@ -789,3 +789,34 @@ fn issuer_changed(id: &str, recorded: &str, configured: &str) -> String {
 pub(crate) fn seconds(at: Millis) -> i64 {
     at / crate::SECOND
 }
+
+#[cfg(test)]
+mod tests {
+    use super::account_name;
+
+    #[test]
+    fn an_account_name_is_made_from_what_the_provider_reports() {
+        for (claim, name) in [
+            ("ada", Some("ada")),
+            ("Ada.Lovelace", Some("ada.lovelace")),
+            ("  ada  ", Some("ada")),
+            ("ada@example.com", Some("ada-example.com")),
+            ("ada lovelace", Some("ada-lovelace")),
+            ("EXAMPLE\\ada", Some("example-ada")),
+            ("7of9", Some("7of9")),
+            // Nothing usable: it would not start with a letter or digit.
+            ("", None),
+            ("   ", None),
+            ("-ada", None),
+            ("@ada", None),
+            ("../admin", None),
+        ] {
+            assert_eq!(account_name(claim).as_deref(), name, "{claim:?}");
+        }
+        // Cut to the longest user name.
+        let long = account_name(&"a".repeat(300)).unwrap();
+        assert_eq!(long.len(), 64);
+        // Letters outside ASCII are replaced, not kept.
+        assert_eq!(account_name("jörg").as_deref(), Some("j-rg"));
+    }
+}

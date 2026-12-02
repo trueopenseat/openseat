@@ -2186,6 +2186,7 @@ dependencies = [
  "openseat-secrets",
  "openseat-store",
  "openseat-types",
+ "rcgen",
  "reqwest",
  "rustls",
  "serde",

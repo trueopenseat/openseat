@@ -318,3 +318,213 @@ pub(crate) fn with_query(address: &str, query: &str) -> String {
     let joiner = if address.contains('?') { '&' } else { '?' };
     format!("{address}{joiner}{query}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use jsonwebtoken::{EncodingKey, Header};
+    use serde_json::json;
+
+    const NOW: Millis = 1_767_225_600_000;
+    const ISSUER: &str = "https://login.example.com";
+    const CLIENT: &str = "openseat";
+    const NONCE: &str = "the nonce of this sign-in";
+
+    struct Key {
+        signing: EncodingKey,
+        jwk: Value,
+    }
+
+    fn key(kid: &str) -> Key {
+        let pair = rcgen::KeyPair::generate().unwrap();
+        let point = pair.public_key_raw();
+        Key {
+            signing: EncodingKey::from_ec_der(&pair.serialize_der()),
+            jwk: json!({
+                "kty": "EC", "crv": "P-256", "use": "sig", "alg": "ES256", "kid": kid,
+                "x": URL_SAFE_NO_PAD.encode(&point[1..33]),
+                "y": URL_SAFE_NO_PAD.encode(&point[33..65]),
+            }),
+        }
+    }
+
+    fn keys(of: &[&Key]) -> Vec<Jwk> {
+        let document = json!({ "keys": of.iter().map(|k| k.jwk.clone()).collect::<Vec<_>>() });
+        parse_keys(document.as_object().unwrap())
+    }
+
+    fn claims() -> Value {
+        json!({
+            "iss": ISSUER, "aud": CLIENT, "sub": "8f2c", "nonce": NONCE,
+            "iat": NOW / 1000, "exp": NOW / 1000 + 300,
+        })
+    }
+
+    fn token(key: &Key, kid: Option<&str>, claims: &Value) -> String {
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = kid.map(str::to_owned);
+        jsonwebtoken::encode(&header, claims, &key.signing).unwrap()
+    }
+
+    fn check(token: &str, keys: &[Jwk]) -> std::result::Result<Map<String, Value>, IdTokenError> {
+        verify_id_token(token, keys, ISSUER, CLIENT, NONCE, NOW)
+    }
+
+    #[track_caller]
+    fn refused(token: &str, keys: &[Jwk], why: &str) {
+        match check(token, keys) {
+            Err(IdTokenError::Invalid(said)) => assert!(said.contains(why), "{said}"),
+            other => panic!("expected a refusal about {why:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_valid_id_token_gives_its_claims() {
+        let key = key("k1");
+        let claims = check(&token(&key, Some("k1"), &claims()), &keys(&[&key])).unwrap();
+        assert_eq!(claims["sub"], "8f2c");
+        // An audience may be a list that holds the client.
+        let mut several = self::claims();
+        several["aud"] = json!([CLIENT, "another"]);
+        several["azp"] = json!(CLIENT);
+        check(&token(&key, Some("k1"), &several), &keys(&[&key])).unwrap();
+    }
+
+    #[test]
+    fn each_wrong_claim_is_refused() {
+        let key = key("k1");
+        let keys = keys(&[&key]);
+        let with = |name: &str, value: Value| {
+            let mut claims = claims();
+            claims[name] = value;
+            token(&key, Some("k1"), &claims)
+        };
+        let without = |name: &str| {
+            let mut claims = claims();
+            claims.as_object_mut().unwrap().remove(name);
+            token(&key, Some("k1"), &claims)
+        };
+        refused(
+            &with("iss", json!("https://evil.example")),
+            &keys,
+            "another issuer",
+        );
+        refused(
+            &with("iss", json!(format!("{ISSUER}/"))),
+            &keys,
+            "another issuer",
+        );
+        refused(&with("aud", json!("another")), &keys, "another client");
+        refused(
+            &with("aud", json!(["another", "third"])),
+            &keys,
+            "another client",
+        );
+        refused(
+            &with("azp", json!("another")),
+            &keys,
+            "issued to another client",
+        );
+        refused(&with("nonce", json!("another nonce")), &keys, "nonce");
+        refused(&with("nonce", json!("")), &keys, "nonce");
+        refused(&without("nonce"), &keys, "nonce");
+        refused(&without("exp"), &keys, "required claim");
+        refused(&without("iss"), &keys, "required claim");
+        refused(&without("aud"), &keys, "required claim");
+        let seconds = NOW / 1000;
+        // Expired, beyond what clocks may differ by.
+        refused(&with("exp", json!(seconds - 61)), &keys, "expired");
+        check(&with("exp", json!(seconds - 30)), &keys).unwrap();
+        // Not valid yet.
+        refused(&with("nbf", json!(seconds + 120)), &keys, "not valid yet");
+        check(&with("nbf", json!(seconds + 30)), &keys).unwrap();
+    }
+
+    #[test]
+    fn a_signature_of_another_key_is_refused() {
+        let ours = key("k1");
+        // Another key that claims the id of ours.
+        let theirs = key("k1");
+        refused(
+            &token(&theirs, Some("k1"), &claims()),
+            &keys(&[&ours]),
+            "signature",
+        );
+        // A changed payload under a good signature.
+        let good = token(&ours, Some("k1"), &claims());
+        let mut parts: Vec<&str> = good.split('.').collect();
+        let mut other = claims();
+        other["sub"] = json!("someone else");
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&other).unwrap());
+        parts[1] = &payload;
+        refused(&parts.join("."), &keys(&[&ours]), "signature");
+    }
+
+    #[test]
+    fn a_key_the_hub_does_not_know_is_reported_as_such() {
+        let known = key("k1");
+        let new = key("k2");
+        let token_of_new = token(&new, Some("k2"), &claims());
+        assert_eq!(
+            check(&token_of_new, &keys(&[&known])),
+            Err(IdTokenError::UnknownKey)
+        );
+        check(&token_of_new, &keys(&[&known, &new])).unwrap();
+        // A token that names no key is checked only when there is one key.
+        let unnamed = token(&known, None, &claims());
+        check(&unnamed, &keys(&[&known])).unwrap();
+        assert_eq!(
+            check(&unnamed, &keys(&[&known, &new])),
+            Err(IdTokenError::UnknownKey)
+        );
+        assert_eq!(check(&unnamed, &[]), Err(IdTokenError::UnknownKey));
+    }
+
+    #[test]
+    fn a_token_without_a_public_key_signature_is_refused() {
+        let key = key("k1");
+        let keys = keys(&[&key]);
+        let part = |value: &Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(value).unwrap());
+        // No signature at all.
+        let unsigned = format!(
+            "{}.{}.",
+            part(&json!({"alg": "none", "typ": "JWT", "kid": "k1"})),
+            part(&claims())
+        );
+        assert!(check(&unsigned, &keys).is_err());
+        // Signed with a shared secret: here the public key's own bytes,
+        // which anyone can read.
+        let mut header = Header::new(Algorithm::HS256);
+        header.kid = Some("k1".to_owned());
+        let secret = serde_json::to_vec(&key.jwk).unwrap();
+        let forged =
+            jsonwebtoken::encode(&header, &claims(), &EncodingKey::from_secret(&secret)).unwrap();
+        refused(&forged, &keys, "public-key algorithm");
+        refused("not a token", &keys, "not a JWT");
+        refused("", &keys, "not a JWT");
+    }
+
+    #[test]
+    fn keys_this_release_cannot_read_are_left_out() {
+        let good = key("k1");
+        let document = json!({ "keys": [
+            {"kty": "FUTURE", "kid": "k0", "material": "?"},
+            good.jwk,
+            {"kty": "EC", "crv": "P-256", "use": "enc", "kid": "k9", "x": "AA", "y": "AA"},
+            "not a key",
+        ]});
+        let keys = parse_keys(document.as_object().unwrap());
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].common.key_id.as_deref(), Some("k1"));
+        assert!(parse_keys(json!({"keys": "none"}).as_object().unwrap()).is_empty());
+        assert!(parse_keys(json!({}).as_object().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn a_query_is_added_to_an_address_with_or_without_one() {
+        assert_eq!(with_query("https://a/b", "x=1"), "https://a/b?x=1");
+        assert_eq!(with_query("https://a/b?t=2", "x=1"), "https://a/b?t=2&x=1");
+    }
+}
