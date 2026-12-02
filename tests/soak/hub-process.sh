@@ -28,7 +28,8 @@ start() {
     if running; then die "the Hub runs already, as process $(cat "$work/hub.pid")"; fi
     # Many sockets at once are part of the load.
     ulimit -n "$(ulimit -Hn)"
-    setsid "$bin/openseat-hub" serve --config "$work/hub.toml" \
+    # As in the packaged unit: see packaging/openseat-hub.service.
+    MALLOC_ARENA_MAX=2 setsid "$bin/openseat-hub" serve --config "$work/hub.toml" \
         </dev/null >>"$work/hub.log" 2>&1 &
     echo $! >"$work/hub.pid"
 }
