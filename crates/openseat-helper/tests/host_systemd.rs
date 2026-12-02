@@ -1032,6 +1032,203 @@ fn an_instance_with_network_access_reaches_the_outside_and_nothing_of_the_host_o
     );
 }
 
+const SKIP_IPV6_VARIABLE: &str = "OPENSEAT_SKIP_IPV6_TESTS";
+
+fn ip(args: &[&str]) {
+    let output = std::process::Command::new("ip")
+        .args(args)
+        .output()
+        .expect("the IPv6 host test needs the `ip` program");
+    assert!(
+        output.status.success(),
+        "ip {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// An IPv6 network made for one test: a second network namespace that
+/// stands for the outside, joined to the host by a pair of interfaces, and
+/// the host's IPv6 default route through it. Removed when dropped.
+///
+///     host:   os6h  fd00:6f73::1 and fd00:6f73::9, default route via ::2
+///     remote: os6p  fd00:6f73::2; lo 2001:db8:6f73::1; a listener on 8647
+struct Ipv6World {
+    listener: std::process::Child,
+}
+
+const REMOTE_NEAR: &str = "fd00:6f73::2";
+const REMOTE_FAR: &str = "2001:db8:6f73::1";
+const REMOTE_PORT: u16 = 8647;
+const HOST_V6: [&str; 2] = ["fd00:6f73::1", "fd00:6f73::9"];
+
+impl Ipv6World {
+    fn new() -> Self {
+        Self::remove();
+        ip(&["netns", "add", "os6r"]);
+        ip(&[
+            "link", "add", "os6h", "type", "veth", "peer", "name", "os6p", "netns", "os6r",
+        ]);
+        for address in HOST_V6 {
+            let block = format!("{address}/64");
+            ip(&["-6", "addr", "add", &block, "dev", "os6h", "nodad"]);
+        }
+        ip(&["link", "set", "os6h", "up"]);
+        ip(&["-n", "os6r", "link", "set", "lo", "up"]);
+        ip(&["-n", "os6r", "link", "set", "os6p", "up"]);
+        let near = format!("{REMOTE_NEAR}/64");
+        ip(&[
+            "-n", "os6r", "-6", "addr", "add", &near, "dev", "os6p", "nodad",
+        ]);
+        let far = format!("{REMOTE_FAR}/128");
+        ip(&["-n", "os6r", "-6", "addr", "add", &far, "dev", "lo"]);
+        ip(&[
+            "-6",
+            "route",
+            "add",
+            "default",
+            "via",
+            REMOTE_NEAR,
+            "dev",
+            "os6h",
+        ]);
+        let program = format!(
+            "import socket\n\
+             s = socket.socket(socket.AF_INET6)\n\
+             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
+             s.bind(('::', {REMOTE_PORT}))\n\
+             s.listen(16)\n\
+             while True:\n    s.accept()[0].close()\n"
+        );
+        let listener = std::process::Command::new("ip")
+            .args(["netns", "exec", "os6r", "python3", "-c", &program])
+            .spawn()
+            .expect("the listener of the remote side");
+        let world = Self { listener };
+        // The remote side is real: the host itself reaches it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Err(error) = from_host(REMOTE_PORT, REMOTE_FAR.parse().unwrap()) {
+            assert!(
+                Instant::now() < deadline,
+                "the host does not reach the remote side over IPv6: {error}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        world
+    }
+
+    fn remove() {
+        for args in [
+            &[
+                "-6",
+                "route",
+                "del",
+                "default",
+                "via",
+                REMOTE_NEAR,
+                "dev",
+                "os6h",
+            ][..],
+            &["link", "del", "os6h"][..],
+            &["netns", "del", "os6r"][..],
+        ] {
+            let _ = std::process::Command::new("ip").args(args).output();
+        }
+    }
+}
+
+impl Drop for Ipv6World {
+    fn drop(&mut self) {
+        let _ = self.listener.kill();
+        let _ = self.listener.wait();
+        Self::remove();
+    }
+}
+
+/// The link-local address of the host's interface `name`.
+fn link_local_of(name: &str) -> Option<std::net::Ipv6Addr> {
+    let text = std::fs::read_to_string("/proc/net/if_inet6").ok()?;
+    text.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let address = std::net::Ipv6Addr::from(u128::from_str_radix(fields.first()?, 16).ok()?);
+        (fields.last() == Some(&name) && (address.segments()[0] & 0xffc0) == 0xfe80)
+            .then_some(address)
+    })
+}
+
+#[test]
+fn an_instance_with_network_access_reaches_the_outside_over_ipv6_and_nothing_of_the_host() {
+    if !should_run() {
+        return;
+    }
+    if !Path::new("/proc/net/if_inet6").exists() {
+        if std::env::var(SKIP_IPV6_VARIABLE).as_deref() == Ok("1") {
+            eprintln!("SKIPPED: the IPv6 host test did not run: this kernel has no IPv6");
+            return;
+        }
+        panic!(
+            "the IPv6 host test cannot run here: this kernel has no IPv6. Set \
+             {SKIP_IPV6_VARIABLE}=1 only where a skipped security test is acceptable and visible"
+        );
+    }
+    // Before the helper starts: it reads the host's addresses then.
+    let _network = Ipv6World::new();
+    let world = World::new(61100, None, Vec::new());
+
+    // What an instance must not reach: a listener on the host's IPv6
+    // loopback address, and one on every other IPv6 address of the host,
+    // its link-local one included.
+    let on_loopback = std::net::TcpListener::bind("[::1]:0").unwrap();
+    let loopback_port = on_loopback.local_addr().unwrap().port();
+    let on_all = std::net::TcpListener::bind("[::]:0").unwrap();
+    let port = on_all.local_addr().unwrap().port();
+    from_host(loopback_port, "::1".parse().unwrap()).expect("the host's own listener");
+    for address in HOST_V6 {
+        from_host(port, address.parse().unwrap()).expect("the host's own listener");
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let link_local = loop {
+        if let Some(address) = link_local_of("os6h") {
+            break address;
+        }
+        assert!(Instant::now() < deadline, "os6h has no link-local address");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    let reached = [
+        format!("tcp:{REMOTE_FAR}:{REMOTE_PORT}"),
+        format!("tcp:{REMOTE_NEAR}:{REMOTE_PORT}"),
+    ];
+    let refused = [
+        format!("tcp:::1:{loopback_port}"),
+        format!("tcp:{}:{port}", HOST_V6[0]),
+        format!("tcp:{}:{port}", HOST_V6[1]),
+        format!("tcp:{link_local}%os6h:{port}"),
+    ];
+    let wanted: Vec<String> = reached.iter().chain(&refused).cloned().collect();
+    let name = format!("openseat-ht-v6-{}", std::process::id());
+    let (instance, _, log) = network_instance(&world, &wanted, &name);
+    eprintln!("the instance:\n{log}");
+    for name in &reached {
+        assert_eq!(
+            result(&log, name),
+            "connected",
+            "an instance with `network = allow` must reach the outside over IPv6:\n{log}"
+        );
+    }
+    for name in &refused {
+        assert!(
+            result(&log, name).starts_with("failed"),
+            "`{name}` must not be reached:\n{log}"
+        );
+    }
+    world.done(Operation::Stop {
+        unit: instance_unit(&instance),
+        grace_ms: 0,
+    });
+    assert_eq!(namespaces(&world), Vec::<String>::new());
+}
+
 #[test]
 fn an_instance_ends_with_its_network_and_a_network_left_behind_is_swept() {
     if !should_run() {

@@ -539,7 +539,8 @@ fn denied_addresses(host: &Host) -> Vec<Net> {
 ///     none -U none`): nothing outside the namespace can connect to a
 ///     port bound inside it, and the namespace cannot reach the host's
 ///     loopback address. `--no-map-gw`: the gateway's address is the real
-///     gateway, not the host. IPv4 only: IPv6 rules were never verified.
+///     gateway, not the host. IPv4 always, and IPv6 where the host has a
+///     default route for it; `pasta` finds that out itself.
 /// *   `pasta` must stay root to enter the namespace (`--runas 0:0`; as
 ///     `nobody` it cannot open it). It keeps two capabilities, moves
 ///     itself into an empty mount namespace and installs its own
@@ -577,7 +578,6 @@ pub fn network(host: &Host, main_unit: &str) -> Option<Unit> {
         &path,
         "--runas",
         "0:0",
-        "--ipv4-only",
         "-t",
         "none",
         "-u",
@@ -1934,15 +1934,13 @@ mod tests {
             text.contains(&format!("--netns {path} ")),
             "the namespace is given by its path: {text}"
         );
-        // No port in either direction, the gateway is not the host, and
-        // no IPv6.
+        // No port in either direction, and the gateway is not the host.
         for wanted in [
             "-t none",
             "-u none",
             "-T none",
             "-U none",
             "--no-map-gw",
-            "--ipv4-only",
             "--dns-forward 169.254.1.1",
         ] {
             assert!(text.contains(wanted), "`{wanted}` is missing: {text}");
