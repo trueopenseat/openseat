@@ -16,6 +16,7 @@ pub mod identities;
 pub mod instances;
 pub mod logs;
 pub mod meta;
+pub mod operator_types;
 pub mod runs;
 pub mod secrets;
 pub mod spaces;
@@ -580,6 +581,13 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_tokens::CREATE, tokens::create)
         .mount(&t_tokens::DELETE, tokens::delete)
         .mount(&t_admin::STATUS, admin::status)
+        .mount(&t_types::RELOAD, operator_types::reload)
+        .route(
+            t_types::CHECK.path,
+            on(filter(t_types::CHECK.method), operator_types::check).layer(DefaultBodyLimit::max(
+                detect_limit + t_types::MAX_DEFINITION_BYTES * 2,
+            )),
+        )
         .layer(DefaultBodyLimit::max(MAX_JSON_BYTES));
     api.merge(crate::web::routes())
         .fallback(unrouted)

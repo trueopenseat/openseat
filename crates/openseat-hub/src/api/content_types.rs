@@ -4,10 +4,11 @@ use super::{ApiResult, Caller, Json, invalid, ok};
 use crate::state::App;
 use axum::extract::State;
 use axum::response::Response;
-use openseat_content::{SettingType as DefinedType, TypeInfo};
+use openseat_content::{FileOutcome, Origin, SettingType as DefinedType, TypeInfo};
 use openseat_types::api::content_types::{
     ContentType, ContentTypeList, DetectMatch, DetectRequest, DetectResponse,
-    MAX_DETECT_CONTENT_BYTES, MAX_DETECT_FILES, SettingType, TypeSetting,
+    MAX_DETECT_CONTENT_BYTES, MAX_DETECT_FILES, SettingType, SkippedDefinition, TypeOrigin,
+    TypeSetting,
 };
 use openseat_types::api::spaces::SpaceKind;
 use openseat_types::api::tokens::Needed;
@@ -33,6 +34,8 @@ fn type_out(info: TypeInfo) -> ContentType {
                         DefinedType::String => SettingType::String,
                         DefinedType::Version => SettingType::Version,
                         DefinedType::Path => SettingType::Path,
+                        DefinedType::Int => SettingType::Int,
+                        DefinedType::Bool => SettingType::Bool,
                     },
                     default: s.default,
                     doc: s.doc,
@@ -40,6 +43,13 @@ fn type_out(info: TypeInfo) -> ContentType {
                 (s.name, setting)
             })
             .collect(),
+        origin: match info.origin {
+            Origin::Builtin => TypeOrigin::Builtin,
+            Origin::Operator => TypeOrigin::Operator,
+        },
+        file: (info.origin == Origin::Operator).then_some(info.file),
+        unstable: info.unstable,
+        load_error: info.load_error,
     }
 }
 
@@ -47,6 +57,18 @@ pub async fn list(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Resp
     caller.p.require(Needed::Read, None)?;
     Ok(ok(&ContentTypeList {
         items: app.registry.list().into_iter().map(type_out).collect(),
+        // A skipped file whose earlier definition is in use is shown with
+        // that type, as its `load_error`.
+        skipped: app
+            .registry
+            .files()
+            .into_iter()
+            .filter(|f| f.outcome == FileOutcome::Skipped && f.content_type.is_none())
+            .map(|f| SkippedDefinition {
+                file: f.file_name,
+                error: f.error.unwrap_or_default(),
+            })
+            .collect(),
     }))
 }
 

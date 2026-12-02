@@ -368,7 +368,7 @@ pub async fn build_with_clock(
         deploy_config,
         config.access.max_stale.as_std(),
     ));
-    Ok(Arc::new(App {
+    let app = Arc::new(App {
         hub_origin: config::hub_origin(&config),
         backend_config: config.default_backend().clone(),
         config,
@@ -385,7 +385,15 @@ pub async fn build_with_clock(
         metrics,
         signer,
         follows: Arc::default(),
-    }))
+        checker: crate::eval_child::Checker::of_this_program(),
+    });
+    // The operator's own content types. A file with a mistake is skipped
+    // and reported; the Hub starts all the same, and spaces of a type
+    // that is missing keep running from the plans their versions hold.
+    if let Err(why) = crate::content_dir::load(&app).await {
+        tracing::warn!("the operator's content types are not loaded: {why}");
+    }
+    Ok(app)
 }
 
 /// What answers requests: the API and pages of the Hub host, and the

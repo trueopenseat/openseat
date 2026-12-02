@@ -75,6 +75,9 @@ pub struct App {
     pub hub_origin: String,
     /// The streams users follow, to bound them.
     pub follows: Arc<crate::api::follow::Follows>,
+    /// Checks a submitted content type definition in a process of its
+    /// own.
+    pub checker: crate::eval_child::Checker,
 }
 
 impl App {

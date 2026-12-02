@@ -47,6 +47,14 @@ enum Command {
         /// An empty or absent directory.
         dir: PathBuf,
     },
+    /// Evaluate one content type definition from standard input. The Hub
+    /// runs this itself, as a child process, for a check.
+    #[command(name = openseat_hub::eval_child::COMMAND, hide = true)]
+    EvalDefinition {
+        /// Only try whether this process may lower its resource limits.
+        #[arg(long)]
+        probe: bool,
+    },
 }
 
 async fn init_admin(config: ConfigArg, username: &str, email: Option<&str>) -> Result<(), String> {
@@ -89,12 +97,19 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             let config = config::load(&config.config)?;
             print!("{}", backup::run(&config, &dir).await?);
         }
+        // Handled in `main`, before any thread is started.
+        Command::EvalDefinition { probe } => return Ok(openseat_hub::eval_child::run(probe)),
     }
     Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // The child of a check needs no runtime, and must have no thread of
+    // its own before it lowers its limits.
+    if let Command::EvalDefinition { probe } = cli.command {
+        return openseat_hub::eval_child::run(probe);
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

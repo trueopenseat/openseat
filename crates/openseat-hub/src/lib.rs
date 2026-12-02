@@ -3,12 +3,16 @@
 //! [`startup`] builds an [`state::App`] from the configuration file and
 //! serves it; [`listener`] routes each request by its host to the API and
 //! pages ([`api`], [`web`]) or to the proxy; [`check`], [`interpreters`]
-//! and [`backup`] are the operator's commands.
+//! and [`backup`] are the operator's commands. [`content_dir`] reads the
+//! operator's content types, and [`eval_child`] checks one in a process of
+//! its own.
 
 pub mod api;
 pub mod backup;
 pub mod check;
 pub mod config;
+pub mod content_dir;
+pub mod eval_child;
 pub mod interpreters;
 pub mod listener;
 pub mod origin;
