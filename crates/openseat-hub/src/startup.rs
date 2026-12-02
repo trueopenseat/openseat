@@ -576,9 +576,10 @@ fn announce(app: &App) {
 /// Runs the server until it is asked to stop.
 pub async fn serve(config_path: &Path) -> Result<(), String> {
     let config = config::load(config_path)?;
+    // Before anything makes an HTTP client: telemetry does.
+    listener::install_crypto_provider();
     let telemetry = openseat_telemetry::init(&config::telemetry_config(&config))
         .map_err(|e| format!("telemetry cannot be set up: {e:?}"))?;
-    listener::install_crypto_provider();
     let tls = listener::tls_config(&config)?;
     let app = build(config, Some(telemetry.metrics().clone())).await?;
     announce(&app);

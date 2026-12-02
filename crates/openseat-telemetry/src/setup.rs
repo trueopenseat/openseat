@@ -277,6 +277,13 @@ fn pipelines(
         ))
         .build();
 
+    // The exporters' HTTP client is the one of the whole program. Where
+    // another crate has it built with TLS and without a choice of
+    // cryptography (`openseat-auth` does, for sign-in providers), it
+    // cannot be made before the choice is: it would panic. Making the
+    // choice twice does no harm.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     let spans = SpanExporter::builder()
         .with_http()
         .with_endpoint(format!("{base}/v1/traces"))

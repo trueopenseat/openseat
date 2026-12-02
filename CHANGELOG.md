@@ -146,6 +146,10 @@ the other parts of that stage do not exist yet.
   referring to nothing.
 - New dependencies of `openseat-auth`: `reqwest` (over rustls, with ring)
   for requests to providers, and `jsonwebtoken` 9 to check ID tokens.
+  The telemetry exporters share that HTTP client, which now has TLS built
+  in and must find a choice of cryptography before it is made;
+  `openseat-telemetry` makes the choice (ring) itself. The telemetry tests
+  found this.
 
 Tested against a test provider that runs inside the tests
 (`crates/openseat-hub/tests/sign_in.rs`, `tests/common/idp.rs`), not
