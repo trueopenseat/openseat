@@ -30,6 +30,7 @@ use crate::provider::{External, ProviderSetup};
 use openseat_secrets::Sealer;
 use openseat_store::model::{Group, Millis, ServerRole, User};
 use openseat_store::repo::{Store, StoreError};
+use openseat_types::api::meta::Addressing;
 use openseat_types::api::tokens::{Needed, TokenScope};
 use openseat_types::config::LocalSignIn;
 use openseat_types::event::{Event, EventSink};
@@ -63,42 +64,38 @@ impl Clock for SystemClock {
 pub struct SpaceOrigins {
     /// `https`, or `http` on a development machine.
     pub scheme: String,
-    /// The content domain: a space is served at `<space>.<domain>`. In
-    /// `same-origin` mode, the Hub's own host.
-    pub domain: String,
+    /// The host and the path prefix of an address, by `content.mode`.
+    pub addressing: Addressing,
     /// The port, when it is not the default of the scheme.
     pub port: Option<u16>,
-    /// `content.mode = "same-origin"`: every space is served on `domain`
-    /// itself, under `/s/<space>/`. For development only.
-    pub same_origin: bool,
 }
 
 impl SpaceOrigins {
-    /// The origin of a space's primary address, without a trailing `/`.
-    /// In `same-origin` mode it is the same for every space.
-    pub fn origin(&self, space: &SpaceName) -> String {
-        let host = if self.same_origin {
-            self.domain.clone()
-        } else {
-            format!("{space}.{}", self.domain)
-        };
+    /// The origin of an address, without a trailing `/`. Under a shared
+    /// host it is the same for every space.
+    pub fn origin(&self, address: &SpaceName) -> String {
+        let host = self.addressing.host(address.as_str());
         match self.port {
             Some(port) => format!("{}://{host}:{port}", self.scheme),
             None => format!("{}://{host}", self.scheme),
         }
     }
 
-    /// The space's primary address without a trailing `/`: its origin,
-    /// and in `same-origin` mode its path prefix. The reserved path of the
-    /// content-session flow is directly under it.
-    pub fn base(&self, space: &SpaceName) -> String {
-        let origin = self.origin(space);
-        if self.same_origin {
-            let path = openseat_types::api::meta::same_origin_base_path(space.as_str());
-            format!("{origin}{path}")
-        } else {
-            origin
-        }
+    /// An address without a trailing `/`: its origin, and its path prefix
+    /// where spaces share a host. `alias` says whether the address is an
+    /// alias; the prefix of an alias differs in `host` mode. The reserved
+    /// path of the content-session flow is directly under it.
+    pub fn base(&self, address: &SpaceName, alias: bool) -> String {
+        format!(
+            "{}{}",
+            self.origin(address),
+            self.addressing.base_path(address.as_str(), alias)
+        )
+    }
+
+    /// Whether one content session is good at every address: `host` mode.
+    pub const fn host_wide_sessions(&self) -> bool {
+        matches!(self.addressing, Addressing::Host { .. })
     }
 }
 
@@ -302,7 +299,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             config.max_stale,
             config.cache_capacity,
         )
-        .with_session_max(config.session_max);
+        .with_session_max(config.session_max)
+        .with_host_wide_sessions(config.space_origins.host_wide_sessions());
         let providers = External::build(std::mem::take(&mut config.providers));
         Ok(Self {
             inner: Arc::new(Inner {

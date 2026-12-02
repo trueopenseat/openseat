@@ -4,13 +4,15 @@
 use crate::access::{self, SpaceAccess, Subject, Who};
 use crate::{Auth, DAY, HOUR, MINUTE, SECOND, db, random_value};
 use openseat_store::model::{
-    AuthCode as CodeRow, AuthCodeId, ContentSession, ContentSessionId, Millis, Session, User,
+    AuthCode as CodeRow, AuthCodeId, ContentSession, ContentSessionId, Millis, Session,
+    SessionAddress, User,
 };
 use openseat_store::repo::Store;
+use openseat_types::api::addresses::AddressKind;
 use openseat_types::event::Event;
-use openseat_types::id::{SessionId, SpaceId};
+use openseat_types::id::{AddressId, SessionId, SpaceId};
 use openseat_types::ports::{
-    AuthCode, ContentSessionGrant, ContentSessionStart, ContentSessionValue, RedirectUrl,
+    AuthCode, ContentSessionGrant, ContentSessionStart, ContentSessionValue, Place, RedirectUrl,
     ReturnPath, SignPurpose, StateValue,
 };
 use openseat_types::{Error, ErrorCode, Result};
@@ -37,7 +39,7 @@ pub const AUTHORIZE_PATH: &str = "/auth/authorize";
 
 /// The first line of a state's payload. A state is also signed for a
 /// purpose of its own, so a routing value can never pass for one.
-const STATE_TAG: &str = "openseat.state.v1";
+const STATE_TAG: &str = "openseat.state.v2";
 
 /// When a session that was used at `now` ends if it is not used again.
 /// `max` is `auth.session_max`.
@@ -198,6 +200,8 @@ pub enum Authorized {
 /// What a verified `state` says.
 struct State {
     space_id: SpaceId,
+    /// The address the browser came in on, and returns to.
+    address_id: AddressId,
     issued_at: Millis,
     return_path: String,
 }
@@ -311,13 +315,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(())
     }
 
-    /// Step 1, on the space's host: the `state` for the state cookie and
-    /// the address on the Hub host to send the browser to.
+    /// Step 1, at an address of the space: the `state` for the state
+    /// cookie and the address on the Hub host to send the browser to. The
+    /// `state` names the address, so that the flow returns to it.
     pub fn begin_content_session(
         &self,
-        space_id: SpaceId,
+        at: Place,
         return_path: &ReturnPath,
     ) -> ContentSessionStart {
+        let space_id = at.space_id;
         let mut path = return_path.as_str();
         // Returning to the Hub's own paths on the space host would loop.
         if path == RESERVED_PATH || path.starts_with("/.openseat/") {
@@ -326,7 +332,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
         // The nonce only makes states differ; if the system gives no random
         // bytes, a fresh id still does that.
         let nonce = random_value().unwrap_or_else(|_| SessionId::new().to_string());
-        let payload = format!("{STATE_TAG}\n{nonce}\n{space_id}\n{}\n{path}", self.now());
+        let payload = format!(
+            "{STATE_TAG}\n{nonce}\n{space_id}\n{}\n{}\n{path}",
+            at.address_id,
+            self.now()
+        );
         let state = self
             .inner
             .signer
@@ -349,18 +359,20 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .signer
             .verify(SignPurpose::State, state.expose())?;
         let text = String::from_utf8(payload).ok()?;
-        let mut parts = text.splitn(5, '\n');
+        let mut parts = text.splitn(6, '\n');
         if parts.next()? != STATE_TAG {
             return None;
         }
         let _nonce = parts.next()?;
         let for_space: SpaceId = parts.next()?.parse().ok()?;
+        let address_id: AddressId = parts.next()?.parse().ok()?;
         let issued_at: Millis = parts.next()?.parse().ok()?;
         let return_path = ReturnPath::new(parts.next()?)?.as_str().to_owned();
         let now = self.now();
         let current = issued_at <= now && now - issued_at < STATE_LIFE;
         (for_space == space_id && current).then_some(State {
             space_id: for_space,
+            address_id,
             issued_at,
             return_path,
         })
@@ -368,9 +380,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// Step 2, on the Hub host: decides whether the signed-in user may open
     /// the space, and if so issues a one-time code bound to the sign-in
-    /// session, the space and the `state`. The redirect goes to the space's
-    /// own primary address, which is computed here; nothing in the request
-    /// can name another.
+    /// session, the space, the address and the `state`. The redirect goes
+    /// to the address the `state` names, which the Hub signed in step 1 and
+    /// which must still be an address of this space; nothing else in the
+    /// request can name another.
     ///
     /// `session_value` is the value of the sign-in session cookie, if the
     /// request had one. Fails with `request.invalid` for a `state` the Hub
@@ -382,18 +395,27 @@ impl<S: Store + Clone + 'static> Auth<S> {
         space_id: SpaceId,
         state: &StateValue,
     ) -> Result<Authorized> {
-        if self.verify_state(space_id, state).is_none() {
-            return Err(Error::new(
+        let invalid = || {
+            Error::new(
                 ErrorCode::RequestInvalid,
                 "The link is not valid or has expired. Open the space again.",
-            ));
-        }
+            )
+        };
+        let Some(verified) = self.verify_state(space_id, state) else {
+            return Err(invalid());
+        };
         let store = &self.inner.store;
         let Some(space) = store.space(space_id).await.map_err(db)? else {
             return Err(Error::new(
                 ErrorCode::RequestNotFound,
                 "The space does not exist.",
             ));
+        };
+        // An alias may have been removed, or given to another space,
+        // since the browser left it.
+        let address = store.address(verified.address_id).await.map_err(db)?;
+        let Some(address) = address.filter(|a| a.space_id == space_id) else {
+            return Err(invalid());
         };
         let live = match session_value {
             Some(value) => self.live_session(value).await?,
@@ -424,6 +446,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             state_hash: openseat_secrets::token_hash(state.expose()),
             session_id: session.id,
             space_id,
+            address_id: Some(address.id),
             expires_at: now + CODE_LIFE,
             used_at: None,
         };
@@ -431,24 +454,32 @@ impl<S: Store + Clone + 'static> Auth<S> {
         // The code and the state are base64url with a dot: safe in a query.
         Ok(Authorized::Redirect(RedirectUrl::new(format!(
             "{}{CALLBACK_PATH}?code={code}&state={}",
-            self.inner.config.space_origins.base(&space.name),
+            self.inner
+                .config
+                .space_origins
+                .base(&address.value, address.kind == AddressKind::Alias),
             state.expose()
         ))))
     }
 
-    /// Step 3, on the space's host: exchanges the code for a content
-    /// session. `state` is the value of the state cookie. The code is used
-    /// up by the first call, whatever that call's outcome. Fails with
-    /// `auth.forbidden` when the code is unknown, used, expired, or was
-    /// issued for another space or another `state`.
+    /// Step 3, at the address of the space: exchanges the code for a
+    /// content session. `state` is the value of the state cookie. The code
+    /// is used up by the first call, whatever that call's outcome. Fails
+    /// with `auth.forbidden` when the code is unknown, used, expired, or
+    /// was issued for another space, another address or another `state`.
+    ///
+    /// The session is good at this address only. In `host` mode it is good
+    /// on the whole content host, where the browser sends its cookie to
+    /// every space anyway; access is decided per space on each request.
     pub async fn finish_content_session(
         &self,
-        space_id: SpaceId,
+        at: Place,
         code: &AuthCode,
         state: &StateValue,
     ) -> Result<ContentSessionGrant> {
         let store = &self.inner.store;
         let now = self.now();
+        let space_id = at.space_id;
         let verified = self.verify_state(space_id, state);
         let used = if code.expose().len() == 43 {
             let hash = openseat_secrets::token_hash(code.expose());
@@ -461,6 +492,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         };
         let bound = used.space_id == space_id
             && verified.space_id == used.space_id
+            && verified.address_id == at.address_id
+            && used.address_id == Some(at.address_id)
             && verified.issued_at <= used.created_at
             && openseat_secrets::token_hash_matches(state.expose(), &used.state_hash);
         let Some(return_path) = ReturnPath::new(&verified.return_path).filter(|_| bound) else {
@@ -480,7 +513,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
             updated_at: now,
             revision: 1,
             session_id: session.id,
-            space_id,
+            at: (!self.inner.config.space_origins.host_wide_sessions()).then_some(SessionAddress {
+                space_id,
+                address_id: at.address_id,
+            }),
             value_hash: openseat_secrets::token_hash(&value),
             // It cannot outlive its sign-in session, and ends with it.
             expires_at: session.created_at + self.session_max(),

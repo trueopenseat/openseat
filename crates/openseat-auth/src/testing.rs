@@ -7,14 +7,18 @@ use crate::session::{Authorized, SignIn};
 use crate::{Auth, AuthConfig, Clock, Principal, SpaceOrigins};
 use openseat_secrets::Keys;
 use openseat_store::model::{
-    AccessRule, ContentSession, Group, Millis, Principal as RulePrincipal, ServerRole, Session,
-    Space, SpaceKind, SpaceRole, Token, User,
+    AccessRule, Address, ContentSession, Group, Millis, Principal as RulePrincipal, ServerRole,
+    Session, Space, SpaceKind, SpaceRole, Token, User,
 };
-use openseat_store::repo::{AccessRepo, GroupRepo, SpaceRepo, StoreError, StoreResult, UserRepo};
+use openseat_store::repo::{
+    AccessRepo, AddressRepo, GroupRepo, SpaceRepo, StoreError, StoreResult, UserRepo,
+};
 use openseat_store::sqlite::SqliteStore;
+use openseat_types::api::addresses::AddressKind;
+use openseat_types::api::meta::Addressing;
 use openseat_types::event::{Event, EventSink};
-use openseat_types::id::{GroupId, SessionId, SpaceId, TokenId, UserId};
-use openseat_types::ports::{AuthCode, ContentSessionValue, ReturnPath, Signer, StateValue};
+use openseat_types::id::{AddressId, GroupId, SessionId, SpaceId, TokenId, UserId};
+use openseat_types::ports::{AuthCode, ContentSessionValue, Place, ReturnPath, Signer, StateValue};
 use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
 use std::net::IpAddr;
@@ -86,9 +90,10 @@ pub fn config() -> AuthConfig {
         "https://hub.example.com",
         SpaceOrigins {
             scheme: "https".into(),
-            domain: "example-apps.com".into(),
+            addressing: Addressing::Subdomain {
+                domain: "example-apps.com".into(),
+            },
             port: None,
-            same_origin: false,
         },
     );
     // The real cost would make the tests take minutes.
@@ -196,6 +201,45 @@ impl Hub {
         space
     }
 
+    /// The space at the address made from its name.
+    pub async fn at(&self, space: &Space) -> Place {
+        self.at_address(space, space.name.as_str()).await
+    }
+
+    /// The space at one of its addresses.
+    pub async fn at_address(&self, space: &Space, value: &str) -> Place {
+        let address = self
+            .store
+            .address_by_value(value)
+            .await
+            .unwrap()
+            .expect("the address exists");
+        assert_eq!(address.space_id, space.id);
+        Place {
+            space_id: space.id,
+            address_id: address.id,
+        }
+    }
+
+    /// Adds an alias to the space.
+    pub async fn alias(&self, space: &Space, value: &str) -> Place {
+        let alias = Address {
+            id: AddressId::new(),
+            created_at: self.now(),
+            updated_at: self.now(),
+            revision: 1,
+            space_id: space.id,
+            kind: AddressKind::Alias,
+            value: value.parse().unwrap(),
+            is_primary: false,
+        };
+        self.store.insert_alias(&alias, 5).await.unwrap();
+        Place {
+            space_id: space.id,
+            address_id: alias.id,
+        }
+    }
+
     pub async fn grant(&self, space: &Space, principal: RulePrincipal, role: SpaceRole) {
         self.store
             .put_access_rule(&AccessRule {
@@ -234,7 +278,7 @@ impl Hub {
     ) -> (StateValue, AuthCode) {
         let start = self
             .auth
-            .begin_content_session(space.id, &ReturnPath::new(path).unwrap());
+            .begin_content_session(self.at(space).await, &ReturnPath::new(path).unwrap());
         let outcome = self
             .auth
             .authorize(Some(&signed_in.value), space.id, &start.state)
@@ -255,7 +299,7 @@ impl Hub {
     pub async fn content_session(&self, signed_in: &SignIn, space: &Space) -> ContentSessionValue {
         let (state, code) = self.code_for(signed_in, space, "/").await;
         self.auth
-            .finish_content_session(space.id, &code, &state)
+            .finish_content_session(self.at(space).await, &code, &state)
             .await
             .unwrap()
             .session
