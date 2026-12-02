@@ -2070,6 +2070,184 @@ fn a_run_goes_to_its_end_in_a_unit_of_the_spaces_user_and_its_output_is_handed_o
     );
 }
 
+/// A process of the run's user that holds the output open: its standard
+/// error is the output directory, opened by this test (the user cannot
+/// reach the directory by a path outside its unit), and it opens
+/// `index.html` for reading and writing itself. A second run of the same
+/// space can hold such descriptors, because every run of a space has the
+/// same user and they can hand descriptors to each other.
+struct Holder {
+    child: std::process::Child,
+    answers: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Holder {
+    fn new(output: &Path, script: &str) -> Self {
+        use std::io::BufRead;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let meta = std::fs::metadata(output).unwrap();
+        assert!((61200..61300).contains(&meta.uid()), "{}", meta.uid());
+        let dir = std::fs::File::open(output).unwrap();
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "cd -P /proc/self/fd/2 || exit 9\nexec 3<>index.html || exit 8\necho ready\n{script}"
+            ))
+            .uid(meta.uid())
+            .gid(meta.gid())
+            .current_dir("/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(dir))
+            .spawn()
+            .unwrap();
+        let mut answers = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        answers.read_line(&mut line).unwrap();
+        assert_eq!(line, "ready\n", "the holder has the output open");
+        Self { child, answers }
+    }
+
+    /// Lets the holder go on, and returns what it printed until its end.
+    fn go(mut self) -> String {
+        use std::io::{Read, Write};
+        self.child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        let mut said = String::new();
+        self.answers.read_to_string(&mut said).unwrap();
+        self.child.wait().unwrap();
+        said
+    }
+
+    fn kill(mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+}
+
+/// Every entry of a tree that was handed over: its path, and for a file
+/// its content. Panics on anything that is not the Hub's and read-only.
+fn handed_over(top: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let mut found = Vec::new();
+    let mut todo = vec![top.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            assert_eq!(meta.uid(), HUB.uid, "{path:?}");
+            assert_eq!(meta.gid(), HUB.gid, "{path:?}");
+            assert_eq!(meta.mode() & 0o7222, 0, "{path:?}: {:o}", meta.mode());
+            assert!(meta.is_dir() || meta.is_file(), "{path:?}");
+            if meta.is_dir() {
+                found.push((path.clone(), None));
+                todo.push(path);
+            } else {
+                assert_eq!(meta.nlink(), 1, "{path:?}");
+                found.push((path.clone(), Some(std::fs::read(&path).unwrap())));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The output of a run is handed over as a copy. A process of the same
+/// user that had the run's output open before (a directory and a file,
+/// for writing) changes nothing in what was handed over, neither after
+/// the hand-over nor while it goes on.
+#[test]
+fn a_process_that_holds_the_output_open_cannot_change_what_was_handed_over() {
+    if !should_run() {
+        return;
+    }
+    let world = World::new(61200, None, Vec::new());
+    let script = "mkdir \"$OUT/sub\"\necho '<p>page</p>' > \"$OUT/index.html\"\n\
+                  echo data > \"$OUT/sub/data.txt\"\n";
+
+    // --- it acts after the hand-over ---
+    let run = HostRun::new(&world, script);
+    run.start(&world, Duration::from_secs(60));
+    assert_eq!(run.ended(&world), SUCCESS);
+    let holder = Holder::new(
+        &run.output(),
+        "read go\n\
+         mkdir made 2>/dev/null && echo made a directory\n\
+         ln -s /etc/passwd link 2>/dev/null && echo made a link\n\
+         echo '<p>changed</p>' >&3 && head -c 6000000 /dev/zero >&3 && echo wrote\n\
+         chmod 777 . 2>/dev/null && echo changed the mode\n\
+         echo done\n",
+    );
+    let (status, output) = run.finish(&world, true);
+    assert_eq!(status, SUCCESS);
+    let OutputTree::Accepted { path, files, .. } = output else {
+        panic!("{output:?}");
+    };
+    assert_eq!(files, 2);
+    let top = std::fs::metadata(&path).unwrap();
+    assert_eq!((top.uid(), top.mode() & 0o7777), (HUB.uid, 0o700));
+    let before = handed_over(&path);
+    let said = holder.go();
+    // The file it had open took the six megabytes: that file is no part
+    // of the output any more.
+    assert!(said.contains("wrote") && said.ends_with("done\n"), "{said}");
+    let after = handed_over(&path);
+    assert_eq!(before, after, "{said}");
+    let names: Vec<_> = after
+        .iter()
+        .map(|(entry, _)| entry.strip_prefix(&path).unwrap().to_str().unwrap())
+        .collect();
+    assert_eq!(names, ["index.html", "sub", "sub/data.txt"], "{said}");
+    assert_eq!(after[0].1.as_deref(), Some(&b"<p>page</p>\n"[..]));
+    // Nothing of the run's own tree is left beside the output.
+    let beside: Vec<_> = std::fs::read_dir(&run.scratch)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(beside, ["output"], "{said}");
+    run.remove(&world);
+
+    // --- it acts while the output is handed over ---
+    // Whether the output is refused depends on the moment (a link is
+    // refused, a tree over the limit is too large). What is accepted is
+    // the Hub's, read-only, within the limit, and does not change.
+    let mut accepted = 0;
+    for _ in 0..6 {
+        let run = HostRun::new(&world, script);
+        run.start(&world, Duration::from_secs(60));
+        assert_eq!(run.ended(&world), SUCCESS);
+        let holder = Holder::new(
+            &run.output(),
+            "while :; do\n\
+             mkdir made 2>/dev/null; ln -s /etc/passwd made/link 2>/dev/null\n\
+             mkdir sub/made 2>/dev/null; chmod 777 . sub 2>/dev/null\n\
+             head -c 4096 /dev/zero >&3\n\
+             rm -rf made sub/made 2>/dev/null\n\
+             done\n",
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        let (status, output) = run.finish(&world, true);
+        assert_eq!(status, SUCCESS);
+        if let OutputTree::Accepted { path, size, .. } = &output {
+            accepted += 1;
+            let before = handed_over(path);
+            let bytes: usize = before
+                .iter()
+                .filter_map(|(_, c)| c.as_ref())
+                .map(Vec::len)
+                .sum();
+            assert_eq!(bytes as u64, *size);
+            assert!(bytes <= 4 * 1024 * 1024, "{bytes}");
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(before, handed_over(path));
+        } else {
+            assert!(!run.output().exists(), "{output:?}");
+        }
+        holder.kill();
+        run.remove(&world);
+    }
+    println!("  {accepted} of 6 outputs were accepted while a process changed the run's tree");
+}
+
 /// The permanent form of experiment E16: every kind of thing a published
 /// output may not hold is refused when the run is finished, the refused
 /// tree is removed, and nothing outside it changes.
