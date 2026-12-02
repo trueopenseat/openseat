@@ -102,7 +102,7 @@ fn stand_in_plan() -> Plan {
             interval: openseat_types::units::Duration::from_secs(1),
             timeout: None,
         },
-        routing: Routing { websocket: false },
+        routing: Routing::new(false),
         defaults: SpaceSettings::default(),
     };
     plan.defaults.capacity.slots_per_instance = Some(1);

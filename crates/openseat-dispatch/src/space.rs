@@ -626,6 +626,7 @@ fn build_spec(
         version_id: spec.version_id,
         spec_hash: spec.spec_hash.clone(),
         started_at,
+        user_id: None,
     };
     Ok(built)
 }

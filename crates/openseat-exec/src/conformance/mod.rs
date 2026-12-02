@@ -52,6 +52,7 @@ pub fn test_spec(command: Vec<String>, env: BTreeMap<String, String>) -> Instanc
             version_id,
             spec_hash: "conformance".to_owned(),
             started_at: 0,
+            user_id: None,
         },
     }
 }

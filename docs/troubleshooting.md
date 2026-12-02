@@ -211,6 +211,23 @@ Choose another name. For a space, change `[space] name` in `openseat.toml`.
 A group name that the `group_map` of a sign-in provider yields belongs to
 that provider, whether the group exists yet or not.
 
+### `conflict.address_taken`
+
+HTTP 409. Fault: caller.
+
+The alias is the name or an alias of another space, or it is a reserved
+name. An address belongs to one space at a time. Choose another alias.
+`openseat addresses <space>` lists the addresses of a space.
+
+### `conflict.address_limit`
+
+HTTP 409. Fault: caller.
+
+The space already has as many aliases as the server allows, five unless the
+operator set `limits.aliases_per_space`. Remove one with
+`openseat addresses <space> remove <alias>` and add the new one. See
+[Addresses](addresses.md).
+
 ## Settings
 
 ### `settings.invalid`
@@ -362,6 +379,17 @@ The content type needs a tool, such as `quarto` or `pandoc`, that the server
 does not list. The operator installs the tool and names it in a
 `[[tools.installed]]` table of `hub.toml`, then restarts the Hub.
 `openseat-hub check` lists the tools it found. See [Jobs](jobs.md).
+
+### `plan.mode_unsupported`
+
+HTTP none. Fault: operator.
+
+The content type cannot run under a path prefix, and this server serves
+spaces under one: `content.mode` is `"host"` or `"same-origin"`, where a space
+is at `/s/<space>/`. The publisher cannot correct this. The operator serves
+spaces under `content.mode = "subdomain"`, where each space has a host name of
+its own, or uses a content type that supports a prefix. Every built-in type
+does. See [Addresses](addresses.md).
 
 ## The restore phase
 

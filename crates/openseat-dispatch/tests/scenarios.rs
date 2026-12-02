@@ -700,6 +700,7 @@ async fn journey_5_a_restarted_hub_adopts_instances_and_keeps_sessions_in_place(
         version_id: app.version,
         spec_hash: hash.to_owned(),
         started_at: 1_700_000_000_000,
+        user_id: None,
     };
     h.fake
         .insert_existing(&orphan, Some(metadata(&orphan, SpaceId::new(), "h1")));

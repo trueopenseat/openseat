@@ -245,6 +245,7 @@ impl SpecTemplate for Template {
                 version_id: self.version_id,
                 spec_hash: String::new(),
                 started_at: 0,
+                user_id: None,
             },
         })
     }

@@ -129,6 +129,7 @@ impl Client {
                 project_schema_versions: Vec::new(),
                 content_mode: api::meta::ContentMode::Subdomain,
                 content_domain: None,
+                content_host: None,
                 features: Vec::new(),
                 limits: None,
                 providers: Vec::new(),

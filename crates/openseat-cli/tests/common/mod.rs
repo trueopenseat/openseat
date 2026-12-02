@@ -103,6 +103,7 @@ pub fn meta() -> Meta {
         project_schema_versions: vec![1],
         content_mode: ContentMode::Subdomain,
         content_domain: Some("apps.example.com".into()),
+        content_host: None,
         features: vec![],
         limits: None,
         providers: vec![],

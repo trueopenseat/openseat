@@ -18,7 +18,11 @@ pub fn meta_of(app: &App) -> Meta {
         content_mode: content.mode,
         content_domain: match content.mode {
             ContentMode::Subdomain => content.domain.clone(),
-            ContentMode::SameOrigin => None,
+            ContentMode::SameOrigin | ContentMode::Host => None,
+        },
+        content_host: match content.mode {
+            ContentMode::Host => content.host.clone(),
+            ContentMode::Subdomain | ContentMode::SameOrigin => None,
         },
         features: Vec::new(),
         limits: Some(Limits {

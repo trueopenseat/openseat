@@ -21,14 +21,23 @@ keys_dir = "/etc/openseat/keys"
 allow_insecure_cookies = false
 
 [content]
-# "subdomain" or "same-origin". Required.
+# "subdomain", "host" or "same-origin". Required.
+# "host" serves every space on one host under a path and needs no wildcard
+# DNS, but does NOT protect spaces from each other in the browser: use it
+# only where every publisher is trusted with every other publisher's
+# viewers.
 mode = "subdomain"
 # Spaces are served at <space>.<domain>. Required in "subdomain" mode.
 # Use a registered domain of its own, not one that server.hub_host is under
 # (refused) and not a sibling of it such as apps.example.com (warned about):
 # a space could set cookies that browsers also send to the Hub.
 domain = "example-apps.com"
-# Wildcard certificate for the content domain.
+# The one host of all spaces in "host" mode: a space is served at
+# https://<host>/s/<space>/ and an alias at https://<host>/<alias>/.
+# Required in "host" mode, and it must differ from server.hub_host.
+# host = "apps.example-apps.com"
+# Wildcard certificate for the content domain; in "host" mode, the
+# certificate of the content host.
 # tls_cert = "/etc/openseat/tls/apps.crt"
 # tls_key = "/etc/openseat/tls/apps.key"
 # Must be true to use "same-origin", which is for a development machine.
@@ -72,6 +81,8 @@ run_timeout = "6h"
 # Largest output of a run that is published.
 output_size = "1GiB"
 output_files = 50000
+# The most aliases one space may have.
+aliases_per_space = 5
 
 [defaults.resources]
 # Used where a space sets none.

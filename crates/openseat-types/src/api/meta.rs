@@ -15,6 +15,63 @@ pub enum ContentMode {
     /// Spaces on the Hub's own host. For development only.
     #[serde(rename = "same-origin")]
     SameOrigin,
+    /// `https://<content-host>/s/<space>/`: every space on one content
+    /// host, which is not the Hub's. Spaces are not protected from each
+    /// other in the browser.
+    #[serde(rename = "host")]
+    Host,
+}
+
+impl ContentMode {
+    /// Whether spaces are served under a path prefix on a host they
+    /// share.
+    pub const fn under_prefix(self) -> bool {
+        matches!(self, ContentMode::SameOrigin | ContentMode::Host)
+    }
+}
+
+/// How an address of a space is written in a URL: the host and the path
+/// prefix. One function, so that the proxy, the deployer, the sign-in
+/// flow and the API cannot disagree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Addressing {
+    /// `<value>.<domain>`, at the root.
+    Subdomain { domain: String },
+    /// The Hub's own host, under `/s/<value>`.
+    SameOrigin { hub_host: String },
+    /// The content host: the generated address under `/s/<value>`, an
+    /// alias under `/<value>`.
+    Host { content_host: String },
+}
+
+impl Addressing {
+    /// The host an address is served on, without a port.
+    pub fn host(&self, value: &str) -> String {
+        match self {
+            Addressing::Subdomain { domain } => format!("{value}.{domain}"),
+            Addressing::SameOrigin { hub_host } => hub_host.clone(),
+            Addressing::Host { content_host } => content_host.clone(),
+        }
+    }
+
+    /// The path prefix of an address, without a trailing `/`; empty at
+    /// the root of a host.
+    pub fn base_path(&self, value: &str, alias: bool) -> String {
+        match self {
+            Addressing::Subdomain { .. } => String::new(),
+            Addressing::SameOrigin { .. } => same_origin_base_path(value),
+            Addressing::Host { .. } if alias => format!("/{value}"),
+            Addressing::Host { .. } => same_origin_base_path(value),
+        }
+    }
+
+    pub const fn mode(&self) -> ContentMode {
+        match self {
+            Addressing::Subdomain { .. } => ContentMode::Subdomain,
+            Addressing::SameOrigin { .. } => ContentMode::SameOrigin,
+            Addressing::Host { .. } => ContentMode::Host,
+        }
+    }
 }
 
 /// In `same-origin` mode a space is served under this path of the Hub's
@@ -39,6 +96,10 @@ pub struct Meta {
     pub content_mode: ContentMode,
     /// The content domain; `null` in `same-origin` mode.
     pub content_domain: Option<String>,
+    /// The content host, in `host` mode. A server older than this field,
+    /// or in another mode, sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_host: Option<String>,
     /// Names of optional features that are enabled. Empty in stage 1.
     pub features: Vec<String>,
     /// What the server accepts, so that a client can refuse a bundle
@@ -85,6 +146,7 @@ mod tests {
                 project_schema_versions: vec![1],
                 content_mode: ContentMode::Subdomain,
                 content_domain: Some("example-apps.com".into()),
+                content_host: None,
                 features: vec![],
                 limits: Some(Limits {
                     bundle_bytes: 1 << 30,
@@ -104,6 +166,7 @@ mod tests {
             }),
         );
         round_trip(&ContentMode::SameOrigin, json!("same-origin"));
+        round_trip(&ContentMode::Host, json!("host"));
         assert_eq!(GET.fill(&[]).unwrap(), "/api/v1/meta");
     }
 
