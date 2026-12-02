@@ -775,3 +775,102 @@ fn check_stops_a_definition_that_loops_forever() {
         result.errors
     );
 }
+
+// --- Texts that nest deeply --------------------------------------------
+
+/// A definition with `body` in `plan`, which the check then calls.
+fn with_plan_body(body: &str) -> String {
+    format!(
+        "content_type(name = \"deep\", api_version = 1, definition_version = \"1\", \
+         kind = \"service\", slot_unit = \"request\")\n\
+         def detect(bundle):\n    return match(reason = \"always\")\n\
+         def plan(ctx):\n{body}\n    return None\n"
+    )
+}
+
+#[test]
+fn a_text_that_nests_some_hundred_thousand_levels_is_refused_with_its_line_and_nothing_overflows() {
+    // As many levels as fit into the largest text a definition may be.
+    let of = |unit: &str| (250_000 / (2 * unit.len())).min(100_000);
+    let texts = [
+        format!("    x = {}1{}", "[".repeat(of("[")), "]".repeat(of("["))),
+        format!("    x = {}1{}", "(".repeat(of("(")), ")".repeat(of("("))),
+        format!("    x = 1{}", "+1".repeat(of("+"))),
+        format!("    x = {}1", "-".repeat(100_000)),
+        format!("    x = {}True", "not ".repeat(of("no"))),
+        format!("    x = ctx{}", ".a".repeat(of("."))),
+        format!("    x = ctx{}", "[0]".repeat(of("[0"))),
+        format!("    x = 1{}", " if 1 else 1".repeat(of("if 1 e"))),
+    ];
+    for body in texts {
+        let result = checked(&with_plan_body(&body), None, &Limits::default());
+        assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+        assert_eq!(result.errors[0].line, Some(5), "{:?}", result.errors);
+        assert!(
+            result.errors[0].message.contains("levels deep"),
+            "{:?}",
+            result.errors
+        );
+        // The same text in the operator's directory is skipped, and the
+        // process that loads it lives.
+        let registry = Registry::builtin().unwrap();
+        let results = replace(&registry, &[("deep.star", &with_plan_body(&body))]);
+        assert_eq!(results[0].outcome, FileOutcome::Skipped);
+        assert_eq!(results[0].line, Some(5));
+    }
+}
+
+#[test]
+fn a_text_at_the_bounds_of_nesting_is_parsed_and_evaluated_on_the_stack_a_definition_has() {
+    // Each of these is as deep as the bounds let a text be, in the form
+    // that costs the parser and the evaluator the most. They may be
+    // wrong as definitions; what counts is that an answer comes back.
+    let n = 95;
+    let mut blocks = String::new();
+    for depth in 1..=96 {
+        blocks.push_str(&format!("{}if ctx:\n", " ".repeat(depth)));
+    }
+    blocks.push_str(&format!(
+        "{}x = {}1{}\n",
+        " ".repeat(97),
+        "(".repeat(n),
+        ")".repeat(n)
+    ));
+    let mut branches = String::from("    if ctx == 0:\n        x = 0\n");
+    for i in 0..100 {
+        branches.push_str(&format!("    elif ctx == {i}:\n        x = {i}\n"));
+    }
+    let texts = [
+        format!("    x = {}1{}", "[".repeat(n), "]".repeat(n)),
+        format!("    x = {}1{}", "(".repeat(n), ")".repeat(n)),
+        format!("    x = 1{}", "+1".repeat(n)),
+        format!("    x = {}1", "-".repeat(n)),
+        format!("    x = {}True", "not ".repeat(n)),
+        format!("    x = [0]{}", "+[0]".repeat(n / 3)),
+        format!(
+            "    x = {}[0]{}",
+            "[0] + (".repeat(n / 3),
+            ")".repeat(n / 3)
+        ),
+        format!("    x = {}0{}", "{0: ".repeat(n / 2), "}".repeat(n / 2)),
+        format!("    x = 1{}", " if ctx else 1".repeat(n / 2)),
+        format!("    x = [1 {}]", "for a in [1] ".repeat(n / 3)),
+        format!(
+            "    x = str({})",
+            "str(".repeat(n / 2) + "1" + &")".repeat(n / 2)
+        ),
+        blocks,
+        branches,
+    ];
+    for body in texts {
+        let source = with_plan_body(&body);
+        let project = flask_project();
+        let result = checked(&source, Some(&project), &Limits::default());
+        for error in &result.errors {
+            assert!(
+                !error.message.contains("levels deep") && !error.message.contains("indented"),
+                "within the bounds, yet refused: {error:?}"
+            );
+        }
+    }
+}

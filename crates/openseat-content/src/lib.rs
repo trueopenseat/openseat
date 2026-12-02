@@ -38,6 +38,7 @@ mod engine;
 mod memory;
 mod operator;
 mod registry;
+mod shape;
 mod unstable;
 mod values;
 

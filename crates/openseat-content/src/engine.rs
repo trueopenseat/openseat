@@ -542,6 +542,9 @@ pub(crate) fn load(file_name: &str, text: &str, limits: &Limits) -> Result<Loade
 }
 
 fn load_on_thread(file_name: &str, text: String, host: &Host) -> Result<Loaded, Failure> {
+    // Before the parser, which has no bound of its own on how deeply an
+    // expression nests and would use up this thread's stack.
+    crate::shape::check(&text).map_err(|deep| Failure::Located(deep.message, deep.line))?;
     let ast = AstModule::parse(file_name, text, &dialect()).map_err(|e| Failure::script(&e))?;
     if !ast.loads().is_empty() {
         return Err(Failure::Script(
