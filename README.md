@@ -56,6 +56,13 @@ from source, or build the package yourself.
     under the space's access rules ([docs/jobs.md](./docs/jobs.md)). This
     is the second milestone of stage 2a. Nothing runs on a schedule yet. A
     run killed for its memory was never observed in a test.
+*   **Aliases, the `host` mode and one instance per user exist.** A space
+    can have further addresses; `content.mode = "host"` serves every space
+    on one host under a path, without protecting spaces from each other;
+    and `identity = "start"` runs one instance for each user
+    ([docs/addresses.md](./docs/addresses.md)). This is the third milestone
+    of stage 2a. `host` mode was tested with requests as a browser sends
+    them over plain HTTP, not in a browser and not over TLS.
 
 Before it is used for code you do not trust, know what has **not** been
 done: no person but its authors has read the helper and the proxy; it is
@@ -94,6 +101,7 @@ deploy a FastAPI application, on one Linux machine with Rust and uv.
 | [docs/cli.md](./docs/cli.md) | The commands of `openseat` and `openseat-hub`. |
 | [docs/content-types.md](./docs/content-types.md) | The content types: what each detects, needs and starts. |
 | [docs/jobs.md](./docs/jobs.md) | Scripts and documents: runs, their settings, published output, and the tools the operator installs. |
+| [docs/addresses.md](./docs/addresses.md) | Aliases, the `host` mode that serves every space on one host, and one instance per user. |
 | [docs/troubleshooting.md](./docs/troubleshooting.md) | One entry for each error code. |
 | [docs/from-connect.md](./docs/from-connect.md) | For people who know Posit Connect. |
 | [docs/performance.md](./docs/performance.md) | The performance targets, as measured. |
@@ -171,12 +179,18 @@ Serving:
 *   `content.mode = "same-origin"` serves every space under `/s/<space>/`
     on the Hub's own host. It is for a development machine only: a space's
     page then shares a browser origin with the Hub and with every other
-    space. The two R types have not been tried in it. Every real
-    installation needs `"subdomain"`, with a wildcard DNS record and
-    certificate for the content domain.
+    space. The two R types have not been tried in it.
+*   `content.mode = "host"` serves every space on one content host. The
+    Hub stays protected, but spaces are not protected from each other: use
+    it only where every publisher is trusted with every other publisher's
+    viewers. Streamlit was not tried in it. Only `"subdomain"`, with a
+    wildcard DNS record and certificate for the content domain, keeps
+    spaces apart in the browser.
 *   HTTP/1.1 only, towards clients and towards instances. No HTTP/2.
 *   On a Hub with the `process` backend a space cannot be made `public`.
-*   `identity = "start"` (one instance per user) is refused.
+*   `identity = "start"` (one instance per user) was tested against the
+    real programs with FastAPI only. A type that counts sessions, such as
+    Shiny, is covered by the dispatcher's tests with a fake backend.
 *   Each instance listens on a Unix socket whose path must fit in 107
     bytes. With the `process` backend this limits the length of
     `server.data_dir`.

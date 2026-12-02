@@ -60,17 +60,29 @@ In a launch command, `{env}` is the environment's directory, `{socket}` the
 instance's socket, and `{base_path}` the path prefix of the space, which is
 empty in `subdomain` mode.
 
-In [same-origin mode](./configuration.md#same-origin-mode) a space is served
-under `/s/<space>`. The Hub removes that prefix before it asks the
-application, and states it in `X-Forwarded-Prefix`, `OPENSEAT_BASE_PATH`
-and `{base_path}`. What was tried:
+In [`host` mode](./addresses.md#the-host-mode) and in
+[same-origin mode](./configuration.md#same-origin-mode) a space is served
+under a path prefix, `/s/<space>` or `/<alias>`. The Hub removes that prefix
+before it asks the application, and states it in `X-Forwarded-Prefix`,
+`OPENSEAT_BASE_PATH` and `{base_path}`.
+
+A definition says how its type is served with the arguments of `routing()`:
+`strip_prefix` (default `True`: the Hub removes the prefix) and
+`path_prefix` (default `True`: the type can be served under a prefix). A
+type with `path_prefix = False` is deployed in `subdomain` mode only;
+elsewhere its deployment fails with `plan.mode_unsupported`. Every built-in
+type keeps both defaults.
+
+What was tried:
 
 | Type | Under a prefix |
 | --- | --- |
 | `fastapi` | Works. uvicorn gets the prefix as `--root-path`, so the generated `/docs` page and the `servers` entry of `/openapi.json` name it. Tested with the client and plain requests. |
 | `shiny-python` | Works without being told the prefix: the page uses relative addresses. Tested in Chromium, WebSocket included. |
-| `streamlit` | Works without being told the prefix: the page finds its scripts and `_stcore/stream` relative to its own address. Tested in Chromium with the fixture's one page; `server.baseUrlPath` is not set. |
-| `shiny-r`, `plumber` | Not tried. |
+| `streamlit` | Works without being told the prefix: the page finds its scripts and `_stcore/stream` relative to its own address. Tested in Chromium with the fixture's one page, in same-origin mode only; `server.baseUrlPath` is not set. |
+| `shiny-r` | Works without being told the prefix: the page uses relative addresses. Tested in `host` mode with requests as a browser sends them, WebSocket included; not in a browser. |
+| `plumber` | Works: the router is asked without the prefix. Tested in `host` mode with plain requests. Plumber's documentation pages are not served. |
+| `quarto`, `rmarkdown` | The rendered files refer to each other with relative addresses. Tested in `host` mode with a Quarto document: every file the page names loads under the prefix. |
 
 Detection is used by `openseat init` only. A deployment always uses the type
 that `openseat.toml` states. When several types fit, the one with the higher

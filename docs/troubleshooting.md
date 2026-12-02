@@ -217,7 +217,7 @@ HTTP 409. Fault: caller.
 
 The alias is the name or an alias of another space, or it is a reserved
 name. An address belongs to one space at a time. Choose another alias.
-`openseat addresses <space>` lists the addresses of a space.
+`openseat addresses list <space>` lists the addresses of a space.
 
 ### `conflict.address_limit`
 
@@ -225,7 +225,7 @@ HTTP 409. Fault: caller.
 
 The space already has as many aliases as the server allows, five unless the
 operator set `limits.aliases_per_space`. Remove one with
-`openseat addresses <space> remove <alias>` and add the new one. See
+`openseat addresses remove <space> <alias>` and add the new one. See
 [Addresses](addresses.md).
 
 ## Settings
@@ -235,9 +235,9 @@ operator set `limits.aliases_per_space`. Remove one with
 HTTP 400. Fault: caller.
 
 A setting has a value that breaks a rule. Examples: `min_instances` is
-greater than `max_instances`; a timeout is zero; `identity = "start"`, which
-is not available in this release; a variable name has a character that is
-not allowed. The message names the setting. Correct it in `openseat.toml` or
+greater than `max_instances`; a timeout is zero; `identity = "start"` on a
+public space, on a script or document, or with `min_instances` or
+`spare_slots` above 0; a variable name has a character that is not allowed. The message names the setting. Correct it in `openseat.toml` or
 in the `openseat settings set` command. See
 [project-file.md](./project-file.md).
 

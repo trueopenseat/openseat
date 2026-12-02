@@ -143,6 +143,12 @@ What happens, and what the test checks:
     (`a_stage_1_database_is_upgraded_in_place`). It was not rehearsed with
     two packages. The old Hub does not start on the migrated database, so
     the way back is the backup.
+    The fourth migration, `0004_addresses.sql`, gives every space a row for
+    the address made from its name and ties sign-in codes to an address. It
+    is applied in place in the same way, and the same test checks that
+    every space of before has its address and that a content session of
+    before is still good there. A browser that was in the middle of opening a space while the Hub was
+    upgraded is refused once and must open the space again.
 *   **The configuration and the keys are untouched**: content, owner, mode
     and time of change of every file under `/etc/openseat`.
 *   **The new Hub works with the new helper**: a second version of the
