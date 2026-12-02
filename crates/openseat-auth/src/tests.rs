@@ -1574,6 +1574,23 @@ async fn only_administrators_manage_users_and_groups_and_names_are_checked() {
         .unwrap();
     assert!(hub.store.user(alice.id).await.unwrap().is_none());
 
+    // An account that a space, a deployment, a change or a run still
+    // refers to stays, and the refusal says what to do instead.
+    let dora = hub.user("dora", ServerRole::Publisher).await;
+    hub.space("kept", &dora, Visibility::Private).await;
+    let err = hub
+        .auth
+        .delete_user(&admin, dora.id, dora.revision)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ConflictRevision);
+    assert!(
+        err.message.contains("`dora` cannot be deleted") && err.message.contains("--disable"),
+        "{}",
+        err.message
+    );
+    assert!(hub.store.user(dora.id).await.unwrap().is_some());
+
     for kind in [
         "user.password_reset",
         "group.created",

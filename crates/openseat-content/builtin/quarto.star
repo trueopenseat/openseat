@@ -53,18 +53,20 @@ def plan(ctx):
     else:
         # A document without code needs neither.
         environment = no_environment()
+    # "./" before the name: a file whose name begins with "-" is a file
+    # to the program, never an option.
     command = ["{tool:quarto}/quarto", "render"]
     input = ctx.settings["input"]
     if input:
         if not bundle.has(input):
             fail("plan.invalid_project_file", "the bundle has no `%s`" % input)
-        command.append(input)
+        command.append("./" + input)
     elif not bundle.has("_quarto.yml"):
         documents = bundle.glob("*.qmd")
         if len(documents) != 1:
             fail("plan.invalid_project_file",
                  "the bundle has %d .qmd files at its top and no _quarto.yml; set `[runtime] input` to the document to render" % len(documents))
-        command.append(documents[0])
+        command.append("./" + documents[0])
     command.extend(["--output-dir", "{output}"])
     return job_plan(
         environment = environment,

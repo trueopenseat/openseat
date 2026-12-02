@@ -80,7 +80,7 @@ fn a_python_script_is_detected_and_planned() {
         .with_file("uv.lock", UV_LOCK);
     assert_eq!(detected(&bundle), ["script-python"]);
     let plan = job("script-python", &bundle, &[]);
-    assert_eq!(command(&plan), ["/envs/e1/bin/python", "main.py"]);
+    assert_eq!(command(&plan), ["/envs/e1/bin/python", "./main.py"]);
     assert_eq!(
         plan.environment,
         Some(EnvironmentPlan::PythonUv {
@@ -100,7 +100,7 @@ fn a_python_script_is_detected_and_planned() {
         &other,
         &[("entrypoint", "jobs/nightly.py")],
     );
-    assert_eq!(command(&plan)[1], "jobs/nightly.py");
+    assert_eq!(command(&plan)[1], "./jobs/nightly.py");
     let e = plan_any(
         &all_types(),
         "script-python",
@@ -129,7 +129,7 @@ fn an_r_script_is_detected_and_planned() {
     let plan = job("script-r", &bundle, &[]);
     assert_eq!(
         command(&plan),
-        ["/opt/R/4.3.3/bin/Rscript", "--vanilla", "main.R"]
+        ["/opt/R/4.3.3/bin/Rscript", "--vanilla", "./main.R"]
     );
     assert!(matches!(
         plan.environment,
@@ -143,7 +143,7 @@ fn a_shell_script_has_no_environment() {
     let bundle = MemoryBundle::new().with_file("main.sh", "echo hello\n");
     assert_eq!(detected(&bundle), ["script-bash"]);
     let plan = job("script-bash", &bundle, &[]);
-    assert_eq!(command(&plan), ["/bin/bash", "main.sh"]);
+    assert_eq!(command(&plan), ["/bin/bash", "./main.sh"]);
     assert_eq!(plan.environment, None);
     // With a lockfile beside it, the script belongs to that project.
     let locked = bundle.with_file("uv.lock", UV_LOCK);
@@ -162,7 +162,7 @@ fn a_quarto_document_with_r_is_rendered_into_the_output_with_a_working_copy() {
         [
             "/opt/quarto/1.11.9/bin/quarto",
             "render",
-            "report.qmd",
+            "./report.qmd",
             "--output-dir",
             "/runs/r1/output"
         ]
@@ -200,7 +200,7 @@ fn a_quarto_document_with_python_gets_a_loopback_interface() {
             "plan_version": 1,
             "environment": {"kind": "python_uv", "lockfile": "uv.lock"},
             "run": {
-                "command": ["{tool:quarto}/quarto", "render", "report.qmd",
+                "command": ["{tool:quarto}/quarto", "render", "./report.qmd",
                             "--output-dir", "{output}"],
                 "env": {"QUARTO_PYTHON": "{env}/bin/python"},
                 "workdir": "copy",
@@ -248,7 +248,7 @@ fn a_quarto_project_and_the_input_setting() {
     assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
     assert!(e.message.contains("[runtime] input"), "{}", e.message);
     let plan = job("quarto", &two, &[("input", "b.qmd")]);
-    assert_eq!(plan.run.command[2], "b.qmd");
+    assert_eq!(plan.run.command[2], "./b.qmd");
     let e = plan_any(&all_types(), "quarto", &two, &[("input", "c.qmd")]).unwrap_err();
     assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
 
@@ -279,7 +279,7 @@ fn an_r_markdown_document_is_rendered_by_the_crates_script() {
                 openseat_content::ENV_SCRIPT_DIR,
                 openseat_content::RENDER_RMD.file_name
             ),
-            "report.Rmd".to_owned(),
+            "./report.Rmd".to_owned(),
             "/runs/r1/output".to_owned(),
         ]
     );

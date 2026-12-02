@@ -841,6 +841,67 @@ fn deploy_and_open(hub: &Hub, dir: &Path, space: &str, marker: &str) {
     assert!(all[0]["output_id"].is_string(), "{}", all[0]);
 }
 
+/// The run of a deployment is a step of the deployment. A token with only
+/// the `run` scope, which may cancel runs, may not cancel that one: it
+/// would make a deployment fail that it may not start.
+#[test]
+fn a_token_with_only_the_run_scope_does_not_cancel_the_run_of_a_deployment() {
+    let Some(quarto) = quarto_or_skip("the test of cancelling a deployment's run") else {
+        return;
+    };
+    let hub = hub_with_quarto(&quarto, "");
+    let space = "cancel-by-token";
+    let dir = project(&hub, "quarto-markdown", space);
+    init(&hub, &dir, "quarto");
+    deploy(&hub, &dir);
+    let admin_token = hub.token("admin");
+    let made = hub.api(
+        "POST",
+        "/api/v1/tokens",
+        Some(&admin_token),
+        Some(&format!(
+            "{{\"label\":\"scheduler\",\"scopes\":[\"run:{space}\"]}}"
+        )),
+    );
+    assert!(matches!(made.status, 200 | 201), "{}", made.text());
+    let token = made.json()["value"].as_str().unwrap().to_owned();
+
+    let all = runs(&hub, space);
+    assert_eq!(all[0]["trigger"], "deploy");
+    let of_deployment = format!("/api/v1/runs/{}/cancel", id_of(&all[0]));
+    let refused = hub.api("POST", &of_deployment, Some(&token), None);
+    assert_eq!(refused.status, 403, "{}", refused.text());
+    assert_eq!(refused.json()["code"], "auth.forbidden");
+    // The token of a user who may deploy is not refused. The run is
+    // over, so nothing changes.
+    let allowed = hub.api("POST", &of_deployment, Some(&admin_token), None);
+    assert!(matches!(allowed.status, 200 | 202), "{}", allowed.text());
+    assert_eq!(allowed.json()["state"], "succeeded");
+
+    // A run the token asked for is the token's to cancel.
+    let own = hub.api(
+        "POST",
+        &format!("/api/v1/spaces/{space}/runs"),
+        Some(&token),
+        None,
+    );
+    assert_eq!(own.status, 202, "{}", own.text());
+    let own = own.json();
+    assert_eq!(own["trigger"], "api");
+    let cancelled = hub.api(
+        "POST",
+        &format!("/api/v1/runs/{}/cancel", id_of(&own)),
+        Some(&token),
+        None,
+    );
+    assert!(
+        matches!(cancelled.status, 200 | 202),
+        "{}",
+        cancelled.text()
+    );
+    wait_over(&hub, &id_of(&own));
+}
+
 #[test]
 fn a_quarto_document_is_rendered_by_its_deployment_and_served_with_the_static_rules() {
     let Some(quarto) = quarto_or_skip("the Quarto document test") else {

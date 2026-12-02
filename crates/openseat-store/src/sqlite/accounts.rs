@@ -140,8 +140,8 @@ impl UserRepo for SqliteStore {
             "DELETE FROM identities WHERE user_id = ?",
             "DELETE FROM device_codes WHERE user_id = ?",
             "DELETE FROM access_rules WHERE principal_kind = 'user' AND principal_id = ?",
-            // Fails, and undoes the above, while a space, deployment or
-            // change refers to the account.
+            // Fails, and undoes the above, while a space, deployment,
+            // change or run refers to the account.
             "DELETE FROM users WHERE id = ?",
         ] {
             execute(sqlx::query(sql).bind(&id), &mut *tx).await?;

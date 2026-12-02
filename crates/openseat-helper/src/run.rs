@@ -38,6 +38,26 @@ pub const ENDED_COMMAND: &str = "run-ended";
 /// The largest result file read.
 const MAX_RESULT: u64 = 4096;
 
+/// The file in a run's result directory that names the run. The
+/// directory is root's, so only the helper writes it.
+const RUN_ID_FILE_NAME: &str = "run";
+
+/// A run that a request is working on. Dropped when the request is done.
+pub(crate) struct Busy<'a> {
+    helper: &'a Helper,
+    run: RunId,
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.helper
+            .busy_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.run);
+    }
+}
+
 /// How long `finish_run` waits for a unit that is on its way out.
 const FINISH_WAIT: Duration = Duration::from_secs(20);
 
@@ -145,8 +165,22 @@ impl Helper {
         Path::new("r").join(instance.as_str())
     }
 
-    /// The result file of a run, if there is one.
-    fn read_result(&self, instance: &InstanceId) -> Done<Option<RunStatus>> {
+    /// Takes the run for one request. The walks of a run's directories
+    /// can take long and are made without the lock every request needs;
+    /// this keeps two requests off the same run instead.
+    fn busy(&self, run: RunId) -> Done<Busy<'_>> {
+        let mut busy = self.busy_runs.lock().unwrap_or_else(|e| e.into_inner());
+        if !busy.insert(run) {
+            return Err(Refusal::refused(
+                "another request is working on this run; ask again when it is done",
+            ));
+        }
+        Ok(Busy { helper: self, run })
+    }
+
+    /// The result directory of an instance id, if there is one. It must
+    /// be root's.
+    fn result_dir(&self, instance: &InstanceId) -> Done<Option<OwnedFd>> {
         let run_root = files::open_root(&self.policy.run_dir)?;
         let relative = Self::run_relative(instance).join(RUN_RESULT_DIR_NAME);
         let dir = match files::open_beneath(&run_root, &relative) {
@@ -160,6 +194,57 @@ impl Helper {
                  helper",
             ));
         }
+        Ok(Some(dir))
+    }
+
+    /// Whether the unit of `instance` was started for `run`: the helper
+    /// wrote the run's id into the result directory when it started the
+    /// unit. `false` when there is no result directory, so no unit was
+    /// started under this instance id. A request that names a run and the
+    /// instance id of another run is refused.
+    fn bound(&self, run: RunId, instance: &InstanceId) -> Done<bool> {
+        let Some(dir) = self.result_dir(instance)? else {
+            return Ok(false);
+        };
+        let name = OsStr::new(RUN_ID_FILE_NAME);
+        let written = match files::stat_at(&dir, name)? {
+            Some(_) => {
+                let (_, content) = files::read_owned_file(&dir, name, 0, 64)?;
+                String::from_utf8_lossy(&content).trim().to_owned()
+            }
+            None => String::new(),
+        };
+        if written != run.to_string() {
+            return Err(Refusal::refused(
+                "this instance id was not started for this run; a run is named by the ids it \
+                 was started with",
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Refuses when a directory of the run's is in the hands of a run's
+    /// user although no unit was started under this instance id: the run
+    /// was started under another one.
+    fn nothing_given(&self, scratch: &OwnedFd) -> Done<()> {
+        for name in [RUN_WORK_NAME, RUN_OUTPUT_NAME] {
+            if let Ok(dir) = files::open_dir(scratch, OsStr::new(name))
+                && self.run_user(&dir)?.is_some()
+            {
+                return Err(Refusal::refused(
+                    "this run was started under another instance id; a run is named by the \
+                     ids it was started with",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The result file of a run, if there is one.
+    fn read_result(&self, instance: &InstanceId) -> Done<Option<RunStatus>> {
+        let Some(dir) = self.result_dir(instance)? else {
+            return Ok(None);
+        };
         if files::stat_at(&dir, OsStr::new(RUN_RESULT_FILE_NAME))?.is_none() {
             return Ok(None);
         }
@@ -168,7 +253,12 @@ impl Helper {
         Ok(Some(parse_result(&String::from_utf8_lossy(&content))))
     }
 
-    pub(crate) fn run_status(&self, instance: &InstanceId) -> Done<RunStatus> {
+    pub(crate) fn run_status(&self, run: RunId, instance: &InstanceId) -> Done<RunStatus> {
+        self.bound(run, instance)?;
+        self.status_of(instance)
+    }
+
+    fn status_of(&self, instance: &InstanceId) -> Done<RunStatus> {
         if let Some(status) = self.read_result(instance)? {
             return Ok(status);
         }
@@ -273,14 +363,31 @@ impl Helper {
         )?;
         launch::parse_environment(&content).map_err(Refusal::invalid)?;
 
+        let _busy = self.busy(*run_id)?;
         let guard = self.lock();
         let root = Owner { uid: 0, gid: 0 };
-        files::create_dir(&run, OsStr::new(RUN_RESULT_DIR_NAME), root, 0o700).map_err(|e| {
-            Refusal::refused(format!("the run's result directory cannot be made: {e}"))
-        })?;
+        let result = files::create_dir(&run, OsStr::new(RUN_RESULT_DIR_NAME), root, 0o700)
+            .map_err(|e| {
+                Refusal::refused(format!("the run's result directory cannot be made: {e}"))
+            })?;
+        // Which run this instance id is for. Later requests must name both.
+        let id_file = rustix::fs::openat(
+            &result,
+            RUN_ID_FILE_NAME,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .map_err(|e| Refusal::failed(format!("cannot record the run's id: {e}")))?;
+        std::fs::File::from(id_file)
+            .write_all(run_id.to_string().as_bytes())
+            .map_err(|e| Refusal::failed(format!("cannot record the run's id: {e}")))?;
+        drop(guard);
 
         // The run's own directories: the Hub made them, the run's user
         // gets them. One that was given away already is not given twice.
+        // Giving a working copy away is a walk of every file in it. It is
+        // made without the lock: nothing else touches this run's
+        // directories while the run is taken.
         let scratch = files::open_beneath(&data, &Path::new("runs").join(run_id.to_string()))?;
         self.hub_owned(&scratch, "the run's directory")?;
         let give = |name: &str, wanted: bool| -> Done<Option<OwnedFd>> {
@@ -300,7 +407,6 @@ impl Helper {
         {
             return Err(Refusal::refused("the run's output directory is not empty"));
         }
-        drop(guard);
 
         // The working directory: a real directory, with no link on the
         // way, in the working copy or in the bundle.
@@ -428,23 +534,34 @@ impl Helper {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let status = self.run_status(instance)?;
+        let _busy = self.busy(run)?;
+        let bound = self.bound(run, instance)?;
+        let status = self.status_of(instance)?;
         let _ = self.systemd.reset_failed(&unit);
         self.release(&unit);
         if !self.is_known(&unit) {
             self.network_down(&unit);
         }
 
-        let _guard = self.lock();
-        let Some(scratch) = self.open_scratch(run)? else {
-            return Ok(Reply::RunFinished {
-                finished: RunFinished {
-                    status,
-                    output: OutputTree::None,
-                },
-            });
+        // The lock is held for the look at the run's directory only. What
+        // follows walks, copies and removes this run's own trees, which
+        // can take minutes, and must not hold up every other request.
+        let scratch = {
+            let _guard = self.lock();
+            let Some(scratch) = self.open_scratch(run)? else {
+                return Ok(Reply::RunFinished {
+                    finished: RunFinished {
+                        status,
+                        output: OutputTree::None,
+                    },
+                });
+            };
+            self.hub_owned(&scratch, "the run's directory")?;
+            if !bound {
+                self.nothing_given(&scratch)?;
+            }
+            scratch
         };
-        self.hub_owned(&scratch, "the run's directory")?;
         self.remove_in(&scratch, RUN_WORK_NAME, &unit)?;
         let succeeded = matches!(
             status,
@@ -454,6 +571,18 @@ impl Helper {
             }
         );
         let name = OsStr::new(RUN_OUTPUT_NAME);
+        let hub = self.policy.hub;
+        // A call that was cut off after its copy was complete: the copy
+        // takes its place now.
+        if keep_output && succeeded && output::finished_copy_waits(&scratch, name, hub) {
+            let top_is_hubs = match files::open_dir(&scratch, name) {
+                Ok(top) => files::stat_fd(&top)?.st_uid == hub.uid,
+                Err(_) => false,
+            };
+            if !top_is_hubs {
+                output::put_in_place(&scratch, name).map_err(|e| Refusal::failed(e.to_string()))?;
+            }
+        }
         let output = match files::stat_at(&scratch, name)? {
             None => OutputTree::None,
             Some(_) if !(keep_output && succeeded) => {
@@ -464,7 +593,6 @@ impl Helper {
                 let top = files::open_dir(&scratch, name)?;
                 let path = self.policy.layout.run_output(run);
                 let limits = self.policy.output_limits;
-                let hub = self.policy.hub;
                 let handed = if files::stat_fd(&top)?.st_uid == hub.uid {
                     // Handed over by an earlier call that the Hub did not
                     // hear the answer of: counted again, changed no more.
@@ -492,15 +620,34 @@ impl Helper {
                         match error {
                             OutputError::Refused(reason) => OutputTree::Refused { reason },
                             OutputError::TooLarge(reason) => OutputTree::TooLarge { reason },
-                            OutputError::Failed(reason) => return Err(Refusal::failed(reason)),
+                            OutputError::Failed(reason) => {
+                                self.remove_leftovers(&scratch, &unit);
+                                return Err(Refusal::failed(reason));
+                            }
                         }
                     }
                 }
             }
         };
+        // The run's own tree, moved aside, and a copy that was not
+        // finished. A process of the space's user that still adds to the
+        // run's tree can keep it from being removed now; `remove_run`
+        // removes it then.
+        self.remove_leftovers(&scratch, &unit);
         Ok(Reply::RunFinished {
             finished: RunFinished { status, output },
         })
+    }
+
+    /// Removes what a hand-over leaves beside the output. Not being able
+    /// to is not an error here: `remove_run` tries again.
+    fn remove_leftovers(&self, scratch: &OwnedFd, unit: &str) {
+        let name = OsStr::new(RUN_OUTPUT_NAME);
+        for leftover in [output::staging_name(name), output::replaced_name(name)] {
+            if let Ok(Some(removal)) = files::remove_tree(scratch, &leftover) {
+                self.note_removal(unit, &removal);
+            }
+        }
     }
 
     pub(crate) fn remove_run(&self, run: RunId, instance: &InstanceId) -> Done<Reply> {
@@ -519,9 +666,29 @@ impl Helper {
         if !self.is_known(&unit) {
             self.network_down(&unit);
         }
-        let _guard = self.lock();
-        if let Some(scratch) = self.open_scratch(run)? {
-            self.hub_owned(&scratch, "the run's directory")?;
+        let _busy = self.busy(run)?;
+        let bound = self.bound(run, instance)?;
+        let scratch = {
+            let _guard = self.lock();
+            match self.open_scratch(run)? {
+                Some(scratch) => {
+                    self.hub_owned(&scratch, "the run's directory")?;
+                    if !bound {
+                        self.nothing_given(&scratch)?;
+                    }
+                    Some(scratch)
+                }
+                None => None,
+            }
+        };
+        // The removals are made without the lock, as in `finish_run`.
+        if let Some(scratch) = scratch {
+            let name = OsStr::new(RUN_OUTPUT_NAME);
+            for leftover in [output::staging_name(name), output::replaced_name(name)] {
+                if let Some(removal) = files::remove_tree(&scratch, &leftover)? {
+                    self.note_removal(&unit, &removal);
+                }
+            }
             // What the Hub's user owns it removes itself; what was given
             // to the run's user, and never taken back, goes here.
             for name in [RUN_WORK_NAME, RUN_OUTPUT_NAME] {

@@ -14,7 +14,7 @@ use openseat_exec::runs::run_log;
 use openseat_store::model;
 use openseat_store::repo::{DeploymentRepo, RunRepo};
 use openseat_types::api::deployments::{DeploymentLogQuery, LineEvent};
-use openseat_types::api::runs::{Output, Run, RunLogEvent, RunResultEvent};
+use openseat_types::api::runs::{Output, Run, RunLogEvent, RunResultEvent, RunTrigger};
 use openseat_types::api::tokens::Needed;
 use openseat_types::api::{LogStream, Page, PageQuery, Timestamp, page_limit};
 use openseat_types::id::{OutputId, RunId, SpaceName};
@@ -141,6 +141,16 @@ async fn find(
     id: &str,
     scope: Needed,
 ) -> ApiResult<(model::Run, SpaceName)> {
+    find_for(app, caller, id, |_| scope).await
+}
+
+/// As [`find`], with a scope that depends on the run.
+async fn find_for(
+    app: &App,
+    caller: &Caller,
+    id: &str,
+    scope: impl FnOnce(&model::Run) -> Needed,
+) -> ApiResult<(model::Run, SpaceName)> {
     let what = "run with this id";
     let id: RunId = id.parse().map_err(|_| not_found(what))?;
     let Some(run) = app.store.run(id).await? else {
@@ -151,7 +161,7 @@ async fn find(
         &caller.p,
         run.space_id,
         Role::Collaborator,
-        scope,
+        scope(&run),
         what,
     )
     .await?;
@@ -172,7 +182,14 @@ pub async fn cancel(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let (run, space) = find(&app, &caller, &id, Needed::Run).await?;
+    // The run of a deployment or a rollback is a step of it: to end it is
+    // to make the deployment fail, which takes the scope a deployment
+    // takes. A token that may only start and cancel runs may not.
+    let (run, space) = find_for(&app, &caller, &id, |run| match run.trigger {
+        RunTrigger::Deploy | RunTrigger::Rollback => Needed::Deploy,
+        RunTrigger::Api | RunTrigger::Retry => Needed::Run,
+    })
+    .await?;
     let run = app
         .deployer
         .cancel_run(run.id, Some(caller.user_id()))

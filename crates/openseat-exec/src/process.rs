@@ -435,7 +435,8 @@ impl Backend for ProcessBackend {
             .mode(0o700)
             .create(&dir)
             .map_err(|e| io_error("cannot create the run's runtime directory", &e))?;
-        let started = runs::prepare_scratch(&self.layout, &spec)
+        let started = runs::prepare_scratch_blocking(&self.layout, &spec)
+            .await
             .map_err(|e| io_error("cannot make the run's directories", &e))
             .and_then(|()| self.spawn_run(&spec, program, args, &dir));
         if started.is_err() {

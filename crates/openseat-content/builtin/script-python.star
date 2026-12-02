@@ -33,5 +33,5 @@ def plan(ctx):
              "the bundle has no `%s`; set `[runtime] entrypoint` to the script to run" % entrypoint)
     return job_plan(
         environment = python_uv(lockfile = lock, python = ctx.settings["python"]),
-        run = run(command = ["{env}/bin/python", entrypoint]),
+        run = run(command = ["{env}/bin/python", "./" + entrypoint]),
     )

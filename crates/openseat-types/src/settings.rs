@@ -302,6 +302,13 @@ pub struct EffectiveSettings {
 /// The most retries a space may ask for.
 pub const MAX_RETRIES: u32 = 10;
 
+/// The most run records, each with a log, a space may keep.
+pub const MAX_RUNS_KEPT: u32 = 1000;
+
+/// The most published outputs a space may keep. Each can be as large as
+/// `limits.output_size`.
+pub const MAX_OUTPUTS_KEPT: u32 = 100;
+
 fn default_run_timeout() -> Duration {
     Duration::from_mins(60)
 }
@@ -447,8 +454,20 @@ fn check_rules(e: &EffectiveSettings) -> Result<()> {
     if e.runs_kept == 0 {
         return Err(invalid("`runs_kept` must be at least 1"));
     }
+    if e.runs_kept > MAX_RUNS_KEPT {
+        return Err(invalid(format!(
+            "`runs_kept` is {}; at most {MAX_RUNS_KEPT} are allowed",
+            e.runs_kept
+        )));
+    }
     if e.outputs_kept == 0 {
         return Err(invalid("`outputs_kept` must be at least 1"));
+    }
+    if e.outputs_kept > MAX_OUTPUTS_KEPT {
+        return Err(invalid(format!(
+            "`outputs_kept` is {}; at most {MAX_OUTPUTS_KEPT} are allowed",
+            e.outputs_kept
+        )));
     }
     if e.run_timeout.as_millis() == 0 {
         return Err(invalid("`run_timeout` must be greater than zero"));
@@ -694,6 +713,10 @@ mod tests {
             Box::new(|s| s.resources.memory = Some(ByteSize::from_bytes(0))),
             Box::new(|s| s.resources.pids = Some(0)),
             Box::new(|s| s.retention.versions_kept = Some(0)),
+            Box::new(|s| s.retention.runs_kept = Some(0)),
+            Box::new(|s| s.retention.runs_kept = Some(MAX_RUNS_KEPT + 1)),
+            Box::new(|s| s.retention.outputs_kept = Some(0)),
+            Box::new(|s| s.retention.outputs_kept = Some(MAX_OUTPUTS_KEPT + 1)),
             Box::new(|s| s.launch.command = Some(vec![])),
             Box::new(|s| {
                 s.launch.env.insert("1BAD".into(), "x".into());

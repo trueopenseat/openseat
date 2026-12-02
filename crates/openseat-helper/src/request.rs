@@ -47,7 +47,7 @@ use openseat_types::paths::{
     BUILD_PROXY_SOCKET_NAME, Layout, SOCKET_NAME, build_unit, instance_unit, run_unit,
 };
 use openseat_types::spec::Limits;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -263,6 +263,10 @@ pub struct Helper {
     poll: Duration,
     /// The checked directories of builds that may still run, by unit.
     held: Mutex<HashMap<String, Held>>,
+    /// The runs a request is working on: started, finished or removed.
+    /// A second request for the same run is refused meanwhile, so the
+    /// long walks of a run's own directories need no other lock.
+    pub(crate) busy_runs: Mutex<HashSet<openseat_types::id::RunId>>,
 }
 
 /// The directories of one unit, kept open. See `Helper::hold`.
@@ -297,7 +301,7 @@ fn subject(operation: &Operation) -> Option<String> {
             format!("space {space_id}")
         }
         Operation::StartRun { instance_id, .. }
-        | Operation::RunStatus { instance_id }
+        | Operation::RunStatus { instance_id, .. }
         | Operation::FinishRun { instance_id, .. }
         | Operation::RemoveRun { instance_id, .. } => run_unit(instance_id),
         Operation::List | Operation::Probe {} => return None,
@@ -324,6 +328,7 @@ impl Helper {
             files: Mutex::new(()),
             poll: Duration::from_millis(100),
             held: Mutex::new(HashMap::new()),
+            busy_runs: Mutex::new(HashSet::new()),
         }
     }
 
@@ -417,8 +422,11 @@ impl Helper {
             } => self.finish_build(*build_id, environment_key),
             Operation::Probe {} => self.probe(caller),
             Operation::StartRun { .. } => self.start_run(operation),
-            Operation::RunStatus { instance_id } => Ok(Reply::Run {
-                status: self.run_status(instance_id)?,
+            Operation::RunStatus {
+                run_id,
+                instance_id,
+            } => Ok(Reply::Run {
+                status: self.run_status(*run_id, instance_id)?,
             }),
             Operation::FinishRun {
                 run_id,

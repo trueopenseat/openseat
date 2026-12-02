@@ -167,7 +167,7 @@ async fn a_script_is_deployed_without_a_run_and_runs_when_asked() {
     assert_eq!(specs.len(), 1);
     let spec = &specs[0];
     assert_eq!(spec.run_id, run.id);
-    assert_eq!(spec.command, ["/bin/bash", "main.sh"]);
+    assert_eq!(spec.command, ["/bin/bash", "./main.sh"]);
     assert_eq!(spec.env["HOME"], "/tmp/home");
     assert_eq!(spec.env["OPENSEAT_RUN"], run.id.to_string());
     assert_eq!(spec.env["OPENSEAT_SPACE"], "nightly");
@@ -552,6 +552,39 @@ async fn a_run_is_cancelled_while_it_waits_and_while_it_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_writes_more_than_the_limit_to_its_log_is_stopped_and_its_log_is_cut() {
+    let hub = Hub::with(with_runs(RunLimits {
+        log_limit: 1000,
+        ..RunLimits::default()
+    }))
+    .await;
+    let space = script(&hub, "noisy", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    let log = openseat_exec::runs::run_log(&hub.layout, going.id);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, "a line of the run\n".repeat(500)).unwrap();
+
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Failed);
+    assert_eq!(run.reason, Some(ErrorCode::RunFailed));
+    let message = run.message.unwrap();
+    assert!(message.contains("to its log and was stopped"), "{message}");
+    assert!(
+        hub.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::StopRun { run } if *run == going.id))
+    );
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.len() < 1200, "{}", text.len());
+    assert!(text.starts_with("a line of the run\n"));
+    let last = text.lines().last().unwrap();
+    assert!(last.starts_with("[openseat] the log ends here"), "{last}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_document_is_rendered_by_its_deployment_and_served_when_it_succeeds() {
     let hub = Hub::new().await;
     let space = job_space(&hub, "report", "quarto").await;
@@ -584,7 +617,7 @@ async fn a_document_is_rendered_by_its_deployment_and_served_when_it_succeeds() 
         [
             "/opt/quarto/bin/quarto",
             "render",
-            "report.qmd",
+            "./report.qmd",
             "--output-dir",
             hub.layout.run_output(run.id).to_str().unwrap()
         ]

@@ -138,8 +138,13 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// Reads from the database what a space serves and remembers it.
+    ///
+    /// One refresh at a time: without that, a refresh that read before a
+    /// change could write after one that read after it, and the proxy
+    /// would serve the older output until the next change.
     pub(crate) async fn refresh_output(&self, space: SpaceId) -> Result<()> {
         let inner = &self.inner;
+        let _one_at_a_time = inner.jobs.refresh.lock().await;
         let Some(row) = inner.store.space(space).await? else {
             inner.jobs.index.forget(space);
             return Ok(());

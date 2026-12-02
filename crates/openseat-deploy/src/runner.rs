@@ -61,6 +61,9 @@ pub(crate) struct Jobs {
     /// Set when this process is to stop looking after runs.
     released: AtomicBool,
     pub index: OutputIndex,
+    /// Held from reading what a space serves to remembering it, so that
+    /// of two refreshes the one that read last also writes last.
+    pub(crate) refresh: tokio::sync::Mutex<()>,
 }
 
 impl Jobs {
@@ -75,6 +78,7 @@ impl Jobs {
             started: AtomicBool::new(false),
             released: AtomicBool::new(false),
             index: OutputIndex::default(),
+            refresh: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -761,7 +765,11 @@ impl<S: Store + 'static> Deployer<S> {
             return;
         }
 
-        // The unit ends the run at its time limit; this only looks.
+        // The unit ends the run at its time limit; this only looks, and
+        // stops a run whose log is over the limit.
+        let log = openseat_exec::runs::run_log(&inner.layout, run.id);
+        let limit = inner.config.runs.log_limit;
+        let mut log_over = false;
         let status = loop {
             match inner.backend.run_status(&target).await {
                 Ok(RunStatus::Running) => {}
@@ -769,11 +777,22 @@ impl<S: Store + 'static> Deployer<S> {
                 // The backend cannot be asked right now: ask again.
                 Err(_) => {}
             }
+            if std::fs::metadata(&log).is_ok_and(|meta| meta.len() > limit) {
+                log_over = true;
+                // Again at each look until the run is no longer going.
+                let _ = inner
+                    .backend
+                    .stop_run(&target, inner.config.runs.stop_grace)
+                    .await;
+            }
             inner.clock.sleep(inner.config.runs.poll).await;
             if inner.jobs.released.load(Ordering::SeqCst) {
                 return;
             }
         };
+        // Nothing writes to the log any more. A run that ended by itself
+        // with a log over the limit keeps its end; its log is cut too.
+        cut_log(&log, limit);
         let cancelled = self
             .run(run.id)
             .await
@@ -785,13 +804,28 @@ impl<S: Store + 'static> Deployer<S> {
                 ..
             }
         );
-        let keep = succeeded && !cancelled && context.job.outputs.is_some();
+        let keep = succeeded && !cancelled && !log_over && context.job.outputs.is_some();
         let finished = inner.backend.finish_run(&target, keep).await;
         let (ending, output) = if cancelled {
             (
                 Ending {
                     exit_code: exit_code_of(&status),
                     ..Ending::failed(ErrorCode::RunCancelled, "the run was cancelled")
+                },
+                None,
+            )
+        } else if log_over {
+            (
+                Ending {
+                    exit_code: exit_code_of(&status),
+                    ..Ending::failed(
+                        ErrorCode::RunFailed,
+                        format!(
+                            "the run wrote more than {} to its log and was stopped; write less, \
+                             or write to a file in the data directory",
+                            openseat_types::units::ByteSize::from_bytes(limit)
+                        ),
+                    )
                 },
                 None,
             )
@@ -1305,6 +1339,25 @@ pub(crate) struct RenderOf<'a> {
     pub cancel: &'a watch::Receiver<bool>,
 }
 
+/// Cuts a run's log at `limit` bytes and says so in a last line. Does
+/// nothing to a log within the limit. Called when the run has ended.
+fn cut_log(path: &std::path::Path, limit: u64) {
+    use std::io::Write;
+    let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path) else {
+        return;
+    };
+    if !file.metadata().is_ok_and(|meta| meta.len() > limit) {
+        return;
+    }
+    if file.set_len(limit).is_ok() && file.seek(SeekFrom::End(0)).is_ok() {
+        let _ = writeln!(
+            file,
+            "\n[openseat] the log ends here: the run wrote more than {} to it",
+            openseat_types::units::ByteSize::from_bytes(limit)
+        );
+    }
+}
+
 fn exit_code_of(status: &RunStatus) -> Option<i32> {
     match status {
         RunStatus::Ended { exit_code, .. } => *exit_code,
@@ -1329,24 +1382,125 @@ impl LogPump {
         }
     }
 
+    /// The longest line that is passed on in one piece. Output without a
+    /// line end is passed on in pieces of this length, so that what is
+    /// kept here stays small whatever the run writes.
+    const MAX_LINE: usize = 64 * 1024;
+
     fn pump(&mut self, log: &DeployLog) {
+        for line in self.fresh_lines() {
+            log.line(LogStream::Stdout, &line);
+        }
+    }
+
+    /// What the run wrote since the last look, as lines. An unfinished
+    /// last line is kept for the next look.
+    fn fresh_lines(&mut self) -> Vec<String> {
+        let mut lines = Vec::new();
         let Ok(mut file) = std::fs::File::open(&self.path) else {
-            return;
+            return lines;
         };
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
-            return;
+            return lines;
         }
         let mut fresh = Vec::new();
         // No more than this at once; the rest comes with the next look.
         if file.take(1024 * 1024).read_to_end(&mut fresh).is_err() {
-            return;
+            return lines;
         }
         self.offset += fresh.len() as u64;
         self.partial.extend_from_slice(&fresh);
-        while let Some(end) = self.partial.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.partial.drain(..=end).collect();
-            let text = String::from_utf8_lossy(&line[..line.len() - 1]);
-            log.line(LogStream::Stdout, text.trim_end_matches('\r'));
+        let mut from = 0;
+        loop {
+            let rest = &self.partial[from..];
+            let within = &rest[..rest.len().min(Self::MAX_LINE)];
+            let (line, used) = match within.iter().position(|b| *b == b'\n') {
+                Some(end) => (&within[..end], end + 1),
+                None if rest.len() >= Self::MAX_LINE => {
+                    // Not in the middle of a character, where that is
+                    // possible.
+                    let mut cut = Self::MAX_LINE;
+                    while cut > Self::MAX_LINE - 3 && (within[cut - 1] & 0xC0) == 0x80 {
+                        cut -= 1;
+                    }
+                    if within[cut - 1] >= 0xC0 {
+                        cut -= 1;
+                    }
+                    (&within[..cut], cut)
+                }
+                None => break,
+            };
+            let text = String::from_utf8_lossy(line);
+            lines.push(text.trim_end_matches('\r').to_owned());
+            from += used;
         }
+        self.partial.drain(..from);
+        lines
+    }
+}
+
+#[cfg(test)]
+mod log_pump_tests {
+    use super::LogPump;
+    use std::io::Write;
+
+    #[test]
+    fn output_without_a_line_end_is_passed_on_in_pieces_and_not_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("run.log");
+        let mut file = std::fs::File::create(&path).unwrap();
+        let mut pump = LogPump::new(path.clone());
+        assert!(pump.fresh_lines().is_empty());
+
+        file.write_all(b"one\r\ntwo\nthr").unwrap();
+        assert_eq!(pump.fresh_lines(), ["one", "two"]);
+        file.write_all(b"ee\n").unwrap();
+        assert_eq!(pump.fresh_lines(), ["three"]);
+
+        // Five megabytes and no line end: every look passes on what it
+        // read, in pieces, and keeps less than one piece.
+        let mut passed = 0;
+        for _ in 0..5 {
+            file.write_all(&vec![b'x'; 1024 * 1024]).unwrap();
+            loop {
+                let lines = pump.fresh_lines();
+                if lines.is_empty() {
+                    break;
+                }
+                assert!(lines.iter().all(|line| line.len() <= LogPump::MAX_LINE));
+                passed += lines.iter().map(String::len).sum::<usize>();
+                assert!(pump.partial.len() < LogPump::MAX_LINE);
+            }
+        }
+        file.write_all(b"\nlast\n").unwrap();
+        let lines = pump.fresh_lines();
+        passed += lines[0].len();
+        assert_eq!(passed, 5 * 1024 * 1024);
+        assert_eq!(lines[1], "last");
+        assert!(pump.partial.is_empty());
+    }
+
+    #[test]
+    fn a_piece_does_not_end_inside_a_character() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("run.log");
+        // One byte, then characters of three bytes: a cut at a fixed
+        // length would fall inside one.
+        let text = format!("a{}", "€".repeat(LogPump::MAX_LINE));
+        std::fs::write(&path, &text).unwrap();
+        let mut pump = LogPump::new(path);
+        let mut joined = String::new();
+        loop {
+            let lines = pump.fresh_lines();
+            if lines.is_empty() {
+                break;
+            }
+            for line in lines {
+                assert!(!line.contains('\u{fffd}'));
+                joined.push_str(&line);
+            }
+        }
+        joined.push_str(&String::from_utf8(pump.partial.clone()).unwrap());
+        assert_eq!(joined, text);
     }
 }

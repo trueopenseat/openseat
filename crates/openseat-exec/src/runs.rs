@@ -10,7 +10,10 @@
 use openseat_types::id::RunId;
 use openseat_types::paths::Layout;
 use openseat_types::spec::{OutputTree, RunSpec};
+use std::ffi::OsStr;
 use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -47,6 +50,15 @@ pub fn prepare_scratch(layout: &Layout, spec: &RunSpec) -> io::Result<()> {
         let _ = remove_scratch(layout, spec.run_id);
     }
     made
+}
+
+/// [`prepare_scratch`] on a thread that may block: the copy of a large
+/// bundle takes long, and nothing else of the Hub waits for it.
+pub async fn prepare_scratch_blocking(layout: &Layout, spec: &RunSpec) -> io::Result<()> {
+    let (layout, spec) = (layout.clone(), spec.clone());
+    tokio::task::spawn_blocking(move || prepare_scratch(&layout, &spec))
+        .await
+        .map_err(io::Error::other)?
 }
 
 /// Copies a bundle: directories and regular files, writable by their
@@ -87,35 +99,111 @@ pub fn remove_scratch(layout: &Layout, run: RunId) -> io::Result<()> {
 }
 
 /// Removes a tree the Hub's user owns, read-only directories included.
+/// Succeeds when nothing is there. A file or a link at `path` is removed
+/// as what it is.
+///
+/// Only the way to `path` is a path. Below it every step is made from an
+/// open directory, without following links: a directory that is swapped
+/// for a link while this runs is not entered, and no mode outside the
+/// tree is changed.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
-    fn unlock(path: &Path, depth: usize) {
+    use rustix::fs::{Mode, OFlags};
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a tree to remove has a name and a directory it is in",
+        ));
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let parent = match rustix::fs::open(parent, flags, Mode::empty()) {
+        Ok(parent) => parent,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    remove_entry(parent.as_fd(), name, 0)
+}
+
+/// Opens the directory `name` in `dir` for reading and makes it writable
+/// for its owner. `None` when it is not a directory (any more).
+fn open_to_empty(dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<Option<OwnedFd>> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
+    use std::os::fd::AsRawFd;
+    let base = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let gone = |e: Errno| matches!(e, Errno::NOENT | Errno::NOTDIR | Errno::LOOP);
+    let owner = Mode::from_bits_truncate(0o700);
+    match rustix::fs::openat(dir, name, base | OFlags::RDONLY, Mode::empty()) {
+        Ok(fd) => {
+            // Without the write bit nothing in it can be removed. A
+            // failure shows at the removal itself.
+            let _ = rustix::fs::fchmod(&fd, owner);
+            Ok(Some(fd))
+        }
+        Err(e) if gone(e) => Ok(None),
+        Err(Errno::ACCESS) => {
+            // A directory its owner cannot read. Its mode is changed
+            // through the descriptor, not through its name.
+            let held = match rustix::fs::openat(dir, name, base | OFlags::PATH, Mode::empty()) {
+                Ok(held) => held,
+                Err(e) if gone(e) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            rustix::fs::chmod(format!("/proc/self/fd/{}", held.as_raw_fd()), owner)?;
+            Ok(Some(rustix::fs::openat(
+                &held,
+                ".",
+                base | OFlags::RDONLY,
+                Mode::empty(),
+            )?))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn remove_entry(dir: BorrowedFd<'_>, name: &OsStr, depth: usize) -> io::Result<()> {
+    use rustix::fs::AtFlags;
+    use rustix::io::Errno;
+    // Twice: what was a directory at the first look may be a file or a
+    // link at the second.
+    for _ in 0..2 {
+        match rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => return Ok(()),
+            // A directory.
+            Err(Errno::ISDIR | Errno::PERM) => {}
+            Err(e) => return Err(e.into()),
+        }
         if depth > MAX_DEPTH {
-            return;
+            return Err(io::Error::other(format!(
+                "the tree is deeper than {MAX_DEPTH} directories"
+            )));
         }
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            return;
+        let Some(opened) = open_to_empty(dir, name)? else {
+            continue;
         };
-        if !meta.is_dir() {
-            return;
-        }
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
-        if let Ok(entries) = std::fs::read_dir(path) {
-            for entry in entries.flatten() {
-                unlock(&entry.path(), depth + 1);
+        let mut names = Vec::new();
+        for entry in rustix::fs::Dir::read_from(&opened)? {
+            let entry = entry?;
+            let entry = entry.file_name().to_bytes();
+            if entry != b"." && entry != b".." {
+                names.push(OsStr::from_bytes(entry).to_owned());
             }
         }
-    }
-    match std::fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(_) => {
-            unlock(path, 0);
-            match std::fs::remove_dir_all(path) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            }
+        for entry in &names {
+            remove_entry(opened.as_fd(), entry, depth + 1)?;
         }
+        return match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(e.into()),
+        };
     }
+    Err(io::Error::other(
+        "an entry changed between a directory and something else while it was removed",
+    ))
 }
 
 /// The largest output a backend without a helper accepts.
@@ -259,6 +347,115 @@ pub fn check_output(path: &Path, limits: OutputLimits) -> OutputTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tree outside the one that is removed: a read-only directory
+    /// with a read-only directory and a file in it.
+    fn victim(at: &Path) -> PathBuf {
+        let victim = at.join("victim");
+        std::fs::create_dir_all(victim.join("keep")).unwrap();
+        std::fs::write(victim.join("keep/file"), "kept").unwrap();
+        for dir in [victim.join("keep"), victim.clone()] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        victim
+    }
+
+    fn assert_untouched(victim: &Path) {
+        for dir in [victim.to_path_buf(), victim.join("keep")] {
+            assert_eq!(
+                std::fs::symlink_metadata(&dir).unwrap().mode() & 0o7777,
+                0o500,
+                "{dir:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(victim.join("keep/file")).unwrap(),
+            "kept"
+        );
+        // So that the temporary directory can go.
+        for dir in [victim.to_path_buf(), victim.join("keep")] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    #[test]
+    fn removing_a_tree_removes_links_and_does_not_follow_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = victim(tmp.path());
+        let top = tmp.path().join("out");
+        std::fs::create_dir_all(top.join("a/b")).unwrap();
+        std::fs::write(top.join("a/b/f"), "x").unwrap();
+        std::os::unix::fs::symlink(&victim, top.join("a/b/link")).unwrap();
+        std::os::unix::fs::symlink(victim.join("keep/file"), top.join("a/file")).unwrap();
+        std::os::unix::fs::symlink("nowhere", top.join("dangling")).unwrap();
+        // Directories nobody can read, enter or write.
+        std::fs::create_dir_all(top.join("closed/inner")).unwrap();
+        for dir in ["closed/inner", "closed", "a/b", "a"] {
+            std::fs::set_permissions(top.join(dir), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+        }
+        remove_tree(&top).unwrap();
+        assert!(!top.exists());
+        // A link at the top is removed as a link; nothing is not an error.
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        remove_tree(&link).unwrap();
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        remove_tree(&link).unwrap();
+        remove_tree(&tmp.path().join("no/such/tree")).unwrap();
+        assert_untouched(&victim);
+    }
+
+    #[test]
+    fn a_directory_swapped_for_a_link_while_its_tree_is_removed_leads_nowhere() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = victim(tmp.path());
+        let top = tmp.path().join("out");
+        let aside = tmp.path().join("aside");
+        let stop = Arc::new(AtomicBool::new(false));
+        // Another process of the same user: `sub` is a directory at one
+        // moment and a link to the victim at the next.
+        let swapper = {
+            let (stop, top, aside, victim) =
+                (stop.clone(), top.clone(), aside.clone(), victim.clone());
+            std::thread::spawn(move || {
+                let mut swaps = 0_u32;
+                while !stop.load(Ordering::Relaxed) {
+                    let sub = top.join("sub");
+                    if std::fs::rename(&sub, &aside).is_ok() {
+                        let _ = std::os::unix::fs::symlink(&victim, &sub);
+                        swaps += 1;
+                        std::thread::yield_now();
+                        let _ = std::fs::remove_file(&sub);
+                        let _ = std::fs::rename(&aside, &sub);
+                    }
+                }
+                swaps
+            })
+        };
+        for _ in 0..400 {
+            let deep = top.join("sub/deep");
+            if std::fs::create_dir_all(&deep).is_ok() {
+                let _ = std::fs::write(deep.join("f"), "x");
+                let _ = std::fs::set_permissions(&deep, std::fs::Permissions::from_mode(0o500));
+                let _ = std::fs::set_permissions(
+                    top.join("sub"),
+                    std::fs::Permissions::from_mode(0o500),
+                );
+            }
+            // It may fail when the tree changes under it. It may not
+            // reach the victim.
+            let _ = remove_tree(&top);
+        }
+        stop.store(true, Ordering::Relaxed);
+        let swaps = swapper.join().unwrap();
+        assert!(swaps > 0, "the directory was never swapped");
+        assert_untouched(&victim);
+        let _ = remove_tree(&aside);
+        let _ = remove_tree(&top);
+    }
 
     #[test]
     fn a_tree_is_removed_even_when_its_directories_are_read_only() {

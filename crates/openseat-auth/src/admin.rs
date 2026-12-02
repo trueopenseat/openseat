@@ -8,7 +8,7 @@ use crate::{Auth, Principal, db};
 use openseat_store::model::{
     AccessRule, Group, LOCAL_SOURCE, Principal as RulePrincipal, ServerRole, Space, SpaceRole, User,
 };
-use openseat_store::repo::Store;
+use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::tokens::Needed;
 use openseat_types::id::{GroupId, SpaceId, UserId};
 use openseat_types::project::Visibility;
@@ -176,7 +176,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// Deletes an account with its tokens, sessions and memberships, if
     /// `revision` is the stored one. Fails with `conflict.revision` while
-    /// a space, deployment or change still refers to the account.
+    /// a space, deployment, change or run still refers to the account: a
+    /// run keeps the account that asked for it for as long as the record
+    /// of the run is kept (`runs_kept`).
     pub async fn delete_user(&self, actor: &Principal, user: UserId, revision: i64) -> Result<()> {
         require_admin(actor)?;
         let store = &self.inner.store;
@@ -187,7 +189,22 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if is_admin && !self.another_admin_exists(user.id).await? {
             return Err(Self::last_admin());
         }
-        store.delete_user(user.id, revision).await.map_err(db)?;
+        store
+            .delete_user(user.id, revision)
+            .await
+            .map_err(|e| match e {
+                StoreError::InUse => Error::new(
+                    ErrorCode::ConflictRevision,
+                    format!(
+                        "The account `{}` cannot be deleted: a space it owns, or a deployment, \
+                         a change or a run it asked for, still refers to it. Disable the \
+                         account instead (`openseat admin users update {} --disable`); it can \
+                         be deleted when those records are gone.",
+                        user.name, user.name
+                    ),
+                ),
+                e => db(e),
+            })?;
         // Rules that named the user went with it.
         self.inner.cache.invalidate_all();
         self.record(
