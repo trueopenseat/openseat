@@ -617,6 +617,29 @@ sessions, against the real programs.
 - A client older than this change still adds aliases. It cannot list the
   addresses of a space that has a custom domain.
 
+#### Changed after the review
+
+- In `host` mode the content host's origin is no longer an own origin of a
+  space with a domain: a page of another space there cannot send it
+  credentialed requests or open a WebSocket at its domain.
+- With custom domains on and no `content.tls_cert`, the content names get
+  the Hub's certificate again, as before the milestone.
+- A content session presented at an address it was not issued for counts
+  as no session: a browser goes through the content-session flow for that
+  address (it was `403`), an API client is answered `401`.
+- WebSockets open at `/s/<space>/` or at alias paths close when the space's
+  first domain is attached in `host` mode.
+- A parent of the Hub host, of the content domain or of the content host
+  is refused with `address.invalid_domain`; `check` warns also when a
+  listed suffix is a parent of the content domain or content host.
+- A client reads an address of a kind it does not know and shows its word,
+  so that the next new kind does not break it. The limits of older
+  clients and of a Hub rolled back to stage 2a are documented.
+- Under `content.tls_terminated_upstream` a domain's URL, `OPENSEAT_URL`
+  and the content-session redirect use the default port of the scheme.
+- Documented: a domain moved to another space keeps the browser's cookies
+  of the earlier application.
+
 Not tested in this milestone: a real browser at a custom domain, and a real
 proxy in front of the Hub.
 
