@@ -284,6 +284,11 @@ pub struct DeviceCode {
     /// What the address is counted as when starts are limited: the
     /// address, or the network of an IPv6 address. The caller decides.
     pub client_net: String,
+    /// The wider network of the address, which caps the pending codes of
+    /// many `client_net`s together and chooses whose code makes room: the
+    /// /24 of an IPv4 address, the /48 of an IPv6 address. The caller
+    /// decides.
+    pub client_prefix: String,
     /// The scopes asked for; once approved, the scopes granted.
     pub scopes: Vec<String>,
     /// Who decided. Unset while pending.
@@ -302,9 +307,15 @@ pub struct DeviceStartLimit {
     pub max_from_net: u64,
     /// The most codes one `client_net` may have pending at one time.
     pub max_pending_from_net: u64,
+    /// The most codes one `client_prefix` may have pending at one time.
+    pub max_pending_from_prefix: u64,
     /// The most codes of all clients that may be pending at one time. A
-    /// start beyond it is not refused: older pending codes make room.
+    /// start beyond it is not refused while `may_evict`: older pending
+    /// codes make room.
     pub max_pending: u64,
+    /// Whether a code may be expired to make room for this one. When it
+    /// may not and every place is taken, the start is [`DeviceStart::Busy`].
+    pub may_evict: bool,
 }
 
 /// What became of the attempt to store a new device code.
@@ -314,9 +325,12 @@ pub enum DeviceStart {
         /// How many pending codes of others were expired to make room.
         evicted: u64,
     },
-    /// The code's `client_net` has created its share already, or has its
-    /// share pending.
+    /// The code's `client_net` has created its share already, or it or
+    /// its `client_prefix` has its share pending.
     TooManyFromNet,
+    /// Every place for a pending code is taken, and none may be made now.
+    /// Nothing was stored.
+    Busy,
 }
 
 /// What a poll with a device code finds.

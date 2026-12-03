@@ -30,8 +30,12 @@
 //! connection is made from. So every listener of the probe answers a
 //! connection with a token the helper chose for this run, and a
 //! connection counts as one to that listener only when the token
-//! arrives ([`reach`]). A connection that something else accepted shows
-//! that the listener was not reached there.
+//! arrives ([`reach`]). A connection that something else accepted and
+//! answered with other bytes, or closed without the token, shows that the
+//! listener was not reached there. A connection that was accepted and
+//! stays silent shows nothing: the listener's thread may just not have
+//! run yet on a busy host. It is tried once more with a longer wait, and
+//! then reported as not judged, never as refused.
 
 use openseat_types::config::Protection;
 use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome, ProbeScope};
@@ -258,52 +262,144 @@ pub fn checks_of(role: Role, printed: &Printed, missing: &str) -> Vec<ProbeCheck
 // ---------------------------------------------------------------------
 // Who answered a connection: used on both sides.
 
-/// How long a connection waits for the token of the listener.
-const TOKEN_WAIT: Duration = Duration::from_millis(2500);
+/// How long a connection waits for the token of the listener: once, and
+/// once more, longer, on a second connection when the first brought
+/// nothing. A listener of the probe answers at once; on a busy host its
+/// thread may not get to run for a while.
+pub(crate) const TOKEN_WAITS: [Duration; 2] = [Duration::from_millis(2500), Duration::from_secs(6)];
 
 /// What became of an attempt to connect to a listener of the probe.
 #[derive(Debug)]
 pub(crate) enum Reached {
     /// The listener answered with its token.
     Listener,
-    /// Something accepted the connection and did not send the token:
-    /// another program holds this port number where the connection was
+    /// Something accepted the connection and did not send the token: it
+    /// sent other bytes, or closed the connection without the token.
+    /// Another program holds this port number where the connection was
     /// made from. The text says what it sent.
     SomethingElse(String),
+    /// Something accepted the connection and sent nothing, or only the
+    /// beginning of the token, before the wait was over, and kept the
+    /// connection open. That may be another program, or the listener
+    /// whose thread did not get to run in time: who was reached is not
+    /// known. The text says what was seen.
+    Unanswered(String),
     /// No connection.
     NotConnected(std::io::Error),
 }
 
 /// Connects to `address` and reads the token a listener of the probe
-/// sends to whoever connects.
+/// sends to whoever connects. A connection that goes unanswered is made
+/// once more, with a longer wait, before it is given up as
+/// [`Reached::Unanswered`].
 pub(crate) fn reach(address: SocketAddr, token: &str) -> Reached {
+    let mut reached = reach_once(address, token, TOKEN_WAITS[0]);
+    for wait in &TOKEN_WAITS[1..] {
+        if !matches!(reached, Reached::Unanswered(_)) {
+            break;
+        }
+        reached = reach_once(address, token, *wait);
+    }
+    reached
+}
+
+/// One connection to `address`, and what arrived on it within `wait`.
+pub(crate) fn reach_once(address: SocketAddr, token: &str, wait: Duration) -> Reached {
     let mut stream = match TcpStream::connect_timeout(&address, Duration::from_millis(1500)) {
         Ok(stream) => stream,
         Err(e) => return Reached::NotConnected(e),
     };
-    let deadline = Instant::now() + TOKEN_WAIT;
+    let deadline = Instant::now() + wait;
     let mut received = Vec::new();
     let mut buffer = [0u8; 64];
+    // Whether the other end closed the connection; otherwise the wait
+    // ran out, or the answer grew longer than the token.
+    let mut closed = false;
     // One byte more than the token: a longer answer is another one.
     while received.len() <= token.len() {
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+        if left.is_zero() {
             break;
         }
+        if let Err(e) = stream.set_read_timeout(Some(left)) {
+            return Reached::Unanswered(format!("the connection could not be read: {e}"));
+        }
         match stream.read(&mut buffer) {
-            Ok(0) => break,
+            Ok(0) => {
+                closed = true;
+                break;
+            }
             Ok(n) => received.extend_from_slice(&buffer[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => break,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                closed = true;
+                break;
+            }
+            Err(e) => {
+                return Reached::Unanswered(format!("the connection could not be read: {e}"));
+            }
         }
     }
-    if !token.is_empty() && received == token.as_bytes() {
+    let token = token.as_bytes();
+    if !token.is_empty() && received == token {
         Reached::Listener
-    } else if received.is_empty() {
-        Reached::SomethingElse("it sent nothing".to_owned())
-    } else {
+    } else if !token.starts_with(&received) {
+        // Bytes that are not the token, or more than it.
         Reached::SomethingElse("it sent something else".to_owned())
+    } else if closed && received.is_empty() {
+        Reached::SomethingElse("it sent nothing and closed the connection".to_owned())
+    } else if closed {
+        Reached::SomethingElse(
+            "it sent something else: the beginning of the token, and closed the connection"
+                .to_owned(),
+        )
+    } else if received.is_empty() {
+        Reached::Unanswered(format!(
+            "it accepted the connection and sent nothing within {} ms",
+            wait.as_millis()
+        ))
+    } else {
+        Reached::Unanswered(format!(
+            "it accepted the connection and sent only the beginning of the token within {} ms",
+            wait.as_millis()
+        ))
     }
+}
+
+/// Whether an argument of a probe unit is a token of the run. Tokens are
+/// not on the unit's command line, which every user of the host can read
+/// (`systemctl show`, `/proc/<pid>/cmdline`): the helper writes them to
+/// the unit's standard input, one `KEY=VALUE` per line.
+pub fn is_token_argument(argument: &str) -> bool {
+    argument
+        .split_once('=')
+        .is_some_and(|(key, _)| key.ends_with("token"))
+}
+
+/// The tokens a probe unit reads from its standard input: the lines of
+/// the form `KEY=VALUE` whose key names a token. Nothing else is taken
+/// from there.
+pub fn token_arguments(input: impl Read) -> Vec<String> {
+    let mut text = String::new();
+    // A few tokens of 32 characters; more is not the helper's.
+    let _ = input.take(4096).read_to_string(&mut text);
+    text.lines()
+        .filter(|line| is_token_argument(line))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Answers every connection to `listener` with `token` and closes it,
@@ -410,7 +506,8 @@ fn connect_tcp(address: &str) -> Attempt {
 /// token counts as allowed. A refusal here comes from the unit's own
 /// network namespace, where nothing listens on that port, and shows that
 /// the listener was not reached; so does a connection that something
-/// else accepted.
+/// else accepted and answered with other bytes or closed. A connection
+/// that is accepted and stays silent is not judged.
 fn must_not_connect(
     address: &str,
     port: Option<&String>,
@@ -431,6 +528,12 @@ fn must_not_connect(
         Reached::SomethingElse(sent) => Attempt::Refused(format!(
             "{what} at {address} was not reached: something else accepted the connection \
              ({sent})"
+        )),
+        // A connection was made, and nothing shows who took it: never
+        // taken for a protection.
+        Reached::Unanswered(seen) => Attempt::Unknown(format!(
+            "a connection to {address} was accepted, and it is not known whether by {what}: \
+             {seen}, twice"
         )),
         Reached::NotConnected(e) => {
             Attempt::Refused(format!("{what} at {address} was not reached: {e}"))
@@ -1073,16 +1176,20 @@ mod tests {
     fn a_connection_that_something_else_accepts_does_not_count_as_reaching_the_listener() {
         let token = "0123456789abcdef0123456789abcdef".to_owned();
         // Another program that happens to hold the port number: it
-        // accepts and says nothing, as a web server does.
-        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = silent.local_addr().unwrap().port().to_string();
+        // accepts and closes the connection without a word.
+        let (closing, port, stop) = closing_listener();
         match must_not_connect("127.0.0.1", Some(&port), Some(&token), "a listener") {
             Attempt::Refused(detail) => {
                 assert!(detail.contains("something else accepted"), "{detail}");
-                assert!(detail.contains("it sent nothing"), "{detail}");
+                assert!(
+                    detail.contains("it sent nothing and closed the connection"),
+                    "{detail}"
+                );
             }
             _ => panic!("a connection to something else is not one to the listener"),
         }
+        stop.store(true, Ordering::Relaxed);
+        drop(closing);
         // One that answers with something else: another run's listener,
         // a token cut short, a token with more after it.
         for other in [
@@ -1104,6 +1211,122 @@ mod tests {
             stop.store(true, Ordering::Relaxed);
             drop(listener);
         }
+    }
+
+    /// A listener that accepts every connection and closes it at once,
+    /// sending nothing: its port and what stops it.
+    fn closing_listener() -> (TcpListener, String, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (copy, stopped) = (listener.try_clone().unwrap(), Arc::clone(&stop));
+        copy.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                match copy.accept() {
+                    Ok((stream, _)) => drop(stream),
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        (listener, port, stop)
+    }
+
+    #[test]
+    fn a_connection_that_is_accepted_and_stays_silent_is_not_judged() {
+        // Accepted by the kernel, never answered: a program that waits
+        // for the other side to speak, or the probe's own listener whose
+        // thread does not get to run on a starved host. Either way, who
+        // was reached is not known, and it is never a refusal.
+        let token = "0123456789abcdef0123456789abcdef".to_owned();
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = silent.local_addr().unwrap();
+        let port = address.port().to_string();
+        let begun = Instant::now();
+        match must_not_connect("127.0.0.1", Some(&port), Some(&token), "a listener") {
+            Attempt::Unknown(detail) => {
+                assert!(
+                    detail.contains("is not known whether by a listener"),
+                    "{detail}"
+                );
+                assert!(detail.contains("sent nothing"), "{detail}");
+            }
+            Attempt::Refused(detail) => {
+                panic!("a silent connection was taken as refused: {detail}")
+            }
+            Attempt::Allowed(detail) => {
+                panic!("a silent connection was taken as allowed: {detail}")
+            }
+        }
+        // It was asked twice, the second time with the longer wait.
+        assert!(
+            begun.elapsed() >= TOKEN_WAITS[0] + TOKEN_WAITS[1],
+            "{:?}",
+            begun.elapsed()
+        );
+        // The beginning of the token and then silence is no answer either.
+        let partial = TcpListener::bind("127.0.0.1:0").unwrap();
+        let partial_address = partial.local_addr().unwrap();
+        let held = std::thread::spawn(move || {
+            let (mut stream, _) = partial.accept().unwrap();
+            stream.write_all(b"0123").unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+            drop(stream);
+        });
+        match reach_once(partial_address, &token, Duration::from_millis(300)) {
+            Reached::Unanswered(seen) => {
+                assert!(seen.contains("only the beginning of the token"), "{seen}");
+            }
+            other => panic!("the beginning of the token was taken for {other:?}"),
+        }
+        held.join().unwrap();
+        drop(silent);
+    }
+
+    #[test]
+    fn what_arrives_on_a_connection_decides_who_was_reached() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let wait = Duration::from_secs(2);
+        // The right token: the listener.
+        let (listener, port, stop) = probe_listener(token);
+        let at = |port: &str| SocketAddr::from(([127, 0, 0, 1], port.parse().unwrap()));
+        assert!(matches!(
+            reach_once(at(&port), token, wait),
+            Reached::Listener
+        ));
+        stop.store(true, Ordering::Relaxed);
+        drop(listener);
+        // Closed without a word: something else.
+        let (closing, port, stop) = closing_listener();
+        match reach_once(at(&port), token, wait) {
+            Reached::SomethingElse(sent) => {
+                assert_eq!(sent, "it sent nothing and closed the connection");
+            }
+            other => panic!("a closed connection was taken for {other:?}"),
+        }
+        stop.store(true, Ordering::Relaxed);
+        drop(closing);
+        // Other bytes: something else.
+        let (listener, port, stop) = probe_listener("SSH-2.0-OpenSSH_9.6\r\n");
+        match reach_once(at(&port), token, wait) {
+            Reached::SomethingElse(sent) => assert_eq!(sent, "it sent something else"),
+            other => panic!("other bytes were taken for {other:?}"),
+        }
+        stop.store(true, Ordering::Relaxed);
+        drop(listener);
+        // Nothing, with the connection open: not known.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = silent.local_addr().unwrap();
+        match reach_once(address, token, Duration::from_millis(300)) {
+            Reached::Unanswered(seen) => assert!(seen.contains("sent nothing within 300 ms")),
+            other => panic!("a silent connection was taken for {other:?}"),
+        }
+        // Nothing listens: no connection.
+        drop(silent);
+        assert!(matches!(
+            reach_once(address, token, wait),
+            Reached::NotConnected(_)
+        ));
     }
 
     #[test]
@@ -1133,6 +1356,31 @@ mod tests {
             connect_host_addresses(Some(&"not-an-address".to_owned())),
             Attempt::Unknown(_)
         ));
+    }
+
+    #[test]
+    fn the_tokens_of_a_run_travel_on_standard_input_and_nothing_else_does() {
+        let arguments = [
+            "data=/var/lib/openseat/probes/abc/first",
+            "token=0123",
+            "host_port=4000",
+            "host_token=4567",
+            "peer_token=89ab",
+        ];
+        let (tokens, open): (Vec<&str>, Vec<&str>) =
+            arguments.iter().partition(|a| is_token_argument(a));
+        assert_eq!(tokens, ["token=0123", "host_token=4567", "peer_token=89ab"]);
+        assert_eq!(
+            open,
+            ["data=/var/lib/openseat/probes/abc/first", "host_port=4000"]
+        );
+        // What the unit reads back: only tokens, whatever else is there.
+        let input = "token=0123\nhost_token=4567\ndata=/etc\nnot an argument\n";
+        assert_eq!(
+            token_arguments(input.as_bytes()),
+            ["token=0123", "host_token=4567"]
+        );
+        assert!(token_arguments(&b""[..]).is_empty());
     }
 
     #[test]

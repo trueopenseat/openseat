@@ -81,12 +81,17 @@ administrator resets the password.
 HTTP 429. Fault: caller.
 
 Too many failed sign-in attempts. Wait, then try again with the right
-password. The response says when.
+password. The response says when. Failed passwords are counted per user
+name and client address, an IPv6 address with its /64 network: machines
+that share one /64 network or one gateway address share the delay for that
+user name.
 
 The same code answers too many wrong codes on the page of `openseat login`,
 too many sign-ins started from one address (through a provider: 300 a
-minute; from the CLI: 10 in 10 minutes, and 10 waiting for approval).
-Wait and try again. Everyone
+minute; from the CLI: 10 in 10 minutes, and 10 waiting for approval, 100
+for a /24 or /48 network), and a server whose places for waiting CLI
+sign-ins are full (see the event `device.pending_full` and
+[sign-in.md](./sign-in.md)). Wait and try again. Everyone
 behind one gateway has the same address for the Hub: if several hundred
 people behind one start provider sign-ins within the same minute, some of
 them see this for the rest of that minute.
@@ -621,8 +626,13 @@ The Hub found neither a result nor a unit for the run. This happens when the
 host restarts while a run is going. A run with `retries` set is tried again;
 otherwise start it again with `openseat run <space>`.
 
-The same code ends a run about which the helper refused to answer 30 times
-in a row; the message has the helper's reason. If the Hub's log then says
+The same code ends a run that the Hub gave up: the helper answered 30 times
+in a row that it knows no run under the run's ids, or still could not say
+how the run ended a minute after its time limit. The message has the
+helper's reason and says "given up and is not tried again". Such a run is
+never retried, because it may still be running: the message says whether
+its unit was stopped. One that "could not be stopped either" runs on until
+its time limit, and its output is not published. If the Hub's log then says
 every hour that the directory of that run could not be removed, see
 "The time limit and the Hub" in [jobs.md](./jobs.md).
 
@@ -706,6 +716,14 @@ What `check` most often names on the `systemd` backend:
     deployments, says so in its log, and probes again after 10 seconds,
     then at growing intervals up to 5 minutes, until a probe decides. It
     needs no restart.
+*   A network check whose detail says a connection "was accepted, and it is
+    not known whether by" the probe's listener, or "was accepted and not
+    answered": something took the connection and sent nothing, twice, the
+    second time after six seconds. That may be another program holding the
+    same port number, or the probe's own listener on a machine too busy to
+    answer. It is never counted as refused, so `check` calls the host not
+    fit. Run `check` again when the machine is quieter; if it stays, look
+    for a program that listens on many ports of the loopback address.
 *   A check that "could not be judged" because the helper could not open a
     TCP listener on the loopback address: the helper's unit must allow
     `AF_INET` and `IPAddressAllow=localhost`, as the packaged
@@ -723,6 +741,10 @@ HTTP 503. Fault: operator.
 The disk of the data directory is full. The operator frees space. The Hub
 removes unused environments after `retention.env_unused` and old logs after
 `retention.logs`; publishers can lower `[retention] versions_kept`.
+
+A run whose output finds the disk full ends `failed` with this code. It is
+not tried again, whatever `retries` says, and the space keeps serving the
+output it served before. Run the job again once there is room.
 
 ### `storage.database_unavailable`
 

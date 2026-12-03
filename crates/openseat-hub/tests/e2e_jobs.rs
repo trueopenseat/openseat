@@ -434,6 +434,26 @@ fn the_bash_fixture_is_detected_deployed_and_its_run_is_followed_to_exit_0() {
     assert!(listed.stdout.contains(&id), "{}", listed.stdout);
     let shown = admin(&hub, None, &["runs", "show", &id]).ok();
     assert!(shown.stdout.contains("succeeded"), "{}", shown.stdout);
+
+    // The space names its last run; a script has no output to serve.
+    let described = api(&hub, "GET", &format!("/api/v1/spaces/{space}")).json();
+    assert_eq!(described["last_run"]["id"], id.as_str(), "{described}");
+    assert_eq!(described["last_run"]["state"], "succeeded", "{described}");
+    assert!(described["last_run"]["reason"].is_null(), "{described}");
+    assert!(described["current_output"].is_null(), "{described}");
+    let status = admin(&hub, None, &["status", "--space", space]).ok();
+    assert!(
+        status
+            .stdout
+            .contains(&format!("last run: {id} succeeded\n")),
+        "{}",
+        status.stdout
+    );
+    assert!(
+        status.stdout.contains("output:   none\n"),
+        "{}",
+        status.stdout
+    );
 }
 
 #[test]
@@ -1090,6 +1110,34 @@ fn a_run_publishes_new_output_and_the_two_newest_outputs_are_always_kept() {
         "{}",
         listed.stdout
     );
+    // The space says which run of which version produced what it
+    // serves, and how its last run ended.
+    let newest = runs(&hub, space);
+    let producer = second[0]["run_id"].as_str().unwrap();
+    assert_eq!(id_of(&newest[0]), producer);
+    let described = api(&hub, "GET", &format!("/api/v1/spaces/{space}")).json();
+    assert_eq!(
+        described["current_output"]["run_id"], producer,
+        "{described}"
+    );
+    assert_eq!(described["current_output"]["version"], 1, "{described}");
+    assert_eq!(described["last_run"]["id"], producer, "{described}");
+    assert_eq!(described["last_run"]["state"], "succeeded", "{described}");
+    let status = admin(&hub, None, &["status", "--space", space]).ok();
+    assert!(
+        status
+            .stdout
+            .contains(&format!("output:   of run {producer} (version 1)\n")),
+        "{}",
+        status.stdout
+    );
+    assert!(
+        status
+            .stdout
+            .contains(&format!("last run: {producer} succeeded\n")),
+        "{}",
+        status.stdout
+    );
 
     // --- beyond `outputs_kept`: never the current or the one before ---
     // An output that was replaced stays for ten minutes, for the requests
@@ -1271,6 +1319,39 @@ fn a_failing_render_over_a_space_with_output_fails_the_deployment_and_changes_no
     assert_eq!(all[0]["reason"], "run.failed");
     assert_eq!(all[0]["trigger"], "deploy");
     assert!(all[0]["output_id"].is_null());
+    // The space still serves the output of the first render, and says
+    // that its last run failed and why.
+    let first_render = id_of(&all[1]);
+    assert_eq!(all[1]["state"], "succeeded");
+    assert_eq!(
+        described["current_output"]["run_id"],
+        first_render.as_str(),
+        "{described}"
+    );
+    assert_eq!(described["current_output"]["version"], 1, "{described}");
+    let failed_render = id_of(&all[0]);
+    assert_eq!(
+        described["last_run"]["id"],
+        failed_render.as_str(),
+        "{described}"
+    );
+    assert_eq!(described["last_run"]["state"], "failed", "{described}");
+    assert_eq!(described["last_run"]["reason"], "run.failed", "{described}");
+    let status = admin(&hub, None, &["status", "--space", space]).ok();
+    assert!(
+        status
+            .stdout
+            .contains(&format!("output:   of run {first_render} (version 1)\n")),
+        "{}",
+        status.stdout
+    );
+    assert!(
+        status
+            .stdout
+            .contains(&format!("last run: {failed_render} failed (run.failed)\n")),
+        "{}",
+        status.stdout
+    );
 }
 
 /// Deploys the hostile fixture with one thing planted in its output.

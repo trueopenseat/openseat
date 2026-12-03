@@ -37,7 +37,7 @@ again on 2026-12-03 with the checks of the upgrade from stage 1 added):
 The upgrade from stage 1 passed on 2026-12-03 in the same rehearsal as
 above: a systemd in private namespaces, `apt-get` replaced by the stand-in,
 `resource_limits` not required. The upgraded Hub adopted the instance of
-stage 1 without restarting it, applied migrations 2, 3 and 4, and the
+stage 1 without restarting it, applied migrations 2, 3 and 4 (the fifth came later), and the
 space was not answered for 7.2 seconds while the Hub restarted. It has not
 yet passed in CI, on a normally booted Ubuntu 24.04 with `apt-get`; until
 it has, an upgrade from stage 1 with the real package manager is not
@@ -166,6 +166,11 @@ What happens, and what the test checks:
     every space of before has its address and that a content session of
     before is still good there. A browser that was in the middle of opening a space while the Hub was
     upgraded is refused once and must open the space again.
+    The fifth migration, `0005_device_prefix.sql`, adds to each waiting
+    sign-in of `openseat login` the wider network it was asked from. A
+    sign-in that waits while the Hub is upgraded counts on its own network
+    until it expires, ten minutes at most
+    (`a_device_code_that_waits_through_the_fifth_migration_gets_its_network_as_its_prefix`).
 *   **The configuration and the keys are untouched**: content, owner, mode
     and time of change of every file under `/etc/openseat`, and owner and
     mode of every directory. The package may add a directory there: from
@@ -211,6 +216,15 @@ they do.
 
 If a deployment was in progress when the Hub stopped, it is marked failed
 with `deploy.interrupted`. Deploy again.
+
+People may keep the `openseat` client of stage 1 after the Hub is upgraded.
+It works without the new commands: it signs in with a password, deploys,
+and shows the status and the logs of a space, and deletes it.
+`tests/e2e/stage1-client.sh` builds that client from the last commit of
+stage 1 and runs those commands against the Hub of the checkout, with the
+`process` backend in `subdomain` mode. The `package` job of CI runs it, and
+only that run shows it for a given commit. A client of stage 1 cannot read
+a Hub in `host` mode (see [host-mode.md](./host-mode.md)).
 
 ## If the upgrade fails
 

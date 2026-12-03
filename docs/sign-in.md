@@ -115,8 +115,11 @@ one address, such as an office or a campus behind one gateway; a start
 costs the Hub little, because the provider is asked once in 5 seconds at
 most however many sign-ins start. The count is kept in memory by the one
 Hub process, for 10 000 addresses at a time. When more than that start
-sign-ins within one minute, the further ones are not counted and not
-refused.
+sign-ins within one minute, each further address is counted with its wider
+network, a /24 of IPv4 or a /48 of IPv6, which may start 3 000 a minute,
+for 10 000 such networks at a time; beyond those the further ones are not
+counted and not refused. A table kept full is looked through for counts
+that have ended at most 20 times a minute, not at every start.
 
 For `type = "oauth2"` there is no signed token. The Hub exchanges the code
 and asks `userinfo_url` who signed in, with the access token. `subject_claim`
@@ -279,20 +282,36 @@ What the Hub does about the weak points of this grant:
     from, the scopes asked for, and the account that would be granted.
     Only the Approve button grants.
 *   Five wrong codes delay the person's next try, as failed passwords do.
-    Both are counted per account and client address, an IPv6 address
-    with its /64 network.
+    Wrong codes are counted per account and client address, failed
+    passwords per user name and client address; an IPv6 address is
+    counted with its /64 network for both.
     Typing a right code in between does not reset the count, and neither
     does a decision, Approve or Deny. The count is forgotten an hour
     after the last delay has passed.
 *   One address can start 10 sign-ins in 10 minutes and have 10 waiting
     for approval; beyond that `openseat login` gets `auth.throttled`. An
-    IPv6 address is counted with its /64 network. At most 10 000 sign-ins
-    of all clients wait for approval at one time. A further one is not
-    refused: the oldest waiting sign-in of the address that has the most
-    waiting expires for it, and its `openseat login` says that the code
-    expired. So somebody with many addresses cannot keep others from
-    signing in, but while they try, a code that waits long can expire
-    before its ten minutes are over. Run `openseat login` again.
+    IPv6 address is counted with its /64 network. The addresses of one
+    wider network, a /24 of IPv4 or a /48 of IPv6, can have 100 waiting
+    together; one customer of a provider commonly holds all of such a
+    network.
+*   At most 10 000 sign-ins of all clients wait for approval at one time.
+    A further one is not refused at first: the oldest waiting sign-in of
+    the wider network that has the most waiting expires for it, and its
+    `openseat login` says that the code expired. At most 60 sign-ins
+    expire this way in a minute. Beyond that a start gets `auth.throttled`
+    with a wait of 60 seconds, and nothing expires for it. When a waiting
+    sign-in has expired for another, or a start was refused for this, the
+    Hub records the event `device.pending_full`, at most once a minute,
+    with how many expired (`evicted`) and how many were refused
+    (`refused`) since the event before.
+*   What remains: somebody who holds 100 wider networks, such as 100 /48s
+    of IPv6, can fill every place. They then make up to 60 waiting
+    sign-ins of others expire each minute, and for the rest of each
+    minute nobody can start a sign-in. A sign-in that waits long can
+    expire before its ten minutes are over; run `openseat login` again.
+    Sign-in with a password and through a provider in the browser are not
+    affected. The counts of expired codes and refused starts are kept in
+    memory by the one Hub process; the waiting codes are in the database.
 *   The label is shown without invisible characters and characters that
     change the direction of text, and is cut to 50 characters.
 *   The `admin` scope (`openseat login --admin`) can be approved only by an
@@ -324,6 +343,15 @@ A sign-in through the provider fails with `auth.provider_unavailable` and a
 page that names the provider. Sessions and tokens that exist keep working:
 the Hub does not ask the provider about them. Accounts with a local
 password can sign in, under the rule of `auth.local`.
+
+Failed passwords are counted per user name and client address, an IPv6
+address with its /64 network. After five in a row, each further try of that
+user name from that address waits a delay that starts at one second and
+doubles, up to five minutes; the count is forgotten an hour after the last
+delay has passed. Machines that share one /64 network, or one IPv4 address
+behind a gateway, share that count: when one of them keeps typing a wrong
+password for an account, the others wait too before they can sign in as
+that account. Other accounts, and other networks, are not held up.
 
 ## The id and the issuer
 

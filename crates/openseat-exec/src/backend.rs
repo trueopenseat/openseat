@@ -476,11 +476,12 @@ pub trait Backend: Send + Sync + 'static {
     /// its program, or lost. It can be asked at any time, also by a Hub
     /// that did not start the run.
     ///
-    /// An error is one of two kinds. With the code `run.lost` the backend
-    /// was reached and refuses to say anything about this run; a caller
-    /// that gets that answer again and again gives the run up. Any other
-    /// error means the backend could not be asked at the moment, and says
-    /// nothing about the run: ask again.
+    /// An error is one of three kinds. With the code `run.lost` the
+    /// backend was reached and its record says that it knows no run under
+    /// these ids; a caller that gets that answer again and again gives the
+    /// run up. With `isolation.protection_missing` the backend cannot be
+    /// reached. Any other error means the backend was reached and could
+    /// not find out. The last two say nothing about the run: ask again.
     fn run_status(&self, run: &RunRef) -> impl Future<Output = Result<RunStatus>> + Send;
 
     /// Ends a run that is still going: asks, then ends it by force after

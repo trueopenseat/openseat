@@ -520,14 +520,57 @@ sessions, against the real programs.
 - `tests/e2e/upgrade.sh` takes `OPENSEAT_E2E_OLD_SOURCE`, the source of the
   old package, and checks that the old Hub applied that source's migrations
   and the new Hub all of its own. CI runs it a second time, from a package
-  built from the last commit of stage 1: the upgrade applies migrations 2,
-  3 and 4 to a database with a space in use, the space is answered at its
+  built from the last commit of stage 1: the upgrade applies migrations 2
+  to 5 to a database with a space in use, the space is answered at its
   address in `addresses`, a job is deployed, the local administrator signs
   in again, the job runs, and the way back restores the backup.
   `docs/upgrade.md` says that tokens from before jobs have no `run` scope,
   so publishers sign in again. The upgrade from stage 1 passed in a
   rehearsal in a systemd in private namespaces with a stand-in for
   `apt-get`; it has not yet run in CI.
+
+### Changed after the review of stage 2a
+
+- A probe no longer takes a connection that was accepted and stayed
+  silent for reaching its listener, nor for being refused. From the host,
+  the helper then asks who holds the port. A port held by another program
+  of the host means that something else answered; a port held by the unit,
+  or by nothing on the host, means that the unit was reached; a holder
+  the helper cannot name leaves the attempt `unknown` after a second wait.
+- The tokens of a probe run reach the probe unit on its standard input,
+  no longer as arguments of its command, which every user of the host can
+  read.
+- A run counts toward being given up only when the helper says it does
+  not know the run under these ids (the new code `other_run`). Other
+  errors neither count nor clear the count; a run whose status cannot be
+  read at all is given up once its time limit has surely ended it. A run
+  that was given up is not tried again whatever `retries` says, and its
+  output is never published, also when its unit ends later. Its message
+  says whether the unit could be stopped. See `docs/jobs.md`.
+- A run whose output finds the disk or a quota full, while the helper
+  copies it or the Hub stores or publishes it, ends `failed` with
+  `storage.no_space`. It is not tried again, and the space keeps serving
+  what it served.
+- The pending sign-ins of `openseat login` are capped at 100 for one /24
+  of IPv4 or /48 of IPv6 together. When all 10 000 places are taken, the
+  code that makes room comes from the wider network with the most waiting,
+  at most 60 a minute; beyond that a start gets `auth.throttled`. The
+  event `device.pending_full` tells the operator, at most once a minute.
+  The database has a fifth migration, `0005_device_prefix.sql`.
+- The limit on sign-ins through a provider counts a newcomer to its full
+  table of addresses with its /24 or /48 network, and no longer lets it
+  through uncounted. The table is looked through for ended counts at most
+  20 times a minute.
+- `docs/sign-in.md` says that failed passwords are counted per user name
+  and /64; `docs/jobs.md` that a script with `retries` must be safe to run
+  again. `docs/host-mode.md` is new and in the README's table.
+- Tests: a run waits for room in the host budget; `openseat status`,
+  `current_output` and `last_run` after runs; the stop of an idle instance
+  of one user, with its cause and its time; the exact status of a reserved
+  path in `host` mode. `tests/e2e/stage1-client.sh`, run by the `package`
+  job of CI, drives the client of stage 1 against this Hub: sign in with a
+  password, deploy, status, logs, delete. Run once on a development
+  machine, it passed and needed no change.
 
 ### Not in this state
 

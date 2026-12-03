@@ -313,3 +313,7 @@ jobs:
       # way back is the backup.
       - name: Upgrade from stage 1 and roll back
         run: OPENSEAT_E2E_OLD_SOURCE="$GITHUB_WORKSPACE/../openseat-stage-1" tests/e2e/upgrade.sh target/dist-stage-1 target/dist-next
+      # The `openseat` client of stage 1, built from its last commit, against
+      # this Hub: sign in, deploy, status, logs, delete.
+      - name: The client of stage 1 against this Hub
+        run: tests/e2e/stage1-client.sh

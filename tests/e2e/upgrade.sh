@@ -23,7 +23,7 @@
 # the old Hub applied exactly its own, and the new Hub, when it started,
 # all of its own. CI builds the old package from the last commit of stage 1,
 # which has migration 1 only, so the upgrade applies the migrations of
-# stage 2a (2, 3 and 4) to a database with a space in use:
+# stage 2a (2 to 5) to a database with a space in use:
 #
 #   git worktree add ../stage-1 779cd4f0bb07bd62eff971518a4fe264320250b9
 #   (cd ../stage-1 && scripts/build-release.sh --out "$PWD/target/dist-stage-1")

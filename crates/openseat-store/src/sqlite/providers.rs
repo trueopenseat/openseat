@@ -20,6 +20,32 @@ fn record_from(row: &SqliteRow) -> StoreResult<ProviderRecord> {
     })
 }
 
+/// The pending codes of one `client_prefix`: `?1` the prefix, `?2` now.
+const PENDING_FROM_PREFIX: &str = "SELECT COUNT(*) FROM device_codes
+     WHERE client_prefix = ?1 AND state = 'pending' AND expires_at > ?2";
+
+/// The pending codes of everyone: `?1` now.
+const PENDING: &str =
+    "SELECT COUNT(*) FROM device_codes WHERE state = 'pending' AND expires_at > ?1";
+
+/// Expires the oldest pending code of the `client_prefix` with the most
+/// pending codes, and of those the one with the oldest code: `?1` now.
+/// Both reads are of the index `device_codes_pending_prefix` alone, which
+/// holds only pending codes, so the cost is one pass over at most the
+/// codes that wait.
+const EVICT: &str = "UPDATE device_codes
+     SET updated_at = ?1, revision = revision + 1, expires_at = ?1
+     WHERE id = (
+        SELECT id FROM device_codes INDEXED BY device_codes_pending_prefix
+        WHERE state = 'pending' AND expires_at > ?1 AND client_prefix = (
+            SELECT client_prefix FROM device_codes INDEXED BY device_codes_pending_prefix
+            WHERE state = 'pending' AND expires_at > ?1
+            GROUP BY client_prefix
+            ORDER BY COUNT(*) DESC, MIN(created_at), client_prefix
+            LIMIT 1)
+        ORDER BY created_at, id
+        LIMIT 1)";
+
 fn device_code_from(row: &SqliteRow) -> StoreResult<DeviceCode> {
     Ok(DeviceCode {
         id: parsed(row, "id")?,
@@ -31,6 +57,7 @@ fn device_code_from(row: &SqliteRow) -> StoreResult<DeviceCode> {
         label: get(row, "label")?,
         client_addr: parsed(row, "client_addr")?,
         client_net: get(row, "client_net")?,
+        client_prefix: get(row, "client_prefix")?,
         scopes: json(row, "scopes")?,
         user_id: parsed_opt(row, "user_id")?,
         state: word(row, "state", DeviceCodeState::parse)?,
@@ -44,9 +71,9 @@ fn insert_device_code_query(
 ) -> sqlx::query::Query<'static, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'static>> {
     sqlx::query(
         "INSERT INTO device_codes (id, created_at, updated_at, revision,
-            device_code_hash, user_code_hash, label, client_addr, client_net, scopes, user_id,
-            state, last_polled_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            device_code_hash, user_code_hash, label, client_addr, client_net, client_prefix,
+            scopes, user_id, state, last_polled_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(code.id.to_string())
@@ -58,6 +85,7 @@ fn insert_device_code_query(
     .bind(code.label.clone())
     .bind(code.client_addr.to_string())
     .bind(code.client_net.clone())
+    .bind(code.client_prefix.clone())
     .bind(scopes_text(&code.scopes))
     .bind(code.user_id.map(|u| u.to_string()))
     .bind(code.state.as_str())
@@ -240,41 +268,32 @@ impl ProviderRepo for SqliteStore {
         if u64::try_from(pending_from_net).unwrap_or(u64::MAX) >= limit.max_pending_from_net {
             return Ok(DeviceStart::TooManyFromNet);
         }
-        let pending: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM device_codes WHERE state = 'pending' AND expires_at > ?",
-        )
-        .bind(now)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_error)?;
+        let pending_from_prefix: i64 = sqlx::query_scalar(PENDING_FROM_PREFIX)
+            .bind(&code.client_prefix)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        if u64::try_from(pending_from_prefix).unwrap_or(u64::MAX) >= limit.max_pending_from_prefix {
+            return Ok(DeviceStart::TooManyFromNet);
+        }
+        let pending: i64 = sqlx::query_scalar(PENDING)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_error)?;
         // Room for one more. Normally one code goes; more only when the
         // limit was lowered.
         let over = u64::try_from(pending)
             .unwrap_or(u64::MAX)
             .saturating_add(1)
             .saturating_sub(limit.max_pending);
+        if over > 0 && !limit.may_evict {
+            return Ok(DeviceStart::Busy);
+        }
         let mut evicted = 0;
         for _ in 0..over {
-            // The oldest code of the network with the most pending codes.
-            let changed = execute(
-                sqlx::query(
-                    "UPDATE device_codes
-                     SET updated_at = ?1, revision = revision + 1, expires_at = ?1
-                     WHERE id = (
-                        SELECT id FROM device_codes
-                        WHERE state = 'pending' AND expires_at > ?1 AND client_net = (
-                            SELECT client_net FROM device_codes
-                            WHERE state = 'pending' AND expires_at > ?1
-                            GROUP BY client_net
-                            ORDER BY COUNT(*) DESC, MIN(created_at), client_net
-                            LIMIT 1)
-                        ORDER BY created_at, id
-                        LIMIT 1)",
-                )
-                .bind(now),
-                &mut *tx,
-            )
-            .await?;
+            let changed = execute(sqlx::query(EVICT).bind(now), &mut *tx).await?;
             if changed == 0 {
                 break;
             }
@@ -423,5 +442,54 @@ impl ProviderRepo for SqliteStore {
             &self.writer,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sqlite::SqliteStore;
+    use sqlx::Row;
+
+    /// What SQLite will do for `sql`, one step per line.
+    async fn plan(store: &SqliteStore, sql: &str) -> String {
+        let rows = sqlx::query(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .bind(0_i64)
+            .bind(0_i64)
+            .fetch_all(&store.writer)
+            .await
+            .unwrap();
+        rows.iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn the_counts_and_the_choice_of_a_code_to_make_room_read_the_index_of_pending_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("hub.db"), 0)
+            .await
+            .unwrap();
+        for sql in [PENDING_FROM_PREFIX, PENDING] {
+            let plan = plan(&store, sql).await;
+            assert!(
+                plan.contains("USING COVERING INDEX device_codes_pending_prefix"),
+                "{sql}:\n{plan}"
+            );
+        }
+        // The choice of the network reads the index alone; the code of that
+        // network is found by the index too, and only its rows are read.
+        let plan = plan(&store, EVICT).await;
+        assert!(
+            plan.contains("USING COVERING INDEX device_codes_pending_prefix"),
+            "{plan}"
+        );
+        assert!(
+            plan.contains("USING INDEX device_codes_pending_prefix (client_prefix=?)"),
+            "{plan}"
+        );
+        assert!(!plan.contains("SCAN device_codes\n"), "{plan}");
+        assert!(!plan.ends_with("SCAN device_codes"), "{plan}");
     }
 }

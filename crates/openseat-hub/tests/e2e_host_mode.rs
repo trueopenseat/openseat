@@ -249,7 +249,8 @@ fn applications_are_served_under_their_prefix_on_the_one_content_host() {
         format!("{kit}/.openseat/callback"),
     ] {
         let reply = get(&hub, &path, &auth);
-        assert_ne!(reply.status, 200, "{path}");
+        // The Hub answers: nothing is here.
+        assert_eq!(reply.status, 404, "{path}: {}", reply.text());
         assert!(
             !reply.text().contains("\"detail\""),
             "{path} was answered by the application: {}",

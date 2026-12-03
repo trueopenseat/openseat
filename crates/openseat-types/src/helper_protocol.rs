@@ -295,6 +295,12 @@ pub enum HelperErrorCode {
     Refused,
     /// The helper tried and the system said no.
     Failed,
+    /// The run and the instance id do not belong together: the helper's
+    /// record says that this instance id was started for another run, or
+    /// this run under another instance id. The only answer about a run
+    /// that says it is not the run asked about; every other refusal of a
+    /// question about a run means the helper could not find out.
+    OtherRun,
 }
 
 /// The result of a request.

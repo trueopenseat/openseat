@@ -29,7 +29,8 @@ use openseat_types::id::{InstanceId, SpaceId};
 use openseat_types::paths::{Layout, build_unit, instance_unit, run_unit};
 use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
 use protocol::{
-    ENV_FILE_NAME, Operation, ProbeCheck, ProbeOutcome, ProbeScope, Procedure, UnitInfo, UnitState,
+    ENV_FILE_NAME, HelperErrorCode, Operation, ProbeCheck, ProbeOutcome, ProbeScope, Procedure,
+    UnitInfo, UnitState,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -467,11 +468,17 @@ impl Backend for SystemdBackend {
     async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
         match self.client.run_status(run.run_id, &run.instance_id).await {
             Ok(status) => Ok(status),
-            // The helper was reached and will not say: that is an answer
-            // about the run. Anything else is no answer at all.
-            Err(refused @ HelperError::Refused { .. }) => {
-                Err(Error::new(ErrorCode::RunLost, refused.to_string()))
-            }
+            // The helper's record says these ids are not one run: that is
+            // an answer about the run. Every other refusal (systemd could
+            // not be asked, a file could not be read, the helper is of
+            // another version) means it could not find out, and is no
+            // answer at all.
+            Err(
+                refused @ HelperError::Refused {
+                    code: HelperErrorCode::OtherRun,
+                    ..
+                },
+            ) => Err(Error::new(ErrorCode::RunLost, refused.to_string())),
             Err(other) => Err(other.into()),
         }
     }
@@ -1032,10 +1039,10 @@ mod tests {
             run_id: openseat_types::id::RunId::new(),
             instance_id: InstanceId::new(),
         };
-        // Reached, and it refuses: an answer about the run, which a
-        // caller counts.
+        // Reached, and its record says these ids are not one run: an
+        // answer about the run, which a caller counts.
         let helper = FakeHelper::start(Arc::new(|_| Outcome::Error {
-            code: HelperErrorCode::Refused,
+            code: HelperErrorCode::OtherRun,
             message: "this instance id was not started for this run".into(),
         }));
         let backend = SystemdBackend::new(
@@ -1046,6 +1053,28 @@ mod tests {
         let err = backend.run_status(&run).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::RunLost);
         assert!(err.message.contains("was not started for this run"));
+        // Reached, and it could not find out: systemd did not answer, a
+        // file could not be read, the request was not understood. None of
+        // that is an answer about the run.
+        for code in [
+            HelperErrorCode::Failed,
+            HelperErrorCode::Refused,
+            HelperErrorCode::Invalid,
+            HelperErrorCode::NotFound,
+            HelperErrorCode::UnsupportedVersion,
+        ] {
+            let helper = FakeHelper::start(Arc::new(move |_| Outcome::Error {
+                code,
+                message: "systemd did not answer: Too many open files".into(),
+            }));
+            let backend = SystemdBackend::new(
+                layout.clone(),
+                HelperClient::new(&helper.socket),
+                BuildSettings::default(),
+            );
+            let err = backend.run_status(&run).await.unwrap_err();
+            assert_ne!(err.code, ErrorCode::RunLost, "{code:?}");
+        }
         // Not reached: no answer about the run.
         let backend = SystemdBackend::new(
             layout,

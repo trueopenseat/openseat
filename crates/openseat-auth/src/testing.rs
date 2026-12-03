@@ -56,6 +56,17 @@ impl Recorder {
             .collect()
     }
 
+    /// The details of the events of one kind, in order.
+    pub fn details(&self, kind: &str) -> Vec<serde_json::Value> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == kind)
+            .map(|e| e.detail.clone())
+            .collect()
+    }
+
     pub fn count(&self, kind: &str) -> usize {
         self.kinds().iter().filter(|k| *k == kind).count()
     }

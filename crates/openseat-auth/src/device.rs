@@ -8,7 +8,7 @@
 
 use crate::accounts::{Callback, ProviderStart, seconds};
 use crate::flow::Reauthentication;
-use crate::limit::{client_net, counted_addr};
+use crate::limit::{client_net, client_prefix, counted_addr};
 use crate::local::{FREE_FAILURES, POLICY, delay_after, throttled};
 use crate::provider::{External, ExternalIdentity};
 use crate::token::{DEFAULT_TOKEN_LIFE, token_detail};
@@ -29,6 +29,7 @@ use openseat_types::event::Event;
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::json;
 use std::net::IpAddr;
+use std::sync::Mutex;
 
 /// How long both codes can be used.
 pub const DEVICE_CODE_LIFE: Millis = EXPIRES_IN_SECONDS as Millis * SECOND;
@@ -41,12 +42,23 @@ pub const START_WINDOW: Millis = 10 * MINUTE;
 /// The most device codes one client address may have waiting for a
 /// decision at one time, counted like the starts.
 pub const MAX_PENDING_PER_NET: u64 = 10;
+/// The most device codes the addresses of one wider network, a /24 of
+/// IPv4 or a /48 of IPv6, may have waiting at one time together.
+pub const MAX_PENDING_PER_PREFIX: u64 = 100;
 /// The most device codes of all clients that may wait for a decision at
 /// one time. A code waits ten minutes at most. A start beyond this is
-/// not refused: the oldest waiting code of the address that has the most
-/// waiting expires for it, so that many addresses in one hand cannot
-/// keep everyone else from signing in.
+/// not refused at first: the oldest waiting code of the wider network
+/// that has the most waiting expires for it, so that many addresses in
+/// one hand cannot keep everyone else from signing in.
 pub const MAX_PENDING: u64 = 10_000;
+/// The most waiting codes that may expire in one minute to make room.
+/// Beyond it a start is refused with `auth.throttled` until the minute
+/// has passed: whoever fills every place again and again then holds up
+/// new sign-ins for a while, but cannot expire everyone's codes at once.
+pub const EVICTIONS_PER_MINUTE: u64 = 60;
+/// How long the start of a sign-in is told to wait when no place can be
+/// made for its code.
+const BUSY_RETRY_SECONDS: i64 = 60;
 /// A sign-in again at the provider counts for this long.
 pub const FRESH_SIGN_IN: Millis = 5 * MINUTE;
 /// The most scopes one request may ask for.
@@ -117,6 +129,64 @@ fn parse_scopes(stored: &[String]) -> Vec<TokenScope> {
     stored.iter().filter_map(|s| s.parse().ok()).collect()
 }
 
+/// What the cap on waiting codes has done: the codes it made expire in
+/// the current minute, which [`EVICTIONS_PER_MINUTE`] bounds, and what it
+/// did since it was last reported in the event `device.pending_full`.
+/// Kept in memory, like the limit on starts.
+#[derive(Default)]
+pub(crate) struct Evictions {
+    state: Mutex<EvictionState>,
+}
+
+#[derive(Default)]
+struct EvictionState {
+    /// The start of the current minute, and the codes expired in it.
+    minute: Millis,
+    in_minute: u64,
+    /// Codes expired, and starts refused, that no event reported yet.
+    evicted: u64,
+    refused: u64,
+    reported_at: Option<Millis>,
+}
+
+impl Evictions {
+    fn state(&self) -> std::sync::MutexGuard<'_, EvictionState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether a waiting code may expire now to make room for another.
+    pub(crate) fn may_evict(&self, now: Millis) -> bool {
+        let mut state = self.state();
+        if now < state.minute || now - state.minute >= MINUTE {
+            state.minute = now;
+            state.in_minute = 0;
+        }
+        state.in_minute < EVICTIONS_PER_MINUTE
+    }
+
+    /// Counts what one start did. Returns the codes expired and the
+    /// starts refused since the last report when a report is due: at
+    /// most one a minute. What happens after a report is told in the next.
+    pub(crate) fn note(&self, now: Millis, evicted: u64, refused: u64) -> Option<(u64, u64)> {
+        let mut state = self.state();
+        state.in_minute = state.in_minute.saturating_add(evicted);
+        state.evicted = state.evicted.saturating_add(evicted);
+        state.refused = state.refused.saturating_add(refused);
+        match state.reported_at {
+            Some(at) if now >= at && now - at < MINUTE => None,
+            _ => {
+                state.reported_at = Some(now);
+                Some((
+                    std::mem::take(&mut state.evicted),
+                    std::mem::take(&mut state.refused),
+                ))
+            }
+        }
+    }
+}
+
 fn new_user_code() -> Result<String> {
     let mut bytes = [0u8; USER_CODE_LEN];
     getrandom::fill(&mut bytes).map_err(crate::internal)?;
@@ -165,6 +235,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 label: label.clone(),
                 client_addr,
                 client_net: client_net(client_addr),
+                client_prefix: client_prefix(client_addr),
                 scopes: scopes.iter().map(ToString::to_string).collect(),
                 user_id: None,
                 state: DeviceCodeState::Pending,
@@ -175,7 +246,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 since: now - START_WINDOW,
                 max_from_net: STARTS_PER_WINDOW,
                 max_pending_from_net: MAX_PENDING_PER_NET,
+                max_pending_from_prefix: MAX_PENDING_PER_PREFIX,
                 max_pending: MAX_PENDING,
+                may_evict: self.inner.evictions.may_evict(now),
             };
             match store.start_device_code(&row, now, limit).await {
                 Ok(DeviceStart::TooManyFromNet) => {
@@ -189,7 +262,21 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     )
                     .with_detail(json!({ "retry_after_seconds": seconds })));
                 }
-                Ok(DeviceStart::Stored { .. }) => {
+                Ok(DeviceStart::Busy) => {
+                    self.report_full(now, 0, 1);
+                    return Err(Error::new(
+                        ErrorCode::AuthThrottled,
+                        format!(
+                            "Too many sign-ins are waiting on this server. Wait \
+                             {BUSY_RETRY_SECONDS} seconds and try again."
+                        ),
+                    )
+                    .with_detail(json!({ "retry_after_seconds": BUSY_RETRY_SECONDS })));
+                }
+                Ok(DeviceStart::Stored { evicted }) => {
+                    if evicted > 0 {
+                        self.report_full(now, evicted, 0);
+                    }
                     return Ok(DeviceResponse {
                         device_code,
                         user_code: display_user_code(&user_code),
@@ -206,6 +293,20 @@ impl<S: Store + Clone + 'static> Auth<S> {
             }
         }
         Err(crate::internal("no unused user code was found"))
+    }
+
+    /// Counts what the cap on waiting codes did, and records the event
+    /// `device.pending_full` when one is due.
+    fn report_full(&self, now: Millis, evicted: u64, refused: u64) {
+        if let Some((evicted, refused)) = self.inner.evictions.note(now, evicted, refused) {
+            let mut event = Event::new("device.pending_full", now);
+            event.detail = json!({
+                "evicted": evicted,
+                "refused": refused,
+                "max_pending": MAX_PENDING,
+            });
+            self.record(event);
+        }
     }
 
     /// The pending request a signed-in user's typed code names, and the

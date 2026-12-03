@@ -265,6 +265,8 @@ pub(crate) struct Inner<S> {
     pub(crate) providers: Vec<Arc<External>>,
     /// Counts the sign-ins each client address starts at a provider.
     pub(crate) starts: limit::StartLimiter,
+    /// What the cap on waiting device codes did.
+    pub(crate) evictions: device::Evictions,
 }
 
 /// Everything about sign-in and access, over one store.
@@ -315,6 +317,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 sealer,
                 providers,
                 starts: limit::StartLimiter::default(),
+                evictions: device::Evictions::default(),
                 config,
             }),
         })

@@ -68,7 +68,7 @@ A run is one execution. It has an id, a state, and a log.
 | `failed` | The program exited with another code, was ended by a signal, or its output was refused. `reason` says which. |
 | `timed_out` | It ran longer than `run_timeout` and was ended. |
 | `cancelled` | Someone cancelled it. |
-| `lost` | The Hub found neither a result nor a running program. |
+| `lost` | The Hub found neither a result nor a running program, or gave the run up because the helper could not say how it was doing. |
 
 A run that did not succeed has a `reason`, one of the `run.*` codes of
 [troubleshooting.md](./troubleshooting.md#runs).
@@ -177,8 +177,15 @@ spaces take turns: the space whose run started longest ago goes first.
 seconds, then 60, then 120, doubling each time. The new run has `retry_of`
 and a higher `attempt`. A run that timed out, was cancelled, was killed for
 its memory, or whose output was refused or too large is never tried again:
-the same would happen. The render of a deployment is not tried again; the
+the same would happen. Nor is a run whose output found the disk full
+(`storage.no_space`): a retry at once would find it full too. Nor is a run the Hub gave up without seeing it end
+([below](#the-time-limit-and-the-hub)): it may still be running. The render of a deployment is not tried again; the
 deployment fails.
+
+A script with `retries` must be safe to run again. A run that failed or was
+lost may have done part of its work, such as sending mail or writing to a
+database, before it ended, and the retry does it again from the start.
+Check first whether the work is already done, or leave `retries` at `0`.
 
 These settings can be changed without a deployment, with
 `openseat settings set`. No render follows a change of settings.
@@ -203,10 +210,28 @@ was given to; the hourly pass reports that directory each time, and an
 administrator removes it (`rm -rf <data>/runs/<run id>` as root, when no
 unit `openseat-r-*` runs).
 
-If the helper is reached and refuses 30 times in a row to say how a run is
-doing, about a quarter of a minute, the Hub gives the run up as `lost`, so
-that its space can run again. A helper that cannot be reached is asked
-until it answers, and the run goes on meanwhile.
+If the helper answers 30 times in a row, about a quarter of a minute, that
+it knows no run under the run's ids, the Hub gives the run up as `lost`, so
+that its space can run again. Any other trouble of the helper's (systemd
+does not answer, a file cannot be read, too many open files) is no answer
+about the run: the Hub asks again, for as long as it takes, and the run goes
+on meanwhile. Only when the helper still cannot say how the run ended a
+minute after the run's time limit and the 10 seconds of a stop, when its
+unit has surely been ended by that limit, does the Hub give it up as `lost`.
+A helper that cannot be reached at all is asked until it answers, also
+after that: the result waits on the disk.
+
+A run that was given up is **not** tried again, whatever `retries` says:
+nobody knows how far it got, and its unit may still be running. The Hub
+asks the helper to stop the unit. If that is refused too, the unit runs on
+until its time limit with nobody watching it, and its output is never
+published. The operator sees the run as `lost` with `run.lost`, and its
+message says "given up and is not tried again" and either "it was stopped"
+or "it could not be stopped either, so it may still be running until its
+time limit; its output is not published". `systemctl list-units
+'openseat-r-*'` on the host shows such a unit while it runs; it can be
+stopped with `systemctl stop`. Its directory is removed by the hourly pass
+once the unit has ended (see below).
 
 ### Directories of runs that are left behind
 
@@ -250,6 +275,12 @@ An output must have an index file: `index.html`, or exactly one HTML file at
 its top. Without one it is refused.
 
 A refused output is removed. The space keeps serving what it served.
+
+When the disk, or a quota of the Hub's user, is full while the output is
+copied, stored or published, the run ends `failed` with `storage.no_space`
+and is not tried again. Its output and the part already copied are removed,
+and the space keeps serving what it served. The operator frees space; the
+publisher then runs the job again with `openseat run`.
 
 On the `systemd` backend the root helper makes the check after the run's
 unit has ended, and hands the output over as a copy:

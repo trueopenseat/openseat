@@ -316,7 +316,14 @@ fn main() -> ExitCode {
     }
     if args.peek().is_some_and(|a| a == "probe-inside") {
         args.next();
-        let arguments: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+        let mut arguments: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+        // The tokens of the run come on standard input. The children of
+        // the process-limit attempt (`sleep`) read nothing.
+        if arguments.first().is_some_and(|role| role != "sleep") {
+            arguments.extend(openseat_helper::probe::token_arguments(
+                std::io::stdin().lock(),
+            ));
+        }
         return ExitCode::from(openseat_helper::probe::run_inside(&arguments));
     }
     eprintln!("{NOTICE}");

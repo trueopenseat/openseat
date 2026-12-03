@@ -563,17 +563,21 @@ pub async fn device_code_starts<S: Store>(store: &S) {
         since: T0,
         max_from_net: 2,
         max_pending_from_net: 10,
+        max_pending_from_prefix: 10,
         max_pending: 3,
+        may_evict: true,
     };
-    // A code of the network `net`, created `at` after the first.
+    // A code of the network `net`, created `at` after the first. Each
+    // network here is the only one of its wider network.
     let from = |device: &str, user: &str, net: &str, at: i64| DeviceCode {
         client_net: net.to_owned(),
+        client_prefix: format!("{net} (wider)"),
         created_at: T0 + at,
         ..device_code(device, user)
     };
     const STORED: DeviceStart = DeviceStart::Stored { evicted: 0 };
     // One code of this network exists; the second is the last.
-    let first = device_code("device-1", "user-1");
+    let first = from("device-1", "user-1", "192.0.2.7", 0);
     store.insert_device_code(&first).await.unwrap();
     assert_eq!(
         store
@@ -710,6 +714,74 @@ pub async fn device_code_starts<S: Store>(store: &S) {
             .await,
         Err(StoreError::NameTaken)
     );
+
+    // The wider network. Later, when every code of above has expired.
+    let later = T0 + 2_000_000;
+    let wide = DeviceStartLimit {
+        since: later,
+        max_from_net: 10,
+        max_pending_from_net: 10,
+        max_pending_from_prefix: 2,
+        max_pending: 3,
+        may_evict: true,
+    };
+    let of = |name: &str, net: &str, prefix: &str, at: i64| DeviceCode {
+        client_net: net.to_owned(),
+        client_prefix: prefix.to_owned(),
+        created_at: later + at,
+        updated_at: later + at,
+        expires_at: later + at + 600_000,
+        ..device_code(&format!("device-{name}"), &format!("user-{name}"))
+    };
+    let start = async |code: &DeviceCode, limit: DeviceStartLimit| {
+        store
+            .start_device_code(code, code.created_at, limit)
+            .await
+            .unwrap()
+    };
+    // Codes of many networks of one prefix count together.
+    let w1 = of("w1", "192.0.2.1", "192.0.2.0/24", 0);
+    assert_eq!(start(&w1, wide).await, STORED);
+    let w2 = of("w2", "192.0.2.2", "192.0.2.0/24", 1);
+    assert_eq!(start(&w2, wide).await, STORED);
+    let w3 = of("w3", "192.0.2.3", "192.0.2.0/24", 2);
+    assert_eq!(start(&w3, wide).await, DeviceStart::TooManyFromNet);
+    assert_eq!(store.device_code(w3.id).await.unwrap(), None);
+    // Every place is taken now. The prefix with the most pending codes
+    // makes room, although each of its networks has only one.
+    let w4 = of("w4", "198.51.100.1", "198.51.100.0/24", 3);
+    assert_eq!(start(&w4, wide).await, STORED);
+    let w5 = of("w5", "203.0.113.1", "203.0.113.0/24", 4);
+    assert_eq!(start(&w5, wide).await, DeviceStart::Stored { evicted: 1 });
+    assert_eq!(
+        store.device_code(w1.id).await.unwrap().unwrap().expires_at,
+        later + 4
+    );
+    for kept in [&w2, &w4, &w5] {
+        assert_eq!(
+            store.device_code(kept.id).await.unwrap().as_ref(),
+            Some(kept)
+        );
+    }
+    // When no code may make room, the start is busy, nothing is stored
+    // and no code expires.
+    let w6 = of("w6", "2001:db8:5::/64", "2001:db8:5::/48", 5);
+    let shut = DeviceStartLimit {
+        may_evict: false,
+        ..wide
+    };
+    assert_eq!(start(&w6, shut).await, DeviceStart::Busy);
+    assert_eq!(store.device_code(w6.id).await.unwrap(), None);
+    for kept in [&w2, &w4, &w5] {
+        assert_eq!(
+            store.device_code(kept.id).await.unwrap().as_ref(),
+            Some(kept)
+        );
+    }
+    // Once the codes have expired there is room, and no code needs to
+    // make it.
+    let w7 = of("w7", "2001:db8:6::/64", "2001:db8:6::/48", 700_000);
+    assert_eq!(start(&w7, shut).await, STORED);
 }
 
 /// Device codes: stored, decided once, handed out once.

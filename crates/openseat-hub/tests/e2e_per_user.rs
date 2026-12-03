@@ -49,6 +49,15 @@ fn instance_of(hub: &Hub, user: &str) -> String {
     seen_by(hub, user)["instance"].as_str().unwrap().to_owned()
 }
 
+/// The time now, in milliseconds since the epoch, as the Hub's events
+/// give it.
+fn now_millis() -> i64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(since.as_millis()).unwrap()
+}
+
 fn ready_instances(hub: &Hub) -> Vec<String> {
     let instances = hub
         .api(
@@ -375,17 +384,47 @@ fn each_user_has_an_instance_of_their_own_with_limits_idle_stop_and_adoption() {
         (!ready_instances(&hub).contains(&gone)).then_some(())
     });
     assert_eq!(ask(&hub, "bob").status, 401);
-    // Alice is not affected.
+    // Alice is not affected. This is the last request her instance
+    // serves: it is idle from the moment it has answered.
+    let before_last_request = now_millis();
     assert_eq!(instance_of(&hub, "alice"), alice_new["instance"]);
 
     // --- an instance with no session is stopped after idle_timeout ---
     hub.wait_for("the idle instance to be stopped", LONG, || {
         ready_instances(&hub).is_empty().then_some(())
     });
+    // Stopped because it was idle, and not before idle_timeout (20s) had
+    // passed since its last request.
+    let events = hub
+        .api(
+            "GET",
+            &format!(
+                "/api/v1/spaces/{SPACE}/events?limit=200&since={}",
+                openseat_types::api::Timestamp::from_millis(before_last_request)
+            ),
+            Some(&hub.token("alice")),
+            None,
+        )
+        .json();
+    let idle_stop = events["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| {
+            e["detail"]["instance"] == alice_new["instance"]
+                && matches!(
+                    e["kind"].as_str(),
+                    Some("instance.draining" | "instance.stopping")
+                )
+        })
+        .unwrap_or_else(|| panic!("no stop of Alice's instance among {events}"));
+    assert_eq!(idle_stop["detail"]["cause"], "idle", "{idle_stop}");
+    let stopped_at: openseat_types::api::Timestamp =
+        serde_json::from_value(idle_stop["at"].clone()).unwrap();
     assert!(
-        hub.log().contains("idle") || !hub.log().is_empty(),
-        "{}",
-        hub.log()
+        stopped_at.as_millis() >= before_last_request + 20_000,
+        "stopped {} ms after its last request, before idle_timeout: {idle_stop}",
+        stopped_at.as_millis() - before_last_request
     );
     // And the next arrival starts a new one.
     let again = seen_by(&hub, "alice");
