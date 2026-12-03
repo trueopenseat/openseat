@@ -94,6 +94,10 @@ pub fn free_port() -> u16 {
 /// One answer of the server.
 #[derive(Debug)]
 pub struct Reply {
+    /// 0 for an answer that was cut off: the connection closed before
+    /// the body its head announced had arrived. That is how a server says
+    /// that an answer failed after its head was sent, and a test must not
+    /// take the head's status for the answer.
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -112,8 +116,13 @@ impl Reply {
     }
 
     pub fn json(&self) -> serde_json::Value {
-        serde_json::from_slice(&self.body)
-            .unwrap_or_else(|e| panic!("not JSON ({e}): {} (headers: {:?})", self.text(), self.headers))
+        serde_json::from_slice(&self.body).unwrap_or_else(|e| {
+            panic!(
+                "not JSON ({e}): {} (headers: {:?})",
+                self.text(),
+                self.headers
+            )
+        })
     }
 
     /// The cookies this answer sets, as `name=value`.
@@ -157,18 +166,20 @@ impl Jar {
     }
 }
 
-fn unchunk(mut body: &[u8]) -> Vec<u8> {
+/// The body without its chunk framing, and whether it was whole: ended
+/// by the chunk of size zero.
+fn unchunk(mut body: &[u8]) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
     loop {
         let Some(line_end) = body.windows(2).position(|w| w == b"\r\n") else {
-            return out;
+            return (out, false);
         };
         let size_text = std::str::from_utf8(&body[..line_end]).unwrap_or("0");
         let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("0").trim(), 16)
             .unwrap_or(0);
         body = &body[line_end + 2..];
         if size == 0 || body.len() < size {
-            return out;
+            return (out, size == 0);
         }
         out.extend_from_slice(&body[..size]);
         body = &body[(size + 2).min(body.len())..];
@@ -225,13 +236,22 @@ pub fn http(
     let chunked = headers
         .iter()
         .any(|(n, v)| n.eq_ignore_ascii_case("transfer-encoding") && v.contains("chunked"));
-    let body = if chunked {
+    let (body, whole) = if chunked {
         unchunk(&raw[head..])
     } else {
-        raw[head..].to_vec()
+        let body = raw[head..].to_vec();
+        let announced = headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse::<usize>().ok());
+        // The answer to HEAD, and one that says the body has not
+        // changed, announce a body they do not carry.
+        let bodiless = method == "HEAD" || matches!(response.code, Some(204 | 304));
+        let whole = bodiless || announced.is_none_or(|length| body.len() >= length);
+        (body, whole)
     };
     Reply {
-        status: response.code.unwrap_or(0),
+        status: if whole { response.code.unwrap_or(0) } else { 0 },
         headers,
         body,
     }
