@@ -49,8 +49,9 @@ pub struct Server {
 }
 
 /// Chooses the certificate by the server name the client asks for: the
-/// content certificate for a name under the content domain, a listed
-/// certificate for a custom domain, the Hub's for everything else.
+/// content certificate (or the Hub's, when there is none) for a content
+/// name, a listed certificate for a custom domain, the Hub's for
+/// everything else.
 #[derive(Debug)]
 struct ByServerName {
     hub: Arc<CertifiedKey>,
@@ -115,9 +116,13 @@ pub fn tls_config(
         ContentMode::Host => config.content.host.clone().map(ContentNames::Exactly),
         ContentMode::SameOrigin => None,
     };
-    let content = match (&config.content.tls_cert, &config.content.tls_key, names) {
-        (Some(cert), Some(key), Some(names)) => Some((names, certified(cert, key)?)),
-        _ => None,
+    // The content names are known from the configuration, whether or not
+    // they have a certificate of their own; without one they are served
+    // with the Hub's, which then has to cover them.
+    let content = match (names, &config.content.tls_cert, &config.content.tls_key) {
+        (Some(names), Some(cert), Some(key)) => Some((names, certified(cert, key)?)),
+        (Some(names), _, _) => Some((names, Arc::clone(&hub))),
+        (None, _, _) => None,
     };
     let domains = (!config.content.custom_domains.is_off())
         .then(|| (config.server.hub_host.clone(), Arc::clone(listed)));

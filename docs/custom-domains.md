@@ -110,7 +110,11 @@ for the Hub's own certificate. Instances keep running through a restart.
 With custom domains on and TLS on the listener, a server name that is not
 the Hub host, not a content name and not covered by a listed certificate
 gets no certificate. With custom domains off, the listener behaves as
-before: such a name gets the Hub's certificate.
+before: such a name gets the Hub's certificate. The content names (the
+names under the content domain, or the content host) get
+`content.tls_cert`, or the Hub's certificate when there is none, as before:
+one `server.tls_cert` that covers the Hub and `*.<content domain>` keeps
+serving every space.
 
 **`Host` and the server name.** On a TLS connection, a request whose `Host`
 differs from the server name of the handshake is answered `421`, for every

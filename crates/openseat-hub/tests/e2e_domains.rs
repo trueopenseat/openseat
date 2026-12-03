@@ -837,6 +837,51 @@ fn over_tls_the_certificate_is_chosen_by_server_name_and_host_must_match_it() {
     assert_eq!(meta.status, 200, "{}", meta.text());
 }
 
+#[test]
+fn with_domains_on_one_certificate_for_the_hub_and_its_content_still_serves_spaces() {
+    // The operator's one certificate covers the Hub and every name under
+    // the content domain; there is no `content.tls_cert`.
+    let certs = tempfile::tempdir().unwrap();
+    let dir = certs.path();
+    let wildcard = format!("*.{CONTENT_DOMAIN}");
+    let hub_cert = certificate(dir, "hub", &[HUB_HOST, &wildcard]);
+    let mut hub = Hub::with_config(|root, port| {
+        let certs = dir.display();
+        let root = root.display();
+        format!(
+            "[server]\nhub_host = \"{HUB_HOST}\"\nlisten = \"127.0.0.1:{port}\"\n\
+             data_dir = \"{root}/data\"\nkeys_dir = \"{root}/keys\"\n\
+             tls_cert = \"{certs}/hub.pem\"\ntls_key = \"{certs}/hub.key\"\n\n\
+             [content]\nmode = \"subdomain\"\ndomain = \"{CONTENT_DOMAIN}\"\n\
+             custom_domains = [\"{SUFFIX}\"]\n\n{}",
+            tail()
+        )
+    });
+    hub.operator(&["init-admin"]).ok();
+    hub.start_until(|hub| {
+        tls(hub.port, HUB_HOST, &hub_cert).is_ok_and(|mut stream| {
+            exchange(&mut stream, "GET", HUB_HOST, "/api/v1/meta", &[], None).status == 200
+        })
+    });
+    // A space's name under the content domain completes the handshake
+    // with that certificate and reaches the proxy: no such space.
+    let name = format!("{SPACE}.{CONTENT_DOMAIN}");
+    let reply = tls_request(
+        (hub.port, &name, &hub_cert),
+        &format!("{name}:{}", hub.port),
+        "GET",
+        "/",
+        &[],
+        None,
+    );
+    assert_eq!(reply.status, 404, "{}", reply.text());
+    assert_eq!(code_of(&reply), "request.not_found");
+    // A name that is neither the Hub's, content, nor covered by a listed
+    // certificate still gets none.
+    let none = tls(hub.port, SALES, &hub_cert).err().unwrap();
+    assert!(none.contains("received fatal alert"), "{none}");
+}
+
 // --------------------------------------------------------------- check
 
 #[test]
