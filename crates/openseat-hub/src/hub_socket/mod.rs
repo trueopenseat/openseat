@@ -402,6 +402,52 @@ mod tests {
         assert!(clear_stale(&socket).is_err());
     }
 
+    /// Writes a request and reads the whole answer.
+    async fn ask(socket: &Path) -> Vec<u8> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+        let _ = stream
+            .write_all(b"GET /v1/space HTTP/1.1\r\nHost: hub\r\nConnection: close\r\n\r\n")
+            .await;
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut answer))
+            .await
+            .unwrap();
+        answer
+    }
+
+    #[tokio::test]
+    async fn a_peer_of_another_user_is_refused_and_the_spaces_user_is_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = rustix::process::geteuid().as_raw();
+        let sockets = Arc::new(HubSockets::new());
+        let unit = InstanceId::new();
+        let other_user = HubSocketPlace {
+            dir: dir.path().to_owned(),
+            peer_uid: me.wrapping_add(1),
+        };
+        let socket = sockets
+            .bind(&other_user, &unit, SpaceId::new(), VersionId::new())
+            .unwrap();
+        let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o666);
+        // Closed without a byte of an answer.
+        assert!(ask(&socket).await.is_empty());
+        // Bound again in the same place, as after a restart, for the
+        // connecting user: answered (the Hub is not there, so 503).
+        let own = HubSocketPlace {
+            dir: dir.path().to_owned(),
+            peer_uid: me,
+        };
+        sockets
+            .bind(&own, &unit, SpaceId::new(), VersionId::new())
+            .unwrap();
+        let answer = String::from_utf8(ask(&socket).await).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+        sockets.release(&unit);
+        assert!(!sockets.is_bound(&unit));
+    }
+
     #[tokio::test]
     async fn the_space_limit_is_five_times_a_units_and_counts_every_unit() {
         let sockets = HubSockets::new();

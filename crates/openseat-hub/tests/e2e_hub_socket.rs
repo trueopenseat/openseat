@@ -675,3 +675,288 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
     outside.push_str(&w.hub.log());
     assert_eq!(tokens_in(&outside), Vec::<String>::new());
 }
+
+/// Starts a run of the job and returns what its script printed about
+/// the owner's token.
+fn owner_run(w: &World, profile: &str, space: &str) -> String {
+    let ran = w.cli(profile, &["run", space, "--follow"], None);
+    ran.stdout
+        .lines()
+        .find(|l| l.starts_with("OWNER-TOKEN"))
+        .unwrap_or_else(|| panic!("no answer in the run's output:\n{}", ran.all()))
+        .to_owned()
+}
+
+#[test]
+fn g6_g7_service_and_owner_tokens_and_the_spaces_own_state() {
+    let mut w = start("");
+    create_integrations(&w);
+    let alice = w.hub.token("alice");
+    let made = w.api(
+        "POST",
+        "/api/v1/integrations",
+        &w.admin,
+        Some(&format!(
+            r#"{{"name":"svc","template":"oauth2","kind":"service","authorize_url":"{0}/o2/authorize","token_url":"{0}/o2/token","userinfo_url":"{0}/o2/userinfo","client_id":"svc-client","client_secret":"{1}","scopes":["files"]}}"#,
+            w.si.base(),
+            standin::CLIENT_SECRET
+        )),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    deploy_fixture(&w, "hub-socket", "alice", "viewer-token");
+    deploy_fixture(&w, "hub-socket-job", "alice", "owner-job");
+
+    // --- service: an administrator attaches it, an owner may not ---
+    let attach = |token: &str, space: &str, name: &str, way: &str| {
+        w.api(
+            "PUT",
+            &format!("/api/v1/spaces/{space}/integrations/{name}"),
+            token,
+            Some(&format!(r#"{{"as":"{way}"}}"#)),
+        )
+    };
+    let refused = attach(&alice, "viewer-token", "svc", "service");
+    assert_eq!(
+        (refused.status, code(&refused).as_str()),
+        (403, "auth.forbidden")
+    );
+    let attached = attach(&w.admin, "viewer-token", "svc", "service");
+    assert_eq!(attached.status, 200, "{}", attached.text());
+    let mut alice_hub = w.hub.browser_sign_in("alice", ALICE_PASSWORD);
+    let (_, alice_space) = w.hub.open_space("viewer-token", "/", &alice_hub);
+    let answer = fixture(&w, "viewer-token", &alice_space, "/token/svc?identity=0");
+    assert_eq!(answer["status"], 200, "{answer}");
+    let service_token = answer["body"]["access_token"].as_str().unwrap().to_owned();
+    assert!(service_token.starts_with(TOKEN_PREFIX));
+    assert_eq!(answer["body"]["account"], "svc");
+    // The service's token is kept in memory only.
+    for file in ["hub.db", "hub.db-wal"] {
+        let bytes = std::fs::read(w.hub.data_dir().join(file)).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(&service_token),
+            "the token is in {file}"
+        );
+    }
+
+    // --- owner: a job only, with the owner's connection ---
+    let refused = attach(&alice, "viewer-token", "gh", "owner");
+    assert_eq!(
+        (refused.status, code(&refused).as_str()),
+        (409, "integration.attach_refused")
+    );
+    let refused = attach(&alice, "owner-job", "gh", "owner");
+    assert_eq!(
+        (refused.status, code(&refused).as_str()),
+        (409, "integration.attach_refused"),
+        "without a connection"
+    );
+    w.si.with(|s| {
+        s.account = Account {
+            id: "1001".into(),
+            name: "octo-alice".into(),
+        };
+        s.granted = Some("repo read:user".into());
+    });
+    let confirm = w.connect(&mut alice_hub, "gh");
+    assert_eq!(confirm.status, 200, "{}", confirm.text());
+    let done = w.page("POST", "/auth/integrations/gh/confirm", &alice_hub, None);
+    assert_eq!(done.status, 303, "{}", done.text());
+    // A token that is not from a sign-in in person may not attach.
+    let ci = w.api(
+        "POST",
+        "/api/v1/tokens",
+        &alice,
+        Some(r#"{"label":"ci","scopes":["deploy"]}"#),
+    );
+    assert_eq!(ci.status, 201, "{}", ci.text());
+    let ci = ci.json()["value"].as_str().unwrap().to_owned();
+    let refused = attach(&ci, "owner-job", "gh", "owner");
+    assert_eq!(
+        (refused.status, code(&refused).as_str()),
+        (403, "auth.recent_signin_required")
+    );
+    w.cli(
+        "alice",
+        &["integrations", "attach", "owner-job", "gh", "--as", "owner"],
+        None,
+    )
+    .ok();
+    let first = owner_run(&w, "alice", "owner-job");
+    assert!(first.starts_with("OWNER-TOKEN ok "), "{first}");
+    assert!(first.ends_with(" octo-alice"), "{first}");
+
+    // A collaborator's changes need the owner's approval.
+    w.hub
+        .cli(
+            "alice",
+            None,
+            &[
+                "access",
+                "grant",
+                "--user",
+                "bob",
+                "--role",
+                "collaborator",
+                "--space",
+                "owner-job",
+            ],
+            None,
+        )
+        .ok();
+    let needs = "OWNER-TOKEN refused 409 integration.owner_approval_needed";
+    let approve = |w: &World| {
+        w.cli("alice", &["integrations", "approve", "owner-job"], None)
+            .ok();
+        assert!(owner_run(w, "alice", "owner-job").starts_with("OWNER-TOKEN ok"));
+    };
+    // A secret.
+    w.cli(
+        "bob",
+        &["secrets", "set", "API_KEY", "-s", "owner-job"],
+        Some("value\n"),
+    )
+    .ok();
+    assert_eq!(owner_run(&w, "alice", "owner-job"), needs);
+    // Approving: not by a collaborator; not with a token from automation.
+    let refused = w.api(
+        "POST",
+        "/api/v1/spaces/owner-job/owner-approval",
+        &w.hub.token("bob"),
+        None,
+    );
+    assert_eq!(
+        (refused.status, code(&refused).as_str()),
+        (403, "auth.forbidden")
+    );
+    let refused = w.api("POST", "/api/v1/spaces/owner-job/owner-approval", &ci, None);
+    assert_eq!(
+        (refused.status, code(&refused).as_str()),
+        (403, "auth.recent_signin_required")
+    );
+    approve(&w);
+    // A launch setting.
+    w.cli(
+        "bob",
+        &["settings", "set", "launch.env.MODE=x", "-s", "owner-job"],
+        None,
+    )
+    .ok();
+    assert_eq!(owner_run(&w, "alice", "owner-job"), needs);
+    approve(&w);
+    // A deployment.
+    let dir = w.hub.dir.path().join("projects").join("owner-job");
+    std::fs::write(dir.join("extra.txt"), "a change").unwrap();
+    let deployed = w.hub.cli("bob", Some(&dir), &["deploy"], None);
+    assert_eq!(deployed.code, 0, "{}", deployed.all());
+    assert_eq!(owner_run(&w, "alice", "owner-job"), needs);
+    approve(&w);
+    // A rollback.
+    let rolled = w.hub.cli("bob", Some(&dir), &["rollback", "1"], None);
+    assert_eq!(rolled.code, 0, "{}", rolled.all());
+    assert_eq!(owner_run(&w, "alice", "owner-job"), needs);
+    approve(&w);
+    // The owner's own change keeps it approved.
+    w.cli(
+        "alice",
+        &["settings", "set", "launch.env.MODE=y", "-s", "owner-job"],
+        None,
+    )
+    .ok();
+    assert!(owner_run(&w, "alice", "owner-job").starts_with("OWNER-TOKEN ok"));
+    let space = w
+        .api("GET", "/api/v1/spaces/owner-job", &alice, None)
+        .json();
+    assert_eq!(space["owner_approval"]["approved"], true, "{space}");
+    let as_bob = w
+        .api("GET", "/api/v1/spaces/owner-job", &w.hub.token("bob"), None)
+        .json();
+    assert!(as_bob.get("owner_approval").is_none(), "{as_bob}");
+    // The owner's account disabled.
+    w.cli(
+        "admin",
+        &["admin", "users", "update", "alice", "--disable"],
+        None,
+    )
+    .ok();
+    let ran = w.cli("admin", &["run", "owner-job", "--follow"], None);
+    assert!(ran.stdout.contains(needs), "{}", ran.all());
+    w.cli(
+        "admin",
+        &["admin", "users", "update", "alice", "--enable"],
+        None,
+    )
+    .ok();
+
+    // --- G-7: the space's own state ---
+    let alice_hub = w.hub.browser_sign_in("alice", ALICE_PASSWORD);
+    w.hub
+        .login("alice", "alice", ALICE_PASSWORD, None, false)
+        .ok();
+    let (_, alice_space) = w.hub.open_space("viewer-token", "/", &alice_hub);
+    let answer = fixture(&w, "viewer-token", &alice_space, "/own");
+    assert_eq!(
+        (answer["status"].as_u64(), code_of(&answer).as_str()),
+        (Some(403), "hub.self_access_off")
+    );
+    let refused = w.cli(
+        "bob",
+        &["settings", "-s", "viewer-token", "--self-access", "on"],
+        None,
+    );
+    assert_ne!(refused.code, 0);
+    w.cli(
+        "alice",
+        &["settings", "-s", "viewer-token", "--self-access", "on"],
+        None,
+    )
+    .ok();
+    let answer = fixture(&w, "viewer-token", &alice_space, "/own");
+    assert_eq!(answer["status"], 200, "{answer}");
+    assert_eq!(answer["body"]["name"], "viewer-token");
+    assert_eq!(answer["body"]["self_access"], true);
+    let instances = fixture(&w, "viewer-token", &alice_space, "/own/instances");
+    assert_eq!(instances["status"], 200, "{instances}");
+    assert!(!instances["body"].as_array().unwrap().is_empty());
+    let versions = fixture(&w, "viewer-token", &alice_space, "/own/versions");
+    assert_eq!(versions["status"], 200, "{versions}");
+    assert!(!versions.to_string().contains("owner-job"));
+    // A run of a service is refused.
+    let cookie = alice_space.header();
+    let posted = http(
+        w.hub.port,
+        "POST",
+        &w.hub.space_host("viewer-token"),
+        "/own/runs",
+        &[("Cookie", cookie.as_str())],
+        Some(b""),
+    );
+    assert_eq!(posted.status, 200, "{}", posted.text());
+    assert!(
+        posted.json()["status"].as_u64().unwrap() >= 400,
+        "{}",
+        posted.text()
+    );
+
+    // An instance of another space cannot use this space's socket: the
+    // socket is served to the space's user only, which the process
+    // backend cannot tell apart; the systemd host tests show it.
+    let restarted_socket = PathBuf::from(
+        fixture(&w, "viewer-token", &alice_space, "/")["socket"]
+            .as_str()
+            .unwrap(),
+    );
+    w.hub.stop();
+    w.hub.start();
+    let (status, body) = on_socket(&restarted_socket, "GET", "/v1/space", b"");
+    assert_eq!(status, 200, "{body}");
+
+    // --- G-8 ---
+    let mut outside = w.seen.0.borrow().clone();
+    outside = outside
+        .lines()
+        .filter(|l| !l.contains("\"access_token\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    outside.push_str(&w.hub.log());
+    assert_eq!(tokens_in(&outside), Vec::<String>::new());
+}
