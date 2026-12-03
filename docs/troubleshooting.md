@@ -221,7 +221,9 @@ may see.
 HTTP 409. Fault: caller.
 
 Someone else changed the same thing since you read it. Read it again and
-repeat the change.
+repeat the change. `POST /api/v1/spaces/{name}/owner-approval` answers this when the
+space's state is no longer the one whose `state` the request carried:
+`openseat integrations approve` shows what changed and asks again.
 
 ### `conflict.name_taken`
 
@@ -936,6 +938,10 @@ in another way (a `service` integration asked for as `viewer`, for
 example). The space's owner attaches it with `openseat integrations
 attach`.
 
+An integration for viewers on a space in `host` mode also answers this
+while the space has no custom domain: its addresses then share one origin
+with other spaces (B12). Add a custom domain to the space, or detach it.
+
 ### `integration.identity_invalid`
 
 HTTP 403. Fault: caller.
@@ -978,8 +984,13 @@ HTTP 409. Fault: caller.
 
 The space's current state (its active version, settings and secrets) is
 not one its owner put in place or approved, or the owner's account is
-disabled or no longer owns the space. After checking what changed, the
-owner runs `openseat integrations approve <space>`.
+disabled or no longer owns the space. The token is judged for the whole
+space: it is also withheld while a deployment is under way, and while any
+instance or run of the space was not made from the approved state (an
+instance of an earlier version, or a unit the Hub adopted after a restart).
+See `docs/hub-socket.md`. After checking what changed, the owner runs
+`openseat integrations approve <space>`; once the old units have ended or
+been restarted, the token is handed out again.
 
 ### `integration.unavailable`
 

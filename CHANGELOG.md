@@ -791,6 +791,42 @@ the events and every answer the tests recorded).
 - The helper's protocol is version 2. The helper still answers a request
   of version 1 in version 1, which cannot name a Hub socket directory.
 
+#### Changed after the review
+
+- The owner's token is judged for the whole space, since its units share
+  one user and can reach each other's sockets: it is handed out only while
+  the approved state is the current one, was approved by the current owner
+  through an attachment the owner made, the owner's account is enabled, no
+  deployment is under way, and every instance and run of the space was made
+  from that state. A unit whose state the Hub does not know withholds it.
+- A Hub socket closes a request that has not arrived whole within 10
+  seconds and a connection after 60 seconds, serves one request per
+  connection, takes at most 8 connections per socket and 40 per space, and
+  waits longer after each failed accept, up to 5 seconds.
+- An integration for viewers in `host` mode needs a custom domain at every
+  use, not only when it is attached; the consent page checks it too.
+- `POST /api/v1/spaces/{name}/owner-approval` takes the `state` the owner
+  was shown and answers 409 `conflict.revision` when it changed. The
+  space shows which parts changed, by whom and when, and `openseat
+  integrations approve` prints them and asks before approving (`--yes`
+  skips the question). Attaching as `owner` approves only when the
+  integration was not already attached as `owner`.
+- A grant is stored only if, inside the same transaction, the
+  integration is still attached for viewers, the space has the same
+  owner and the viewer's account and scopes are the ones consented to.
+- The consent page names the people and groups who can change the space
+  and how many administrators can; it shows an error rather than a page
+  it could not complete. A form given for another account or another
+  attachment is shown again.
+- The metric's `integration` label is an attached integration's name or
+  `unknown`; database errors are logged and answered with a fixed message;
+  the identity token gets one message whatever is wrong with it.
+- A return path with `..` segments is refused. Grants show the account by
+  name and its id. The owner can detach any integration; an administrator
+  can detach a `service` one. A space's update checks the title and the
+  self-access permission before it stores anything. Removing the last
+  custom domain says that viewer tokens stop.
+
 ### Not in this state
 
 - Anything after the third milestone of stage 2b: schedules.
