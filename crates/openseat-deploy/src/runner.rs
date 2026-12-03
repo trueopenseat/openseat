@@ -921,6 +921,9 @@ impl<S: Store + 'static> Deployer<S> {
         let limit = inner.config.runs.log_limit;
         let mut log_over = false;
         let mut refusals = 0;
+        // How many looks in a row found nothing out after the unit's time
+        // limit. One such look may be a helper that is busy or restarting.
+        let mut unread = 0;
         // The unit is ended by its own time limit, whatever the Hub does.
         // Past that and the grace of a stop, it cannot be going any more.
         let ends_by = run
@@ -931,7 +934,10 @@ impl<S: Store + 'static> Deployer<S> {
             .saturating_add(UNIT_END_MARGIN);
         let status = loop {
             match inner.backend.run_status(&target).await {
-                Ok(RunStatus::Running) => refusals = 0,
+                Ok(RunStatus::Running) => {
+                    refusals = 0;
+                    unread = 0;
+                }
                 Ok(status) => break status,
                 // The backend answers that it knows no such run under
                 // these ids. An answer that does not change would keep
@@ -957,13 +963,16 @@ impl<S: Store + 'static> Deployer<S> {
                     if error.code != ErrorCode::IsolationProtectionMissing
                         && self.now() >= ends_by =>
                 {
-                    let why = format!(
-                        "the backend could not say how the run ended, after its time limit \
-                         had ended it: {}",
-                        error.message
-                    );
-                    self.give_up(&run, &target, &context, why).await;
-                    return;
+                    unread += 1;
+                    if unread >= inner.config.runs.status_refusals {
+                        let why = format!(
+                            "the backend could not say {unread} times in a row how the run \
+                             ended, after its time limit had ended it: {}",
+                            error.message
+                        );
+                        self.give_up(&run, &target, &context, why).await;
+                        return;
+                    }
                 }
                 // The backend could not find out, or cannot be asked
                 // right now: that is no answer, it neither counts nor

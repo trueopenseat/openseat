@@ -977,6 +977,31 @@ async fn a_run_nobody_can_report_on_is_given_up_once_its_time_limit_has_surely_e
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_few_looks_that_find_nothing_out_after_the_time_limit_do_not_give_a_run_up() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nrun_timeout = \"1m\"\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    // The Hub looks again long after the run's time limit, as after it was
+    // down for a while, and the helper is busy at its first looks.
+    hub.fake.fail_run_status(Some(could_not_find_out()));
+    hub.clock.advance(Duration::from_secs(600));
+    hub.breathe().await;
+    for _ in 0..3 {
+        tick(&hub).await;
+    }
+    assert_eq!(
+        hub.deployer.run(going.id).await.unwrap().state,
+        RunState::Running
+    );
+    // The result waited on the disk: the run ends as it ended.
+    hub.fake.fail_run_status(None);
+    assert!(hub.fake.end_run(going.id, RunEnd::Success, Some(0)));
+    assert_eq!(ended(&hub, going.id).await.state, RunState::Succeeded);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_whose_output_finds_the_disk_full_fails_is_not_retried_and_changes_nothing_served() {
     let hub = Hub::new().await;
     let space = job_space(&hub, "report", "quarto").await;

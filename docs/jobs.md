@@ -215,9 +215,11 @@ it knows no run under the run's ids, the Hub gives the run up as `lost`, so
 that its space can run again. Any other trouble of the helper's (systemd
 does not answer, a file cannot be read, too many open files) is no answer
 about the run: the Hub asks again, for as long as it takes, and the run goes
-on meanwhile. Only when the helper still cannot say how the run ended a
-minute after the run's time limit and the 10 seconds of a stop, when its
-unit has surely been ended by that limit, does the Hub give it up as `lost`.
+on meanwhile. Only when the helper cannot say how the run ended 30 times
+in a row, a minute or more after the run's time limit and the 10 seconds of
+a stop, when its unit has surely been ended by that limit, does the Hub
+give it up as `lost`. A single look that fails then, such as the first one
+of a Hub that was down past that time, gives nothing up.
 A helper that cannot be reached at all is asked until it answers, also
 after that: the result waits on the disk.
 

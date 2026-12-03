@@ -543,7 +543,8 @@ sessions, against the real programs.
 - A run counts toward being given up only when the helper says it does
   not know the run under these ids (the new code `other_run`). Other
   errors neither count nor clear the count; a run whose status cannot be
-  read at all is given up once its time limit has surely ended it. A run
+  read at all, 30 looks in a row, is given up once its time limit has
+  surely ended it. A run
   that was given up is not tried again whatever `retries` says, and its
   output is never published, also when its unit ends later. Its message
   says whether the unit could be stopped. See `docs/jobs.md`.
