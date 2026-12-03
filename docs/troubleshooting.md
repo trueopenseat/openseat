@@ -81,7 +81,10 @@ administrator resets the password.
 HTTP 429. Fault: caller.
 
 Too many failed sign-in attempts. Wait, then try again with the right
-password. The response says when.
+password. The response says when. Failed passwords are counted per user
+name and client address, an IPv6 address with its /64 network: machines
+that share one /64 network or one gateway address share the delay for that
+user name.
 
 The same code answers too many wrong codes on the page of `openseat login`,
 too many sign-ins started from one address (through a provider: 300 a

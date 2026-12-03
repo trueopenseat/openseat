@@ -267,8 +267,9 @@ What the Hub does about the weak points of this grant:
     from, the scopes asked for, and the account that would be granted.
     Only the Approve button grants.
 *   Five wrong codes delay the person's next try, as failed passwords do.
-    Both are counted per account and client address, an IPv6 address
-    with its /64 network.
+    Wrong codes are counted per account and client address, failed
+    passwords per user name and client address; an IPv6 address is
+    counted with its /64 network for both.
     Typing a right code in between does not reset the count, and neither
     does a decision, Approve or Deny. The count is forgotten an hour
     after the last delay has passed.
@@ -312,6 +313,15 @@ A sign-in through the provider fails with `auth.provider_unavailable` and a
 page that names the provider. Sessions and tokens that exist keep working:
 the Hub does not ask the provider about them. Accounts with a local
 password can sign in, under the rule of `auth.local`.
+
+Failed passwords are counted per user name and client address, an IPv6
+address with its /64 network. After five in a row, each further try of that
+user name from that address waits a delay that starts at one second and
+doubles, up to five minutes; the count is forgotten an hour after the last
+delay has passed. Machines that share one /64 network, or one IPv4 address
+behind a gateway, share that count: when one of them keeps typing a wrong
+password for an account, the others wait too before they can sign in as
+that account. Other accounts, and other networks, are not held up.
 
 ## The id and the issuer
 
