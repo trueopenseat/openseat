@@ -208,9 +208,24 @@ the other parts of that stage do not exist yet.
   accounts sign in through a provider.
 - `auth.local = "admin_only"`: local passwords for administrators only.
   `auth.session_max`: the longest a sign-in session lasts (default 7 days).
-- Limits: one client address starts 30 provider sign-ins a minute and 10
-  CLI sign-ins in 10 minutes (an IPv6 address counts with its /64); at
-  most 10 000 CLI sign-ins wait for approval at one time.
+- Limits: one client address starts 300 provider sign-ins a minute and 10
+  CLI sign-ins in 10 minutes, and has at most 10 CLI sign-ins waiting for
+  approval; an IPv6 address counts with its /64, also for failed local
+  sign-ins. 300 and not fewer because the people of an office or a campus
+  share one address and a start costs the Hub one small record; at 30, one
+  page that reloads locked a whole network out. At most 10 000 CLI
+  sign-ins wait for approval at one time: a further one from an address
+  that is not over its own limits is accepted, and the oldest waiting
+  one of the address with the most ends early. When the table of
+  addresses that started provider sign-ins is full, a start from an
+  address not in it is allowed and not counted, so that filling the table
+  locks nobody out.
+- Deciding on a CLI sign-in no longer clears the count of wrong codes of
+  the browser session that decided: an attacker's own approvals do not
+  buy more guesses.
+- A provider's discovery document is fetched by one request at a time; the
+  others wait for its answer. A failed fetch is remembered for 3 seconds,
+  and an answer never replaces a newer one.
 - A token whose scopes are only `run` cannot list, create or revoke
   tokens.
 - The token scope `run` and `run:<space>`. Nothing needs it yet. A token
@@ -307,11 +322,18 @@ Changed after a review of this milestone:
 - The helper no longer holds its one lock while it walks, copies or
   removes a run's files.
 - The helper also records a run's instance id in the run's directory on
-  the disk. A run that was going when the host restarted can so be
-  finished as `lost` and its directories removed.
+  the disk, as the file `started` with the line `<run id> <instance id>`,
+  written beside and renamed into place before anything else of the run
+  exists. A run that was going when the host restarted can so be finished
+  as `lost` and its directories removed. A record that is missing, cut
+  short or not of this run binds nothing: the run's status and removal
+  are then answered and not refused for good. The Hub ends a run as
+  `lost` after 30 status questions in a row that the helper refused.
 - The Hub tries the removal of a run's directory again when it fails, and
   sweeps `runs/` at start and once an hour for directories of runs that
-  are over or unknown.
+  are over or unknown. A sweep goes on where the one before stopped, and
+  counts removals and failures apart: directories that cannot be removed
+  no longer keep the same first ones from being the only ones tried.
 - Known limit: the 64 MiB limit of a run's log holds only while a Hub
   runs. See `docs/jobs.md`.
 - `scripts/host-tests.sh` takes `OPENSEAT_TEST_QUARTO` and
@@ -340,6 +362,18 @@ a run on a schedule. `openseat-hub backup` does not include outputs.
   the probe unit again, twice at most; the Hub probes again on a timer while
   a required protection is undecided for that reason alone; and
   `openseat-hub check` lists such attempts apart and exits 1.
+- A probe took a connection for reaching its listener when something else
+  on the host listened on the same port, and so reported a protection as
+  broken that held. The listener of a probe now says a token of its probe,
+  and only a connection that received it counts as made; an answer from
+  anything else counts as refused.
+- A unit that systemd could not set up (statuses 200 to 243) was reported
+  as a failed build step when its status was 201 to 208. The relay's
+  statuses for a failed step are now 91 to 98.
+- A deployment that was cancelled or ran out of time while a process
+  evaluated its content type kept one of the four places for such
+  processes until that process's time limit. The process is now ended and
+  the place is free at once.
 - `openseat-hub backup` wrote `hub.db` and `layout_version` with mode 0644.
   Every file of a backup now has mode 0600.
 - Removing the package left the runtime directories of the instances it
