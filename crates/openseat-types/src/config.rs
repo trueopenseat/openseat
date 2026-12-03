@@ -1769,6 +1769,22 @@ impl HubConfig {
                         "content.custom_domains lists `{suffix}`, which is also the suffix of server.hub_host `{hub}`. A page at a name an owner attaches under it can set cookies for `{suffix}`, which browsers also send to the Hub and to other sites there, and the Hub cannot prevent that. List a suffix that is used for nothing else, such as \"apps.example.com\", or better a separate registered domain."
                     ));
                 }
+                let content = match self.content.mode {
+                    ContentMode::Subdomain => self
+                        .content
+                        .domain
+                        .as_deref()
+                        .map(|d| ("content.domain", d)),
+                    ContentMode::Host => self.content.host.as_deref().map(|h| ("content.host", h)),
+                    ContentMode::SameOrigin => None,
+                };
+                if let Some((key, content)) = content
+                    && crate::domain::is_under(content, suffix)
+                {
+                    warnings.push(format!(
+                        "content.custom_domains lists `{suffix}`, which is also the suffix of {key} `{content}`. A page at a name an owner attaches under it can set cookies for `{suffix}`, which browsers also send to every space, and the Hub cannot prevent that. List a suffix that is used for nothing else, such as \"apps.example.com\", or better a separate registered domain."
+                    ));
+                }
             }
         }
         for provider in &self.auth.providers {
@@ -2614,6 +2630,27 @@ path = "/usr/bin/python3.12"
         assert!(warned("example.com"));
         assert!(!warned("apps.example.com"));
         assert!(!warned("example.org"));
+    }
+
+    #[test]
+    fn a_suffix_that_the_content_domain_or_host_is_under_is_warned_about() {
+        let warned = |content: &str, suffix: &str| {
+            let text = MINIMAL.replace(
+                "mode = \"subdomain\"\ndomain = \"example-apps.com\"\n",
+                &format!("{content}custom_domains = [\"{suffix}\"]\n"),
+            );
+            HubConfig::parse(&text).unwrap().warnings().iter().any(|w| {
+                w.contains("content.custom_domains")
+                    && w.contains(suffix)
+                    && w.contains("every space")
+            })
+        };
+        let subdomain = "mode = \"subdomain\"\ndomain = \"apps.example-apps.com\"\n";
+        assert!(warned(subdomain, "example-apps.com"));
+        assert!(!warned(subdomain, "apps.example.org"));
+        let host = "mode = \"host\"\nhost = \"content.example-apps.org\"\n";
+        assert!(warned(host, "example-apps.org"));
+        assert!(!warned(host, "apps.example.org"));
     }
 
     #[test]

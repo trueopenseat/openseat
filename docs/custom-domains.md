@@ -39,8 +39,8 @@ The Hub refuses to start when:
 A page at `sales.example.com` can set cookies for all of `example.com`, and
 the Hub cannot prevent that. List a suffix that is used for nothing else,
 such as `apps.example.com`, or better a separate registered domain.
-`openseat-hub check` and the Hub at start warn when the Hub host is under a
-listed suffix.
+`openseat-hub check` and the Hub at start warn when the Hub host, the
+content domain or the content host is under a listed suffix.
 
 ## Attaching a domain
 
@@ -63,6 +63,11 @@ The rules:
 *   It is not the Hub host or a name under it, not the content host, and
     not the content domain or a name under it: `address.invalid_domain`
     (400). For a name under the content domain, use an alias.
+*   It is not a parent of the Hub host, of the content domain or of the
+    content host, such as `example.com` when the Hub is `hub.example.com`:
+    a page there could set cookies that browsers send to the Hub or to
+    every space. `address.invalid_domain` (400), also for an
+    administrator.
 *   Under `"off"`: refused with `address.domain_not_allowed` (403).
 *   Under `"admin"`: the caller needs the `admin` role, or
     `address.domain_not_allowed` (403).
