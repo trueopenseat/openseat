@@ -1102,6 +1102,109 @@ async fn a_run_nobody_can_report_on_is_given_up_once_its_time_limit_has_surely_e
     assert_eq!(ended(&hub, next.id).await.state, RunState::Succeeded);
 }
 
+/// The run's time limit is fixed when it starts (L3 of the third review):
+/// a lower `run_timeout` set while it goes, read again by a Hub that
+/// restarted, neither gives it up early nor ends its unit's bound early.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_time_limit_lowered_while_a_run_goes_does_not_move_its_bound_across_a_restart() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nrun_timeout = \"30m\"\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    let started = until_running(&hub, going.id).await;
+    assert_eq!(started.time_limit, Some(30 * 60_000));
+    let started_at = started.started_at.unwrap();
+
+    let mut settings = hub.reload(space.id).await.settings;
+    settings.job.run_timeout = Some(openseat_types::units::Duration::from_mins(1));
+    hub.deployer
+        .change_settings(space.id, hub.user, settings, None, false)
+        .await
+        .unwrap();
+
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    hub.deployer.resume_runs().await.unwrap();
+    hub.deployer.start_runner();
+
+    // Past the lowered limit, its grace and the margin, the run is not
+    // given up: its own limit is half an hour.
+    hub.fake.fail_run_status(Some(could_not_find_out()));
+    for _ in 0..600 {
+        tick(&hub).await;
+    }
+    assert_eq!(
+        hub.deployer.run(going.id).await.unwrap().state,
+        RunState::Running
+    );
+
+    // Given up while its unit cannot be stopped, the unit counts for its
+    // space until its own limit has surely ended it.
+    hub.fake.fail_stops_of(going.id);
+    hub.fake.fail_run_status(Some(not_this_run()));
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Lost);
+    assert_eq!(run.time_limit, Some(30 * 60_000));
+    let stray = hub.store.stray_units(space.id, hub.now()).await.unwrap();
+    assert_eq!(stray.len(), 1, "{stray:?}");
+    assert_eq!(stray[0].until, started_at + 30 * 60_000 + 10_000 + 60_000);
+}
+
+/// A start that reports an error may have made the unit all the same, as
+/// when the helper's answer does not arrive in time: the unit is stopped,
+/// and one that cannot be stopped counts for its space and keeps the run
+/// from being tried again beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_start_whose_unit_cannot_be_stopped_counts_and_is_not_retried() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nretries = 2\n").await;
+    hub.fake.hold_run_starts(true);
+    let run = request(&hub, space.id).await;
+    hub.until("the run to be recorded as running", || async {
+        let row = hub.deployer.run(run.id).await.unwrap();
+        row.state == RunState::Running && row.instance_id.is_some()
+    })
+    .await;
+    hub.fake.fail_stops_of(run.id);
+    hub.fake
+        .set_run_behaviour(RunBehaviour::StartFails(Error::new(
+            ErrorCode::RunLost,
+            "the helper did not answer in time",
+        )));
+    hub.fake.hold_run_starts(false);
+    let ended = ended(&hub, run.id).await;
+    assert_eq!(ended.state, RunState::Lost, "{ended:?}");
+    let message = ended.message.clone().unwrap_or_default();
+    assert!(message.contains("not tried again"), "{message}");
+    assert!(
+        hub.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::StopRun { run: id } if *id == run.id))
+    );
+    let stray = hub.store.stray_units(space.id, hub.now()).await.unwrap();
+    assert_eq!(
+        stray.iter().map(|u| u.run_id).collect::<Vec<_>>(),
+        [run.id],
+        "{stray:?}"
+    );
+    assert_eq!(
+        stray[0].until,
+        ended.started_at.unwrap() + 60 * 60_000 + 10_000 + 60_000
+    );
+    for _ in 0..200 {
+        tick(&hub).await;
+    }
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
+        1,
+        "the run is not tried again beside a unit that may run"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_few_looks_that_find_nothing_out_after_the_time_limit_do_not_give_a_run_up() {
     let hub = Hub::new().await;

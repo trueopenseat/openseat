@@ -282,7 +282,14 @@ impl<S: Store + 'static> Deployer<S> {
             .job()
             .cloned()
             .ok_or_else(|| not_a_job(&space))?;
-        let settings = self.job_settings(&space, &version, &job)?;
+        let mut settings = self.job_settings(&space, &version, &job)?;
+        // A run that started keeps the time limit it started with (L3 of
+        // the third review): a later change of `run_timeout` neither moves
+        // its unit's limit nor the Hub's bound on that unit.
+        if let Some(limit) = run.time_limit {
+            settings.run_timeout =
+                openseat_types::units::Duration::from_millis(u64::try_from(limit).unwrap_or(0));
+        }
         Ok(Context {
             space,
             version,
@@ -336,6 +343,7 @@ impl<S: Store + 'static> Deployer<S> {
             started_at: None,
             finished_at: None,
             instance_id: None,
+            time_limit: None,
             node_id: self.inner.config.node_id.clone(),
         }
     }
@@ -861,6 +869,7 @@ impl<S: Store + 'static> Deployer<S> {
                 next.updated_at = self.now();
                 next.started_at = Some(next.updated_at);
                 next.instance_id = Some(InstanceId::new());
+                next.time_limit = Some(millis(context.settings.run_timeout.as_std()));
                 match inner.store.update_run(&next, RunState::Queued).await {
                     Ok(stored) => {
                         total += 1;
@@ -969,6 +978,20 @@ impl<S: Store + 'static> Deployer<S> {
             return;
         }
         if fresh && let Err(error) = self.launch(&run, &target, &context).await {
+            // The unit may exist though the start reported an error, as
+            // when the helper made it but its answer did not arrive in
+            // time: it is stopped, or, if that fails, counted as a unit of
+            // unknown state of its space, and the run is not tried again
+            // beside it.
+            let stopped = inner
+                .backend
+                .stop_run(&target, Duration::ZERO)
+                .await
+                .is_ok();
+            if !stopped {
+                self.stray(&run, &target, Some(context.settings.run_timeout.as_std()))
+                    .await;
+            }
             self.remove_run(&target).await;
             // What the Hub or the host got wrong is not the bundle's
             // failure.
@@ -976,8 +999,17 @@ impl<S: Store + 'static> Deployer<S> {
                 ErrorCode::RunFailed => ErrorCode::RunFailed,
                 _ => ErrorCode::RunLost,
             };
-            let message = format!("the run could not be started: {}", error.message);
-            let ending = Ending::failed(reason, message);
+            let mut message = format!("the run could not be started: {}", error.message);
+            if !stopped {
+                message.push_str(
+                    "; its unit, if it exists, could not be stopped and may run until its \
+                     time limit, so the run is not tried again",
+                );
+            }
+            let ending = Ending {
+                given_up: !stopped,
+                ..Ending::failed(reason, message)
+            };
             self.conclude(&run, &context, ending, None).await;
             return;
         }
@@ -1170,13 +1202,17 @@ impl<S: Store + 'static> Deployer<S> {
     /// review). Its space counts it as a unit of unknown state, which
     /// withholds the owner's token (B13), until a later stop succeeds or
     /// until its own time limit has surely ended it: its start, its time
-    /// limit (`run_timeout`, or the longest one a space may set when it is
-    /// not known), the grace of a stop and a margin. The record is in the
+    /// limit (the one stored with the run when it started, else
+    /// `run_timeout`, or the longest one a space may set when neither is
+    /// known), the grace of a stop and a margin. The record is in the
     /// database, so it holds across a restart of the Hub.
     async fn stray(&self, run: &Run, target: &RunRef, run_timeout: Option<Duration>) {
         let inner = &self.inner;
-        let timeout =
-            run_timeout.unwrap_or_else(|| inner.config.operator_limits.run_timeout.as_std());
+        let timeout = run
+            .time_limit
+            .map(|limit| Duration::from_millis(u64::try_from(limit).unwrap_or(0)))
+            .or(run_timeout)
+            .unwrap_or_else(|| inner.config.operator_limits.run_timeout.as_std());
         let until = run
             .started_at
             .unwrap_or_else(|| self.now())
@@ -1585,6 +1621,7 @@ impl<S: Store + 'static> Deployer<S> {
                 started_at: None,
                 finished_at: None,
                 instance_id: None,
+                time_limit: None,
                 ..stored.clone()
             };
             if inner.store.insert_run(&retry).await.is_ok() {

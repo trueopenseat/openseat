@@ -39,6 +39,7 @@ fn run_from(row: &SqliteRow) -> StoreResult<Run> {
         started_at: get(row, "started_at")?,
         finished_at: get(row, "finished_at")?,
         instance_id: parsed_opt(row, "instance_id")?,
+        time_limit: get(row, "time_limit")?,
         node_id: get(row, "node_id")?,
     })
 }
@@ -88,8 +89,9 @@ impl RunRepo for SqliteStore {
             sqlx::query(
                 "INSERT INTO runs (id, created_at, updated_at, revision, space_id, version_id,
                     version_number, trigger, retry_of, attempt, requested_by, state, not_before,
-                    exit_code, reason, message, started_at, finished_at, instance_id, node_id)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    exit_code, reason, message, started_at, finished_at, instance_id, time_limit,
+                    node_id)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT (id) DO NOTHING",
             )
             .bind(run.id.to_string())
@@ -111,6 +113,7 @@ impl RunRepo for SqliteStore {
             .bind(run.started_at)
             .bind(run.finished_at)
             .bind(run.instance_id.as_ref().map(|i| i.to_string()))
+            .bind(run.time_limit)
             .bind(&run.node_id),
             &self.writer,
         )
@@ -158,7 +161,7 @@ impl RunRepo for SqliteStore {
             sqlx::query(
                 "UPDATE runs SET updated_at = ?, revision = revision + 1, state = ?,
                     not_before = ?, exit_code = ?, reason = ?, message = ?, started_at = ?,
-                    finished_at = ?, instance_id = ?
+                    finished_at = ?, instance_id = ?, time_limit = ?
                  WHERE id = ? AND revision = ? AND state = ?",
             )
             .bind(run.updated_at)
@@ -170,6 +173,7 @@ impl RunRepo for SqliteStore {
             .bind(run.started_at)
             .bind(run.finished_at)
             .bind(run.instance_id.as_ref().map(|i| i.to_string()))
+            .bind(run.time_limit)
             .bind(run.id.to_string())
             .bind(run.revision)
             .bind(expected.as_str()),

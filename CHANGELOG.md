@@ -880,6 +880,14 @@ the events and every answer the tests recorded).
   was published comes too late, and the run stays `succeeded`
   (`docs/jobs.md`). A run cancelled before its unit is started is not
   started.
+- A run's time limit is stored with the run when it starts (the column
+  `runs.time_limit` of migration 8). The Hub's bound on the run and on its
+  unit once it is a unit of unknown state uses it, so a lower
+  `run_timeout` set while the run goes, also across a restart of the Hub,
+  no longer gives the run up or forgets its unit early.
+- A start that fails may have made the unit (a helper whose answer came
+  too late): the Hub stops it, and if that fails records it as a unit of
+  unknown state and does not try the run again.
 
 ### Not in this state
 

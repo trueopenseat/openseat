@@ -46,6 +46,7 @@ fn run(of: &Version, by: &User) -> Run {
         started_at: None,
         finished_at: None,
         instance_id: None,
+        time_limit: None,
         node_id: "node-1".to_owned(),
     }
 }
@@ -133,8 +134,10 @@ pub async fn runs<S: Store>(store: &S) {
     started.started_at = Some(T0 + 1);
     started.updated_at = T0 + 1;
     started.instance_id = Some(InstanceId::new());
+    started.time_limit = Some(3_600_000);
     let started = store.update_run(&started, RunState::Queued).await.unwrap();
     assert_eq!(started.revision, 2);
+    assert_eq!(started.time_limit, Some(3_600_000));
     assert_eq!(
         store.update_run(&first, RunState::Queued).await,
         Err(StoreError::Conflict),

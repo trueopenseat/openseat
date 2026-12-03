@@ -198,7 +198,10 @@ These settings can be changed without a deployment, with
 On the `systemd` backend a run is a unit of systemd, and the time limit is a
 property of that unit. A run goes on while the Hub is stopped or restarted.
 It is ended at its limit whether the Hub runs or not, and its exit code is
-written to a file that the Hub reads when it is back.
+written to a file that the Hub reads when it is back. The limit is the
+`run_timeout` the space had when the run started, and it is stored with the
+run: a change of `run_timeout` applies to the next run, and the Hub keeps
+using the started run's own limit, also after a restart.
 
 After a restart of the host there are no units and no results. A run that
 was going then ends as `lost` when the Hub is back, and its working copy
@@ -241,6 +244,12 @@ unit of its space whose state the Hub does not know, so the space gets no
 owner's token from an integration ([hub-socket.md](./hub-socket.md#the-owners-approval));
 this holds across a restart of the Hub. Its directory is removed by the hourly pass
 once the unit has ended (see below).
+
+A start that the helper reports as failed may have made the unit all the
+same, for instance when its answer did not arrive in time. The Hub then
+stops the unit. If the stop is refused too, the unit counts for its space
+in the same way, and the run, `lost`, is not tried again; its message says
+so.
 
 ### Directories of runs that are left behind
 

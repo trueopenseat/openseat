@@ -678,6 +678,10 @@ pub struct Run {
     /// Names the run's unit and runtime directory. Set before the backend
     /// is asked to start the run.
     pub instance_id: Option<InstanceId>,
+    /// The run's time limit in milliseconds, the space's `run_timeout`
+    /// when it was started. Set with `started_at`; a later change of the
+    /// setting does not change it.
+    pub time_limit: Option<Millis>,
     pub node_id: String,
 }
 

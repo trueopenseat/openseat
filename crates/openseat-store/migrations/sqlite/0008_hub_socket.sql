@@ -64,3 +64,7 @@ CREATE TABLE stray_units (
     until INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX stray_units_space_id ON stray_units (space_id);
+
+-- A run's time limit in milliseconds, fixed when it starts: the bound of
+-- its unit, which a later change of `run_timeout` does not move.
+ALTER TABLE runs ADD COLUMN time_limit INTEGER;

@@ -327,9 +327,10 @@ holds at the moment of the request:
     know: an instance; a run that was already running when the Hub
     restarted; and the unit of a run the Hub ended or gave up while it
     could not stop that unit, until a later stop succeeds or the run's
-    start, its time limit, the grace of a stop and a minute have passed,
-    when the unit has surely ended. This is kept in the database, so it
-    holds across a restart of the Hub.
+    start, its time limit (the one it started with), the grace of a stop
+    and a minute have passed, when the unit has surely ended; also the
+    unit of a start that reported an error and could not be stopped. This
+    is kept in the database, so it holds across a restart of the Hub.
 
 **What the approval does not cover: the data directory.** The approved
 state is the version, the settings and the secrets. The space's data
