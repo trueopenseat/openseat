@@ -371,17 +371,20 @@ fn behind_a_tls_proxy_a_domain_is_served_to_trusted_peers_only_with_a_session_of
     assert_eq!(landed.status, 404, "{}", landed.text());
     assert_eq!(code_of(&landed), "space.not_deployed");
 
-    // The session is the domain's: at the space's own name it is not
-    // taken.
-    let elsewhere = http(
-        hub.port,
-        "GET",
-        &hub.space_host(SPACE),
-        "/",
-        &[("Cookie", &jar.header())],
-        None,
+    // The session is the domain's: at the space's own name, presented
+    // over HTTPS as a browser would if it sent it there, it counts as no
+    // session, and the browser is sent to sign in for that address.
+    let elsewhere = via_proxy(&hub, &hub.space_host(SPACE), "/", &jar);
+    assert_eq!(elsewhere.status, 302, "{}", elsewhere.text());
+    assert!(
+        elsewhere
+            .header("location")
+            .unwrap()
+            .starts_with(&format!("{}/auth/authorize?", hub.hub_origin())),
+        "{:?}",
+        elsewhere.header("location")
     );
-    assert_eq!(elsewhere.status, 401, "{}", elsewhere.text());
+    assert!(set_cookie(&elsewhere, "__Host-openseat_state").is_some());
 
     // From another peer the same request is not served.
     let mut stream = connect_from("127.0.0.2", hub.port);

@@ -280,11 +280,23 @@ fn an_alias_serves_its_space_and_follows_the_rules_for_addresses() {
     let html = [("Accept", "text/html"), ("Cookie", cookie.as_str())];
     assert_eq!(hub.space(KIT, "GET", "/", &html).status, 200);
     // Presented at the alias, the same cookie opens nothing. A browser
-    // would not send it there; a request that does is refused, and the
-    // application never sees it.
+    // would not send it there; a request that does counts as one without
+    // a session and is sent to sign in, and the application never sees
+    // it.
+    let to_sign_in = |reply: &Reply| {
+        assert_eq!(reply.status, 302, "{}", reply.text());
+        assert!(
+            reply
+                .header("location")
+                .unwrap()
+                .starts_with(&format!("{}/auth/authorize?", hub.hub_origin())),
+            "{:?}",
+            reply.header("location")
+        );
+        assert!(!reply.text().contains("\"fixture\""));
+    };
     let elsewhere = hub.space("shop", "GET", "/", &html);
-    assert_eq!(elsewhere.status, 403, "{}", elsewhere.text());
-    assert!(!elsewhere.text().contains("\"fixture\""));
+    to_sign_in(&elsewhere);
     // The flow that began at the alias returns to the alias.
     let mut at_shop = Jar::default();
     let page = hub.open_at(&hub.space_host("shop"), "/?x=1", &hub_jar, &mut at_shop);
@@ -297,7 +309,7 @@ fn an_alias_serves_its_space_and_follows_the_rules_for_addresses() {
         "/",
         &[("Accept", "text/html"), ("Cookie", shop_cookie.as_str())],
     );
-    assert_eq!(crossed.status, 403, "{}", crossed.text());
+    to_sign_in(&crossed);
 
     // --- remove stops serving the alias at once, and what is open
     //     through it closes; what is open through another address of

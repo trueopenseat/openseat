@@ -108,7 +108,9 @@ In `subdomain` mode each address is a host of its own, so a browser has a
 separate content session for each. When a browser arrives without a session,
 it is sent to the Hub and comes back to the address it asked for. A session
 made for one address is not accepted at another address, also not at another
-address of the same space.
+address of the same space: there it counts as no session, and the browser
+goes through the same flow for that address (an API client is answered
+`401`).
 
 A new alias works at once on the Hub that made it. So does a removal.
 

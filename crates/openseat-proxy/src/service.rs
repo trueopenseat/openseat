@@ -1094,16 +1094,23 @@ impl ProxyService {
         if let Some(value) = cookies.read(request.headers(), CookieKind::Content, https) {
             let value = ContentSessionValue::new(value);
             if let Some(viewer) = inner.access.session(&value).await {
-                // The session of the content host is not good at a custom
-                // domain, which has sessions of its own.
-                let host_wide = matches!(
-                    viewer.credential,
+                // A content session counts only where it was issued: at
+                // its one address, or, for the session of the content
+                // host, on that host, which a custom domain is not.
+                // Anywhere else it is no session, and a browser goes
+                // through the content-session flow for this address.
+                let good_here = match viewer.credential {
+                    Credential::ContentSession {
+                        scope: SessionScope::Address(issued_for),
+                        ..
+                    } => issued_for == route.place(),
                     Credential::ContentSession {
                         scope: SessionScope::Host,
                         ..
-                    }
-                );
-                if !(route.domain && host_wide) {
+                    } => inner.config.content_host.is_some() && !route.domain,
+                    Credential::Token { .. } => true,
+                };
+                if good_here {
                     return Some(viewer);
                 }
             }

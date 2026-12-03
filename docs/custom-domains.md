@@ -138,7 +138,9 @@ A custom domain is a browser origin of its own.
     comes back to the domain. The code comes back in a redirect to
     `/.openseat/callback` at the domain, also in `host` mode.
 *   The content session made there belongs to the space and that address,
-    in both content modes. It is not taken at another address of the space.
+    in both content modes. It is not taken at another address of the space:
+    there it counts as no session, and the visitor goes through the
+    content-session flow for that address.
     In `host` mode, the content session of the content host is not taken at
     the domain.
 *   The cookies there carry the `__Host-` prefix and the path `/`.

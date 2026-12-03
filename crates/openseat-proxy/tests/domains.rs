@@ -72,7 +72,7 @@ async fn a_domain_is_served_at_its_root_and_an_unknown_one_is_no_host_of_this_se
 
 #[tokio::test]
 async fn the_flow_at_a_domain_returns_to_it_and_its_session_is_good_there_only() {
-    let (hub, _upstream) = subdomain_hub(true).await;
+    let (hub, upstream) = subdomain_hub(true).await;
     let space = hub.resolver.add("sales");
     let at = hub.resolver.domain("sales", DOMAIN_NAME);
     let user = UserId::new();
@@ -114,13 +114,26 @@ async fn the_flow_at_a_domain_returns_to_it_and_its_session_is_good_there_only()
         .await;
     assert_eq!(page.status, 200, "{}", page.text());
     // A browser keeps the cookie at the domain; sent to the space's other
-    // address anyway, it is refused there.
+    // address anyway, it counts as no session there: the browser is sent
+    // to sign in for that address, and nothing reaches the space.
+    let forwarded = upstream.seen().len();
     let elsewhere = get(&format!("sales.{DOMAIN}"), "/report")
         .browser()
         .cookie(cookie_pair(session))
         .send(hub.addr)
         .await;
-    assert_eq!(elsewhere.status, 403, "{}", elsewhere.text());
+    assert_eq!(elsewhere.status, 302, "{}", elsewhere.text());
+    let state = elsewhere.set_cookie(STATE).expect("a state cookie");
+    let state = cookie_pair(state).split_once('=').unwrap().1.to_owned();
+    assert_ne!(hub.access.flows.lock().unwrap()[&state].0, at);
+    // An API client is told to sign in.
+    let api = get(&format!("sales.{DOMAIN}"), "/report")
+        .cookie(cookie_pair(session))
+        .send(hub.addr)
+        .await;
+    assert_eq!(api.status, 401, "{}", api.text());
+    assert_eq!(api.json()["code"], "auth.invalid_credentials");
+    assert_eq!(upstream.seen().len(), forwarded);
 }
 
 #[tokio::test]
