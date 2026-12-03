@@ -262,8 +262,9 @@ What the Hub does about the weak points of this grant:
     from, the scopes asked for, and the account that would be granted.
     Only the Approve button grants.
 *   Five wrong codes delay the person's next try, as failed passwords do.
-    Typing a right code in between does not reset the count; only a
-    decision, Approve or Deny, does.
+    Typing a right code in between does not reset the count, and neither
+    does a decision, Approve or Deny. The count is forgotten an hour
+    after the last delay has passed.
 *   One address can start 10 sign-ins in 10 minutes and have 10 waiting
     for approval; beyond that `openseat login` gets `auth.throttled`. An
     IPv6 address is counted with its /64 network. At most 10 000 sign-ins

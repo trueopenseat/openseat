@@ -2622,6 +2622,47 @@ async fn whoever_fills_the_places_of_pending_device_codes_does_not_keep_a_newcom
 }
 
 #[tokio::test]
+async fn deciding_a_device_code_of_ones_own_buys_no_further_guesses() {
+    use crate::device::DeviceDecision;
+    use crate::local::{ATTEMPT_MEMORY, FIRST_DELAY, FREE_FAILURES};
+    use openseat_types::api::device::DeviceRequest;
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let alice = hub.principal(&alice).await;
+    let request = DeviceRequest {
+        label: "laptop".into(),
+        scopes: None,
+    };
+    let guess = || hub.auth.device_request(&alice, "ZZZZ-ZZZZ", addr(A));
+    for _ in 1..FREE_FAILURES {
+        assert_eq!(guess().await.unwrap_err().code, ErrorCode::RequestInvalid);
+    }
+    // Alice starts a sign-in herself and decides it, once each way.
+    for approve in [true, false] {
+        let own = hub.auth.device_start(&request, addr(B)).await.unwrap();
+        let decision = hub
+            .auth
+            .device_decide(&alice, &own.user_code, approve, None, addr(A))
+            .await
+            .unwrap();
+        assert_eq!(matches!(decision, DeviceDecision::Approved(_)), approve);
+    }
+    // Her wrong codes are counted as before: the next is the fifth, and
+    // the one after it waits.
+    assert_eq!(guess().await.unwrap_err().code, ErrorCode::RequestInvalid);
+    assert_eq!(guess().await.unwrap_err().code, ErrorCode::AuthThrottled);
+    // The count goes with time: an hour after the last delay has passed.
+    hub.clock.advance(FIRST_DELAY + ATTEMPT_MEMORY - 1);
+    hub.auth.sweep().await.unwrap();
+    assert_eq!(guess().await.unwrap_err().code, ErrorCode::AuthThrottled);
+    hub.clock.advance(2 * FIRST_DELAY + ATTEMPT_MEMORY + 1);
+    hub.auth.sweep().await.unwrap();
+    for _ in 0..FREE_FAILURES {
+        assert_eq!(guess().await.unwrap_err().code, ErrorCode::RequestInvalid);
+    }
+}
+
+#[tokio::test]
 async fn a_label_with_invisible_characters_is_stored_without_them() {
     use openseat_store::repo::ProviderRepo;
     use openseat_types::api::device::{DeviceRequest, normalize_user_code};

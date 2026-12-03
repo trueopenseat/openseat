@@ -1764,14 +1764,23 @@ fn a_right_code_between_wrong_ones_does_not_spare_the_user_the_delay() {
     let reply = browser.post("/auth/device", &[("user_code", "ZZZZ-ZZZY")]);
     assert_eq!(reply.status, 429, "{}", reply.text());
 
-    // A decision clears the count: the user is done with what they typed.
+    // A decision does not clear the count either: a user could start
+    // and decide sign-ins of their own to buy five more guesses each
+    // time.
     world.clock.0.fetch_add(5 * 60 * 1000, Ordering::Relaxed);
     let reply = browser.post("/auth/device", &[("user_code", &own), ("action", "deny")]);
     assert_eq!(reply.status, 200, "{}", reply.text());
-    for guess in 1..=5 {
-        let reply = browser.post("/auth/device", &[("user_code", "ZZZZ-ZZZZ")]);
-        assert_eq!(reply.status, 400, "guess {guess}: {}", reply.text());
-    }
+    let reply = browser.post("/auth/device", &[("user_code", "ZZZZ-ZZZZ")]);
+    assert_eq!(reply.status, 429, "{}", reply.text());
+    world.clock.0.fetch_add(5 * 60 * 1000, Ordering::Relaxed);
+    let (_, second) = world.device_start(None);
+    let reply = browser.post(
+        "/auth/device",
+        &[("user_code", &second), ("action", "approve")],
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let reply = browser.post("/auth/device", &[("user_code", "ZZZZ-ZZZZ")]);
+    assert_eq!(reply.status, 429, "{}", reply.text());
 }
 
 #[test]

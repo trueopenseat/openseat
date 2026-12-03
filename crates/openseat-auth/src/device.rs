@@ -215,8 +215,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// the user must wait, with the growing delay of failed sign-ins. A
     /// right code is not counted, and does not clear the count either:
     /// looking a request up does not use it up, so a user with one right
-    /// code could otherwise guess at others for ever. Only a decision
-    /// clears the count ([`Auth::device_decide`]).
+    /// code could otherwise guess at others for ever. A decision does not
+    /// clear it either: a user can start a sign-in of their own and
+    /// decide it as often as they like, and each decision would buy five
+    /// more guesses at the codes of others. The count is forgotten an
+    /// hour after its last delay has passed, as for failed passwords.
     async fn pending_device_code(
         &self,
         actor: &Principal,
@@ -280,15 +283,6 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 Err(wrong_code())
             }
         }
-    }
-
-    /// Forgets the user's wrong codes: they decided about a request.
-    async fn clear_wrong_codes(&self, actor: &Principal, client_addr: IpAddr) -> Result<()> {
-        self.inner
-            .store
-            .delete_login_attempt(&wrong_codes_of(actor), client_addr)
-            .await
-            .map_err(db)
     }
 
     async fn admin_grant(&self, user: &User, scopes: &[TokenScope]) -> Result<AdminGrant> {
@@ -358,7 +352,6 @@ impl<S: Store + Clone + 'static> Auth<S> {
             event.source_addr = Some(client_addr);
             event.detail = json!({ "label": row.label, "from": row.client_addr.to_string() });
             self.record(event);
-            self.clear_wrong_codes(actor, client_addr).await?;
             return Ok(DeviceDecision::Denied);
         }
         let scopes = parse_scopes(&row.scopes);
@@ -393,7 +386,6 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .approve_device_code(&row, actor.user.id, &actor.user.name, client_addr)
             .await?;
         let approved = approved.ok_or_else(gone)?;
-        self.clear_wrong_codes(actor, client_addr).await?;
         Ok(DeviceDecision::Approved(approved))
     }
 
