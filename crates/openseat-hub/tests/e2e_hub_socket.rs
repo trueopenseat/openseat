@@ -1431,9 +1431,7 @@ fn held_data_dir(w: &World, token: &str, id: &str) -> PathBuf {
         .split_whitespace()
         .nth(1)
         .unwrap_or_else(|| panic!("no data directory in {line}"));
-    let end = data
-        .find(|c: char| c == '"' || c == '\\')
-        .unwrap_or(data.len());
+    let end = data.find(['"', '\\']).unwrap_or(data.len());
     PathBuf::from(&data[..end])
 }
 
