@@ -737,6 +737,21 @@ impl<S: DeploymentRepo + 'static> Bundles<S> {
             .retain(|_, at| *at >= cutoff);
     }
 
+    /// Removes a bundle that nothing uses: its record, then its files. A
+    /// bundle a version or deployment refers to is left as it is.
+    pub async fn discard(&self, space: SpaceId, bundle: BundleId) -> Result<()> {
+        match self.store.delete_bundle(bundle).await {
+            Ok(()) => {}
+            Err(StoreError::InUse) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        let dir = self.layout.bundle(space, bundle);
+        tokio::task::spawn_blocking(move || remove_tree(&dir))
+            .await
+            .map_err(|e| internal(e.to_string()))?
+            .map_err(|e| io_error("cannot remove a bundle", &e))
+    }
+
     /// Begins an upload to a space. The archive is unpacked while it
     /// arrives, on a thread of its own. Must be called inside a tokio
     /// runtime.

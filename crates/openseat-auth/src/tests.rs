@@ -2841,6 +2841,44 @@ async fn deciding_a_device_code_of_ones_own_buys_no_further_guesses() {
 }
 
 #[tokio::test]
+async fn a_device_token_was_signed_in_when_its_code_was_approved_not_when_polled() {
+    use openseat_types::api::device::DeviceRequest;
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let alice = hub.principal(&alice).await;
+    let request = DeviceRequest {
+        label: "laptop".into(),
+        scopes: None,
+    };
+    let started = hub.auth.device_start(&request, addr(B)).await.unwrap();
+    let approved_at = hub.now();
+    hub.auth
+        .device_decide(&alice, &started.user_code, true, None, addr(A))
+        .await
+        .unwrap();
+    // The CLI fetches the token much later.
+    hub.clock.advance(9 * MINUTE);
+    let token = hub
+        .auth
+        .device_poll(&started.device_code, addr(B))
+        .await
+        .unwrap()
+        .unwrap();
+    let p = hub
+        .auth
+        .authenticate_bearer(&token.token, None)
+        .await
+        .unwrap();
+    assert_eq!(p.signed_in_at, Some(approved_at));
+    // Fifteen minutes after the approval, not the poll, it is not recent.
+    hub.clock.advance(6 * MINUTE + 1);
+    assert_eq!(
+        p.require_recent_sign_in(hub.now()).unwrap_err().code,
+        ErrorCode::AuthRecentSigninRequired
+    );
+}
+
+#[tokio::test]
 async fn a_label_with_invisible_characters_is_stored_without_them() {
     use openseat_store::repo::ProviderRepo;
     use openseat_types::api::device::{DeviceRequest, normalize_user_code};

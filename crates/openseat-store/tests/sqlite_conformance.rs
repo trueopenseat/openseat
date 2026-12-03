@@ -357,6 +357,11 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     let tokens = store.list_tokens(Some(ada.id)).await.unwrap();
     assert_eq!(tokens.len(), 1);
     assert_eq!(tokens[0].scopes, ["read", "deploy"]);
+    // A token of before the seventh migration was not issued to a person
+    // who signed in: it is not interactive, and has no sign-in time, so
+    // an action that needs a recent sign-in refuses it.
+    assert!(!tokens[0].interactive);
+    assert_eq!(tokens[0].signed_in_at, None);
     assert!(store.session_by_hash("value-1").await.unwrap().is_some());
 
     // A stage 1 space, its version with the plan as stage 1 stored it, and
@@ -567,6 +572,7 @@ async fn a_device_code_that_waits_through_the_fifth_migration_gets_its_network_a
         "ALTER TABLE deployments DROP COLUMN source_commit",
         "ALTER TABLE tokens DROP COLUMN interactive",
         "ALTER TABLE tokens DROP COLUMN signed_in_at",
+        "ALTER TABLE device_codes DROP COLUMN decided_at",
         "DELETE FROM schema_migrations WHERE number = 7",
         "DROP INDEX addresses_space_id_kind",
         "DELETE FROM schema_migrations WHERE number = 6",
@@ -623,6 +629,7 @@ async fn a_database_of_stage_2a_takes_custom_domains_after_the_sixth_migration()
         "ALTER TABLE deployments DROP COLUMN source_commit",
         "ALTER TABLE tokens DROP COLUMN interactive",
         "ALTER TABLE tokens DROP COLUMN signed_in_at",
+        "ALTER TABLE device_codes DROP COLUMN decided_at",
         "DELETE FROM schema_migrations WHERE number = 7",
         "DROP INDEX addresses_space_id_kind",
         "DELETE FROM schema_migrations WHERE number = 6",

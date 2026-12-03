@@ -298,6 +298,9 @@ pub struct DeviceCode {
     pub state: DeviceCodeState,
     pub last_polled_at: Option<Millis>,
     pub expires_at: Millis,
+    /// When the code was approved or denied, in a browser by a person
+    /// signed in.
+    pub decided_at: Option<Millis>,
 }
 
 /// The limits a new device code is stored within.
@@ -587,6 +590,9 @@ pub struct Deployment {
     /// The run the deployment started, for a document. Written by
     /// `set_deployment_run` only.
     pub run_id: Option<RunId>,
+    /// What a deployment from a source fetched, stored with the row when
+    /// the deployment is created.
+    pub source: Option<DeploymentSource>,
 }
 
 /// A change to a space that replaces its instances without a new bundle.

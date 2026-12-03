@@ -240,6 +240,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 user_id: None,
                 state: DeviceCodeState::Pending,
                 last_polled_at: None,
+                decided_at: None,
                 expires_at: now + DEVICE_CODE_LIFE,
             };
             let limit = DeviceStartLimit {
@@ -628,9 +629,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
         let expires_at = now + DEFAULT_TOKEN_LIFE;
         // The person approved the code in a browser, signed in: the token
-        // is interactive, and the approval is its sign-in.
+        // is interactive, and the approval, not this poll, is its sign-in.
+        // A code approved before the column existed gives a token that is
+        // not interactive.
         let issued = self
-            .insert_token(&user, &row.label, scopes, expires_at, Some(row.updated_at))
+            .insert_token(&user, &row.label, scopes, expires_at, row.decided_at)
             .await?;
         let event = Event::new("token.created", now)
             .actor(user.id, Some(client_addr))

@@ -263,6 +263,21 @@ impl<S: Store + 'static> Deployer<S> {
         user: UserId,
         wait: bool,
     ) -> Result<Deployment> {
+        self.create_deployment_from(space_id, bundle_id, user, wait, None)
+            .await
+    }
+
+    /// [`Deployer::create_deployment`] for a bundle fetched from a Git
+    /// source: what was fetched is stored with the deployment's row, in
+    /// the same write.
+    pub async fn create_deployment_from(
+        &self,
+        space_id: SpaceId,
+        bundle_id: BundleId,
+        user: UserId,
+        wait: bool,
+        source: Option<openseat_store::model::DeploymentSource>,
+    ) -> Result<Deployment> {
         let inner = &self.inner;
         let space = self.space(space_id).await?;
         let bundle = inner
@@ -310,6 +325,7 @@ impl<S: Store + 'static> Deployer<S> {
                 finished_at: None,
                 node_id: inner.config.node_id.clone(),
                 run_id: None,
+                source: source.clone(),
             };
             match inner.store.lock_space(&row).await {
                 Ok(()) => break inner.store.deployment(row.id).await?.unwrap_or(row),

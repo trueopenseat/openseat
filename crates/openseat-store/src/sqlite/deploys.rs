@@ -67,6 +67,7 @@ fn deployment_from(row: &SqliteRow) -> StoreResult<Deployment> {
         finished_at: get(row, "finished_at")?,
         node_id: get(row, "node_id")?,
         run_id: parsed_opt(row, "run_id")?,
+        source: super::integrations::deployment_source_from(row)?,
     })
 }
 
@@ -224,8 +225,9 @@ impl DeploymentRepo for SqliteStore {
         // the first.
         let sql = format!(
             "INSERT INTO deployments (id, created_at, updated_at, revision, space_id, bundle_id,
-                user_id, state, error_code, fault, version_id, finished_at, node_id)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
+                user_id, state, error_code, fault, version_id, finished_at, node_id,
+                source_repository, source_ref, source_commit)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
              WHERE NOT EXISTS
                 (SELECT 1 FROM deployments WHERE space_id = ?5 AND NOT {DEPLOYMENT_OVER})
              ON CONFLICT (id) DO NOTHING"
@@ -244,7 +246,10 @@ impl DeploymentRepo for SqliteStore {
                 .bind(deployment.fault.map(fault_text))
                 .bind(deployment.version_id.map(|v| v.to_string()))
                 .bind(deployment.finished_at)
-                .bind(&deployment.node_id),
+                .bind(&deployment.node_id)
+                .bind(deployment.source.as_ref().map(|s| s.repository.as_str()))
+                .bind(deployment.source.as_ref().map(|s| s.git_ref.as_str()))
+                .bind(deployment.source.as_ref().map(|s| s.commit.as_str())),
             &self.writer,
         )
         .await?;

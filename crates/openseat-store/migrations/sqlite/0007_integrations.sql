@@ -74,3 +74,6 @@ ALTER TABLE deployments ADD COLUMN source_commit TEXT;
 -- sign in again before an action that needs a recent sign-in.
 ALTER TABLE tokens ADD COLUMN interactive INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tokens ADD COLUMN signed_in_at INTEGER;
+-- When a device code was approved or denied: the approval is the sign-in
+-- of the token the CLI then fetches.
+ALTER TABLE device_codes ADD COLUMN decided_at INTEGER;

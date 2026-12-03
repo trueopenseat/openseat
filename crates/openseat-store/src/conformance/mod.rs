@@ -144,6 +144,7 @@ pub(crate) fn device_code(device_hash: &str, user_hash: &str) -> DeviceCode {
         user_id: None,
         state: DeviceCodeState::Pending,
         last_polled_at: None,
+        decided_at: None,
         expires_at: T0 + 600_000,
     }
 }
@@ -276,6 +277,7 @@ pub(crate) fn deployment(of: &Bundle, by: &User) -> Deployment {
         finished_at: None,
         node_id: "node-1".to_owned(),
         run_id: None,
+        source: None,
     }
 }
 
