@@ -2409,6 +2409,7 @@ fn addresses_are_listed_added_removed_and_made_primary() {
         kind: AddressKind::Alias,
         primary: false,
         url: "https://shop.apps.example.com/".into(),
+        certificate: None,
     };
     let mock = Mock::start(move |r| {
         if r.is("GET", "/api/v1/spaces/demo/addresses") {
@@ -2417,6 +2418,7 @@ fn addresses_are_listed_added_removed_and_made_primary() {
                 kind: AddressKind::Generated,
                 primary: true,
                 url: URL.into(),
+                certificate: None,
             };
             return json(200, &vec![generated, alias()]);
         }
@@ -2525,6 +2527,99 @@ fn addresses_are_listed_added_removed_and_made_primary() {
             "",
         )
         .expect(2);
+    }
+    assert_eq!(mock.requests().len(), before);
+}
+
+#[test]
+fn a_custom_domain_is_added_with_its_kind_and_host_mode_is_explained_first() {
+    use openseat_types::api::addresses::{AddAddress, Address, AddressKind};
+    use openseat_types::api::meta::ContentMode;
+    let domain = || Address {
+        value: "sales.apps.example.org".into(),
+        kind: AddressKind::Domain,
+        primary: true,
+        url: "https://sales.apps.example.org/".into(),
+        certificate: Some(false),
+    };
+    let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/meta") {
+            let meta = openseat_types::api::meta::Meta {
+                content_mode: ContentMode::Host,
+                content_domain: None,
+                content_host: Some("apps.example-apps.com".into()),
+                ..common::meta()
+            };
+            return json(200, &meta);
+        }
+        if r.is("GET", "/api/v1/spaces/demo/addresses") {
+            return json(200, &vec![domain()]);
+        }
+        if r.is("GET", "/api/v1/spaces/fresh/addresses") {
+            return json(200, &Vec::<Address>::new());
+        }
+        if r.is("POST", "/api/v1/spaces/fresh/addresses") {
+            let request: AddAddress = r.json();
+            assert_eq!(request.value, "sales.apps.example.org");
+            assert_eq!(request.kind, Some(AddressKind::Domain));
+            return json(201, &domain());
+        }
+        if r.is(
+            "DELETE",
+            "/api/v1/spaces/demo/addresses/sales.apps.example.org",
+        ) {
+            return Some(Reply::Empty(204));
+        }
+        None
+    });
+    let home = Home::new();
+
+    let ran = run(
+        home.signed_in(&mock).args([
+            "addresses",
+            "add",
+            "fresh",
+            "sales.apps.example.org",
+            "--domain",
+        ]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stderr.contains("answer 404"), "{ran:#?}");
+    assert!(
+        ran.stderr.contains("becomes its primary address"),
+        "{ran:#?}"
+    );
+    assert!(ran.stdout.contains("no certificate"), "{ran:#?}");
+    assert!(
+        ran.stdout.contains("primary address of `fresh`"),
+        "{ran:#?}"
+    );
+
+    let ran = run(
+        home.signed_in(&mock).args(["addresses", "list", "demo"]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("CERTIFICATE"), "{ran:#?}");
+    assert!(ran.stdout.contains("no certificate"), "{ran:#?}");
+
+    run(
+        home.signed_in(&mock)
+            .args(["addresses", "remove", "demo", "sales.apps.example.org"]),
+        "",
+    )
+    .expect(0);
+
+    // A name that cannot be a domain never reaches the server.
+    let before = mock.requests().len();
+    for bad in ["Sales.Example.org", "*.example.org", "localhost", "a..b"] {
+        let ran = run(
+            home.signed_in(&mock)
+                .args(["addresses", "add", "fresh", "--domain", "--", bad]),
+            "",
+        );
+        assert_eq!(ran.code, 2, "{bad}: {ran:#?}");
     }
     assert_eq!(mock.requests().len(), before);
 }
