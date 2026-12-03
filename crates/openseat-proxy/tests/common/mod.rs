@@ -837,7 +837,7 @@ impl Resolver {
         route.domain = true;
         route.has_domain = true;
         let at = route.place();
-        for (_, other) in routes.iter_mut() {
+        for other in routes.values_mut() {
             if other.space_id == route.space_id {
                 other.has_domain = true;
             }
