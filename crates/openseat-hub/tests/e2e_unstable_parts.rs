@@ -297,6 +297,13 @@ fn a_build_step_of_the_type_runs_after_the_restore_reads_the_bundle_and_a_failin
         "{said}"
     );
     assert!(said.contains("build step: seed seed-1"), "{said}");
+    // The publisher reads the program's name, not the command, which is
+    // text of the operator's definition.
+    assert!(
+        said.contains("build step 1 of 1 of the content type: python\n"),
+        "{said}"
+    );
+    assert!(!said.contains("build_step.py"), "{said}");
     // What the step wrote into the environment, from a file of the
     // bundle and a variable of the step, is there when the application
     // runs.
@@ -342,6 +349,10 @@ fn a_build_step_of_the_type_runs_after_the_restore_reads_the_bundle_and_a_failin
     assert!(said.contains("restore.package_build_failed"), "{said}");
     assert!(said.contains("build step 1 of the content type"), "{said}");
     assert!(said.contains("ended with status 3"), "{said}");
+    assert!(
+        said.contains("of the content type (`python`)") && !said.contains("build_step.py"),
+        "{said}"
+    );
     assert_eq!(site.info("built")["built"], "built-by-step:seed-2");
     // Nothing of the failed build is left.
     assert_eq!(with_file("built.txt"), 2);

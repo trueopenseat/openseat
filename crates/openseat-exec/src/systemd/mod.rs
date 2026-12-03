@@ -572,13 +572,25 @@ impl BuildRunner for HelperRunner {
                     UnitState::Exited => break BuildOutcome::Succeeded,
                     UnitState::Failed => {
                         // The unit says that a command failed, not which.
-                        // The helper names each of the plan's steps in the
-                        // log before it runs it.
-                        let step = crate::env::last_marked_step(&job.log)
-                            .map_or(0, |number| job.steps.len() + number - 1);
-                        break BuildOutcome::Failed {
-                            step,
-                            code: info.exit_code,
+                        // The helper's relay ends with a status of a
+                        // range of its own when a step of the content
+                        // type failed, and with no such status for any
+                        // other command. The log, which the build
+                        // writes, is not asked.
+                        let failed = openseat_types::helper_protocol::failed_build_step(
+                            info.exit_code,
+                            job.extra.len(),
+                        );
+                        break match failed {
+                            // The step's own status is in the log.
+                            Some(number) => BuildOutcome::Failed {
+                                step: job.steps.len() + number - 1,
+                                code: None,
+                            },
+                            None => BuildOutcome::Failed {
+                                step: 0,
+                                code: info.exit_code,
+                            },
                         };
                     }
                     UnitState::Activating | UnitState::Active => {}

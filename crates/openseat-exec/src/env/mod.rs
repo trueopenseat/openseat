@@ -332,29 +332,15 @@ pub fn with_steps(
     spec
 }
 
-/// The line written to a build's log before an extra step.
+/// The line written to a build's log before an extra step. A publisher
+/// reads the log, and a step's command is the operator's text: the line
+/// names the program only.
 pub(crate) fn step_mark(n: usize, total: usize, command: &[String]) -> String {
     format!(
         "{}{n} of {total} of the content type: {}",
         openseat_types::helper_protocol::BUILD_STEP_MARK,
-        command.join(" ")
+        openseat_types::helper_protocol::step_program_name(command)
     )
-}
-
-/// The number of the last extra step a build's log names, counting from
-/// 1: the one that was running when the build ended.
-pub(crate) fn last_marked_step(log: &Path) -> Option<usize> {
-    let text = String::from_utf8_lossy(&std::fs::read(log).ok()?).into_owned();
-    text.lines()
-        .filter_map(|line| {
-            let at = line.find(openseat_types::helper_protocol::BUILD_STEP_MARK)?;
-            line[at + openseat_types::helper_protocol::BUILD_STEP_MARK.len()..]
-                .split(' ')
-                .next()?
-                .parse()
-                .ok()
-        })
-        .next_back()
 }
 
 /// How a build's commands ended.
@@ -417,8 +403,12 @@ impl BuildRunner for LocalRunner {
                 variables.extend(plan_step.env.clone());
             }
             variables.extend(job.env.clone());
-            logs::append_line(&job.log, &format!("$ {shown}"))
-                .map_err(|e| io_error("cannot write the build log", &e))?;
+            // The command of a step of the content type is not written
+            // out: the mark above names its program.
+            if plan_step.is_none() {
+                logs::append_line(&job.log, &format!("$ {shown}"))
+                    .map_err(|e| io_error("cannot write the build log", &e))?;
+            }
             let open_log = || {
                 std::fs::OpenOptions::new()
                     .append(true)
@@ -860,16 +850,20 @@ impl EnvBuilder {
                 let command = job
                     .extra
                     .get(number - 1)
-                    .map(|step| step.command.join(" "))
+                    .map(|step| step.command.as_slice())
                     .unwrap_or_default();
+                // The whole command is the operator's text, which the
+                // Hub's log has from the deployment's plan phase; the
+                // publisher is told the program.
+                let program = openseat_types::helper_protocol::step_program_name(command);
                 let status = code.map_or_else(
-                    || "was ended by a signal".to_owned(),
+                    || "failed".to_owned(),
                     |code| format!("ended with status {code}"),
                 );
                 return Err(Error::new(
                     ErrorCode::RestorePackageBuildFailed,
                     format!(
-                        "build step {number} of the content type (`{command}`) {status}. The \
+                        "build step {number} of the content type (`{program}`) {status}. The \
                          step is part of the content type's plan, not of the lockfile; the \
                          build log shows what it wrote"
                     ),
@@ -1559,11 +1553,15 @@ mod tests {
             "first\nrelease by the build\nlast unset\n"
         );
         let text = std::fs::read_to_string(&log).unwrap();
-        assert!(text.contains("openseat: build step 1 of 2 of the content type: /usr/bin/sh"));
-        assert_eq!(last_marked_step(&log), Some(2));
+        // The log names each step's program, and not its command, which
+        // is the operator's text.
+        assert!(text.contains("openseat: build step 1 of 2 of the content type: sh\n"));
+        assert!(text.contains("openseat: build step 2 of 2 of the content type: sh\n"));
+        assert!(!text.contains("OWNED") && !text.contains("last"), "{text}");
+        // The build's own commands are written out as before.
+        assert!(text.contains("$ "), "{text}");
 
         std::fs::write(&log, "").unwrap();
-        assert_eq!(last_marked_step(&log), None);
         let bad = job(vec![
             step(&["/usr/bin/true"], &[]),
             step(&["/usr/bin/sh", "-c", "exit 7"], &[]),
@@ -1577,7 +1575,6 @@ mod tests {
                 code: Some(7)
             }
         );
-        assert_eq!(last_marked_step(&log), Some(2));
         assert!(
             !std::fs::read_to_string(dir.path().join("order"))
                 .unwrap()

@@ -483,6 +483,35 @@ fn check_command(command: &[String]) -> Result<(), String> {
 /// before one of the plan's extra steps: the number of the step follows.
 pub const BUILD_STEP_MARK: &str = "openseat: build step ";
 
+/// The status with which the helper's relay ends when step `n` of the
+/// content type failed is this plus `n`. The relay ends with no status
+/// of this range for any other command, whatever that command's own
+/// status was: the status of the build unit says which step failed, and
+/// nothing that runs inside the build can say it instead.
+pub const BUILD_STEP_STATUS_BASE: u8 = 200;
+
+/// The step of the content type that a build's status names, counting
+/// from 1, for a build with `steps` such steps. `None` for any other
+/// status, and always for a build without steps.
+pub fn failed_build_step(status: Option<i32>, steps: usize) -> Option<usize> {
+    let number = usize::try_from(status?.checked_sub(i32::from(BUILD_STEP_STATUS_BASE))?).ok()?;
+    (1..=steps.min(MAX_BUILD_STEPS))
+        .contains(&number)
+        .then_some(number)
+}
+
+/// The name of a step's program for a message to the publisher: the last
+/// part of its path, shortened. The rest of the command is the
+/// operator's text and stays in the Hub's log.
+pub fn step_program_name(command: &[String]) -> String {
+    let program = command.first().map_or("", String::as_str);
+    let name = program.rsplit('/').next().unwrap_or(program);
+    name.chars()
+        .take(64)
+        .flat_map(char::escape_default)
+        .collect()
+}
+
 /// Checks the extra steps of a build, as the helper receives them: their
 /// number and size, their variables, and that every program is a plain
 /// absolute path beneath the environment being built, the bundle, or
@@ -1464,5 +1493,40 @@ mod tests {
         assert!(!is_run_unit("openseat-i-abcdefghijkl.service"));
         assert!(!is_hub_unit("openseat-r-ABC.service"));
         assert!(!is_hub_unit("openseat-r-../etc/x.service"));
+    }
+
+    #[test]
+    fn only_a_status_of_the_relay_s_range_names_a_step_and_only_one_the_build_has() {
+        // A build without steps has no failing step, whatever its status.
+        for status in [None, Some(1), Some(201), Some(208)] {
+            assert_eq!(failed_build_step(status, 0), None);
+        }
+        assert_eq!(failed_build_step(Some(201), 2), Some(1));
+        assert_eq!(failed_build_step(Some(202), 2), Some(2));
+        // Not a step of this build.
+        assert_eq!(failed_build_step(Some(203), 2), None);
+        assert_eq!(failed_build_step(Some(200), 2), None);
+        assert_eq!(failed_build_step(Some(1), 2), None);
+        assert_eq!(failed_build_step(Some(-1), 2), None);
+        assert_eq!(failed_build_step(None, 2), None);
+        assert_eq!(failed_build_step(Some(209), 100), None);
+    }
+
+    #[test]
+    fn a_publisher_is_told_the_name_of_a_step_s_program_and_no_more() {
+        let command = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            step_program_name(&command(&[
+                "/usr/bin/sh",
+                "-c",
+                "curl -H 'X-Key: secret' ..."
+            ])),
+            "sh"
+        );
+        assert_eq!(step_program_name(&command(&["/e/bin/python"])), "python");
+        assert_eq!(step_program_name(&[]), "");
+        let long = format!("/usr/bin/{}", "x".repeat(300));
+        assert_eq!(step_program_name(&[long]).len(), 64);
+        assert_eq!(step_program_name(&command(&["/usr/bin/a\nb"])), "a\\nb");
     }
 }

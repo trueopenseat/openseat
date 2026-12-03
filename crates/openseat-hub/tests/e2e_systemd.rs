@@ -1669,6 +1669,15 @@ fn a_build_step_of_an_operator_type_runs_in_the_build_unit_and_sees_only_what_a_
         "{}",
         failed.all()
     );
+    // Which step failed is known from the build unit's status, and the
+    // step's own status is in the log. The command, which is text of
+    // the operator's definition, is in neither.
+    assert!(
+        failed.all().contains("build step 1 ended with status 3"),
+        "{}",
+        failed.all()
+    );
+    assert!(!failed.all().contains("build_step.py"), "{}", failed.all());
     let instance = ready_instance(&hub, BUILT);
     delete_space(&hub, BUILT, &instance);
     let _ = std::fs::remove_file(&installed);

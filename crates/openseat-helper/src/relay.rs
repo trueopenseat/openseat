@@ -186,12 +186,14 @@ pub fn run(args: &[OsString]) -> u8 {
             .iter()
             .map(|part| part.to_string_lossy().into_owned())
             .collect();
+        // The build log is the publisher's to read, and the command is
+        // the operator's text: the log names the program only.
         eprintln!(
             "{}{} of {} of the content type: {}",
             openseat_types::helper_protocol::BUILD_STEP_MARK,
             step.number,
             step.total,
-            shown.join(" ")
+            openseat_types::helper_protocol::step_program_name(&shown)
         );
         for (name, value) in &step.variables {
             // Never over what the unit sets itself.
@@ -202,11 +204,14 @@ pub fn run(args: &[OsString]) -> u8 {
     }
     match child.status() {
         // Ending the process ends the relay's threads with it.
-        Ok(status) => match (status.code(), status.signal()) {
-            (Some(code), _) => u8::try_from(code).unwrap_or(1),
-            (None, Some(signal)) => u8::try_from(128 + signal).unwrap_or(255),
-            (None, None) => 1,
-        },
+        Ok(status) => {
+            let own = match (status.code(), status.signal()) {
+                (Some(code), _) => u8::try_from(code).unwrap_or(1),
+                (None, Some(signal)) => u8::try_from(128 + signal).unwrap_or(255),
+                (None, None) => 1,
+            };
+            ended_with(own, step.as_ref().map(|step| step.number))
+        }
         Err(e) => {
             eprintln!(
                 "openseat-helper: cannot run `{}`: {e}",
@@ -214,6 +219,32 @@ pub fn run(args: &[OsString]) -> u8 {
             );
             126
         }
+    }
+}
+
+/// The status the relay ends with, for a command that ended with `own`.
+/// A failed step of the content type is named by its number, in a range
+/// of statuses that no other command's relay ends with: the unit's
+/// status then says which step failed, and no command of the build can
+/// say so in a step's place. The command's own status goes to the log.
+fn ended_with(own: u8, step: Option<u32>) -> u8 {
+    use openseat_types::helper_protocol::BUILD_STEP_STATUS_BASE as BASE;
+    let most = u32::try_from(openseat_types::plan::MAX_BUILD_STEPS).unwrap_or(0);
+    match step {
+        _ if own == 0 => 0,
+        Some(number) if (1..=most).contains(&number) => {
+            eprintln!(
+                "{}{number} ended with status {own}",
+                openseat_types::helper_protocol::BUILD_STEP_MARK
+            );
+            BASE + u8::try_from(number).unwrap_or(0)
+        }
+        Some(_) => 1,
+        None if (u32::from(BASE)..=u32::from(BASE) + most).contains(&u32::from(own)) => {
+            eprintln!("openseat-helper: the command ended with status {own}");
+            1
+        }
+        None => own,
     }
 }
 
@@ -359,5 +390,32 @@ mod tests {
             assert_eq!(run(&args(&["3128", "/s", "--", "/bin/true"])), 126);
         }
         assert_eq!(run(&args(&["3128"])), 2);
+    }
+
+    #[test]
+    fn only_a_failed_step_ends_the_relay_with_a_status_of_the_steps_range() {
+        // A step that failed is named by its number, whatever its status.
+        assert_eq!(ended_with(7, Some(1)), 201);
+        assert_eq!(ended_with(203, Some(2)), 202);
+        assert_eq!(ended_with(1, Some(8)), 208);
+        assert_eq!(ended_with(0, Some(3)), 0);
+        // A number no build has names nothing.
+        assert_eq!(ended_with(1, Some(9)), 1);
+        // Any other command keeps its status, unless that status would
+        // name a step: a restore cannot pass for a failed step.
+        assert_eq!(ended_with(0, None), 0);
+        assert_eq!(ended_with(2, None), 2);
+        assert_eq!(ended_with(137, None), 137);
+        for forged in 200..=208 {
+            assert_eq!(ended_with(forged, None), 1, "{forged}");
+        }
+        assert_eq!(ended_with(209, None), 209);
+        for status in 1..=255u8 {
+            let named = openseat_types::helper_protocol::failed_build_step(
+                Some(i32::from(ended_with(status, None))),
+                8,
+            );
+            assert_eq!(named, None, "{status}");
+        }
     }
 }

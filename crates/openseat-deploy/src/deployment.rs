@@ -876,6 +876,19 @@ impl<S: Store + 'static> Deployer<S> {
                 steps.len()
             ));
         }
+        // The commands are the operator's text. They are written here,
+        // to the Hub's log; the build log and the publisher's messages
+        // name a step by its number and its program.
+        for (n, step) in steps.iter().enumerate() {
+            tracing::info!(
+                space = %space_id,
+                step = n + 1,
+                "build step {} of {} of the content type: `{}`",
+                n + 1,
+                steps.len(),
+                step.command.join(" ").escape_default()
+            );
+        }
         let spec = tokio::task::spawn_blocking(move || {
             environments.plan_with_steps(&env_plan, &dir, space_id, &steps, &bundle)
         })
