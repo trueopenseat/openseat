@@ -133,8 +133,9 @@ See the status and the known limitations in the [README](./README.md).
   `startup_timeout`. The path of every such request must be visible ASCII,
   which is what the probe sends. The size of a build step is counted
   after `{env}` and `{bundle}` are replaced. Which build step failed is
-  taken from the status of the helper's relay (200 plus the step's
-  number, a range the relay gives no other command) and no longer from
+  taken from the status of the helper's relay (90 plus the step's
+  number, a range the relay gives no other command and that neither
+  systemd nor a usual program ends with) and no longer from
   the build log; the build log and the publisher's message name a step by
   number and program, and the commands are in the Hub's log. The base
   path header a client sent is removed also when the Hub's value cannot

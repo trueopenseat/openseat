@@ -488,7 +488,19 @@ pub const BUILD_STEP_MARK: &str = "openseat: build step ";
 /// of this range for any other command, whatever that command's own
 /// status was: the status of the build unit says which step failed, and
 /// nothing that runs inside the build can say it instead.
-pub const BUILD_STEP_STATUS_BASE: u8 = 200;
+///
+/// The range is 91 to 98, chosen because nothing else that can end a
+/// build unit uses it. systemd itself ends a unit it could not set up
+/// with 200 to 245 (`200/CHDIR`, `203/EXEC`, `226/NAMESPACE` and so on,
+/// in systemd.exec(5)): the range began at 200 once, and a unit that
+/// failed at set-up was then reported as a failed step. The others that
+/// systemd.exec(5) lists are 0 to 2 for the C library and shells, 3 to 7
+/// for init scripts, 64 to 78 for the BSD `sysexits.h`, 126 and 127 for a
+/// program a shell cannot run, 128 and up for a signal, and 255. Beside
+/// those: 100 is the failure of `apt-get`, 101 that of a Rust program
+/// that panics, which the relay is, and 124 and 125 those of `timeout`
+/// and of container tools.
+pub const BUILD_STEP_STATUS_BASE: u8 = 90;
 
 /// The step of the content type that a build's status names, counting
 /// from 1, for a build with `steps` such steps. `None` for any other
@@ -1498,18 +1510,41 @@ mod tests {
     #[test]
     fn only_a_status_of_the_relay_s_range_names_a_step_and_only_one_the_build_has() {
         // A build without steps has no failing step, whatever its status.
-        for status in [None, Some(1), Some(201), Some(208)] {
+        for status in [None, Some(1), Some(91), Some(98)] {
             assert_eq!(failed_build_step(status, 0), None);
         }
-        assert_eq!(failed_build_step(Some(201), 2), Some(1));
-        assert_eq!(failed_build_step(Some(202), 2), Some(2));
+        assert_eq!(failed_build_step(Some(91), 2), Some(1));
+        assert_eq!(failed_build_step(Some(92), 2), Some(2));
         // Not a step of this build.
-        assert_eq!(failed_build_step(Some(203), 2), None);
-        assert_eq!(failed_build_step(Some(200), 2), None);
+        assert_eq!(failed_build_step(Some(93), 2), None);
+        assert_eq!(failed_build_step(Some(90), 2), None);
         assert_eq!(failed_build_step(Some(1), 2), None);
         assert_eq!(failed_build_step(Some(-1), 2), None);
         assert_eq!(failed_build_step(None, 2), None);
-        assert_eq!(failed_build_step(Some(209), 100), None);
+        assert_eq!(failed_build_step(Some(99), 100), None);
+    }
+
+    #[test]
+    fn no_status_that_names_a_step_is_one_that_something_else_ends_a_unit_with() {
+        // What systemd.exec(5) lists, and what the comment at the
+        // constant adds. systemd's own statuses for a unit it could not
+        // set up are the ones that were taken for steps once.
+        let taken = (0..=7)
+            .chain(64..=78)
+            .chain([100, 101, 124, 125, 126, 127])
+            .chain(128..=255);
+        for status in taken {
+            assert_eq!(
+                failed_build_step(Some(status), MAX_BUILD_STEPS),
+                None,
+                "{status}"
+            );
+        }
+        let base = i32::from(BUILD_STEP_STATUS_BASE);
+        for step in 1..=MAX_BUILD_STEPS {
+            let status = base + i32::try_from(step).unwrap();
+            assert_eq!(failed_build_step(Some(status), MAX_BUILD_STEPS), Some(step));
+        }
     }
 
     #[test]

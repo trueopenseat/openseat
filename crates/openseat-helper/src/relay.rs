@@ -395,9 +395,9 @@ mod tests {
     #[test]
     fn only_a_failed_step_ends_the_relay_with_a_status_of_the_steps_range() {
         // A step that failed is named by its number, whatever its status.
-        assert_eq!(ended_with(7, Some(1)), 201);
-        assert_eq!(ended_with(203, Some(2)), 202);
-        assert_eq!(ended_with(1, Some(8)), 208);
+        assert_eq!(ended_with(7, Some(1)), 91);
+        assert_eq!(ended_with(203, Some(2)), 92);
+        assert_eq!(ended_with(1, Some(8)), 98);
         assert_eq!(ended_with(0, Some(3)), 0);
         // A number no build has names nothing.
         assert_eq!(ended_with(1, Some(9)), 1);
@@ -406,10 +406,28 @@ mod tests {
         assert_eq!(ended_with(0, None), 0);
         assert_eq!(ended_with(2, None), 2);
         assert_eq!(ended_with(137, None), 137);
-        for forged in 200..=208 {
+        for forged in 90..=98 {
             assert_eq!(ended_with(forged, None), 1, "{forged}");
         }
-        assert_eq!(ended_with(209, None), 209);
+        assert_eq!(ended_with(89, None), 89);
+        assert_eq!(ended_with(99, None), 99);
+        // The statuses with which systemd ends a unit it could not set
+        // up are not the relay's to change, and none of them names a
+        // step: a unit that failed at set-up is not a failed step.
+        for systemds in 200..=245u8 {
+            assert_eq!(ended_with(systemds, None), systemds);
+            assert!(
+                crate::systemd::setup_failure(i32::from(systemds)).is_some() || systemds > 243,
+                "{systemds}"
+            );
+            let named =
+                openseat_types::helper_protocol::failed_build_step(Some(i32::from(systemds)), 8);
+            assert_eq!(named, None, "{systemds}");
+        }
+        for step in 1..=8 {
+            let status = ended_with(1, Some(step));
+            assert_eq!(crate::systemd::setup_failure(i32::from(status)), None);
+        }
         for status in 1..=255u8 {
             let named = openseat_types::helper_protocol::failed_build_step(
                 Some(i32::from(ended_with(status, None))),

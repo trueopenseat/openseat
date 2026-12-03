@@ -583,8 +583,9 @@ impl BuildRunner for HelperRunner {
                         // The helper's relay ends with a status of a
                         // range of its own when a step of the content
                         // type failed, and with no such status for any
-                        // other command. The log, which the build
-                        // writes, is not asked.
+                        // other command. systemd's statuses for a unit
+                        // it could not set up are outside that range.
+                        // The log, which the build writes, is not asked.
                         let failed = openseat_types::helper_protocol::failed_build_step(
                             info.exit_code,
                             job.extra.len(),
@@ -691,6 +692,8 @@ mod tests {
         helper: FakeHelper,
         units: Units,
         backend: SystemdBackend,
+        /// The exit status of a build unit that fails.
+        build_status: Arc<std::sync::atomic::AtomicI32>,
     }
 
     /// `build_ends` is the state a build unit is in when first asked.
@@ -702,6 +705,8 @@ mod tests {
         let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
         let units: Units = Arc::default();
         let (map, data) = (Arc::clone(&units), layout.clone());
+        let build_status = Arc::new(std::sync::atomic::AtomicI32::new(2));
+        let failed_with = Arc::clone(&build_status);
         let helper = FakeHelper::start(Arc::new(move |request: &Request| {
             let mut units = map.lock().unwrap();
             let done = Outcome::Ok { reply: Reply::Done };
@@ -729,7 +734,8 @@ mod tests {
                     let name = build_unit(*build_id);
                     let mut info = unit(&name, build_ends);
                     if build_ends == UnitState::Failed {
-                        info.exit_code = Some(2);
+                        info.exit_code =
+                            Some(failed_with.load(std::sync::atomic::Ordering::SeqCst));
                     }
                     units.insert(name, info);
                     done
@@ -783,6 +789,7 @@ mod tests {
             helper,
             units,
             backend,
+            build_status,
         }
     }
 
@@ -1432,6 +1439,54 @@ mod tests {
                 "remove_build"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_unit_that_systemd_could_not_set_up_is_not_reported_as_a_failed_step() {
+        use openseat_types::plan::PlanStep;
+        let f = fixture(UnitState::Failed);
+        let runner = HelperRunner {
+            client: Arc::new(HelperClient::new(&f.helper.socket)),
+            layout: f.layout.clone(),
+        };
+        let with_steps = || {
+            let mut job = job(&f.layout);
+            job.extra = vec![
+                PlanStep {
+                    command: vec!["/usr/bin/true".into()],
+                    env: BTreeMap::new(),
+                };
+                8
+            ];
+            job
+        };
+        let ends_with = |status: i32| {
+            f.build_status
+                .store(status, std::sync::atomic::Ordering::SeqCst);
+        };
+        // The relay's status for a failed step names the step.
+        ends_with(93);
+        assert_eq!(
+            runner.run(&with_steps()).await.unwrap(),
+            BuildOutcome::Failed {
+                step: with_steps().steps.len() + 2,
+                code: None
+            }
+        );
+        // systemd's statuses for a failure to set the unit up: the
+        // working directory, the program, the filesystem view, the user.
+        // The build has steps with these numbers, and none of them ran.
+        for status in [200, 201, 203, 208, 217, 226, 243] {
+            ends_with(status);
+            assert_eq!(
+                runner.run(&with_steps()).await.unwrap(),
+                BuildOutcome::Failed {
+                    step: 0,
+                    code: Some(status)
+                },
+                "{status}"
+            );
+        }
     }
 
     #[tokio::test]
