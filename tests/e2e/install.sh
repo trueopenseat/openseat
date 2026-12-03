@@ -450,6 +450,7 @@ if [ "$keep" -eq 1 ]; then
         printf 'token=%q\n' "$token"
         printf 'python_path=%q\n' "$python_path"
         printf 'client_dir=%q\n' "$OPENSEAT_CONFIG_DIR"
+        printf 'admin_password=%q\n' "$admin_password"
     } >"$work/kept.env"
     chmod 0600 "$work/kept.env"
     cd "$repo"

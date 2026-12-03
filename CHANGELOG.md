@@ -341,9 +341,10 @@ Changed after a review of this milestone:
   `OPENSEAT_TEST_PANDOC`, and builds where `CARGO_TARGET_DIR` says. CI
   installs Quarto 1.11.9 and pandoc 3.9, each pinned by checksum.
 
-Not verified: a run killed for its memory was never observed, because the
-machine the tests ran on has no memory controller for units. Nothing starts
-a run on a schedule. `openseat-hub backup` does not include outputs.
+Not verified in this milestone: a run killed for its memory was never
+observed, because the machine the tests ran on has no memory controller for
+units (a host test for it came later; see below). Nothing starts a run on a
+schedule. `openseat-hub backup` does not include outputs.
 
 ### Fixed
 
@@ -497,6 +498,36 @@ sessions, against the real programs.
 - The tests in a browser share their helpers (`tests/common/browser.rs`,
   `tests/browser/common.cjs`); `Hub::start_until` starts a Hub that plain
   HTTP cannot ask, such as one that serves TLS.
+
+### Tests of what stage 2a had left unverified
+
+- A host test of the limits of a run on systemd: the space's `memory`,
+  `pids` and `cpu` are properties of the run's unit, without swap; where
+  the control groups have the controllers, a script that allocates past
+  64 MiB ends as `run.oom_killed`, read from the unit, publishes nothing,
+  and the space runs again; a run cannot start more processes than its
+  limit, or get more processor time. The development machine has none of
+  the controllers, so only the hosted `host` job holds runs to them.
+- A host test of the warm-up and the health check of an operator type on
+  systemd: the warm-up comes first, and an instance that turns unhealthy
+  while it answers a slow request finishes it and is replaced. Run without
+  the stop grace of the fix above, the test fails with a `502`.
+- Host tests that render a Quarto document with Python (on the run's own
+  loopback interface), a Quarto document with R and an R Markdown document
+  in the run's unit with `network = "deny"`, and serve them; each document
+  tries the outside and is refused. The R ones fall under
+  `OPENSEAT_SKIP_R_TESTS`.
+- `tests/e2e/upgrade.sh` takes `OPENSEAT_E2E_OLD_SOURCE`, the source of the
+  old package, and checks that the old Hub applied that source's migrations
+  and the new Hub all of its own. CI runs it a second time, from a package
+  built from the last commit of stage 1: the upgrade applies migrations 2,
+  3 and 4 to a database with a space in use, the space is answered at its
+  address in `addresses`, a job is deployed, the local administrator signs
+  in again, the job runs, and the way back restores the backup.
+  `docs/upgrade.md` says that tokens from before jobs have no `run` scope,
+  so publishers sign in again. The upgrade from stage 1 passed in a
+  rehearsal in a systemd in private namespaces with a stand-in for
+  `apt-get`; it has not yet run in CI.
 
 ### Not in this state
 

@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import threading
+import time
 
 from flask import Flask, jsonify, request
 
@@ -61,6 +62,14 @@ def healthz():
     if _broken:
         return "broken", 503
     return "ok"
+
+
+@app.get("/slow")
+def slow():
+    # A request that takes a while: an instance that turns unhealthy while
+    # it answers one must be allowed to finish it.
+    time.sleep(float(request.args.get("seconds", "5")))
+    return "slow answer, complete"
 
 
 @app.post("/break")

@@ -401,6 +401,14 @@ and the host tests:
     was stopped, the time limit while the Hub was stopped, a Quarto
     document without code rendered in the sandbox, and hostile output
     refused;
+*   on a real systemd, with `network = "deny"`: a Quarto document with
+    Python, a Quarto document with R and an R Markdown document rendered
+    in the run's unit and served. Each document tries to reach an address
+    outside and is refused; the Python one also listens and connects on
+    its own loopback interface, which Jupyter needs. Each ran as a user of
+    the helper's range;
+*   on a real systemd: the limits of `[resources]` (`memory`, `pids`,
+    `cpu`) are properties of the run's unit, without swap;
 *   on a real systemd: a process of the run's user that holds the output
     directory and a file of it open, for writing, changes nothing in what
     was handed over, neither after the hand-over nor while it goes on;
@@ -409,15 +417,23 @@ and the host tests:
 
 Not tested, or not seen:
 
-*   **A run killed for its memory was never observed.** The machine the
-    tests ran on has no memory controller for units. The code path for
-    `run.oom_killed` is tested only against a simulated backend.
-*   Resource limits of runs (`cpu`, `memory`, `pids`) were not seen to hold
-    on that machine, for the same reason. The host tests print this.
-*   Quarto with R, Quarto with Python and R Markdown were rendered inside
-    the systemd sandbox in an experiment before the code existed. The
-    permanent tests render them on the `process` backend only; on systemd
-    they render a Quarto document without code.
+*   **A run killed for its memory, and the limits of processes and
+    processor time of a run**, are tested by a host test
+    (`a_run_that_uses_more_memory_than_its_limit_is_killed_for_it_and_its_processes_and_processor_time_are_limited`
+    in `e2e_systemd.rs`): a script that allocates past 64 MiB must end as
+    `failed` with `run.oom_killed`, read from the unit's result, publish
+    nothing, and leave the space able to run again; 64 processes asked for
+    under a limit of 32 must not all start; two busy processes under a
+    quarter of a CPU must get less than 1 s of processor time in 2 s. The
+    development machine has no memory, pids or cpu controller for units,
+    so there the test reads only the unit's properties and prints that the
+    rest was NOT VERIFIED HERE. It holds the run to the limits only on the
+    hosted CI machine (the `host` job); until that job has passed with it,
+    a run killed for its memory has still not been observed.
+*   The sandbox tests of documents with code ran on the development
+    machine, whose own network does not reach arbitrary addresses
+    directly; that the outside is refused means more on the hosted CI
+    machine, which does.
 *   Tools other than Quarto 1.11.9 and pandoc 3.9 were not tried.
 *   The removal of an output after its ten minutes is tested with a clock
     the test moves, not in real time.

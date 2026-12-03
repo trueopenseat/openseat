@@ -57,7 +57,11 @@ from source, or build the package yourself.
     is rendered when it is deployed; the Hub serves the rendered files
     under the space's access rules ([docs/jobs.md](./docs/jobs.md)). This
     is the second milestone of stage 2a. Nothing runs on a schedule yet. A
-    run killed for its memory was never observed in a test.
+    host test kills a run for its memory and holds it to its limits of
+    processes and processor time; it can do that only on a host whose
+    control groups have those controllers (the hosted CI machine), not on
+    the development machine. Documents with Python and R code are rendered
+    in the sandbox of a run on systemd.
 *   **Aliases, the `host` mode and one instance per user exist.** A space
     can have further addresses; `content.mode = "host"` serves every space
     on one host under a path, without protecting spaces from each other;
@@ -71,8 +75,8 @@ from source, or build the package yourself.
     Hub, and are evaluated in a process of their own
     ([docs/content-type-authoring.md](./docs/content-type-authoring.md)).
     This is the fourth and last milestone of stage 2a. Only Flask was run
-    as an operator's type; health and warm-up checks were not run on the
-    `systemd` backend.
+    as an operator's type, on both backends, with its health and warm-up
+    checks.
 
 Before it is used for code you do not trust, know what has **not** been
 done: no person but its authors has read the helper and the proxy; it is
@@ -177,9 +181,10 @@ Isolation and the host:
     tested with a throwaway key (`tests/e2e/signing.sh`), but no release
     is signed: the project has no release key yet. An upgrade from one
     package version to the next, and the way back, is tested by
-    `tests/e2e/upgrade.sh` with two builds of one source; it has been
-    rehearsed in a systemd in private namespaces only, not run with
-    `apt-get`.
+    `tests/e2e/upgrade.sh`, with two builds of one source and from the
+    package of stage 1 to this one (migrations 2 to 4 applied with a space
+    in use); both have been rehearsed in a systemd in private namespaces
+    only, not run with `apt-get`. CI runs both.
     See [packaging/README.md](./packaging/README.md).
 *   The client is built and packaged for Linux on x86_64 only. For the
     other platforms the specification names, see

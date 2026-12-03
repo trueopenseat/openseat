@@ -399,15 +399,20 @@ variable, reading the bundle and writing into the environment, and a
 failing step failing the deployment with its number. On the `systemd`
 backend one test runs a build step in the real build unit and checks its
 user, that the bundle cannot be written and that the host's directories
-are not there. The dispatcher's handling of warm-up and health failures is
-also tested against a fake backend, and the helper's unit properties for
-steps in unit tests.
+are not there. Another runs the warm-up and the health check of
+`flask-checked.star` against sandboxed units: the warm-up arrives once,
+after readiness and before the first request of a visitor; health checks
+repeat; when the application turns unhealthy while it answers a slow
+request, that request is answered to its end (the instance is asked to
+end and given `stop_grace`), and another unit, warmed up like the first,
+takes its place. Without the stop grace the same test sees the visitor get
+`502` (`instance.lost`). The dispatcher's handling of warm-up and health
+failures is also tested against a fake backend, and the helper's unit
+properties for steps in unit tests.
 
 Not tested for the unstable parts: build steps of an R type (the rules are
-the same; no fixture runs one), a step that uses the network, health
-checks and warm-up on the `systemd` backend (the requests are sent by the
-same code over the same socket as readiness), and the base path header in
-`content.mode = "host"` beyond the proxy's own tests.
+the same; no fixture runs one), a step that uses the network, and the base
+path header in `content.mode = "host"` beyond the proxy's own tests.
 
 The end-to-end tests run a real Hub with `flask.star` installed through
 `reload`: the Flask fixture is deployed and served, with a WebSocket that

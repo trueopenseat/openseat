@@ -911,10 +911,37 @@ fn deploy_r(hub: &Hub, host: &HubConfig, dir: &Path) {
     );
 }
 
-/// The one R library a build unit restored that holds `package`: complete,
-/// with both launch scripts, the Hub's and read-only.
-fn assert_r_environment(host: &HubConfig, package: &str, others: &[&str]) {
-    let envs = environments_with(host, &format!("library/{package}/DESCRIPTION"));
+/// The one R library a build unit restored from the fixture's `renv.lock`
+/// (the library holds exactly the packages the lockfile names, beside
+/// renv's own records), with `package`: complete, with both launch
+/// scripts, the Hub's and read-only.
+/// Other R libraries may hold the same package: the lockfiles of the
+/// document fixtures list `shiny` too.
+fn assert_r_environment(host: &HubConfig, fixture: &str, package: &str, others: &[&str]) {
+    let lock: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(common::fixture(fixture).join("renv.lock")).unwrap(),
+    )
+    .unwrap();
+    let locked: std::collections::BTreeSet<String> = lock["Packages"]
+        .as_object()
+        .expect("the lockfile lists packages")
+        .keys()
+        .cloned()
+        .collect();
+    let envs: Vec<PathBuf> = environments_with(host, &format!("library/{package}/DESCRIPTION"))
+        .into_iter()
+        .filter(|env| {
+            let installed: std::collections::BTreeSet<String> =
+                std::fs::read_dir(env.join("library"))
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    // renv's own records, such as `.renv`.
+                    .filter(|name| !name.starts_with('.'))
+                    .collect();
+            installed == locked
+        })
+        .collect();
     assert_eq!(envs.len(), 1, "{envs:?}");
     let env = &envs[0];
     assert_handed_over(env);
@@ -976,7 +1003,7 @@ fn a_shiny_for_r_space_is_restored_in_a_build_unit_and_served_with_its_websocket
     let socket = socket_of(&instance);
     assert!(socket.file_type().is_socket());
     assert_eq!(socket.mode() & 0o007, 0, "{:o}", socket.mode());
-    assert_r_environment(&host, "shiny", &["httpuv", "later", "Rcpp"]);
+    assert_r_environment(&host, "shiny-r", "shiny", &["httpuv", "later", "Rcpp"]);
     delete_space(&hub, SHINY_R, &instance);
 }
 
@@ -1012,7 +1039,7 @@ fn a_plumber_space_is_restored_in_a_build_unit_and_answers_with_json_from_a_unit
     let socket = socket_of(&instance);
     assert!(socket.file_type().is_socket());
     assert_eq!(socket.mode() & 0o007, 0, "{:o}", socket.mode());
-    assert_r_environment(&host, "plumber", &["httpuv", "jsonlite"]);
+    assert_r_environment(&host, "plumber", "plumber", &["httpuv", "jsonlite"]);
     delete_space(&hub, PLUMBER, &instance);
 }
 
@@ -1681,4 +1708,569 @@ fn a_build_step_of_an_operator_type_runs_in_the_build_unit_and_sees_only_what_a_
     let instance = ready_instance(&hub, BUILT);
     delete_space(&hub, BUILT, &instance);
     let _ = std::fs::remove_file(&installed);
+}
+
+// ------------------------------------------------------- limits of runs
+
+/// The one run unit that is active now. The tests run one at a time, so
+/// it is the run the test asked for.
+fn active_run_unit() -> Option<String> {
+    systemctl(&[
+        "list-units",
+        "--no-legend",
+        "--plain",
+        "--state=active",
+        "openseat-r-*",
+    ])
+    .lines()
+    .find_map(|line| line.split_whitespace().next().map(str::to_owned))
+}
+
+/// What a run prints about its limits: how many of 64 processes it could
+/// start, and how much processor time two busy processes got in two
+/// seconds. The interpreter is the system's, which a run sees read-only.
+const LIMITS_SCRIPT: &str = r#"echo "LIMITS start"
+/usr/bin/python3 - <<'PYTHON'
+import os, time
+
+children = []
+for _ in range(64):
+    try:
+        pid = os.fork()
+    except OSError:
+        break
+    if pid == 0:
+        time.sleep(30)
+        os._exit(0)
+    children.append(pid)
+print("PIDS started", len(children), "of 64", flush=True)
+for pid in children:
+    os.kill(pid, 9)
+    os.waitpid(pid, 0)
+
+before = os.times()
+spinners = []
+for _ in range(2):
+    pid = os.fork()
+    if pid == 0:
+        end = time.monotonic() + 2.0
+        while time.monotonic() < end:
+            pass
+        os._exit(0)
+    spinners.append(pid)
+for pid in spinners:
+    os.waitpid(pid, 0)
+after = os.times()
+used = (after.children_user - before.children_user) + (after.children_system - before.children_system)
+print(f"CPU {used:.2f} seconds in 2.0", flush=True)
+PYTHON
+"#;
+
+/// The number after `prefix` on the line of the log that starts with it.
+fn number_after(log: &str, prefix: &str) -> f64 {
+    log.lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no line `{prefix} <number>` in the run's log:\n{log}"))
+}
+
+/// The limits of `[resources]` are properties of a run's unit, and where
+/// the host's control groups have the controllers the kernel holds the run
+/// to them: a run that allocates past its memory ends as `run.oom_killed`,
+/// read from the unit's own result, and the space runs again afterwards.
+#[test]
+fn a_run_that_uses_more_memory_than_its_limit_is_killed_for_it_and_its_processes_and_processor_time_are_limited()
+ {
+    let Some(host) = host_or_skip() else {
+        return;
+    };
+    let missing = missing_controllers();
+    let hub = serving_hub(&host);
+    let space = "limits-on-systemd";
+    let dir = hub.dir.path().join("projects").join(space);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.sh"), LIMITS_SCRIPT).unwrap();
+    hub.cli("admin", Some(&dir), &["init"], None).ok();
+    set_in_project(&dir, "resources", "memory", "64MiB");
+    set_in_project(&dir, "resources", "pids", 32);
+    set_in_project(&dir, "resources", "cpu", 0.25);
+    set_in_project(&dir, "job", "run_timeout", "2m");
+    deploy(&hub, &dir);
+
+    // --- the unit carries the space's limits, without swap ---
+    let id = start_run(&hub, space);
+    let unit = active_run_unit()
+        .unwrap_or_else(|| panic!("no active run unit; the run is {}", run_record(&hub, &id)));
+    let shown = systemctl(&[
+        "show",
+        &unit,
+        "-p",
+        "MemoryMax",
+        "-p",
+        "MemorySwapMax",
+        "-p",
+        "TasksMax",
+        "-p",
+        "CPUQuotaPerSecUSec",
+        "-p",
+        "OOMPolicy",
+    ]);
+    eprintln!("{unit}:\n{shown}");
+    for property in [
+        "MemoryMax=67108864",
+        "MemorySwapMax=0",
+        "TasksMax=32",
+        "CPUQuotaPerSecUSec=250ms",
+        "OOMPolicy=kill",
+    ] {
+        assert!(shown.lines().any(|l| l == property), "{property}:\n{shown}");
+    }
+    let run = run_over(&hub, &id);
+    assert_eq!(run["state"], "succeeded", "{run}");
+    let log = hub
+        .cli("admin", None, &["runs", "log", &id], None)
+        .ok()
+        .stdout;
+    let started = number_after(&log, "PIDS started");
+    let used = number_after(&log, "CPU");
+    eprintln!("the run started {started} of 64 processes and got {used} s of CPU in 2 s");
+
+    // --- processes: the excess fail ---
+    if missing.contains(&"pids") {
+        eprintln!(
+            "NOT VERIFIED HERE: the `pids` limit of a run: this host's control groups have no \
+             `pids` controller, so the kernel does not enforce TasksMax. The run started \
+             {started} of 64."
+        );
+    } else {
+        assert!(
+            started < 32.0,
+            "a run under a limit of 32 processes started {started} of 64:\n{log}"
+        );
+    }
+    // --- processor time: a quarter of a CPU, whatever the host has ---
+    if missing.contains(&"cpu") {
+        eprintln!(
+            "NOT VERIFIED HERE: the `cpu` limit of a run: this host's control groups have no \
+             `cpu` controller, so the kernel does not enforce CPUQuota. Two busy processes got \
+             {used} s of CPU in 2 s."
+        );
+    } else {
+        // The quota allows 0.5 s in the two seconds; unlimited, two busy
+        // processes get 2 s on one CPU and 4 s on two.
+        assert!(
+            used < 1.0,
+            "a run limited to a quarter of a CPU got {used} s of CPU time in 2 s:\n{log}"
+        );
+    }
+
+    // --- memory: past the limit, the kernel ends the run ---
+    if missing.contains(&"memory") {
+        eprintln!(
+            "NOT VERIFIED HERE: a run killed for its memory: this host's control groups have no \
+             `memory` controller, so the kernel does not enforce MemoryMax and the run would \
+             take the host's memory. Not attempted."
+        );
+    } else {
+        // `tail` keeps the last line, and /dev/zero has no end of line.
+        std::fs::write(
+            dir.join("main.sh"),
+            "echo \"MEMORY start\"\nhead -c 1G /dev/zero | tail > /dev/null\necho \"MEMORY survived\"\n",
+        )
+        .unwrap();
+        deploy(&hub, &dir);
+        let id = start_run(&hub, space);
+        let run = run_over(&hub, &id);
+        assert_eq!(run["state"], "failed", "{run}");
+        assert_eq!(run["reason"], "run.oom_killed", "{run}");
+        assert!(
+            run["message"].as_str().is_some_and(|m| m.contains("64MiB")),
+            "{run}"
+        );
+        let log = hub
+            .cli("admin", None, &["runs", "log", &id], None)
+            .ok()
+            .stdout;
+        assert!(log.contains("MEMORY start"), "{log}");
+        assert!(!log.contains("MEMORY survived"), "{log}");
+        // The unit is gone with its processes.
+        assert_eq!(active_run_unit(), None);
+        eprintln!("a run that allocated past 64MiB ended as {}", run["reason"]);
+    }
+    // Nothing was published: a script has no output, and a killed run
+    // makes none.
+    let outputs = admin_api(&hub, "GET", &format!("/api/v1/spaces/{space}/outputs")).json();
+    assert_eq!(outputs["items"], serde_json::json!([]), "{outputs}");
+
+    // --- the space runs again ---
+    std::fs::write(dir.join("main.sh"), "echo \"AFTER ran\"\n").unwrap();
+    deploy(&hub, &dir);
+    let ran = hub
+        .cli("admin", Some(&dir), &["run", "--follow"], None)
+        .ok();
+    assert!(ran.stdout.contains("AFTER ran"), "{}", ran.all());
+    delete_job_space(&hub, space);
+}
+
+// ------------------------------------- health and warm-up checks on systemd
+
+const CHECKED: &str = "flask-checked-on-systemd";
+
+/// The paths the checked fixture was asked, in order, from its `/info`.
+fn asked(info: &serde_json::Value) -> Vec<String> {
+    info["order"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{info}"))
+        .iter()
+        .filter_map(|p| p.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The warm-up and health checks of an operator type (unstable parts of
+/// the content-type interface) on the systemd backend, where the Hub asks
+/// them of a unit through the helper: the warm-up comes before any
+/// visitor's request, and an instance that turns unhealthy is replaced,
+/// with the request it is answering at that moment answered to the end.
+#[test]
+fn a_type_with_a_warm_up_and_a_health_check_is_warmed_first_and_an_unhealthy_unit_is_replaced_after_finishing_its_request()
+ {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(host) = host_or_skip() else { return };
+    let controllers = missing_controllers();
+    let five = [
+        "fs_isolation",
+        "distinct_identity",
+        "survives_hub_restart",
+        "network_policy",
+        "peer_isolation",
+    ];
+    let require = (!controllers.is_empty()).then_some(&five[..]);
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let types = PathBuf::from(TYPES_DIR);
+    assert!(
+        types.is_dir(),
+        "{TYPES_DIR} is missing; `scripts/host-tests.sh` makes it for the Hub's user"
+    );
+    let installed = types.join("flask-checked.star");
+    std::fs::copy(
+        fixtures.join("flask-checked/flask-checked.star"),
+        &installed,
+    )
+    .unwrap();
+    std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut hub = Hub::with_config(|_, port| {
+        format!(
+            "{}\n[content_types]\ndir = \"{TYPES_DIR}\"\n",
+            hub_config(&host, port, require),
+        )
+    });
+    let check = hub.operator(&["check"]);
+    assert_eq!(check.code, 0, "{}", check.all());
+    let otp = first_administrator(&hub);
+    hub.start();
+    sign_in_administrator(&hub, otp.as_deref());
+
+    let dir = hub.dir.path().join("projects").join(CHECKED);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["pyproject.toml", "uv.lock"] {
+        std::fs::copy(fixtures.join("flask").join(name), dir.join(name)).unwrap();
+    }
+    std::fs::copy(fixtures.join("flask-checked/app.py"), dir.join("app.py")).unwrap();
+    std::fs::write(
+        dir.join("openseat.toml"),
+        format!("schema_version = 1\n\n[space]\nname = \"{CHECKED}\"\ntype = \"flask-checked\"\n"),
+    )
+    .unwrap();
+    deploy(&hub, &dir);
+
+    let bearer = format!("Bearer {}", hub.token("admin"));
+    let info = |hub: &Hub| {
+        let reply = hub.space(CHECKED, "GET", "/info", &[("Authorization", &bearer)]);
+        (reply.status == 200).then(|| reply.json())
+    };
+
+    // --- the readiness check, then the one warm-up request, then the
+    // first visitor's request ---
+    let first = info(&hub).expect("the space answers");
+    let order = asked(&first);
+    assert_eq!(order[..2], ["/".to_owned(), "/warm".to_owned()], "{first}");
+    assert_eq!(first["counts"]["/warm"], 1, "{first}");
+    let instance = first["instance"].as_str().unwrap().to_owned();
+    assert_sandboxed_unit(&host, &instance);
+
+    // The health check is repeated while the instance is ready; the
+    // warm-up is not.
+    let later = hub.wait_for("three health checks", Duration::from_secs(30), || {
+        let info = info(&hub)?;
+        (info["counts"]["/healthz"].as_u64().unwrap_or(0) >= 3).then_some(info)
+    });
+    assert_eq!(later["instance"], instance.as_str(), "{later}");
+    assert_eq!(later["counts"]["/warm"], 1, "{later}");
+
+    // --- a visitor's request is in hand when the instance turns
+    // unhealthy ---
+    let host_header = hub.space_host(CHECKED);
+    let port = hub.port;
+    let slow_bearer = bearer.clone();
+    let began = Instant::now();
+    let slow = std::thread::spawn(move || {
+        common::http(
+            port,
+            "GET",
+            &host_header,
+            "/slow?seconds=8",
+            &[("Authorization", &slow_bearer)],
+            None,
+        )
+    });
+    hub.wait_for(
+        "the slow request to arrive",
+        Duration::from_secs(30),
+        || {
+            let info = info(&hub)?;
+            (info["counts"]["/slow"] == 1).then_some(())
+        },
+    );
+    let broken = hub.space(CHECKED, "POST", "/break", &[("Authorization", &bearer)]);
+    assert_eq!(broken.status, 200, "{}", broken.text());
+    // After two failed checks the instance counts as crashed; it is asked
+    // to end and given its stop grace, in which it finishes the request.
+    let answer = slow.join().unwrap();
+    let took = began.elapsed();
+    assert_eq!(
+        answer.status,
+        200,
+        "the request the unhealthy instance was answering was cut off: {:?} {}",
+        answer.headers,
+        answer.text()
+    );
+    assert_eq!(answer.text(), "slow answer, complete");
+    assert!(took >= Duration::from_secs(8), "{took:?}");
+
+    // --- another unit takes its place, warmed up like the first ---
+    let replaced = hub.wait_for("another instance", Duration::from_secs(90), || {
+        let info = info(&hub)?;
+        (info["instance"] != instance.as_str()).then_some(info)
+    });
+    let order = asked(&replaced);
+    assert_eq!(
+        order[..2],
+        ["/".to_owned(), "/warm".to_owned()],
+        "{replaced}"
+    );
+    assert_eq!(replaced["counts"]["/warm"], 1, "{replaced}");
+    let new_instance = replaced["instance"].as_str().unwrap().to_owned();
+    assert_sandboxed_unit(&host, &new_instance);
+    let old_unit = format!("openseat-i-{instance}.service");
+    hub.wait_for(
+        "the unhealthy unit to be gone",
+        Duration::from_secs(60),
+        || {
+            let state = systemctl(&["show", &old_unit, "-p", "ActiveState", "-p", "LoadState"]);
+            (state.contains("ActiveState=inactive") || state.contains("LoadState=not-found"))
+                .then_some(())
+        },
+    );
+    let events = hub
+        .cli("admin", Some(&dir), &["--json", "events"], None)
+        .ok();
+    assert!(
+        events.stdout.contains("instance.health_check_failed")
+            && events.stdout.contains("unhealthy"),
+        "{}",
+        events.stdout
+    );
+    delete_space(&hub, CHECKED, &new_instance);
+    let _ = std::fs::remove_file(&installed);
+}
+
+// ------------------------------------------------ documents with code
+
+/// Whether the helper's configuration lists the tool; when it does not,
+/// the test is skipped and says which variable of `scripts/host-tests.sh`
+/// would list it.
+fn has_tool(host: &HubConfig, name: &str, variable: &str, what: &str) -> bool {
+    if host.tools.installed.iter().any(|tool| tool.name == name) {
+        return true;
+    }
+    eprintln!(
+        "SKIPPED: {what} did not run: the helper's configuration lists no tool `{name}`. Set \
+         {variable} for scripts/host-tests.sh."
+    );
+    false
+}
+
+/// A chunk of Python that tries the outside and its own loopback address,
+/// and writes what happened into the page.
+const PYTHON_SANDBOX_CHUNK: &str = r#"
+
+## The sandbox
+
+```{python}
+import os, socket
+def outside():
+    try:
+        socket.create_connection(("1.1.1.1", 443), timeout=3).close()
+        return "reached"
+    except OSError as error:
+        return "refused (" + type(error).__name__ + ")"
+def loopback():
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        with socket.create_connection(server.getsockname(), timeout=3):
+            return "works"
+# Joined here, so that the code shown in the page does not hold the line.
+print("SANDBOX_" + "RESULT outside", outside(), "loopback", loopback(), "uid", os.getuid())
+```
+"#;
+
+/// The same in R: R's renderers need no network at all.
+const R_SANDBOX_CHUNK: &str = r#"
+
+## The sandbox
+
+```{r}
+outside <- tryCatch({
+  con <- socketConnection("1.1.1.1", 443, timeout = 3)
+  close(con)
+  "reached"
+}, error = function(e) "refused", warning = function(w) "refused")
+# Joined here, so that the code shown in the page does not hold the line.
+cat(paste0("SANDBOX_", "RESULT"), "outside", outside, "uid", system("id -u", intern = TRUE), "\n")
+```
+"#;
+
+/// Appends a chunk to the document of a project.
+fn append_to(dir: &Path, document: &str, text: &str) {
+    let path = dir.join(document);
+    let mut content = std::fs::read_to_string(&path).unwrap();
+    content.push_str(text);
+    std::fs::write(&path, content).unwrap();
+}
+
+/// The `SANDBOX_RESULT ...` line of a rendered page: the outside was refused, and
+/// the render ran as a user of the helper's range.
+fn assert_sandbox_line(host: &HubConfig, page: &str) -> String {
+    let line = page
+        .lines()
+        .find(|l| l.contains("SANDBOX_RESULT outside"))
+        .unwrap_or_else(|| panic!("the page has no SANDBOX_RESULT line:\n{page}"))
+        .to_owned();
+    assert!(line.contains("SANDBOX_RESULT outside refused"), "{line}");
+    let uid: u32 = line
+        .split("uid ")
+        .nth(1)
+        .and_then(|rest| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()
+                .and_then(|n| n.parse().ok())
+        })
+        .unwrap_or_else(|| panic!("no uid in {line}"));
+    let [first, last] = host.isolation.uid_range;
+    assert!((first..=last).contains(&uid), "{line}");
+    assert_ne!(uid, my_user_id(), "{line}");
+    line
+}
+
+/// Deploys a document project with `network = "deny"`, and returns the
+/// page it serves, which must hold the fixture's marker and the value the
+/// code computed.
+fn rendered(hub: &Hub, dir: &Path, space: &str, marker: &str) -> String {
+    set_in_project(dir, "resources", "network", "deny");
+    let deployed = deploy(hub, dir);
+    let bearer = format!("Bearer {}", hub.token("admin"));
+    let page = hub.space(space, "GET", "/", &[("Authorization", &bearer)]);
+    assert_eq!(page.status, 200, "{}\n{}", page.text(), deployed.all());
+    let text = page.text();
+    assert!(text.contains(marker), "{text}");
+    assert!(text.contains("mean 7.5"), "{text}");
+    let picture = hub.space(space, "GET", "/dot.png", &[("Authorization", &bearer)]);
+    assert_eq!(picture.status, 200);
+    text
+}
+
+/// Quarto with Python chunks in the run sandbox: Jupyter talks to its
+/// kernel over the run's own loopback interface (`run(loopback = true)`),
+/// and nothing beyond that interface is reachable.
+#[test]
+fn a_quarto_document_with_python_is_rendered_in_a_unit_with_a_loopback_of_its_own_and_nothing_more()
+{
+    let Some(host) = host_or_skip() else {
+        return;
+    };
+    let what = "the Quarto test with Python on systemd";
+    if !has_tool(&host, "quarto", "OPENSEAT_TEST_QUARTO", what) {
+        return;
+    }
+    let python = &host.interpreters.python[0];
+    assert!(
+        python_is_at_least(&python.version, 3, 13),
+        "the quarto-python fixture needs Python 3.13 or newer; the helper's configuration lists \
+         {} at {}. Name one in OPENSEAT_TEST_PYTHON for `scripts/host-tests.sh`",
+        python.version,
+        python.path.display()
+    );
+    let hub = serving_hub(&host);
+    let space = "quarto-python-on-systemd";
+    let dir = job_project(&hub, "quarto-python", space);
+    append_to(&dir, "report.qmd", PYTHON_SANDBOX_CHUNK);
+    hub.cli("admin", Some(&dir), &["init"], None).ok();
+    set_in_project(&dir, "runtime", "python", python.version.clone());
+    let page = rendered(&hub, &dir, space, "OPENSEAT_FIXTURE quarto-python");
+    let line = assert_sandbox_line(&host, &page);
+    assert!(line.contains("loopback works"), "{line}");
+    eprintln!("quarto-python on systemd: {line}");
+    delete_job_space(&hub, space);
+}
+
+#[test]
+fn a_quarto_document_with_r_is_rendered_in_a_unit_that_reaches_no_network() {
+    let Some(host) = host_with_r_or_skip() else {
+        return;
+    };
+    if !has_tool(
+        &host,
+        "quarto",
+        "OPENSEAT_TEST_QUARTO",
+        "the Quarto test with R on systemd",
+    ) {
+        return;
+    }
+    let hub = serving_hub(&host);
+    let space = "quarto-r-on-systemd";
+    let dir = job_project(&hub, "quarto-r", space);
+    append_to(&dir, "report.qmd", R_SANDBOX_CHUNK);
+    hub.cli("admin", Some(&dir), &["init"], None).ok();
+    set_in_project(&dir, "runtime", "r", host.interpreters.r[0].version.clone());
+    let page = rendered(&hub, &dir, space, "OPENSEAT_FIXTURE quarto-r");
+    let line = assert_sandbox_line(&host, &page);
+    eprintln!("quarto-r on systemd: {line}");
+    delete_job_space(&hub, space);
+}
+
+#[test]
+fn an_r_markdown_document_is_rendered_in_a_unit_that_reaches_no_network() {
+    let Some(host) = host_with_r_or_skip() else {
+        return;
+    };
+    if !has_tool(
+        &host,
+        "pandoc",
+        "OPENSEAT_TEST_PANDOC",
+        "the R Markdown test on systemd",
+    ) {
+        return;
+    }
+    let hub = serving_hub(&host);
+    let space = "rmarkdown-on-systemd";
+    let dir = job_project(&hub, "rmarkdown", space);
+    append_to(&dir, "report.Rmd", R_SANDBOX_CHUNK);
+    hub.cli("admin", Some(&dir), &["init"], None).ok();
+    set_in_project(&dir, "runtime", "r", host.interpreters.r[0].version.clone());
+    let page = rendered(&hub, &dir, space, "OPENSEAT_FIXTURE rmarkdown");
+    let line = assert_sandbox_line(&host, &page);
+    eprintln!("rmarkdown on systemd: {line}");
+    delete_job_space(&hub, space);
 }
