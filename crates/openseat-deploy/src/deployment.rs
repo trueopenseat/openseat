@@ -715,7 +715,7 @@ impl<S: Store + 'static> Deployer<S> {
         let primary = self.primary_address(space).await?;
         let info = SpaceInfo {
             name: space.name.to_string(),
-            base_path: inner.config.address.address(&primary).base_path,
+            base_path: inner.config.space_address(&primary).base_path,
         };
         let platform = inner.config.platform.clone();
         let content_type = space.content_type.clone();

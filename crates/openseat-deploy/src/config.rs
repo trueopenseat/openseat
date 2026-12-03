@@ -96,7 +96,7 @@ impl AddressRule {
 
     /// The scheme of the addresses of spaces, and their port when it is
     /// not the scheme's own.
-    fn scheme_and_port(&self) -> (&str, Option<&str>) {
+    pub fn scheme_and_port(&self) -> (&str, Option<&str>) {
         let (scheme, authority) = match self {
             AddressRule::Subdomain { scheme, domain } => (scheme.as_str(), domain.as_str()),
             AddressRule::SameOrigin { origin } | AddressRule::Host { origin } => origin
@@ -194,6 +194,10 @@ pub struct DeployConfig {
     pub aliases_per_space: u32,
     /// `limits.domains_per_space`: custom domains one space may have.
     pub domains_per_space: u32,
+    /// `content.tls_terminated_upstream`: a proxy in front of the Hub ends
+    /// TLS for custom domains, so a domain is reached at the port of the
+    /// scheme, not at the port of the Hub's listener.
+    pub domains_upstream: bool,
 }
 
 /// The server's limits on runs of jobs, and the times the runner keeps.
@@ -254,6 +258,29 @@ impl Default for RunLimits {
 }
 
 impl DeployConfig {
+    /// A space's address as it is told and shown. A custom domain has the
+    /// scheme and the port of the other addresses; behind a proxy that
+    /// ends TLS for domains (`domains_upstream`), the port of the scheme.
+    pub fn space_address(&self, address: &PrimaryAddress) -> SpaceAddress {
+        if address.kind == AddressKind::Domain && self.domains_upstream {
+            let (scheme, _) = self.address.scheme_and_port();
+            return SpaceAddress {
+                url: format!("{scheme}://{}/", address.value),
+                base_path: String::new(),
+            };
+        }
+        self.address.address(address)
+    }
+
+    /// The URL of any address of a space, as the API shows it.
+    pub fn address_url(&self, value: &str, kind: AddressKind) -> String {
+        self.space_address(&PrimaryAddress {
+            value: value.to_owned(),
+            kind,
+        })
+        .url
+    }
+
     /// The deployer's settings from the server configuration.
     pub fn from_hub(config: &HubConfig, node_id: impl Into<String>) -> Self {
         let scheme = if config.server.allow_insecure_cookies {
@@ -351,6 +378,7 @@ impl DeployConfig {
             },
             aliases_per_space: config.limits.aliases_per_space,
             domains_per_space: config.limits.domains_per_space,
+            domains_upstream: config.content.tls_terminated_upstream,
         }
     }
 }

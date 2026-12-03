@@ -387,7 +387,7 @@ impl StoreResolver {
             addresses.iter().map(|a| (a.value.as_str(), a.kind)),
             host_mode,
             |domain| self.domains.can_serve(domain),
-            |value, kind| self.deploy.address.url(value, kind),
+            |value, kind| self.deploy.address_url(value, kind),
         );
         let version = match space.active_version_id {
             Some(id) => self.store.version(id).await.map_err(drop)?,

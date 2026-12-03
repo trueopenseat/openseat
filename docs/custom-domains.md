@@ -131,9 +131,23 @@ A request for a name that is no space's address, or no longer one, is
 answered `421`. The Hub does not look at DNS: a name that still points at
 the Hub after its address was removed reaches no space.
 
-The URL of a domain has the scheme and the port of the other addresses of
-the Hub: `https://sales.apps.example.com/` when the Hub serves on port 443
-or behind a proxy.
+The URL of a domain (its `OPENSEAT_URL`, the `url` the API shows, and
+where the content-session flow sends the browser back) has the scheme of
+the other addresses. There is no setting of its own for the port; it
+follows the public port of the Hub's other addresses, which comes from
+`server.listen`:
+
+| The Hub | The port of a domain's URL |
+| --- | --- |
+| Ends TLS itself (`server.tls_cert`) on port 443 | none: `https://sales.apps.example.com/` |
+| Ends TLS itself on another port, such as 8443 | that port: `https://sales.apps.example.com:8443/`, as for the Hub and the content addresses |
+| Serves plain HTTP behind a proxy | none: the proxy's port is taken to be the default, as for the Hub |
+| `content.tls_terminated_upstream = true` | none, whatever `server.listen` says: the proxy in front serves the domain on the default port of `https` |
+
+So a proxy in front that ends TLS for domains has to listen on port 443
+for them. A Hub that ends TLS itself on another port serves its domains
+on that port; to serve them on 443, listen on 443, or put a proxy in front
+and set `content.tls_terminated_upstream`.
 
 ## Sessions and origins
 

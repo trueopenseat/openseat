@@ -653,6 +653,7 @@ async fn in_same_origin_mode_the_flow_returns_under_the_space_s_path_on_the_hub_
             hub_host: "hub.example.com".into(),
         },
         port: Some(8080),
+        domain_port: Some(8080),
     };
     let hub = hub_with(config).await;
     let alice = hub.user("alice", ServerRole::Publisher).await;
@@ -3096,6 +3097,7 @@ fn host_mode() -> crate::AuthConfig {
             content_host: "apps.example-apps.com".into(),
         },
         port: None,
+        domain_port: None,
     };
     config
 }
