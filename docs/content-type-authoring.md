@@ -279,8 +279,13 @@ and with the network a restore has. Both a `service_plan` and a
 On the `process` backend, which is for development, a step runs as the
 Hub's user without a sandbox, like the restore itself.
 
-`routing(strip_prefix = ...)` belongs to the `host` content mode and arrives
-with it.
+`routing(strip_prefix = False)` is for an application that wants the path
+as the browser wrote it. Where spaces are served under a path, the proxy
+removes the space's prefix from the request path and states it in
+`X-Forwarded-Prefix`; with `strip_prefix = False` the prefix stays in the
+path. On a host of its own a space has no prefix, and the setting changes
+nothing. It was tested in the proxy's own tests only, not with a deployed
+operator type.
 
 There is no TCP listen mode. A service must listen on the Unix socket
 `{socket}`; a framework that can only listen on a TCP port cannot be
