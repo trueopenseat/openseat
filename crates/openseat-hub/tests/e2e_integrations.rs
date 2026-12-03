@@ -569,7 +569,7 @@ fn space_with_source_project(w: &World) -> (String, Vec<(String, Vec<u8>)>) {
     let toml = std::fs::read_to_string(dir.join("openseat.toml")).unwrap();
     let content_type = toml
         .lines()
-        .find_map(|l| l.trim().strip_prefix("content_type = "))
+        .find_map(|l| l.trim().strip_prefix("type = "))
         .unwrap()
         .trim_matches('"')
         .to_owned();
@@ -578,7 +578,7 @@ fn space_with_source_project(w: &World) -> (String, Vec<(String, Vec<u8>)>) {
         "/api/v1/spaces",
         &w.hub.token("alice"),
         Some(&format!(
-            r#"{{"name":"sales","content_type":"{content_type}"}}"#
+            r#"{{"name":"sales","type":"{content_type}"}}"#
         )),
     );
     assert_eq!(created.status, 201, "{}", created.text());
