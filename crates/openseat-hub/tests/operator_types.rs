@@ -97,15 +97,15 @@ async fn fixture(before: impl FnOnce(&Path)) -> Fixture {
     let types = holder.path().to_path_buf();
     std::fs::set_permissions(&types, std::fs::Permissions::from_mode(0o755)).unwrap();
     before(&types);
-    let mut app = startup::build(config(dir.path(), &types), None)
-        .await
-        .unwrap();
     // This process is the test program; the child of a check is the Hub's.
-    Arc::get_mut(&mut app)
-        .expect("nothing else holds the Hub's state yet")
-        .checker = Checker::new(env!("CARGO_BIN_EXE_openseat-hub"));
-    app.registry
-        .evaluate_operator_types_outside(app.checker.outside());
+    let app = startup::build_with(
+        config(dir.path(), &types),
+        None,
+        Arc::new(openseat_auth::SystemClock),
+        Checker::new(env!("CARGO_BIN_EXE_openseat-hub")),
+    )
+    .await
+    .unwrap();
     // What `before` put into the directory is loaded now: at the start
     // above, the child was this test program, which is no Hub. That a
     // Hub loads its directory when it starts is shown with the real

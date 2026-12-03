@@ -295,6 +295,24 @@ pub async fn build_with_clock(
     metrics: Option<Metrics>,
     auth_clock: Arc<dyn openseat_auth::Clock>,
 ) -> Result<Arc<App>, String> {
+    build_with(
+        config,
+        metrics,
+        auth_clock,
+        crate::eval_child::Checker::of_this_program(),
+    )
+    .await
+}
+
+/// As [`build_with_clock`], with the program that evaluates the operator's
+/// content types in a process of its own. A test program is no Hub, so
+/// its tests name the Hub's binary here.
+pub async fn build_with(
+    config: HubConfig,
+    metrics: Option<Metrics>,
+    auth_clock: Arc<dyn openseat_auth::Clock>,
+    checker: crate::eval_child::Checker,
+) -> Result<Arc<App>, String> {
     let layout = config::layout(&config);
     ensure_layout(&layout)?;
     let store = SqliteStore::open(&layout.database(), now_ms())
@@ -422,7 +440,7 @@ pub async fn build_with_clock(
         open_addresses: Arc::default(),
         follows: Arc::default(),
         detects: Arc::default(),
-        checker: crate::eval_child::Checker::of_this_program(),
+        checker,
     });
     app.hub_sockets.attach(&app);
     // `detect` and `plan` of the operator's definitions run in a process
