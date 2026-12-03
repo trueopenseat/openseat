@@ -835,6 +835,9 @@ the events and every answer the tests recorded).
   number of the active version, and the names (never the values) of the
   settings and secrets a change named. Changes of settings and secrets
   record those names in their events.
+- A run cancelled between being recorded as running and its unit
+  existing is stopped once the unit exists: the task that looks after the
+  run stops it at each look while its record says cancelled.
 
 ### Not in this state
 

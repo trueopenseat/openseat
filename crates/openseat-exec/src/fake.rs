@@ -222,6 +222,8 @@ struct Inner {
     stuck_removals: std::collections::HashSet<RunId>,
     /// Runs whose stop fails every time: the unit goes on.
     stuck_stops: std::collections::HashSet<RunId>,
+    /// `start_run` waits while this is set, as a slow start of a unit does.
+    held_starts: bool,
     /// What `run_status` answers instead of a status, while set.
     failing_status: Option<Error>,
     started_runs: Vec<RunSpec>,
@@ -291,6 +293,7 @@ impl FakeBackend {
                 failing_removals: 0,
                 stuck_removals: std::collections::HashSet::new(),
                 stuck_stops: std::collections::HashSet::new(),
+                held_starts: false,
                 failing_status: None,
                 started_runs: Vec::new(),
                 hub_root: HubRoot::new(),
@@ -438,6 +441,12 @@ impl FakeBackend {
     /// goes on, as a unit does that systemd could not be asked to stop.
     pub fn fail_stops_of(&self, run: RunId) {
         self.lock().stuck_stops.insert(run);
+    }
+
+    /// Holds every `start_run` before it does anything, until released:
+    /// the moment between a run's row saying it runs and its unit existing.
+    pub fn hold_run_starts(&self, hold: bool) {
+        self.lock().held_starts = hold;
     }
 
     /// `run_status` answers with this error from now on; `None` ends it.
@@ -741,6 +750,9 @@ impl Backend for FakeBackend {
     }
 
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
+        while self.lock().held_starts {
+            tokio::task::yield_now().await;
+        }
         let mut inner = self.lock();
         inner.calls.push(Call::StartRun { run: spec.run_id });
         if inner.runs.contains_key(&spec.run_id) {

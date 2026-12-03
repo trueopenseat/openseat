@@ -596,6 +596,50 @@ async fn a_run_is_cancelled_while_it_waits_and_while_it_runs() {
     );
 }
 
+/// M3 of the second review: a run is recorded as running, with its unit's
+/// id, before the backend is asked to start it. A cancellation in between
+/// finds no unit to stop; the run is stopped once its unit exists, whether
+/// it was started through the API or by the space itself (`self`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_cancelled_before_its_unit_exists_is_stopped_once_it_does() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    for trigger in [RunTrigger::Api, RunTrigger::SelfAccess] {
+        hub.fake.hold_run_starts(true);
+        let run = hub
+            .deployer
+            .request_run_by(space.id, Some(hub.user), trigger)
+            .await
+            .unwrap();
+        hub.until("the run to be recorded as running", || async {
+            let row = hub.deployer.run(run.id).await.unwrap();
+            row.state == RunState::Running && row.instance_id.is_some()
+        })
+        .await;
+        assert!(hub.fake.running_runs().is_empty());
+        let marked = hub
+            .deployer
+            .cancel_run(run.id, Some(hub.user))
+            .await
+            .unwrap();
+        assert_eq!(marked.state, RunState::Running);
+        // The stop asked for now finds nothing.
+        hub.until("the stop to be asked for", || async {
+            hub.fake
+                .calls()
+                .iter()
+                .any(|call| matches!(call, Call::StopRun { run: id } if *id == run.id))
+        })
+        .await;
+        hub.fake.hold_run_starts(false);
+        let ended = ended(&hub, run.id).await;
+        assert_eq!(ended.trigger, trigger);
+        assert_eq!(ended.state, RunState::Cancelled, "{ended:?}");
+        assert!(hub.fake.running_runs().is_empty());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_that_writes_more_than_the_limit_to_its_log_is_stopped_and_its_log_is_cut() {
     let hub = Hub::with(with_runs(RunLimits {

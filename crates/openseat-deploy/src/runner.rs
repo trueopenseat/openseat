@@ -453,8 +453,9 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Cancels a run. One that waits is cancelled at once. One that is
     /// going is recorded as cancelled first and stopped then; it becomes
-    /// `cancelled` when its processes are gone. A run that is over is
-    /// returned as it is.
+    /// `cancelled` when its processes are gone. One whose unit does not
+    /// exist yet is stopped by the task that carries it, once it does. A
+    /// run that is over is returned as it is.
     pub async fn cancel_run(&self, id: RunId, actor: Option<UserId>) -> Result<Run> {
         let inner = &self.inner;
         for _ in 0..CAS_ATTEMPTS {
@@ -993,6 +994,20 @@ impl<S: Store + 'static> Deployer<S> {
                 // clears the count. Ask again; the unit's own time limit
                 // ends the run meanwhile.
                 Err(_) => {}
+            }
+            // A cancellation that arrived before the unit existed found
+            // nothing to stop (M3 of the second review): the row says
+            // cancelled, so the unit is stopped once it exists, here at the
+            // first look after the start and at each look after.
+            if self
+                .run(run.id)
+                .await
+                .is_ok_and(|row| row.reason == Some(ErrorCode::RunCancelled))
+            {
+                let _ = inner
+                    .backend
+                    .stop_run(&target, inner.config.runs.stop_grace)
+                    .await;
             }
             if std::fs::metadata(&log).is_ok_and(|meta| meta.len() > limit) {
                 log_over = true;
