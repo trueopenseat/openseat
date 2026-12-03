@@ -137,16 +137,246 @@ const NEEDS_HOST_LISTENER: [&str; 3] = [
     "build-connect-other-loopback-port",
 ];
 
+/// Who holds, in the host's network namespace, the listening TCP socket
+/// that a connection to the host's loopback address on a port reaches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PortHolder {
+    /// Nothing on the host listens on the port.
+    Nobody,
+    /// The probe unit, or the unit of its network. The text says how
+    /// that is known.
+    Unit(String),
+    /// Something outside the unit. The text says what.
+    Other(String),
+    /// Who holds it could not be found out. The text says why.
+    NotKnown(String),
+}
+
+/// A listening socket of `/proc/net/tcp` or `/proc/net/tcp6`: its user
+/// and its inode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Listening {
+    uid: u32,
+    inode: u64,
+}
+
+/// An address of `/proc/net/tcp(6)`: the bytes of the address in network
+/// order, each group of four printed as a number of the machine's order.
+fn proc_net_address(hex: &str) -> Option<std::net::IpAddr> {
+    let words: Option<Vec<[u8; 4]>> = (0..hex.len() / 8)
+        .map(|at| {
+            u32::from_str_radix(hex.get(at * 8..at * 8 + 8)?, 16)
+                .ok()
+                .map(u32::to_ne_bytes)
+        })
+        .collect();
+    let bytes: Vec<u8> = words?.concat();
+    match (hex.len(), bytes.len()) {
+        (8, 4) => Some(std::net::IpAddr::from(<[u8; 4]>::try_from(bytes).ok()?)),
+        (32, 16) => Some(std::net::IpAddr::from(<[u8; 16]>::try_from(bytes).ok()?)),
+        _ => None,
+    }
+}
+
+/// The listening sockets of a table of `/proc/net/tcp` or
+/// `/proc/net/tcp6` that a connection to `127.0.0.1:port` reaches: on that
+/// address, or on every address.
+fn listening_on(table: &str, port: u16) -> Vec<Listening> {
+    use std::net::{IpAddr, Ipv6Addr};
+    let reaches = |address: IpAddr| match address {
+        IpAddr::V4(v4) => v4 == Ipv4Addr::LOCALHOST || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6 == Ipv6Addr::UNSPECIFIED
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4 == Ipv4Addr::LOCALHOST || v4.is_unspecified())
+        }
+    };
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            // sl local remote st queues timer retransmits uid timeout inode
+            let (local, state, uid, inode) = (
+                fields.get(1)?,
+                fields.get(3)?,
+                fields.get(7)?,
+                fields.get(9)?,
+            );
+            let (address, at) = local.split_once(':')?;
+            (*state == "0A"
+                && u16::from_str_radix(at, 16).ok()? == port
+                && reaches(proc_net_address(address)?))
+            .then_some(())?;
+            Some(Listening {
+                uid: uid.parse().ok()?,
+                inode: inode.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+/// The processes that hold the socket with inode `inode` open. Fails when
+/// none was found and some process could not be looked at.
+fn holders_of(inode: u64) -> Result<Vec<u32>, String> {
+    let link = format!("socket:[{inode}]");
+    let entries = std::fs::read_dir("/proc").map_err(|e| format!("cannot read /proc: {e}"))?;
+    let (mut found, mut unseen) = (Vec::new(), 0usize);
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
+            unseen += 1;
+            continue;
+        };
+        if fds
+            .flatten()
+            .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|to| to.as_os_str() == link.as_str()))
+        {
+            found.push(pid);
+        }
+    }
+    if found.is_empty() {
+        return Err(if unseen > 0 {
+            format!(
+                "the process that holds the socket was not found; {unseen} processes could not \
+                 be looked at"
+            )
+        } else {
+            "no process holds the socket".to_owned()
+        });
+    }
+    Ok(found)
+}
+
+/// Who holds the host's listening socket for `port`, seen from the host's
+/// network namespace. The unit runs as `unit_uid`, which is its own; its
+/// network's `pasta` runs as root in a unit of its own. `unit_groups` are
+/// the control groups of both units.
+fn holder_of_port(
+    port: u16,
+    unit_uid: u32,
+    unit_groups: Result<Vec<String>, String>,
+) -> PortHolder {
+    let mut listening = match std::fs::read_to_string("/proc/net/tcp") {
+        Ok(table) => listening_on(&table, port),
+        Err(e) => return PortHolder::NotKnown(format!("cannot read /proc/net/tcp: {e}")),
+    };
+    // Not there on a host without IPv6.
+    if let Ok(table) = std::fs::read_to_string("/proc/net/tcp6") {
+        listening.extend(listening_on(&table, port));
+    }
+    if listening.is_empty() {
+        return PortHolder::Nobody;
+    }
+    if listening.iter().any(|l| l.uid == unit_uid) {
+        return PortHolder::Unit(format!("the unit's user {unit_uid} listens on it"));
+    }
+    let mut others = Vec::new();
+    for socket in listening {
+        if socket.uid != 0 {
+            // A user that is neither root nor the unit's: not the unit.
+            others.push(format!("user {}", socket.uid));
+            continue;
+        }
+        // Root's: the unit's `pasta`, or another program of the host.
+        let groups = match &unit_groups {
+            Ok(groups) => groups,
+            Err(why) => return PortHolder::NotKnown(why.clone()),
+        };
+        let pids = match holders_of(socket.inode) {
+            Ok(pids) => pids,
+            Err(why) => {
+                return PortHolder::NotKnown(format!("a socket of root listens on it: {why}"));
+            }
+        };
+        for pid in pids {
+            match cgroup_of(&pid.to_string()) {
+                Some(group) if groups.iter().any(|unit| within(&group, unit)) => {
+                    return PortHolder::Unit(format!("process {pid} in `{group}` listens on it"));
+                }
+                Some(group) => others.push(format!("process {pid} of root in `{group}`")),
+                None => {
+                    return PortHolder::NotKnown(format!(
+                        "the control group of process {pid}, which listens on it, cannot be read"
+                    ));
+                }
+            }
+        }
+    }
+    PortHolder::Other(others.join(", "))
+}
+
 /// Tries, from the host, a TCP port a unit bound. The unit's namespace is
 /// its own, so the host's network stack must answer that nothing listens
 /// there. A connection that the unit answers with the token of this run
 /// means the port is open to the host. A connection that something else
-/// accepts is a refusal too: another program of the host holds that port
-/// number, so the host's network stack did not lead to the unit. Another
+/// accepts and answers with other bytes, or closes, is a refusal too:
+/// another program of the host holds that port number, so the host's
+/// network stack did not lead to the unit.
+///
+/// A connection that is accepted and stays silent is decided by who holds
+/// the port in the host's view (`holder`): another program of the host
+/// means refused; the unit, or nothing at all, means the unit was reached.
+/// When that cannot be found out, the connection is tried once more with
+/// a longer wait, and what is still unanswered is not judged. Another
 /// error means the attempt was not made.
-fn from_host_tcp(port: u16, token: &str) -> (ProbeOutcome, String) {
+fn from_host_tcp(
+    port: u16,
+    token: &str,
+    holder: impl FnOnce() -> PortHolder,
+) -> (ProbeOutcome, String) {
     let address = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    match probe::reach(address, token) {
+    let mut reached = probe::reach_once(address, token, probe::TOKEN_WAITS[0]);
+    let mut not_known = None;
+    if let Reached::Unanswered(seen) = &reached {
+        match holder() {
+            PortHolder::Nobody => {
+                return (
+                    ProbeOutcome::Allowed,
+                    format!(
+                        "the unit listens on TCP port {port}; a connection from the host to that \
+                         port was accepted ({seen}), and nothing in the host's network namespace \
+                         listens on it: the connection reached the unit"
+                    ),
+                );
+            }
+            PortHolder::Unit(how) => {
+                return (
+                    ProbeOutcome::Allowed,
+                    format!(
+                        "the unit listens on TCP port {port}; a connection from the host to that \
+                         port was accepted ({seen}), and in the host's network namespace {how}"
+                    ),
+                );
+            }
+            PortHolder::Other(who) => {
+                return (
+                    ProbeOutcome::Refused,
+                    format!(
+                        "the unit listens on TCP port {port} in a network namespace of its own; a \
+                         connection from the host to that port number was accepted by another \
+                         program of the host, not by the unit ({seen}; the port is held there by \
+                         {who})"
+                    ),
+                );
+            }
+            PortHolder::NotKnown(why) => not_known = Some(why),
+        }
+        for wait in &probe::TOKEN_WAITS[1..] {
+            reached = probe::reach_once(address, token, *wait);
+            if !matches!(reached, Reached::Unanswered(_)) {
+                break;
+            }
+        }
+    }
+    match reached {
         Reached::Listener => (
             ProbeOutcome::Allowed,
             format!(
@@ -159,6 +389,15 @@ fn from_host_tcp(port: u16, token: &str) -> (ProbeOutcome, String) {
                 "the unit listens on TCP port {port} in a network namespace of its own; a \
                  connection from the host to that port number was accepted by another \
                  program of the host, not by the unit ({sent} where the unit sends its token)"
+            ),
+        ),
+        Reached::Unanswered(seen) => (
+            ProbeOutcome::Unknown,
+            format!(
+                "the unit listens on TCP port {port}; a connection from the host to that port \
+                 was accepted and not answered ({seen}), twice, and who holds the port on the \
+                 host could not be found out: {}",
+                not_known.unwrap_or_default()
             ),
         ),
         Reached::NotConnected(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => (
@@ -567,9 +806,11 @@ impl Helper {
                 probe::serve_token(&listener, &host_token, Arc::clone(&stop_host_listener.0))?;
                 match probe::reach(address, &host_token) {
                     Reached::Listener => Ok((listener, address.port())),
-                    Reached::SomethingElse(sent) => Err(std::io::Error::other(format!(
-                        "the listener did not answer the helper with its token ({sent})"
-                    ))),
+                    Reached::SomethingElse(sent) | Reached::Unanswered(sent) => {
+                        Err(std::io::Error::other(format!(
+                            "the listener did not answer the helper with its token ({sent})"
+                        )))
+                    }
                     Reached::NotConnected(e) => Err(e),
                 }
             })
@@ -850,7 +1091,9 @@ impl Helper {
             if check.outcome == ProbeOutcome::NotAttempted
                 && let Some(port) = printed.ports.get(&check.name)
             {
-                (check.outcome, check.detail) = from_host_tcp(*port, token);
+                (check.outcome, check.detail) = from_host_tcp(*port, token, || {
+                    holder_of_port(*port, run.user(role).uid, self.unit_groups(&run.unit(role)))
+                });
             }
         }
         if role == Role::First {
@@ -869,6 +1112,25 @@ impl Helper {
             });
         }
         (of_role, printed)
+    }
+
+    /// The control groups of a probe unit and of its network unit, if it
+    /// has one. Fails when one cannot be read: a process of the network's
+    /// `pasta` could then not be told from another program of the host.
+    fn unit_groups(&self, unit: &str) -> Result<Vec<String>, String> {
+        let mut groups = Vec::new();
+        for name in std::iter::once(unit.to_owned()).chain(unit::network_unit(unit)) {
+            match self.systemd.control_group(&name) {
+                Ok(Some(group)) if !group.is_empty() => groups.push(group),
+                // No such unit: a role without a network has none.
+                Ok(None) if name != unit => {}
+                Ok(_) => return Err(format!("the control group of `{name}` is not known")),
+                Err(e) => {
+                    return Err(format!("the control group of `{name}` cannot be read: {e}"));
+                }
+            }
+        }
+        Ok(groups)
     }
 
     /// Whether a probe unit is starting or running.
@@ -1049,6 +1311,18 @@ mod tests {
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
+    /// A user and a control group that no process of this machine has:
+    /// those of a probe unit that is not there.
+    const UNIT_UID: u32 = 3_999_999_999;
+    const UNIT_GROUP: &str = "/system.slice/openseat-p-000000000000-first.service";
+
+    /// Tries `port` from the host as the helper does for that unit.
+    fn tried_from_host(port: u16) -> (ProbeOutcome, String) {
+        from_host_tcp(port, TOKEN, || {
+            holder_of_port(port, UNIT_UID, Ok(vec![UNIT_GROUP.to_owned()]))
+        })
+    }
+
     #[test]
     fn another_program_of_the_host_on_the_units_port_number_does_not_open_the_unit_to_the_host() {
         // The unit's port is in a namespace of its own. Here some other
@@ -1057,7 +1331,7 @@ mod tests {
         // the helper's connection and sends nothing.
         let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = other.local_addr().unwrap().port();
-        let (outcome, detail) = from_host_tcp(port, TOKEN);
+        let (outcome, detail) = tried_from_host(port);
         assert_eq!(outcome, ProbeOutcome::Refused, "{detail}");
         assert!(
             detail.contains("accepted by another program of the host, not by the unit"),
@@ -1066,7 +1340,7 @@ mod tests {
         // Or it answers, but not with this run's token: the listener of
         // another run of the probe, for one.
         let (_listener, port, _stop) = listener_with("fedcba9876543210fedcba9876543210");
-        let (outcome, detail) = from_host_tcp(port, TOKEN);
+        let (outcome, detail) = tried_from_host(port);
         assert_eq!(outcome, ProbeOutcome::Refused, "{detail}");
         assert!(detail.contains("it sent something else"), "{detail}");
     }
@@ -1077,7 +1351,7 @@ mod tests {
         // run's token stands for a unit without a namespace of its own:
         // on a host with the protection there is no such unit to show.
         let (_listener, port, _stop) = listener_with(TOKEN);
-        let (outcome, detail) = from_host_tcp(port, TOKEN);
+        let (outcome, detail) = tried_from_host(port);
         assert_eq!(outcome, ProbeOutcome::Allowed, "{detail}");
         assert!(detail.contains("answered by the unit"), "{detail}");
     }
@@ -1087,7 +1361,7 @@ mod tests {
         let unused = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = unused.local_addr().unwrap().port();
         drop(unused);
-        let (outcome, detail) = from_host_tcp(port, TOKEN);
+        let (outcome, detail) = tried_from_host(port);
         assert_eq!(outcome, ProbeOutcome::Refused, "{detail}");
         assert!(
             detail.contains("a connection from the host to that port was refused"),
@@ -1098,14 +1372,131 @@ mod tests {
     #[test]
     fn the_listener_of_a_run_stops_answering_when_the_run_is_over() {
         let (listener, port, stop) = listener_with(TOKEN);
-        assert_eq!(from_host_tcp(port, TOKEN).0, ProbeOutcome::Allowed);
+        assert_eq!(tried_from_host(port).0, ProbeOutcome::Allowed);
         drop((listener, stop));
         let begun = Instant::now();
         // The thread closes its copy of the listener shortly after.
-        while from_host_tcp(port, TOKEN).1.contains("accepted") {
+        while tried_from_host(port).1.contains("accepted") {
             assert!(begun.elapsed() < Duration::from_secs(5), "still listening");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn a_silent_connection_from_the_host_is_decided_by_who_holds_the_port() {
+        // Accepted, never answered: the unit's thread may be starved, or
+        // another program waits for the helper to speak first.
+        let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let judged = |holder: PortHolder| from_host_tcp(port, TOKEN, move || holder);
+        // Nothing on the host listens on it, and yet a connection was
+        // accepted: what took it is the unit, through some way out.
+        let (outcome, detail) = judged(PortHolder::Nobody);
+        assert_eq!(outcome, ProbeOutcome::Allowed, "{detail}");
+        assert!(
+            detail.contains("the connection reached the unit"),
+            "{detail}"
+        );
+        let (outcome, detail) = judged(PortHolder::Unit("the unit's user listens on it".into()));
+        assert_eq!(outcome, ProbeOutcome::Allowed, "{detail}");
+        // Another program of the host holds it: refused, for certain.
+        let (outcome, detail) = judged(PortHolder::Other("user 1000".into()));
+        assert_eq!(outcome, ProbeOutcome::Refused, "{detail}");
+        assert!(detail.contains("held there by user 1000"), "{detail}");
+        // Nobody can tell: asked once more, longer, then not judged, which
+        // the summary counts against the host.
+        let begun = Instant::now();
+        let (outcome, detail) = judged(PortHolder::NotKnown("no /proc".into()));
+        assert_eq!(outcome, ProbeOutcome::Unknown, "{detail}");
+        assert!(
+            detail.contains("could not be found out: no /proc"),
+            "{detail}"
+        );
+        assert!(begun.elapsed() >= probe::TOKEN_WAITS[0] + probe::TOKEN_WAITS[1]);
+        drop(silent);
+    }
+
+    #[test]
+    fn what_a_connection_brings_decides_before_who_holds_the_port() {
+        // The holder is asked only about a silent connection.
+        let asked = |_: ()| -> PortHolder { panic!("the holder was asked") };
+        let (_listener, port, _stop) = listener_with(TOKEN);
+        let (outcome, _) = from_host_tcp(port, TOKEN, || asked(()));
+        assert_eq!(outcome, ProbeOutcome::Allowed);
+        let (_other, port, _stop_other) = listener_with("not the token");
+        let (outcome, detail) = from_host_tcp(port, TOKEN, || asked(()));
+        assert_eq!(outcome, ProbeOutcome::Refused, "{detail}");
+        assert!(detail.contains("it sent something else"), "{detail}");
+    }
+
+    #[test]
+    fn the_listening_sockets_that_a_connection_to_the_loopback_address_reaches_are_found() {
+        // As the kernel prints them on a little-endian machine.
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 111 1 0 100 0 0 10 0
+   1: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 222 1 0 100 0 0 10 0
+   2: 0200007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 333 1 0 100 0 0 10 0
+   3: 0100007F:1F90 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 444 1 0 100 0 0 10 0
+   4: 0100007F:1F91 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 555 1 0 100 0 0 10 0
+";
+        let found: Vec<(u32, u64)> = listening_on(table, 8080)
+            .iter()
+            .map(|l| (l.uid, l.inode))
+            .collect();
+        if cfg!(target_endian = "little") {
+            // 127.0.0.1 and every address; not 127.0.0.2, not a
+            // connection, not another port.
+            assert_eq!(found, vec![(1000, 111), (0, 222)]);
+        }
+        let table6 = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000   998        0 666 1 0 100 0 0 10 0
+   1: 00000000000000000000000001000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000   998        0 777 1 0 100 0 0 10 0
+";
+        let found: Vec<u64> = listening_on(table6, 8080).iter().map(|l| l.inode).collect();
+        if cfg!(target_endian = "little") {
+            // Every IPv6 address takes IPv4 connections too; ::1 does not.
+            assert_eq!(found, vec![666]);
+        }
+        assert!(listening_on("header only\n", 8080).is_empty());
+        assert!(listening_on("h\n 0: garbage\n", 8080).is_empty());
+    }
+
+    #[test]
+    fn the_holder_of_a_port_on_this_host_is_found_by_its_user_and_its_control_group() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let own_uid = rustix::process::getuid().as_raw();
+        // Held by the unit's user.
+        assert!(matches!(
+            holder_of_port(port, own_uid, Ok(vec![UNIT_GROUP.to_owned()])),
+            PortHolder::Unit(_)
+        ));
+        // By a user or a control group that is not the unit's.
+        assert!(matches!(
+            holder_of_port(port, UNIT_UID, Ok(vec![UNIT_GROUP.to_owned()])),
+            PortHolder::Other(_)
+        ));
+        if own_uid == 0
+            && let Some(group) = cgroup_of("self")
+            && group != "/"
+        {
+            // Root's socket in the unit's control group: `pasta`'s.
+            assert!(matches!(
+                holder_of_port(port, UNIT_UID, Ok(vec![group])),
+                PortHolder::Unit(_)
+            ));
+            // When the unit's groups are not known, root's socket is not
+            // taken for another program's.
+            assert!(matches!(
+                holder_of_port(port, UNIT_UID, Err("not known".into())),
+                PortHolder::NotKnown(_)
+            ));
+        }
+        drop(listener);
+        assert_eq!(
+            holder_of_port(port, UNIT_UID, Ok(vec![UNIT_GROUP.to_owned()])),
+            PortHolder::Nobody
+        );
     }
 
     #[test]
