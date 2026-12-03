@@ -91,9 +91,15 @@ provider's keys again, at most once a minute.
 
 At the start of each sign-in the Hub reads the provider's published
 configuration, unless it read it in the last 5 seconds. One client address
-can start 30 sign-ins through providers a minute; after that it gets
+can start 300 sign-ins through providers a minute; after that it gets
 `auth.throttled` until the minute has passed. An IPv6 address is counted
-with its /64 network. The count is kept in memory by the one Hub process.
+with its /64 network. The figure allows for some hundreds of people behind
+one address, such as an office or a campus behind one gateway; a start
+costs the Hub little, because the provider is asked once in 5 seconds at
+most however many sign-ins start. The count is kept in memory by the one
+Hub process, for 10 000 addresses at a time. When more than that start
+sign-ins within one minute, the further ones are not counted and not
+refused.
 
 For `type = "oauth2"` there is no signed token. The Hub exchanges the code
 and asks `userinfo_url` who signed in, with the access token. `subject_claim`

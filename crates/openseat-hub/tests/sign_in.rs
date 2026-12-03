@@ -1713,7 +1713,7 @@ fn a_slow_provider_does_not_hold_up_the_callbacks_of_other_sign_ins() {
 #[test]
 fn one_address_starts_a_bounded_number_of_sign_ins_a_minute() {
     let world = World::start();
-    for n in 1..=30 {
+    for n in 1..=300 {
         let reply = world.browser().get("/auth/signin/corp");
         assert_eq!(reply.status, 302, "start {n}: {}", reply.text());
     }

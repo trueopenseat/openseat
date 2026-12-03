@@ -61,7 +61,17 @@ pub struct Callback<'a> {
 
 /// One client address may start this many sign-ins at a provider within
 /// [`START_WINDOW`].
-pub const STARTS_PER_WINDOW: u32 = 30;
+///
+/// Many people can share one address, behind an office's or a campus's
+/// gateway, and a class that opens the Hub at the same minute starts a
+/// sign-in each, some of them twice. 300 a minute, five a second, serves
+/// some hundreds of people behind one address. It can be this high
+/// because a start is cheap: the Hub seals one cookie, and the provider
+/// is asked for its configuration once in five seconds at most, however
+/// many starts there are ([`crate::oidc::DISCOVERY_FRESH`]). What is left
+/// for the limit to do is to keep one address from occupying the Hub
+/// with starts.
+pub const STARTS_PER_WINDOW: u32 = 300;
 pub const START_WINDOW: Millis = crate::MINUTE;
 
 /// How a callback ended.
@@ -245,7 +255,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// has checked that it is a place the Hub may send a browser to.
     ///
     /// One client address may start [`STARTS_PER_WINDOW`] sign-ins a
-    /// minute: each start can cost a request to the provider.
+    /// minute.
     pub async fn begin_provider_sign_in(
         &self,
         provider_id: &str,
