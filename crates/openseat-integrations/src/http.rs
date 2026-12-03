@@ -282,6 +282,28 @@ impl Outbound {
         Ok(())
     }
 
+    /// Why a host named by an integration must not be used: an address,
+    /// or a name that resolves to one, that is private and not listed. A
+    /// name that does not resolve now passes: the rule is applied again
+    /// at every call.
+    pub async fn host_problem(&self, host: &str) -> Option<String> {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if self.private_allowed(bare) {
+            return None;
+        }
+        let private = match bare.parse::<IpAddr>() {
+            Ok(ip) => is_private(ip),
+            Err(_) => match tokio::net::lookup_host((bare, 443)).await {
+                Ok(mut found) => found.any(|a| is_private(a.ip())),
+                Err(_) => false,
+            },
+        };
+        private.then(|| match private_refusal(bare) {
+            CallError::Refused(why) => why,
+            other => other.to_string(),
+        })
+    }
+
     /// A request on the client of ordinary calls.
     pub fn request(&self, method: reqwest::Method, url: Url) -> RequestBuilder {
         self.api.request(method, url)

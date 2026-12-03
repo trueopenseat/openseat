@@ -235,8 +235,14 @@ pub async fn create(
     caller.require_admin()?;
     let now = app.now();
     let mut row = new_integration(&body, now)?;
-    // The addresses are checked as the template builds them: https only.
-    app.integrations.service(&row)?;
+    // The addresses are checked as the template builds them: https only,
+    // and no host that is private without the operator's leave.
+    let service = app.integrations.service(&row)?;
+    for host in service.hosts() {
+        if let Some(why) = app.integrations.outbound().host_problem(&host).await {
+            return Err(bad(why).into());
+        }
+    }
     app.integrations
         .seal_client_secret(&mut row, &body.client_secret)?;
     match app.store.insert_integration(&row).await {

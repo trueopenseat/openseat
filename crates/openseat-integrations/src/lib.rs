@@ -905,7 +905,13 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
         let _ = tokio::fs::remove_file(&downloaded).await;
         match repacked {
             Ok(_) => Ok(Fetched { commit, archive }),
-            Err(archive::RepackError::TooLarge) => Err(too_large(limit)),
+            Err(archive::RepackError::TooLarge) => Err(Error::new(
+                ErrorCode::SourceRejected,
+                format!(
+                    "the repository's archive unpacks to more than {unpacked} bytes, four times \
+                     `limits.source_download`"
+                ),
+            )),
             Err(archive::RepackError::Rejected(why)) => {
                 Err(Error::new(ErrorCode::SourceRejected, why))
             }
