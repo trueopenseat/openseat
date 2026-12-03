@@ -1,5 +1,6 @@
 //! `GET /meta`: what the server is, asked before anything else.
 
+use super::addresses::AddressKind;
 use super::{Method, Route};
 use serde::{Deserialize, Serialize};
 
@@ -45,8 +46,12 @@ pub enum Addressing {
 }
 
 impl Addressing {
-    /// The host an address is served on, without a port.
-    pub fn host(&self, value: &str) -> String {
+    /// The host an address is served on, without a port. A custom domain
+    /// is its own host.
+    pub fn host(&self, value: &str, kind: AddressKind) -> String {
+        if kind == AddressKind::Domain {
+            return value.to_owned();
+        }
         match self {
             Addressing::Subdomain { domain } => format!("{value}.{domain}"),
             Addressing::SameOrigin { hub_host } => hub_host.clone(),
@@ -55,14 +60,20 @@ impl Addressing {
     }
 
     /// The path prefix of an address, without a trailing `/`; empty at
-    /// the root of a host.
-    pub fn base_path(&self, value: &str, alias: bool) -> String {
-        match self {
-            Addressing::Subdomain { .. } => String::new(),
-            Addressing::SameOrigin { .. } => same_origin_base_path(value),
-            Addressing::Host { .. } if alias => format!("/{value}"),
-            Addressing::Host { .. } => same_origin_base_path(value),
+    /// the root of a host, as for a custom domain.
+    pub fn base_path(&self, value: &str, kind: AddressKind) -> String {
+        match (self, kind) {
+            (_, AddressKind::Domain) | (Addressing::Subdomain { .. }, _) => String::new(),
+            (Addressing::Host { .. }, AddressKind::Alias) => format!("/{value}"),
+            _ => same_origin_base_path(value),
         }
+    }
+
+    /// Whether one content session is good at every address of this kind:
+    /// those on the content host of `host` mode. A custom domain is a host
+    /// of its own in every mode.
+    pub fn host_wide(&self, kind: AddressKind) -> bool {
+        matches!(self, Addressing::Host { .. }) && kind != AddressKind::Domain
     }
 
     pub const fn mode(&self) -> ContentMode {

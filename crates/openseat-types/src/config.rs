@@ -2,6 +2,7 @@
 //! both read it, each for itself.
 
 use crate::api::meta::ContentMode;
+use crate::domain::{CustomDomains, DEFAULT_RESERVED_LABELS};
 use crate::settings::{Network, OperatorLimits, ServerDefaults, check_env_name};
 use crate::units::{ByteSize, Duration};
 use serde::{Deserialize, Serialize};
@@ -148,6 +149,25 @@ pub struct ContentConfig {
     pub tls_key: Option<PathBuf>,
     /// Must be true to use `same-origin`.
     pub allow_insecure_same_origin: bool,
+    /// Who may attach a custom domain to a space: nobody, administrators,
+    /// or owners under a list of suffixes.
+    pub custom_domains: CustomDomains,
+    /// Further certificates, for custom domains. Read at start.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub certificates: Vec<CertificateFiles>,
+    /// A proxy in front of the Hub ends TLS for custom domains: every
+    /// attached domain is served to a peer in `server.trusted_proxies`.
+    pub tls_terminated_upstream: bool,
+    /// First labels an owner may not attach under a suffix.
+    pub reserved_labels: Vec<String>,
+}
+
+/// A certificate chain and its key, both PEM files.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertificateFiles {
+    pub cert: PathBuf,
+    pub key: PathBuf,
 }
 
 impl Default for ContentConfig {
@@ -159,6 +179,13 @@ impl Default for ContentConfig {
             tls_cert: None,
             tls_key: None,
             allow_insecure_same_origin: false,
+            custom_domains: CustomDomains::Off,
+            certificates: Vec::new(),
+            tls_terminated_upstream: false,
+            reserved_labels: DEFAULT_RESERVED_LABELS
+                .iter()
+                .map(|label| (*label).to_owned())
+                .collect(),
         }
     }
 }
@@ -226,6 +253,8 @@ pub struct LimitsConfig {
     pub output_files: u32,
     /// The most aliases one space may have.
     pub aliases_per_space: u32,
+    /// The most custom domains one space may have.
+    pub domains_per_space: u32,
 }
 
 impl Default for LimitsConfig {
@@ -249,6 +278,7 @@ impl Default for LimitsConfig {
             output_size: ByteSize::from_gib(1),
             output_files: 50_000,
             aliases_per_space: 5,
+            domains_per_space: 3,
         }
     }
 }
@@ -1070,6 +1100,66 @@ impl HubConfig {
             c.host.is_none() || c.mode == ContentMode::Host,
             "content.host",
             "is used only with content.mode = \"host\"; remove it or change the mode",
+        )?;
+        self.validate_custom_domains()
+    }
+
+    fn validate_custom_domains(&self) -> Check {
+        let c = &self.content;
+        ensure(
+            c.custom_domains.is_off() || c.mode != ContentMode::SameOrigin,
+            "content.custom_domains",
+            "cannot be used with content.mode = \"same-origin\", which is for a development machine; set it to \"off\"",
+        )?;
+        if let CustomDomains::Suffixes(suffixes) = &c.custom_domains {
+            ensure(
+                !suffixes.is_empty(),
+                "content.custom_domains",
+                "is an empty list; give at least one suffix, such as [\"apps.example.com\"], or \"off\"",
+            )?;
+            for suffix in suffixes {
+                ensure(
+                    is_host_name(suffix) && suffix.contains('.'),
+                    "content.custom_domains",
+                    &format!(
+                        "`{suffix}` is not a domain suffix: write a domain in lower case with at least two labels, without a leading dot or wildcard, such as \"apps.example.com\""
+                    ),
+                )?;
+                let content = c.domain.as_deref().or(c.host.as_deref());
+                let clashes = suffix == &self.server.hub_host
+                    || crate::domain::is_under(suffix, &self.server.hub_host)
+                    || content.is_some_and(|content| {
+                        suffix == content || crate::domain::is_under(suffix, content)
+                    });
+                ensure(
+                    !clashes,
+                    "content.custom_domains",
+                    &format!(
+                        "`{suffix}` is the Hub's host, the content domain or host, or a name under the content domain; list a suffix of its own"
+                    ),
+                )?;
+            }
+        }
+        for label in &c.reserved_labels {
+            ensure(
+                is_host_name(label) && !label.contains('.'),
+                "content.reserved_labels",
+                &format!("`{label}` is not a label: lower-case letters, digits and `-`"),
+            )?;
+        }
+        for (n, files) in c.certificates.iter().enumerate() {
+            absolute(&format!("content.certificates[{n}].cert"), &files.cert)?;
+            absolute(&format!("content.certificates[{n}].key"), &files.key)?;
+        }
+        ensure(
+            c.certificates.is_empty() || self.server.tls_cert.is_some(),
+            "content.certificates",
+            "needs server.tls_cert and server.tls_key: the listener serves TLS only with a certificate of its own. Behind a proxy that ends TLS, set content.tls_terminated_upstream instead",
+        )?;
+        ensure(
+            !c.tls_terminated_upstream || !self.server.trusted_proxies.is_empty(),
+            "content.tls_terminated_upstream",
+            "needs server.trusted_proxies: custom domains are then served only to requests from those proxies",
         )
     }
 
@@ -1671,6 +1761,16 @@ impl HubConfig {
                 "server.hub_host and the host of spaces are both under `{parent}`: unless `{parent}` is a public suffix, a space can set a cookie for `{parent}` that browsers also send to the Hub, and browsers treat spaces and the Hub as one site. Serve spaces under another registered domain, for example \"hub.example.com\" with \"example-apps.com\"."
             ));
         }
+        if let CustomDomains::Suffixes(suffixes) = &self.content.custom_domains {
+            let hub = &self.server.hub_host;
+            for suffix in suffixes {
+                if crate::domain::is_under(hub, suffix) {
+                    warnings.push(format!(
+                        "content.custom_domains lists `{suffix}`, which is also the suffix of server.hub_host `{hub}`. A page at a name an owner attaches under it can set cookies for `{suffix}`, which browsers also send to the Hub and to other sites there, and the Hub cannot prevent that. List a suffix that is used for nothing else, such as \"apps.example.com\", or better a separate registered domain."
+                    ));
+                }
+            }
+        }
         for provider in &self.auth.providers {
             let urls = [
                 provider.issuer.as_deref(),
@@ -2169,6 +2269,8 @@ path = "/usr/bin/python3.12"
                 || setting.starts_with("name")
                 // `content.host` goes with `mode = "host"`; tested apart.
                 || setting.starts_with("host ")
+                // Certificates need the Hub's own; tested apart.
+                || setting.starts_with("certificates ")
             {
                 continue;
             }
@@ -2401,6 +2503,109 @@ path = "/usr/bin/python3.12"
         );
         let text = with("limits", "aliases_per_space = 0");
         assert_eq!(HubConfig::parse(&text).unwrap().limits.aliases_per_space, 0);
+    }
+
+    #[test]
+    fn custom_domains_are_off_by_default_with_the_specified_labels_and_limit() {
+        let config = HubConfig::parse(MINIMAL).unwrap();
+        assert_eq!(config.content.custom_domains, CustomDomains::Off);
+        assert!(config.content.certificates.is_empty());
+        assert!(!config.content.tls_terminated_upstream);
+        assert_eq!(
+            config.content.reserved_labels,
+            ["www", "mail", "login", "auth", "sso", "api", "admin", "hub"]
+        );
+        assert_eq!(config.limits.domains_per_space, 3);
+        let text = with("content", "custom_domains = [\"apps.example.com\"]");
+        assert_eq!(
+            HubConfig::parse(&text).unwrap().content.custom_domains,
+            CustomDomains::Suffixes(vec!["apps.example.com".into()])
+        );
+    }
+
+    #[test]
+    fn the_keys_of_custom_domains_are_checked() {
+        refused(
+            &with("content", "custom_domains = [\"*.apps.example.com\"]"),
+            "content.custom_domains",
+            "not a domain suffix",
+        );
+        refused(
+            &with("content", "custom_domains = [\"com\"]"),
+            "content.custom_domains",
+            "not a domain suffix",
+        );
+        refused(
+            &with("content", "custom_domains = []"),
+            "content.custom_domains",
+            "empty list",
+        );
+        refused(
+            &with("content", "custom_domains = \"on\""),
+            "custom_domains",
+            "not a value",
+        );
+        for clash in ["hub.example.com", "x.hub.example.com", "example-apps.com", "a.example-apps.com"] {
+            refused(
+                &with("content", &format!("custom_domains = [\"{clash}\"]")),
+                "content.custom_domains",
+                "a suffix of its own",
+            );
+        }
+        refused(
+            &with("content", "reserved_labels = [\"a.b\"]"),
+            "content.reserved_labels",
+            "not a label",
+        );
+        refused(
+            &with(
+                "content",
+                "certificates = [{ cert = \"/x.pem\", key = \"/x.key\" }]",
+            ),
+            "content.certificates",
+            "server.tls_cert",
+        );
+        refused(
+            &with(
+                "content",
+                "certificates = [{ cert = \"x.pem\", key = \"/x.key\" }]",
+            ),
+            "content.certificates[0].cert",
+            "absolute",
+        );
+        refused(
+            &with("content", "tls_terminated_upstream = true"),
+            "content.tls_terminated_upstream",
+            "server.trusted_proxies",
+        );
+        let same_origin = MINIMAL
+            .replace("mode = \"subdomain\"", "mode = \"same-origin\"\nallow_insecure_same_origin = true\ncustom_domains = \"admin\"")
+            .replace("domain = \"example-apps.com\"\n", "");
+        refused(&same_origin, "content.custom_domains", "same-origin");
+        let fine = with(
+            "server",
+            "tls_cert = \"/a.pem\"\ntls_key = \"/a.key\"\ntrusted_proxies = [\"10.0.0.1\"]",
+        )
+        .replace(
+            "[content]\n",
+            "[content]\ncertificates = [{ cert = \"/x.pem\", key = \"/x.key\" }]\ntls_terminated_upstream = true\n",
+        );
+        let config = HubConfig::parse(&fine).unwrap();
+        assert_eq!(config.content.certificates[0].key, Path::new("/x.key"));
+    }
+
+    #[test]
+    fn a_suffix_that_the_hub_host_is_under_is_warned_about() {
+        let warned = |suffix: &str| {
+            HubConfig::parse(&with("content", &format!("custom_domains = [\"{suffix}\"]")))
+                .unwrap()
+                .warnings()
+                .iter()
+                .any(|w| w.contains("content.custom_domains") && w.contains(suffix))
+        };
+        assert!(warned("example.com"));
+        assert!(!warned("apps.example.com"));
+        assert!(!warned("example.org"));
     }
 
     #[test]

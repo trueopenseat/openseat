@@ -124,6 +124,9 @@ codes! {
     // Stage 2a, addresses.
     ConflictAddressTaken => "conflict.address_taken", Some(409), Caller;
     ConflictAddressLimit => "conflict.address_limit", Some(409), Caller;
+    // Stage 2b, custom domains.
+    AddressDomainNotAllowed => "address.domain_not_allowed", Some(403), Caller;
+    AddressInvalidDomain => "address.invalid_domain", Some(400), Caller;
 }
 
 /// A text that is not one of the known codes.
@@ -206,7 +209,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 62);
+        assert_eq!(seen.len(), 64);
     }
 
     #[test]

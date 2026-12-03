@@ -249,6 +249,32 @@ operator set `limits.aliases_per_space`. Remove one with
 `openseat addresses remove <space> <alias>` and add the new one. See
 [Addresses](addresses.md).
 
+The same code refuses a custom domain when the space already has as many
+domains as `limits.domains_per_space` allows, three unless the operator set
+another number. See [Custom domains](custom-domains.md).
+
+### `address.domain_not_allowed`
+
+HTTP 403. Fault: caller.
+
+This server does not let you attach this custom domain. Either custom
+domains are off (`content.custom_domains = "off"`, the default); or only
+administrators may attach them (`"admin"`); or the server has a list of
+suffixes and the name is not under one of them, or its first label is a
+reserved one such as `www`. Ask the operator, or choose a name under a
+listed suffix. See [Custom domains](custom-domains.md).
+
+### `address.invalid_domain`
+
+HTTP 400. Fault: caller.
+
+The name cannot be a custom domain. A domain is written in lower case, in
+its ASCII form (`xn--...` for an international name), without a wildcard,
+with at least two labels and at most 253 characters. It cannot be the Hub's
+host or a name under it, the content host, or a name under the content
+domain: for a name there, add an alias. See
+[Custom domains](custom-domains.md).
+
 ## Settings
 
 ### `settings.invalid`

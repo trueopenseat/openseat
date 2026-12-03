@@ -1,4 +1,5 @@
-//! The addresses of a space: the one made from its name, and its aliases.
+//! The addresses of a space: the one made from its name, its aliases and
+//! its custom domains.
 
 use super::{Method, Route, path};
 use crate::id::SpaceName;
@@ -10,7 +11,11 @@ pub const LIST: Route = Route::new(Method::Get, "/api/v1/spaces/{name}/addresses
 
 /// `POST /spaces/{name}/addresses`. `owner`, scope `deploy`. Body
 /// [`AddAddress`]; answers `201` with [`Address`], `409`
-/// `conflict.address_taken` or `409` `conflict.address_limit`.
+/// `conflict.address_taken` or `409` `conflict.address_limit`. A custom
+/// domain (`kind: "domain"`) needs the `admin` role under
+/// `content.custom_domains = "admin"`, and the `owner` role under a list of
+/// suffixes; it is refused with `403` `address.domain_not_allowed` or `400`
+/// `address.invalid_domain`.
 pub const ADD: Route = Route::new(Method::Post, "/api/v1/spaces/{name}/addresses");
 
 /// `DELETE /spaces/{name}/addresses/{value}`. `owner`, scope `deploy`.
@@ -47,6 +52,9 @@ pub enum AddressKind {
     Generated,
     /// A further name the owner gave the space.
     Alias,
+    /// A host name of the organisation's choosing (stage 2b). A client
+    /// older than this kind cannot read a list that holds one.
+    Domain,
 }
 
 impl AddressKind {
@@ -54,6 +62,7 @@ impl AddressKind {
         match self {
             AddressKind::Generated => "generated",
             AddressKind::Alias => "alias",
+            AddressKind::Domain => "domain",
         }
     }
 }
@@ -64,6 +73,7 @@ impl std::str::FromStr for AddressKind {
         match s {
             "generated" => Ok(AddressKind::Generated),
             "alias" => Ok(AddressKind::Alias),
+            "domain" => Ok(AddressKind::Domain),
             _ => Err(()),
         }
     }
@@ -73,8 +83,11 @@ impl std::str::FromStr for AddressKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AddAddress {
-    /// The alias. It follows the rule for space names.
+    /// The alias, which follows the rule for space names; or the domain.
     pub value: String,
+    /// `domain` for a custom domain. Absent, or `alias`, for an alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<AddressKind>,
 }
 
 /// One address of a space.
@@ -88,6 +101,11 @@ pub struct Address {
     pub primary: bool,
     /// Where the address is served, ending with `/`.
     pub url: String,
+    /// For a custom domain: whether it can be served, because a
+    /// certificate the server lists covers it or because TLS ends in front
+    /// of the Hub. Absent for the other kinds, which are always served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<bool>,
 }
 
 #[cfg(test)]
@@ -104,11 +122,43 @@ mod tests {
                 kind: AddressKind::Alias,
                 primary: false,
                 url: "https://sales.example-apps.com/".into(),
+                certificate: None,
             },
             json!({
                 "value": "sales", "kind": "alias", "primary": false,
                 "url": "https://sales.example-apps.com/"
             }),
+        );
+        round_trip(
+            &Address {
+                value: "sales.apps.example.com".into(),
+                kind: AddressKind::Domain,
+                primary: true,
+                url: "https://sales.apps.example.com/".into(),
+                certificate: Some(true),
+            },
+            json!({
+                "value": "sales.apps.example.com", "kind": "domain", "primary": true,
+                "url": "https://sales.apps.example.com/", "certificate": true
+            }),
+        );
+    }
+
+    #[test]
+    fn an_alias_is_asked_for_as_before_and_a_domain_by_its_kind() {
+        round_trip(
+            &AddAddress {
+                value: "shop".into(),
+                kind: None,
+            },
+            json!({ "value": "shop" }),
+        );
+        round_trip(
+            &AddAddress {
+                value: "sales.apps.example.com".into(),
+                kind: Some(AddressKind::Domain),
+            },
+            json!({ "value": "sales.apps.example.com", "kind": "domain" }),
         );
     }
 
@@ -127,6 +177,7 @@ mod tests {
         );
         assert_eq!("alias".parse::<AddressKind>(), Ok(AddressKind::Alias));
         assert_eq!(AddressKind::Generated.as_str(), "generated");
+        assert_eq!("domain".parse::<AddressKind>(), Ok(AddressKind::Domain));
         assert!("other".parse::<AddressKind>().is_err());
     }
 }
