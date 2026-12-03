@@ -566,6 +566,7 @@ impl Program {
         allowed
     }
 
+    #[cfg(test)]
     async fn run_child(&self, input: &[u8], limit: Duration) -> Result<Vec<u8>, ChildFailure> {
         self.run_child_unless(input, limit, &waited_for).await
     }
