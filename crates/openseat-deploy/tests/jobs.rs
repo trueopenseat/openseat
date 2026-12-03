@@ -977,6 +977,48 @@ async fn a_run_nobody_can_report_on_is_given_up_once_its_time_limit_has_surely_e
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_whose_output_finds_the_disk_full_fails_is_not_retried_and_changes_nothing_served() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "[job]\nretries = 2\n");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    let first = current(&hub, space.id).await.unwrap();
+
+    hub.fake.set_run_behaviour(RunBehaviour::Ends {
+        end: RunEnd::Success,
+        exit_code: Some(0),
+        output: FakeOutput::NoSpace(
+            "cannot write the copy of `index.html`: No space left on device".into(),
+        ),
+    });
+    let run = ended(&hub, request(&hub, space.id).await.id).await;
+    assert_eq!(run.state, RunState::Failed);
+    assert_eq!(run.reason, Some(ErrorCode::StorageNoSpace));
+    assert_eq!(run.exit_code, Some(0));
+    let message = run.message.clone().unwrap_or_default();
+    assert!(message.contains("the disk is full"), "{message}");
+    assert!(message.contains("No space left on device"), "{message}");
+    // Not retried, although `retries` would retry a failed run.
+    for _ in 0..200 {
+        tick(&hub).await;
+    }
+    let runs = hub.store.list_runs(space.id, None, 10).await.unwrap();
+    assert!(
+        runs.iter().all(|r| r.trigger != RunTrigger::Retry),
+        "{runs:?}"
+    );
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    // What the space serves is what it served before.
+    assert_eq!(current(&hub, space.id).await.unwrap().id, first.id);
+    assert_eq!(page(&hub, space.id, "index.html"), "one");
+    assert_eq!(state(&hub, space.id).await, SpaceState::Ready);
+    assert!(hub.fake.running_runs().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_given_up_while_its_unit_may_still_run_is_not_retried_and_publishes_nothing() {
     let hub = Hub::new().await;
     let space = job_space(&hub, "report", "quarto").await;
@@ -1158,6 +1200,14 @@ async fn a_render_that_fails_leaves_what_was_served() {
                 output: FakeOutput::TooLarge("more than 1 GiB".into()),
             },
             ErrorCode::RunOutputTooLarge,
+        ),
+        (
+            RunBehaviour::Ends {
+                end: RunEnd::Success,
+                exit_code: Some(0),
+                output: FakeOutput::NoSpace("No space left on device".into()),
+            },
+            ErrorCode::StorageNoSpace,
         ),
         (RunBehaviour::Lost, ErrorCode::RunLost),
         // A render that leaves no page at all.

@@ -140,6 +140,9 @@ pub enum OutputTree {
     /// It was larger than `limits.output_size` or `limits.output_files`.
     /// It is removed.
     TooLarge { reason: String },
+    /// The disk, or the quota of the Hub's user, was full while it was
+    /// copied for the Hub. It is removed, and so is what was copied.
+    NoSpace { reason: String },
 }
 
 /// The answer to `finish_run`.

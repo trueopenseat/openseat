@@ -732,6 +732,10 @@ The disk of the data directory is full. The operator frees space. The Hub
 removes unused environments after `retention.env_unused` and old logs after
 `retention.logs`; publishers can lower `[retention] versions_kept`.
 
+A run whose output finds the disk full ends `failed` with this code. It is
+not tried again, whatever `retries` says, and the space keeps serving the
+output it served before. Run the job again once there is room.
+
 ### `storage.database_unavailable`
 
 HTTP 503. Fault: operator.

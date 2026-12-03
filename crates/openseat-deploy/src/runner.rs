@@ -134,7 +134,6 @@ struct Context {
     settings: EffectiveSettings,
 }
 
-/// How a run ended, before it is stored.
 /// How long after a run's time limit and the grace of its stop the Hub
 /// still waits for the backend to say how the run ended.
 const UNIT_END_MARGIN: Millis = 60_000;
@@ -143,6 +142,18 @@ fn millis(duration: Duration) -> Millis {
     Millis::try_from(duration.as_millis()).unwrap_or(Millis::MAX)
 }
 
+/// The code of a run whose output could not be stored or published: a
+/// full disk is `storage.no_space`, which is not retried; anything else
+/// is `run.lost`, which is.
+fn lost_unless_full(error: &Error) -> ErrorCode {
+    if error.code == ErrorCode::StorageNoSpace {
+        ErrorCode::StorageNoSpace
+    } else {
+        ErrorCode::RunLost
+    }
+}
+
+/// How a run ended, before it is stored.
 struct Ending {
     state: RunState,
     reason: Option<ErrorCode>,
@@ -1227,6 +1238,20 @@ impl<S: Store + 'static> Deployer<S> {
                                     None,
                                 );
                             }
+                            // Not the run's fault, and not helped by running
+                            // it again at once: it is not retried.
+                            OutputTree::NoSpace { reason } => {
+                                return (
+                                    with_code(Ending::failed(
+                                        ErrorCode::StorageNoSpace,
+                                        format!(
+                                            "the run's output could not be kept: the disk is \
+                                             full: {reason}"
+                                        ),
+                                    )),
+                                    None,
+                                );
+                            }
                             OutputTree::None => None,
                         };
                         let declared = context
@@ -1254,7 +1279,7 @@ impl<S: Store + 'static> Deployer<S> {
                             ),
                             Err(error) => (
                                 with_code(Ending::failed(
-                                    ErrorCode::RunLost,
+                                    lost_unless_full(&error),
                                     format!(
                                         "the run's output could not be stored: {}",
                                         error.message
@@ -1339,7 +1364,7 @@ impl<S: Store + 'static> Deployer<S> {
                     ending = Ending {
                         exit_code: ending.exit_code,
                         ..Ending::failed(
-                            ErrorCode::RunLost,
+                            lost_unless_full(&error),
                             format!("the run's output could not be published: {}", error.message),
                         )
                     };

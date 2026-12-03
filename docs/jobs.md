@@ -177,7 +177,8 @@ spaces take turns: the space whose run started longest ago goes first.
 seconds, then 60, then 120, doubling each time. The new run has `retry_of`
 and a higher `attempt`. A run that timed out, was cancelled, was killed for
 its memory, or whose output was refused or too large is never tried again:
-the same would happen. Nor is a run the Hub gave up without seeing it end
+the same would happen. Nor is a run whose output found the disk full
+(`storage.no_space`): a retry at once would find it full too. Nor is a run the Hub gave up without seeing it end
 ([below](#the-time-limit-and-the-hub)): it may still be running. The render of a deployment is not tried again; the
 deployment fails.
 
@@ -274,6 +275,12 @@ An output must have an index file: `index.html`, or exactly one HTML file at
 its top. Without one it is refused.
 
 A refused output is removed. The space keeps serving what it served.
+
+When the disk, or a quota of the Hub's user, is full while the output is
+copied, stored or published, the run ends `failed` with `storage.no_space`
+and is not tried again. Its output and the part already copied are removed,
+and the space keeps serving what it served. The operator frees space; the
+publisher then runs the job again with `openseat run`.
 
 On the `systemd` backend the root helper makes the check after the run's
 unit has ended, and hands the output over as a copy:

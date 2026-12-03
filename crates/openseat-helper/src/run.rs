@@ -756,6 +756,9 @@ impl Helper {
                         match error {
                             OutputError::Refused(reason) => OutputTree::Refused { reason },
                             OutputError::TooLarge(reason) => OutputTree::TooLarge { reason },
+                            // The copy is removed below with the run's
+                            // tree, which gives the room back.
+                            OutputError::NoSpace(reason) => OutputTree::NoSpace { reason },
                             OutputError::Failed(reason) => {
                                 self.remove_leftovers(&scratch, &unit);
                                 return Err(Refusal::failed(reason));

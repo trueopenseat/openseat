@@ -91,14 +91,18 @@ pub enum OutputError {
     TooLarge(String),
     /// The system said no.
     Failed(String),
+    /// The disk, or the quota of the user the copy is made for, is full.
+    /// The tree may be fine; there is no room for its copy.
+    NoSpace(String),
 }
 
 impl std::fmt::Display for OutputError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            OutputError::Refused(m) | OutputError::TooLarge(m) | OutputError::Failed(m) => {
-                f.write_str(m)
-            }
+            OutputError::Refused(m)
+            | OutputError::TooLarge(m)
+            | OutputError::Failed(m)
+            | OutputError::NoSpace(m) => f.write_str(m),
         }
     }
 }
@@ -144,7 +148,17 @@ fn open_in(dir: BorrowedFd<'_>, name: &OsStr, flags: OFlags) -> rustix::io::Resu
 }
 
 fn failed(what: &str, at: &[OsString], e: Errno) -> OutputError {
-    OutputError::Failed(format!("cannot {what} `{}`: {e}", shown(at)))
+    let message = format!("cannot {what} `{}`: {e}", shown(at));
+    if no_space(e) {
+        OutputError::NoSpace(message)
+    } else {
+        OutputError::Failed(message)
+    }
+}
+
+/// Whether an error says that the disk or a quota is full.
+fn no_space(e: Errno) -> bool {
+    e == Errno::NOSPC || e == Errno::DQUOT
 }
 
 /// What became of the run's tree under the walk.
@@ -305,6 +319,10 @@ impl Walk {
             self.within()?;
             let mut rest = &buffer[..read];
             while !rest.is_empty() {
+                #[cfg(test)]
+                if let Some(e) = WRITE_FAULT.with(std::cell::Cell::take) {
+                    return Err(failed("write the copy of", at, e));
+                }
                 match rustix::io::write(&target, rest) {
                     Ok(written) => rest = &rest[written..],
                     Err(Errno::INTR) => {}
@@ -452,10 +470,22 @@ pub fn check(parent: impl AsFd, name: &OsStr, from: u32, limits: OutputLimits) -
 thread_local! {
     /// What the next walk of this thread calls at each [`Moment`].
     static MEDDLER: std::cell::RefCell<Option<Meddler>> = const { std::cell::RefCell::new(None) };
+    /// The error the next write of a copy on this thread fails with, as a
+    /// full disk would make it fail.
+    static WRITE_FAULT: std::cell::Cell<Option<Errno>> = const { std::cell::Cell::new(None) };
 }
 
 fn system(what: &str, e: impl std::fmt::Display) -> OutputError {
     OutputError::Failed(format!("cannot {what}: {e}"))
+}
+
+/// An error of the system on the copy's own directory.
+fn on_copy(what: &str, e: Errno) -> OutputError {
+    if no_space(e) {
+        OutputError::NoSpace(format!("cannot {what}: {e}"))
+    } else {
+        system(what, e)
+    }
 }
 
 /// Copies the tree `name` inside `parent`, which belongs to the user
@@ -475,7 +505,7 @@ pub fn copy(
     crate::files::remove_tree(parent, &staging).map_err(|e| system("remove an old copy", e))?;
     let top = open_owned_top(parent, name, from)?;
     rustix::fs::mkdirat(parent, &staging, Mode::from_bits_truncate(0o700))
-        .map_err(|e| system("create the copy of the output", e))?;
+        .map_err(|e| on_copy("create the copy of the output", e))?;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK;
     let made =
         open_in(parent, &staging, flags).map_err(|e| system("open the copy of the output", e))?;
@@ -911,6 +941,31 @@ mod tests {
         // Once more, with the run's tree already gone.
         std::fs::rename(&tree.top, tree.top.with_file_name("output.handed")).unwrap();
         put_in_place(&tree.parent, name).unwrap();
+        assert_eq!(mode(&tree.top), TOP_MODE);
+    }
+
+    #[test]
+    fn a_full_disk_or_quota_while_copying_is_told_apart_from_other_failures() {
+        for errno in [Errno::NOSPC, Errno::DQUOT] {
+            let tree = tree();
+            WRITE_FAULT.with(|fault| fault.set(Some(errno)));
+            let error = run(&tree).unwrap_err();
+            assert!(
+                matches!(&error, OutputError::NoSpace(m) if m.contains("cannot write the copy of")),
+                "{error:?}"
+            );
+            // The run's tree is where it was, and is still the run's: the
+            // caller removes it with the unfinished copy beside it.
+            assert_eq!(walkdir(&tree.top).len(), 3);
+            assert_eq!(mode(&tree.top.join("index.html")) & 0o600, 0o600);
+        }
+        // Any other error of a write stays a failure of the helper.
+        let tree = tree();
+        WRITE_FAULT.with(|fault| fault.set(Some(Errno::IO)));
+        let error = run(&tree).unwrap_err();
+        assert!(matches!(error, OutputError::Failed(_)), "{error:?}");
+        // The fault is used once: the next hand-over works.
+        run(&tree).unwrap();
         assert_eq!(mode(&tree.top), TOP_MODE);
     }
 

@@ -89,6 +89,8 @@ pub enum FakeOutput {
     Files(Vec<(String, String)>),
     Refused(String),
     TooLarge(String),
+    /// The disk was full when the output was copied for the Hub.
+    NoSpace(String),
 }
 
 struct FakeRun {
@@ -810,6 +812,9 @@ impl Backend for FakeBackend {
                     reason: reason.clone(),
                 },
                 FakeOutput::TooLarge(reason) => OutputTree::TooLarge {
+                    reason: reason.clone(),
+                },
+                FakeOutput::NoSpace(reason) => OutputTree::NoSpace {
                     reason: reason.clone(),
                 },
             },
