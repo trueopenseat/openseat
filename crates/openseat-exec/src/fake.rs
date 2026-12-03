@@ -3,7 +3,7 @@
 
 use crate::backend::{
     Backend, BoxFuture, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Established,
-    ExitReason, InstanceRef, ListedInstance, LogSink, ProbeResult, RunRef, Status,
+    ExitReason, HubSocketPlace, InstanceRef, ListedInstance, LogSink, ProbeResult, RunRef, Status,
     unknown_instance,
 };
 use crate::logs::LogStream;
@@ -225,6 +225,26 @@ struct Inner {
     /// What `run_status` answers instead of a status, while set.
     failing_status: Option<Error>,
     started_runs: Vec<RunSpec>,
+    /// Where the Hub socket directories are: a directory of its own under
+    /// the system's temporary directory, removed with the last clone.
+    hub_root: HubRoot,
+}
+
+/// A temporary directory that is removed when dropped.
+struct HubRoot(PathBuf);
+
+impl HubRoot {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(std::env::temp_dir().join(format!("openseat-fake-hub-{}-{n}", std::process::id())))
+    }
+}
+
+impl Drop for HubRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// The in-memory backend. Clones share one state, so a test can keep one
@@ -273,6 +293,7 @@ impl FakeBackend {
                 stuck_stops: std::collections::HashSet::new(),
                 failing_status: None,
                 started_runs: Vec::new(),
+                hub_root: HubRoot::new(),
             })),
         }
     }
@@ -564,7 +585,41 @@ impl Backend for FakeBackend {
             grace,
         });
         inner.instances.remove(&instance.instance_id);
+        let _ = crate::hub_dir::remove(&inner.hub_root.0, instance.instance_id.as_str());
         Ok(())
+    }
+
+    async fn hub_socket_dir(
+        &self,
+        _space: SpaceId,
+        instance: &InstanceId,
+    ) -> Result<HubSocketPlace> {
+        let root = self.lock().hub_root.0.clone();
+        let dir = crate::hub_dir::make(&root, instance.as_str()).map_err(|e| {
+            Error::new(
+                ErrorCode::InstanceLost,
+                format!("cannot create a Hub socket directory: {e}"),
+            )
+        })?;
+        Ok(HubSocketPlace {
+            dir,
+            peer_uid: crate::hub_dir::own_uid(),
+        })
+    }
+
+    async fn remove_hub_socket_dir(&self, instance: &InstanceId) -> Result<()> {
+        let root = self.lock().hub_root.0.clone();
+        let _ = crate::hub_dir::remove(&root, instance.as_str());
+        Ok(())
+    }
+
+    async fn hub_socket_dirs(&self) -> Result<Vec<InstanceId>> {
+        let root = self.lock().hub_root.0.clone();
+        Ok(crate::hub_dir::list(&root)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|name| name.parse().ok())
+            .collect())
     }
 
     async fn list(&self) -> Result<Vec<ListedInstance>> {
@@ -831,6 +886,7 @@ impl Backend for FakeBackend {
     async fn remove_run(&self, run: &RunRef) -> Result<()> {
         let mut inner = self.lock();
         inner.calls.push(Call::RemoveRun { run: run.run_id });
+        let _ = crate::hub_dir::remove(&inner.hub_root.0, run.instance_id.as_str());
         if inner
             .runs
             .get(&run.run_id)

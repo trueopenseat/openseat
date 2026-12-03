@@ -426,6 +426,7 @@ impl Helper {
             copy,
             output,
             env_file: _,
+            hub_socket_dir,
         } = operation
         else {
             unreachable!("called for `start_run` only");
@@ -563,6 +564,8 @@ impl Helper {
             }
         }
 
+        let hub_socket = self.hub_socket(&run_root, instance_id, hub_socket_dir.is_some(), user)?;
+        let hub_socket_path = layout.hub_socket_dir(instance_id);
         let log = self.open_log(&data, "logs/runs", format!("{run_id}.log"))?;
         let with_network = *network == Network::Allow;
         if with_network {
@@ -595,6 +598,10 @@ impl Helper {
                 output: checked_output,
                 tools: tool_paths,
                 result_dir: &result_dir,
+                hub_socket: match &hub_socket {
+                    Some(dir) => Some(mounted::checked(&hub_socket_path, dir)?),
+                    None => None,
+                },
                 workdir,
                 command,
                 limits,

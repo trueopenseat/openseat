@@ -16,8 +16,8 @@ pub mod runtime_dir;
 
 use crate::backend::{
     Backend, Capabilities, Check, EnvKind, EnvironmentRef, EnvironmentSpec, Established,
-    ExitReason, InstanceRef, ListedInstance, LogSink, ProbeResult, Protection, ProtectionReport,
-    RunRef, Status, io_error, unknown_instance,
+    ExitReason, HubSocketPlace, InstanceRef, ListedInstance, LogSink, ProbeResult, Protection,
+    ProtectionReport, RunRef, Status, io_error, unknown_instance,
 };
 use crate::env::{BuildJob, BuildOutcome, BuildRunner, BuildSettings, EnvBuilder};
 use crate::logs::{self, LogStream};
@@ -32,6 +32,7 @@ use protocol::{
     ENV_FILE_NAME, HelperErrorCode, Operation, ProbeCheck, ProbeOutcome, ProbeScope, Procedure,
     UnitInfo, UnitState,
 };
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -273,7 +274,9 @@ impl Backend for SystemdBackend {
         // a unit, whose properties any local process can read.
         let run_dir = runtime_dir::create(&self.layout, &spec.metadata, &spec.env)
             .map_err(|e| io_error("cannot create the instance's runtime directory", &e))?;
+        let hub_socket_dir = self.existing_hub_socket_dir(&spec.instance_id);
         let operation = Operation::StartInstance {
+            hub_socket_dir,
             instance_id: spec.instance_id.clone(),
             space_id: spec.space_id,
             bundle_path: spec.bundle_path,
@@ -300,7 +303,8 @@ impl Backend for SystemdBackend {
             Err(e) => return Err(e.into()),
         }
         runtime_dir::remove(&self.layout, &instance.instance_id)
-            .map_err(|e| io_error("cannot remove the instance's runtime directory", &e))
+            .map_err(|e| io_error("cannot remove the instance's runtime directory", &e))?;
+        Backend::remove_hub_socket_dir(self, &instance.instance_id).await
     }
 
     async fn list(&self) -> Result<Vec<ListedInstance>> {
@@ -438,7 +442,9 @@ impl Backend for SystemdBackend {
             let _ = std::fs::remove_dir_all(&run_dir);
             return Err(io_error("cannot make the run's directories", &e));
         }
+        let hub_socket_dir = self.existing_hub_socket_dir(&spec.instance_id);
         let operation = Operation::StartRun {
+            hub_socket_dir,
             run_id: spec.run_id,
             instance_id: spec.instance_id.clone(),
             space_id: spec.space_id,
@@ -463,6 +469,37 @@ impl Backend for SystemdBackend {
             return Err(e.into());
         }
         Ok(run)
+    }
+
+    async fn hub_socket_dir(
+        &self,
+        space: SpaceId,
+        instance: &InstanceId,
+    ) -> Result<HubSocketPlace> {
+        // The unit runs as the owner of the space's data directory; a
+        // connection to its Hub socket must come from that user.
+        let data = Backend::prepare_space(self, space).await?;
+        let peer_uid = std::fs::metadata(&data)
+            .map_err(|e| io_error("cannot read the owner of the space's data directory", &e))?
+            .uid();
+        let dir = crate::hub_dir::make(&self.layout.hub_socket_root(), instance.as_str())
+            .map_err(|e| io_error("cannot create the unit's Hub socket directory", &e))?;
+        Ok(HubSocketPlace { dir, peer_uid })
+    }
+
+    async fn remove_hub_socket_dir(&self, instance: &InstanceId) -> Result<()> {
+        // The directory and the socket are the Hub's user's; the unit
+        // could write nothing into them.
+        crate::hub_dir::remove(&self.layout.hub_socket_root(), instance.as_str())
+            .map_err(|e| io_error("cannot remove the unit's Hub socket directory", &e))
+    }
+
+    async fn hub_socket_dirs(&self) -> Result<Vec<InstanceId>> {
+        Ok(crate::hub_dir::list(&self.layout.hub_socket_root())
+            .map_err(|e| io_error("cannot read the Hub socket directories", &e))?
+            .into_iter()
+            .filter_map(|name| name.parse().ok())
+            .collect())
     }
 
     async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
@@ -509,6 +546,7 @@ impl Backend for SystemdBackend {
         // What the helper left is the Hub's own.
         runs::remove_scratch(&self.layout, run.run_id)
             .map_err(|e| io_error("cannot remove the run's directory", &e))?;
+        Backend::remove_hub_socket_dir(self, &run.instance_id).await?;
         match std::fs::remove_dir_all(self.layout.run_run_dir(&run.instance_id)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 Err(io_error("cannot remove the run's runtime directory", &e))
@@ -650,6 +688,16 @@ impl BuildRunner for HelperRunner {
 }
 
 /// Gives the owner write access to one directory. Fails on a link.
+impl SystemdBackend {
+    /// The unit's Hub socket directory, if the Hub made one for it.
+    fn existing_hub_socket_dir(&self, instance: &InstanceId) -> Option<PathBuf> {
+        let dir = self.layout.hub_socket_dir(instance);
+        std::fs::symlink_metadata(&dir)
+            .is_ok_and(|m| m.is_dir())
+            .then_some(dir)
+    }
+}
+
 fn allow_owner_to_write(dir: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::symlink_metadata(dir)?;

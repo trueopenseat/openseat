@@ -14,7 +14,8 @@
 
 use crate::backend::{
     Backend, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Established, ExitReason,
-    InstanceRef, ListedInstance, LogSink, ProbeResult, RunRef, Status, io_error, unknown_instance,
+    HubSocketPlace, InstanceRef, ListedInstance, LogSink, ProbeResult, RunRef, Status, io_error,
+    unknown_instance,
 };
 use crate::env::{BuildSettings, EnvBuilder, LocalRunner};
 use crate::logs::{self, LogStream};
@@ -280,67 +281,13 @@ impl Backend for ProcessBackend {
     }
 
     async fn stop(&self, instance: &InstanceRef, grace: Duration) -> Result<()> {
-        let dir = self.run_dir(instance);
-        if !dir.exists() {
-            return Ok(());
-        }
-        if let Some(state) = read_json::<StateFile>(&dir.join(META_FILE)) {
-            end_process(state.pid, state.start_time, grace).await?;
-        }
-        // The task that records how the process ended may write its file
-        // while the directory is being emptied; another pass removes it.
-        let mut passes = 0;
-        loop {
-            match std::fs::remove_dir_all(&dir) {
-                Ok(()) => return Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::DirectoryNotEmpty
-                        && passes < REMOVE_PASSES =>
-                {
-                    passes += 1;
-                    tokio::time::sleep(POLL).await;
-                }
-                Err(e) => return Err(io_error("cannot remove the runtime directory", &e)),
-            }
-        }
+        self.stop_process(instance, grace).await?;
+        Backend::remove_hub_socket_dir(self, &instance.instance_id).await
     }
 
     async fn list(&self) -> Result<Vec<ListedInstance>> {
-        let root = self
-            .layout
-            .instance_run_dir(&InstanceId::new())
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-        let entries = match std::fs::read_dir(&root) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(io_error("cannot read the runtime directory", &e)),
-        };
-        let mut listed = Vec::new();
-        for entry in entries.flatten() {
-            // Anything that is not named like an instance is not ours.
-            let Some(id) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<InstanceId>().ok())
-            else {
-                continue;
-            };
-            let (metadata, status, _) = self.status_in(&entry.path());
-            // Metadata that names another instance is not to be believed.
-            let metadata = metadata.filter(|m| m.instance_id == id);
-            listed.push(ListedInstance {
-                instance: InstanceRef::new(id),
-                metadata,
-                status,
-            });
-        }
-        listed.sort_by(|a, b| a.instance.instance_id.cmp(&b.instance.instance_id));
-        Ok(listed)
+        self.list_instances().await
     }
-
     async fn status(&self, instance: &InstanceRef) -> Result<Status> {
         let dir = self.run_dir(instance);
         if !dir.exists() {
@@ -446,6 +393,33 @@ impl Backend for ProcessBackend {
         started.map(|()| run)
     }
 
+    async fn hub_socket_dir(
+        &self,
+        _space: SpaceId,
+        instance: &InstanceId,
+    ) -> Result<HubSocketPlace> {
+        // Every process runs as the Hub's own user here.
+        let dir = crate::hub_dir::make(&self.layout.hub_socket_root(), instance.as_str())
+            .map_err(|e| io_error("cannot create the unit's Hub socket directory", &e))?;
+        Ok(HubSocketPlace {
+            dir,
+            peer_uid: crate::hub_dir::own_uid(),
+        })
+    }
+
+    async fn remove_hub_socket_dir(&self, instance: &InstanceId) -> Result<()> {
+        crate::hub_dir::remove(&self.layout.hub_socket_root(), instance.as_str())
+            .map_err(|e| io_error("cannot remove the unit's Hub socket directory", &e))
+    }
+
+    async fn hub_socket_dirs(&self) -> Result<Vec<InstanceId>> {
+        Ok(crate::hub_dir::list(&self.layout.hub_socket_root())
+            .map_err(|e| io_error("cannot read the Hub socket directories", &e))?
+            .into_iter()
+            .filter_map(|name| name.parse().ok())
+            .collect())
+    }
+
     async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
         let dir = self.layout.run_run_dir(&run.instance_id);
         let deadline = Instant::now() + Duration::from_millis(500);
@@ -539,12 +513,77 @@ impl Backend for ProcessBackend {
         }
         runs::remove_scratch(&self.layout, run.run_id)
             .map_err(|e| io_error("cannot remove the run's directory", &e))?;
+        Backend::remove_hub_socket_dir(self, &run.instance_id).await?;
         match std::fs::remove_dir_all(self.layout.run_run_dir(&run.instance_id)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 Err(io_error("cannot remove the run's runtime directory", &e))
             }
             _ => Ok(()),
         }
+    }
+}
+
+impl ProcessBackend {
+    async fn stop_process(&self, instance: &InstanceRef, grace: Duration) -> Result<()> {
+        let dir = self.run_dir(instance);
+        if !dir.exists() {
+            return Ok(());
+        }
+        if let Some(state) = read_json::<StateFile>(&dir.join(META_FILE)) {
+            end_process(state.pid, state.start_time, grace).await?;
+        }
+        // The task that records how the process ended may write its file
+        // while the directory is being emptied; another pass removes it.
+        let mut passes = 0;
+        loop {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                        && passes < REMOVE_PASSES =>
+                {
+                    passes += 1;
+                    tokio::time::sleep(POLL).await;
+                }
+                Err(e) => return Err(io_error("cannot remove the runtime directory", &e)),
+            }
+        }
+    }
+
+    async fn list_instances(&self) -> Result<Vec<ListedInstance>> {
+        let root = self
+            .layout
+            .instance_run_dir(&InstanceId::new())
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let entries = match std::fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(io_error("cannot read the runtime directory", &e)),
+        };
+        let mut listed = Vec::new();
+        for entry in entries.flatten() {
+            // Anything that is not named like an instance is not ours.
+            let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<InstanceId>().ok())
+            else {
+                continue;
+            };
+            let (metadata, status, _) = self.status_in(&entry.path());
+            // Metadata that names another instance is not to be believed.
+            let metadata = metadata.filter(|m| m.instance_id == id);
+            listed.push(ListedInstance {
+                instance: InstanceRef::new(id),
+                metadata,
+                status,
+            });
+        }
+        listed.sort_by(|a, b| a.instance.instance_id.cmp(&b.instance.instance_id));
+        Ok(listed)
     }
 }
 

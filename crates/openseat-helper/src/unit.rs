@@ -997,6 +997,8 @@ pub struct InstanceParams<'a> {
     pub interpreter: &'a Path,
     pub data: Checked<'a>,
     pub run_dir: Checked<'a>,
+    /// The unit's Hub socket directory, bound read-only.
+    pub hub_socket: Option<Checked<'a>>,
     pub workdir: &'a Path,
     pub command: &'a [String],
     pub limits: &'a Limits,
@@ -1011,6 +1013,9 @@ pub fn instance(host: &Host, p: &InstanceParams<'_>) -> Unit {
         extra.push(root);
     }
     extra.extend([p.bundle.path, p.environment.path]);
+    if let Some(hub) = &p.hub_socket {
+        extra.push(hub.path);
+    }
     let writable = vec![Bind::same(p.data.path), Bind::same(p.run_dir.path)];
 
     let name = instance_unit(p.instance_id);
@@ -1020,7 +1025,9 @@ pub fn instance(host: &Host, p: &InstanceParams<'_>) -> Unit {
     launch.extend(p.command.iter().cloned());
     // Every directory of the unit that lies beneath one the Hub's user
     // can write to.
-    let argv = checked_program(host, &[p.bundle, p.environment, p.data, p.run_dir], launch);
+    let mut checked = vec![p.bundle, p.environment, p.data, p.run_dir];
+    checked.extend(p.hub_socket);
+    let argv = checked_program(host, &checked, launch);
 
     let mut properties = vec![
         prop(
@@ -1078,6 +1085,8 @@ pub struct RunParams<'a> {
     pub tools: &'a [PathBuf],
     /// Where the unit leaves its result. Owned by root.
     pub result_dir: &'a Path,
+    /// The unit's Hub socket directory, bound read-only.
+    pub hub_socket: Option<Checked<'a>>,
     pub workdir: &'a Path,
     pub command: &'a [String],
     pub limits: &'a Limits,
@@ -1116,6 +1125,9 @@ pub fn run(host: &Host, p: &RunParams<'_>) -> Unit {
     if let Some(environment) = &p.environment {
         extra.push(environment.path);
     }
+    if let Some(hub) = &p.hub_socket {
+        extra.push(hub.path);
+    }
     // The result directory is bound although the run's user cannot write
     // into it (root owns it, mode 0700): systemd starts the program that
     // writes the result inside the unit's view of the filesystem, and
@@ -1130,6 +1142,7 @@ pub fn run(host: &Host, p: &RunParams<'_>) -> Unit {
         writable.push(Bind::same(dir.path));
         checked.push(dir);
     }
+    checked.extend(p.hub_socket);
 
     let name = run_unit(p.instance_id);
     let resolv_conf = (p.network == Network::Allow).then(|| host.resolv_conf());
@@ -1815,6 +1828,7 @@ mod tests {
                     command: &self.command,
                     limits: &self.limits,
                     network,
+                    hub_socket: None,
                 },
             )
         }

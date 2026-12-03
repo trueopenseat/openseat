@@ -29,8 +29,20 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-/// The version of this format.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// The version of this format. Version 2 added the directory of a unit's
+/// Hub socket to `start_instance` and `start_run` (stage 2b).
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// The oldest version the helper still answers. A request of version 1
+/// names no Hub socket directory; it is answered as before, in version 1,
+/// so that a Hub of the earlier release keeps working while the helper of
+/// the new one is installed.
+pub const OLDEST_PROTOCOL_VERSION: u32 = 1;
+
+/// Whether the helper answers requests of this version.
+pub const fn is_supported_version(version: u32) -> bool {
+    version >= OLDEST_PROTOCOL_VERSION && version <= PROTOCOL_VERSION
+}
 
 /// The largest frame accepted, in bytes of JSON.
 pub const MAX_FRAME: usize = 1024 * 1024;
@@ -79,6 +91,13 @@ pub enum Operation {
         /// The file the unit's environment is loaded from. Secrets are in
         /// it, so they are in no unit property.
         env_file: PathBuf,
+        /// The directory of the unit's Hub socket
+        /// (`Layout::hub_socket_dir`). The Hub made it and bound the
+        /// socket in it; the helper gives it to the space's group, mode
+        /// 0750, and binds it read-only into this unit. Absent in
+        /// version 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hub_socket_dir: Option<PathBuf>,
     },
     /// Start the unit of a build. Its limits come from the helper's own
     /// configuration, not from the request.
@@ -160,6 +179,9 @@ pub enum Operation {
         /// Whether the run has an output directory.
         output: bool,
         env_file: PathBuf,
+        /// As for `start_instance`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hub_socket_dir: Option<PathBuf>,
     },
     /// What is known about a run: its result file, or its unit.
     RunStatus {
@@ -469,6 +491,21 @@ pub fn is_hub_unit(unit: &str) -> bool {
     instance || build
 }
 
+/// A unit's Hub socket directory is exactly the one the layout names for
+/// its instance id.
+fn check_hub_socket_dir(
+    layout: &Layout,
+    instance: &InstanceId,
+    dir: Option<&Path>,
+) -> Result<(), String> {
+    match dir {
+        Some(dir) if dir != layout.hub_socket_dir(instance) => {
+            Err("the Hub socket directory is not the unit's own".to_owned())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn check_command(command: &[String]) -> Result<(), String> {
     if command.is_empty() || command.len() > MAX_ARGS {
         return Err(format!(
@@ -665,7 +702,9 @@ impl Operation {
                 limits,
                 network: _,
                 env_file,
+                hub_socket_dir,
             } => {
+                check_hub_socket_dir(layout, instance_id, hub_socket_dir.as_deref())?;
                 let bundles = layout.data_dir().join("bundles").join(space_id.to_string());
                 if !is_within(bundle_path, &bundles) || bundle_path == &bundles {
                     return Err("the bundle path is not a bundle of this space".to_owned());
@@ -764,7 +803,9 @@ impl Operation {
                 copy,
                 output: _,
                 env_file,
+                hub_socket_dir,
             } => {
+                check_hub_socket_dir(layout, instance_id, hub_socket_dir.as_deref())?;
                 let bundles = layout.data_dir().join("bundles").join(space_id.to_string());
                 if !is_within(bundle_path, &bundles) || bundle_path == &bundles {
                     return Err("the bundle path is not a bundle of this space".to_owned());
@@ -859,6 +900,7 @@ mod tests {
         workdir: PathBuf,
         limits: Limits,
         env_file: PathBuf,
+        hub_socket_dir: Option<PathBuf>,
     }
 
     impl Start {
@@ -868,6 +910,7 @@ mod tests {
             let bundle = PathBuf::from(format!("/var/lib/openseat/bundles/{space}/b1"));
             Self {
                 env_file: PathBuf::from("/run/openseat/i/abcdefghijkl/env"),
+                hub_socket_dir: Some(PathBuf::from("/run/openseat/h/abcdefghijkl")),
                 instance,
                 space,
                 workdir: bundle.clone(),
@@ -895,6 +938,7 @@ mod tests {
                 limits: self.limits.clone(),
                 network: Network::Deny,
                 env_file: self.env_file.clone(),
+                hub_socket_dir: self.hub_socket_dir.clone(),
             }
         }
     }
@@ -1051,6 +1095,22 @@ mod tests {
     }
 
     #[test]
+    fn a_start_of_version_one_names_no_hub_socket_and_is_still_read() {
+        assert!(is_supported_version(1));
+        assert!(is_supported_version(PROTOCOL_VERSION));
+        assert!(!is_supported_version(0));
+        assert!(!is_supported_version(PROTOCOL_VERSION + 1));
+        let mut start = Start::new();
+        start.hub_socket_dir = None;
+        let operation = start.operation();
+        let text = serde_json::to_string(&operation).unwrap();
+        assert!(!text.contains("hub_socket_dir"), "{text}");
+        let read: Operation = serde_json::from_str(&text).unwrap();
+        assert_eq!(read, operation);
+        read.validate(&ctx()).unwrap();
+    }
+
+    #[test]
     fn a_start_with_a_value_outside_its_place_is_invalid() {
         let other_space = SpaceId::new();
         let cases: Vec<(&str, Change)> = vec![
@@ -1106,6 +1166,20 @@ mod tests {
             (
                 "environment file",
                 Box::new(|s| s.env_file = "/etc/shadow".into()),
+            ),
+            (
+                "Hub socket directory",
+                Box::new(|s| s.hub_socket_dir = Some("/run/openseat/h/zzzzzzzzzzzz".into())),
+            ),
+            (
+                "Hub socket directory",
+                Box::new(|s| s.hub_socket_dir = Some("/run/openseat/i/abcdefghijkl".into())),
+            ),
+            (
+                "Hub socket directory",
+                Box::new(|s| {
+                    s.hub_socket_dir = Some("/run/openseat/h/abcdefghijkl/../../etc".into());
+                }),
             ),
             ("command", Box::new(|s| s.command.clear())),
             ("command", Box::new(|s| s.command = vec!["a\0b".into()])),
@@ -1377,6 +1451,7 @@ mod tests {
             copy,
             output: true,
             env_file: "/run/openseat/r/abcdefghijkl/env".into(),
+            hub_socket_dir: Some("/run/openseat/h/abcdefghijkl".into()),
         }
     }
 

@@ -16,6 +16,7 @@ pub mod build_proxy;
 pub mod conformance;
 pub mod env;
 pub mod fake;
+pub mod hub_dir;
 pub mod logs;
 pub mod probe;
 mod proc;
@@ -25,7 +26,7 @@ pub mod systemd;
 
 pub use backend::{
     Backend, BoxFuture, Capabilities, Check, DynBackend, EnvKind, EnvironmentRef, EnvironmentSpec,
-    Established, ExitReason, InstanceRef, Interpreter, ListedInstance, ListenMode, LogSink,
-    ProbeResult, Protection, ProtectionReport, RunRef, Status,
+    Established, ExitReason, HubSocketPlace, InstanceRef, Interpreter, ListedInstance, ListenMode,
+    LogSink, ProbeResult, Protection, ProtectionReport, RunRef, Status,
 };
 pub use logs::{LogLine, LogStream};

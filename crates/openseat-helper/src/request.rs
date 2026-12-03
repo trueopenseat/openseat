@@ -39,8 +39,8 @@ use crate::unit::{self, BuildParams, Handles, Host, InstanceParams};
 use crate::users;
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::{
-    ENV_FILE_NAME, HelperErrorCode, Operation, Outcome, PROTOCOL_VERSION, Procedure, Reply,
-    Request, Response, ValidationContext, is_hub_unit,
+    ENV_FILE_NAME, HelperErrorCode, OLDEST_PROTOCOL_VERSION, Operation, Outcome, PROTOCOL_VERSION,
+    Procedure, Reply, Request, Response, ValidationContext, is_hub_unit, is_supported_version,
 };
 use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId};
 use openseat_types::paths::{
@@ -308,6 +308,20 @@ fn subject(operation: &Operation) -> Option<String> {
     })
 }
 
+/// Whether the operation names a Hub socket directory (version 2).
+fn names_hub_socket(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::StartInstance {
+            hub_socket_dir: Some(_),
+            ..
+        } | Operation::StartRun {
+            hub_socket_dir: Some(_),
+            ..
+        }
+    )
+}
+
 /// A number from text, for spreading ids over the range. Not a secret and
 /// not a security measure.
 fn spread(text: &str) -> u64 {
@@ -343,17 +357,24 @@ impl Helper {
     /// Does one request and writes one record about it.
     pub fn handle(&self, request: &Request, caller: Caller) -> Response {
         let operation = &request.operation;
-        let result = if request.version == PROTOCOL_VERSION {
-            self.perform(operation, caller)
-        } else {
+        // A request of an earlier version is answered in that version, as
+        // before; it cannot name what a later version added.
+        let result = if !is_supported_version(request.version) {
             Err(Refusal::new(
                 HelperErrorCode::UnsupportedVersion,
                 format!(
                     "the request is of protocol version {}, the helper speaks \
-                     {PROTOCOL_VERSION}; install the same release of the Hub and the helper",
+                     {OLDEST_PROTOCOL_VERSION} to {PROTOCOL_VERSION}; install the same release \
+                     of the Hub and the helper",
                     request.version
                 ),
             ))
+        } else if request.version < 2 && names_hub_socket(operation) {
+            Err(Refusal::invalid(
+                "a request of protocol version 1 cannot name a Hub socket directory",
+            ))
+        } else {
+            self.perform(operation, caller)
         };
         let (event, message) = match &result {
             Ok(_) => (Event::Done, String::new()),
@@ -372,7 +393,11 @@ impl Helper {
             message,
         });
         Response {
-            version: PROTOCOL_VERSION,
+            version: if is_supported_version(request.version) {
+                request.version
+            } else {
+                PROTOCOL_VERSION
+            },
             id: request.id,
             outcome: match result {
                 Ok(reply) => Outcome::Ok { reply },
@@ -479,6 +504,40 @@ impl Helper {
         Ok(())
     }
 
+    /// The directory of a unit's Hub socket, if the request names one:
+    /// `h/<instance id>` of the runtime directory, the Hub's user's, with
+    /// the Hub's socket in it. It is given to the space's group, mode 0750
+    /// (`files::share_hub_socket_dir`), and stays open until the unit is
+    /// set up, so that what systemd binds is checked to be this directory.
+    pub(crate) fn hub_socket(
+        &self,
+        run_root: &OwnedFd,
+        instance: &InstanceId,
+        wanted: bool,
+        user: Owner,
+    ) -> Done<Option<OwnedFd>> {
+        if !wanted {
+            return Ok(None);
+        }
+        let dir = files::open_beneath(run_root, &Path::new("h").join(instance.as_str())).map_err(
+            |e| match e {
+                FileError::NotFound(_) => Refusal::refused(
+                    "the unit's Hub socket directory is missing; the Hub makes it before it \
+                     asks for the unit",
+                ),
+                e => e.into(),
+            },
+        )?;
+        self.hub_owned(&dir, "the unit's Hub socket directory")?;
+        files::share_hub_socket_dir(
+            &dir,
+            OsStr::new(openseat_types::paths::HUB_SOCKET_NAME),
+            self.policy.hub,
+            user.gid,
+        )?;
+        Ok(Some(dir))
+    }
+
     /// systemd starts a unit only as a user that has an account.
     pub(crate) fn account(&self, user: Owner) -> Done<()> {
         users::ensure_account(&self.policy.userdb, user.uid).map_err(Refusal::failed)
@@ -507,6 +566,7 @@ impl Helper {
             limits,
             network,
             env_file: _,
+            hub_socket_dir,
         } = operation
         else {
             unreachable!("called for `start_instance` only");
@@ -570,6 +630,8 @@ impl Helper {
 
         let log = self.open_log(&data, "logs/instances", format!("{instance_id}.log"))?;
         files::share_socket_dir(&run, policy.hub, user.gid)?;
+        let hub_socket = self.hub_socket(&run_root, instance_id, hub_socket_dir.is_some(), user)?;
+        let hub_socket_path = layout.hub_socket_dir(instance_id);
 
         let run_dir = layout.instance_run_dir(instance_id);
         let data_dir = layout.space_data(*space_id);
@@ -599,6 +661,10 @@ impl Helper {
                 interpreter: interpreter_path,
                 data: mounted::checked(&data_dir, &space)?,
                 run_dir: mounted::checked(&run_dir, &run)?,
+                hub_socket: match &hub_socket {
+                    Some(dir) => Some(mounted::checked(&hub_socket_path, dir)?),
+                    None => None,
+                },
                 workdir,
                 command,
                 limits,

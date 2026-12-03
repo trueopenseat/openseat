@@ -408,6 +408,17 @@ impl fmt::Debug for LogSink {
     }
 }
 
+/// Where a unit's Hub socket goes, and whose connections it takes
+/// (stage 2b, S2B-24).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubSocketPlace {
+    /// The directory, made by the Hub's user. The unit sees it at the same
+    /// path; the Hub binds the socket in it.
+    pub dir: PathBuf,
+    /// The user a connecting process must be: the space's user.
+    pub peer_uid: u32,
+}
+
 /// The execution backend of the core specification, section 8.
 ///
 /// Every method that names an instance the backend does not know fails with
@@ -503,6 +514,26 @@ pub trait Backend: Send + Sync + 'static {
     /// asks for it once the run's end is in its database and an accepted
     /// output was moved to its place.
     fn remove_run(&self, run: &RunRef) -> impl Future<Output = Result<()>> + Send;
+
+    /// Makes the empty directory of a unit's Hub socket, before the unit
+    /// is started, or returns the one there for a unit that is adopted.
+    /// The caller binds the socket in it and then starts the unit, which
+    /// is given the directory. `stop` and `remove_run` remove it.
+    fn hub_socket_dir(
+        &self,
+        space: SpaceId,
+        instance: &InstanceId,
+    ) -> impl Future<Output = Result<HubSocketPlace>> + Send;
+
+    /// Removes the directory of a unit's Hub socket. Succeeds when there
+    /// is none.
+    fn remove_hub_socket_dir(
+        &self,
+        instance: &InstanceId,
+    ) -> impl Future<Output = Result<()>> + Send;
+
+    /// The instance ids that have a Hub socket directory.
+    fn hub_socket_dirs(&self) -> impl Future<Output = Result<Vec<InstanceId>>> + Send;
 }
 
 /// A boxed future, as the object-safe interface returns.
@@ -541,6 +572,13 @@ pub trait DynBackend: Send + Sync + 'static {
         keep_output: bool,
     ) -> BoxFuture<'a, Result<RunFinished>>;
     fn remove_run<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Result<()>>;
+    fn hub_socket_dir<'a>(
+        &'a self,
+        space: SpaceId,
+        instance: &'a InstanceId,
+    ) -> BoxFuture<'a, Result<HubSocketPlace>>;
+    fn remove_hub_socket_dir<'a>(&'a self, instance: &'a InstanceId) -> BoxFuture<'a, Result<()>>;
+    fn hub_socket_dirs(&self) -> BoxFuture<'_, Result<Vec<InstanceId>>>;
 }
 
 impl<T: Backend> DynBackend for T {
@@ -608,6 +646,19 @@ impl<T: Backend> DynBackend for T {
     }
     fn remove_run<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Result<()>> {
         Box::pin(Backend::remove_run(self, run))
+    }
+    fn hub_socket_dir<'a>(
+        &'a self,
+        space: SpaceId,
+        instance: &'a InstanceId,
+    ) -> BoxFuture<'a, Result<HubSocketPlace>> {
+        Box::pin(Backend::hub_socket_dir(self, space, instance))
+    }
+    fn remove_hub_socket_dir<'a>(&'a self, instance: &'a InstanceId) -> BoxFuture<'a, Result<()>> {
+        Box::pin(Backend::remove_hub_socket_dir(self, instance))
+    }
+    fn hub_socket_dirs(&self) -> BoxFuture<'_, Result<Vec<InstanceId>>> {
+        Box::pin(Backend::hub_socket_dirs(self))
     }
 }
 

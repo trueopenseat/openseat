@@ -439,6 +439,7 @@ impl Instance {
             },
             network: Network::Deny,
             env_file: self.run_dir.join("env"),
+            hub_socket_dir: None,
         }
     }
 
@@ -552,6 +553,178 @@ fn a_well_formed_start_yields_a_unit_of_the_spaces_user_with_no_secret_in_it() {
     let done = world.events(Event::Done);
     assert_eq!(done.last().unwrap().operation, Some("start_instance"));
     assert!(!format!("{:?}", world.records.lock().unwrap()).contains(SECRET));
+}
+
+/// The Hub socket directory of a unit with its socket, as the Hub makes
+/// them before it asks for the unit. The listener keeps the socket one.
+fn hub_socket_dir(world: &World, id: &InstanceId) -> (PathBuf, std::os::unix::net::UnixListener) {
+    let dir = world.run.join("h").join(id.as_str());
+    std::fs::create_dir_all(&dir).unwrap();
+    chmod(&dir, 0o700);
+    let listener = std::os::unix::net::UnixListener::bind(dir.join("s")).unwrap();
+    chmod(&dir.join("s"), 0o666);
+    for entry in walk(&world.run.join("h")) {
+        chown(&entry, HUB);
+    }
+    (dir, listener)
+}
+
+fn with_hub_socket(operation: Operation, dir: &Path) -> Operation {
+    match operation {
+        Operation::StartInstance {
+            instance_id,
+            space_id,
+            bundle_path,
+            env_path,
+            interpreter_path,
+            command,
+            workdir,
+            limits,
+            network,
+            env_file,
+            ..
+        } => Operation::StartInstance {
+            instance_id,
+            space_id,
+            bundle_path,
+            env_path,
+            interpreter_path,
+            command,
+            workdir,
+            limits,
+            network,
+            env_file,
+            hub_socket_dir: Some(dir.to_owned()),
+        },
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn a_unit_sees_its_own_hub_socket_directory_read_only_and_nothing_else_of_it() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let user = world.uid_of(&instance.data_dir);
+    let dir = world.run.join("h").join(instance.id.as_str());
+    let start = || with_hub_socket(instance.start(), &dir);
+
+    // Only the unit's own directory may be named.
+    for other in [
+        world.run.join("h").join("zzzzzzzzzzzz"),
+        world.run.join("i").join(instance.id.as_str()),
+        world.run.join("h"),
+        dir.join("s"),
+        dir.join(".."),
+    ] {
+        world.refused(
+            with_hub_socket(instance.start(), &other),
+            Invalid,
+            "Hub socket directory",
+        );
+    }
+    // Not made yet: nothing starts.
+    world.refused(start(), Refused, "Hub socket directory is missing");
+    std::fs::create_dir_all(world.run.join("h")).unwrap();
+    chown(&world.run.join("h"), HUB);
+    // A link where the directory should be: refused, its target untouched.
+    symlink(&world.victim.dir, &dir).unwrap();
+    assert!(matches!(world.call(start()), Outcome::Error { .. }));
+    world.victim.assert_untouched();
+    std::fs::remove_file(&dir).unwrap();
+    // A directory that is not the Hub's.
+    std::fs::create_dir(&dir).unwrap();
+    world.refused(start(), Refused, "does not belong to the Hub's user");
+    chown(&dir, HUB);
+    // No socket; a file; a link to a file outside; a socket of root.
+    world.refused(start(), NotFound, "no socket");
+    std::fs::write(dir.join("s"), b"").unwrap();
+    chown(&dir.join("s"), HUB);
+    world.refused(start(), Refused, "not a socket of the Hub's user");
+    std::fs::remove_file(dir.join("s")).unwrap();
+    symlink(&world.victim.file, dir.join("s")).unwrap();
+    world.refused(start(), Refused, "not a socket of the Hub's user");
+    world.victim.assert_untouched();
+    std::fs::remove_file(dir.join("s")).unwrap();
+    let foreign = std::os::unix::net::UnixListener::bind(dir.join("s")).unwrap();
+    world.refused(start(), Refused, "not a socket of the Hub's user");
+    drop(foreign);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(world.started().is_empty(), "a refused unit started");
+
+    let (dir, _socket) = hub_socket_dir(&world, &instance.id);
+    world.done(start());
+    let started = world.started();
+    let unit = &started[0].unit;
+    // The space's user may enter the directory and change nothing in it.
+    let shared = std::fs::metadata(&dir).unwrap();
+    assert_eq!(
+        (shared.uid(), shared.gid(), shared.mode() & 0o7777),
+        (HUB.uid, user, 0o750)
+    );
+    let socket = std::fs::symlink_metadata(dir.join("s")).unwrap();
+    assert_eq!((socket.uid(), socket.mode() & 0o7777), (HUB.uid, 0o666));
+    let Some(Value::Binds(binds)) = unit.get("BindReadOnlyPaths") else {
+        panic!()
+    };
+    assert!(binds.iter().any(|b| b.source == dir.to_string_lossy()));
+    assert!(
+        !binds
+            .iter()
+            .any(|b| Path::new(&b.source) == world.run.join("h"))
+    );
+    // The directory is among those the unit must find mounted.
+    let Some(Value::Exec(commands)) = unit.get("ExecStartEx") else {
+        panic!()
+    };
+    assert_eq!(
+        commands[0].argv[2..7],
+        mounted_list(&[
+            &instance.bundle,
+            &instance.env,
+            &instance.data_dir,
+            &instance.run_dir,
+            &dir
+        ])
+    );
+}
+
+#[test]
+fn a_request_of_version_one_is_answered_in_version_one_but_cannot_name_a_hub_socket() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let (dir, _socket) = hub_socket_dir(&world, &instance.id);
+    let caller = Caller {
+        uid: Some(HUB.uid),
+        pid: Some(1),
+    };
+    let old = |operation| Request {
+        version: 1,
+        id: 7,
+        operation,
+    };
+    let response = world
+        .helper
+        .handle(&old(with_hub_socket(instance.start(), &dir)), caller);
+    assert_eq!(response.version, 1);
+    assert!(
+        matches!(&response.outcome, Outcome::Error { code: Invalid, message } if message.contains("version 1")),
+        "{response:?}"
+    );
+    let response = world.helper.handle(&old(instance.start()), caller);
+    assert_eq!(response.version, 1);
+    assert!(
+        matches!(response.outcome, Outcome::Ok { .. }),
+        "{response:?}"
+    );
+    let response = world.helper.handle(
+        &Request {
+            version: PROTOCOL_VERSION + 1,
+            id: 8,
+            operation: Operation::List,
+        },
+        caller,
+    );
+    assert!(matches!(response.outcome, Outcome::Error { .. }));
 }
 
 #[test]
@@ -2609,6 +2782,7 @@ impl Run {
             copy: true,
             output: true,
             env_file: self.run_dir.join("env"),
+            hub_socket_dir: None,
         }
     }
 

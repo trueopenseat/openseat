@@ -210,6 +210,19 @@ impl Backend for Scripted {
     async fn remove_run(&self, run: &RunRef) -> Result<()> {
         Backend::remove_run(&self.fake, run).await
     }
+    async fn hub_socket_dir(
+        &self,
+        space: openseat_types::id::SpaceId,
+        instance: &openseat_types::id::InstanceId,
+    ) -> Result<openseat_exec::HubSocketPlace> {
+        Backend::hub_socket_dir(&self.fake, space, instance).await
+    }
+    async fn remove_hub_socket_dir(&self, instance: &openseat_types::id::InstanceId) -> Result<()> {
+        Backend::remove_hub_socket_dir(&self.fake, instance).await
+    }
+    async fn hub_socket_dirs(&self) -> Result<Vec<openseat_types::id::InstanceId>> {
+        Backend::hub_socket_dirs(&self.fake).await
+    }
 }
 
 /// Keeps every event.

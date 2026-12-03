@@ -22,6 +22,9 @@ pub const SOCKET_NAME: &str = "s";
 /// The name of a build proxy's socket inside the build's runtime directory.
 pub const BUILD_PROXY_SOCKET_NAME: &str = "p";
 
+/// The name of a unit's Hub socket inside its directory.
+pub const HUB_SOCKET_NAME: &str = "s";
+
 /// The port a build's programs find their proxy on, on the loopback
 /// address of the build unit's own, otherwise empty, network namespace
 /// (systemd backend). Nothing outside the unit can reach it.
@@ -111,6 +114,24 @@ impl Layout {
 
     pub fn instance_socket(&self, instance: &InstanceId) -> PathBuf {
         self.instance_run_dir(instance).join(SOCKET_NAME)
+    }
+
+    /// The directory of a unit's Hub socket: an instance's or a run's,
+    /// named by its instance id. It belongs to the Hub's user, which binds
+    /// the socket in it; the helper gives it the space's group, mode 0750,
+    /// and makes it visible, read-only, to that one unit (S2B-24).
+    pub fn hub_socket_dir(&self, instance: &InstanceId) -> PathBuf {
+        self.hub_socket_root().join(instance.as_str())
+    }
+
+    /// Where the directories of the Hub sockets are.
+    pub fn hub_socket_root(&self) -> PathBuf {
+        self.run_dir.join("h")
+    }
+
+    /// The Hub socket of a unit, as the unit sees it: the same path.
+    pub fn hub_socket(&self, instance: &InstanceId) -> PathBuf {
+        self.hub_socket_dir(instance).join(HUB_SOCKET_NAME)
     }
 
     /// The runtime directory of a build on the systemd backend. It holds

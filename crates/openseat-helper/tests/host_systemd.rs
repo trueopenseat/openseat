@@ -280,6 +280,7 @@ impl World {
             },
             network,
             env_file,
+            hub_socket_dir: None,
         };
         (instance, space, operation)
     }
@@ -1613,6 +1614,7 @@ fn a_directory_swapped_for_a_link_while_an_instance_starts_never_shows_another_d
             limits,
             network,
             env_file,
+            hub_socket_dir: None,
         },
         _ => unreachable!(),
     };
@@ -1876,6 +1878,7 @@ impl HostRun {
             copy: true,
             output: true,
             env_file: self.run_dir.join(ENV_FILE_NAME),
+            hub_socket_dir: None,
         });
         assert_eq!(reply, Reply::Done);
     }

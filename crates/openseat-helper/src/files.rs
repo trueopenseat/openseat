@@ -803,6 +803,60 @@ pub fn share_proxy_dir(dir: impl AsFd, socket: &OsStr, hub: Owner, build_gid: u3
     set_mode(dir, name, 0o750)
 }
 
+/// Lets the user of a unit reach its Hub socket and nothing else
+/// (stage 2b, S2B-24).
+///
+/// The Hub made the directory, mode 0700, and bound the unit's Hub socket
+/// in it with a mode open to all. This gives the directory to the Hub's
+/// user and the space's group, mode 0750: the unit's user can enter it
+/// and connect, cannot add, remove or rename a name in it, and no user of
+/// another space can enter it. The unit sees it read-only besides. Only
+/// the directory is changed, through its open descriptor.
+///
+/// The directory must belong to the Hub's user and hold a socket of the
+/// Hub's user under `socket`.
+pub fn share_hub_socket_dir(
+    dir: impl AsFd,
+    socket: &OsStr,
+    hub: Owner,
+    space_gid: u32,
+) -> Result<()> {
+    let dir = dir.as_fd();
+    let name = OsStr::new("the unit's Hub socket directory");
+    let stat = stat_fd(dir)?;
+    if file_type(&stat) != FileType::Directory {
+        return Err(refused(name, "is not a directory"));
+    }
+    if stat.st_uid != hub.uid {
+        return Err(refused(name, "does not belong to the Hub's user"));
+    }
+    match stat_at(dir, socket)? {
+        Some(found) if found.st_mode & 0o170_000 == 0o140_000 && found.st_uid == hub.uid => {}
+        Some(_) => {
+            return Err(refused(
+                socket,
+                "in the unit's Hub socket directory is not a socket of the Hub's user",
+            ));
+        }
+        None => {
+            return Err(FileError::NotFound(format!(
+                "the unit's Hub socket directory has no socket `{}`; the Hub binds it before \
+                 it asks for the unit",
+                socket.to_string_lossy()
+            )));
+        }
+    }
+    set_owner(
+        dir,
+        name,
+        Owner {
+            uid: hub.uid,
+            gid: space_gid,
+        },
+    )?;
+    set_mode(dir, name, 0o750)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
