@@ -4,6 +4,9 @@ use super::{Ctx, parse_word, space_name};
 use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, table};
 use openseat_types::api::Method;
+use openseat_types::api::hub_socket::{
+    self as hub, Attach, AttachedAs, Attachment, Grant, HANDED_OUT_SENTENCE, OwnerApproval,
+};
 use openseat_types::api::integrations::{
     self, ACCOUNT_PAGE_PATH, Connection, CreateIntegration, Integration, IntegrationKind,
     Sensitive, Template, UpdateIntegration, disconnect_mine_path, disconnect_user_path,
@@ -103,6 +106,35 @@ enum IntegrationsCommand {
     Connect { integration: String },
     /// Remove your connection; the service is asked to revoke its tokens.
     Disconnect { integration: String },
+    /// The spaces you agreed may use your accounts; `--withdraw` ends one.
+    Grants {
+        /// The id of a grant to withdraw.
+        #[arg(long, value_name = "ID")]
+        withdraw: Option<String>,
+    },
+    /// Attach an integration to a space: `viewer` (the application gets
+    /// the token of the viewer it serves, once they agree), `service` (the
+    /// integration's own token; administrators only) or `owner` (a job
+    /// gets its owner's token). Needs a sign-in with `openseat login`
+    /// within the last 15 minutes.
+    Attach {
+        space: String,
+        integration: String,
+        #[arg(long = "as", value_name = "viewer|service|owner", value_parser = parse_attached_as)]
+        attached_as: AttachedAs,
+    },
+    /// Detach an integration from a space; viewers' grants for it lapse.
+    Detach { space: String, integration: String },
+    /// Approve the space's current state, so that its runs get your token
+    /// again after someone else changed it. Owner only; needs a recent
+    /// sign-in.
+    Approve { space: String },
+    /// The integrations attached to a space.
+    Attached { space: String },
+}
+
+fn parse_attached_as(text: &str) -> std::result::Result<AttachedAs, String> {
+    AttachedAs::parse(text).ok_or_else(|| "expected `viewer`, `service` or `owner`".to_owned())
 }
 
 #[derive(clap::Args)]
@@ -360,6 +392,105 @@ pub fn run(ctx: &Ctx, args: IntegrationsArgs) -> Result<()> {
                 .emit(&serde_json::json!({ "disconnected": integration }), || {
                     println!("Removed your connection to {integration}.")
                 });
+        }
+        IntegrationsCommand::Grants { withdraw: Some(id) } => {
+            client.send(
+                Method::Delete,
+                &hub::withdraw_grant_path(&id),
+                Payload::Empty,
+                None,
+                Auth::Token,
+            )?;
+            ctx.out.emit(&serde_json::json!({ "withdrawn": id }), || {
+                println!("Withdrawn. {HANDED_OUT_SENTENCE}");
+            });
+        }
+        IntegrationsCommand::Grants { withdraw: None } => {
+            let list: Vec<Grant> = client.get(hub::MY_GRANTS.path)?;
+            ctx.out.emit(&list, || {
+                let rows: Vec<_> = list
+                    .iter()
+                    .map(|g| {
+                        vec![
+                            g.id.clone(),
+                            g.space.clone(),
+                            output::clean(&g.owner),
+                            g.integration.clone(),
+                            output::clean(&g.account),
+                            g.last_used_at.map(|t| t.to_string()).unwrap_or_default(),
+                        ]
+                    })
+                    .collect();
+                table(
+                    &[
+                        "ID",
+                        "SPACE",
+                        "OWNER",
+                        "INTEGRATION",
+                        "ACCOUNT",
+                        "LAST USED",
+                    ],
+                    &rows,
+                );
+            });
+        }
+        IntegrationsCommand::Attach {
+            space,
+            integration,
+            attached_as,
+        } => {
+            let attached: Attachment = client.call(
+                Method::Put,
+                &hub::attach_path(&space, &integration),
+                &Attach { attached_as },
+                None,
+            )?;
+            ctx.out.emit(&attached, || {
+                println!("Attached {integration} to space `{space}` as {attached_as}.");
+            });
+        }
+        IntegrationsCommand::Detach { space, integration } => {
+            client.send(
+                Method::Delete,
+                &hub::attach_path(&space, &integration),
+                Payload::Empty,
+                None,
+                Auth::Token,
+            )?;
+            ctx.out.emit(
+                &serde_json::json!({ "detached": integration, "space": space }),
+                || println!("Detached {integration} from space `{space}`."),
+            );
+        }
+        IntegrationsCommand::Approve { space } => {
+            let approval: OwnerApproval = client.call(
+                Method::Post,
+                &hub::approve_path(&space),
+                &serde_json::json!({}),
+                None,
+            )?;
+            ctx.out.emit(&approval, || {
+                println!(
+                    "Approved the current state of space `{space}` ({}).",
+                    approval.current_state
+                );
+            });
+        }
+        IntegrationsCommand::Attached { space } => {
+            let list: Vec<Attachment> = client.get(&hub::attachments_path(&space))?;
+            ctx.out.emit(&list, || {
+                let rows: Vec<_> = list
+                    .iter()
+                    .map(|a| {
+                        vec![
+                            a.integration.clone(),
+                            a.attached_as.to_string(),
+                            output::clean(&a.attached_by),
+                        ]
+                    })
+                    .collect();
+                table(&["INTEGRATION", "AS", "ATTACHED BY"], &rows);
+            });
         }
     }
     Ok(())

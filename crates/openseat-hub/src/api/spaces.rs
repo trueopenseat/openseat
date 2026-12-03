@@ -310,6 +310,9 @@ pub async fn update(
     }
     // Everything is checked before anything is stored.
     let settings = body.apply(&space.settings)?;
+    if let Some(on) = body.self_access {
+        super::attachments::set_self_access(&app, &caller, &space, on).await?;
+    }
     if let Some(title) = &body.title {
         check_title(title.as_deref())?;
         if *title != space.title {

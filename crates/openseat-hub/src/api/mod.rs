@@ -5,6 +5,7 @@
 pub mod access;
 pub mod addresses;
 pub mod admin;
+pub mod attachments;
 pub mod auth;
 pub mod bundles;
 pub mod changes;
@@ -519,7 +520,7 @@ pub fn router(app: Arc<App>) -> Router {
     use types::{
         access as t_access, addresses as t_addresses, admin as t_admin, auth as t_auth,
         bundles as t_bundles, changes as t_changes, content_types as t_types,
-        deployments as t_deployments, device as t_device, groups as t_groups,
+        deployments as t_deployments, device as t_device, groups as t_groups, hub_socket as t_hub,
         identities as t_identities, instances as t_instances, integrations as t_integrations,
         logs as t_logs, meta as t_meta, runs as t_runs, secrets as t_secrets, sources as t_sources,
         spaces as t_spaces, tokens as t_tokens, users as t_users, versions as t_versions,
@@ -607,6 +608,12 @@ pub fn router(app: Arc<App>) -> Router {
             &t_integrations::DISCONNECT_USER,
             integrations::disconnect_user,
         )
+        .mount(&t_hub::LIST_ATTACHMENTS, attachments::list)
+        .mount(&t_hub::ATTACH, attachments::attach)
+        .mount(&t_hub::DETACH, attachments::detach)
+        .mount(&t_hub::APPROVE, attachments::approve)
+        .mount(&t_hub::MY_GRANTS, attachments::my_grants)
+        .mount(&t_hub::WITHDRAW_GRANT, attachments::withdraw_grant)
         .mount(&t_admin::STATUS, admin::status)
         .mount(&t_types::RELOAD, operator_types::reload)
         .route(

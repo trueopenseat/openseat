@@ -42,7 +42,7 @@ impl SpaceArg {
 }
 
 /// Whether to wait for a change that replaces instances.
-#[derive(clap::Args)]
+#[derive(clap::Args, Default)]
 pub struct WaitArg {
     /// Return at once instead of waiting until the change has ended.
     #[arg(long)]
@@ -518,9 +518,25 @@ pub fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<()> {
 // ---- settings ----
 
 #[derive(clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct SettingsArgs {
     #[command(subcommand)]
-    command: SettingsCommand,
+    command: Option<SettingsCommand>,
+    /// Switch the space's access to its own state over its Hub socket:
+    /// `on` or `off`. Only the owner; needs a sign-in with `openseat
+    /// login` within the last 15 minutes.
+    #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+    self_access: Option<bool>,
+    #[command(flatten)]
+    space: SpaceArg,
+}
+
+fn parse_on_off(text: &str) -> std::result::Result<bool, String> {
+    match text {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("expected `on` or `off`".to_owned()),
+    }
 }
 
 #[derive(clap::Subcommand)]
@@ -673,7 +689,35 @@ fn print_settings(space: &Space) {
 }
 
 pub fn settings(ctx: &Ctx, args: SettingsArgs) -> Result<()> {
-    let (space, update, wait) = match args.command {
+    let Some(command) = args.command else {
+        let Some(on) = args.self_access else {
+            return Err(Failure::usage(
+                "name what to do: `get`, `set`, `unset`, or `--self-access on|off`",
+            ));
+        };
+        let name = args.space.name()?;
+        let client = ctx.client()?;
+        let update = UpdateSpace {
+            self_access: Some(on),
+            ..UpdateSpace::default()
+        };
+        return match patch_space(&client, &name, &update)? {
+            SpaceUpdated::Space(space) => {
+                ctx.out.emit(&*space, || {
+                    println!(
+                        "The access of space `{}` to its own state is {}.",
+                        space.name,
+                        if space.self_access { "on" } else { "off" }
+                    );
+                });
+                Ok(())
+            }
+            SpaceUpdated::Change(change) => {
+                finish_change(ctx, &client, change, &WaitArg::default(), "Changed.")
+            }
+        };
+    };
+    let (space, update, wait) = match command {
         SettingsCommand::Get(space) => {
             let name = space.name()?;
             let space: Space = ctx.client()?.get(&space_path(&name))?;
