@@ -103,8 +103,11 @@ one address, such as an office or a campus behind one gateway; a start
 costs the Hub little, because the provider is asked once in 5 seconds at
 most however many sign-ins start. The count is kept in memory by the one
 Hub process, for 10 000 addresses at a time. When more than that start
-sign-ins within one minute, the further ones are not counted and not
-refused.
+sign-ins within one minute, each further address is counted with its wider
+network, a /24 of IPv4 or a /48 of IPv6, which may start 3 000 a minute,
+for 10 000 such networks at a time; beyond those the further ones are not
+counted and not refused. A table kept full is looked through for counts
+that have ended at most 20 times a minute, not at every start.
 
 For `type = "oauth2"` there is no signed token. The Hub exchanges the code
 and asks `userinfo_url` who signed in, with the access token. `subject_claim`

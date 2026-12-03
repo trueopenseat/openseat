@@ -10,10 +10,25 @@ use std::sync::Mutex;
 
 /// The most addresses counted at one time. When that many are counted and
 /// none of their windows has passed, an address that is not among them is
-/// let through without being counted: refusing it would let whoever fills
-/// the table keep everyone else out, and what the limit protects, the
-/// provider, is asked once in a few seconds however many starts there are.
+/// counted with its wider network instead (see [`client_prefix`]), under
+/// [`PREFIX_FACTOR`] times the limit of one address. Refusing it outright
+/// would let whoever fills the table keep everyone else out.
 const MAX_ENTRIES: usize = 10_000;
+
+/// How many times the starts of one address a wider network may make
+/// while the table of addresses is full.
+const PREFIX_FACTOR: u32 = 10;
+
+/// The most wider networks counted at one time. When the table of those
+/// is full too, a newcomer is let through without being counted: what
+/// the limit protects, the provider, is asked once in a few seconds
+/// however many starts there are.
+const MAX_PREFIXES: usize = 10_000;
+
+/// A full table is looked through for windows that have passed at most
+/// this many times within one window, so that a table kept full costs one
+/// pass over it now and then, not one at every start.
+const SWEEPS_PER_WINDOW: Millis = 20;
 
 /// What an address is counted as: an IPv4 address by itself, an IPv6
 /// address by its first 64 bits, because one machine commonly has all the
@@ -80,11 +95,71 @@ pub(crate) struct StartLimiter {
 #[derive(Default)]
 struct Counts {
     by_net: HashMap<String, (Millis, u32)>,
-    /// Set when the table was found full of windows that have not
-    /// passed: the time it was looked through, and the first time at
-    /// which one of them will have passed. Between the two there is
-    /// nothing to remove, and the table is not looked through again.
-    full: Option<(Millis, Millis)>,
+    /// The newcomers counted while `by_net` was full, by wider network.
+    by_prefix: HashMap<String, (Millis, u32)>,
+    /// Set when the tables were last looked through: the time, and the
+    /// earliest time at which they are looked through again. That is when
+    /// the first window counted will have passed, and not sooner than a
+    /// [`SWEEPS_PER_WINDOW`]th of a window later.
+    swept: Option<(Millis, Millis)>,
+    /// How often the tables were looked through.
+    sweeps: u64,
+}
+
+/// Counts one start under `key` in `table` at `now`. `false` when the
+/// key has made `max` starts within `window` already.
+fn count(
+    table: &mut HashMap<String, (Millis, u32)>,
+    key: String,
+    now: Millis,
+    window: Millis,
+    max: u32,
+) -> bool {
+    let passed = |started: Millis| now < started || now.saturating_sub(started) >= window;
+    match table.get_mut(&key) {
+        Some((started, count)) if passed(*started) => {
+            *started = now;
+            *count = 1;
+            true
+        }
+        Some((_, count)) if *count >= max => false,
+        Some((_, count)) => {
+            *count += 1;
+            true
+        }
+        None => {
+            table.insert(key, (now, 1));
+            true
+        }
+    }
+}
+
+impl Counts {
+    /// Removes the windows that have passed, unless the tables were looked
+    /// through a moment ago. The clock may have been set back: a window
+    /// that starts in the future has passed, and a sweep from the future
+    /// does not hold up the next.
+    fn sweep(&mut self, now: Millis, window: Millis) {
+        if let Some((at, next)) = self.swept
+            && at <= now
+            && now < next
+        {
+            return;
+        }
+        let passed = |started: Millis| now < started || now.saturating_sub(started) >= window;
+        self.by_net.retain(|_, (started, _)| !passed(*started));
+        self.by_prefix.retain(|_, (started, _)| !passed(*started));
+        self.sweeps += 1;
+        let first = self
+            .by_net
+            .values()
+            .chain(self.by_prefix.values())
+            .map(|(started, _)| started.saturating_add(window))
+            .min()
+            .unwrap_or(now);
+        let soonest = now.saturating_add((window / SWEEPS_PER_WINDOW).max(1));
+        self.swept = Some((now, first.max(soonest)));
+    }
 }
 
 impl StartLimiter {
@@ -98,36 +173,28 @@ impl StartLimiter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let counts = &mut *guard;
-        let passed = |started: Millis| now < started || now.saturating_sub(started) >= window;
-        if let Some((started, count)) = counts.by_net.get_mut(&key) {
-            if passed(*started) {
-                *started = now;
-                *count = 1;
-                return true;
-            }
-            if *count >= max {
-                return false;
-            }
-            *count += 1;
-            return true;
+        if counts.by_net.contains_key(&key) {
+            return count(&mut counts.by_net, key, now, window, max);
         }
         if counts.by_net.len() >= MAX_ENTRIES {
-            if let Some((looked_at, until)) = counts.full
-                && (looked_at..until).contains(&now)
-            {
-                return true;
-            }
-            counts.by_net.retain(|_, (started, _)| !passed(*started));
-            if counts.by_net.len() >= MAX_ENTRIES {
-                let first = counts.by_net.values().map(|(started, _)| *started).min();
-                counts.full = first.map(|started| (now, started.saturating_add(window)));
-                // Not counted, and not refused.
-                return true;
-            }
+            counts.sweep(now, window);
         }
-        counts.full = None;
-        counts.by_net.insert(key, (now, 1));
-        true
+        if counts.by_net.len() < MAX_ENTRIES {
+            return count(&mut counts.by_net, key, now, window, max);
+        }
+        // The table of addresses is full: counted with its wider network.
+        let prefix = client_prefix(addr);
+        if counts.by_prefix.len() >= MAX_PREFIXES && !counts.by_prefix.contains_key(&prefix) {
+            // Not counted, and not refused.
+            return true;
+        }
+        count(
+            &mut counts.by_prefix,
+            prefix,
+            now,
+            window,
+            max.saturating_mul(PREFIX_FACTOR),
+        )
     }
 }
 
@@ -237,8 +304,8 @@ mod tests {
             let at = if n % 2 == 0 { 0 } else { 30_000 };
             assert!(limiter.allow(IpAddr::V4(n.into()), at, 60_000, 3));
         }
-        // An address that is not counted is served, more often than the
-        // limit: it cannot be counted, and it is not refused for that.
+        // An address that finds no place is served, more often than its
+        // own limit: it is counted only with its wider network.
         let late = addr("203.0.113.9");
         for _ in 0..5 {
             assert!(limiter.allow(late, 30_001, 60_000, 3));
@@ -271,5 +338,87 @@ mod tests {
         // A count from a time that is now in the future has passed.
         assert!(limiter.allow(late, 50_000, 60_000, 3));
         assert_eq!(limiter.counts.lock().unwrap().by_net.len(), 1);
+    }
+
+    #[test]
+    fn a_newcomer_to_a_full_table_is_counted_with_its_wider_network() {
+        let limiter = StartLimiter::default();
+        for n in 0..MAX_ENTRIES as u32 {
+            assert!(limiter.allow(IpAddr::V4(n.into()), 0, 60_000, 3));
+        }
+        // The addresses of one /24 share ten times the limit of one.
+        for n in 0..3 * PREFIX_FACTOR {
+            let host = addr(&format!("203.0.113.{}", n % 7));
+            assert!(limiter.allow(host, 1, 60_000, 3), "start {n}");
+        }
+        assert!(!limiter.allow(addr("203.0.113.200"), 2, 60_000, 3));
+        // Another wider network is another client.
+        assert!(limiter.allow(addr("203.0.114.1"), 2, 60_000, 3));
+        // So is it for a /48 of IPv6.
+        for n in 0..3 * PREFIX_FACTOR {
+            let host = addr(&format!("2001:db8:5:{n:x}::1"));
+            assert!(limiter.allow(host, 3, 60_000, 3), "start {n}");
+        }
+        assert!(!limiter.allow(addr("2001:db8:5:ffff::1"), 3, 60_000, 3));
+        assert!(limiter.allow(addr("2001:db8:6::1"), 3, 60_000, 3));
+        // Those that hold a place are counted by themselves as before:
+        // this one made its first start above.
+        let counted = IpAddr::V4(7.into());
+        for _ in 0..2 {
+            assert!(limiter.allow(counted, 4, 60_000, 3));
+        }
+        assert!(!limiter.allow(counted, 4, 60_000, 3));
+        // Once the window has passed, the /24 is served again.
+        assert!(limiter.allow(addr("203.0.113.200"), 60_001, 60_000, 3));
+    }
+
+    #[test]
+    fn a_table_kept_full_is_looked_through_now_and_then_not_at_every_start() {
+        let limiter = StartLimiter::default();
+        // Windows that pass one after the other, a millisecond apart.
+        for n in 0..MAX_ENTRIES as u32 {
+            assert!(limiter.allow(IpAddr::V4(n.into()), Millis::from(n), 60_000, 3));
+        }
+        // From the moment the first has passed, a newcomer every
+        // millisecond takes the place of one that has passed.
+        let newcomers = 3_000_u32;
+        for n in 0..newcomers {
+            let newcomer = IpAddr::V6(std::net::Ipv6Addr::new(
+                0x2001,
+                0xdb8,
+                0x9,
+                u16::try_from(n).unwrap(),
+                0,
+                0,
+                0,
+                1,
+            ));
+            limiter.allow(newcomer, 60_000 + Millis::from(n), 60_000, 3);
+        }
+        let counts = limiter.counts.lock().unwrap();
+        // One pass every 3 seconds of a window of a minute.
+        assert!(counts.sweeps <= 2, "{} passes", counts.sweeps);
+        assert!(counts.by_net.len() <= MAX_ENTRIES);
+        assert!(counts.by_prefix.len() <= MAX_PREFIXES);
+    }
+
+    #[test]
+    fn the_table_of_wider_networks_does_not_grow_without_end() {
+        let limiter = StartLimiter::default();
+        for n in 0..MAX_ENTRIES as u32 {
+            assert!(limiter.allow(IpAddr::V4(n.into()), 0, 60_000, 3));
+        }
+        for n in 0..MAX_PREFIXES as u16 {
+            let prefix = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, n, 0, 0, 0, 0, 1));
+            assert!(limiter.allow(prefix, 1, 60_000, 3));
+        }
+        // Neither table has room: the newcomer is let through, uncounted.
+        let late = addr("2001:db8:ffff::1");
+        for _ in 0..100 {
+            assert!(limiter.allow(late, 2, 60_000, 3));
+        }
+        let counts = limiter.counts.lock().unwrap();
+        assert_eq!(counts.by_net.len(), MAX_ENTRIES);
+        assert_eq!(counts.by_prefix.len(), MAX_PREFIXES);
     }
 }
