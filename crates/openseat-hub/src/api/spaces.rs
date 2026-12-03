@@ -331,13 +331,13 @@ pub async fn update(
             Ok::<_, super::ApiError>(())
         }
     };
-    if let Some(title) = &body.title {
-        if *title != space.title {
-            space.title = title.clone();
-            space.updated_at = app.now();
-            space = app.store.update_space(&space).await?;
-            app.space_changed(&space);
-        }
+    if let Some(title) = &body.title
+        && *title != space.title
+    {
+        space.title = title.clone();
+        space.updated_at = app.now();
+        space = app.store.update_space(&space).await?;
+        app.space_changed(&space);
     }
     if settings != space.settings {
         let outcome = app
