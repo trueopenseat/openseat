@@ -58,6 +58,7 @@ where
     runs::an_old_run_never_replaces_newer_output(&open().await).await;
     runs::a_job_plan_is_stored_as_it_is(&open().await).await;
     runs::pruning_runs(&open().await).await;
+    runs::a_cancelled_runs_output_is_not_published(&open().await).await;
     runs::stray_units(&open().await).await;
     crud::environments(&open().await).await;
     integrations::integrations_and_connections(&open().await).await;

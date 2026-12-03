@@ -871,6 +871,15 @@ the events and every answer the tests recorded).
   space has no complete approval by its current owner, not only while
   nothing was ever approved; a previous owner's approved parts do not
   count for the new owner.
+- A run whose row says it was cancelled ends `cancelled`, however else
+  it ended: one whose start failed after the cancellation is no longer
+  ended `lost` and tried again, and one cancelled between the Hub reading
+  its end and storing it is no longer recorded `succeeded`. The store
+  does not publish the output of a run marked cancelled, so a cancelled
+  run publishes nothing; a cancellation that arrives after the output
+  was published comes too late, and the run stays `succeeded`
+  (`docs/jobs.md`). A run cancelled before its unit is started is not
+  started.
 
 ### Not in this state
 

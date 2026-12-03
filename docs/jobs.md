@@ -319,6 +319,12 @@ so up to twice `limits.output_size` for each run that is being finished.
     and no newer run has published since. A run of an older version, or one
     that ends after a newer run, keeps its output in the list and changes
     nothing that is served.
+*   A cancelled run publishes nothing. A cancellation that is recorded
+    before the run's output is published keeps it from being published,
+    also when the run had already ended by itself or its start had failed:
+    the run ends `cancelled` and is not tried again. A cancellation that
+    arrives once the output is published comes too late; the run keeps its
+    end, `succeeded`.
 *   `openseat rollback` to a version that has kept output serves that
     output again, without a run. A version without kept output is rendered
     first.

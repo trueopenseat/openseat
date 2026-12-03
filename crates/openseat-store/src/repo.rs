@@ -796,9 +796,9 @@ pub trait RunRepo: Send + Sync {
 
     /// Makes a stored output the space's current one, in one update, if
     /// the output's version is the space's active version and the current
-    /// output, if there is one, is of an earlier run. Returns whether it
-    /// was made current. An old run that finishes late never replaces
-    /// newer output.
+    /// output, if there is one, is of an earlier run, and the output's run
+    /// is not marked cancelled. Returns whether it was made current. An
+    /// old run that finishes late never replaces newer output.
     fn publish_output(
         &self,
         output: OutputId,

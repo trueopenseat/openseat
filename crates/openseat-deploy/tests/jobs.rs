@@ -640,6 +640,88 @@ async fn a_run_cancelled_before_its_unit_exists_is_stopped_once_it_does() {
     }
 }
 
+/// A run cancelled while its start is under way, whose start then fails,
+/// ends cancelled and is not tried again, whatever `retries` says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_run_whose_start_fails_is_cancelled_and_not_retried() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nretries = 2\n").await;
+    hub.fake.hold_run_starts(true);
+    let run = request(&hub, space.id).await;
+    hub.until("the run to be recorded as running", || async {
+        let row = hub.deployer.run(run.id).await.unwrap();
+        row.state == RunState::Running && row.instance_id.is_some()
+    })
+    .await;
+    hub.deployer
+        .cancel_run(run.id, Some(hub.user))
+        .await
+        .unwrap();
+    hub.fake
+        .set_run_behaviour(RunBehaviour::StartFails(Error::new(
+            ErrorCode::RunLost,
+            "the helper did not answer",
+        )));
+    hub.fake.hold_run_starts(false);
+    let ended = ended(&hub, run.id).await;
+    assert_eq!(ended.state, RunState::Cancelled, "{ended:?}");
+    assert_eq!(ended.reason, Some(ErrorCode::RunCancelled));
+    for _ in 0..20 {
+        tick(&hub).await;
+    }
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
+        1,
+        "a cancelled run is not tried again"
+    );
+}
+
+/// A run cancelled after the Hub saw it end, but before its end was
+/// stored, ends cancelled and publishes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_cancelled_while_its_end_is_recorded_ends_cancelled_and_publishes_nothing() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "[job]\nretries = 2\n");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    let first = current(&hub, space.id).await.unwrap();
+
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "two")]));
+    hub.fake.hold_run_finishes(true);
+    let run = request(&hub, space.id).await;
+    hub.until("the run's end to be read", || async {
+        hub.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::FinishRun { run: id, .. } if *id == run.id))
+    })
+    .await;
+    let marked = hub
+        .deployer
+        .cancel_run(run.id, Some(hub.user))
+        .await
+        .unwrap();
+    assert_eq!(marked.state, RunState::Running);
+    hub.fake.hold_run_finishes(false);
+    let ended = ended(&hub, run.id).await;
+    assert_eq!(ended.state, RunState::Cancelled, "{ended:?}");
+    assert_eq!(ended.reason, Some(ErrorCode::RunCancelled));
+    assert_eq!(current(&hub, space.id).await.unwrap().id, first.id);
+    assert_eq!(page(&hub, space.id, "index.html"), "one");
+    for _ in 0..20 {
+        tick(&hub).await;
+    }
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
+        2,
+        "a cancelled run is not tried again"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_that_writes_more_than_the_limit_to_its_log_is_stopped_and_its_log_is_cut() {
     let hub = Hub::with(with_runs(RunLimits {

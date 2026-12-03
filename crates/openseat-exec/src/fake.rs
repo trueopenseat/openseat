@@ -224,6 +224,8 @@ struct Inner {
     stuck_stops: std::collections::HashSet<RunId>,
     /// `start_run` waits while this is set, as a slow start of a unit does.
     held_starts: bool,
+    /// `finish_run` waits, once it is recorded, while this is set.
+    held_finishes: bool,
     /// What `run_status` answers instead of a status, while set.
     failing_status: Option<Error>,
     started_runs: Vec<RunSpec>,
@@ -294,6 +296,7 @@ impl FakeBackend {
                 stuck_removals: std::collections::HashSet::new(),
                 stuck_stops: std::collections::HashSet::new(),
                 held_starts: false,
+                held_finishes: false,
                 failing_status: None,
                 started_runs: Vec::new(),
                 hub_root: HubRoot::new(),
@@ -447,6 +450,13 @@ impl FakeBackend {
     /// the moment between a run's row saying it runs and its unit existing.
     pub fn hold_run_starts(&self, hold: bool) {
         self.lock().held_starts = hold;
+    }
+
+    /// Holds every `finish_run` once it is recorded in [`FakeBackend::calls`],
+    /// until released: the moment between the Hub reading how a run ended
+    /// and storing it.
+    pub fn hold_run_finishes(&self, hold: bool) {
+        self.lock().held_finishes = hold;
     }
 
     /// The stop of this run works again, after [`FakeBackend::fail_stops_of`].
@@ -838,11 +848,14 @@ impl Backend for FakeBackend {
     }
 
     async fn finish_run(&self, run: &RunRef, keep_output: bool) -> Result<RunFinished> {
-        let mut inner = self.lock();
-        inner.calls.push(Call::FinishRun {
+        self.lock().calls.push(Call::FinishRun {
             run: run.run_id,
             keep_output,
         });
+        while self.lock().held_finishes {
+            tokio::task::yield_now().await;
+        }
+        let mut inner = self.lock();
         let Some(held) = inner.runs.get_mut(&run.run_id) else {
             return Ok(RunFinished {
                 status: RunStatus::Lost,

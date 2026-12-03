@@ -7,6 +7,7 @@ use super::{
 use crate::model::{Millis, Output, Run, Space, StrayUnit};
 use crate::repo::{RunRepo, StoreError, StoreResult};
 use openseat_types::api::runs::{RunState, RunTrigger};
+use openseat_types::error::ErrorCode;
 use openseat_types::id::{DeploymentId, OutputId, RunId, SpaceId};
 use sqlx::sqlite::SqliteRow;
 
@@ -330,18 +331,21 @@ impl RunRepo for SqliteStore {
             return Ok(true);
         }
         // The decision is one statement: the version is still the active
-        // one, and what is current, if anything, is of an earlier run.
+        // one, what is current, if anything, is of an earlier run, and the
+        // output's run was not cancelled.
         let changed = execute(
             sqlx::query(
                 "UPDATE spaces SET current_output_id = ?1
                  WHERE id = ?2 AND active_version_id = ?3
                     AND (current_output_id IS NULL
-                        OR (SELECT run_id FROM outputs WHERE id = spaces.current_output_id) < ?4)",
+                        OR (SELECT run_id FROM outputs WHERE id = spaces.current_output_id) < ?4)
+                    AND NOT EXISTS (SELECT 1 FROM runs WHERE id = ?4 AND reason = ?5)",
             )
             .bind(&id)
             .bind(&space)
             .bind(stored.version_id.to_string())
-            .bind(stored.run_id.to_string()),
+            .bind(stored.run_id.to_string())
+            .bind(ErrorCode::RunCancelled.as_str()),
             &mut *tx,
         )
         .await?;

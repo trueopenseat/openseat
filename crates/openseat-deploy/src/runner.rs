@@ -154,6 +154,7 @@ fn lost_unless_full(error: &Error) -> ErrorCode {
 }
 
 /// How a run ended, before it is stored.
+#[derive(Clone)]
 struct Ending {
     state: RunState,
     reason: Option<ErrorCode>,
@@ -180,6 +181,21 @@ impl Ending {
             exit_code: None,
             given_up: false,
         }
+    }
+}
+
+/// The end of a run that was cancelled while it went, whatever else
+/// ended it: its exit code is kept, and its output is not published.
+fn cancelled_ending(ending: &Ending) -> Ending {
+    let message = match (&ending.state, &ending.message) {
+        (RunState::Succeeded, _) | (_, None) => {
+            "the run was cancelled; its output, if any, is not published".to_owned()
+        }
+        (_, Some(message)) => format!("the run was cancelled; {message}"),
+    };
+    Ending {
+        exit_code: ending.exit_code,
+        ..Ending::failed(ErrorCode::RunCancelled, message)
     }
 }
 
@@ -900,6 +916,13 @@ impl<S: Store + 'static> Deployer<S> {
         });
     }
 
+    /// Whether the run's row says that it was cancelled.
+    async fn is_cancelled(&self, id: RunId) -> bool {
+        self.run(id)
+            .await
+            .is_ok_and(|row| row.reason == Some(ErrorCode::RunCancelled))
+    }
+
     /// Starts a run, if it is fresh, waits for it to end and records how.
     async fn carry(&self, run: Run, fresh: bool) {
         let inner = &self.inner;
@@ -935,6 +958,16 @@ impl<S: Store + 'static> Deployer<S> {
                 return;
             }
         };
+        // A run cancelled before its start is not started.
+        if fresh && self.is_cancelled(run.id).await {
+            self.remove_run(&target).await;
+            let ending = Ending::failed(
+                ErrorCode::RunCancelled,
+                "the run was cancelled before its unit was started",
+            );
+            self.conclude(&run, &context, ending, None).await;
+            return;
+        }
         if fresh && let Err(error) = self.launch(&run, &target, &context).await {
             self.remove_run(&target).await;
             // What the Hub or the host got wrong is not the bundle's
@@ -1018,11 +1051,7 @@ impl<S: Store + 'static> Deployer<S> {
             // nothing to stop (M3 of the second review): the row says
             // cancelled, so the unit is stopped once it exists, here at the
             // first look after the start and at each look after.
-            if self
-                .run(run.id)
-                .await
-                .is_ok_and(|row| row.reason == Some(ErrorCode::RunCancelled))
-            {
+            if self.is_cancelled(run.id).await {
                 let _ = inner
                     .backend
                     .stop_run(&target, inner.config.runs.stop_grace)
@@ -1044,10 +1073,7 @@ impl<S: Store + 'static> Deployer<S> {
         // Nothing writes to the log any more. A run that ended by itself
         // with a log over the limit keeps its end; its log is cut too.
         cut_log(&log, limit);
-        let cancelled = self
-            .run(run.id)
-            .await
-            .is_ok_and(|row| row.reason == Some(ErrorCode::RunCancelled));
+        let cancelled = self.is_cancelled(run.id).await;
         let succeeded = matches!(
             status,
             RunStatus::Ended {
@@ -1415,6 +1441,20 @@ impl<S: Store + 'static> Deployer<S> {
     /// Stores how a run ended. Returns the stored row, or `None` if the
     /// run was over already.
     async fn record_end(&self, id: RunId, ending: Ending) -> Result<Option<Run>> {
+        self.record_end_of(id, ending, false).await
+    }
+
+    /// As [`Deployer::record_end`]; `published` says whether the run's
+    /// output was made what its space serves. A run whose row says it was
+    /// cancelled ends `cancelled`, however it ended otherwise, and is never
+    /// tried again; only a cancellation that came after its output was
+    /// published is too late, and the run keeps its end.
+    async fn record_end_of(
+        &self,
+        id: RunId,
+        ending: Ending,
+        published: bool,
+    ) -> Result<Option<Run>> {
         let inner = &self.inner;
         for _ in 0..CAS_ATTEMPTS {
             let Some(row) = inner.store.run(id).await? else {
@@ -1423,6 +1463,14 @@ impl<S: Store + 'static> Deployer<S> {
             if row.state.is_terminal() {
                 return Ok(None);
             }
+            let ending = if row.reason == Some(ErrorCode::RunCancelled)
+                && ending.state != RunState::Cancelled
+                && !published
+            {
+                cancelled_ending(&ending)
+            } else {
+                ending.clone()
+            };
             let mut last = row.clone();
             last.state = ending.state;
             last.reason = ending.reason;
@@ -1466,14 +1514,17 @@ impl<S: Store + 'static> Deployer<S> {
         output: Option<Output>,
     ) {
         let inner = &self.inner;
+        let mut published = false;
         if let Some(output) = &output
             && matches!(
                 run.trigger,
                 RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess
             )
         {
+            // The store does not publish the output of a run whose row says
+            // cancelled; `record_end_of` then ends it cancelled.
             match self.publish(output).await {
-                Ok(true) => {}
+                Ok(true) => published = true,
                 Ok(false) => {
                     ending.message = Some(
                         "the run succeeded, but its output was not published: a newer \
@@ -1493,7 +1544,7 @@ impl<S: Store + 'static> Deployer<S> {
             }
         }
         let given_up = ending.given_up;
-        let stored = match self.record_end(run.id, ending).await {
+        let stored = match self.record_end_of(run.id, ending, published).await {
             Ok(Some(stored)) => stored,
             _ => return,
         };

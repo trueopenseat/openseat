@@ -440,6 +440,34 @@ pub async fn an_old_run_never_replaces_newer_output<S: Store>(store: &S) {
     );
 }
 
+pub async fn a_cancelled_runs_output_is_not_published<S: Store>(store: &S) {
+    let w = world(store).await;
+    let mut next = w.report.clone();
+    next.active_version_id = Some(w.one.id);
+    store.activate_job_version(&next, None).await.unwrap();
+
+    // A run marked cancelled while it went, whose output was stored just
+    // before: the decision to publish sees the mark.
+    let mut going = run(&w.one, &w.ada);
+    store.insert_run(&going).await.unwrap();
+    going.state = RunState::Running;
+    going.started_at = Some(T0 + 1);
+    let going = store.update_run(&going, RunState::Queued).await.unwrap();
+    let mut marked = going.clone();
+    marked.reason = Some(ErrorCode::RunCancelled);
+    store.update_run(&marked, RunState::Running).await.unwrap();
+    let of_cancelled = output(&going);
+    store.insert_output(&of_cancelled).await.unwrap();
+    assert!(!store.publish_output(of_cancelled.id, T0 + 2).await.unwrap());
+    assert_eq!(store.current_output(w.report.id).await.unwrap(), None);
+
+    // Another run's output is published.
+    let done = finished(store, &w.one, &w.ada).await;
+    let of_done = output(&done);
+    store.insert_output(&of_done).await.unwrap();
+    assert!(store.publish_output(of_done.id, T0 + 3).await.unwrap());
+}
+
 pub async fn pruning_runs<S: Store>(store: &S) {
     let w = world(store).await;
     let mut all = Vec::new();
