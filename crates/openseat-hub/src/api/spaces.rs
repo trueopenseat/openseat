@@ -319,28 +319,15 @@ pub async fn update(
     if body.self_access.is_some() {
         super::attachments::may_set_self_access(&app, &caller, &space)?;
     }
-    // Self-access is stored with the rest: after the settings, which can
-    // still be refused for the space's revision, and before the answer.
-    let self_access = |space: model::Space| {
-        let app = Arc::clone(&app);
-        let caller = &caller;
-        async move {
-            if let Some(on) = body.self_access {
-                super::attachments::set_self_access(&app, caller, &space, on).await?;
-            }
-            Ok::<_, super::ApiError>(())
-        }
-    };
-    if let Some(title) = &body.title
-        && *title != space.title
-    {
-        space.title = title.clone();
-        space.updated_at = app.now();
-        space = app.store.update_space(&space).await?;
-        app.space_changed(&space);
-    }
+    // All or nothing (L3 of the second review): the settings go first,
+    // with the revision the caller read, because the deployer can still
+    // refuse them (`plan.limit_exceeded`, `conflict.revision`, ...). Only
+    // once they are stored, or need no change, are the title and the
+    // self-access stored, which were checked above and are refused for
+    // nothing but a failing database.
+    let mut outcome = None;
     if settings != space.settings {
-        let outcome = app
+        let changed = app
             .deployer
             .change_settings(
                 space.id,
@@ -350,17 +337,52 @@ pub async fn update(
                 false,
             )
             .await?;
+        if let SettingsOutcome::Applied(stored) = &changed {
+            space = (**stored).clone();
+        }
         app.space_changed(&space);
-        self_access(space.clone()).await?;
-        return match outcome {
-            SettingsOutcome::Applied(space) => {
-                Ok(ok(&space_out(&app, *space, caller.user_id()).await?))
-            }
-            SettingsOutcome::Change(change) => Ok(accepted(&change_out(&app, change, &space.name))),
-        };
+        outcome = Some(changed);
     }
-    self_access(space.clone()).await?;
-    Ok(ok(&space_out(&app, space, caller.user_id()).await?))
+    if let Some(title) = &body.title
+        && *title != space.title
+    {
+        space = store_title(&app, space, title.clone()).await?;
+        app.space_changed(&space);
+    }
+    if let Some(on) = body.self_access {
+        super::attachments::set_self_access(&app, &caller, &space, on).await?;
+    }
+    match outcome {
+        Some(SettingsOutcome::Change(change)) => {
+            Ok(accepted(&change_out(&app, change, &space.name)))
+        }
+        _ => Ok(ok(&space_out(&app, space, caller.user_id()).await?)),
+    }
+}
+
+/// Stores a space's title, on the space as it is now: a change of settings
+/// stored just before it moved the revision on.
+async fn store_title(
+    app: &App,
+    mut space: model::Space,
+    title: Option<String>,
+) -> ApiResult<model::Space> {
+    for _ in 0..3 {
+        space.title = title.clone();
+        space.updated_at = app.now();
+        match app.store.update_space(&space).await {
+            Ok(stored) => return Ok(stored),
+            Err(StoreError::Conflict) => {
+                space = app
+                    .store
+                    .space(space.id)
+                    .await?
+                    .ok_or(StoreError::NotFound)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(StoreError::Conflict.into())
 }
 
 pub async fn delete(

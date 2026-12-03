@@ -856,6 +856,9 @@ the events and every answer the tests recorded).
 - `limits.hub_socket_connections` (4096 by default) caps the connections
   open at once on all the Hub sockets together; one beyond it is closed at
   once.
+- `PATCH /api/v1/spaces/{name}` stores the settings first, with the
+  revision the caller read, and the title and self-access only once the
+  settings were accepted: a refused request changes nothing.
 
 ### Not in this state
 

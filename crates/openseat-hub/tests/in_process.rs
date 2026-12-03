@@ -909,7 +909,12 @@ async fn roles_scopes_revisions_and_limits_are_enforced() {
     assert_eq!(patched.status, StatusCode::OK, "{:?}", patched.json());
     assert_eq!(patched.json()["title"], "Carol's");
     assert_eq!(patched.json()["settings"]["capacity"]["max_instances"], 2);
-    let too_many = serde_json::json!({"settings": {"capacity": {"max_instances": 100000}}});
+    // All or nothing (L3 of the second review): a title sent with settings
+    // the deployer refuses is not stored either.
+    let too_many = serde_json::json!({
+        "title": "Not stored",
+        "settings": {"capacity": {"max_instances": 100000}},
+    });
     let revision = patched.json()["revision"].to_string();
     let refused = send(
         &fixture,
@@ -926,6 +931,18 @@ async fn roles_scopes_revisions_and_limits_are_enforced() {
         "{:?}",
         refused.json()
     );
+    let after = send(
+        &fixture,
+        "GET",
+        "/api/v1/spaces/carols",
+        Some(&carol_token),
+        &[],
+        Body::empty(),
+    )
+    .await
+    .json();
+    assert_eq!(after["title"], "Carol's", "{after}");
+    assert_eq!(after["revision"].to_string(), revision, "{after}");
     let not_deployed = json(
         &fixture,
         "POST",
