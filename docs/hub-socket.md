@@ -60,6 +60,19 @@ as the Hub's own user, so the socket's directory separates nothing.
 `openseat settings -s <space> --self-access on`, with a recent sign-in.
 A bundle cannot switch it on.
 
+With self-access on, a script or a document can start runs of itself
+with `POST /v1/space/runs`, and each of those can start more. What limits
+this is what limits any run: the space's `concurrency` (with the default
+`skip`, a request while a run is queued or running is refused with
+`run.already_active`; with `queue` the requests wait; with `allow` they
+run side by side, each a unit of its own with its own CPU and memory
+limits), the run time limit, and the request limit of the socket (10 a
+second). A run started this way is
+recorded with the trigger `self` and counts as started by the owner. A
+space that keeps itself running needs `concurrency = "skip"` or
+`"queue"` and its owner's attention; switching self-access off stops it
+from starting more.
+
 ### Asking for a token
 
 The body is a JSON object with two optional members:
@@ -196,6 +209,9 @@ openseat integrations attach team-repos github --as viewer
 openseat integrations attached team-repos
 openseat integrations detach team-repos github
 ```
+
+The space's owner may detach any integration from it, one attached as
+`service` included; an administrator may detach a `service` one.
 
 An integration is attached in one way at a time; attaching it another way
 ends the grants given for it. Attaching, detaching, approving and switching

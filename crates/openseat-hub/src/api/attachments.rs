@@ -240,9 +240,11 @@ pub async fn detach(
         )
         .into());
     };
-    if attachment.attached_as == AttachedAs::Service {
-        caller.require_admin()?;
-    } else if caller.user_id() != space.owner_id {
+    // The owner may detach whatever is attached to their space (§6); an
+    // administrator, who attaches a service integration, may detach it.
+    let may = caller.user_id() == space.owner_id
+        || (attachment.attached_as == AttachedAs::Service && caller.require_admin().is_ok());
+    if !may {
         return Err(only_the_owner(&space, "detach this integration"));
     }
     caller.p.require_recent_sign_in(now)?;
@@ -364,12 +366,18 @@ pub async fn approve(
 
 /// Switches the space's access to its own state; for `PATCH
 /// /spaces/{name}`. Only the owner, with a recent sign-in (B14).
-pub async fn set_self_access(app: &App, caller: &Caller, space: &Space, on: bool) -> ApiResult<()> {
+pub fn may_set_self_access(app: &App, caller: &Caller, space: &Space) -> ApiResult<()> {
     if caller.user_id() != space.owner_id {
         return Err(only_the_owner(space, "switch its access to its own state"));
     }
+    caller.p.require_recent_sign_in(app.now())?;
+    Ok(())
+}
+
+/// Switches it, once [`may_set_self_access`] allowed it.
+pub async fn set_self_access(app: &App, caller: &Caller, space: &Space, on: bool) -> ApiResult<()> {
+    may_set_self_access(app, caller, space)?;
     let now = app.now();
-    caller.p.require_recent_sign_in(now)?;
     app.store.set_self_access(space.id, on, now).await?;
     app.events.record(
         Event::new("space.self_access_changed", now)

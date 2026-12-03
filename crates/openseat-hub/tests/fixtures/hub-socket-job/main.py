@@ -34,5 +34,5 @@ else:
 if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "hold")):
     import time
 
-    print("HOLDING", flush=True)
+    print("HOLDING", os.environ["OPENSEAT_HUB_SOCKET"], flush=True)
     time.sleep(600)

@@ -313,11 +313,25 @@ pub async fn update(
     }
     // Everything is checked before anything is stored.
     let settings = body.apply(&space.settings)?;
-    if let Some(on) = body.self_access {
-        super::attachments::set_self_access(&app, &caller, &space, on).await?;
-    }
     if let Some(title) = &body.title {
         check_title(title.as_deref())?;
+    }
+    if body.self_access.is_some() {
+        super::attachments::may_set_self_access(&app, &caller, &space)?;
+    }
+    // Self-access is stored with the rest: after the settings, which can
+    // still be refused for the space's revision, and before the answer.
+    let self_access = |space: model::Space| {
+        let app = Arc::clone(&app);
+        let caller = &caller;
+        async move {
+            if let Some(on) = body.self_access {
+                super::attachments::set_self_access(&app, caller, &space, on).await?;
+            }
+            Ok::<_, super::ApiError>(())
+        }
+    };
+    if let Some(title) = &body.title {
         if *title != space.title {
             space.title = title.clone();
             space.updated_at = app.now();
@@ -337,6 +351,7 @@ pub async fn update(
             )
             .await?;
         app.space_changed(&space);
+        self_access(space.clone()).await?;
         return match outcome {
             SettingsOutcome::Applied(space) => {
                 Ok(ok(&space_out(&app, *space, caller.user_id()).await?))
@@ -344,6 +359,7 @@ pub async fn update(
             SettingsOutcome::Change(change) => Ok(accepted(&change_out(&app, change, &space.name))),
         };
     }
+    self_access(space.clone()).await?;
     Ok(ok(&space_out(&app, space, caller.user_id()).await?))
 }
 

@@ -280,10 +280,24 @@ mod tests {
 
     #[test]
     fn a_return_path_is_one_absolute_path_on_the_same_host() {
-        for good in ["/", "/report?x=1", "/a/b#c", "/%2F%2Fevil", "/a..b/c", "/x?y=/../z"] {
+        for good in [
+            "/",
+            "/report?x=1",
+            "/a/b#c",
+            "/%2F%2Fevil",
+            "/a..b/c",
+            "/x?y=/../z",
+        ] {
             assert_eq!(return_path_problem(good), None, "{good}");
         }
-        for climbing in ["/..", "/a/../b", "/a/%2e%2E/b", "/a/.%2e", "/a\\..\\b", "/../?x"] {
+        for climbing in [
+            "/..",
+            "/a/../b",
+            "/a/%2e%2E/b",
+            "/a/.%2e",
+            "/a\\..\\b",
+            "/../?x",
+        ] {
             assert!(return_path_problem(climbing).is_some(), "{climbing}");
         }
         for bad in [

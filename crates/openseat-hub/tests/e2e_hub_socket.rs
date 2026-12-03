@@ -894,6 +894,46 @@ fn g6_g7_service_and_owner_tokens_and_the_spaces_own_state() {
         );
     }
 
+    // The space's owner may detach it (§6); a collaborator may not.
+    let detach = |token: &str| {
+        w.api(
+            "DELETE",
+            "/api/v1/spaces/viewer-token/integrations/svc",
+            token,
+            None,
+        )
+    };
+    w.hub
+        .cli(
+            "alice",
+            None,
+            &[
+                "access",
+                "grant",
+                "--user",
+                "bob",
+                "--role",
+                "collaborator",
+                "--space",
+                "viewer-token",
+            ],
+            None,
+        )
+        .ok();
+    let refused = detach(&w.hub.token("bob"));
+    assert_eq!(
+        (refused.status, code(&refused).as_str()),
+        (403, "auth.forbidden")
+    );
+    let detached = detach(&alice);
+    assert_eq!(detached.status, 204, "{}", detached.text());
+    let (_, alice_space) = w.hub.open_space("viewer-token", "/", &alice_hub);
+    let answer = fixture(&w, "viewer-token", &alice_space, "/token/svc?identity=0");
+    assert_eq!(
+        (answer["status"].as_u64(), code_of(&answer).as_str()),
+        (Some(403), "integration.not_attached")
+    );
+
     // --- owner: a job only, with the owner's connection ---
     let refused = attach(&alice, "viewer-token", "gh", "owner");
     assert_eq!(
@@ -1139,6 +1179,37 @@ fn g6_g7_service_and_owner_tokens_and_the_spaces_own_state() {
         None,
     );
     assert_ne!(refused.code, 0);
+    // A change that is refused for another of its fields switches
+    // nothing on.
+    let owner_token = w.hub.token("alice");
+    let shown = w
+        .api("GET", "/api/v1/spaces/viewer-token", &owner_token, None)
+        .json();
+    let revision = shown["revision"].to_string();
+    let bearer = format!("Bearer {owner_token}");
+    let patched = http(
+        w.hub.port,
+        "PATCH",
+        &w.hub.hub_host(),
+        "/api/v1/spaces/viewer-token",
+        &[
+            ("Authorization", bearer.as_str()),
+            ("If-Match", revision.as_str()),
+            ("Content-Type", "application/json"),
+        ],
+        Some(br#"{"self_access":true,"title":"atitle"}"#),
+    );
+    assert_eq!(
+        (patched.status, patched.json()["code"].as_str()),
+        (400, Some("request.invalid")),
+        "{}",
+        patched.text()
+    );
+    let answer = fixture(&w, "viewer-token", &alice_space, "/own");
+    assert_eq!(
+        (answer["status"].as_u64(), code_of(&answer).as_str()),
+        (Some(403), "hub.self_access_off")
+    );
     w.cli(
         "alice",
         &["settings", "-s", "viewer-token", "--self-access", "on"],
@@ -1166,8 +1237,12 @@ fn g6_g7_service_and_owner_tokens_and_the_spaces_own_state() {
         Some(b""),
     );
     assert_eq!(posted.status, 200, "{}", posted.text());
-    assert!(
-        posted.json()["status"].as_u64().unwrap() >= 400,
+    assert_eq!(
+        (
+            posted.json()["status"].as_u64(),
+            code_of(&posted.json()).as_str()
+        ),
+        (Some(400), "request.invalid"),
         "{}",
         posted.text()
     );
@@ -1229,6 +1304,24 @@ fn deploy_overlapping_job(w: &World, owner: &str, space: &str) -> PathBuf {
     dir
 }
 
+/// Waits until the run of the `hub-socket-job` fixture holds, and
+/// returns its Hub socket, which it printed.
+fn held_socket(w: &World, token: &str, id: &str) -> PathBuf {
+    w.hub
+        .wait_for("the run to hold", Duration::from_secs(60), || {
+            let log = w.api("GET", &format!("/api/v1/runs/{id}/log"), token, None);
+            log.text()
+                .lines()
+                .find_map(|l| l.split("HOLDING ").nth(1))
+                .map(|p| {
+                    let end = p
+                        .find(|c: char| c == '"' || c == '\\' || c.is_whitespace())
+                        .unwrap_or(p.len());
+                    PathBuf::from(&p[..end])
+                })
+        })
+}
+
 /// Waits until the run is in `state`.
 fn wait_for_run(w: &World, token: &str, id: &str, state: &str) {
     for _ in 0..600 {
@@ -1238,7 +1331,8 @@ fn wait_for_run(w: &World, token: &str, id: &str, state: &str) {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    panic!("run {id} did not reach `{state}`");
+    let last = w.api("GET", &format!("/api/v1/runs/{id}"), token, None);
+    panic!("run {id} did not reach `{state}`: {}", last.text());
 }
 
 /// H1 of the review: a run of a version the owner never approved, next to
@@ -1288,6 +1382,36 @@ fn a_run_of_an_unapproved_version_keeps_the_owners_token_from_every_run() {
     );
     let held = started.json()["id"].as_str().unwrap().to_owned();
     wait_for_run(&w, &bob, &held, "running");
+
+    // With self-access on, a run starts another run of its job through
+    // its socket: trigger `self`.
+    let socket = held_socket(&w, &bob, &held);
+    assert!(socket.exists(), "{socket:?}");
+    let (status, body) = on_socket(&socket, "POST", "/v1/space/runs", b"");
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("hub.self_access_off"))
+    );
+    w.cli(
+        "alice",
+        &["settings", "-s", "overlap", "--self-access", "on"],
+        None,
+    )
+    .ok();
+    let (status, body) = on_socket(&socket, "POST", "/v1/space/runs", b"");
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["trigger"], "self", "{body}");
+    let by_itself = body["id"].as_str().unwrap().to_owned();
+    // Cancelled once it holds.
+    held_socket(&w, &bob, &by_itself);
+    let cancelled = w.api(
+        "POST",
+        &format!("/api/v1/runs/{by_itself}/cancel"),
+        &bob,
+        None,
+    );
+    assert!(cancelled.status < 300, "{}", cancelled.text());
+    wait_for_run(&w, &bob, &by_itself, "cancelled");
     // Bob rolls back to version 1: the space's current state is the one
     // the owner approved again.
     let rolled = w.hub.cli("bob", Some(&dir), &["rollback", "1"], None);
