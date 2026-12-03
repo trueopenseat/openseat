@@ -577,9 +577,7 @@ fn space_with_source_project(w: &World) -> (String, Vec<(String, Vec<u8>)>) {
         "POST",
         "/api/v1/spaces",
         &w.hub.token("alice"),
-        Some(&format!(
-            r#"{{"name":"sales","type":"{content_type}"}}"#
-        )),
+        Some(&format!(r#"{{"name":"sales","type":"{content_type}"}}"#)),
     );
     assert_eq!(created.status, 201, "{}", created.text());
     let mut files = Vec::new();

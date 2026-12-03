@@ -62,10 +62,18 @@ async fn rotate(config: &HubConfig, store: &SqliteStore) -> Result<String, Strin
         sealer,
         config::integrations_settings(config)?,
     )?;
-    let others = integrations.reseal_all().await.map_err(|e| e.message)?;
+    let (others, skipped) = integrations.reseal_all().await.map_err(|e| e.message)?;
+    let skipped = if skipped == 0 {
+        String::new()
+    } else {
+        format!(
+            "\n{skipped} connection(s) could not be opened and were left as they are; their \
+             users must connect again."
+        )
+    };
     Ok(format!(
         "Added key {added}. Sealed again under it: {secrets} space secret(s), and {others} \
-         client secret(s) and connection token set(s).\nOlder keys stay in {} so that a backup \
+         client secret(s) and connection token set(s).{skipped}\nOlder keys stay in {} so that a backup \
          made before can still be opened; remove one only when no backup needs it.\n",
         dir.display()
     ))

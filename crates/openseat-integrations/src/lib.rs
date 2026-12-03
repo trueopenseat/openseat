@@ -923,8 +923,11 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
     }
 
     /// Seals every integration's client secret and connection's tokens
-    /// again under the newest key. Returns how many values were sealed.
-    pub async fn reseal_all(&self) -> Result<usize> {
+    /// again under the newest key. Returns how many rows were sealed again,
+    /// and how many connections were left as they were because their
+    /// tokens do not open (copied from another row, or damaged): those
+    /// users connect again.
+    pub async fn reseal_all(&self) -> Result<(usize, usize)> {
         let current = self.sealer.current_key_id();
         let mut count = 0;
         for mut integration in self.store.list_integrations().await? {
@@ -947,12 +950,23 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
                 count += 1;
             }
         }
+        let mut skipped = 0;
         for connection in self.store.list_connections().await? {
             if connection.tokens.key_id == current {
                 continue;
             }
-            let access = self.open_token(&connection, false)?.unwrap_or_default();
-            let refresh = self.open_token(&connection, true)?;
+            let (Ok(access), Ok(refresh)) = (
+                self.open_token(&connection, false),
+                self.open_token(&connection, true),
+            ) else {
+                tracing::warn!(
+                    connection = %connection.id,
+                    "a connection's tokens do not open and are left as they are; its user must connect again"
+                );
+                skipped += 1;
+                continue;
+            };
+            let access = access.unwrap_or_default();
             let id = connection.id.to_string();
             let (key_id, access_ciphertext) = self
                 .sealer
@@ -981,7 +995,7 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
                 count += 1;
             }
         }
-        Ok(count)
+        Ok((count, skipped))
     }
 }
 

@@ -84,6 +84,8 @@ pub struct State {
     pub move_on_download: Option<(String, String, String)>,
     counter: u64,
     pub refreshes: u64,
+    /// How long a refresh waits before it is answered.
+    pub refresh_delay_ms: u64,
 }
 
 pub struct StandIn {
@@ -262,6 +264,7 @@ impl StandIn {
             move_on_download: None,
             counter: 0,
             refreshes: 0,
+            refresh_delay_ms: 0,
         }));
         let (stop, mut stopped) = tokio::sync::watch::channel(false);
         let shared = Arc::clone(&state);
@@ -399,6 +402,10 @@ async fn handle(
         .await
         .map(|b| String::from_utf8_lossy(&b.to_bytes()).into_owned())
         .unwrap_or_default();
+    let delay = state.lock().unwrap().refresh_delay_ms;
+    if delay > 0 && body.contains("grant_type=refresh_token") {
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    }
     let mut s = state.lock().unwrap();
     s.requests.push(Recorded {
         host: host.clone(),

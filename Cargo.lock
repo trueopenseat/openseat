@@ -2319,6 +2319,7 @@ dependencies = [
  "openseat-telemetry",
  "openseat-types",
  "rcgen",
+ "reqwest",
  "rustix",
  "serde",
  "serde_json",
