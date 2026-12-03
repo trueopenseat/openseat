@@ -149,6 +149,14 @@ A custom domain is a browser origin of its own.
     In `host` mode, the content session of the content host is not taken at
     the domain.
 *   The cookies there carry the `__Host-` prefix and the path `/`.
+*   A domain that is removed from one space and attached to another keeps
+    the browser's cookies: browsers know the host, not the space. The
+    cookies the earlier application set there are sent to the new one,
+    and nothing on the Hub can remove them. The Hub's own content session
+    is not taken, because it is bound to the address the earlier space
+    had, and the visitor signs in again. Before moving a domain, consider
+    what the earlier application kept in cookies; the new application
+    should not trust cookies it did not set.
 *   A state-changing request or a WebSocket from a page of another address
     of the same space is accepted when that address can be served: the
     space's own origins are its addresses that can be served. A domain with
