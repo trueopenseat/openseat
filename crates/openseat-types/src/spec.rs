@@ -89,6 +89,12 @@ pub struct RunSpec {
     pub loopback: bool,
     /// Given to the unit itself, so it holds while the Hub is not running.
     pub timeout: Duration,
+    /// A digest of the space's state the run was made from: its version,
+    /// its settings and the revision of its secrets. The Hub compares it
+    /// with the state the owner approved before it hands out the owner's
+    /// token (B13). Backends ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 /// How a run's process ended.

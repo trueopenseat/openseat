@@ -1146,6 +1146,7 @@ mod tests {
                 network: openseat_types::settings::Network::Deny,
                 loopback: false,
                 timeout: openseat_types::units::Duration::from_secs(60),
+                state: None,
             }
         };
         // The default: success with an index page.

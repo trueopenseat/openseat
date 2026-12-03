@@ -5,16 +5,18 @@ use crate::state::App;
 use http::{Method, StatusCode};
 use openseat_deploy::approval;
 use openseat_integrations::TokenProblem;
-use openseat_store::model::{Connection, Integration, Space, SpaceKind};
-use openseat_store::repo::{AddressRepo, IntegrationRepo, SessionRepo, SpaceRepo, UserRepo};
+use openseat_store::model::{Attachment, Connection, Integration, Space, SpaceKind};
+use openseat_store::repo::{
+    AddressRepo, DeploymentRepo, IntegrationRepo, RunRepo, SessionRepo, SpaceRepo, UserRepo,
+};
 use openseat_types::api::hub_socket::{
     AttachedAs, CONNECT_PAGE_PATH, TokenAnswer, TokenRequest, return_path_problem,
 };
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::integrations::IntegrationKind;
-use openseat_types::api::runs::RunTrigger;
+use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::{ErrorBody, Timestamp};
-use openseat_types::id::{AddressId, SpaceId, UserId};
+use openseat_types::id::{AddressId, InstanceId, SpaceId, UserId};
 use openseat_types::ports::SignPurpose;
 use openseat_types::{Error, ErrorCode};
 
@@ -186,7 +188,7 @@ async fn token(
                 account: integration.name.clone(),
             })
         }
-        AttachedAs::Owner => owner_token(app, context, &space, &integration, now).await,
+        AttachedAs::Owner => owner_token(app, &space, &integration, &attachment, now).await,
     }
 }
 
@@ -425,9 +427,9 @@ async fn viewer_token(
 
 async fn owner_token(
     app: &App,
-    context: &UnitContext,
     space: &Space,
     integration: &Integration,
+    attachment: &Attachment,
     now: i64,
 ) -> Result<TokenAnswer, Refusal> {
     if space.kind != SpaceKind::Job || integration.kind != IntegrationKind::User {
@@ -443,21 +445,76 @@ async fn owner_token(
             ),
         )
     };
+    // Attached by an earlier owner: not this owner's consent (L1).
+    if attachment.attached_by != space.owner_id {
+        return Err(not_approved(
+            "the integration was attached by someone who is not the space's owner",
+        ));
+    }
     match app.store.user(space.owner_id).await? {
         Some(owner) if !owner.disabled => {}
         _ => return Err(not_approved("the space's owner's account is disabled")),
     }
     let hub = app.store.space_hub(space.id).await?;
-    if !approval::is_approved(&hub.approved, space, Some(context.version)) {
-        return Err(not_approved(
-            "the space's state is not one its owner put in place or approved",
-        ));
+    let deploying = app
+        .store
+        .list_deployments(space.id, None, 1)
+        .await?
+        .first()
+        .is_some_and(|d| !d.state.is_terminal());
+    let units = space_units(app, space).await?;
+    match approval::owner_token_allowed(
+        &hub.approved,
+        space,
+        deploying,
+        units.iter().map(Option::as_deref),
+    ) {
+        Ok(()) => {}
+        Err(approval::Withheld::StateNotApproved) => {
+            return Err(not_approved(
+                "the space's state is not one its owner put in place or approved",
+            ));
+        }
+        Err(approval::Withheld::Deploying) => {
+            return Err(not_approved("a deployment of the space is under way"));
+        }
+        Err(approval::Withheld::OtherUnit) => {
+            return Err(not_approved(
+                "a run or an instance of the space runs from another state than the \
+                 approved one",
+            ));
+        }
     }
     let connection = app.store.connection(space.owner_id, integration.id).await?;
     if let Some(error) = connection_problem(connection.as_ref(), &integration.display_name) {
         return Err(Refusal::from(error));
     }
     hand_out(app, space.owner_id, integration, now, None).await
+}
+
+/// The state each unit of the space was made from (B13): every unit whose
+/// socket is served, and as unknown every run or instance the Hub knows of
+/// that has no socket served. Units of a space share a user and can reach
+/// each other's sockets, so each of them counts, whichever socket asks.
+async fn space_units(app: &App, space: &Space) -> Result<Vec<Option<String>>, Refusal> {
+    let bound = app.hub_sockets.units_of(space.id);
+    let mut states: Vec<Option<String>> = bound.iter().map(|(_, state)| state.clone()).collect();
+    let served = |id: &InstanceId| bound.iter().any(|(b, _)| b == id);
+    for run in app.store.list_unfinished_runs().await? {
+        if run.space_id != space.id || run.state != RunState::Running {
+            continue;
+        }
+        match &run.instance_id {
+            Some(id) if served(id) => {}
+            _ => states.push(None),
+        }
+    }
+    for instance in crate::api::instances::instances_of(app, space.id) {
+        if !served(&instance.id) {
+            states.push(None);
+        }
+    }
+    Ok(states)
 }
 
 enum Own {

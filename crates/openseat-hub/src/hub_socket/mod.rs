@@ -85,8 +85,12 @@ pub fn peer_allowed(peer_uid: Option<u32>, space_uid: u32) -> bool {
 pub struct UnitContext {
     pub instance: InstanceId,
     pub space: SpaceId,
-    /// The version the unit runs, for the owner's approval (B13).
+    /// The version the unit runs.
     pub version: VersionId,
+    /// The state of the space the unit was made from, for the owner's
+    /// approval (B13); `None` where the Hub does not know it: for an
+    /// instance, and for a unit adopted after a restart of the Hub.
+    pub state: Option<String>,
     pub peer_uid: u32,
     bucket: Mutex<Bucket>,
 }
@@ -138,6 +142,16 @@ impl HubSockets {
         lock(&self.units).keys().cloned().collect()
     }
 
+    /// The units of a space whose sockets are served, with the state each
+    /// was made from.
+    pub fn units_of(&self, space: SpaceId) -> Vec<(InstanceId, Option<String>)> {
+        lock(&self.units)
+            .values()
+            .filter(|b| b.context.space == space)
+            .map(|b| (b.context.instance.clone(), b.context.state.clone()))
+            .collect()
+    }
+
     /// Binds the unit's socket in its directory and serves it. A socket
     /// left there by an earlier Hub is replaced; anything else in its
     /// place is refused. Returns the socket's path.
@@ -147,6 +161,7 @@ impl HubSockets {
         instance: &InstanceId,
         space: SpaceId,
         version: VersionId,
+        state: Option<String>,
     ) -> io::Result<PathBuf> {
         let socket = place.dir.join(HUB_SOCKET_NAME);
         clear_stale(&socket)?;
@@ -159,6 +174,7 @@ impl HubSockets {
             instance: instance.clone(),
             space,
             version,
+            state,
             peer_uid: place.peer_uid,
             bucket: Mutex::new(Bucket::new(RATE_PER_SECOND, RATE_BURST, Instant::now())),
         });
@@ -427,7 +443,7 @@ mod tests {
             peer_uid: me.wrapping_add(1),
         };
         let socket = sockets
-            .bind(&other_user, &unit, SpaceId::new(), VersionId::new())
+            .bind(&other_user, &unit, SpaceId::new(), VersionId::new(), None)
             .unwrap();
         let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o666);
@@ -440,7 +456,7 @@ mod tests {
             peer_uid: me,
         };
         sockets
-            .bind(&own, &unit, SpaceId::new(), VersionId::new())
+            .bind(&own, &unit, SpaceId::new(), VersionId::new(), None)
             .unwrap();
         let answer = String::from_utf8(ask(&socket).await).unwrap();
         assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
@@ -457,6 +473,7 @@ mod tests {
                 instance: InstanceId::new(),
                 space,
                 version: VersionId::new(),
+                state: None,
                 peer_uid: 1,
                 bucket: Mutex::new(Bucket::new(RATE_PER_SECOND, RATE_BURST, Instant::now())),
             })

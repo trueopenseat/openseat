@@ -31,9 +31,15 @@ impl SocketBackend {
 
     /// Makes the unit's directory and binds its socket. Returns the path
     /// the unit is given.
-    async fn open(&self, space: SpaceId, id: &InstanceId, version: VersionId) -> Result<PathBuf> {
+    async fn open(
+        &self,
+        space: SpaceId,
+        id: &InstanceId,
+        version: VersionId,
+        state: Option<String>,
+    ) -> Result<PathBuf> {
         let place: HubSocketPlace = self.inner.hub_socket_dir(space, id).await?;
-        self.sockets.bind(&place, id, space, version).map_err(|e| {
+        self.sockets.bind(&place, id, space, version, state).map_err(|e| {
             Error::new(
                 if e.kind() == std::io::ErrorKind::StorageFull {
                     ErrorCode::StorageNoSpace
@@ -54,7 +60,8 @@ impl SocketBackend {
 
     /// Binds the socket of a unit that runs already, in the directory it
     /// has; for adoption. A unit whose directory is gone keeps running
-    /// without a socket.
+    /// without a socket. The state it was made from is not known any
+    /// more, so it withholds the owner's token from its space (B13).
     pub async fn adopt(&self, space: SpaceId, id: &InstanceId, version: VersionId) {
         if self.sockets.is_bound(id) {
             return;
@@ -67,7 +74,7 @@ impl SocketBackend {
                 return;
             }
         }
-        if let Err(e) = self.open(space, id, version).await {
+        if let Err(e) = self.open(space, id, version, None).await {
             tracing::warn!(instance = %id, "the unit's Hub socket was not bound again: {}", e.message);
         }
     }
@@ -104,7 +111,7 @@ impl DynBackend for SocketBackend {
     fn start(&self, mut spec: InstanceSpec) -> BoxFuture<'_, Result<InstanceRef>> {
         Box::pin(async move {
             let id = spec.instance_id.clone();
-            let socket = self.open(spec.space_id, &id, spec.version_id).await?;
+            let socket = self.open(spec.space_id, &id, spec.version_id, None).await?;
             spec.env.insert(
                 HUB_SOCKET_ENV.to_owned(),
                 socket.to_string_lossy().into_owned(),
@@ -182,7 +189,10 @@ impl DynBackend for SocketBackend {
     fn start_run(&self, mut spec: RunSpec) -> BoxFuture<'_, Result<RunRef>> {
         Box::pin(async move {
             let id = spec.instance_id.clone();
-            let socket = self.open(spec.space_id, &id, spec.version_id).await?;
+            let state = spec.state.take();
+            let socket = self
+                .open(spec.space_id, &id, spec.version_id, state)
+                .await?;
             spec.env.insert(
                 HUB_SOCKET_ENV.to_owned(),
                 socket.to_string_lossy().into_owned(),

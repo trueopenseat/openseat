@@ -51,14 +51,77 @@ pub fn state_digest(version: Option<VersionId>, settings: &str, secrets_revision
     hex(&Sha256::digest(text.as_bytes()))
 }
 
-/// Whether `approved` covers the state of `space` with `version` active.
-/// `version` is the unit's version, which for a run of a deployment may
-/// differ from the space's active one.
+/// Whether `approved` covers the state of `space` with `version` active,
+/// and was given by the space's current owner. `version` is the unit's
+/// version, which for a run of a deployment may differ from the space's
+/// active one.
 pub fn is_approved(approved: &Approved, space: &Space, version: Option<VersionId>) -> bool {
     version.is_some()
+        && approved.by == Some(space.owner_id)
         && approved.version_id == version
         && approved.settings.as_deref() == Some(settings_digest(&space.settings).as_str())
         && approved.secrets_revision == Some(space.secrets_revision)
+}
+
+/// The digest of the approved state, in the form of [`state_digest`];
+/// `None` while a part was never approved.
+pub fn approved_digest(approved: &Approved) -> Option<String> {
+    match (&approved.settings, approved.secrets_revision) {
+        (Some(settings), Some(secrets)) if approved.version_id.is_some() => {
+            Some(state_digest(approved.version_id, settings, secrets))
+        }
+        _ => None,
+    }
+}
+
+/// Why the owner's token is withheld from a space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Withheld {
+    /// The space's current state is not the one its current owner put in
+    /// place or approved.
+    StateNotApproved,
+    /// A deployment of the space is under way.
+    Deploying,
+    /// A unit of the space runs from another state than the approved one,
+    /// or the Hub does not know which state it runs from.
+    OtherUnit,
+}
+
+/// Whether the owner's token may be handed out on any socket of `space`
+/// (B13). The units of a space share a user and can reach each other's
+/// Hub sockets (S2B-24), so the decision is the space's, not the asking
+/// unit's: the space's current state is approved by its current owner, no
+/// deployment is under way, and every unit of the space that exists was
+/// made from exactly the approved state. `units` holds the state each
+/// unit was made from, `None` where the Hub does not know it.
+pub fn owner_token_allowed<'a>(
+    approved: &Approved,
+    space: &Space,
+    deploying: bool,
+    units: impl IntoIterator<Item = Option<&'a str>>,
+) -> Result<(), Withheld> {
+    if !is_approved(approved, space, space.active_version_id) {
+        return Err(Withheld::StateNotApproved);
+    }
+    let Some(digest) = approved_digest(approved) else {
+        return Err(Withheld::StateNotApproved);
+    };
+    if deploying {
+        return Err(Withheld::Deploying);
+    }
+    if units.into_iter().any(|unit| unit != Some(digest.as_str())) {
+        return Err(Withheld::OtherUnit);
+    }
+    Ok(())
+}
+
+/// The digest of the state a unit is made from, for [`owner_token_allowed`].
+pub fn unit_digest(space: &Space, version: VersionId) -> String {
+    state_digest(
+        Some(version),
+        &settings_digest(&space.settings),
+        space.secrets_revision,
+    )
 }
 
 /// The approval as the API shows it.
@@ -68,12 +131,7 @@ pub fn view(approved: &Approved, space: &Space) -> OwnerApproval {
         &settings_digest(&space.settings),
         space.secrets_revision,
     );
-    let approved_state = match (&approved.settings, approved.secrets_revision) {
-        (Some(settings), Some(secrets)) if approved.version_id.is_some() => {
-            Some(state_digest(approved.version_id, settings, secrets))
-        }
-        _ => None,
-    };
+    let approved_state = approved_digest(approved);
     OwnerApproval {
         approved: is_approved(approved, space, space.active_version_id),
         approved_state,
@@ -247,6 +305,71 @@ mod tests {
         let approved = everything(&space, owner, 1);
         assert!(!is_approved(&approved, &space, Some(VersionId::new())));
         assert!(!is_approved(&approved, &space, None));
+    }
+
+    #[test]
+    fn an_approval_by_anyone_but_the_current_owner_does_not_count() {
+        let owner = UserId::new();
+        let mut space = space(owner);
+        let approved = everything(&space, owner, 1);
+        assert!(is_approved(&approved, &space, space.active_version_id));
+        // The space got another owner: the previous owner's approval lapses.
+        space.owner_id = UserId::new();
+        assert!(!is_approved(&approved, &space, space.active_version_id));
+        assert!(!view(&approved, &space).approved);
+        assert_eq!(
+            owner_token_allowed(&approved, &space, false, []),
+            Err(Withheld::StateNotApproved)
+        );
+    }
+
+    #[test]
+    fn the_owners_token_is_judged_for_the_whole_space() {
+        let owner = UserId::new();
+        let space = space(owner);
+        let v1 = space.active_version_id.unwrap();
+        let approved = everything(&space, owner, 1);
+        let same = unit_digest(&space, v1);
+        assert_eq!(approved_digest(&approved).as_deref(), Some(same.as_str()));
+        assert_eq!(
+            owner_token_allowed(&approved, &space, false, [Some(same.as_str())]),
+            Ok(())
+        );
+        // A run of another version, for instance a collaborator's, next
+        // to a run of the approved one: neither gets the token.
+        let other = unit_digest(&space, VersionId::new());
+        assert_eq!(
+            owner_token_allowed(
+                &approved,
+                &space,
+                false,
+                [Some(same.as_str()), Some(other.as_str())]
+            ),
+            Err(Withheld::OtherUnit)
+        );
+        // A run made under other settings or secrets.
+        let mut changed = space.clone();
+        changed.secrets_revision += 1;
+        let other_secrets = unit_digest(&changed, v1);
+        assert_eq!(
+            owner_token_allowed(&approved, &space, false, [Some(other_secrets.as_str())]),
+            Err(Withheld::OtherUnit)
+        );
+        // A unit whose state the Hub does not know.
+        assert_eq!(
+            owner_token_allowed(&approved, &space, false, [Some(same.as_str()), None]),
+            Err(Withheld::OtherUnit)
+        );
+        // A deployment under way.
+        assert_eq!(
+            owner_token_allowed(&approved, &space, true, [Some(same.as_str())]),
+            Err(Withheld::Deploying)
+        );
+        // Nothing approved.
+        assert_eq!(
+            owner_token_allowed(&Approved::default(), &space, false, []),
+            Err(Withheld::StateNotApproved)
+        );
     }
 
     #[test]

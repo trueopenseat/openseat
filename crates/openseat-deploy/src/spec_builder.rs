@@ -487,6 +487,7 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         network: inputs.settings.network,
         loopback: job.run.loopback,
         timeout: inputs.settings.run_timeout,
+        state: None,
     })
 }
 

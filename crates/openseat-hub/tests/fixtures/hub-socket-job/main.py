@@ -28,3 +28,11 @@ if answer.status == 200:
     print("OWNER-TOKEN ok", len(token), body["account"])
 else:
     print("OWNER-TOKEN refused", answer.status, body["code"])
+
+# With a file `hold` in the bundle the run stays until it is cancelled, so
+# that the tests can have it run next to another.
+if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "hold")):
+    import time
+
+    print("HOLDING", flush=True)
+    time.sleep(600)

@@ -78,7 +78,7 @@ it out.
 | --- | --- | --- |
 | `viewer` | The identity token is genuine and names this space; its content session and the sign-in session behind it are going; the viewer's account is enabled and may open the space; the viewer has a working connection; the viewer agreed for this space, and the account, the scopes and the space's owner are those they agreed for. | The viewer's token. |
 | `service` | The integration is of kind `service`. | The integration's own token, from the client-credentials flow, kept in memory only. |
-| `owner` | The space is a script or a document; the owner's account is enabled; the space's state is one the owner put in place or approved; the owner has a working connection. | The owner's token. |
+| `owner` | The space is a script or a document; the owner attached it; the owner's account is enabled; the space's state is one the owner put in place or approved, no deployment is under way, and every run of the space was made from that state (see [the owner's approval](#the-owners-approval)); the owner has a working connection. | The owner's token. |
 
 A refusal is an error body as the API gives it. For
 `integration.not_connected`, `integration.reconnect_needed` and
@@ -238,5 +238,31 @@ openseat integrations approve nightly-sync
 ```
 
 A deployment from a Git source counts as the owner's only if the owner
-also set the source. A run is judged by the version it runs. The owner
-sees `owner_approval` in `GET /api/v1/spaces/{name}`; nobody else does.
+also set the source. The owner sees `owner_approval` in `GET
+/api/v1/spaces/{name}`; nobody else does.
+
+**The decision is the space's, not the run's.** The runs of a space share
+its user, so a run can reach another run's socket. The owner's token is
+therefore handed out, on any socket of the space, only when all of this
+holds at the moment of the request:
+
+*   the space's current state (its active version, its settings and the
+    revision of its secrets) is the state its current owner put in place
+    or approved, and the integration was attached by its current owner;
+*   no deployment of the space is under way (a deployment's own run, such
+    as a document's render, is made from a version that is not active
+    yet);
+*   every run or instance of the space that exists was made from exactly
+    that approved state. The Hub records the state each run is made from
+    when it starts it. A run of another version, or one made before a
+    secret or a setting changed, keeps the owner's token from every run of
+    the space until it ends. So does a unit whose state the Hub does not
+    know: an instance, and a run that was already running when the Hub
+    restarted.
+
+For example: the owner deployed version 1 and attached the integration; a
+collaborator deploys version 2, starts a run of it that keeps running, and
+rolls back to version 1. The space's state is the approved one again, but
+while the run of version 2 lasts, a run of version 1 is refused with
+`integration.owner_approval_needed` as well; once it ended, the owner's
+token is handed out again.

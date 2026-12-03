@@ -1128,9 +1128,14 @@ impl<S: Store + 'static> Deployer<S> {
             ),
             None => None,
         };
+        // The state the run is made from, for the owner's approval (B13).
+        // The space was read before the secrets: if the secrets changed in
+        // between, the run holds newer ones than this names, and the state
+        // named here can then never be approved again while the run lasts.
+        let state = crate::approval::unit_digest(&context.space, context.version.id);
         let secrets = self.open_secrets(context.space.id).await?;
         let address = self.primary_address(&context.space).await?;
-        let spec = run_spec(
+        let mut spec = run_spec(
             crate::spec_builder::RunInputs {
                 address,
                 run_id: run.id,
@@ -1156,6 +1161,7 @@ impl<S: Store + 'static> Deployer<S> {
             &inner.config,
             &inner.layout,
         )?;
+        spec.state = Some(state);
         if let Some(id) = context.version.environment_id {
             let _ = inner.store.touch_environment(id, self.now()).await;
         }

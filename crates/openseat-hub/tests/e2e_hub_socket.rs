@@ -960,3 +960,119 @@ fn g6_g7_service_and_owner_tokens_and_the_spaces_own_state() {
     outside.push_str(&w.hub.log());
     assert_eq!(tokens_in(&outside), Vec::<String>::new());
 }
+
+/// Connects alice's account at `gh` through the browser pages.
+fn connect_alice(w: &World) {
+    let mut alice_hub = w.hub.browser_sign_in("alice", ALICE_PASSWORD);
+    w.si.with(|s| {
+        s.account = Account {
+            id: "1001".into(),
+            name: "octo-alice".into(),
+        };
+        s.granted = Some("repo read:user".into());
+    });
+    let confirm = w.connect(&mut alice_hub, "gh");
+    assert_eq!(confirm.status, 200, "{}", confirm.text());
+    let done = w.page("POST", "/auth/integrations/gh/confirm", &alice_hub, None);
+    assert_eq!(done.status, 303, "{}", done.text());
+}
+
+/// A job of the `hub-socket-job` fixture whose runs may overlap.
+fn deploy_overlapping_job(w: &World, owner: &str, space: &str) -> PathBuf {
+    let dir = project(&w.hub, "hub-socket-job", space);
+    w.hub.cli(owner, Some(&dir), &["init"], None).ok();
+    let file = dir.join("openseat.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let text = if text.contains("[job]") {
+        text.replace("[job]", "[job]\nconcurrency = \"allow\"")
+    } else {
+        format!("{text}\n[job]\nconcurrency = \"allow\"\n")
+    };
+    std::fs::write(&file, text).unwrap();
+    let deployed = w.hub.cli(owner, Some(&dir), &["deploy"], None);
+    assert_eq!(deployed.code, 0, "{}", deployed.all());
+    dir
+}
+
+/// Waits until the run is in `state`.
+fn wait_for_run(w: &World, token: &str, id: &str, state: &str) {
+    for _ in 0..600 {
+        let run = w.api("GET", &format!("/api/v1/runs/{id}"), token, None);
+        if run.json()["state"] == state {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("run {id} did not reach `{state}`");
+}
+
+/// H1 of the review: a run of a version the owner never approved, next to
+/// a run of the approved one, must not get the owner's token through that
+/// run's socket. The decision is the space's: while such a run exists, no
+/// socket of the space gives the owner's token.
+#[test]
+fn a_run_of_an_unapproved_version_keeps_the_owners_token_from_every_run() {
+    let w = start("");
+    create_integrations(&w);
+    let dir = deploy_overlapping_job(&w, "alice", "overlap");
+    connect_alice(&w);
+    w.cli(
+        "alice",
+        &["integrations", "attach", "overlap", "gh", "--as", "owner"],
+        None,
+    )
+    .ok();
+    assert!(owner_run(&w, "alice", "overlap").starts_with("OWNER-TOKEN ok "));
+    w.hub
+        .cli(
+            "alice",
+            None,
+            &[
+                "access",
+                "grant",
+                "--user",
+                "bob",
+                "--role",
+                "collaborator",
+                "--space",
+                "overlap",
+            ],
+            None,
+        )
+        .ok();
+    // Bob deploys version 2, which holds its runs, and starts one.
+    std::fs::write(dir.join("hold"), "").unwrap();
+    let deployed = w.hub.cli("bob", Some(&dir), &["deploy"], None);
+    assert_eq!(deployed.code, 0, "{}", deployed.all());
+    let bob = w.hub.token("bob");
+    let started = w.api("POST", "/api/v1/spaces/overlap/runs", &bob, Some("{}"));
+    assert!(
+        started.status == 201 || started.status == 202,
+        "{}",
+        started.text()
+    );
+    let held = started.json()["id"].as_str().unwrap().to_owned();
+    wait_for_run(&w, &bob, &held, "running");
+    // Bob rolls back to version 1: the space's current state is the one
+    // the owner approved again.
+    let rolled = w.hub.cli("bob", Some(&dir), &["rollback", "1"], None);
+    assert_eq!(rolled.code, 0, "{}", rolled.all());
+    let alice = w.hub.token("alice");
+    let space = w.api("GET", "/api/v1/spaces/overlap", &alice, None).json();
+    assert_eq!(space["owner_approval"]["approved"], true, "{space}");
+    // A run of version 1 is refused while the run of version 2 lasts: the
+    // latter could ask on the former's socket.
+    assert_eq!(
+        owner_run(&w, "alice", "overlap"),
+        "OWNER-TOKEN refused 409 integration.owner_approval_needed"
+    );
+    let cancelled = w.api(
+        "POST",
+        &format!("/api/v1/runs/{held}/cancel"),
+        &bob,
+        None,
+    );
+    assert!(cancelled.status < 300, "{}", cancelled.text());
+    wait_for_run(&w, &bob, &held, "cancelled");
+    assert!(owner_run(&w, "alice", "overlap").starts_with("OWNER-TOKEN ok "));
+}

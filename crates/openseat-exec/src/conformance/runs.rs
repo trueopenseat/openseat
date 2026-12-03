@@ -50,6 +50,7 @@ impl Harness {
             network: Network::Deny,
             loopback: false,
             timeout: openseat_types::units::Duration::from_secs(120),
+            state: None,
         }
     }
 }
