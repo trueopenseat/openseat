@@ -702,6 +702,51 @@ Not tested in this milestone: the real GitHub and GitLab, a real browser,
 and telemetry received by a collector (the scan for tokens covers the log,
 the events and every answer the tests recorded).
 
+#### Changed after the review
+
+- A deployment from a source names the integration it expects as well as
+  the repository, ref and path; a source moved to another integration is
+  `source.changed`. `openseat deploy --from-source` sends it, and takes
+  `--expect-integration` with the other `--expect-*` options. A request
+  that names no integration (an older CLI) is `400` `request.invalid`.
+- `openseat deploy --from-source` remembers, per profile and space, the
+  source last deployed from (in `deployed-sources.toml`), and asks, or
+  needs `--accept-source` without a terminal, only when someone else set
+  the source since. `--expect-*` is the way for CI.
+- The CLI waits up to 45 minutes for a deployment from a source. The fetch's
+  work directory is removed when its request ends, also when the request is
+  cancelled, and leftovers are removed at start; the repack stops when its
+  request ends. A deployment without `wait` is refused with
+  `deploy.in_progress` before anything is fetched; the source is stored
+  with the deployment's row in one write; a bundle fetched for a deployment
+  that could not be created is removed.
+- A download sends the caller's token with its first request only: a
+  redirect, even to the API host, gets none. It must end within the new
+  `limits.source_download_time` (default 10 minutes, 10 s to 30 min).
+- A repacked entry's size is the entry's own, which may come from a PAX
+  record. A ref may not have a part `.`.
+- `source show|set|clear` against a Hub without the route says the Hub is
+  older than the CLI.
+- The address rule judges the IPv4 address inside NAT64, 6to4 and
+  IPv4-compatible IPv6 addresses, and refuses `64:ff9b:1::/48`,
+  `198.18.0.0/15`, `192.0.0.0/24` and `240.0.0.0/4`. With
+  `server.outbound_proxy` the rule is checked against the Hub's own
+  resolution: the proxy must enforce it, and `openseat-hub check` and the
+  start warn. `integrations.ca_file` is trusted for every outbound call
+  (documented).
+- Changing an integration's scopes raises its connections' generation, and
+  a refresh stores tokens only for a connection still `ok`: a refresh in
+  flight cannot undo `reconnect_needed`. A refresh answered without a
+  refresh token keeps the stored one. An `expires_in` out of range is kept
+  in range.
+- A token from the device flow was signed in when its code was approved,
+  not when the CLI fetched it (`device_codes.decided_at`, in migration 7).
+- At most three pending connections per user also when callbacks arrive
+  together; tokens of a flow that fails after the exchange are revoked.
+- Events `connection.started`, `connection.declined` and
+  `connection.revoke_failed`; deleting a user asks the services to revoke
+  that user's tokens.
+
 ### Not in this state
 
 - Anything after the second milestone of stage 2b: schedules, tokens for

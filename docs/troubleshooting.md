@@ -844,10 +844,20 @@ The space has no Git source, so there is nothing to deploy from. Set one with
 
 HTTP 409. Fault: caller.
 
-The space's source is no longer the repository, ref and path the deployment
-expected: someone changed it since it was read. Nothing was fetched. The
-answer's `detail` holds the current source; check it with `openseat source
-show` and deploy again if it is the one to deploy.
+The space's source is no longer the integration, repository, ref and path
+the deployment expected: someone changed it since it was read, or the
+`--expect-*` options of a script name another. Nothing was fetched. The
+answer's `detail` holds the current source and who set it; check it with
+`openseat source show` and deploy again if it is the one to deploy.
+
+Without a terminal, `openseat deploy --from-source` stops before asking the
+Hub when someone else set the source since you last deployed from it: the
+message says so and names `--accept-source`. In CI, give the four
+`--expect-*` options instead.
+
+A deployment from a source that names no integration, as a CLI older than
+the Hub sends, is `400` `request.invalid`: install the CLI release that
+matches the Hub.
 
 ### `source.connection_missing`
 
@@ -880,9 +890,9 @@ application in a smaller repository, or ask the operator to raise the limit.
 HTTP 422. Fault: bundle.
 
 The archive cannot be a bundle: it is not a gzip tar archive, an entry's
-name climbs out of the tree, a link points outside it, it unpacks to more
-than four times `limits.source_download`, or the directory has no
-`openseat.toml`. The message names the entry or rule. Nothing was deployed
+name climbs out of the tree, a link points outside it, it holds a hard link
+or a device, pipe or other special file, it unpacks to more than four times
+`limits.source_download`, or the directory has no `openseat.toml`. The message names the entry or rule. Nothing was deployed
 and the active version is unchanged.
 
 ### `source.unavailable`
@@ -890,11 +900,25 @@ and the active version is unchanged.
 HTTP 502. Fault: operator.
 
 The service could not be reached, did not answer in time, or answered
-something the Hub does not understand; or the download was redirected to a
-host that is not one of the service's download hosts, more than three times,
-or to a private address. The operator checks the Hub's network,
-`server.outbound_proxy`, `integrations.download_hosts` and
-`integrations.allow_private_hosts`.
+something the Hub does not understand (a commit id that is not 40 or 64
+hexadecimal digits, for one); or the download was redirected to a host that
+is not one of the service's download hosts, more than three times, or to a
+private address; or it took longer than `limits.source_download_time`. The
+message says which. The operator checks the Hub's network,
+`server.outbound_proxy`, `integrations.download_hosts`,
+`integrations.allow_private_hosts` and `limits.source_download_time`.
+
+### `source show` says the Hub does not know Git sources
+
+The Hub is older than the CLI and has no route for a space's source.
+Upgrade the Hub, or use the CLI release that matches it.
+
+### A revocation shows as `connection.revoke_failed`
+
+The Hub asked a service to revoke a token, for the reason in the event's
+`reason`, and the service refused or could not be reached. The token may
+still be good at the service until it ends: revoke it there, in the
+service's settings of authorised applications.
 
 ## Problems without a code
 

@@ -173,9 +173,12 @@ What happens, and what the test checks:
     (`a_device_code_that_waits_through_the_fifth_migration_gets_its_network_as_its_prefix`).
     The seventh migration, `0007_integrations.sql`, adds the tables of
     integrations, connections and space sources, the source columns of
-    deployments, and marks each token as made by a sign-in or not. Tokens
-    of before count as not made by a sign-in: setting a space's Git source
-    needs an `openseat login` after the upgrade. The store's tests apply it,
+    deployments, the time a device code was approved, and marks each token
+    as made by a sign-in or not. Tokens of before count as not made by a
+    sign-in (`a_stage_1_database_is_upgraded_in_place` checks it): setting
+    a space's Git source needs an `openseat login` after the upgrade. A
+    device sign-in approved before the upgrade and fetched after it gives a
+    token that is not made by a sign-in either. The store's tests apply it,
     with the sixth, to a database of stage 2a
     (`a_database_of_stage_2a_takes_custom_domains_after_the_sixth_migration`).
 *   **Secret keys.** `openseat-hub rotate-keys`, with the Hub stopped, adds

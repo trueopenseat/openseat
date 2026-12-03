@@ -132,7 +132,7 @@ openseat deploy
 | `--detach` | Start the deployment and return without following it. |
 | `--follow <ID>` | Follow a deployment that was started before, by its id. |
 | `-o`, `--output <FILE>` | Write the bundle to a file and stop. Nothing is sent. |
-| `--from-source` | Deploy the space's Git source instead of the directory; see `openseat source` below and [deploy-from-git.md](./deploy-from-git.md). With `--space`, `--accept-source`, `--expect-repository`, `--expect-ref`, `--expect-path`. |
+| `--from-source` | Deploy the space's Git source instead of the directory; see `openseat source` below and [deploy-from-git.md](./deploy-from-git.md). With `--space`, `--accept-source`, `--expect-integration`, `--expect-repository`, `--expect-ref`, `--expect-path`. |
 
 The first deployment creates the space. The phases are `upload`, `plan`,
 `restore`, `start` and `activate`. If a deployment fails, the version that
@@ -401,11 +401,19 @@ A space's Git source ([deploy-from-git.md](./deploy-from-git.md)).
 | `source set [-s <SPACE>] --integration <NAME> --repository <REPO> --ref <REF> [--path <DIR>]` | Set it. Needs a sign-in with `openseat login` within the last 15 minutes and your connection to the integration. |
 | `source clear [-s <SPACE>]` | Remove it. |
 
-`openseat deploy --from-source [--space <SPACE>]` deploys the source: the
-CLI shows it and asks first. `--accept-source` deploys without asking;
-`--expect-repository`, `--expect-ref` and `--expect-path` (all three) deploy
-only if the source is that one. Without a terminal, one of the two is
-required.
+`openseat deploy --from-source [--space <SPACE>]` deploys the source. The
+CLI shows it, and asks first only if someone else set it since you last
+deployed from it with this profile; it remembers, per profile and space, the
+source you last deployed from, in `deployed-sources.toml` in its
+configuration directory. Without a terminal, such a deployment needs
+`--accept-source`, which deploys without asking. For CI and scripts,
+`--expect-integration`, `--expect-repository`, `--expect-ref` and
+`--expect-path` (all four) deploy only if the source is that one, and ask
+nothing; the Hub answers `source.changed` otherwise. The CLI waits up to 45
+minutes for the Hub to fetch the repository.
+
+Against a Hub older than this CLI, `source show`, `set` and `clear` say that
+the Hub does not know Git sources; upgrade the Hub.
 
 ### `openseat admin`
 

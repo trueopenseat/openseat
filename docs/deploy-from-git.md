@@ -23,7 +23,7 @@ openseat source clear --space sales
 | Part | Rule |
 | --- | --- |
 | `repository` | GitHub: `owner/name`. GitLab: `group/project`, with any subgroups. Letters, digits, `.`, `_` and `-` in each part. |
-| `ref` | A branch or tag name: letters, digits, `.`, `_`, `-` and `/`. Not beginning with `-` or `refs/`, no `..`, no empty part, and not a commit id. A branch of that name is looked for first, then a tag. |
+| `ref` | A branch or tag name: letters, digits, `.`, `_`, `-` and `/`. Not beginning with `-` or `refs/`, no `..`, no empty part, no part `.`, and not a commit id. A branch of that name is looked for first, then a tag. |
 | `path` | A directory in the repository, `.` for its root (the default). No leading `/`, no `.` or `..` part. It must hold `openseat.toml`. |
 
 ## Deploying
@@ -32,35 +32,58 @@ openseat source clear --space sales
 openseat deploy --from-source --space sales
 ```
 
-The CLI shows the source and asks before it deploys. In a script, give
-`--accept-source`, or better the source you expect:
+The CLI reads the source, shows it and sends it as the source it expects.
+It asks you to confirm first only if someone else set the source since you
+last deployed from it: it remembers, per profile and space, the source you
+last deployed from and who set it when, in `deployed-sources.toml` beside
+the CLI's configuration. A source you set yourself is not asked about.
+Without a terminal, such a deployment needs `--accept-source`.
+
+In CI and scripts, give the source you expect instead. Nothing is asked,
+nothing is remembered, and a source that differs in any part is refused:
 
 ```bash
 openseat deploy --from-source --space sales \
-    --expect-repository acme/analytics --expect-ref main \
-    --expect-path dashboards/sales
+    --expect-integration github --expect-repository acme/analytics \
+    --expect-ref main --expect-path dashboards/sales
 ```
+
+Passing `--accept-source` in a script turns the check off: whoever can
+change the source then chooses what is fetched with the script's account.
 
 The Hub then:
 
 1.  Refuses with `409` `source.changed` if the space's source is not the one
-    the request expected. Nothing is fetched.
+    the request expected: the integration, the repository, the ref and the
+    path. Nothing is fetched. A request that names no integration, as an
+    older CLI sends, is refused with `400` `request.invalid`: install the
+    CLI release that matches the Hub. A deployment without `wait` is refused
+    with `409` `deploy.in_progress` before anything is fetched while the
+    space has a deployment in progress.
 2.  Resolves the ref to a commit through the service's API, with the
     caller's token: branch first, then tag; an annotated tag is followed to
     its commit.
 3.  Downloads the archive of that commit, at most `limits.source_download`
-    bytes. GitHub's archive is of the whole repository; GitLab is asked for
-    `path` only. A redirect is followed only to the template's download
-    hosts (`integrations.download_hosts`; for GitLab also the server's own
-    host), at most three times, and never with the token: the token goes
-    only to the API host.
+    bytes, within `limits.source_download_time` (default 10 minutes) from
+    start to end. GitHub's archive is of the whole repository; GitLab is
+    asked for `path` only. A redirect is followed only to the template's
+    download hosts (`integrations.download_hosts`; for GitLab also the
+    server's own host), at most three times, and never with the token: the
+    token goes with the first request, to the API host, only; a redirect
+    back to the API host gets no token either.
 4.  Drops the archive's top-level directory, keeps only `path`, and passes
     the result through the same checks as an uploaded bundle.
-5.  Creates the deployment, which records the repository, ref and commit.
-    `openseat versions` and the API's versions show them.
+5.  Creates the deployment, which records the repository, ref and commit
+    in the same write. `openseat versions` and the API's versions show
+    them. If the deployment cannot be created, the bundle fetched for it is
+    removed.
 
 Steps 1 to 4 happen while the request waits, so their failures are answers
-to the request, not failed deployments, and the active version is untouched:
+to the request, not failed deployments, and the active version is untouched.
+The CLI waits up to 45 minutes for the answer. The fetch works in
+`<data_dir>/tmp/source-*`, removed when the request ends, also when the CLI
+gives up or its connection drops, and at the next start if the Hub stopped
+meanwhile.
 
 | Code | Status | When |
 | --- | --- | --- |
@@ -69,13 +92,15 @@ to the request, not failed deployments, and the active version is untouched:
 | `source.connection_missing` | 409 | You have no working connection to the integration. |
 | `source.not_found` | 422 | No such branch or tag, no access to the repository, or no such directory. |
 | `source.too_large` | 413 | The archive is larger than `limits.source_download`, or the bundle larger than `limits.bundle_size`. |
-| `source.rejected` | 422 | An unsafe entry, a link out of the tree, an archive that unpacks to more than four times `limits.source_download`, or no `openseat.toml`. |
-| `source.unavailable` | 502 | The service cannot be reached, or a redirect was not followed. |
+| `source.rejected` | 422 | An unsafe entry, a link out of the tree, a hard link, a device or other special file, an archive that unpacks to more than four times `limits.source_download`, or no `openseat.toml`. |
+| `source.unavailable` | 502 | The service cannot be reached, a redirect was not followed, or the download took longer than `limits.source_download_time`. |
+| `deploy.in_progress` | 409 | Without `wait`: the space has a deployment in progress. |
+| `request.invalid` | 400 | `from_source` names no `integration` (an older CLI). |
 
 The API: `GET`, `PUT` and `DELETE /api/v1/spaces/{name}/source`, and
 `POST /api/v1/spaces/{name}/deployments` with
-`{"from_source": {"repository": "...", "ref": "...", "path": "..."}}` instead
-of `bundle_id`.
+`{"from_source": {"integration": "...", "repository": "...", "ref": "...",
+"path": "..."}}` instead of `bundle_id`.
 
 Events: `source.set`, `source.cleared` and `source.fetched`, each naming the
 person.

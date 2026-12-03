@@ -57,9 +57,11 @@ tie a Hub account to their account at the service.
 
 *   The connection flow lasts ten minutes and belongs to the sign-in session
     that started it.
-*   A user may have three connections waiting for confirmation. Declining,
-    or letting ten minutes pass, discards the tokens and asks the service to
-    revoke them. A restart of the Hub discards them too.
+*   A user may have three connections waiting for confirmation, counting
+    those whose code is being exchanged. Declining, or letting ten minutes
+    pass, discards the tokens and asks the service to revoke them. So does a
+    flow that fails after the tokens were obtained, for example when two
+    confirmations of one user meet. A restart of the Hub discards them too.
 *   Connecting again replaces the connection, also with another account at
     the service.
 *   `openseat integrations list` shows the integrations and your
@@ -69,7 +71,11 @@ tie a Hub account to their account at the service.
 
 A connection's state is `ok`, `reconnect_needed` (the administrator changed
 the scopes) or `broken` (the service refused to renew the token). In the
-last two the user connects again.
+last two the user connects again. A renewal that was under way when the
+scopes changed stores nothing.
+
+Deleting a user removes the user's connections and asks the services to
+revoke their tokens.
 
 ## Tokens
 
@@ -78,8 +84,10 @@ column: a value copied to another row does not decrypt. When a token that
 ends within a minute is needed, the Hub renews it first, one renewal at a
 time per connection, and stores the result only if the connection was not
 replaced meanwhile. A token is renewed only when the service gave both a
-refresh token and an end time. If the service refuses the renewal, the
-connection becomes `broken`.
+refresh token and an end time. A renewal answered without a new refresh
+token keeps the one stored. An end time the service gives out of range (less
+than 0, or more than ten years) is kept in range. If the service refuses the
+renewal, the connection becomes `broken`.
 
 No token or client secret appears in the Hub's log, its events, its
 telemetry, the API's answers or its error messages.
@@ -95,11 +103,20 @@ are and reported; their users connect again.
 | --- | --- |
 | HTTPS only | An address with another scheme is refused when the integration is created. |
 | Where | Only the hosts the template or the integration names, and the download hosts of [deploy-from-git.md](deploy-from-git.md). |
-| Private addresses | A host that is, or resolves to, a loopback, link-local or private address is refused, at creation and at every call, unless it is listed in `integrations.allow_private_hosts`. The rule applies to the address actually connected to, and to every redirect. |
-| Limits | 10 seconds per call, answers of at most 1 MiB, except downloads. |
-| Proxy | `server.outbound_proxy`, if set; the proxy's own host is allowed. Behind a proxy, the Hub resolves the target itself first and refuses a private address. |
+| Private addresses | A host that is, or resolves to, a loopback, link-local, private, shared (`100.64.0.0/10`), benchmarking (`198.18.0.0/15`), protocol (`192.0.0.0/24`), reserved (`240.0.0.0/4`), documentation, multicast or unspecified address is refused, at creation and at every call, unless it is listed in `integrations.allow_private_hosts`. An IPv6 address that carries an IPv4 address (IPv4-mapped, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, IPv4-compatible `::a.b.c.d`) is judged by that IPv4 address; local-use NAT64 `64:ff9b:1::/48` is refused whole. Without a proxy, the rule applies to the address actually connected to, and to every redirect. |
+| Limits | 10 seconds per call, answers of at most 1 MiB, except downloads, which have `limits.source_download` and `limits.source_download_time`. |
+| Proxy | `server.outbound_proxy`, if set; the proxy's own host is allowed. See below. |
 | Redirects | Not followed, except by a download. |
-| Certificates | The system's authorities, and those in `integrations.ca_file`. |
+| Certificates | The system's authorities, and those in `integrations.ca_file`. The authorities of `ca_file` are trusted for every call to every service, not only the hosts in `allow_private_hosts`: list only an authority you trust for that. |
+
+**Behind a proxy** the Hub cannot see the address the proxy connects to. It
+resolves the target's name itself and refuses it if any address is private,
+but the proxy resolves the name again, and a name whose answer changes
+between the two (DNS rebinding) reaches what the proxy's answer says. With
+`server.outbound_proxy` set, the proxy must refuse loopback, link-local and
+private addresses itself, for example with an access list on the
+destination address. `openseat-hub check` and the Hub's start warn about
+this whenever `server.outbound_proxy` is set.
 
 For a GitLab server on an internal network:
 
@@ -123,5 +140,11 @@ ca_file = "/etc/openseat/tls/internal-ca.pem"
 | `DELETE /api/v1/users/{name}/connections/{integration}` | admin | `204`. |
 
 Each change is recorded as an event: `integration.created`,
-`integration.updated`, `integration.removed`, `connection.created`,
-`connection.removed`.
+`integration.updated`, `integration.removed`, `connection.started`,
+`connection.created`, `connection.declined`, `connection.removed`. A
+revocation the service refused, or that could not be asked, is recorded as
+`connection.revoke_failed`, with the integration, the user's id, the reason
+the Hub asked (`declined`, `expired`, `flow_failed`, `replaced`,
+`disconnected`, `integration_removed`, `user_deleted`,
+`refresh_discarded`) and the answer; a service without a revocation
+address records nothing.
