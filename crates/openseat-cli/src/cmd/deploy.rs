@@ -429,7 +429,8 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
         Method::Post,
         &deployments_path(&file.space.name),
         &CreateDeployment {
-            bundle_id: uploaded.id,
+            bundle_id: Some(uploaded.id),
+            from_source: None,
             wait: args.wait,
         },
         None,

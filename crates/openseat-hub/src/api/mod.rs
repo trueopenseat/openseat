@@ -20,6 +20,7 @@ pub mod meta;
 pub mod operator_types;
 pub mod runs;
 pub mod secrets;
+pub mod sources;
 pub mod spaces;
 pub mod sse;
 pub mod tokens;

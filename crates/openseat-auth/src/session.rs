@@ -60,6 +60,12 @@ pub enum CookieKind {
     State,
     /// A sign-in through a provider in progress, on the Hub host.
     Flow,
+    /// Connecting an account to an integration in progress, on the Hub
+    /// host (stage 2b).
+    Connect,
+    /// The reference to a connection waiting for its confirmation, on the
+    /// Hub host (stage 2b).
+    Pending,
 }
 
 impl CookieKind {
@@ -70,6 +76,8 @@ impl CookieKind {
             CookieKind::Route => "openseat_route",
             CookieKind::State => "openseat_state",
             CookieKind::Flow => "openseat_flow",
+            CookieKind::Connect => "openseat_connect",
+            CookieKind::Pending => "openseat_pending",
         }
     }
 }
@@ -128,10 +136,12 @@ impl Cookies {
         }
         let attributes = Self::attributes(https);
         Some(match kind {
-            CookieKind::State | CookieKind::Flow => format!(
-                "{name}={value}; {attributes}; Max-Age={}",
-                STATE_LIFE / SECOND
-            ),
+            CookieKind::State | CookieKind::Flow | CookieKind::Connect | CookieKind::Pending => {
+                format!(
+                    "{name}={value}; {attributes}; Max-Age={}",
+                    STATE_LIFE / SECOND
+                )
+            }
             _ => format!("{name}={value}; {attributes}"),
         })
     }

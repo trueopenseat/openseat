@@ -127,6 +127,19 @@ codes! {
     // Stage 2b, custom domains.
     AddressDomainNotAllowed => "address.domain_not_allowed", Some(403), Caller;
     AddressInvalidDomain => "address.invalid_domain", Some(400), Caller;
+    // Stage 2b, integrations and Git.
+    IntegrationNotFound => "integration.not_found", Some(404), Caller;
+    IntegrationInvalid => "integration.invalid", Some(400), Caller;
+    IntegrationKindMismatch => "integration.kind_mismatch", Some(400), Caller;
+    AuthRecentSigninRequired => "auth.recent_signin_required", Some(403), Caller;
+    SourceInvalid => "source.invalid", Some(400), Caller;
+    SourceNotSet => "source.not_set", Some(409), Caller;
+    SourceChanged => "source.changed", Some(409), Caller;
+    SourceConnectionMissing => "source.connection_missing", Some(409), Caller;
+    SourceNotFound => "source.not_found", Some(422), Bundle;
+    SourceTooLarge => "source.too_large", Some(413), Bundle;
+    SourceRejected => "source.rejected", Some(422), Bundle;
+    SourceUnavailable => "source.unavailable", Some(502), Operator;
 }
 
 /// A text that is not one of the known codes.
@@ -209,7 +222,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 64);
+        assert_eq!(seen.len(), 76);
     }
 
     #[test]

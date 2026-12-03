@@ -19,8 +19,6 @@ pub const FLOW_LIFE: Millis = 10 * MINUTE;
 /// Bound to every sealed flow, so that nothing else sealed with the same
 /// key opens as one.
 const BINDING: &[u8] = b"openseat.flow.v1";
-/// The longest cookie value read.
-const MAX_COOKIE_BYTES: usize = 4096;
 /// The longest address to return to that is kept. A longer one becomes `/`.
 pub(crate) const MAX_RETURN_BYTES: usize = 1024;
 
@@ -82,19 +80,14 @@ impl Flow {
     /// The cookie value.
     pub(crate) fn seal(&self, sealer: &Sealer) -> Result<String> {
         let plain = serde_json::to_vec(self).map_err(internal)?;
-        let (key_id, sealed) = sealer.seal(&plain, BINDING).map_err(internal)?;
-        Ok(format!("{key_id}.{}", URL_SAFE_NO_PAD.encode(sealed)))
+        openseat_secrets::seal_cookie(sealer, BINDING, &plain)
+            .ok_or_else(|| internal("the flow could not be sealed"))
     }
 
     /// The flow in a cookie value. `None` if the Hub did not make the
     /// value, or made it more than ten minutes ago.
     pub(crate) fn open(sealer: &Sealer, value: &str, now: Millis) -> Option<Flow> {
-        if value.len() > MAX_COOKIE_BYTES {
-            return None;
-        }
-        let (key_id, sealed) = value.split_once('.')?;
-        let sealed = URL_SAFE_NO_PAD.decode(sealed).ok()?;
-        let plain = sealer.open(key_id, &sealed, BINDING).ok()?;
+        let plain = openseat_secrets::open_cookie(sealer, BINDING, value)?;
         let flow: Flow = serde_json::from_slice(&plain).ok()?;
         (flow.expires_at > now).then_some(flow)
     }

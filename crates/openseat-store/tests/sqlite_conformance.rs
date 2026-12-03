@@ -333,7 +333,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     stage_1_database(&path).await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 6);
+    assert_eq!(SqliteStore::schema_version(), 7);
 
     // Every row is as it was.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
@@ -390,6 +390,14 @@ async fn a_stage_1_database_is_upgraded_in_place() {
         assert_eq!(store.list_runs(sales.id, None, 10).await.unwrap(), []);
         assert_eq!(store.list_outputs(sales.id).await.unwrap(), []);
         assert_eq!(store.list_unfinished_runs().await.unwrap(), []);
+        // A deployment of before was from no source, and no space has one.
+        use openseat_store::repo::IntegrationRepo;
+        assert_eq!(
+            store.deployment_source(deployments[0].id).await.unwrap(),
+            None
+        );
+        assert_eq!(store.source(sales.id).await.unwrap(), None);
+        assert_eq!(store.list_integrations().await.unwrap(), []);
     }
 
     // Every space of before has its generated address, which is primary,
@@ -486,7 +494,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(applied, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(applied, [1, 2, 3, 4, 5, 6, 7]);
     let broken = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&pool)
         .await
@@ -551,6 +559,15 @@ async fn a_device_code_that_waits_through_the_fifth_migration_gets_its_network_a
         .await
         .unwrap();
     for sql in [
+        "DROP TABLE sources",
+        "DROP TABLE connections",
+        "DROP TABLE integrations",
+        "ALTER TABLE deployments DROP COLUMN source_repository",
+        "ALTER TABLE deployments DROP COLUMN source_ref",
+        "ALTER TABLE deployments DROP COLUMN source_commit",
+        "ALTER TABLE tokens DROP COLUMN interactive",
+        "ALTER TABLE tokens DROP COLUMN signed_in_at",
+        "DELETE FROM schema_migrations WHERE number = 7",
         "DROP INDEX addresses_space_id_kind",
         "DELETE FROM schema_migrations WHERE number = 6",
         "DROP INDEX device_codes_pending_prefix",
@@ -598,6 +615,15 @@ async fn a_database_of_stage_2a_takes_custom_domains_after_the_sixth_migration()
         .await
         .unwrap();
     for sql in [
+        "DROP TABLE sources",
+        "DROP TABLE connections",
+        "DROP TABLE integrations",
+        "ALTER TABLE deployments DROP COLUMN source_repository",
+        "ALTER TABLE deployments DROP COLUMN source_ref",
+        "ALTER TABLE deployments DROP COLUMN source_commit",
+        "ALTER TABLE tokens DROP COLUMN interactive",
+        "ALTER TABLE tokens DROP COLUMN signed_in_at",
+        "DELETE FROM schema_migrations WHERE number = 7",
         "DROP INDEX addresses_space_id_kind",
         "DELETE FROM schema_migrations WHERE number = 6",
     ] {

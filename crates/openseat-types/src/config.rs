@@ -111,6 +111,10 @@ pub struct ServerConfig {
     pub keys_dir: PathBuf,
     /// Development only: set cookies over plain HTTP.
     pub allow_insecure_cookies: bool,
+    /// A proxy for the Hub's own outbound calls to integrations, as a URL
+    /// (stage 2b).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outbound_proxy: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -124,6 +128,7 @@ impl Default for ServerConfig {
             data_dir: PathBuf::from("/var/lib/openseat"),
             keys_dir: PathBuf::from("/etc/openseat/keys"),
             allow_insecure_cookies: false,
+            outbound_proxy: None,
         }
     }
 }
@@ -255,6 +260,8 @@ pub struct LimitsConfig {
     pub aliases_per_space: u32,
     /// The most custom domains one space may have.
     pub domains_per_space: u32,
+    /// The largest archive downloaded for a deployment from a source.
+    pub source_download: ByteSize,
 }
 
 impl Default for LimitsConfig {
@@ -279,6 +286,7 @@ impl Default for LimitsConfig {
             output_files: 50_000,
             aliases_per_space: 5,
             domains_per_space: 3,
+            source_download: ByteSize::from_gib(1),
         }
     }
 }
@@ -825,6 +833,53 @@ fn one_systemd_backend() -> Vec<BackendConfig> {
     }]
 }
 
+/// The `[integrations]` table (stage 2b).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IntegrationsConfig {
+    /// Host names of external services that may resolve to loopback,
+    /// link-local or private addresses, such as a GitLab server on an
+    /// internal network.
+    pub allow_private_hosts: Vec<String>,
+    /// The hosts a repository download may be redirected to, per template.
+    pub download_hosts: DownloadHosts,
+    /// Certificate authorities, in one PEM file, that the Hub trusts for
+    /// its calls to external services besides the system's: for a service
+    /// with a certificate of the organisation's own authority.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PathBuf>,
+}
+
+impl Default for IntegrationsConfig {
+    fn default() -> Self {
+        Self {
+            allow_private_hosts: Vec::new(),
+            download_hosts: DownloadHosts::default(),
+            ca_file: None,
+        }
+    }
+}
+
+/// `[integrations.download_hosts]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DownloadHosts {
+    /// Where GitHub's archive answer may send the download.
+    pub github: Vec<String>,
+    /// Where a GitLab server's archive answer may send the download,
+    /// besides the server's own host, which is always allowed.
+    pub gitlab: Vec<String>,
+}
+
+impl Default for DownloadHosts {
+    fn default() -> Self {
+        Self {
+            github: vec!["codeload.github.com".to_owned()],
+            gitlab: Vec::new(),
+        }
+    }
+}
+
 /// The whole file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -844,6 +899,7 @@ pub struct HubConfig {
     pub retention: RetentionConfig,
     pub telemetry: TelemetryConfig,
     pub auth: AuthSection,
+    pub integrations: IntegrationsConfig,
     /// Without the table: one backend named `default` of kind `systemd`.
     pub backends: Vec<BackendConfig>,
 }
@@ -868,6 +924,7 @@ impl Default for HubConfig {
             retention: RetentionConfig::default(),
             telemetry: TelemetryConfig::default(),
             auth: AuthSection::default(),
+            integrations: IntegrationsConfig::default(),
             backends: one_systemd_backend(),
         }
     }
@@ -1002,7 +1059,46 @@ impl HubConfig {
         self.validate_interpreters()?;
         self.validate_rest()?;
         self.validate_auth()?;
+        self.validate_integrations()?;
         self.validate_backends()
+    }
+
+    fn validate_integrations(&self) -> Check {
+        if let Some(proxy) = &self.server.outbound_proxy {
+            ensure(
+                is_http_url(proxy),
+                "server.outbound_proxy",
+                "must be a URL that begins with http:// or https://",
+            )?;
+        }
+        let i = &self.integrations;
+        for (key, hosts) in [
+            ("integrations.allow_private_hosts", &i.allow_private_hosts),
+            (
+                "integrations.download_hosts.github",
+                &i.download_hosts.github,
+            ),
+            (
+                "integrations.download_hosts.gitlab",
+                &i.download_hosts.gitlab,
+            ),
+        ] {
+            for host in hosts {
+                ensure(
+                    is_host_name(host),
+                    key,
+                    &format!(
+                        "`{host}` must be a host name in lower case, without a scheme, port or \
+                         path"
+                    ),
+                )?;
+            }
+        }
+        ensure(
+            self.limits.source_download.as_bytes() > 0,
+            "limits.source_download",
+            "must be more than 0",
+        )
     }
 
     fn validate_server(&self) -> Check {

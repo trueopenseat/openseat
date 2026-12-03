@@ -5,7 +5,7 @@ use super::{ApiResult, Caller, Json, Query, Role, accepted, not_found, ok, page,
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
-use openseat_store::repo::DeploymentRepo;
+use openseat_store::repo::{DeploymentRepo, IntegrationRepo};
 use openseat_types::api::tokens::Needed;
 use openseat_types::api::versions::{ActivateVersion, Version};
 use openseat_types::api::{PageQuery, Timestamp};
@@ -22,17 +22,23 @@ pub async fn list(
     let mut versions = app.store.list_versions(granted.space.id).await?;
     // Newest first.
     versions.sort_by_key(|v| std::cmp::Reverse(v.number));
-    let items: Vec<Version> = versions
-        .into_iter()
-        .map(|v| Version {
+    let mut items: Vec<Version> = Vec::with_capacity(versions.len());
+    for v in versions {
+        let source = app
+            .store
+            .version_source(v.id)
+            .await?
+            .map(crate::api::sources::deployed_source_out);
+        items.push(Version {
             id: v.id,
             number: u32::try_from(v.number).unwrap_or(u32::MAX),
             bundle_id: v.bundle_id,
             active: Some(v.id) == active,
             interpreter_version: v.interpreter_version,
+            source,
             created_at: Timestamp::from_millis(v.created_at),
-        })
-        .collect();
+        });
+    }
     Ok(ok(&page(
         items,
         |v| v.number.to_string(),

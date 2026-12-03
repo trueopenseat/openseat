@@ -344,6 +344,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             expires_at: now + CHANGE_TOKEN_LIFE,
             last_used_at: None,
             label: "password change".to_owned(),
+            interactive: false,
+            signed_in_at: None,
         };
         store.insert_token(&token).await.map_err(db)?;
         Ok(value)

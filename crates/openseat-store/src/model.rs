@@ -1,10 +1,12 @@
 //! Row types, shared by every implementation.
 
 use openseat_types::api::addresses::AddressKind;
+use openseat_types::api::integrations::{ConnectionState, Endpoints, IntegrationKind, Template};
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::id::{
-    AddressId, BundleId, ChangeId, DeploymentId, EnvironmentId, GroupId, InstanceId, InvalidId,
-    OutputId, RunId, SessionId, SpaceId, SpaceName, TokenId, UserId, VersionId,
+    AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, GroupId, InstanceId,
+    IntegrationId, InvalidId, OutputId, RunId, SessionId, SpaceId, SpaceName, TokenId, UserId,
+    VersionId,
 };
 use openseat_types::plan::VersionPlan;
 use openseat_types::project::Visibility;
@@ -373,6 +375,10 @@ pub struct Token {
     pub expires_at: Millis,
     pub last_used_at: Option<Millis>,
     pub label: String,
+    /// Issued by `openseat login`, to a person who signed in (stage 2b).
+    pub interactive: bool,
+    /// When that person signed in. Set for an interactive token only.
+    pub signed_in_at: Option<Millis>,
 }
 
 /// The count of failed sign-ins for one account name from one address.
@@ -684,4 +690,83 @@ pub struct Output {
     pub index_file: String,
     /// When it stopped being current.
     pub superseded_at: Option<Millis>,
+}
+
+/// An integration: an OAuth 2.0 client of one external service (stage 2b).
+/// Only `display_name`, the client secret and `scopes` ever change (B1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Integration {
+    pub id: IntegrationId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub name: String,
+    pub display_name: String,
+    pub template: Template,
+    pub kind: IntegrationKind,
+    /// `gitlab`: the server's address.
+    pub base_url: Option<String>,
+    /// `oauth2`: the service's addresses.
+    pub endpoints: Option<Endpoints>,
+    pub client_id: String,
+    /// The client secret, sealed and bound to this row's
+    /// `client_secret_ciphertext`.
+    pub client_secret_key_id: String,
+    pub client_secret_ciphertext: Vec<u8>,
+    pub scopes: Vec<String>,
+}
+
+/// A user's account at the service of an integration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Connection {
+    pub id: ConnectionId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub user_id: UserId,
+    pub integration_id: IntegrationId,
+    /// The external account's unchanging id.
+    pub account_id: String,
+    /// Its name, for display.
+    pub account_name: String,
+    pub tokens: SealedTokens,
+    pub granted_scopes: Vec<String>,
+    pub state: ConnectionState,
+    /// Increases whenever the tokens are replaced.
+    pub generation: i64,
+    pub connected_at: Millis,
+}
+
+/// A connection's tokens, sealed with one key, each bound to its row and
+/// column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedTokens {
+    pub key_id: String,
+    pub access_ciphertext: Vec<u8>,
+    pub refresh_ciphertext: Option<Vec<u8>>,
+    /// When the access token ends, if the service said.
+    pub access_expires_at: Option<Millis>,
+}
+
+/// The Git source of a space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub space_id: SpaceId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub integration_id: IntegrationId,
+    pub repository: String,
+    pub git_ref: String,
+    pub path: String,
+    pub set_by: UserId,
+    pub set_at: Millis,
+}
+
+/// What a deployment from a source fetched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeploymentSource {
+    pub repository: String,
+    pub git_ref: String,
+    pub commit: String,
 }

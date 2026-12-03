@@ -6,6 +6,7 @@
 
 pub mod concurrency;
 pub mod crud;
+pub mod integrations;
 pub mod runs;
 
 use crate::model::{
@@ -58,6 +59,8 @@ where
     runs::a_job_plan_is_stored_as_it_is(&open().await).await;
     runs::pruning_runs(&open().await).await;
     crud::environments(&open().await).await;
+    integrations::integrations_and_connections(&open().await).await;
+    integrations::sources_and_removal(&open().await).await;
     crud::deleting_a_space_with_all_it_owns(&open().await).await;
     crud::deleting_a_user(&open().await).await;
     concurrency::one_lease_two_holders(&open().await).await;
@@ -157,6 +160,8 @@ pub(crate) fn token(owner: &User, hash: &str) -> Token {
         expires_at: T0 + 1000,
         last_used_at: None,
         label: "laptop".to_owned(),
+        interactive: false,
+        signed_in_at: None,
     }
 }
 

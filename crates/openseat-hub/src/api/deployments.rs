@@ -10,7 +10,7 @@ use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use openseat_store::model;
-use openseat_store::repo::DeploymentRepo;
+use openseat_store::repo::{DeploymentRepo, IntegrationRepo};
 use openseat_types::api::deployments::{
     CreateDeployment, Deployment, DeploymentLogQuery, DeploymentState,
 };
@@ -53,6 +53,11 @@ pub async fn deployment_out(
         space: space.clone(),
         bundle_id: deployment.bundle_id,
         run_id: deployment.run_id,
+        source: app
+            .store
+            .deployment_source(deployment.id)
+            .await?
+            .map(crate::api::sources::deployed_source_out),
         state,
         // While it runs, the phase it is in; afterwards, the one that failed.
         phase: state.phase().or(error.as_ref().and_then(|e| e.phase)),
@@ -87,24 +92,42 @@ pub async fn create(
         .with_detail(serde_json::json!({ "missing": names }))
         .into());
     }
-    // A bundle of another space is not one this caller may deploy here.
-    match app.store.bundle(body.bundle_id).await? {
-        Some(bundle) if bundle.space_id == granted.space.id => {}
+    let (bundle_id, fetched) = match (body.bundle_id, body.from_source) {
+        (Some(bundle_id), None) => {
+            // A bundle of another space is not one this caller may deploy
+            // here.
+            match app.store.bundle(bundle_id).await? {
+                Some(bundle) if bundle.space_id == granted.space.id => {}
+                _ => {
+                    return Err(not_found(
+                        "bundle with this id in the space; upload it first",
+                    ));
+                }
+            }
+            (bundle_id, None)
+        }
+        (None, Some(expected)) => {
+            let fetched =
+                super::sources::fetch_for_deployment(&app, &caller, &granted.space, &expected)
+                    .await?;
+            (fetched.0, Some(fetched.1))
+        }
         _ => {
-            return Err(not_found(
-                "bundle with this id in the space; upload it first",
+            return Err(super::invalid(
+                "Give either `bundle_id`, to deploy an uploaded bundle, or `from_source`, to \
+                 deploy from the space's Git source.",
             ));
         }
-    }
+    };
     let deployment = app
         .deployer
-        .create_deployment(
-            granted.space.id,
-            body.bundle_id,
-            caller.user_id(),
-            body.wait,
-        )
+        .create_deployment(granted.space.id, bundle_id, caller.user_id(), body.wait)
         .await?;
+    if let Some(fetched) = fetched {
+        app.store
+            .set_deployment_source(deployment.id, &fetched)
+            .await?;
+    }
     Ok(accepted(
         &deployment_out(&app, deployment, &granted.space.name).await?,
     ))

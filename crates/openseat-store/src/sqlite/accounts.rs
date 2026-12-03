@@ -140,6 +140,10 @@ impl UserRepo for SqliteStore {
             "DELETE FROM identities WHERE user_id = ?",
             "DELETE FROM device_codes WHERE user_id = ?",
             "DELETE FROM access_rules WHERE principal_kind = 'user' AND principal_id = ?",
+            // The account's connections, and the sources it set: their
+            // setter is gone, so nobody stands behind them.
+            "DELETE FROM connections WHERE user_id = ?",
+            "DELETE FROM sources WHERE set_by = ?",
             // Fails, and undoes the above, while a space, deployment,
             // change or run refers to the account.
             "DELETE FROM users WHERE id = ?",
@@ -481,6 +485,8 @@ fn token_from(row: &SqliteRow) -> StoreResult<Token> {
         expires_at: get(row, "expires_at")?,
         last_used_at: get(row, "last_used_at")?,
         label: get(row, "label")?,
+        interactive: get::<i64>(row, "interactive")? != 0,
+        signed_in_at: get(row, "signed_in_at")?,
     })
 }
 
@@ -501,8 +507,8 @@ impl TokenRepo for SqliteStore {
         let changed = execute(
             sqlx::query(
                 "INSERT INTO tokens (id, created_at, updated_at, revision, user_id, hash, scopes,
-                    expires_at, last_used_at, label)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    expires_at, last_used_at, label, interactive, signed_in_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT (id) DO NOTHING",
             )
             .bind(token.id.to_string())
@@ -514,7 +520,9 @@ impl TokenRepo for SqliteStore {
             .bind(serde_json::to_string(&token.scopes).expect("scopes serialise to JSON"))
             .bind(token.expires_at)
             .bind(token.last_used_at)
-            .bind(&token.label),
+            .bind(&token.label)
+            .bind(i64::from(token.interactive))
+            .bind(token.signed_in_at),
             &self.writer,
         )
         .await?;
