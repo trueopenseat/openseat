@@ -2797,7 +2797,9 @@ fn a_run_cannot_forge_its_result() {
         HelperErrorCode::Refused,
         "does not belong to root",
     );
-    // A result file that is a link to another file is not read.
+    // A result file that is a link to another file is not read. The
+    // directory, made anew, holds no record of the run either: it is not
+    // this run's.
     chown(&dir, Owner { uid: 0, gid: 0 });
     std::fs::remove_file(dir.join("result")).unwrap();
     symlink(&world.victim.file, dir.join("result")).unwrap();
@@ -2806,8 +2808,8 @@ fn a_run_cannot_forge_its_result() {
             run_id: run.id,
             instance_id: run.instance.clone(),
         },
-        HelperErrorCode::Refused,
-        "",
+        HelperErrorCode::OtherRun,
+        "was not started for this run",
     );
     world.victim.assert_untouched();
 }
@@ -2858,7 +2860,7 @@ fn the_two_ids_of_a_run_must_be_the_ones_it_was_started_with() {
         ] {
             world.refused(
                 operation,
-                HelperErrorCode::Refused,
+                HelperErrorCode::OtherRun,
                 "this instance id was not started for this run",
             );
         }
@@ -2870,7 +2872,7 @@ fn the_two_ids_of_a_run_must_be_the_ones_it_was_started_with() {
             run_id: first.id,
             instance_id: never,
         },
-        HelperErrorCode::Refused,
+        HelperErrorCode::OtherRun,
         "this instance id was not started for this run",
     );
 
@@ -2953,7 +2955,7 @@ fn a_run_that_was_going_when_the_host_restarted_is_finished_as_lost_and_removed(
     ] {
         world.refused(
             operation,
-            HelperErrorCode::Refused,
+            HelperErrorCode::OtherRun,
             "this instance id was not started for this run",
         );
     }
@@ -3192,7 +3194,7 @@ fn a_refused_second_start_leaves_nothing_that_binds_the_run_to_its_instance_id()
     ] {
         world.refused(
             operation,
-            HelperErrorCode::Refused,
+            HelperErrorCode::OtherRun,
             "this instance id was not started for this run",
         );
     }

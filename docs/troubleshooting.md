@@ -616,8 +616,13 @@ The Hub found neither a result nor a unit for the run. This happens when the
 host restarts while a run is going. A run with `retries` set is tried again;
 otherwise start it again with `openseat run <space>`.
 
-The same code ends a run about which the helper refused to answer 30 times
-in a row; the message has the helper's reason. If the Hub's log then says
+The same code ends a run that the Hub gave up: the helper answered 30 times
+in a row that it knows no run under the run's ids, or still could not say
+how the run ended a minute after its time limit. The message has the
+helper's reason and says "given up and is not tried again". Such a run is
+never retried, because it may still be running: the message says whether
+its unit was stopped. One that "could not be stopped either" runs on until
+its time limit, and its output is not published. If the Hub's log then says
 every hour that the directory of that run could not be removed, see
 "The time limit and the Hub" in [jobs.md](./jobs.md).
 

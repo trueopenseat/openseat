@@ -18,7 +18,9 @@ use crate::mounted;
 use crate::output::{self, OutputError};
 use crate::request::{Done, Helper, Refusal};
 use crate::unit::{self, Handles, RunParams};
-use openseat_types::helper_protocol::{ENV_FILE_NAME, Operation, Reply, UnitState};
+use openseat_types::helper_protocol::{
+    ENV_FILE_NAME, HelperErrorCode, Operation, Reply, UnitState,
+};
 use openseat_types::id::{BundleId, InstanceId, RunId};
 use openseat_types::paths::{
     RUN_OUTPUT_NAME, RUN_RESULT_DIR_NAME, RUN_RESULT_FILE_NAME, RUN_STARTED_FILE_NAME,
@@ -240,7 +242,8 @@ impl Helper {
     /// any more, and its unit may still write there: that stays refused.
     fn bound(&self, run: RunId, instance: &InstanceId) -> Done<bool> {
         let other_run = || {
-            Refusal::refused(
+            Refusal::new(
+                HelperErrorCode::OtherRun,
                 "this instance id was not started for this run; a run is named by the ids it \
                  was started with",
             )

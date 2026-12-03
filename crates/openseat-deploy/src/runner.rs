@@ -135,11 +135,24 @@ struct Context {
 }
 
 /// How a run ended, before it is stored.
+/// How long after a run's time limit and the grace of its stop the Hub
+/// still waits for the backend to say how the run ended.
+const UNIT_END_MARGIN: Millis = 60_000;
+
+fn millis(duration: Duration) -> Millis {
+    Millis::try_from(duration.as_millis()).unwrap_or(Millis::MAX)
+}
+
 struct Ending {
     state: RunState,
     reason: Option<ErrorCode>,
     message: Option<String>,
     exit_code: Option<i32>,
+    /// The run was given up, not seen to end: its unit may still be
+    /// running, or nobody knows how far it got. Such a run is never
+    /// retried, whatever `retries` says: a second copy of a script must
+    /// not start while the first may still go.
+    given_up: bool,
 }
 
 impl Ending {
@@ -154,6 +167,7 @@ impl Ending {
             reason: Some(reason),
             message: Some(message.into()),
             exit_code: None,
+            given_up: false,
         }
     }
 }
@@ -896,24 +910,55 @@ impl<S: Store + 'static> Deployer<S> {
         let limit = inner.config.runs.log_limit;
         let mut log_over = false;
         let mut refusals = 0;
+        // The unit is ended by its own time limit, whatever the Hub does.
+        // Past that and the grace of a stop, it cannot be going any more.
+        let ends_by = run
+            .started_at
+            .unwrap_or_else(|| self.now())
+            .saturating_add(millis(context.settings.run_timeout.as_std()))
+            .saturating_add(millis(inner.config.runs.stop_grace))
+            .saturating_add(UNIT_END_MARGIN);
         let status = loop {
             match inner.backend.run_status(&target).await {
                 Ok(RunStatus::Running) => refusals = 0,
                 Ok(status) => break status,
-                // The backend was reached and will not say how this run
-                // is doing. A refusal that does not pass would keep the
-                // run going for ever, and its space from running again:
-                // after so many in a row the run is given up.
+                // The backend answers that it knows no such run under
+                // these ids. An answer that does not change would keep
+                // the run going for ever, and its space from running
+                // again: after so many in a row the run is given up.
                 Err(error) if error.code == ErrorCode::RunLost => {
                     refusals += 1;
                     if refusals >= inner.config.runs.status_refusals {
-                        self.give_up(&run, &target, &context, refusals, &error.message)
-                            .await;
+                        let why = format!(
+                            "the backend refused {refusals} times in a row to say how the run \
+                             is doing, because it does not know the run under these ids: {}",
+                            error.message
+                        );
+                        self.give_up(&run, &target, &context, why).await;
                         return;
                     }
                 }
-                // The backend cannot be asked right now: ask again.
-                Err(_) => refusals = 0,
+                // The backend was reached and could not find out, long
+                // after the unit's time limit ended it: what is in the way
+                // does not pass, and would keep the space from running
+                // again for ever.
+                Err(error)
+                    if error.code != ErrorCode::IsolationProtectionMissing
+                        && self.now() >= ends_by =>
+                {
+                    let why = format!(
+                        "the backend could not say how the run ended, after its time limit \
+                         had ended it: {}",
+                        error.message
+                    );
+                    self.give_up(&run, &target, &context, why).await;
+                    return;
+                }
+                // The backend could not find out, or cannot be asked
+                // right now: that is no answer, it neither counts nor
+                // clears the count. Ask again; the unit's own time limit
+                // ends the run meanwhile.
+                Err(_) => {}
             }
             if std::fs::metadata(&log).is_ok_and(|meta| meta.len() > limit) {
                 log_over = true;
@@ -989,32 +1034,36 @@ impl<S: Store + 'static> Deployer<S> {
         self.conclude(&run, &context, ending, output).await;
     }
 
-    /// Ends a run the backend refuses to say anything about, as lost.
+    /// Ends a run the backend keeps saying it does not know, or cannot
+    /// say anything about long after its time limit, as lost.
     /// What the backend holds of it is stopped and removed as far as the
     /// backend lets it be; the run's directory is left to
-    /// [`Deployer::sweep_runs`] where it does not.
-    async fn give_up(
-        &self,
-        run: &Run,
-        target: &RunRef,
-        context: &Context,
-        refusals: u32,
-        why: &str,
-    ) {
+    /// [`Deployer::sweep_runs`] where it does not. The run is not
+    /// retried: its unit may still be running, and if the backend would
+    /// not stop it either, it runs on untracked until its own time limit,
+    /// and its output is never published.
+    async fn give_up(&self, run: &Run, target: &RunRef, context: &Context, why: String) {
         let inner = &self.inner;
-        let _ = inner
+        let stopped = inner
             .backend
             .stop_run(target, inner.config.runs.stop_grace)
             .await;
         let _ = inner.backend.finish_run(target, false).await;
         self.remove_run(target).await;
-        let ending = Ending::failed(
-            ErrorCode::RunLost,
-            format!(
-                "the backend refused {refusals} times in a row to say how the run is doing, \
-                 so the run was given up: {why}"
-            ),
-        );
+        let after = match stopped {
+            Ok(()) => "it was stopped",
+            Err(_) => {
+                "it could not be stopped either, so it may still be running until its time \
+                 limit; its output is not published"
+            }
+        };
+        let ending = Ending {
+            given_up: true,
+            ..Ending::failed(
+                ErrorCode::RunLost,
+                format!("{why}. The run was given up and is not tried again; {after}"),
+            )
+        };
         self.conclude(run, context, ending, None).await;
     }
 
@@ -1151,6 +1200,7 @@ impl<S: Store + 'static> Deployer<S> {
                             reason: None,
                             message: None,
                             exit_code: code,
+                            given_up: false,
                         },
                         None,
                     ),
@@ -1191,6 +1241,7 @@ impl<S: Store + 'static> Deployer<S> {
                                     reason: None,
                                     message: None,
                                     exit_code: code,
+                                    given_up: false,
                                 },
                                 Some(output),
                             ),
@@ -1295,14 +1346,17 @@ impl<S: Store + 'static> Deployer<S> {
                 }
             }
         }
+        let given_up = ending.given_up;
         let stored = match self.record_end(run.id, ending).await {
             Ok(Some(stored)) => stored,
             _ => return,
         };
-        let retried = matches!(
-            stored.reason,
-            Some(ErrorCode::RunFailed | ErrorCode::RunLost)
-        ) && matches!(stored.trigger, RunTrigger::Api | RunTrigger::Retry)
+        let retried = !given_up
+            && matches!(
+                stored.reason,
+                Some(ErrorCode::RunFailed | ErrorCode::RunLost)
+            )
+            && matches!(stored.trigger, RunTrigger::Api | RunTrigger::Retry)
             && stored.attempt <= i64::from(context.settings.retries);
         if retried {
             // 30 seconds, then twice as long each time.

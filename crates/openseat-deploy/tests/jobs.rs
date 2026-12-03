@@ -812,6 +812,194 @@ async fn a_run_the_backend_keeps_refusing_to_report_on_ends_as_lost() {
     );
 }
 
+/// What the helper answers when its record says the ids are not one
+/// run: the only answer that counts toward giving a run up.
+fn not_this_run() -> Error {
+    Error::new(
+        ErrorCode::RunLost,
+        "openseat-helper refused (OtherRun): this instance id was not started for this run",
+    )
+}
+
+/// What the systemd backend makes of every other refusal: the helper
+/// could not find out.
+fn could_not_find_out() -> Error {
+    Error::new(
+        ErrorCode::InstanceLost,
+        "openseat-helper refused (Failed): systemd did not answer: Too many open files",
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_says_nothing_about_a_run_neither_counts_toward_giving_it_up_nor_clears_the_count()
+ {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+
+    // The helper is reached and cannot find out, for far longer than 30
+    // looks: D-Bus trouble, no file descriptors left. The run goes on.
+    hub.fake.fail_run_status(Some(could_not_find_out()));
+    for _ in 0..200 {
+        tick(&hub).await;
+    }
+    let run = hub.deployer.run(going.id).await.unwrap();
+    assert_eq!(run.state, RunState::Running);
+
+    // Answers that the run is not known, between which the helper could
+    // not find out: those between do not start the count again, so the
+    // answers add up, and the run is given up after 30 of them.
+    for _ in 0..400 {
+        hub.fake.fail_run_status(Some(not_this_run()));
+        tick(&hub).await;
+        hub.fake.fail_run_status(Some(could_not_find_out()));
+        tick(&hub).await;
+        tick(&hub).await;
+        if hub
+            .deployer
+            .run(going.id)
+            .await
+            .unwrap()
+            .state
+            .is_terminal()
+        {
+            break;
+        }
+    }
+    let run = hub.deployer.run(going.id).await.unwrap();
+    assert_eq!(run.state, RunState::Lost, "{run:?}");
+    let message = run.message.unwrap_or_default();
+    assert!(message.contains("refused 30 times in a row"), "{message}");
+    assert!(message.contains("does not know the run"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_nobody_can_report_on_is_given_up_once_its_time_limit_has_surely_ended_it() {
+    let hub = Hub::new().await;
+    let space = script(
+        &hub,
+        "nightly",
+        "[job]\nrun_timeout = \"1m\"\nretries = 1\n",
+    )
+    .await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    let started_at = until_running(&hub, going.id).await.started_at.unwrap();
+    // The helper is reached and cannot find out, and that does not pass:
+    // its unit ends at its time limit all the same, and after that, the
+    // grace of a stop (10 seconds) and a minute more, the run is given up
+    // rather than keep its space from running for ever.
+    hub.fake.fail_run_status(Some(could_not_find_out()));
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Lost);
+    let given_up_at = run.finished_at.unwrap();
+    assert!(
+        given_up_at >= started_at + 60_000 + 10_000 + 60_000,
+        "given up {} ms after it started",
+        given_up_at - started_at
+    );
+    let message = run.message.unwrap_or_default();
+    assert!(
+        message.contains("after its time limit had ended it"),
+        "{message}"
+    );
+    assert!(message.contains("is not tried again"), "{message}");
+    // Nobody knows how far it got: it is not run a second time.
+    for _ in 0..200 {
+        tick(&hub).await;
+    }
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
+        1
+    );
+
+    // A helper that cannot be reached at all is asked until it answers,
+    // also long after the time limit: the result waits on the disk.
+    let next = request(&hub, space.id).await;
+    until_running(&hub, next.id).await;
+    hub.fake.fail_run_status(Some(Error::new(
+        ErrorCode::IsolationProtectionMissing,
+        "cannot reach openseat-helper",
+    )));
+    for _ in 0..600 {
+        tick(&hub).await;
+    }
+    assert_eq!(
+        hub.deployer.run(next.id).await.unwrap().state,
+        RunState::Running
+    );
+    hub.fake.fail_run_status(None);
+    assert!(hub.fake.end_run(next.id, RunEnd::Success, Some(0)));
+    assert_eq!(ended(&hub, next.id).await.state, RunState::Succeeded);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_given_up_while_its_unit_may_still_run_is_not_retried_and_publishes_nothing() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "[job]\nretries = 2\n");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    let first = current(&hub, space.id).await.unwrap();
+
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    // The helper's record says it is not this run, and systemd cannot be
+    // asked to stop its unit either.
+    hub.fake.fail_stops_of(going.id);
+    hub.fake.fail_run_status(Some(not_this_run()));
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Lost);
+    assert_eq!(run.reason, Some(ErrorCode::RunLost));
+    let message = run.message.clone().unwrap_or_default();
+    assert!(message.contains("is not tried again"), "{message}");
+    assert!(message.contains("could not be stopped either"), "{message}");
+    assert!(message.contains("its output is not published"), "{message}");
+    // Its unit goes on, and the run is not started a second time beside
+    // it: `retries` does not apply to a run that may still be running.
+    hub.fake.fail_run_status(None);
+    for _ in 0..200 {
+        tick(&hub).await;
+    }
+    assert!(hub.fake.running_runs().contains(&going.id));
+    let runs = hub.store.list_runs(space.id, None, 10).await.unwrap();
+    assert!(
+        runs.iter().all(|r| r.trigger != RunTrigger::Retry),
+        "{runs:?}"
+    );
+    assert_eq!(
+        runs.len(),
+        2,
+        "the render of the deployment and this run: {runs:?}"
+    );
+
+    // When the unit ends by itself, what it leaves is not taken over.
+    assert!(hub.fake.end_run(going.id, RunEnd::Success, Some(0)));
+    for _ in 0..20 {
+        tick(&hub).await;
+    }
+    assert_eq!(current(&hub, space.id).await.unwrap().id, first.id);
+    assert_eq!(page(&hub, space.id, "index.html"), "one");
+    let kept: Vec<bool> = hub
+        .fake
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::FinishRun { run, keep_output } if run == going.id => Some(keep_output),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !kept.is_empty() && kept.iter().all(|keep| !keep),
+        "{kept:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_document_is_rendered_by_its_deployment_and_served_when_it_succeeds() {
     let hub = Hub::new().await;

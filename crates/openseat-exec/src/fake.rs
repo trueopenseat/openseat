@@ -218,6 +218,8 @@ struct Inner {
     failing_removals: u32,
     /// Runs whose removal fails every time.
     stuck_removals: std::collections::HashSet<RunId>,
+    /// Runs whose stop fails every time: the unit goes on.
+    stuck_stops: std::collections::HashSet<RunId>,
     /// What `run_status` answers instead of a status, while set.
     failing_status: Option<Error>,
     started_runs: Vec<RunSpec>,
@@ -266,6 +268,7 @@ impl FakeBackend {
                 removed_runs: Vec::new(),
                 failing_removals: 0,
                 stuck_removals: std::collections::HashSet::new(),
+                stuck_stops: std::collections::HashSet::new(),
                 failing_status: None,
                 started_runs: Vec::new(),
             })),
@@ -406,6 +409,12 @@ impl FakeBackend {
     /// when the helper refuses the run for a reason that does not pass.
     pub fn fail_removals_of(&self, run: RunId) {
         self.lock().stuck_removals.insert(run);
+    }
+
+    /// The stop of this run fails every time from now on, and the run
+    /// goes on, as a unit does that systemd could not be asked to stop.
+    pub fn fail_stops_of(&self, run: RunId) {
+        self.lock().stuck_stops.insert(run);
     }
 
     /// `run_status` answers with this error from now on; `None` ends it.
@@ -736,6 +745,12 @@ impl Backend for FakeBackend {
     async fn stop_run(&self, run: &RunRef, _grace: Duration) -> Result<()> {
         let mut inner = self.lock();
         inner.calls.push(Call::StopRun { run: run.run_id });
+        if inner.stuck_stops.contains(&run.run_id) {
+            return Err(Error::new(
+                ErrorCode::InstanceLost,
+                "scripted fault: the run's unit could not be stopped",
+            ));
+        }
         if let Some(held) = inner.runs.get_mut(&run.run_id)
             && held.status == RunStatus::Running
         {

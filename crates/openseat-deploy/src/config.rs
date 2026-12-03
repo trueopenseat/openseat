@@ -191,9 +191,11 @@ pub struct RunLimits {
     /// The most directories of runs one sweep removes, and the most
     /// removals that may fail in one sweep before it stops.
     pub sweep_batch: usize,
-    /// How often in a row the backend may refuse to say how a run is
-    /// doing before the run is given up as lost. A backend that cannot
-    /// be reached is not counted: it is asked until it answers.
+    /// How often in a row the backend may answer that it does not know a
+    /// run under its ids before the run is given up as lost. An answer
+    /// that the backend could not find out, and a backend that cannot be
+    /// reached, are not counted and do not clear the count: it is asked
+    /// until it answers.
     pub status_refusals: u32,
 }
 
