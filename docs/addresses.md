@@ -396,6 +396,36 @@ backend:
     (`crates/openseat-hub/tests/e2e_host_mode.rs`).
 *   `host` mode with Shiny for R and Plumber
     (`crates/openseat-hub/tests/e2e_r.rs`).
+*   `host` mode in a headless Chromium, against a Hub that serves TLS with
+    a certificate the test makes (the browser is told to accept it)
+    (`crates/openseat-hub/tests/e2e_browser_host_mode.rs`):
+    *   A viewer without a session opens a private space, is sent to the
+        Hub, signs in, presses "Continue", and lands on the page asked
+        for. The browser sent the form with the Hub's origin in `Origin`,
+        and the code was in no address it visited. An alias works the same
+        way from a browser without a session.
+    *   Under the prefix: every file the Shiny for Python page loads, its
+        WebSocket, a Streamlit page and its WebSocket, and a redirect by a
+        path of the application's own.
+    *   The cookies as the browser keeps them: the content session is
+        `__Host-openseat_content`, `HttpOnly`, `Secure`, `SameSite=Lax`,
+        for the whole content host, and no script sees it; the sign-in
+        cookie on the Hub's host is `__Host-openseat_session`, `HttpOnly`
+        and `Secure`; a space's routing cookie has the
+        `__Secure-` prefix and the path of the address; an application's
+        cookies get the path of the address they were set through, and no
+        `Domain`.
+    *   The attack of [How the content session is made](#how-the-content-session-is-made):
+        a page of another space, open in the viewer's browser, opens the
+        Hub's hand-over page for a flow the publisher started. The browser
+        lets the page read neither the window's address nor its document,
+        and the opener sees the window as closed
+        (`Cross-Origin-Opener-Policy`); a `fetch` of the page fails, with
+        and without CORS; a frame of it is refused (`frame-ancestors
+        'none'`). The viewer's code, posted to `/.openseat/callback` by a
+        form of that page, carries the content host's origin and is
+        refused; it is used up by that, so the Hub's own button then fails
+        too, and the browser's content session stays the one it had.
 *   One instance per user with FastAPI: two users, a second tab, the limit
     and making room, idle stop, a disabled user, a restart of the Hub, and a
     change of settings while a WebSocket is open
@@ -415,14 +445,16 @@ on waiting, crashes and making room
 
 Not tested:
 
-*   `host` mode was not driven by a real browser. The tests send the
-    requests a browser would send. In particular, that a browser sends the
-    Hub's origin with the form of the "Continue" page, and that it keeps a
-    publisher's page from reading that page or the request, rests on the
-    browsers' documented behaviour and was not observed.
-*   `host` mode over TLS with a real certificate. The tests use plain HTTP.
-*   Streamlit in `host` mode. It works under a prefix in `same-origin`
-    mode, and the proxy treats the two alike, but it was not tried.
+*   `host` mode in a browser other than Chromium. Firefox and Safari were
+    not tried; what is above rests on their documented behaviour for them.
+*   `host` mode over TLS with a certificate of a real authority. The
+    browser test uses one the test makes, and tells the browser to accept
+    it.
+*   A service worker of a space trying to see the callback, and the
+    error page a browser shows for a request made to fail with large
+    cookies (both in [How the content session is made](#how-the-content-session-is-made)).
+    The code is not in an address any more, so neither is a way to it,
+    but neither was tried in a browser.
 *   One instance per user with a type that counts sessions, such as Shiny,
     against the real programs. The dispatcher's own tests cover it with a
     fake backend.

@@ -463,7 +463,8 @@ a run on a schedule. `openseat-hub backup` does not include outputs.
   `content_mode: "host"`. A client older than this change does not read it.
 
 Not tested in this milestone: `host` mode in a real browser and over TLS;
-Streamlit in `host` mode; one instance per user with a type that counts
+Streamlit in `host` mode (both tested later, see "Verification after
+stage 2a"); one instance per user with a type that counts
 sessions, against the real programs.
 
 ### Verification after stage 2a
@@ -482,6 +483,20 @@ sessions, against the real programs.
   although `docs/troubleshooting.md` said it named it. The page now names the
   client id and secret, every failed sign-in through a provider is a line
   in the Hub's log with its reason, and the event holds the reason.
+
+- Browser tests in headless Chromium of the pages of stage 2a: the
+  sign-in through a provider and the device page of `openseat login`
+  (`crates/openseat-hub/tests/e2e_browser_sign_in.rs`), and `host` mode
+  over TLS (`crates/openseat-hub/tests/e2e_browser_host_mode.rs`): the
+  "Continue" button and the `Origin` the browser sends with it, spaces and
+  an alias under their prefix with their files, WebSockets (Shiny for
+  Python, Streamlit) and a redirect, the cookies as the browser keeps them,
+  and a page on the content host that tries to read, frame or post the
+  viewer's code, all refused. The Hub serves TLS there with a certificate
+  the test makes. No fault of the product was found by them.
+- The tests in a browser share their helpers (`tests/common/browser.rs`,
+  `tests/browser/common.cjs`); `Hub::start_until` starts a Hub that plain
+  HTTP cannot ask, such as one that serves TLS.
 
 ### Not in this state
 

@@ -63,8 +63,9 @@ from source, or build the package yourself.
     on one host under a path, without protecting spaces from each other;
     and `identity = "start"` runs one instance for each user
     ([docs/addresses.md](./docs/addresses.md)). This is the third milestone
-    of stage 2a. `host` mode was tested with requests as a browser sends
-    them over plain HTTP, not in a browser and not over TLS.
+    of stage 2a. `host` mode was tested in a headless Chromium over TLS,
+    with a certificate the test makes, the attack on the hand-over page
+    included; not in other browsers.
 *   **Content types of the operator exist.** Definitions placed in a
     directory are loaded, checked and reloaded without a restart of the
     Hub, and are evaluated in a process of their own

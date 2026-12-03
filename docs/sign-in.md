@@ -13,7 +13,10 @@ know, and how `openseat login` works once a provider exists.
 **What was tested.** Every statement of behaviour in this guide is covered
 by an automated test against a small test provider that runs inside the
 test (`crates/openseat-hub/tests/sign_in.rs`) and signs its tokens with
-ES256. The main paths were also tested against one real provider, dex; see
+ES256. In a headless Chromium, the sign-in page's link to the provider and
+the way back, and the device page with a code of a running `openseat
+login`, were driven against the same test provider
+(`crates/openseat-hub/tests/e2e_browser_sign_in.rs`). The main paths were also tested against one real provider, dex; see
 [Tested against dex](#tested-against-dex) for what was and was not. No
 other provider was tried: not Keycloak, not a hosted service. Expect to
 find differences with other providers, and report them.

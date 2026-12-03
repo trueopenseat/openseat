@@ -79,8 +79,8 @@ What was tried:
 | Type | Under a prefix |
 | --- | --- |
 | `fastapi` | Works. uvicorn gets the prefix as `--root-path`, so the generated `/docs` page and the `servers` entry of `/openapi.json` name it. Tested with the client and plain requests. |
-| `shiny-python` | Works without being told the prefix: the page uses relative addresses. Tested in Chromium, WebSocket included. |
-| `streamlit` | Works without being told the prefix: the page finds its scripts and `_stcore/stream` relative to its own address. Tested in Chromium with the fixture's one page, in same-origin mode only; `server.baseUrlPath` is not set. |
+| `shiny-python` | Works without being told the prefix: the page uses relative addresses. Tested in Chromium, WebSocket included, in same-origin mode and in `host` mode over TLS: every file the page loads is under the prefix. |
+| `streamlit` | Works without being told the prefix: the page finds its scripts and `_stcore/stream` relative to its own address. Tested in Chromium with the fixture's one page, in same-origin mode and in `host` mode over TLS; `server.baseUrlPath` is not set. |
 | `shiny-r` | Works without being told the prefix: the page uses relative addresses. Tested in `host` mode with requests as a browser sends them, WebSocket included; not in a browser. |
 | `plumber` | Works: the router is asked without the prefix. Tested in `host` mode with plain requests. Plumber's documentation pages are not served. |
 | `quarto`, `rmarkdown` | The rendered files refer to each other with relative addresses. Tested in `host` mode with a Quarto document: every file the page names loads under the prefix. |
