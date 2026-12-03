@@ -3060,7 +3060,7 @@ async fn a_flow_does_not_return_to_an_address_that_left_the_space() {
     // The alias is removed and given to the other space while the browser
     // is at the sign-in page.
     hub.store
-        .delete_alias(space.id, "shop", hub.now())
+        .delete_address(space.id, "shop", hub.now())
         .await
         .unwrap()
         .unwrap();
@@ -3214,7 +3214,7 @@ async fn in_host_mode_a_code_is_used_up_by_its_first_presentation_whatever_came_
         .begin_content_session(at_alias, &ReturnPath::root());
     let (_, code, state) = posted(&hub, &signed_in, &space, &start.state).await;
     hub.store
-        .delete_alias(space.id, "shop", hub.now())
+        .delete_address(space.id, "shop", hub.now())
         .await
         .unwrap();
     refused(hub.auth.finish_host_session(&code, &state).await);
@@ -3460,4 +3460,92 @@ async fn the_user_of_an_instance_is_checked_without_a_session() {
     assert_eq!(cache.user_may_open(carol.id, space.id).await, Some(false));
     hub.clock.advance(MAX_STALE + 1);
     assert_eq!(cache.user_may_open(bob.id, space.id).await, None);
+}
+
+#[tokio::test]
+async fn in_host_mode_a_custom_domain_gets_its_code_in_a_redirect_and_a_session_of_its_own() {
+    let hub = hub_with(host_mode()).await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let space = hub.space("sales", &alice, Visibility::Private).await;
+    let at_domain = hub.domain(&space, "sales.example.org").await;
+    let signed_in = hub.sign_in("alice").await;
+
+    // The domain is a host of its own: the Hub sends the code back to it
+    // in the redirect, as on a space's host in `subdomain` mode.
+    let start = hub
+        .auth
+        .begin_content_session(at_domain, &ReturnPath::new("/report").unwrap());
+    let outcome = hub
+        .auth
+        .authorize(Some(&signed_in.value), space.id, &start.state)
+        .await
+        .unwrap();
+    let Authorized::Redirect(url) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(
+        url.as_str()
+            .starts_with("https://sales.example.org/.openseat/callback?code="),
+        "{}",
+        url.as_str()
+    );
+    let query = url.as_str().split_once('?').unwrap().1;
+    let code = AuthCode::new(
+        query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("code="))
+            .unwrap(),
+    );
+    // The root of the content host does not take a code of a domain.
+    let err = hub
+        .auth
+        .finish_host_session(&code, &start.state)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthForbidden);
+
+    // At the domain, a fresh code makes a session for that address alone.
+    let start = hub
+        .auth
+        .begin_content_session(at_domain, &ReturnPath::new("/report").unwrap());
+    let outcome = hub
+        .auth
+        .authorize(Some(&signed_in.value), space.id, &start.state)
+        .await
+        .unwrap();
+    let Authorized::Redirect(url) = outcome else {
+        panic!("{outcome:?}");
+    };
+    let query = url.as_str().split_once('?').unwrap().1;
+    let code = AuthCode::new(
+        query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("code="))
+            .unwrap(),
+    );
+    let grant = hub
+        .auth
+        .finish_content_session(at_domain, &code, &start.state)
+        .await
+        .unwrap();
+    assert_eq!(grant.return_path.as_str(), "/report");
+    let viewer = hub.auth.cache().session(&grant.session).await.unwrap();
+    match viewer.credential {
+        Credential::ContentSession { scope, .. } => {
+            assert_eq!(scope, SessionScope::Address(at_domain));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        hub.auth.cache().may_open(Visitor::Viewer(&viewer), at_domain).await,
+        AccessDecision::Allow
+    );
+    // Not at the space's address on the content host.
+    assert_eq!(
+        hub.auth
+            .cache()
+            .may_open(Visitor::Viewer(&viewer), hub.at(&space).await)
+            .await,
+        AccessDecision::Deny
+    );
 }

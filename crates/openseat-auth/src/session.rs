@@ -466,11 +466,23 @@ impl<S: Store + Clone + 'static> Auth<S> {
             used_at: None,
         };
         store.insert_auth_code(&row).await.map_err(db)?;
-        if self.inner.config.space_origins.host_wide_sessions() {
+        // A custom domain is a host of its own, in `host` mode too: its
+        // session is for that address, and the code comes back in the
+        // redirect as on a space's own host.
+        if self
+            .inner
+            .config
+            .space_origins
+            .addressing
+            .host_wide(address.kind)
+        {
             return Ok(Authorized::Post {
                 action: RedirectUrl::new(format!(
                     "{}{CALLBACK_PATH}",
-                    self.inner.config.space_origins.origin(&address.value)
+                    self.inner
+                        .config
+                        .space_origins
+                        .origin(&address.value, address.kind)
                 )),
                 code: AuthCode::new(code),
                 state: state.clone(),
@@ -482,7 +494,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             self.inner
                 .config
                 .space_origins
-                .base(&address.value, address.kind == AddressKind::Alias),
+                .base(&address.value, address.kind),
             state.expose()
         ))))
     }
@@ -512,8 +524,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
         } else {
             None
         };
+        // In `host` mode only a custom domain takes the code here: every
+        // other address there takes it at the root of the content host.
         if self.inner.config.space_origins.host_wide_sessions() {
-            return Err(flow_refused());
+            let address = store.address(at.address_id).await.map_err(db)?;
+            if !address.is_some_and(|a| a.kind == AddressKind::Domain && a.space_id == space_id) {
+                return Err(flow_refused());
+            }
         }
         let (Some(verified), Some(used)) = (verified, used) else {
             return Err(flow_refused());
@@ -617,7 +634,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
         // The address may have been removed, or given to another space,
         // in the minute since the code was issued.
         let address = store.address(verified.address_id).await.map_err(db)?;
-        let Some(address) = address.filter(|a| a.space_id == verified.space_id) else {
+        // A custom domain is not on the content host, and its session is
+        // for it alone.
+        let Some(address) = address
+            .filter(|a| a.space_id == verified.space_id && a.kind != AddressKind::Domain)
+        else {
             return Err(flow_refused());
         };
         let session = store.session(used.session_id).await.map_err(db)?;
@@ -648,7 +669,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 .config
                 .space_origins
                 .addressing
-                .base_path(address.value.as_str(), address.kind == AddressKind::Alias)
+                .base_path(address.value.as_str(), address.kind)
         );
         Ok(HostSessionGrant {
             session: ContentSessionValue::new(value),

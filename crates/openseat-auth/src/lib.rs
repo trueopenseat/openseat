@@ -30,6 +30,7 @@ use crate::provider::{External, ProviderSetup};
 use openseat_secrets::Sealer;
 use openseat_store::model::{Group, Millis, ServerRole, User};
 use openseat_store::repo::{Store, StoreError};
+use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::meta::Addressing;
 use openseat_types::api::tokens::{Needed, TokenScope};
 use openseat_types::config::LocalSignIn;
@@ -72,9 +73,9 @@ pub struct SpaceOrigins {
 
 impl SpaceOrigins {
     /// The origin of an address, without a trailing `/`. Under a shared
-    /// host it is the same for every space.
-    pub fn origin(&self, address: &SpaceName) -> String {
-        let host = self.addressing.host(address.as_str());
+    /// host it is the same for every space; a custom domain is its own.
+    pub fn origin(&self, value: &str, kind: AddressKind) -> String {
+        let host = self.addressing.host(value, kind);
         match self.port {
             Some(port) => format!("{}://{host}:{port}", self.scheme),
             None => format!("{}://{host}", self.scheme),
@@ -82,18 +83,18 @@ impl SpaceOrigins {
     }
 
     /// An address without a trailing `/`: its origin, and its path prefix
-    /// where spaces share a host. `alias` says whether the address is an
-    /// alias; the prefix of an alias differs in `host` mode. The reserved
-    /// path of the content-session flow is directly under it.
-    pub fn base(&self, address: &SpaceName, alias: bool) -> String {
+    /// where spaces share a host. The reserved path of the content-session
+    /// flow is directly under it.
+    pub fn base(&self, value: &str, kind: AddressKind) -> String {
         format!(
             "{}{}",
-            self.origin(address),
-            self.addressing.base_path(address.as_str(), alias)
+            self.origin(value, kind),
+            self.addressing.base_path(value, kind)
         )
     }
 
-    /// Whether one content session is good at every address: `host` mode.
+    /// Whether one content session is good at every address of the
+    /// content host: `host` mode. A custom domain is never one of them.
     pub const fn host_wide_sessions(&self) -> bool {
         matches!(self.addressing, Addressing::Host { .. })
     }

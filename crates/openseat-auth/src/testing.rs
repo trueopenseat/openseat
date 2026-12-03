@@ -244,10 +244,29 @@ impl Hub {
             value: value.parse().unwrap(),
             is_primary: false,
         };
-        self.store.insert_alias(&alias, 5).await.unwrap();
+        self.store.insert_address(&alias, 5).await.unwrap();
         Place {
             space_id: space.id,
             address_id: alias.id,
+        }
+    }
+
+    /// Attaches a custom domain to the space.
+    pub async fn domain(&self, space: &Space, value: &str) -> Place {
+        let domain = Address {
+            id: AddressId::new(),
+            created_at: self.now(),
+            updated_at: self.now(),
+            revision: 1,
+            space_id: space.id,
+            kind: AddressKind::Domain,
+            value: value.to_owned(),
+            is_primary: false,
+        };
+        self.store.insert_address(&domain, 3).await.unwrap();
+        Place {
+            space_id: space.id,
+            address_id: domain.id,
         }
     }
 
