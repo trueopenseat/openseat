@@ -15,6 +15,7 @@ pub mod content_types;
 pub mod deployments;
 pub mod device;
 pub mod groups;
+pub mod hub_socket;
 pub mod identities;
 pub mod instances;
 pub mod integrations;

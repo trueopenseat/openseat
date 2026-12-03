@@ -908,6 +908,111 @@ message says which. The operator checks the Hub's network,
 `server.outbound_proxy`, `integrations.download_hosts`,
 `integrations.allow_private_hosts` and `limits.source_download_time`.
 
+## The Hub socket, consent and approval
+
+These codes are answers on a unit's Hub socket (see
+[hub-socket.md](hub-socket.md)), except `integration.attach_refused`, which
+the API gives. An application should show the viewer the `url` of an
+answer that has one, and should not retry the others in a loop.
+
+### `integration.attach_refused`
+
+HTTP 409. Fault: caller.
+
+The integration cannot be attached to this space in the way asked:
+`owner` on a space that is not a job, `owner` when the owner has no
+connection to the integration, or `viewer` in `host` mode on a space
+without a custom domain (any other space on the content host could act as
+the viewer there). Attach a custom domain first, or attach the integration
+in another way.
+
+### `integration.not_attached`
+
+HTTP 403. Fault: caller.
+
+The space has no integration of this name attached in a way that fits the
+request: it is not attached, it was detached or removed, or it is attached
+in another way (a `service` integration asked for as `viewer`, for
+example). The space's owner attaches it with `openseat integrations
+attach`.
+
+### `integration.identity_invalid`
+
+HTTP 403. Fault: caller.
+
+The identity token is missing, was altered, was issued for another space,
+or the viewer's content session has ended. One answer for all of these.
+Send the value of the `X-OpenSeat-Identity` header of the request the
+application is handling, unchanged; an instance started with
+`identity = "start"` must send it too. When the viewer signed out, they
+sign in again by opening the space.
+
+### `integration.not_connected`
+
+HTTP 409. Fault: caller.
+
+The viewer, or for an `owner` attachment the space's owner, has not
+connected an account to the integration. The answer carries a `url` on the
+Hub host: send the viewer's browser there to connect and agree.
+
+### `integration.reconnect_needed`
+
+HTTP 409. Fault: caller.
+
+The connection must be made again: the integration's scopes changed, or
+the service refused to refresh the token. Send the viewer to the answer's
+`url`, or connect again on the account page.
+
+### `integration.consent_needed`
+
+HTTP 409. Fault: caller.
+
+The viewer has not agreed that this space may act as them, or their
+agreement lapsed: it was withdrawn, the space has a new owner, or the
+viewer connected another account or was granted other scopes. Send the
+viewer to the answer's `url`.
+
+### `integration.owner_approval_needed`
+
+HTTP 409. Fault: caller.
+
+The space's current state (its active version, settings and secrets) is
+not one its owner put in place or approved, or the owner's account is
+disabled or no longer owns the space. After checking what changed, the
+owner runs `openseat integrations approve <space>`.
+
+### `integration.unavailable`
+
+HTTP 503. Fault: operator.
+
+The external service did not answer while a token had to be refreshed and
+the stored token has ended, or the Hub could not decide because its
+database could not be read. Try again later; check the Hub's log and the
+service's status.
+
+### `hub.self_access_off`
+
+HTTP 403. Fault: caller.
+
+The space asked for its own state on its Hub socket, and its owner has not
+switched that on. The owner runs `openseat settings <space> --self-access
+on`.
+
+### `request.too_large`
+
+HTTP 413. Fault: caller.
+
+The body of a request on a Hub socket was larger than 16 KiB. Requests on
+the Hub socket are small JSON objects; send only the fields they take.
+
+### `request.rate_limited`
+
+HTTP 429. Fault: caller.
+
+More requests on a Hub socket than allowed: 10 a second per unit, with
+bursts of 20, and five times that for all units of a space together. Keep
+a token until its `expires_at` instead of asking for every page.
+
 ## Problems without a code
 
 ### The CLI says the Hub does not know Git sources

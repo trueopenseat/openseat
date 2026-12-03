@@ -142,6 +142,7 @@ impl UserRepo for SqliteStore {
             "DELETE FROM access_rules WHERE principal_kind = 'user' AND principal_id = ?",
             // The account's connections, and the sources it set: their
             // setter is gone, so nobody stands behind them.
+            "DELETE FROM grants WHERE user_id = ?",
             "DELETE FROM connections WHERE user_id = ?",
             "DELETE FROM sources WHERE set_by = ?",
             // Fails, and undoes the above, while a space, deployment,

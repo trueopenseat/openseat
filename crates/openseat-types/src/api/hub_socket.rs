@@ -1,0 +1,284 @@
+//! The Hub socket, attaching integrations to spaces, consent and approval
+//! (stage 2b, milestone 2b.3).
+//!
+//! Each unit of a space (an instance or a run) has a Unix socket of its
+//! own on which the Hub answers HTTP/1.1 with JSON bodies. Its path is in
+//! the unit's environment as `OPENSEAT_HUB_SOCKET`. The socket identifies
+//! the space: the Hub accepts a connection only from the space's own user.
+
+use super::{Method, Route, Timestamp, path};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// The variable that holds the path of the unit's Hub socket.
+pub const HUB_SOCKET_ENV: &str = "OPENSEAT_HUB_SOCKET";
+
+/// The largest body the Hub reads on a Hub socket, in bytes.
+pub const MAX_BODY: usize = 16 * 1024;
+
+/// Requests a second per unit's socket, and the burst allowed.
+pub const RATE_PER_SECOND: u32 = 10;
+pub const RATE_BURST: u32 = 20;
+/// The limit per space is this many times the limit per socket (S2B-25).
+pub const SPACE_RATE_FACTOR: u32 = 5;
+
+/// `GET /spaces/{name}/integrations`. `collaborator`, scope `read`.
+/// Answers `200` with a list of [`Attachment`].
+pub const LIST_ATTACHMENTS: Route = Route::new(Method::Get, "/api/v1/spaces/{name}/integrations");
+
+/// `PUT /spaces/{name}/integrations/{integration}`. The space's owner, or
+/// an administrator for `service`; scope `deploy`; a recent sign-in. Body
+/// [`Attach`]; answers `200` with [`Attachment`].
+pub const ATTACH: Route = Route::new(
+    Method::Put,
+    "/api/v1/spaces/{name}/integrations/{integration}",
+);
+
+/// `DELETE /spaces/{name}/integrations/{integration}`. The space's owner
+/// (an administrator for `service`); scope `deploy`; a recent sign-in.
+/// Answers `204`. The grants viewers gave for it lapse.
+pub const DETACH: Route = Route::new(
+    Method::Delete,
+    "/api/v1/spaces/{name}/integrations/{integration}",
+);
+
+/// `POST /spaces/{name}/owner-approval`. The space's owner, scope
+/// `deploy`, a recent sign-in. Answers `200` with [`OwnerApproval`].
+pub const APPROVE: Route = Route::new(Method::Post, "/api/v1/spaces/{name}/owner-approval");
+
+/// `GET /users/me/grants`. Any user, scope `read`. Answers `200` with a
+/// list of [`Grant`].
+pub const MY_GRANTS: Route = Route::new(Method::Get, "/api/v1/users/me/grants");
+
+/// `DELETE /users/me/grants/{id}`. Any user, scope `deploy`. Answers
+/// `204`. Tokens already handed out stay valid at the service (B15).
+pub const WITHDRAW_GRANT: Route = Route::new(Method::Delete, "/api/v1/users/me/grants/{id}");
+
+pub fn attachments_path(space: &str) -> String {
+    path(&LIST_ATTACHMENTS, &[space])
+}
+
+pub fn attach_path(space: &str, integration: &str) -> String {
+    path(&ATTACH, &[space, integration])
+}
+
+pub fn approve_path(space: &str) -> String {
+    path(&APPROVE, &[space])
+}
+
+pub fn withdraw_grant_path(id: &str) -> String {
+    path(&WITHDRAW_GRANT, &[id])
+}
+
+/// The path of the page an application sends a viewer to.
+pub const CONNECT_PAGE_PATH: &str = "/auth/connect";
+
+/// The sentence shown wherever a grant can be withdrawn (B15).
+pub const HANDED_OUT_SENTENCE: &str = "Withdrawing stops the Hub from handing out your token to \
+     this space. A token already handed out stays valid at the service until it expires; to end \
+     it sooner, revoke the application's access in your account settings at the service.";
+
+/// How an integration is attached to a space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachedAs {
+    /// The application obtains the token of the viewer it serves, after
+    /// the viewer agreed.
+    Viewer,
+    /// The space obtains the integration's own token.
+    Service,
+    /// A job obtains its owner's token, for a state the owner approved.
+    Owner,
+}
+
+impl AttachedAs {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AttachedAs::Viewer => "viewer",
+            AttachedAs::Service => "service",
+            AttachedAs::Owner => "owner",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<AttachedAs> {
+        match text {
+            "viewer" => Some(AttachedAs::Viewer),
+            "service" => Some(AttachedAs::Service),
+            "owner" => Some(AttachedAs::Owner),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for AttachedAs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The body of [`ATTACH`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Attach {
+    #[serde(rename = "as")]
+    pub attached_as: AttachedAs,
+}
+
+/// An integration attached to a space.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub integration: String,
+    #[serde(rename = "as")]
+    pub attached_as: AttachedAs,
+    /// The user who attached it; empty if that account was removed.
+    pub attached_by: String,
+    pub attached_at: Timestamp,
+}
+
+/// A viewer's consent for one space and one integration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    pub id: String,
+    pub space: String,
+    pub owner: String,
+    pub integration: String,
+    /// The external account the grant was given for.
+    pub account: String,
+    pub scopes: Vec<String>,
+    pub granted_at: Timestamp,
+    #[serde(default)]
+    pub last_used_at: Option<Timestamp>,
+}
+
+/// Whether the space's current state is the one its owner put in place or
+/// approved (B13).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerApproval {
+    pub approved: bool,
+    /// A digest of the approved state: the active version, the settings
+    /// and the secrets. Absent if nothing was approved yet.
+    #[serde(default)]
+    pub approved_state: Option<String>,
+    /// A digest of the current state, in the same form.
+    pub current_state: String,
+}
+
+/// The body of `POST /v1/integrations/{name}/token` on a Hub socket.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenRequest {
+    /// The identity token of the request the application is handling
+    /// (the header `X-OpenSeat-Identity`). Needed for `viewer`.
+    #[serde(default)]
+    pub identity: Option<String>,
+    /// The path on the space's address the viewer is sent back to after
+    /// connecting or agreeing. `/` when absent.
+    #[serde(default, rename = "return")]
+    pub return_path: Option<String>,
+}
+
+/// The answer to a token request that succeeded.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenAnswer {
+    pub access_token: String,
+    pub token_type: String,
+    /// `null` if the service's tokens do not end.
+    pub expires_at: Option<Timestamp>,
+    pub scopes: Vec<String>,
+    /// The external account the token acts as; for a service integration,
+    /// its name.
+    pub account: String,
+}
+
+impl fmt::Debug for TokenAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenAnswer")
+            .field("access_token", &"..")
+            .field("token_type", &self.token_type)
+            .field("expires_at", &self.expires_at)
+            .field("scopes", &self.scopes)
+            .field("account", &self.account)
+            .finish()
+    }
+}
+
+/// Whether a `return` path may be used: it begins with one `/` that is
+/// not followed by `/` or `\`, and holds no control character. Returns why
+/// not.
+pub fn return_path_problem(value: &str) -> Option<&'static str> {
+    let bytes = value.as_bytes();
+    if bytes.first() != Some(&b'/') {
+        return Some("it does not begin with `/`");
+    }
+    if matches!(bytes.get(1), Some(b'/' | b'\\')) {
+        return Some("it begins with `//` or `/\\`, which a browser reads as another host");
+    }
+    if value.chars().any(char::is_control) {
+        return Some("it holds a control character");
+    }
+    if value.len() > 2048 {
+        return Some("it is longer than 2048 bytes");
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_return_path_is_one_absolute_path_on_the_same_host() {
+        for good in ["/", "/report?x=1", "/a/b#c", "/%2F%2Fevil"] {
+            assert_eq!(return_path_problem(good), None, "{good}");
+        }
+        for bad in [
+            "",
+            "relative",
+            "//evil.example",
+            "/\\evil",
+            "/a\nb",
+            "/a\rb",
+            "/a\tb",
+            "/\u{7f}",
+            "/\u{85}x",
+            "https://evil.example/",
+        ] {
+            assert!(return_path_problem(bad).is_some(), "{bad:?}");
+        }
+        assert!(return_path_problem(&format!("/{}", "a".repeat(3000))).is_some());
+    }
+
+    #[test]
+    fn attaching_names_one_of_three_ways() {
+        let body: Attach = serde_json::from_str(r#"{"as":"owner"}"#).unwrap();
+        assert_eq!(body.attached_as, AttachedAs::Owner);
+        assert!(serde_json::from_str::<Attach>(r#"{"as":"admin"}"#).is_err());
+        assert!(serde_json::from_str::<Attach>(r#"{"as":"viewer","x":1}"#).is_err());
+        for way in [AttachedAs::Viewer, AttachedAs::Service, AttachedAs::Owner] {
+            assert_eq!(AttachedAs::parse(way.as_str()), Some(way));
+        }
+    }
+
+    #[test]
+    fn a_token_answer_never_shows_its_token_in_debug_output() {
+        let answer = TokenAnswer {
+            access_token: "secret-token".to_owned(),
+            token_type: "bearer".to_owned(),
+            expires_at: None,
+            scopes: vec![],
+            account: "a".to_owned(),
+        };
+        assert!(!format!("{answer:?}").contains("secret-token"));
+    }
+
+    #[test]
+    fn the_routes_fill_their_paths() {
+        assert_eq!(
+            attach_path("team", "github"),
+            "/api/v1/spaces/team/integrations/github"
+        );
+        assert_eq!(approve_path("team"), "/api/v1/spaces/team/owner-approval");
+        assert_eq!(attachments_path("team"), "/api/v1/spaces/team/integrations");
+        assert_eq!(withdraw_grant_path("g1"), "/api/v1/users/me/grants/g1");
+    }
+}

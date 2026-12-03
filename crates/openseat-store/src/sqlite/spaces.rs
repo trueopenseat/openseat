@@ -200,6 +200,9 @@ impl SpaceRepo for SqliteStore {
         for sql in [
             "DELETE FROM addresses WHERE space_id = ?",
             "DELETE FROM sources WHERE space_id = ?",
+            "DELETE FROM grants WHERE space_id = ?",
+            "DELETE FROM space_integrations WHERE space_id = ?",
+            "DELETE FROM space_hub WHERE space_id = ?",
             "DELETE FROM spaces WHERE id = ?",
         ] {
             execute(sqlx::query(sql).bind(id.to_string()), &mut *tx).await?;
@@ -228,6 +231,9 @@ impl SpaceRepo for SqliteStore {
             "DELETE FROM access_rules WHERE space_id = ?",
             "DELETE FROM secrets WHERE space_id = ?",
             "DELETE FROM sources WHERE space_id = ?",
+            "DELETE FROM grants WHERE space_id = ?",
+            "DELETE FROM space_integrations WHERE space_id = ?",
+            "DELETE FROM space_hub WHERE space_id = ?",
             "DELETE FROM changes WHERE space_id = ?",
             "DELETE FROM outputs WHERE space_id = ?",
             "DELETE FROM deployments WHERE space_id = ?",

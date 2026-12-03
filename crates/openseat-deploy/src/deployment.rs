@@ -675,6 +675,8 @@ impl<S: Store + 'static> Deployer<S> {
             // The dispatcher already runs the new version; the database
             // does not name it. The database is what counts.
             self.resync(space.id).await;
+        } else {
+            self.record_approval(&run.row).await;
         }
         activated
     }
@@ -1178,6 +1180,36 @@ impl<S: Store + 'static> Deployer<S> {
             number,
             output: None,
         })
+    }
+
+    /// A deployment by the space's owner puts its state in place (B13).
+    /// A deployment from a source counts as the owner's only if the owner
+    /// also set the source.
+    async fn record_approval(&self, row: &Deployment) {
+        let inner = &self.inner;
+        let Ok(space) = self.space(row.space_id).await else {
+            return;
+        };
+        if row.user_id != space.owner_id {
+            return;
+        }
+        if row.source.is_some() {
+            match inner.store.source(space.id).await {
+                Ok(Some(source)) if source.set_by == space.owner_id => {}
+                _ => return,
+            }
+        }
+        if let Err(e) = crate::approval::record(
+            &*inner.store,
+            &space,
+            row.user_id,
+            crate::approval::Part::Version,
+            self.now(),
+        )
+        .await
+        {
+            tracing::warn!(space = %space.name, "the owner's approval was not recorded: {e}");
+        }
     }
 
     /// The activate phase: the version is stored and becomes the space's

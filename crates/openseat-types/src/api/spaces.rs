@@ -120,6 +120,13 @@ pub struct Space {
     /// serving, and cannot be deployed again until the type is back.
     #[serde(default, skip_serializing_if = "is_false")]
     pub type_missing: bool,
+    /// Whether the space may read its own state over its Hub socket.
+    #[serde(default)]
+    pub self_access: bool,
+    /// For the space's owner, when an integration is attached as `owner`:
+    /// whether the space's current state is approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_approval: Option<super::hub_socket::OwnerApproval>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
@@ -206,6 +213,10 @@ pub struct UpdateSpace {
     /// `capacity.max_instances`; a variable as `launch.env.<NAME>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unset: Vec<String>,
+    /// Switches the space's access to its own state over its Hub socket.
+    /// Only the owner, with a recent sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_access: Option<bool>,
 }
 
 fn invalid(message: String) -> Error {
@@ -317,6 +328,8 @@ mod tests {
             created_at: ts("2026-11-01T08:00:00Z"),
             updated_at: ts("2026-11-29T12:00:00Z"),
             type_missing: false,
+            self_access: false,
+            owner_approval: None,
         }
     }
 
@@ -330,7 +343,7 @@ mod tests {
             "settings": { "capacity": { "max_instances": 3 }, "session": {},
                 "launch": {}, "resources": {}, "retention": {} },
             "revision": 12, "created_at": "2026-11-01T08:00:00.000Z",
-            "updated_at": "2026-11-29T12:00:00.000Z"
+            "updated_at": "2026-11-29T12:00:00.000Z", "self_access": false
         })
     }
 
@@ -428,6 +441,7 @@ mod tests {
             title: Some(None),
             settings: Some(settings),
             unset: vec!["capacity.max_instances".into()],
+            self_access: None,
         };
         let body: serde_json::Value = serde_json::from_str(
             r#"{"title": null,
@@ -465,6 +479,7 @@ mod tests {
             title: None,
             settings: Some(patch),
             unset: vec!["capacity.min_instances".into(), "launch.env.A".into()],
+            self_access: None,
         };
 
         let after = update.apply(&current).unwrap();

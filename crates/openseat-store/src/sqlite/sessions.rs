@@ -240,6 +240,18 @@ impl SessionRepo for SqliteStore {
         .await
     }
 
+    async fn content_session(
+        &self,
+        id: crate::model::ContentSessionId,
+    ) -> StoreResult<Option<ContentSession>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM content_sessions WHERE id = ?").bind(id.to_string()),
+            &self.readers,
+            content_session_from,
+        )
+        .await
+    }
+
     async fn delete_content_sessions_of_space(&self, space: SpaceId) -> StoreResult<u64> {
         execute(
             sqlx::query("DELETE FROM content_sessions WHERE space_id = ?").bind(space.to_string()),

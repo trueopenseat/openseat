@@ -1,0 +1,52 @@
+-- Migration 8: the Hub socket (stage 2b, milestone 2b.3).
+--
+-- Conventions as in migration 1. An attachment says how a space may use an
+-- integration over its Hub socket: as its viewers, as the integration's
+-- own service identity, or as its owner. A grant is a viewer's consent for
+-- one space and one integration, with the account, the scopes and the
+-- space's owner it was given for; it lapses when any of them changes.
+-- `space_hub` holds what a space's own row does not: whether it may read
+-- its own state, and the state its owner put in place or approved.
+CREATE TABLE space_integrations (
+    space_id TEXT NOT NULL REFERENCES spaces (id),
+    integration_id TEXT NOT NULL REFERENCES integrations (id),
+    attached_as TEXT NOT NULL,
+    -- Not a reference: an attachment outlives the account that made it.
+    attached_by TEXT NOT NULL,
+    attached_at INTEGER NOT NULL,
+    PRIMARY KEY (space_id, integration_id)
+) STRICT;
+CREATE INDEX space_integrations_integration_id ON space_integrations (integration_id);
+
+CREATE TABLE grants (
+    id TEXT PRIMARY KEY NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users (id),
+    space_id TEXT NOT NULL REFERENCES spaces (id),
+    integration_id TEXT NOT NULL REFERENCES integrations (id),
+    account_id TEXT NOT NULL,
+    granted_scopes TEXT NOT NULL,
+    -- The space's owner when the grant was given (B10).
+    owner_id TEXT NOT NULL,
+    granted_at INTEGER NOT NULL,
+    last_used_at INTEGER,
+    UNIQUE (user_id, space_id, integration_id)
+) STRICT;
+CREATE INDEX grants_space_id ON grants (space_id);
+CREATE INDEX grants_integration_id ON grants (integration_id);
+
+CREATE TABLE space_hub (
+    space_id TEXT PRIMARY KEY NOT NULL REFERENCES spaces (id),
+    updated_at INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    self_access INTEGER NOT NULL DEFAULT 0,
+    -- The parts of the state the owner put in place or approved (B13):
+    -- the active version, a digest of the settings, the secrets' revision.
+    approved_version_id TEXT,
+    approved_settings TEXT,
+    approved_secrets_revision INTEGER,
+    approved_by TEXT,
+    approved_at INTEGER
+) STRICT;

@@ -11,13 +11,16 @@ use axum::response::Response;
 use openseat_auth::access::{self, SpaceAccess, Who};
 use openseat_deploy::SettingsOutcome;
 use openseat_store::model;
-use openseat_store::repo::{AccessRepo, DeploymentRepo, SpaceRepo, StoreError, UserRepo};
+use openseat_store::repo::{
+    AccessRepo, DeploymentRepo, IntegrationRepo, SpaceRepo, StoreError, UserRepo,
+};
 use openseat_types::api::spaces::{
     CreateSpace, CurrentOutput, LastRun, Space, SpaceKind, SpaceListQuery, SpaceState,
     SpaceSummary, UpdateSpace,
 };
 use openseat_types::api::tokens::Needed;
 use openseat_types::api::{Page, Timestamp};
+use openseat_types::id::UserId;
 use openseat_types::project::Visibility;
 use openseat_types::{Error, ErrorCode};
 use std::sync::Arc;
@@ -76,7 +79,12 @@ async fn job_of(app: &App, space: &model::Space) -> ApiResult<Option<openseat_de
     Ok(app.deployer.job_status(space).await?)
 }
 
-pub async fn space_out(app: &App, space: model::Space) -> ApiResult<Space> {
+/// The space as `viewer` sees it: its owner also sees whether its state
+/// is approved (B13).
+pub async fn space_out(app: &App, space: model::Space, viewer: UserId) -> ApiResult<Space> {
+    let hub = app.store.space_hub(space.id).await?;
+    let owner_approval =
+        (viewer == space.owner_id).then(|| openseat_deploy::approval::view(&hub.approved, &space));
     let job = job_of(app, &space).await?;
     let (state, next_probe_at) = match &job {
         Some(job) => (job.state, None),
@@ -113,6 +121,8 @@ pub async fn space_out(app: &App, space: model::Space) -> ApiResult<Space> {
         name: space.name,
         title: space.title,
         settings: space.settings,
+        self_access: hub.self_access,
+        owner_approval,
         revision: space.revision,
         created_at: Timestamp::from_millis(space.created_at),
         updated_at: Timestamp::from_millis(space.updated_at),
@@ -274,7 +284,7 @@ pub async fn create(
         return Err(StoreError::NameTaken.into());
     }
     app.space_changed(&space);
-    Ok(created(&space_out(&app, space).await?))
+    Ok(created(&space_out(&app, space, caller.user_id()).await?))
 }
 
 pub async fn get(
@@ -283,7 +293,7 @@ pub async fn get(
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Viewer, Needed::Read).await?;
-    Ok(ok(&space_out(&app, granted.space).await?))
+    Ok(ok(&space_out(&app, granted.space, caller.user_id()).await?))
 }
 
 pub async fn update(
@@ -322,11 +332,13 @@ pub async fn update(
             .await?;
         app.space_changed(&space);
         return match outcome {
-            SettingsOutcome::Applied(space) => Ok(ok(&space_out(&app, *space).await?)),
+            SettingsOutcome::Applied(space) => {
+                Ok(ok(&space_out(&app, *space, caller.user_id()).await?))
+            }
             SettingsOutcome::Change(change) => Ok(accepted(&change_out(&app, change, &space.name))),
         };
     }
-    Ok(ok(&space_out(&app, space).await?))
+    Ok(ok(&space_out(&app, space, caller.user_id()).await?))
 }
 
 pub async fn delete(

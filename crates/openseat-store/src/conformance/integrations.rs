@@ -261,3 +261,234 @@ pub async fn sources_and_removal<S: Store>(store: &S) {
     assert_eq!(store.integration(github.id).await.unwrap(), None);
     assert!(!store.delete_source(sales.id).await.unwrap());
 }
+
+fn grant_of(
+    user: &crate::model::User,
+    space: &crate::model::Space,
+    integration: &Integration,
+) -> crate::model::Grant {
+    crate::model::Grant {
+        id: openseat_types::id::GrantId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        user_id: user.id,
+        space_id: space.id,
+        integration_id: integration.id,
+        account_id: "42".to_owned(),
+        granted_scopes: vec!["repo".to_owned()],
+        owner_id: space.owner_id,
+        granted_at: T0,
+        last_used_at: None,
+    }
+}
+
+fn attachment_of(
+    space: &crate::model::Space,
+    integration: &Integration,
+    way: openseat_types::api::hub_socket::AttachedAs,
+    by: &crate::model::User,
+) -> crate::model::Attachment {
+    crate::model::Attachment {
+        space_id: space.id,
+        integration_id: integration.id,
+        attached_as: way,
+        attached_by: by.id,
+        attached_at: T0,
+    }
+}
+
+/// Attaching, grants and their replacement.
+pub async fn attachments_and_grants<S: Store>(store: &S) {
+    use openseat_types::api::hub_socket::AttachedAs;
+    let bob = user("bob");
+    let ada = user("ada");
+    for u in [&bob, &ada] {
+        store.insert_user(u).await.unwrap();
+    }
+    let team = space("team", &bob);
+    store.insert_space(&team).await.unwrap();
+    let github = integration("github");
+    store.insert_integration(&github).await.unwrap();
+
+    assert_eq!(store.attachments(team.id).await.unwrap(), []);
+    let viewer = attachment_of(&team, &github, AttachedAs::Viewer, &bob);
+    store.put_attachment(&viewer).await.unwrap();
+    assert_eq!(
+        store.attachment(team.id, github.id).await.unwrap(),
+        Some(viewer.clone())
+    );
+
+    let grant = grant_of(&ada, &team, &github);
+    store.put_grant(&grant).await.unwrap();
+    assert_eq!(
+        store.grant(ada.id, team.id, github.id).await.unwrap(),
+        Some(grant.clone())
+    );
+    store.touch_grant(grant.id, T0 + 5).await.unwrap();
+    let touched = store.grant_by_id(grant.id).await.unwrap().unwrap();
+    assert_eq!(touched.last_used_at, Some(T0 + 5));
+    // A new grant for the same space and integration replaces the old.
+    let again = grant_of(&ada, &team, &github);
+    store.put_grant(&again).await.unwrap();
+    assert_eq!(store.grant_by_id(grant.id).await.unwrap(), None);
+    assert_eq!(store.grants_of_user(ada.id).await.unwrap(), [again.clone()]);
+
+    // Attaching again the same way keeps the grants; another way ends them.
+    store.put_attachment(&viewer).await.unwrap();
+    assert!(store.grant_by_id(again.id).await.unwrap().is_some());
+    store
+        .put_attachment(&attachment_of(&team, &github, AttachedAs::Owner, &bob))
+        .await
+        .unwrap();
+    assert_eq!(store.grant_by_id(again.id).await.unwrap(), None);
+    assert_eq!(
+        store
+            .attachment(team.id, github.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .attached_as,
+        AttachedAs::Owner
+    );
+
+    // Withdrawing returns the grant once.
+    let third = grant_of(&ada, &team, &github);
+    store.put_grant(&third).await.unwrap();
+    assert_eq!(
+        store.delete_grant(third.id).await.unwrap(),
+        Some(third.clone())
+    );
+    assert_eq!(store.delete_grant(third.id).await.unwrap(), None);
+}
+
+/// Each removal of B10 takes the grants, and the attachments, with it.
+pub async fn what_removes_grants_and_attachments<S: Store>(store: &S) {
+    use openseat_types::api::hub_socket::AttachedAs;
+    let bob = user("bob");
+    let ada = user("ada");
+    let eve = user("eve");
+    for u in [&bob, &ada, &eve] {
+        store.insert_user(u).await.unwrap();
+    }
+    let team = space("team", &bob);
+    let other = space("other", &bob);
+    for s in [&team, &other] {
+        store.insert_space(s).await.unwrap();
+    }
+    let github = integration("github");
+    let gitlab = integration("gitlab");
+    for i in [&github, &gitlab] {
+        store.insert_integration(i).await.unwrap();
+    }
+    for c in [connection(&ada, &github), connection(&eve, &github)] {
+        store.put_connection(&c).await.unwrap();
+    }
+
+    // Detaching removes the grants for that space and integration only.
+    for (s, i) in [(&team, &github), (&team, &gitlab), (&other, &github)] {
+        store
+            .put_attachment(&attachment_of(s, i, AttachedAs::Viewer, &bob))
+            .await
+            .unwrap();
+    }
+    let a1 = grant_of(&ada, &team, &github);
+    let a2 = grant_of(&ada, &team, &gitlab);
+    let a3 = grant_of(&ada, &other, &github);
+    let e1 = grant_of(&eve, &team, &github);
+    for g in [&a1, &a2, &a3, &e1] {
+        store.put_grant(g).await.unwrap();
+    }
+    assert!(store.delete_attachment(team.id, github.id).await.unwrap());
+    assert!(!store.delete_attachment(team.id, github.id).await.unwrap());
+    assert_eq!(store.grant_by_id(a1.id).await.unwrap(), None);
+    assert_eq!(store.grant_by_id(e1.id).await.unwrap(), None);
+    assert!(store.grant_by_id(a2.id).await.unwrap().is_some());
+    assert!(store.grant_by_id(a3.id).await.unwrap().is_some());
+
+    // Disconnecting removes the user's grants for that integration.
+    store.delete_connection(ada.id, github.id).await.unwrap();
+    assert_eq!(store.grant_by_id(a3.id).await.unwrap(), None);
+    assert!(store.grant_by_id(a2.id).await.unwrap().is_some());
+
+    // A new owner: grants lapse, `owner` attachments go, others stay.
+    store
+        .put_attachment(&attachment_of(&team, &github, AttachedAs::Owner, &bob))
+        .await
+        .unwrap();
+    store
+        .set_approved(
+            team.id,
+            &crate::model::Approved {
+                settings: Some("x".to_owned()),
+                ..Default::default()
+            },
+            T0,
+        )
+        .await
+        .unwrap();
+    store.owner_changed(team.id).await.unwrap();
+    assert_eq!(store.grant_by_id(a2.id).await.unwrap(), None);
+    assert_eq!(store.attachment(team.id, github.id).await.unwrap(), None);
+    assert!(
+        store
+            .attachment(team.id, gitlab.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        store.space_hub(team.id).await.unwrap().approved,
+        crate::model::Approved::default()
+    );
+
+    // Removing the integration removes its attachments and grants.
+    let a4 = grant_of(&eve, &other, &github);
+    store.put_grant(&a4).await.unwrap();
+    store.delete_integration(github.id).await.unwrap();
+    assert_eq!(store.grant_by_id(a4.id).await.unwrap(), None);
+    assert_eq!(store.attachment(other.id, github.id).await.unwrap(), None);
+
+    // Removing a user, or a space, removes theirs.
+    let a5 = grant_of(&eve, &team, &gitlab);
+    store.put_grant(&a5).await.unwrap();
+    let eve = store.user(eve.id).await.unwrap().unwrap();
+    store.delete_user(eve.id, eve.revision).await.unwrap();
+    assert_eq!(store.grant_by_id(a5.id).await.unwrap(), None);
+    let a6 = grant_of(&ada, &team, &gitlab);
+    store.put_grant(&a6).await.unwrap();
+    store.set_self_access(team.id, true, T0).await.unwrap();
+    let team = store.space(team.id).await.unwrap().unwrap();
+    store.delete_space(team.id, team.revision).await.unwrap();
+    assert_eq!(store.grant_by_id(a6.id).await.unwrap(), None);
+    assert_eq!(store.attachments(team.id).await.unwrap(), []);
+    assert!(!store.space_hub(team.id).await.unwrap().self_access);
+}
+
+/// Self-access and the approved state of a space.
+pub async fn self_access_and_approval<S: Store>(store: &S) {
+    let bob = user("bob");
+    store.insert_user(&bob).await.unwrap();
+    let team = space("team", &bob);
+    store.insert_space(&team).await.unwrap();
+    assert_eq!(
+        store.space_hub(team.id).await.unwrap(),
+        crate::model::SpaceHub::default()
+    );
+    store.set_self_access(team.id, true, T0).await.unwrap();
+    assert!(store.space_hub(team.id).await.unwrap().self_access);
+    let approved = crate::model::Approved {
+        version_id: Some(openseat_types::id::VersionId::new()),
+        settings: Some("digest".to_owned()),
+        secrets_revision: Some(3),
+        by: Some(bob.id),
+        at: Some(T0),
+    };
+    store.set_approved(team.id, &approved, T0).await.unwrap();
+    let hub = store.space_hub(team.id).await.unwrap();
+    assert_eq!(hub.approved, approved);
+    // Setting one does not change the other.
+    assert!(hub.self_access);
+    store.set_self_access(team.id, false, T0).await.unwrap();
+    assert_eq!(store.space_hub(team.id).await.unwrap().approved, approved);
+}

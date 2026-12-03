@@ -1,0 +1,260 @@
+//! Approval of a space's state by its owner (stage 2b, B13).
+//!
+//! A job may obtain its owner's token from an external service only while
+//! the space's state is one the owner put in place or approved. The state
+//! has three parts, each approved on its own:
+//!
+//! *   the active version, approved when the owner's deployment or
+//!     rollback activates it;
+//! *   the space's own settings, approved when the owner changes them, and
+//!     with the version, since a deployment and a rollback set them;
+//! *   the secrets, by their revision, approved when the owner changes one.
+//!
+//! A change by anyone else leaves the approved parts as they were, so the
+//! state no longer matches until the owner approves it
+//! (`openseat integrations approve`). A part the owner never approved is
+//! filled with the current value when the owner next changes any part:
+//! that change puts the whole state in place as it then is.
+
+use openseat_store::model::{Approved, Millis, Space};
+use openseat_store::repo::{IntegrationRepo, StoreResult};
+use openseat_types::api::hub_socket::OwnerApproval;
+use openseat_types::id::{UserId, VersionId};
+use openseat_types::settings::SpaceSettings;
+use sha2::{Digest, Sha256};
+
+/// What an action changed of a space's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// A deployment or a rollback: the version and the settings.
+    Version,
+    Settings,
+    Secrets,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A digest of the space's own settings.
+pub fn settings_digest(settings: &SpaceSettings) -> String {
+    let text = serde_json::to_string(settings).expect("settings serialise to JSON");
+    hex(&Sha256::digest(text.as_bytes()))
+}
+
+/// A digest of a whole state, for display.
+pub fn state_digest(version: Option<VersionId>, settings: &str, secrets_revision: i64) -> String {
+    let text = format!(
+        "{}\n{settings}\n{secrets_revision}",
+        version.map(|v| v.to_string()).unwrap_or_default()
+    );
+    hex(&Sha256::digest(text.as_bytes()))
+}
+
+/// Whether `approved` covers the state of `space` with `version` active.
+/// `version` is the unit's version, which for a run of a deployment may
+/// differ from the space's active one.
+pub fn is_approved(approved: &Approved, space: &Space, version: Option<VersionId>) -> bool {
+    version.is_some()
+        && approved.version_id == version
+        && approved.settings.as_deref() == Some(settings_digest(&space.settings).as_str())
+        && approved.secrets_revision == Some(space.secrets_revision)
+}
+
+/// The approval as the API shows it.
+pub fn view(approved: &Approved, space: &Space) -> OwnerApproval {
+    let current = state_digest(
+        space.active_version_id,
+        &settings_digest(&space.settings),
+        space.secrets_revision,
+    );
+    let approved_state = match (&approved.settings, approved.secrets_revision) {
+        (Some(settings), Some(secrets)) if approved.version_id.is_some() => {
+            Some(state_digest(approved.version_id, settings, secrets))
+        }
+        _ => None,
+    };
+    OwnerApproval {
+        approved: is_approved(approved, space, space.active_version_id),
+        approved_state,
+        current_state: current,
+    }
+}
+
+/// The approval after `actor` changed `part` of `space`, which is the
+/// space as it is after the change. `None` when nothing changes: the
+/// actor is not the owner.
+pub fn after_change(
+    approved: &Approved,
+    space: &Space,
+    actor: UserId,
+    part: Part,
+    now: Millis,
+) -> Option<Approved> {
+    if actor != space.owner_id {
+        return None;
+    }
+    let mut next = approved.clone();
+    let settings = settings_digest(&space.settings);
+    match part {
+        Part::Version => {
+            next.version_id = space.active_version_id;
+            next.settings = Some(settings.clone());
+        }
+        Part::Settings => next.settings = Some(settings.clone()),
+        Part::Secrets => next.secrets_revision = Some(space.secrets_revision),
+    }
+    // What the owner never approved is put in place by this change.
+    if next.version_id.is_none() {
+        next.version_id = space.active_version_id;
+    }
+    if next.settings.is_none() {
+        next.settings = Some(settings);
+    }
+    if next.secrets_revision.is_none() {
+        next.secrets_revision = Some(space.secrets_revision);
+    }
+    next.by = Some(actor);
+    next.at = Some(now);
+    Some(next)
+}
+
+/// The whole current state, approved by `by`.
+pub fn everything(space: &Space, by: UserId, now: Millis) -> Approved {
+    Approved {
+        version_id: space.active_version_id,
+        settings: Some(settings_digest(&space.settings)),
+        secrets_revision: Some(space.secrets_revision),
+        by: Some(by),
+        at: Some(now),
+    }
+}
+
+/// Records what the owner changed. Called after a change succeeded, with
+/// the space as stored afterwards.
+pub async fn record<S: IntegrationRepo>(
+    store: &S,
+    space: &Space,
+    actor: UserId,
+    part: Part,
+    now: Millis,
+) -> StoreResult<()> {
+    if actor != space.owner_id {
+        return Ok(());
+    }
+    let hub = store.space_hub(space.id).await?;
+    if let Some(next) = after_change(&hub.approved, space, actor, part, now) {
+        store.set_approved(space.id, &next, now).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openseat_store::model::SpaceKind;
+    use openseat_types::id::{SpaceId, UserId};
+    use openseat_types::project::Visibility;
+
+    fn space(owner: UserId) -> Space {
+        Space {
+            id: SpaceId::new(),
+            created_at: 0,
+            updated_at: 0,
+            revision: 1,
+            name: "nightly".parse().unwrap(),
+            content_type: "script-python".into(),
+            kind: SpaceKind::Job,
+            title: None,
+            owner_id: owner,
+            visibility: Visibility::Private,
+            settings: SpaceSettings::default(),
+            active_version_id: Some(VersionId::new()),
+            secrets_revision: 1,
+            node_id: "n".into(),
+        }
+    }
+
+    #[test]
+    fn nothing_is_approved_until_the_owner_acts() {
+        let owner = UserId::new();
+        let space = space(owner);
+        assert!(!is_approved(
+            &Approved::default(),
+            &space,
+            space.active_version_id
+        ));
+        let all = everything(&space, owner, 5);
+        assert!(is_approved(&all, &space, space.active_version_id));
+        assert!(view(&all, &space).approved);
+        assert_eq!(
+            view(&all, &space).approved_state.as_deref(),
+            Some(view(&all, &space).current_state.as_str())
+        );
+    }
+
+    #[test]
+    fn a_change_by_someone_else_withdraws_the_approval_until_the_owner_approves() {
+        let owner = UserId::new();
+        let collaborator = UserId::new();
+        let mut current = space(owner);
+        let approved = everything(&current, owner, 1);
+
+        // A collaborator's deployment: a new version.
+        let mut deployed = current.clone();
+        deployed.active_version_id = Some(VersionId::new());
+        assert_eq!(
+            after_change(&approved, &deployed, collaborator, Part::Version, 2),
+            None
+        );
+        assert!(!is_approved(
+            &approved,
+            &deployed,
+            deployed.active_version_id
+        ));
+
+        // A collaborator's secret.
+        let mut secret = current.clone();
+        secret.secrets_revision += 1;
+        assert!(!is_approved(&approved, &secret, secret.active_version_id));
+
+        // A collaborator's setting.
+        let mut setting = current.clone();
+        setting.settings.capacity.max_instances = Some(2);
+        assert!(!is_approved(&approved, &setting, setting.active_version_id));
+
+        // A collaborator's rollback to a version the owner never approved.
+        let mut rolled = current.clone();
+        rolled.active_version_id = Some(VersionId::new());
+        assert!(!is_approved(&approved, &rolled, rolled.active_version_id));
+
+        // The owner's own change of a secret approves that part only.
+        current.secrets_revision += 1;
+        let after = after_change(&approved, &current, owner, Part::Secrets, 3).unwrap();
+        assert!(is_approved(&after, &current, current.active_version_id));
+        let mut both = current.clone();
+        both.active_version_id = Some(VersionId::new());
+        both.secrets_revision += 1;
+        let owner_secret = after_change(&after, &both, owner, Part::Secrets, 4).unwrap();
+        // The version a collaborator put in place is still not approved.
+        assert!(!is_approved(&owner_secret, &both, both.active_version_id));
+    }
+
+    #[test]
+    fn a_run_of_another_version_than_the_approved_one_is_not_approved() {
+        let owner = UserId::new();
+        let space = space(owner);
+        let approved = everything(&space, owner, 1);
+        assert!(!is_approved(&approved, &space, Some(VersionId::new())));
+        assert!(!is_approved(&approved, &space, None));
+    }
+
+    #[test]
+    fn the_owners_first_change_puts_the_whole_state_in_place() {
+        let owner = UserId::new();
+        let space = space(owner);
+        let after = after_change(&Approved::default(), &space, owner, Part::Settings, 1).unwrap();
+        assert!(is_approved(&after, &space, space.active_version_id));
+        assert_eq!(after.by, Some(owner));
+    }
+}

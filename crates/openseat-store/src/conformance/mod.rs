@@ -61,6 +61,9 @@ where
     crud::environments(&open().await).await;
     integrations::integrations_and_connections(&open().await).await;
     integrations::sources_and_removal(&open().await).await;
+    integrations::attachments_and_grants(&open().await).await;
+    integrations::what_removes_grants_and_attachments(&open().await).await;
+    integrations::self_access_and_approval(&open().await).await;
     crud::deleting_a_space_with_all_it_owns(&open().await).await;
     crud::deleting_a_user(&open().await).await;
     concurrency::one_lease_two_holders(&open().await).await;

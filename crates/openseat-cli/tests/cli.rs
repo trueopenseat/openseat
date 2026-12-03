@@ -68,6 +68,8 @@ fn space(revision: i64, active_version: Option<u32>) -> Space {
         current_output: None,
         last_run: None,
         settings: Default::default(),
+        self_access: false,
+        owner_approval: None,
         revision,
         created_at: ts(),
         updated_at: ts(),

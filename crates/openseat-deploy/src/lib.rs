@@ -20,6 +20,7 @@
 //! [`Deployer::wanted_specs`] and hands the result to the dispatcher's
 //! `adopt`.
 
+pub mod approval;
 pub mod bundle;
 pub mod change;
 pub mod config;

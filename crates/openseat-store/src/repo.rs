@@ -13,19 +13,19 @@
 //!   at `now` if `expires_at > now`.
 
 use crate::model::{
-    AccessRule, Address, AddressAdded, AttemptPolicy, AuthCode, Bundle, Change, ChangeState,
-    Connection, ContentSession, Deployment, DeploymentSource, DeploymentState, DeviceCode,
-    DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit, Environment, EnvironmentState, Group,
-    Identity, IdentityId, Integration, Lease, LoginAttempt, LoginReservation, Millis, Output,
-    Principal, ProviderRecord, Run, SealedTokens, Secret, SecretChange, Session, Source, Space,
-    Token, User, Version,
+    AccessRule, Address, AddressAdded, Approved, Attachment, AttemptPolicy, AuthCode, Bundle,
+    Change, ChangeState, Connection, ContentSession, Deployment, DeploymentSource, DeploymentState,
+    DeviceCode, DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit, Environment,
+    EnvironmentState, Grant, Group, Identity, IdentityId, Integration, Lease, LoginAttempt,
+    LoginReservation, Millis, Output, Principal, ProviderRecord, Run, SealedTokens, Secret,
+    SecretChange, Session, Source, Space, SpaceHub, Token, User, Version,
 };
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::runs::RunState;
 use openseat_types::event::Event;
 use openseat_types::id::{
-    AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, EventId, GroupId,
-    IntegrationId, OutputId, RunId, SessionId, SpaceId, TokenId, UserId, VersionId,
+    AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, EventId, GrantId,
+    GroupId, IntegrationId, OutputId, RunId, SessionId, SpaceId, TokenId, UserId, VersionId,
 };
 use openseat_types::{Error, ErrorCode};
 use std::fmt;
@@ -371,6 +371,12 @@ pub trait SessionRepo: Send + Sync {
     fn content_session_by_hash(
         &self,
         value_hash: &str,
+    ) -> impl Future<Output = StoreResult<Option<ContentSession>>> + Send;
+    /// A content session by its id, for the identity token presented on a
+    /// Hub socket.
+    fn content_session(
+        &self,
+        id: crate::model::ContentSessionId,
     ) -> impl Future<Output = StoreResult<Option<ContentSession>>> + Send;
     /// Ends every content session of a space, for a change of its access.
     /// Returns how many.
@@ -925,6 +931,65 @@ pub trait IntegrationRepo: Send + Sync {
         &self,
         version: VersionId,
     ) -> impl Future<Output = StoreResult<Option<DeploymentSource>>> + Send;
+
+    /// The integrations attached to a space (stage 2b, milestone 2b.3).
+    fn attachments(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Vec<Attachment>>> + Send;
+    fn attachment(
+        &self,
+        space: SpaceId,
+        integration: IntegrationId,
+    ) -> impl Future<Output = StoreResult<Option<Attachment>>> + Send;
+    /// Attaches an integration, replacing how it was attached before. A
+    /// change of the way removes the grants given for it.
+    fn put_attachment(
+        &self,
+        attachment: &Attachment,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Detaches an integration and removes the grants given for it (B10).
+    /// Returns whether it was attached.
+    fn delete_attachment(
+        &self,
+        space: SpaceId,
+        integration: IntegrationId,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// After a space got a new owner: its grants lapse and its attachments
+    /// as `owner` are removed (B10, §6).
+    fn owner_changed(&self, space: SpaceId) -> impl Future<Output = StoreResult<()>> + Send;
+
+    fn grant(
+        &self,
+        user: UserId,
+        space: SpaceId,
+        integration: IntegrationId,
+    ) -> impl Future<Output = StoreResult<Option<Grant>>> + Send;
+    fn grant_by_id(&self, id: GrantId) -> impl Future<Output = StoreResult<Option<Grant>>> + Send;
+    fn grants_of_user(&self, user: UserId) -> impl Future<Output = StoreResult<Vec<Grant>>> + Send;
+    /// Stores a grant, replacing the user's grant for the same space and
+    /// integration.
+    fn put_grant(&self, grant: &Grant) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Removes a grant. Returns it, if it existed.
+    fn delete_grant(&self, id: GrantId) -> impl Future<Output = StoreResult<Option<Grant>>> + Send;
+    /// Records that a token was handed out for the grant.
+    fn touch_grant(&self, id: GrantId, now: Millis)
+    -> impl Future<Output = StoreResult<()>> + Send;
+
+    /// The Hub-socket state of a space; the default if none was stored.
+    fn space_hub(&self, space: SpaceId) -> impl Future<Output = StoreResult<SpaceHub>> + Send;
+    fn set_self_access(
+        &self,
+        space: SpaceId,
+        on: bool,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn set_approved(
+        &self,
+        space: SpaceId,
+        approved: &Approved,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
 
     /// Every space secret, for re-sealing under a new key.
     fn list_all_secrets(&self) -> impl Future<Output = StoreResult<Vec<Secret>>> + Send;

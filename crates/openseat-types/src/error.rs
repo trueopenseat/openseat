@@ -140,6 +140,18 @@ codes! {
     SourceTooLarge => "source.too_large", Some(413), Bundle;
     SourceRejected => "source.rejected", Some(422), Bundle;
     SourceUnavailable => "source.unavailable", Some(502), Operator;
+    // Stage 2b, the Hub socket.
+    IntegrationAttachRefused => "integration.attach_refused", Some(409), Caller;
+    IntegrationNotAttached => "integration.not_attached", Some(403), Caller;
+    IntegrationIdentityInvalid => "integration.identity_invalid", Some(403), Caller;
+    IntegrationNotConnected => "integration.not_connected", Some(409), Caller;
+    IntegrationReconnectNeeded => "integration.reconnect_needed", Some(409), Caller;
+    IntegrationConsentNeeded => "integration.consent_needed", Some(409), Caller;
+    IntegrationOwnerApprovalNeeded => "integration.owner_approval_needed", Some(409), Caller;
+    IntegrationUnavailable => "integration.unavailable", Some(503), Operator;
+    HubSelfAccessOff => "hub.self_access_off", Some(403), Caller;
+    RequestTooLarge => "request.too_large", Some(413), Caller;
+    RequestRateLimited => "request.rate_limited", Some(429), Caller;
 }
 
 /// A text that is not one of the known codes.
@@ -222,7 +234,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 76);
+        assert_eq!(seen.len(), 87);
     }
 
     #[test]

@@ -5,11 +5,14 @@ use super::{
     SqliteStore, execute, fetch_list, fetch_opt, get, json, map_error, parsed, unmatched, word,
 };
 use crate::model::{
-    Connection, DeploymentSource, Integration, Millis, SealedTokens, Secret, Source,
+    Approved, Attachment, Connection, DeploymentSource, Grant, Integration, Millis, SealedTokens,
+    Secret, Source, SpaceHub,
 };
 use crate::repo::{IntegrationRepo, StoreError, StoreResult};
 use openseat_types::api::integrations::{ConnectionState, IntegrationKind, Template};
-use openseat_types::id::{ConnectionId, DeploymentId, IntegrationId, SpaceId, UserId, VersionId};
+use openseat_types::id::{
+    ConnectionId, DeploymentId, GrantId, IntegrationId, SpaceId, UserId, VersionId,
+};
 use sqlx::sqlite::SqliteRow;
 
 fn to_json<T: serde::Serialize>(value: &T) -> String {
@@ -237,6 +240,8 @@ impl IntegrationRepo for SqliteStore {
         )
         .await?;
         for sql in [
+            "DELETE FROM grants WHERE integration_id = ?",
+            "DELETE FROM space_integrations WHERE integration_id = ?",
             "DELETE FROM sources WHERE integration_id = ?",
             "DELETE FROM connections WHERE integration_id = ?",
             "DELETE FROM integrations WHERE id = ?",
@@ -428,6 +433,15 @@ impl IntegrationRepo for SqliteStore {
         )
         .await?;
         if let Some(stored) = &stored {
+            // The user's grants for the integration go with the
+            // connection (B10).
+            execute(
+                sqlx::query("DELETE FROM grants WHERE user_id = ? AND integration_id = ?")
+                    .bind(user.to_string())
+                    .bind(integration.to_string()),
+                &mut *tx,
+            )
+            .await?;
             execute(
                 sqlx::query("DELETE FROM connections WHERE id = ?").bind(stored.id.to_string()),
                 &mut *tx,
@@ -542,6 +556,67 @@ impl IntegrationRepo for SqliteStore {
         )
         .await?;
         Ok(found.flatten())
+    }
+
+    async fn attachments(&self, space: SpaceId) -> StoreResult<Vec<Attachment>> {
+        self.hub_attachments(space).await
+    }
+    async fn attachment(
+        &self,
+        space: SpaceId,
+        integration: IntegrationId,
+    ) -> StoreResult<Option<Attachment>> {
+        self.hub_attachment(space, integration).await
+    }
+    async fn put_attachment(&self, attachment: &Attachment) -> StoreResult<()> {
+        self.hub_put_attachment(attachment).await
+    }
+    async fn delete_attachment(
+        &self,
+        space: SpaceId,
+        integration: IntegrationId,
+    ) -> StoreResult<bool> {
+        self.hub_delete_attachment(space, integration).await
+    }
+    async fn owner_changed(&self, space: SpaceId) -> StoreResult<()> {
+        self.hub_owner_changed(space).await
+    }
+    async fn grant(
+        &self,
+        user: UserId,
+        space: SpaceId,
+        integration: IntegrationId,
+    ) -> StoreResult<Option<Grant>> {
+        self.hub_grant(user, space, integration).await
+    }
+    async fn grant_by_id(&self, id: GrantId) -> StoreResult<Option<Grant>> {
+        self.hub_grant_by_id(id).await
+    }
+    async fn grants_of_user(&self, user: UserId) -> StoreResult<Vec<Grant>> {
+        self.hub_grants_of_user(user).await
+    }
+    async fn put_grant(&self, grant: &Grant) -> StoreResult<()> {
+        self.hub_put_grant(grant).await
+    }
+    async fn delete_grant(&self, id: GrantId) -> StoreResult<Option<Grant>> {
+        self.hub_delete_grant(id).await
+    }
+    async fn touch_grant(&self, id: GrantId, now: Millis) -> StoreResult<()> {
+        self.hub_touch_grant(id, now).await
+    }
+    async fn space_hub(&self, space: SpaceId) -> StoreResult<SpaceHub> {
+        self.hub_space(space).await
+    }
+    async fn set_self_access(&self, space: SpaceId, on: bool, now: Millis) -> StoreResult<()> {
+        self.hub_set_self_access(space, on, now).await
+    }
+    async fn set_approved(
+        &self,
+        space: SpaceId,
+        approved: &Approved,
+        now: Millis,
+    ) -> StoreResult<()> {
+        self.hub_set_approved(space, approved, now).await
     }
 
     async fn list_all_secrets(&self) -> StoreResult<Vec<Secret>> {

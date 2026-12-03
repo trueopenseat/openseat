@@ -1,12 +1,13 @@
 //! Row types, shared by every implementation.
 
 use openseat_types::api::addresses::AddressKind;
+use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::api::integrations::{ConnectionState, Endpoints, IntegrationKind, Template};
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::id::{
-    AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, GroupId, InstanceId,
-    IntegrationId, InvalidId, OutputId, RunId, SessionId, SpaceId, SpaceName, TokenId, UserId,
-    VersionId,
+    AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, GrantId, GroupId,
+    InstanceId, IntegrationId, InvalidId, OutputId, RunId, SessionId, SpaceId, SpaceName, TokenId,
+    UserId, VersionId,
 };
 use openseat_types::plan::VersionPlan;
 use openseat_types::project::Visibility;
@@ -775,4 +776,53 @@ pub struct DeploymentSource {
     pub repository: String,
     pub git_ref: String,
     pub commit: String,
+}
+
+/// An integration attached to a space (stage 2b, milestone 2b.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attachment {
+    pub space_id: SpaceId,
+    pub integration_id: IntegrationId,
+    pub attached_as: AttachedAs,
+    pub attached_by: UserId,
+    pub attached_at: Millis,
+}
+
+/// A viewer's consent for one space and one integration (B10).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grant {
+    pub id: GrantId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub user_id: UserId,
+    pub space_id: SpaceId,
+    pub integration_id: IntegrationId,
+    /// The external account it was given for.
+    pub account_id: String,
+    /// The scopes the connection had when it was given.
+    pub granted_scopes: Vec<String>,
+    /// The space's owner when it was given.
+    pub owner_id: UserId,
+    pub granted_at: Millis,
+    pub last_used_at: Option<Millis>,
+}
+
+/// The parts of a space's state its owner put in place or approved (B13).
+/// A part that is `None` was never approved.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Approved {
+    pub version_id: Option<VersionId>,
+    /// A digest of the space's own settings.
+    pub settings: Option<String>,
+    pub secrets_revision: Option<i64>,
+    pub by: Option<UserId>,
+    pub at: Option<Millis>,
+}
+
+/// What a space's own row does not hold about its Hub socket.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpaceHub {
+    pub self_access: bool,
+    pub approved: Approved,
 }

@@ -210,6 +210,21 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(change)
     }
 
+    /// What the owner changed counts as approved for the owner's token
+    /// (B13). A failure to record it is logged: the approval then stays
+    /// as it was, which withholds the token, never releases it.
+    async fn record_change_approval(&self, change: &Change, part: crate::approval::Part) {
+        let Ok(space) = self.space(change.space_id).await else {
+            return;
+        };
+        if let Err(e) =
+            crate::approval::record(&*self.inner.store, &space, change.user_id, part, self.now())
+                .await
+        {
+            tracing::warn!(space = %space.name, "the owner's approval was not recorded: {e}");
+        }
+    }
+
     async fn run_change(&self, mut change: Change, work: Work) {
         let inner = &self.inner;
         let gate = self.gate(change.space_id);
@@ -224,7 +239,19 @@ impl<S: Store + 'static> Deployer<S> {
         {
             Ok(stored) => {
                 change = stored;
-                self.apply(&change, work).await
+                let part = match &work {
+                    Work::Settings { .. } => Some(crate::approval::Part::Settings),
+                    Work::Secret { .. } => Some(crate::approval::Part::Secrets),
+                    Work::Rollback { .. } => Some(crate::approval::Part::Version),
+                    _ => None,
+                };
+                let outcome = self.apply(&change, work).await;
+                if outcome.is_ok()
+                    && let Some(part) = part
+                {
+                    self.record_change_approval(&change, part).await;
+                }
+                outcome
             }
             Err(e) => Err(e.into()),
         };
@@ -652,6 +679,7 @@ impl<S: Store + 'static> Deployer<S> {
                 None,
                 json!({ "restart": false }),
             );
+            self.record_settings_approval(&stored, user).await;
             return Ok(SettingsOutcome::Applied(Box::new(stored)));
         }
         let Some(version) = self.active_version(&space).await? else {
@@ -667,6 +695,7 @@ impl<S: Store + 'static> Deployer<S> {
             let stored = self
                 .store_space(space_id, |s| s.settings = settings.clone())
                 .await?;
+            self.record_settings_approval(&stored, user).await;
             return Ok(SettingsOutcome::Applied(Box::new(stored)));
         };
         // The secrets do not matter for the comparison; they are the same
@@ -713,7 +742,23 @@ impl<S: Store + 'static> Deployer<S> {
             None,
             json!({ "restart": false }),
         );
+        self.record_settings_approval(&stored, user).await;
         Ok(SettingsOutcome::Applied(Box::new(stored)))
+    }
+
+    /// Records the owner's change of settings that took effect at once.
+    async fn record_settings_approval(&self, stored: &Space, user: UserId) {
+        if let Err(e) = crate::approval::record(
+            &*self.inner.store,
+            stored,
+            user,
+            crate::approval::Part::Settings,
+            self.now(),
+        )
+        .await
+        {
+            tracing::warn!(space = %stored.name, "the owner's approval was not recorded: {e}");
+        }
     }
 
     /// Sets a secret of the space. Without `force` the stored value

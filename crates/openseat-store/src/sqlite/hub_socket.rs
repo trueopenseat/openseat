@@ -1,0 +1,327 @@
+//! `space_integrations`, `grants` and `space_hub` (stage 2b, milestone
+//! 2b.3). They are part of [`IntegrationRepo`]; this file holds their
+//! statements.
+
+use super::{
+    SqliteStore, execute, fetch_list, fetch_opt, get, json, map_error, parsed, parsed_opt,
+};
+use crate::model::{Approved, Attachment, Grant, Millis, SpaceHub};
+use crate::repo::StoreResult;
+use openseat_types::api::hub_socket::AttachedAs;
+use openseat_types::id::{GrantId, IntegrationId, SpaceId, UserId};
+use sqlx::sqlite::SqliteRow;
+
+fn attachment_from(row: &SqliteRow) -> StoreResult<Attachment> {
+    Ok(Attachment {
+        space_id: parsed(row, "space_id")?,
+        integration_id: parsed(row, "integration_id")?,
+        attached_as: super::word(row, "attached_as", AttachedAs::parse)?,
+        attached_by: parsed(row, "attached_by")?,
+        attached_at: get(row, "attached_at")?,
+    })
+}
+
+fn grant_from(row: &SqliteRow) -> StoreResult<Grant> {
+    Ok(Grant {
+        id: parsed(row, "id")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+        revision: get(row, "revision")?,
+        user_id: parsed(row, "user_id")?,
+        space_id: parsed(row, "space_id")?,
+        integration_id: parsed(row, "integration_id")?,
+        account_id: get(row, "account_id")?,
+        granted_scopes: json(row, "granted_scopes")?,
+        owner_id: parsed(row, "owner_id")?,
+        granted_at: get(row, "granted_at")?,
+        last_used_at: get(row, "last_used_at")?,
+    })
+}
+
+fn space_hub_from(row: &SqliteRow) -> StoreResult<SpaceHub> {
+    let self_access: i64 = get(row, "self_access")?;
+    Ok(SpaceHub {
+        self_access: self_access != 0,
+        approved: Approved {
+            version_id: parsed_opt(row, "approved_version_id")?,
+            settings: get(row, "approved_settings")?,
+            secrets_revision: get(row, "approved_secrets_revision")?,
+            by: parsed_opt(row, "approved_by")?,
+            at: get(row, "approved_at")?,
+        },
+    })
+}
+
+impl SqliteStore {
+    pub(super) async fn hub_attachments(&self, space: SpaceId) -> StoreResult<Vec<Attachment>> {
+        fetch_list(
+            sqlx::query("SELECT * FROM space_integrations WHERE space_id = ? ORDER BY attached_at")
+                .bind(space.to_string()),
+            &self.readers,
+            attachment_from,
+        )
+        .await
+    }
+
+    pub(super) async fn hub_attachment(
+        &self,
+        space: SpaceId,
+        integration: IntegrationId,
+    ) -> StoreResult<Option<Attachment>> {
+        fetch_opt(
+            sqlx::query(
+                "SELECT * FROM space_integrations WHERE space_id = ? AND integration_id = ?",
+            )
+            .bind(space.to_string())
+            .bind(integration.to_string()),
+            &self.readers,
+            attachment_from,
+        )
+        .await
+    }
+
+    pub(super) async fn hub_put_attachment(&self, a: &Attachment) -> StoreResult<()> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let before = fetch_opt(
+            sqlx::query(
+                "SELECT * FROM space_integrations WHERE space_id = ? AND integration_id = ?",
+            )
+            .bind(a.space_id.to_string())
+            .bind(a.integration_id.to_string()),
+            &mut *tx,
+            attachment_from,
+        )
+        .await?;
+        if before.is_some_and(|b| b.attached_as != a.attached_as) {
+            execute(
+                sqlx::query("DELETE FROM grants WHERE space_id = ? AND integration_id = ?")
+                    .bind(a.space_id.to_string())
+                    .bind(a.integration_id.to_string()),
+                &mut *tx,
+            )
+            .await?;
+        }
+        execute(
+            sqlx::query(
+                "INSERT INTO space_integrations (space_id, integration_id, attached_as,
+                    attached_by, attached_at)
+                 VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT (space_id, integration_id) DO UPDATE SET
+                    attached_as = excluded.attached_as, attached_by = excluded.attached_by,
+                    attached_at = excluded.attached_at",
+            )
+            .bind(a.space_id.to_string())
+            .bind(a.integration_id.to_string())
+            .bind(a.attached_as.as_str())
+            .bind(a.attached_by.to_string())
+            .bind(a.attached_at),
+            &mut *tx,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)
+    }
+
+    pub(super) async fn hub_delete_attachment(
+        &self,
+        space: SpaceId,
+        integration: IntegrationId,
+    ) -> StoreResult<bool> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        execute(
+            sqlx::query("DELETE FROM grants WHERE space_id = ? AND integration_id = ?")
+                .bind(space.to_string())
+                .bind(integration.to_string()),
+            &mut *tx,
+        )
+        .await?;
+        let removed = execute(
+            sqlx::query("DELETE FROM space_integrations WHERE space_id = ? AND integration_id = ?")
+                .bind(space.to_string())
+                .bind(integration.to_string()),
+            &mut *tx,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(removed > 0)
+    }
+
+    pub(super) async fn hub_owner_changed(&self, space: SpaceId) -> StoreResult<()> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        for sql in [
+            "DELETE FROM grants WHERE space_id = ?",
+            "DELETE FROM space_integrations WHERE space_id = ? AND attached_as = 'owner'",
+            "UPDATE space_hub SET approved_version_id = NULL, approved_settings = NULL,
+                approved_secrets_revision = NULL, approved_by = NULL, approved_at = NULL,
+                revision = revision + 1
+             WHERE space_id = ?",
+        ] {
+            execute(sqlx::query(sql).bind(space.to_string()), &mut *tx).await?;
+        }
+        tx.commit().await.map_err(map_error)
+    }
+
+    pub(super) async fn hub_grant(
+        &self,
+        user: UserId,
+        space: SpaceId,
+        integration: IntegrationId,
+    ) -> StoreResult<Option<Grant>> {
+        fetch_opt(
+            sqlx::query(
+                "SELECT * FROM grants WHERE user_id = ? AND space_id = ? AND integration_id = ?",
+            )
+            .bind(user.to_string())
+            .bind(space.to_string())
+            .bind(integration.to_string()),
+            &self.readers,
+            grant_from,
+        )
+        .await
+    }
+
+    pub(super) async fn hub_grant_by_id(&self, id: GrantId) -> StoreResult<Option<Grant>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM grants WHERE id = ?").bind(id.to_string()),
+            &self.readers,
+            grant_from,
+        )
+        .await
+    }
+
+    pub(super) async fn hub_grants_of_user(&self, user: UserId) -> StoreResult<Vec<Grant>> {
+        fetch_list(
+            sqlx::query("SELECT * FROM grants WHERE user_id = ? ORDER BY granted_at, id")
+                .bind(user.to_string()),
+            &self.readers,
+            grant_from,
+        )
+        .await
+    }
+
+    pub(super) async fn hub_put_grant(&self, g: &Grant) -> StoreResult<()> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        execute(
+            sqlx::query(
+                "DELETE FROM grants WHERE user_id = ? AND space_id = ? AND integration_id = ?",
+            )
+            .bind(g.user_id.to_string())
+            .bind(g.space_id.to_string())
+            .bind(g.integration_id.to_string()),
+            &mut *tx,
+        )
+        .await?;
+        execute(
+            sqlx::query(
+                "INSERT INTO grants (id, created_at, updated_at, revision, user_id, space_id,
+                    integration_id, account_id, granted_scopes, owner_id, granted_at,
+                    last_used_at)
+                 VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(g.id.to_string())
+            .bind(g.created_at)
+            .bind(g.updated_at)
+            .bind(g.user_id.to_string())
+            .bind(g.space_id.to_string())
+            .bind(g.integration_id.to_string())
+            .bind(&g.account_id)
+            .bind(serde_json::to_string(&g.granted_scopes).expect("texts serialise"))
+            .bind(g.owner_id.to_string())
+            .bind(g.granted_at)
+            .bind(g.last_used_at),
+            &mut *tx,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)
+    }
+
+    pub(super) async fn hub_delete_grant(&self, id: GrantId) -> StoreResult<Option<Grant>> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let stored = fetch_opt(
+            sqlx::query("SELECT * FROM grants WHERE id = ?").bind(id.to_string()),
+            &mut *tx,
+            grant_from,
+        )
+        .await?;
+        execute(
+            sqlx::query("DELETE FROM grants WHERE id = ?").bind(id.to_string()),
+            &mut *tx,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(stored)
+    }
+
+    pub(super) async fn hub_touch_grant(&self, id: GrantId, now: Millis) -> StoreResult<()> {
+        execute(
+            sqlx::query("UPDATE grants SET last_used_at = ? WHERE id = ?")
+                .bind(now)
+                .bind(id.to_string()),
+            &self.writer,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn hub_space(&self, space: SpaceId) -> StoreResult<SpaceHub> {
+        Ok(fetch_opt(
+            sqlx::query("SELECT * FROM space_hub WHERE space_id = ?").bind(space.to_string()),
+            &self.readers,
+            space_hub_from,
+        )
+        .await?
+        .unwrap_or_default())
+    }
+
+    pub(super) async fn hub_set_self_access(
+        &self,
+        space: SpaceId,
+        on: bool,
+        now: Millis,
+    ) -> StoreResult<()> {
+        execute(
+            sqlx::query(
+                "INSERT INTO space_hub (space_id, updated_at, revision, self_access)
+                 VALUES (?, ?, 1, ?)
+                 ON CONFLICT (space_id) DO UPDATE SET self_access = excluded.self_access,
+                    updated_at = excluded.updated_at, revision = revision + 1",
+            )
+            .bind(space.to_string())
+            .bind(now)
+            .bind(i64::from(on)),
+            &self.writer,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn hub_set_approved(
+        &self,
+        space: SpaceId,
+        a: &Approved,
+        now: Millis,
+    ) -> StoreResult<()> {
+        execute(
+            sqlx::query(
+                "INSERT INTO space_hub (space_id, updated_at, revision, approved_version_id,
+                    approved_settings, approved_secrets_revision, approved_by, approved_at)
+                 VALUES (?, ?, 1, ?, ?, ?, ?, ?)
+                 ON CONFLICT (space_id) DO UPDATE SET
+                    approved_version_id = excluded.approved_version_id,
+                    approved_settings = excluded.approved_settings,
+                    approved_secrets_revision = excluded.approved_secrets_revision,
+                    approved_by = excluded.approved_by, approved_at = excluded.approved_at,
+                    updated_at = excluded.updated_at, revision = revision + 1",
+            )
+            .bind(space.to_string())
+            .bind(now)
+            .bind(a.version_id.map(|v| v.to_string()))
+            .bind(&a.settings)
+            .bind(a.secrets_revision)
+            .bind(a.by.map(|u| u.to_string()))
+            .bind(a.at),
+            &self.writer,
+        )
+        .await?;
+        Ok(())
+    }
+}
