@@ -400,7 +400,7 @@ openseat tokens create --label ci --scope deploy:sales-dashboard
 | `integrations attach <SPACE> <NAME> --as viewer\|service\|owner` | Attach an integration to a space, so that the space can ask for tokens on its Hub socket ([hub-socket.md](./hub-socket.md)). `viewer` and `owner` are for the space's owner, `service` for administrators. Needs a sign-in with `openseat login` within the last 15 minutes. |
 | `integrations detach <SPACE> <NAME>` | Detach it; viewers' grants for it end. Needs a recent sign-in. |
 | `integrations attached <SPACE>` | The integrations attached to a space. |
-| `integrations approve <SPACE>` | Approve the space's current state, so that its runs get your token again after someone else changed the space. Owner only; needs a recent sign-in. |
+| `integrations approve <SPACE> [--yes]` | Approve the space's current state, so that its runs get your token again after someone else changed the space. Shows which parts (version, settings, secrets) differ from what you approved and who changed each, and asks first unless `--yes`. Refused with `conflict.revision` if the state changed again meanwhile. Owner only; needs a recent sign-in. |
 
 ### `openseat source`
 

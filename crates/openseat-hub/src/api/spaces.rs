@@ -83,8 +83,11 @@ async fn job_of(app: &App, space: &model::Space) -> ApiResult<Option<openseat_de
 /// is approved (B13).
 pub async fn space_out(app: &App, space: model::Space, viewer: UserId) -> ApiResult<Space> {
     let hub = app.store.space_hub(space.id).await?;
-    let owner_approval =
-        (viewer == space.owner_id).then(|| openseat_deploy::approval::view(&hub.approved, &space));
+    let owner_approval = if viewer == space.owner_id {
+        Some(super::attachments::approval_out(app, &hub.approved, &space).await?)
+    } else {
+        None
+    };
     let job = job_of(app, &space).await?;
     let (state, next_probe_at) = match &job {
         Some(job) => (job.state, None),

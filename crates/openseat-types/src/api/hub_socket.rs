@@ -51,8 +51,9 @@ pub const DETACH: Route = Route::new(
     "/api/v1/spaces/{name}/integrations/{integration}",
 );
 
-/// `POST /spaces/{name}/owner-approval`. The space's owner, scope
-/// `deploy`, a recent sign-in. Answers `200` with [`OwnerApproval`].
+/// `POST /spaces/{name}/owner-approval` with [`Approve`]. The space's
+/// owner, scope `deploy`, a recent sign-in. Answers `200` with
+/// [`OwnerApproval`].
 pub const APPROVE: Route = Route::new(Method::Post, "/api/v1/spaces/{name}/owner-approval");
 
 /// `GET /users/me/grants`. Any user, scope `read`. Answers `200` with a
@@ -170,6 +171,32 @@ pub struct OwnerApproval {
     pub approved_state: Option<String>,
     /// A digest of the current state, in the same form.
     pub current_state: String,
+    /// The parts of the current state that differ from the approved one,
+    /// with who changed each last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<StateChange>,
+}
+
+/// A part of a space's state that differs from what its owner approved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateChange {
+    /// `version`, `settings` or `secrets`.
+    pub part: String,
+    /// Who changed it last, if the event log still says.
+    #[serde(default)]
+    pub by: Option<String>,
+    #[serde(default)]
+    pub at: Option<super::Timestamp>,
+}
+
+/// The body of `POST /spaces/{name}/owner-approval`: the state the owner
+/// saw and approves, the `current_state` of [`OwnerApproval`]. The Hub
+/// refuses with `409` `conflict.revision` when the state is no longer
+/// that one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Approve {
+    pub state: String,
 }
 
 /// The body of `POST /v1/integrations/{name}/token` on a Hub socket.

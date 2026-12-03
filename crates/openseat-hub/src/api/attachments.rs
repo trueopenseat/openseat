@@ -7,10 +7,12 @@ use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_deploy::approval;
 use openseat_store::model::{self, Space, SpaceKind};
-use openseat_store::repo::{AddressRepo, IntegrationRepo, SpaceRepo, StoreError};
+use openseat_store::repo::{AddressRepo, EventRepo, IntegrationRepo, SpaceRepo, StoreError};
 use openseat_types::api::Timestamp;
 use openseat_types::api::addresses::AddressKind;
-use openseat_types::api::hub_socket::{Attach, AttachedAs, Attachment, Grant};
+use openseat_types::api::hub_socket::{
+    Approve, Attach, AttachedAs, Attachment, Grant, OwnerApproval, StateChange,
+};
 use openseat_types::api::integrations::{ConnectionState, IntegrationKind};
 use openseat_types::api::meta::ContentMode;
 use openseat_types::api::tokens::Needed;
@@ -187,8 +189,10 @@ pub async fn attach(
         attached_by: caller.user_id(),
         attached_at: now,
     };
+    let before = app.store.attachment(space.id, integration.id).await?;
     app.store.put_attachment(&attachment).await?;
-    if body.attached_as == AttachedAs::Owner {
+    let already_owner = before.is_some_and(|b| b.attached_as == AttachedAs::Owner);
+    if body.attached_as == AttachedAs::Owner && !already_owner {
         // The owner attaching their own token puts the state as it is in
         // place.
         let everything = approval::everything(&space, caller.user_id(), now);
@@ -248,10 +252,59 @@ pub async fn detach(
     Ok(no_content())
 }
 
+/// Which part of the state an event of the space's log changed.
+fn part_changed_by(event: &openseat_types::event::Event) -> Option<approval::Part> {
+    match event.kind.as_str() {
+        "version.activated" => Some(approval::Part::Version),
+        "space.settings_changed" => Some(approval::Part::Settings),
+        "change.started" => match event.detail.get("kind").and_then(|k| k.as_str()) {
+            Some("secrets") => Some(approval::Part::Secrets),
+            Some("settings") => Some(approval::Part::Settings),
+            Some("rollback") => Some(approval::Part::Version),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The owner's approval as the API shows it: whether the state is
+/// approved, and what differs, with who changed it last according to the
+/// space's event log (M2 of the review).
+pub async fn approval_out(
+    app: &App,
+    approved: &model::Approved,
+    space: &Space,
+) -> ApiResult<OwnerApproval> {
+    let mut view = approval::view(approved, space);
+    let differing = approval::differing(approved, space);
+    if differing.is_empty() {
+        return Ok(view);
+    }
+    let since = approved.at.unwrap_or(0);
+    let events = app.store.list_events(Some(space.id), None, 500).await?;
+    for part in differing {
+        let last = events
+            .iter()
+            .filter(|e| e.created_at > since && part_changed_by(e) == Some(part))
+            .max_by_key(|e| e.created_at);
+        let by = match last.and_then(|e| e.actor_id) {
+            Some(id) => Some(user_name(app, id).await),
+            None => None,
+        };
+        view.changed.push(StateChange {
+            part: part.as_str().to_owned(),
+            by,
+            at: last.map(|e| Timestamp::from_millis(e.created_at)),
+        });
+    }
+    Ok(view)
+}
+
 pub async fn approve(
     State(app): State<Arc<App>>,
     caller: Caller,
     Path(name): Path<String>,
+    Json(body): Json<Approve>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Viewer, Needed::Deploy).await?;
     let space = granted.space;
@@ -260,6 +313,34 @@ pub async fn approve(
     }
     let now = app.now();
     caller.p.require_recent_sign_in(now)?;
+    // The owner approves the state they saw, not whatever it is by now.
+    let hub = app.store.space_hub(space.id).await?;
+    let seen = approval_out(&app, &hub.approved, &space).await?;
+    if body.state != seen.current_state {
+        let changed: Vec<String> = seen
+            .changed
+            .iter()
+            .map(|c| match &c.by {
+                Some(by) => format!("{} (by {by})", c.part),
+                None => c.part.clone(),
+            })
+            .collect();
+        return Err(Error::new(
+            ErrorCode::ConflictRevision,
+            format!(
+                "The state of space `{}` is no longer the one you saw; it is {}, and differs \
+                 from what you approved in: {}. Look at it again and approve that.",
+                space.name,
+                seen.current_state,
+                if changed.is_empty() {
+                    "nothing".to_owned()
+                } else {
+                    changed.join(", ")
+                }
+            ),
+        )
+        .into());
+    }
     let everything = approval::everything(&space, caller.user_id(), now);
     app.store.set_approved(space.id, &everything, now).await?;
     let view = approval::view(&everything, &space);

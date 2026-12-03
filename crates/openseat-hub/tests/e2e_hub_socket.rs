@@ -902,11 +902,28 @@ fn g6_g7_service_and_owner_tokens_and_the_spaces_own_state() {
         )
         .ok();
     let needs = "OWNER-TOKEN refused 409 integration.owner_approval_needed";
+    // The CLI shows what changed and who changed it, and asks first.
     let approve = |w: &World| {
-        w.cli("alice", &["integrations", "approve", "owner-job"], None)
+        let approved = w
+            .cli(
+                "alice",
+                &["integrations", "approve", "owner-job"],
+                Some("y\n"),
+            )
             .ok();
+        assert!(
+            approved.stderr.contains("changed by bob"),
+            "{}",
+            approved.all()
+        );
         assert!(owner_run(w, "alice", "owner-job").starts_with("OWNER-TOKEN ok"));
     };
+    // A collaborator may not attach the owner's token.
+    let refused = attach(&w.hub.token("bob"), "owner-job", "gh", "owner");
+    assert_eq!(
+        (refused.status, code(&refused).as_str()),
+        (403, "auth.forbidden")
+    );
     // A secret.
     w.cli(
         "bob",
@@ -915,18 +932,75 @@ fn g6_g7_service_and_owner_tokens_and_the_spaces_own_state() {
     )
     .ok();
     assert_eq!(owner_run(&w, "alice", "owner-job"), needs);
+    // Attaching it again as the owner's approves nothing.
+    w.cli(
+        "alice",
+        &["integrations", "attach", "owner-job", "gh", "--as", "owner"],
+        None,
+    )
+    .ok();
+    assert_eq!(owner_run(&w, "alice", "owner-job"), needs);
+    // Not answering the question approves nothing.
+    let declined = w.cli(
+        "alice",
+        &["integrations", "approve", "owner-job"],
+        Some("\n"),
+    );
+    assert_ne!(declined.code, 0, "{}", declined.all());
+    assert_eq!(owner_run(&w, "alice", "owner-job"), needs);
+    // The API approves only the state the owner saw.
+    let fresh = w.hub.token("alice");
+    let shown = w
+        .api("GET", "/api/v1/spaces/owner-job", &fresh, None)
+        .json();
+    let seen = shown["owner_approval"]["current_state"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        shown["owner_approval"]["changed"][0]["part"], "secrets",
+        "{shown}"
+    );
+    assert_eq!(
+        shown["owner_approval"]["changed"][0]["by"], "bob",
+        "{shown}"
+    );
+    w.cli(
+        "bob",
+        &["secrets", "set", "OTHER_KEY", "-s", "owner-job"],
+        Some("value\n"),
+    )
+    .ok();
+    let stale = w.api(
+        "POST",
+        "/api/v1/spaces/owner-job/owner-approval",
+        &fresh,
+        Some(&format!(r#"{{"state":"{seen}"}}"#)),
+    );
+    assert_eq!(
+        (stale.status, code(&stale).as_str()),
+        (409, "conflict.revision"),
+        "{}",
+        stale.text()
+    );
+    assert_eq!(owner_run(&w, "alice", "owner-job"), needs);
     // Approving: not by a collaborator; not with a token from automation.
     let refused = w.api(
         "POST",
         "/api/v1/spaces/owner-job/owner-approval",
         &w.hub.token("bob"),
-        None,
+        Some(&format!(r#"{{"state":"{seen}"}}"#)),
     );
     assert_eq!(
         (refused.status, code(&refused).as_str()),
         (403, "auth.forbidden")
     );
-    let refused = w.api("POST", "/api/v1/spaces/owner-job/owner-approval", &ci, None);
+    let refused = w.api(
+        "POST",
+        "/api/v1/spaces/owner-job/owner-approval",
+        &ci,
+        Some(&format!(r#"{{"state":"{seen}"}}"#)),
+    );
     assert_eq!(
         (refused.status, code(&refused).as_str()),
         (403, "auth.recent_signin_required")
@@ -960,6 +1034,11 @@ fn g6_g7_service_and_owner_tokens_and_the_spaces_own_state() {
         None,
     )
     .ok();
+    assert!(owner_run(&w, "alice", "owner-job").starts_with("OWNER-TOKEN ok"));
+    // So does the owner's own deployment.
+    std::fs::write(dir.join("extra.txt"), "the owner's change").unwrap();
+    let deployed = w.hub.cli("alice", Some(&dir), &["deploy"], None);
+    assert_eq!(deployed.code, 0, "{}", deployed.all());
     assert!(owner_run(&w, "alice", "owner-job").starts_with("OWNER-TOKEN ok"));
     let space = w
         .api("GET", "/api/v1/spaces/owner-job", &alice, None)

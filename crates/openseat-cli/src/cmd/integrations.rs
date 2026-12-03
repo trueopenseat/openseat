@@ -128,7 +128,16 @@ enum IntegrationsCommand {
     /// Approve the space's current state, so that its runs get your token
     /// again after someone else changed it. Owner only; needs a recent
     /// sign-in.
-    Approve { space: String },
+    ///
+    /// Shows what differs from what you approved, and who changed it, and
+    /// asks before it approves. The Hub refuses if the state changed again
+    /// meanwhile.
+    Approve {
+        space: String,
+        /// Approve without asking.
+        #[arg(long)]
+        yes: bool,
+    },
     /// The integrations attached to a space.
     Attached { space: String },
 }
@@ -462,11 +471,43 @@ pub fn run(ctx: &Ctx, args: IntegrationsArgs) -> Result<()> {
                 || println!("Detached {integration} from space `{space}`."),
             );
         }
-        IntegrationsCommand::Approve { space } => {
+        IntegrationsCommand::Approve { space, yes } => {
+            let name = space_name(Some(&space))?;
+            let shown: openseat_types::api::spaces::Space =
+                client.get(&openseat_types::api::spaces::space_path(&name))?;
+            let Some(seen) = shown.owner_approval else {
+                return Err(Failure::usage(format!(
+                    "only the owner of space `{space}` can approve its state"
+                )));
+            };
+            if !ctx.out.json {
+                if seen.changed.is_empty() {
+                    eprintln!("The state of space `{space}` is the one you approved.");
+                } else {
+                    eprintln!("The state of space `{space}` differs from what you approved:");
+                    for c in &seen.changed {
+                        let by =
+                            c.by.as_deref()
+                                .map_or_else(|| "someone".to_owned(), output::clean);
+                        let at = c.at.map(|t| format!(" at {t}")).unwrap_or_default();
+                        eprintln!("  {}: changed by {by}{at}", c.part);
+                    }
+                }
+            }
+            if !yes
+                && !seen.changed.is_empty()
+                && !output::confirm(&format!(
+                    "Approve this state, so that the runs of `{space}` get your token?"
+                ))
+            {
+                return Err(Failure::usage("not confirmed; nothing was approved"));
+            }
             let approval: OwnerApproval = client.call(
                 Method::Post,
                 &hub::approve_path(&space),
-                &serde_json::json!({}),
+                &hub::Approve {
+                    state: seen.current_state.clone(),
+                },
                 None,
             )?;
             ctx.out.emit(&approval, || {

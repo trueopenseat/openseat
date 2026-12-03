@@ -32,6 +32,34 @@ pub enum Part {
     Secrets,
 }
 
+impl Part {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Part::Version => "version",
+            Part::Settings => "settings",
+            Part::Secrets => "secrets",
+        }
+    }
+}
+
+/// The parts of the space's current state that differ from the approved
+/// ones; all of them while nothing was approved by the current owner.
+pub fn differing(approved: &Approved, space: &Space) -> Vec<Part> {
+    let by_owner = approved.by == Some(space.owner_id);
+    let mut parts = Vec::new();
+    if !by_owner || approved.version_id != space.active_version_id {
+        parts.push(Part::Version);
+    }
+    if !by_owner || approved.settings.as_deref() != Some(settings_digest(&space.settings).as_str())
+    {
+        parts.push(Part::Settings);
+    }
+    if !by_owner || approved.secrets_revision != Some(space.secrets_revision) {
+        parts.push(Part::Secrets);
+    }
+    parts
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -136,6 +164,7 @@ pub fn view(approved: &Approved, space: &Space) -> OwnerApproval {
         approved: is_approved(approved, space, space.active_version_id),
         approved_state,
         current_state: current,
+        changed: Vec::new(),
     }
 }
 
