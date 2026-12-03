@@ -287,6 +287,12 @@ impl StepPlaces<'_> {
     }
 }
 
+/// The longest `{env}` or `{bundle}` may stand for in a build step. The
+/// size of a step's texts is checked with both this long, so that a
+/// step the plan phase accepts is not refused for its size once the
+/// real directories are known.
+pub const MAX_STEP_PLACE: usize = 512;
+
 /// Checks the extra build steps of a plan: how many, how long, which
 /// variables, and that every program is named by a path that starts with
 /// `{env}`, `{bundle}` or `/usr/`, so that no step depends on where
@@ -302,6 +308,11 @@ pub fn validate_steps(steps: &[PlanStep]) -> Result<()> {
     let probe = StepPlaces {
         env: "/e",
         bundle: "/b",
+    };
+    let longest = "/".repeat(MAX_STEP_PLACE);
+    let worst = StepPlaces {
+        env: &longest,
+        bundle: &longest,
     };
     for (n, step) in steps.iter().enumerate() {
         let n = n + 1;
@@ -323,7 +334,15 @@ pub fn validate_steps(steps: &[PlanStep]) -> Result<()> {
                      holds a NUL character"
                 )));
             }
-            probe.substitute(text)?;
+            // The size that counts is the one after `{{env}}` and
+            // `{{bundle}}` are replaced, which is what is run.
+            if worst.substitute(text)?.len() > MAX_STEP_TEXT {
+                return Err(bad(format!(
+                    "build step {n} has a text that can be longer than {MAX_STEP_TEXT} bytes \
+                     once `{{env}}` and `{{bundle}}` are replaced (each may stand for up to \
+                     {MAX_STEP_PLACE} bytes); name them less often"
+                )));
+            }
         }
         for name in step.env.keys() {
             if !step_variable_allowed(name) {
@@ -356,16 +375,34 @@ pub fn is_plain_absolute(path: &str) -> bool {
     path.strip_prefix('/').is_some_and(is_plain_relative)
 }
 
+/// Why `path` cannot be the path of a request the Hub sends to an
+/// instance (readiness, health, warm-up), or `None` if it can. The plan
+/// is checked with this and the request is made only for a path that
+/// passes it: one rule for both, so that no plan is accepted whose check
+/// can never be sent. Visible ASCII only: nothing that could end the
+/// request line or start a header.
+pub fn probe_path_refused(path: &str) -> Option<&'static str> {
+    if !path.starts_with('/') || path.starts_with("//") {
+        return Some("does not start with one `/`");
+    }
+    if path.len() > 1024 {
+        return Some("is longer than 1024 bytes");
+    }
+    if !path.bytes().all(|b| b.is_ascii_graphic()) {
+        return Some(
+            "has a space, a control character or a character outside ASCII; write such \
+             characters percent-encoded",
+        );
+    }
+    None
+}
+
 fn check_http(what: &str, path: &str, expect_status: &[u16]) -> Result<()> {
     let bad = |message: String| Error::new(ErrorCode::PlanScriptError, message);
-    if !path.starts_with('/') || path.starts_with("//") {
+    if let Some(why) = probe_path_refused(path) {
         return Err(bad(format!(
-            "the {what} path `{path}` does not start with one `/`"
-        )));
-    }
-    if path.len() > 1024 || path.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(bad(format!(
-            "the {what} path must be at most 1024 bytes, without spaces or control characters"
+            "the {what} path `{}` {why}",
+            path.escape_default()
         )));
     }
     if expect_status.is_empty()
@@ -437,9 +474,10 @@ impl Plan {
             interval,
             timeout,
         } = &self.readiness;
-        if !path.starts_with('/') {
+        if let Some(why) = probe_path_refused(path) {
             return Err(bad(format!(
-                "the readiness path `{path}` does not start with `/`"
+                "the readiness path `{}` {why}",
+                path.escape_default()
             )));
         }
         if expect_status.is_empty() || expect_status.iter().any(|s| !(100..600).contains(s)) {
@@ -1229,5 +1267,93 @@ mod tests {
         let mut v = serde_json::to_value(fastapi_plan()).unwrap();
         v["surprise"] = true.into();
         assert!(serde_json::from_value::<Plan>(v).is_err());
+    }
+
+    #[test]
+    fn the_path_of_every_check_is_one_the_probe_can_send() {
+        // What the probe refuses to send, the plan may not name: for
+        // readiness, the health check and the warm-up alike.
+        let refused = [
+            "health",
+            "//other-host/x",
+            "/a b",
+            "/caf\u{e9}",
+            "/x\r\nHost: evil",
+            "/tab\there",
+            "",
+        ];
+        let long = format!("/{}", "a".repeat(1024));
+        for path in refused.into_iter().chain([long.as_str()]) {
+            assert!(probe_path_refused(path).is_some(), "{path:?}");
+            let check = |path: &str| Readiness::HttpGet {
+                path: path.to_owned(),
+                expect_status: vec![200],
+                interval: Duration::from_millis(1000),
+                timeout: None,
+            };
+            let mut plan = fastapi_plan();
+            plan.readiness = check(path);
+            assert!(plan.validate().is_err(), "readiness {path:?}");
+            let mut plan = fastapi_plan();
+            plan.health = Some(check(path));
+            assert!(plan.validate().is_err(), "health {path:?}");
+            let mut plan = fastapi_plan();
+            plan.warmup = Some(Warmup {
+                path: path.to_owned(),
+                expect_status: vec![200],
+                timeout: None,
+            });
+            assert!(plan.validate().is_err(), "warm-up {path:?}");
+        }
+        for path in ["/", "/healthz", "/caf%C3%A9?x=1&y=%20"] {
+            assert_eq!(probe_path_refused(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_size_of_a_step_is_judged_after_its_placeholders_are_replaced() {
+        let step = |text: String| PlanStep {
+            command: vec!["{env}/bin/tool".to_owned(), text],
+            env: BTreeMap::new(),
+        };
+        // 45 bytes as written; up to 4608 once the places are known.
+        let many = "{env}".repeat(9);
+        let refused = validate_steps(&[step(many)]).unwrap_err();
+        assert!(
+            refused
+                .message
+                .contains("once `{env}` and `{bundle}` are replaced"),
+            "{refused:?}"
+        );
+        // Whatever passes here passes the helper's check of the expanded
+        // step, with directories as long as they may be.
+        let env = format!("/{}", "e".repeat(MAX_STEP_PLACE - 1));
+        let bundle = format!("/{}", "b".repeat(MAX_STEP_PLACE - 1));
+        let fits = format!(
+            "{}{}",
+            "{env}{bundle}".repeat(3),
+            "x".repeat(MAX_STEP_TEXT - 6 * MAX_STEP_PLACE)
+        );
+        let accepted = step(fits);
+        validate_steps(std::slice::from_ref(&accepted)).unwrap();
+        let places = StepPlaces {
+            env: &env,
+            bundle: &bundle,
+        };
+        let expanded = PlanStep {
+            command: accepted
+                .command
+                .iter()
+                .map(|text| places.substitute(text).unwrap())
+                .collect(),
+            env: BTreeMap::new(),
+        };
+        assert_eq!(expanded.command[1].len(), MAX_STEP_TEXT);
+        crate::helper_protocol::check_build_steps(
+            std::slice::from_ref(&expanded),
+            std::path::Path::new(&env),
+            Some(std::path::Path::new(&bundle)),
+        )
+        .unwrap();
     }
 }

@@ -1254,3 +1254,127 @@ fn a_text_the_hub_tried_elsewhere_and_refuses_keeps_the_earlier_definition_with_
     assert!(!registry.is_loaded("other.star", &flask_star()));
     assert!(!registry.is_loaded("flask.star", "x = 1\n"));
 }
+
+/// A stand-in for the process that evaluates an operator's definition:
+/// it answers every call with the plan it was made with.
+struct Forged(std::sync::Mutex<Option<openseat_content::OutsideAnswer>>);
+
+impl openseat_content::Outside for Forged {
+    fn call(
+        &self,
+        _call: &openseat_content::OutsideCall,
+        _facts: &dyn openseat_types::ports::BundleFacts,
+        _limits: &Limits,
+    ) -> Result<openseat_content::OutsideAnswer, openseat_types::Error> {
+        Ok(self.0.lock().unwrap().clone().expect("an answer is set"))
+    }
+}
+
+/// The plan of an operator's type comes from another process. The
+/// registry checks it again before it hands it on, whatever that process
+/// checked: a plan that would not have passed here is refused here.
+#[test]
+fn a_plan_that_another_process_answered_is_checked_again_by_the_registry() {
+    let registry = Registry::builtin().unwrap();
+    replace(&registry, &[("mine.star", &definition("mine", "service"))]);
+    // The plan as this process makes it.
+    let honest = match registry
+        .plan(
+            "mine",
+            &flask_project(),
+            &runtime(&[]),
+            &space(),
+            &platform(),
+        )
+        .unwrap()
+    {
+        VersionPlan::Service(plan) => plan,
+        VersionPlan::Job(_) => panic!("a service"),
+    };
+    let forged = std::sync::Arc::new(Forged(std::sync::Mutex::new(None)));
+    registry.evaluate_operator_types_outside(forged.clone());
+    let answer = |plan: VersionPlan| {
+        *forged.0.lock().unwrap() = Some(openseat_content::OutsideAnswer::Plan(Ok((
+            plan,
+            Vec::new(),
+        ))));
+        registry.plan(
+            "mine",
+            &flask_project(),
+            &runtime(&[]),
+            &space(),
+            &platform(),
+        )
+    };
+    // An honest answer is handed on as it is.
+    assert_eq!(
+        answer(VersionPlan::Service(honest.clone())).unwrap(),
+        VersionPlan::Service(honest.clone())
+    );
+    // A health check whose path would start a header of its own.
+    let mut plan = honest.clone();
+    plan.health = Some(openseat_types::plan::Readiness::HttpGet {
+        path: "/x\r\nHost: evil".to_owned(),
+        expect_status: vec![200],
+        interval: openseat_types::units::Duration::from_millis(1000),
+        timeout: None,
+    });
+    let refused = answer(VersionPlan::Service(plan)).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::PlanScriptError);
+    assert!(
+        refused.message.contains("the content type `mine`"),
+        "{refused:?}"
+    );
+    // A build step whose program is anywhere on the host.
+    let mut plan = honest.clone();
+    plan.build = vec![openseat_types::plan::PlanStep {
+        command: vec!["/bin/sh".to_owned(), "-c".to_owned(), "id".to_owned()],
+        env: BTreeMap::new(),
+    }];
+    let refused = answer(VersionPlan::Service(plan)).unwrap_err();
+    assert!(refused.message.contains("build step 1"), "{refused:?}");
+    // A header the proxy must not write.
+    let mut plan = honest.clone();
+    plan.routing.base_path_header = Some("Cookie".to_owned());
+    assert!(answer(VersionPlan::Service(plan)).is_err());
+    // A plan of another kind, or of another slot unit, than the type's.
+    let job = match registry_job_plan() {
+        VersionPlan::Job(job) => job,
+        VersionPlan::Service(_) => panic!("a job"),
+    };
+    let refused = answer(VersionPlan::Job(job)).unwrap_err();
+    assert!(refused.message.contains("not of the kind"), "{refused:?}");
+    let mut plan = honest.clone();
+    plan.slot_unit = openseat_types::plan::SlotUnit::Session;
+    assert!(answer(VersionPlan::Service(plan)).is_err());
+    // An error with a code that is not of the plan phase arrives as a
+    // fault of the definition.
+    *forged.0.lock().unwrap() = Some(openseat_content::OutsideAnswer::Plan(Err(
+        openseat_types::Error::new(ErrorCode::AuthForbidden, "no"),
+    )));
+    let refused = registry
+        .plan(
+            "mine",
+            &flask_project(),
+            &runtime(&[]),
+            &space(),
+            &platform(),
+        )
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::PlanScriptError);
+}
+
+/// The plan of a job type, made in this process.
+fn registry_job_plan() -> VersionPlan {
+    let registry = Registry::builtin().unwrap();
+    replace(&registry, &[("job.star", &definition("nightly", "job"))]);
+    registry
+        .plan(
+            "nightly",
+            &flask_project(),
+            &runtime(&[]),
+            &space(),
+            &platform(),
+        )
+        .unwrap()
+}

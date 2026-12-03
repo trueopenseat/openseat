@@ -710,11 +710,11 @@ fn readiness(object: &Object) -> Result<Readiness, String> {
         return Err("http_get() needs `interval` here: how often the check is repeated".to_owned());
     }
     let path = text(object, "http_get", "path")?;
-    if path.len() > 1024 || path.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(
-            "http_get(): `path` must be at most 1024 bytes, without spaces or control characters"
-                .to_owned(),
-        );
+    if let Some(why) = openseat_types::plan::probe_path_refused(path) {
+        return Err(format!(
+            "http_get(): `path` is `{}`, which {why}",
+            path.escape_default()
+        ));
     }
     let statuses = object
         .get("expect_status")

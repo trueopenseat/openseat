@@ -80,9 +80,10 @@ where
     }
 }
 
-/// A request path that cannot smuggle a second request or header.
+/// A request path that cannot smuggle a second request or header: the
+/// rule a plan's paths are checked with.
 fn is_safe_path(path: &str) -> bool {
-    path.starts_with('/') && path.len() <= 2048 && path.bytes().all(|b| b.is_ascii_graphic())
+    openseat_types::plan::probe_path_refused(path).is_none()
 }
 
 /// The status of `HTTP/1.x <status> <reason>`.

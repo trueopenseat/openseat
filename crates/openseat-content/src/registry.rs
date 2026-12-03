@@ -101,6 +101,25 @@ pub struct Detection {
     pub skipped: Vec<Skipped>,
 }
 
+/// Refuses the plan of a job that names a tool the server does not list.
+fn tools_listed(subject: &str, plan: &VersionPlan, platform: &Platform) -> Result<()> {
+    if let VersionPlan::Job(job) = plan {
+        for tool in job.tools() {
+            if !platform.tools.contains(&tool) {
+                return Err(Error::new(
+                    ErrorCode::PlanToolUnavailable,
+                    format!(
+                        "{subject} needs the tool `{tool}`, which this server does not \
+                         list; the operator installs it and names it in a \
+                         `[[tools.installed]]` table of the configuration"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What a registry knows about one content type.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypeInfo {
@@ -512,8 +531,48 @@ impl Registry {
                     platform: platform.clone(),
                 },
             };
+            let subject = format!("the content type `{content_type}`");
             return match outside.call(&call, facts, &self.limits)? {
-                crate::outside::OutsideAnswer::Plan(planned) => planned,
+                // What another process answered is checked here again,
+                // whatever that process checked: the plan decides what
+                // is run.
+                crate::outside::OutsideAnswer::Plan(Ok((plan, unstable))) => {
+                    let agrees = match (&plan, definition.declaration.slot_unit) {
+                        (VersionPlan::Service(plan), Some(unit)) => plan.slot_unit == unit,
+                        (VersionPlan::Job(_), None) => true,
+                        _ => false,
+                    };
+                    if !agrees {
+                        return Err(Error::new(
+                            ErrorCode::PlanScriptError,
+                            format!(
+                                "{subject}: the plan that was made is not of the kind the \
+                                 type declares"
+                            ),
+                        ));
+                    }
+                    plan.validate().map_err(|mut error| {
+                        error.message = format!("{subject}: {}", error.message);
+                        error
+                    })?;
+                    tools_listed(&subject, &plan, platform)?;
+                    let unstable = unstable
+                        .into_iter()
+                        .filter(|part| part.len() <= 100)
+                        .take(16)
+                        .collect();
+                    Ok((plan, unstable))
+                }
+                crate::outside::OutsideAnswer::Plan(Err(error)) => {
+                    if error.code.as_str().starts_with("plan.") {
+                        Err(error)
+                    } else {
+                        Err(Error::new(
+                            ErrorCode::PlanScriptError,
+                            format!("{subject}: {}", error.message),
+                        ))
+                    }
+                }
                 crate::outside::OutsideAnswer::Detect(_) => Err(crate::outside::mismatched()),
             };
         }
@@ -542,20 +601,7 @@ impl Registry {
                 error
             },
         )?;
-        if let VersionPlan::Job(job) = &plan {
-            for tool in job.tools() {
-                if !platform.tools.contains(&tool) {
-                    return Err(Error::new(
-                        ErrorCode::PlanToolUnavailable,
-                        format!(
-                            "{subject} needs the tool `{tool}`, which this server does not \
-                             list; the operator installs it and names it in a \
-                             `[[tools.installed]]` table of the configuration"
-                        ),
-                    ));
-                }
-            }
-        }
+        tools_listed(&subject, &plan, platform)?;
         Ok((plan, unstable))
     }
 

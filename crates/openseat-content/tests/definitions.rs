@@ -758,12 +758,12 @@ fn a_malformed_plan_fails_in_the_plan_phase() {
         (
             "readiness",
             "http_get(path = \"health\", expect_status = [200], interval = \"1s\")",
-            "does not start with `/`",
+            "does not start with one `/`",
         ),
         (
             "readiness",
             "http_get(path = \"/a b\", expect_status = [200], interval = \"1s\")",
-            "without spaces",
+            "has a space",
         ),
         (
             "readiness",

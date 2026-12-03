@@ -914,6 +914,21 @@ fn extra_steps(spec: &EnvironmentSpec, env_dir: &Path) -> Result<Vec<PlanStep>> 
     })?;
     let env_text = env_dir.to_string_lossy();
     let bundle_text = bundle.to_string_lossy();
+    // The plan's texts were measured with places of this length at most.
+    for (what, place) in [("environment", &env_text), ("bundle", &bundle_text)] {
+        if place.len() > openseat_types::plan::MAX_STEP_PLACE {
+            return Err(Error::new(
+                ErrorCode::PlanLimitExceeded,
+                format!(
+                    "the directory of the {what} has a path of {} bytes; a build step of a \
+                     content type can be given at most {}. The operator moves the Hub's data \
+                     directory to a shorter path",
+                    place.len(),
+                    openseat_types::plan::MAX_STEP_PLACE
+                ),
+            ));
+        }
+    }
     let places = openseat_types::plan::StepPlaces {
         env: &env_text,
         bundle: &bundle_text,
