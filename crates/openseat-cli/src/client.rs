@@ -60,17 +60,33 @@ impl Reply {
     }
 }
 
+/// How long a request may wait for its answer.
+#[derive(Clone, Copy)]
+enum Wait {
+    /// An ordinary call: a minute.
+    Short,
+    /// Uploads and event streams, which have no limit on their length,
+    /// only on how long the connection may be silent.
+    Long,
+    /// A deployment from a Git source, answered once the Hub fetched the
+    /// repository: longer than the most `limits.source_download_time`
+    /// allows, with the unpacking and storing after it.
+    Fetch,
+}
+
+/// How long the CLI waits for the answer to a deployment from a source.
+pub const FETCH_WAIT: Duration = Duration::from_secs(45 * 60);
+
 pub struct Client {
     agent: ureq::Agent,
-    /// For uploads and event streams, which have no limit on their length,
-    /// only on how long the connection may be silent.
     long_agent: ureq::Agent,
+    fetch_agent: ureq::Agent,
     pub server: String,
     token: Option<String>,
     pub meta: Meta,
 }
 
-fn agent(long: bool) -> ureq::Agent {
+fn agent(wait: Wait) -> ureq::Agent {
     // The provider is named here: ureq is built without one of its own,
     // so that it brings no list of root certificates with it.
     let tls = ureq::tls::TlsConfig::builder()
@@ -90,18 +106,22 @@ fn agent(long: bool) -> ureq::Agent {
         .max_redirects_will_error(false)
         .timeout_resolve(Some(Duration::from_secs(10)))
         .timeout_connect(Some(Duration::from_secs(10)));
-    let builder = if long {
-        builder
+    let builder = match wait {
+        Wait::Long => builder
             .timeout_per_read(Some(Duration::from_secs(120)))
             .timeout_per_write(Some(Duration::from_secs(120)))
             .timeout_recv_response(Some(Duration::from_secs(600)))
-            .accept_encoding("identity")
-    } else {
-        builder
+            .accept_encoding("identity"),
+        Wait::Fetch => builder
+            .timeout_send_request(Some(Duration::from_secs(30)))
+            .timeout_send_body(Some(Duration::from_secs(60)))
+            .timeout_recv_response(Some(FETCH_WAIT))
+            .timeout_recv_body(Some(Duration::from_secs(60))),
+        Wait::Short => builder
             .timeout_send_request(Some(Duration::from_secs(30)))
             .timeout_send_body(Some(Duration::from_secs(60)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
-            .timeout_recv_body(Some(Duration::from_secs(60)))
+            .timeout_recv_body(Some(Duration::from_secs(60))),
     };
     builder.build().into()
 }
@@ -119,8 +139,9 @@ impl Client {
     /// serve the API version this CLI speaks.
     pub fn connect(target: &Target) -> Result<Client> {
         let mut client = Client {
-            agent: agent(false),
-            long_agent: agent(true),
+            agent: agent(Wait::Short),
+            long_agent: agent(Wait::Long),
+            fetch_agent: agent(Wait::Fetch),
             server: target.server.clone(),
             token: target.token.clone(),
             meta: Meta {
@@ -159,6 +180,29 @@ impl Client {
             );
         }
         Ok(client)
+    }
+
+    /// A client that has not asked the server anything, for tests.
+    #[cfg(test)]
+    pub(crate) fn offline(server: &str, server_version: &str) -> Client {
+        Client {
+            agent: agent(Wait::Short),
+            long_agent: agent(Wait::Long),
+            fetch_agent: agent(Wait::Fetch),
+            server: server.to_owned(),
+            token: None,
+            meta: Meta {
+                server_version: server_version.to_owned(),
+                api_versions: Vec::new(),
+                project_schema_versions: Vec::new(),
+                content_mode: api::meta::ContentMode::Subdomain,
+                content_domain: None,
+                content_host: None,
+                features: Vec::new(),
+                limits: None,
+                providers: Vec::new(),
+            },
+        }
     }
 
     fn check_version(&self) -> Result<()> {
@@ -209,7 +253,7 @@ impl Client {
 
     fn open(
         &self,
-        long: bool,
+        long: Wait,
         method: Method,
         path: &str,
         payload: Payload<'_>,
@@ -233,7 +277,7 @@ impl Client {
     ) -> Result<std::result::Result<DeviceTokenResponse, DeviceTokenError>> {
         let headers = [("Accept", "application/json".to_owned())];
         let mut response = self.open_any(
-            false,
+            Wait::Short,
             Method::Post,
             api::device::TOKEN.path,
             Payload::json(request)?,
@@ -273,7 +317,7 @@ impl Client {
     /// Sends a request and returns the answer, whatever its status.
     fn open_any(
         &self,
-        long: bool,
+        long: Wait,
         method: Method,
         path: &str,
         payload: Payload<'_>,
@@ -296,7 +340,11 @@ impl Client {
         for (name, value) in headers {
             request = request.header(*name, value);
         }
-        let agent = if long { &self.long_agent } else { &self.agent };
+        let agent = match long {
+            Wait::Short => &self.agent,
+            Wait::Long => &self.long_agent,
+            Wait::Fetch => &self.fetch_agent,
+        };
         let bad = |e: http::Error| Failure::usage(format!("the request could not be built: {e}"));
         let response = match payload {
             Payload::Empty => agent.run(request.body(()).map_err(bad)?),
@@ -378,13 +426,29 @@ impl Client {
         if_match: Option<i64>,
         auth: Auth<'_>,
     ) -> Result<Reply> {
+        let wait = if matches!(payload, Payload::Bundle(_)) {
+            Wait::Long
+        } else {
+            Wait::Short
+        };
+        self.send_waiting(wait, method, path, payload, if_match, auth)
+    }
+
+    fn send_waiting(
+        &self,
+        wait: Wait,
+        method: Method,
+        path: &str,
+        payload: Payload<'_>,
+        if_match: Option<i64>,
+        auth: Auth<'_>,
+    ) -> Result<Reply> {
         let headers: Vec<(&str, String)> = if_match
             .map(|revision| (IF_MATCH, api::if_match_value(revision)))
             .into_iter()
             .chain([("Accept", "application/json".to_owned())])
             .collect();
-        let long = matches!(payload, Payload::Bundle(_));
-        let mut response = self.open(long, method, path, payload, &headers, auth)?;
+        let mut response = self.open(wait, method, path, payload, &headers, auth)?;
         let status = response.status().as_u16();
         let body = response
             .body_mut()
@@ -410,6 +474,25 @@ impl Client {
     ) -> Result<T> {
         self.send(method, path, Payload::json(body)?, if_match, Auth::Token)?
             .parse()
+    }
+
+    /// As [`Client::call`], waiting as long as a deployment from a Git
+    /// source may take to be answered ([`FETCH_WAIT`]).
+    pub fn call_fetching<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T> {
+        self.send_waiting(
+            Wait::Fetch,
+            method,
+            path,
+            Payload::json(body)?,
+            None,
+            Auth::Token,
+        )?
+        .parse()
     }
 
     /// Sends a request without a body and reads a JSON answer.
@@ -447,7 +530,7 @@ impl Client {
             headers.push(("Last-Event-ID", id.to_owned()));
         }
         let response = self.open(
-            true,
+            Wait::Long,
             Method::Get,
             path,
             Payload::Empty,
@@ -494,6 +577,12 @@ impl EventStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deployment_from_a_source_is_waited_for_longer_than_the_hub_may_fetch() {
+        let most = openseat_types::config::SOURCE_DOWNLOAD_TIME_RANGE.1;
+        assert!(FETCH_WAIT > Duration::from_secs(most + 10 * 60));
+    }
 
     #[test]
     fn only_local_addresses_count_as_loopback() {

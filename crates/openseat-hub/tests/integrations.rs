@@ -559,7 +559,11 @@ async fn a_refresh_answer_without_a_refresh_token_keeps_the_stored_one() {
     connect(&f, i, f.admin, "s1").await;
     f.si.with(|s| s.keep_refresh = true);
     let later = now() + HOUR - 30_000;
-    let first = i.access_token(f.admin, &f.o2, later).await.unwrap().unwrap();
+    let first = i
+        .access_token(f.admin, &f.o2, later)
+        .await
+        .unwrap()
+        .unwrap();
     let stored = f
         .app
         .store
@@ -775,7 +779,10 @@ async fn a_tag_is_peeled_to_its_commit_and_an_unusable_commit_id_is_refused() {
             s.branches
                 .insert(("acme/app".into(), "main".into()), bad.clone())
         });
-        let refused = i.resolve(&gh, &token, "acme/app", "main").await.unwrap_err();
+        let refused = i
+            .resolve(&gh, &token, "acme/app", "main")
+            .await
+            .unwrap_err();
         assert_eq!(refused.code, ErrorCode::SourceUnavailable, "{bad:?}");
         assert!(refused.message.contains("does not understand"), "{bad:?}");
     }

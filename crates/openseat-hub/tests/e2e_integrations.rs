@@ -17,7 +17,9 @@ mod standin;
 
 use common::{ADMIN_PASSWORD, Hub, Jar, Reply, http, project};
 use openseat_store::repo::{EventRepo, IntegrationRepo};
-use standin::{Account, CLIENT_SECRET, Redirect, StandIn, sha, tarball, tokens_in};
+use standin::{
+    Account, CLIENT_SECRET, Redirect, Special, StandIn, sha, tarball, tarball_with, tokens_in,
+};
 use std::cell::RefCell;
 use std::time::Duration;
 
@@ -602,15 +604,81 @@ fn archive(files: &[(String, Vec<u8>)], top: &str) -> Vec<u8> {
     tarball(top, &refs)
 }
 
-fn deploy_api(w: &World, token: &str, repository: &str, git_ref: &str, path: &str) -> Reply {
+fn deploy_api(
+    w: &World,
+    token: &str,
+    integration: &str,
+    repository: &str,
+    git_ref: &str,
+    path: &str,
+) -> Reply {
     w.api(
         "POST",
         "/api/v1/spaces/sales/deployments",
         token,
         Some(&format!(
-            r#"{{"from_source":{{"repository":"{repository}","ref":"{git_ref}","path":"{path}"}},"wait":true}}"#
+            r#"{{"from_source":{{"integration":"{integration}","repository":"{repository}","ref":"{git_ref}","path":"{path}"}},"wait":true}}"#
         )),
     )
+}
+
+/// The access tokens the stand-ins hold for an account, by its name.
+fn tokens_of(w: &World, account: &str) -> Vec<String> {
+    w.si.with(|s| {
+        let mut found: Vec<String> = s
+            .access
+            .iter()
+            .filter(|(_, a)| a.name == account)
+            .map(|(t, _)| t.clone())
+            .collect();
+        found.sort();
+        found
+    })
+}
+
+/// Makes `user` a collaborator of the space `sales`.
+fn add_collaborator(w: &World, owner: &str, user: &str) {
+    let access = w.api("GET", "/api/v1/spaces/sales/access", owner, None);
+    assert_eq!(access.status, 200, "{}", access.text());
+    let revision = access.json()["revision"].to_string();
+    let rule = serde_json::json!({"visibility": "private", "rules": [
+        {"principal_kind": "user", "principal": user, "role": "collaborator"}
+    ]});
+    let bearer = format!("Bearer {owner}");
+    let body = rule.to_string();
+    let reply = http(
+        w.hub.port,
+        "PUT",
+        &w.hub.hub_host(),
+        "/api/v1/spaces/sales/access",
+        &[
+            ("Authorization", bearer.as_str()),
+            ("Content-Type", "application/json"),
+            ("If-Match", revision.as_str()),
+        ],
+        Some(body.as_bytes()),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+}
+
+/// Waits until the space `sales` has no deployment in progress.
+fn wait_idle(w: &World, token: &str) {
+    for _ in 0..600 {
+        let list = w.api("GET", "/api/v1/spaces/sales/deployments", token, None);
+        let busy = list.json()["items"].as_array().is_some_and(|items| {
+            items.iter().any(|d| {
+                !matches!(
+                    d["state"].as_str(),
+                    Some("succeeded" | "failed" | "cancelled")
+                )
+            })
+        });
+        if !busy {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    panic!("the deployment did not end");
 }
 
 fn active_version(w: &World) -> serde_json::Value {
@@ -656,6 +724,9 @@ fn g3_a_space_deploys_from_its_git_source() {
             .status,
         303
     );
+    let alice_gh = tokens_of(&w, "octo-alice");
+    assert_eq!(alice_gh.len(), 1);
+    let alice_gh = alice_gh[0].clone();
     for (repository, git_ref, path) in [
         ("acme//app", "main", "."),
         ("acme/..", "main", "."),
@@ -768,11 +839,14 @@ fn g3_a_space_deploys_from_its_git_source() {
         .filter(|r| r.target.starts_with("/gh-api/"))
         .collect();
     assert!(api_calls.len() >= 2);
-    assert!(api_calls.iter().all(|r| {
-        r.authorization
-            .as_deref()
-            .is_some_and(|a| a.starts_with("Bearer sbxtok_access_"))
-    }));
+    for call in &api_calls {
+        assert_eq!(
+            call.authorization.as_deref(),
+            Some(format!("Bearer {alice_gh}").as_str()),
+            "{}",
+            call.target
+        );
+    }
     let downloads: Vec<_> = calls
         .iter()
         .filter(|r| r.target.starts_with("/codeload/"))
@@ -780,7 +854,6 @@ fn g3_a_space_deploys_from_its_git_source() {
     assert_eq!(downloads.len(), 1);
     assert!(downloads[0].host.starts_with("localhost:"));
     assert_eq!(downloads[0].authorization, None);
-    let active = active_version(&w);
     // Signed in again: the sets below must stay within 15 minutes of a
     // sign-in, whatever the deployment took.
     w.hub
@@ -791,27 +864,180 @@ fn g3_a_space_deploys_from_its_git_source() {
     // A deployment expecting another source is refused, and the stand-in
     // is not asked anything.
     let before = w.si.requests().len();
-    let changed = deploy_api(&w, &alice, "acme/other", "main", "apps/sales");
+    let changed = deploy_api(&w, &alice, "gh", "acme/other", "main", "apps/sales");
     assert_eq!(
         (changed.status, code(&changed).as_str()),
         (409, "source.changed")
     );
     assert_eq!(changed.json()["detail"]["repository"], "acme/app");
     assert_eq!(w.si.requests().len(), before);
-    // The CLI without a terminal and without --accept-source deploys
-    // nothing.
+    // A CLI older than the Hub names no integration: refused, and it says
+    // why.
+    let old = w.api(
+        "POST",
+        "/api/v1/spaces/sales/deployments",
+        &alice,
+        Some(r#"{"from_source":{"repository":"acme/app","ref":"main","path":"apps/sales"}}"#),
+    );
+    assert_eq!((old.status, code(&old).as_str()), (400, "request.invalid"));
+    assert!(old.text().contains("integration"), "{}", old.text());
+    assert_eq!(w.si.requests().len(), before);
+    // Alice deployed this source herself: the CLI deploys it again without
+    // asking, terminal or not.
+    let again = w.cli(
+        "alice",
+        &["deploy", "--from-source", "--space", "sales", "--detach"],
+        None,
+    );
+    assert_eq!(again.code, 0, "{}\n{}", again.stdout, again.stderr);
+    wait_idle(&w, &alice);
+
+    // Bob, a collaborator with a connection of his own, changes the
+    // source after Alice deployed it.
+    add_collaborator(&w, &alice, "bob");
+    w.si.with(|s| {
+        s.account = Account {
+            id: "2002".into(),
+            name: "octo-bob".into(),
+        }
+    });
+    let mut bob_jar = w.hub.browser_sign_in("bob", BOB_PASSWORD);
+    for integration in ["gh", "gl"] {
+        w.connect(&mut bob_jar, integration);
+        assert_eq!(
+            w.page(
+                "POST",
+                &format!("/auth/integrations/{integration}/confirm"),
+                &bob_jar,
+                None
+            )
+            .status,
+            303
+        );
+    }
+    w.si.with(|s| {
+        s.account = Account {
+            id: "1001".into(),
+            name: "octo-alice".into(),
+        }
+    });
+    w.hub.login("bob", "bob", BOB_PASSWORD, None, false).ok();
+    let bob = w.hub.token("bob");
+    // The same repository, ref and path, through another integration:
+    // Alice's deployment that expects `gh` is refused, before anything is
+    // fetched with her account.
+    let moved = set(&bob, "gl", "acme/app", "main", "apps/sales");
+    assert_eq!(moved.status, 200, "{}", moved.text());
+    let before = w.si.requests().len();
+    let other = deploy_api(&w, &alice, "gh", "acme/app", "main", "apps/sales");
+    assert_eq!(
+        (other.status, code(&other).as_str()),
+        (409, "source.changed")
+    );
+    assert_eq!(other.json()["detail"]["integration"], "gl");
+    assert_eq!(other.json()["detail"]["set_by"], "bob");
+    assert_eq!(w.si.requests().len(), before);
+    // Bob points it back at `gh`. The CLI, without a terminal, asks Alice
+    // to confirm: someone else set it since she last deployed from it.
+    let back = set(&bob, "gh", "acme/app", "main", "apps/sales");
+    assert_eq!(back.status, 200, "{}", back.text());
     let asked = w.cli(
         "alice",
         &["deploy", "--from-source", "--space", "sales"],
         None,
     );
-    assert_ne!(asked.code, 0);
+    assert_eq!(asked.code, 2, "{}\n{}", asked.stdout, asked.stderr);
+    assert!(
+        asked.stderr.contains("set by someone else") && asked.stderr.contains("--accept-source"),
+        "{}",
+        asked.stderr
+    );
     assert_eq!(w.si.requests().len(), before);
+    // With --expect-*, as in CI: a source other than the one named is
+    // `source.changed`.
+    let expecting = |repository: &str| {
+        w.cli(
+            "alice",
+            &[
+                "deploy",
+                "--from-source",
+                "--space",
+                "sales",
+                "--detach",
+                "--expect-integration",
+                "gh",
+                "--expect-repository",
+                repository,
+                "--expect-ref",
+                "main",
+                "--expect-path",
+                "apps/sales",
+            ],
+            None,
+        )
+    };
+    let refused = expecting("acme/other");
+    assert_ne!(refused.code, 0);
+    assert!(
+        refused.stderr.contains("source.changed"),
+        "{}",
+        refused.stderr
+    );
+    assert_eq!(w.si.requests().len(), before);
+    // The source Bob set, deployed by Alice: fetched with Alice's token,
+    // exactly, never Bob's.
+    let bob_gh = tokens_of(&w, "octo-bob");
+    let ran = expecting("acme/app");
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    wait_idle(&w, &alice);
+    let calls: Vec<_> =
+        w.si.requests()
+            .into_iter()
+            .skip(before)
+            .filter(|r| r.target.starts_with("/gh-api/"))
+            .collect();
+    assert!(calls.len() >= 2);
+    for call in &calls {
+        assert_eq!(
+            call.authorization.as_deref(),
+            Some(format!("Bearer {alice_gh}").as_str())
+        );
+        assert!(
+            !bob_gh
+                .iter()
+                .any(|t| call.authorization.as_deref().is_some_and(|a| a.contains(t)))
+        );
+    }
+    // Confirmed once with --accept-source, the CLI remembers it.
+    let accepted = w.cli(
+        "alice",
+        &[
+            "deploy",
+            "--from-source",
+            "--space",
+            "sales",
+            "--accept-source",
+            "--detach",
+        ],
+        None,
+    );
+    assert_eq!(accepted.code, 0, "{}", accepted.stderr);
+    wait_idle(&w, &alice);
+    let remembered = w.cli(
+        "alice",
+        &["deploy", "--from-source", "--space", "sales", "--detach"],
+        None,
+    );
+    assert_eq!(remembered.code, 0, "{}", remembered.stderr);
+    wait_idle(&w, &alice);
+    let set_again = set(&alice, "gh", "acme/app", "main", "apps/sales");
+    assert_eq!(set_again.status, 200);
 
     // Failures: the deployment is refused and the active version stays.
-    let failing = |configure: &dyn Fn(&mut standin::State), want: (u16, &str)| {
+    let active = active_version(&w);
+    let failing = |configure: &dyn Fn(&mut standin::State), want: (u16, &str)| -> String {
         w.si.with(|s| configure(s));
-        let reply = deploy_api(&w, &alice, "acme/app", "main", "apps/sales");
+        let reply = deploy_api(&w, &alice, "gh", "acme/app", "main", "apps/sales");
         assert_eq!(
             (reply.status, code(&reply).as_str()),
             want,
@@ -820,20 +1046,65 @@ fn g3_a_space_deploys_from_its_git_source() {
         );
         w.si.with(|s| s.redirect = Redirect::Codeload);
         assert_eq!(active_version(&w), active);
+        reply.json()["message"].as_str().unwrap_or("").to_owned()
     };
     let port = w.si.port;
-    failing(
+    // Each redirect is refused for its own reason, and the target is never
+    // reached.
+    let before = w.si.requests().len();
+    let why = failing(
         &|s| s.redirect = Redirect::To(format!("https://127.0.0.2:{port}/codeload/x")),
         (502, "source.unavailable"),
     );
-    failing(
+    assert!(
+        why.contains("not one of this service's download hosts") && why.contains("127.0.0.2"),
+        "{why}"
+    );
+    let why = failing(
         &|s| s.redirect = Redirect::Hops(4),
         (502, "source.unavailable"),
     );
-    failing(
+    assert!(why.contains("redirected more than 3 times"), "{why}");
+    let why = failing(
         &|s| s.redirect = Redirect::To("https://10.0.0.1/codeload/x".into()),
         (502, "source.unavailable"),
     );
+    // 10.0.0.1 is a download host, but private and not listed.
+    assert!(why.contains("allow_private_hosts"), "{why}");
+    assert!(
+        !w.si.requests()[before..]
+            .iter()
+            .any(|r| r.host.starts_with("127.0.0.2") || r.target.starts_with("/codeload/x")),
+        "a refused redirect was followed"
+    );
+    // A repository with a link out of the tree, a hard link or a device:
+    // refused by the bundle intake.
+    let project_files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice()))
+        .collect();
+    for (n, special) in [
+        Special::SymlinkOut,
+        Special::HardLink("apps/sales/openseat.toml"),
+        Special::Device,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let c = sha(&format!("commit-special-{n}"));
+        let why = failing(
+            &|s| {
+                s.branches
+                    .insert(("acme/app".into(), "main".into()), c.clone());
+                s.archives.insert(
+                    c.clone(),
+                    tarball_with("top", &project_files, "apps/sales/evil", special),
+                );
+            },
+            (422, "source.rejected"),
+        );
+        assert!(why.contains("evil"), "{special:?}: {why}");
+    }
     let c = sha("commit-hostile");
     failing(
         &|s| {
@@ -886,11 +1157,11 @@ fn g3_a_space_deploys_from_its_git_source() {
             .insert(("acme/app".into(), "v1.0".into()), "f".repeat(40));
         s.tag_objects.insert("f".repeat(40), b.clone());
     });
-    let both = deploy_api(&w, &alice, "acme/app", "main", "apps/sales");
+    let both = deploy_api(&w, &alice, "gh", "acme/app", "main", "apps/sales");
     assert_eq!(both.status, 202, "{}", both.text());
     assert_eq!(both.json()["source"]["commit"], a.as_str());
     set(&alice, "gh", "acme/app", "v1.0", "apps/sales");
-    let tagged = deploy_api(&w, &alice, "acme/app", "v1.0", "apps/sales");
+    let tagged = deploy_api(&w, &alice, "gh", "acme/app", "v1.0", "apps/sales");
     assert_eq!(tagged.status, 202, "{}", tagged.text());
     assert_eq!(tagged.json()["source"]["commit"], b.as_str());
 
@@ -912,7 +1183,7 @@ fn g3_a_space_deploys_from_its_git_source() {
     let set_gl = set(&alice, "gl", "grp/sub/app", "feature/x", "apps/sales");
     assert_eq!(set_gl.status, 200, "{}", set_gl.text());
     let before = w.si.requests().len();
-    let gl = deploy_api(&w, &alice, "grp/sub/app", "feature/x", "apps/sales");
+    let gl = deploy_api(&w, &alice, "gl", "grp/sub/app", "feature/x", "apps/sales");
     assert_eq!(gl.status, 202, "{}", gl.text());
     let targets: Vec<String> =
         w.si.requests()
@@ -931,7 +1202,7 @@ fn g3_a_space_deploys_from_its_git_source() {
     // `source clear`; then nothing to deploy from.
     w.cli("alice", &["source", "clear", "--space", "sales"], None)
         .ok();
-    let none = deploy_api(&w, &alice, "grp/sub/app", "feature/x", "apps/sales");
+    let none = deploy_api(&w, &alice, "gl", "grp/sub/app", "feature/x", "apps/sales");
     assert_eq!((none.status, code(&none).as_str()), (409, "source.not_set"));
     let shown = w.api("GET", "/api/v1/spaces/sales/source", &alice, None);
     assert_eq!(
@@ -939,21 +1210,50 @@ fn g3_a_space_deploys_from_its_git_source() {
         (409, "source.not_set")
     );
 
+    // Deleting Bob asks the services to revoke his tokens.
+    let bob_tokens = tokens_of(&w, "octo-bob");
+    assert_eq!(bob_tokens.len(), 2);
+    w.cli("admin", &["admin", "users", "delete", "bob", "--yes"], None)
+        .ok();
+    let revoked = w.si.with(|s| s.revoked.clone());
+    for token in &bob_tokens {
+        assert!(revoked.contains(token), "{token} was not revoked");
+    }
+
     // A stopped service.
     set(&alice, "gh", "acme/app", "main", "apps/sales");
     w.si.stop();
     std::thread::sleep(Duration::from_millis(200));
-    let stopped = deploy_api(&w, &alice, "acme/app", "main", "apps/sales");
+    let stopped = deploy_api(&w, &alice, "gh", "acme/app", "main", "apps/sales");
     assert_eq!(
         (stopped.status, code(&stopped).as_str()),
         (502, "source.unavailable")
     );
+
+    // Removing the integration removes the source that uses it; the
+    // service, stopped, cannot revoke the tokens, which is recorded.
+    w.cli(
+        "admin",
+        &["admin", "integrations", "delete", "gh", "--yes"],
+        None,
+    )
+    .ok();
+    let gone = w.api("GET", "/api/v1/spaces/sales/source", &alice, None);
+    assert_eq!((gone.status, code(&gone).as_str()), (409, "source.not_set"));
 
     let mut w = w;
     w.hub.stop();
     let events = events_of(&w);
     assert!(events.iter().any(|e| e.kind == "source.set"));
     assert!(events.iter().any(|e| e.kind == "source.fetched"));
+    assert!(events.iter().any(|e| e.kind == "connection.started"));
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "connection.revoke_failed"
+                && e.detail["reason"] == "integration_removed"),
+        "{events:?}"
+    );
     no_tokens_anywhere(&w, &events);
 
     // `rotate-keys` seals every value again under the new key (that the

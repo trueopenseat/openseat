@@ -55,10 +55,17 @@ fn root() -> String {
 }
 
 /// What the caller of a deployment from a source expects the space's
-/// source to be (B7).
+/// source to be (B7): the integration, whose connection fetches, as well
+/// as the repository, ref and path.
+///
+/// `integration` is optional only so that the Hub can answer a CLI older
+/// than it with a clear message: a deployment that does not name it is
+/// refused with `400` `request.invalid`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExpectedSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<String>,
     pub repository: String,
     #[serde(rename = "ref")]
     pub git_ref: String,
@@ -142,6 +149,9 @@ pub fn ref_problem(text: &str) -> Option<String> {
     if text.split('/').any(str::is_empty) {
         return Some("the ref must not have an empty part between `/`".to_owned());
     }
+    if text.split('/').any(|part| part == ".") {
+        return Some("no part of the ref between `/` may be `.`".to_owned());
+    }
     let hex = text.bytes().all(|b| b.is_ascii_hexdigit());
     if hex && (text.len() == 40 || text.len() == 64) {
         return Some(
@@ -199,8 +209,13 @@ mod tests {
             "acme/x%2F",
             "acme/x?y",
             "acme/é",
+            "acme/.",
+            ".",
         ] {
             assert!(repository_problem(bad, false).is_some(), "{bad:?}");
+        }
+        for bad in ["g/./p", "./g/p", "g/p/."] {
+            assert!(repository_problem(bad, true).is_some(), "{bad:?}");
         }
         assert!(repository_problem("project", true).is_some());
         assert!(repository_problem("g//p", true).is_some());
@@ -228,6 +243,10 @@ mod tests {
             "main^",
             "@{-1}",
             "x:y",
+            ".",
+            "./main",
+            "release/.",
+            "a/./b",
             &"a".repeat(256),
             "0123456789abcdef0123456789abcdef01234567",
             &"ab".repeat(32),
@@ -253,6 +272,9 @@ mod tests {
             "./a",
             "a/",
             "a b",
+            "a/.",
+            "a/./b",
+            "./",
         ] {
             assert!(path_problem(bad).is_some(), "{bad:?}");
         }
@@ -272,5 +294,17 @@ mod tests {
         })
         .unwrap();
         assert_eq!(text, r#"{"repository":"a/b","ref":"main","commit":"c"}"#);
+    }
+
+    #[test]
+    fn an_expected_source_names_its_integration_and_may_omit_it_only_from_an_old_cli() {
+        let new: ExpectedSource = serde_json::from_str(
+            r#"{"integration":"github","repository":"a/b","ref":"main","path":"."}"#,
+        )
+        .unwrap();
+        assert_eq!(new.integration.as_deref(), Some("github"));
+        let old: ExpectedSource =
+            serde_json::from_str(r#"{"repository":"a/b","ref":"main","path":"."}"#).unwrap();
+        assert_eq!(old.integration, None);
     }
 }

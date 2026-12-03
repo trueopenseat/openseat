@@ -189,6 +189,82 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, bytes)
 }
 
+/// The Git source each space was last deployed from with this CLI, by
+/// profile and space, so that `deploy --from-source` asks only when
+/// someone else set the source since (stage 2b §4). Kept beside the
+/// configuration, in a file of its own that holds no token.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeployedSources {
+    #[serde(default)]
+    pub profiles: BTreeMap<String, BTreeMap<String, RememberedSource>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RememberedSource {
+    /// The server of the profile then: another server's space of the same
+    /// name is another space.
+    pub server: String,
+    pub integration: String,
+    pub repository: String,
+    #[serde(rename = "ref")]
+    pub git_ref: String,
+    pub path: String,
+    pub set_by: String,
+    pub set_at: Timestamp,
+}
+
+const DEPLOYED_FILE_NAME: &str = "deployed-sources.toml";
+
+impl DeployedSources {
+    pub fn path() -> Result<PathBuf> {
+        Ok(config_dir()?.join(DEPLOYED_FILE_NAME))
+    }
+
+    /// Reads the file. A file that is missing or cannot be read is
+    /// nothing remembered: the CLI then asks, which is the safe side.
+    pub fn load_from(path: &Path) -> DeployedSources {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn get(&self, profile: &str, server: &str, space: &str) -> Option<&RememberedSource> {
+        self.profiles
+            .get(profile)?
+            .get(space)
+            .filter(|r| r.server == server)
+    }
+
+    pub fn set(&mut self, profile: &str, space: &str, source: RememberedSource) {
+        self.profiles
+            .entry(profile.to_owned())
+            .or_default()
+            .insert(space.to_owned(), source);
+    }
+
+    /// Writes the file as the configuration is written: a private
+    /// temporary file renamed over it.
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        let fail = |what: &str, e: std::io::Error| {
+            Failure::usage(format!("cannot {what} {}: {e}", path.display()))
+        };
+        let dir = path
+            .parent()
+            .ok_or_else(|| Failure::usage("the path has no directory"))?;
+        create_private_dir(dir).map_err(|e| fail("create the directory of", e))?;
+        let text = toml::to_string(self)
+            .map_err(|e| Failure::usage(format!("{} could not be written: {e}", path.display())))?;
+        let tmp = dir.join(format!(".{DEPLOYED_FILE_NAME}.{}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        write_private(&tmp, text.as_bytes()).map_err(|e| fail("write", e))?;
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            fail("replace", e)
+        })
+    }
+}
+
 /// What the command line and the environment say about the server.
 #[derive(Clone, Debug, Default)]
 pub struct Overrides {
@@ -320,6 +396,42 @@ mod tests {
         ] {
             assert!(normalize_server(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn remembered_sources_are_per_profile_server_and_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deployed-sources.toml");
+        assert_eq!(
+            DeployedSources::load_from(&path),
+            DeployedSources::default()
+        );
+        let source = RememberedSource {
+            server: "https://hub.example.com".into(),
+            integration: "github".into(),
+            repository: "acme/app".into(),
+            git_ref: "main".into(),
+            path: ".".into(),
+            set_by: "bob".into(),
+            set_at: Timestamp::from_millis(5),
+        };
+        let mut file = DeployedSources::default();
+        file.set("work", "sales", source.clone());
+        file.save_to(&path).unwrap();
+        let read = DeployedSources::load_from(&path);
+        assert_eq!(read, file);
+        assert_eq!(
+            read.get("work", "https://hub.example.com", "sales"),
+            Some(&source)
+        );
+        assert_eq!(read.get("work", "https://other.example.com", "sales"), None);
+        assert_eq!(read.get("home", "https://hub.example.com", "sales"), None);
+        assert_eq!(read.get("work", "https://hub.example.com", "other"), None);
+        std::fs::write(&path, "not [ toml").unwrap();
+        assert_eq!(
+            DeployedSources::load_from(&path),
+            DeployedSources::default()
+        );
     }
 
     #[test]

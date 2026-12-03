@@ -548,7 +548,8 @@ async fn handle(
         let access = fresh(&mut s, "access");
         s.access.insert(access.clone(), account.clone());
         let mut answer = serde_json::json!({ "access_token": access, "token_type": "bearer" });
-        let kept = s.keep_refresh && f.get("grant_type").map(String::as_str) == Some("refresh_token");
+        let kept =
+            s.keep_refresh && f.get("grant_type").map(String::as_str) == Some("refresh_token");
         if kept {
             answer["expires_in"] = s.expires_in.into();
         } else if !github {

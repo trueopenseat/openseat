@@ -3,6 +3,7 @@
 use super::{Ctx, read_project};
 use crate::bundle::{self, human_size};
 use crate::client::{Auth, Client, Payload};
+use crate::config::{DeployedSources, RememberedSource};
 use crate::output::{self, Failure, Output, Result};
 use openseat_types::api::bundles::{Bundle, bundles_path};
 use openseat_types::api::deployments::{
@@ -11,6 +12,7 @@ use openseat_types::api::deployments::{
 };
 use openseat_types::api::sources::{ExpectedSource, Source, source_path};
 use openseat_types::api::spaces::{self, CreateSpace, Space, SpaceState, space_path};
+use openseat_types::api::users::{self, User};
 use openseat_types::api::{ErrorBody, Method, Phase};
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::id::DeploymentId;
@@ -44,18 +46,23 @@ pub struct DeployArgs {
     /// With --from-source: the space, instead of the one openseat.toml names.
     #[arg(long, requires = "from_source")]
     space: Option<String>,
-    /// With --from-source: deploy the source as it is now without asking.
+    /// With --from-source: deploy the source as it is now without asking,
+    /// though someone else set it since you last deployed from it.
     #[arg(long, requires = "from_source")]
     accept_source: bool,
-    /// With --from-source: the repository the source must have, else
-    /// nothing is deployed. Give all three --expect options, for scripts.
-    #[arg(long, value_name = "REPOSITORY", requires_all = ["from_source", "expect_ref", "expect_path"])]
+    /// With --from-source: the integration the source must use, else
+    /// nothing is deployed. Give all four --expect options; this is the
+    /// way for CI and scripts.
+    #[arg(long, value_name = "INTEGRATION", requires_all = ["from_source", "expect_repository", "expect_ref", "expect_path"])]
+    expect_integration: Option<String>,
+    /// With --from-source: the repository the source must have.
+    #[arg(long, value_name = "REPOSITORY", requires_all = ["from_source", "expect_integration", "expect_ref", "expect_path"])]
     expect_repository: Option<String>,
     /// With --from-source: the branch or tag the source must have.
-    #[arg(long = "expect-ref", value_name = "REF", requires_all = ["from_source", "expect_repository", "expect_path"])]
+    #[arg(long = "expect-ref", value_name = "REF", requires_all = ["from_source", "expect_integration", "expect_repository", "expect_path"])]
     expect_ref: Option<String>,
     /// With --from-source: the path the source must have (`.` for the root).
-    #[arg(long, value_name = "PATH", requires_all = ["from_source", "expect_repository", "expect_ref"])]
+    #[arg(long, value_name = "PATH", requires_all = ["from_source", "expect_integration", "expect_repository", "expect_ref"])]
     expect_path: Option<String>,
 }
 
@@ -469,6 +476,24 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
     follow(ctx, &client, &deployment, had_version)
 }
 
+/// Whether `deploy --from-source` must have the caller confirm the
+/// source (stage 2b §4): when someone else set it since the caller last
+/// deployed from it with this profile.
+pub fn must_confirm(source: &Source, me: &str, remembered: Option<&RememberedSource>) -> bool {
+    if source.set_by == me {
+        return false;
+    }
+    let same = remembered.is_some_and(|r| {
+        r.integration == source.integration
+            && r.repository == source.repository
+            && r.git_ref == source.git_ref
+            && r.path == source.path
+            && r.set_by == source.set_by
+            && r.set_at == source.set_at
+    });
+    !same
+}
+
 /// `deploy --from-source`: the Hub fetches the space's Git source with
 /// the caller's connection and deploys it, if the source is still the one
 /// the caller saw (B7).
@@ -477,15 +502,25 @@ fn deploy_from_source(ctx: &Ctx, args: &DeployArgs) -> Result<()> {
         Some(name) => super::space_name(Some(name))?,
         None => read_project(&args.dir)?.space.name,
     };
-    let client = ctx.client()?;
-    let expected = match (&args.expect_repository, &args.expect_ref, &args.expect_path) {
-        (Some(repository), Some(git_ref), Some(path)) => ExpectedSource {
+    let target = ctx.overrides.resolve()?;
+    let client = Client::connect(&target)?;
+    let mut shown_source = None;
+    let expected = match (
+        &args.expect_integration,
+        &args.expect_repository,
+        &args.expect_ref,
+        &args.expect_path,
+    ) {
+        (Some(integration), Some(repository), Some(git_ref), Some(path)) => ExpectedSource {
+            integration: Some(integration.clone()),
             repository: repository.clone(),
             git_ref: git_ref.clone(),
             path: path.clone(),
         },
         _ => {
-            let source: Source = client.get(&source_path(&space))?;
+            let source: Source = client
+                .get(&source_path(&space))
+                .map_err(|e| super::integrations::older_hub(&client, e))?;
             let shown = format!(
                 "{} `{}` at `{}`, path `{}` (set by {})",
                 output::clean(&source.integration),
@@ -494,22 +529,40 @@ fn deploy_from_source(ctx: &Ctx, args: &DeployArgs) -> Result<()> {
                 output::clean(&source.path),
                 output::clean(&source.set_by),
             );
-            if !args.accept_source {
+            let me: User = client.get(users::ME.path)?;
+            let remembered = DeployedSources::path()
+                .ok()
+                .map(|p| DeployedSources::load_from(&p))
+                .unwrap_or_default();
+            let ask = must_confirm(
+                &source,
+                &me.name,
+                remembered.get(&target.profile, &client.server, space.as_str()),
+            );
+            if ask && !args.accept_source {
                 if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                     return Err(Failure::usage(format!(
-                        "the source of `{space}` is {shown}; confirm it with --accept-source, \
-                         or give --expect-repository, --expect-ref and --expect-path"
+                        "the source of `{space}` is {shown}, set by someone else since you last \
+                         deployed from it; confirm it with --accept-source, or give \
+                         --expect-integration, --expect-repository, --expect-ref and \
+                         --expect-path"
                     )));
                 }
-                if !output::confirm(&format!("Deploy `{space}` from {shown}?")) {
+                if !output::confirm(&format!(
+                    "The source was set by someone else since you last deployed from it. \
+                     Deploy `{space}` from {shown}?"
+                )) {
                     return Err(Failure::usage("not confirmed; nothing was deployed"));
                 }
             }
-            ExpectedSource {
-                repository: source.repository,
-                git_ref: source.git_ref,
-                path: source.path,
-            }
+            let expected = ExpectedSource {
+                integration: Some(source.integration.clone()),
+                repository: source.repository.clone(),
+                git_ref: source.git_ref.clone(),
+                path: source.path.clone(),
+            };
+            shown_source = Some(source);
+            expected
         }
     };
     let had_version = client
@@ -521,7 +574,9 @@ fn deploy_from_source(ctx: &Ctx, args: &DeployArgs) -> Result<()> {
         output::clean(&expected.repository),
         output::clean(&expected.git_ref)
     ));
-    let deployment: Deployment = client.call(
+    // The Hub answers once it has fetched the repository, which may take
+    // longer than an ordinary call.
+    let deployment: Deployment = client.call_fetching(
         Method::Post,
         &deployments_path(&space),
         &CreateDeployment {
@@ -529,8 +584,33 @@ fn deploy_from_source(ctx: &Ctx, args: &DeployArgs) -> Result<()> {
             from_source: Some(expected),
             wait: args.wait,
         },
-        None,
     )?;
+    // Remembered once the Hub accepted it: the next deployment from the
+    // same source, set by the same person, is not asked about again.
+    if let Some(source) = shown_source
+        && let Ok(path) = DeployedSources::path()
+    {
+        let mut remembered = DeployedSources::load_from(&path);
+        remembered.set(
+            &target.profile,
+            space.as_str(),
+            RememberedSource {
+                server: client.server.clone(),
+                integration: source.integration,
+                repository: source.repository,
+                git_ref: source.git_ref,
+                path: source.path,
+                set_by: source.set_by,
+                set_at: source.set_at,
+            },
+        );
+        if remembered.save_to(&path).is_err() {
+            eprintln!(
+                "warning: {} could not be written; the next deployment from this source asks again",
+                path.display()
+            );
+        }
+    }
     if let Some(source) = &deployment.source {
         ctx.out.progress(&format!(
             "Deploying commit {} of `{}` at `{}`.",
@@ -546,4 +626,53 @@ fn deploy_from_source(ctx: &Ctx, args: &DeployArgs) -> Result<()> {
         return Ok(());
     }
     follow(ctx, &client, &deployment, had_version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openseat_types::api::Timestamp;
+
+    fn source(set_by: &str, set_at: i64) -> Source {
+        Source {
+            integration: "gh".into(),
+            repository: "acme/app".into(),
+            git_ref: "main".into(),
+            path: ".".into(),
+            set_by: set_by.into(),
+            set_at: Timestamp::from_millis(set_at),
+        }
+    }
+
+    fn remembered(of: &Source) -> RememberedSource {
+        RememberedSource {
+            server: "https://hub".into(),
+            integration: of.integration.clone(),
+            repository: of.repository.clone(),
+            git_ref: of.git_ref.clone(),
+            path: of.path.clone(),
+            set_by: of.set_by.clone(),
+            set_at: of.set_at,
+        }
+    }
+
+    #[test]
+    fn the_source_is_confirmed_only_when_someone_else_set_it_since() {
+        // Set by the caller: never asked.
+        assert!(!must_confirm(&source("alice", 1), "alice", None));
+        // Set by someone else, never deployed from: asked.
+        let bobs = source("bob", 1);
+        assert!(must_confirm(&bobs, "alice", None));
+        // Deployed from it since: not asked again.
+        assert!(!must_confirm(&bobs, "alice", Some(&remembered(&bobs))));
+        // Bob set it again, even to the same values: asked.
+        assert!(must_confirm(
+            &source("bob", 2),
+            "alice",
+            Some(&remembered(&bobs))
+        ));
+        let mut other = bobs.clone();
+        other.integration = "gl".into();
+        assert!(must_confirm(&other, "alice", Some(&remembered(&bobs))));
+    }
 }

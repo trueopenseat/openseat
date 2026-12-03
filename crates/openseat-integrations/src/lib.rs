@@ -717,8 +717,7 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
         user: UserId,
         reason: RevokeReason,
     ) -> oauth::Revocation {
-        let (service, secret) = match (self.service(integration), self.client_secret(integration))
-        {
+        let (service, secret) = match (self.service(integration), self.client_secret(integration)) {
             (Ok(service), Ok(secret)) => (service, secret),
             (Err(e), _) | (_, Err(e)) => {
                 let outcome = oauth::Revocation::Failed(e.message);
@@ -770,14 +769,14 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
             "a token could not be revoked: {why}"
         );
         if let Some(events) = &self.events {
-            events.record(
-                Event::new("connection.revoke_failed", now_millis()).detail(serde_json::json!({
+            events.record(Event::new("connection.revoke_failed", now_millis()).detail(
+                serde_json::json!({
                     "integration": integration.name,
                     "user_id": user.to_string(),
                     "reason": reason.as_str(),
                     "why": why,
-                })),
-            );
+                }),
+            ));
         }
     }
 
@@ -998,10 +997,12 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
         )
         .await
         .map_err(|e| token_error(&integration.display_name, e))?;
-        let until = granted.expires_in.map_or(now.saturating_add(5 * 60 * 1000), |s| {
-            now.saturating_add(s.saturating_mul(1000))
-                .saturating_sub(REFRESH_MARGIN)
-        });
+        let until = granted
+            .expires_in
+            .map_or(now.saturating_add(5 * 60 * 1000), |s| {
+                now.saturating_add(s.saturating_mul(1000))
+                    .saturating_sub(REFRESH_MARGIN)
+            });
         self.service_tokens
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1174,9 +1175,7 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
             archive::repack_until(&from, &to, &keep, unpacked, &held.cancelled)
         })
         .await
-                .map_err(|_| {
-                    Error::new(ErrorCode::SourceRejected, "the archive could not be read")
-                })?;
+        .map_err(|_| Error::new(ErrorCode::SourceRejected, "the archive could not be read"))?;
         let _ = tokio::fs::remove_file(&downloaded).await;
         match repacked {
             Ok(_) => Ok(Fetched { commit, archive }),
@@ -1307,4 +1306,35 @@ fn token_error(service: &str, e: TokenError) -> Error {
 /// A full commit id: 40 or 64 hexadecimal digits.
 pub fn is_commit_id(text: &str) -> bool {
     (text.len() == 40 || text.len() == 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_work_directory_goes_with_its_last_holder_and_leftovers_are_swept() {
+        let parent = tempfile::tempdir().unwrap();
+        let work = WorkDir::create(parent.path()).unwrap();
+        let path = work.path().to_owned();
+        std::fs::write(path.join("download.tar.gz"), b"x").unwrap();
+        // The blocking repack holds it too: dropping the request's handle
+        // asks it to stop, and the directory stays until it lets go.
+        let held = Arc::clone(&work.inner);
+        drop(work);
+        assert!(held.cancelled.load(Ordering::Relaxed));
+        assert!(path.is_dir());
+        drop(held);
+        assert!(!path.exists());
+
+        // What a stop left behind is removed at start; nothing else is.
+        std::fs::create_dir_all(parent.path().join("source-left/sub")).unwrap();
+        std::fs::create_dir_all(parent.path().join("other")).unwrap();
+        std::fs::write(parent.path().join("source-file"), b"x").unwrap();
+        assert_eq!(WorkDir::sweep(parent.path()), 1);
+        assert!(!parent.path().join("source-left").exists());
+        assert!(parent.path().join("other").is_dir());
+        assert!(parent.path().join("source-file").is_file());
+        assert_eq!(WorkDir::sweep(&parent.path().join("missing")), 0);
+    }
 }

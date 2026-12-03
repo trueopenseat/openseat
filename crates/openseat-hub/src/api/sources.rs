@@ -4,6 +4,7 @@ use super::{ApiResult, Caller, Json, Role, no_content, ok, space_for, user_name}
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
+use openseat_deploy::bundle::StoredBundle;
 use openseat_integrations::TokenProblem;
 use openseat_store::model::{self, DeploymentSource, Space};
 use openseat_store::repo::IntegrationRepo;
@@ -15,7 +16,6 @@ use openseat_types::api::sources::{
 };
 use openseat_types::api::tokens::Needed;
 use openseat_types::event::{Event, EventSink};
-use openseat_types::id::BundleId;
 use openseat_types::{Error, ErrorCode};
 use std::sync::Arc;
 
@@ -176,13 +176,28 @@ pub async fn fetch_for_deployment(
     caller: &Caller,
     space: &Space,
     expected: &ExpectedSource,
-) -> ApiResult<(BundleId, DeploymentSource)> {
+) -> ApiResult<(StoredBundle, DeploymentSource)> {
+    // A CLI older than the Hub does not name the integration; it cannot
+    // be told apart from a caller that does not care which one fetches.
+    let Some(expected_integration) = &expected.integration else {
+        return Err(Error::new(
+            ErrorCode::RequestInvalid,
+            "This deployment does not say which integration the source is expected to use. \
+             Install the CLI release that matches the Hub, or name it in `from_source` as \
+             `integration`.",
+        )
+        .into());
+    };
     let source = app
         .store
         .source(space.id)
         .await?
         .ok_or_else(|| not_set(space))?;
-    if source.repository != expected.repository
+    let Some(integration) = app.store.integration(source.integration_id).await? else {
+        return Err(not_set(space));
+    };
+    if &integration.name != expected_integration
+        || source.repository != expected.repository
         || source.git_ref != expected.git_ref
         || source.path != expected.path
     {
@@ -190,17 +205,20 @@ pub async fn fetch_for_deployment(
         return Err(Error::new(
             ErrorCode::SourceChanged,
             format!(
-                "The source of space `{}` is now {} at `{}`, path `{}`, set by {}: not what this \
-                 deployment expected. Check it with `openseat source show` and deploy again.",
-                space.name, current.repository, current.git_ref, current.path, current.set_by
+                "The source of space `{}` is now {} `{}` at `{}`, path `{}`, set by {}: not what \
+                 this deployment expected. Check it with `openseat source show` and deploy \
+                 again.",
+                space.name,
+                current.integration,
+                current.repository,
+                current.git_ref,
+                current.path,
+                current.set_by
             ),
         )
         .with_detail(&current)
         .into());
     }
-    let Some(integration) = app.store.integration(source.integration_id).await? else {
-        return Err(not_set(space));
-    };
     let now = app.now();
     let access = match app
         .integrations
@@ -219,20 +237,21 @@ pub async fn fetch_for_deployment(
             .into());
         }
     };
-    let work = app
-        .layout
-        .data_dir()
-        .join("tmp")
-        .join(format!("source-{}", openseat_types::id::BundleId::new()));
-    tokio::fs::create_dir_all(&work).await.map_err(|e| {
-        Error::new(
-            ErrorCode::StorageNoSpace,
-            format!("cannot make a work directory: {e}"),
-        )
-    })?;
-    let result = fetch_into_bundle(app, space, &integration, &access, &source, &work).await;
-    let _ = tokio::fs::remove_dir_all(&work).await;
-    let (bundle, commit) = result?;
+    // Removed when this request ends, also when its client goes away and
+    // the request is cancelled; and at the next start, if the Hub stops.
+    let tmp = app.layout.data_dir().join("tmp");
+    let work = tokio::task::spawn_blocking(move || openseat_integrations::WorkDir::create(&tmp))
+        .await
+        .map_err(|e| Error::new(ErrorCode::StorageNoSpace, e.to_string()))?
+        .map_err(|e| {
+            Error::new(
+                ErrorCode::StorageNoSpace,
+                format!("cannot make a work directory: {e}"),
+            )
+        })?;
+    let (bundle, commit) =
+        fetch_into_bundle(app, space, &integration, &access, &source, &work).await?;
+    drop(work);
     app.events.record(
         Event::new("source.fetched", now)
             .space(space.id)
@@ -259,8 +278,8 @@ async fn fetch_into_bundle(
     integration: &model::Integration,
     access: &openseat_types::api::integrations::Sensitive,
     source: &model::Source,
-    work: &std::path::Path,
-) -> ApiResult<(BundleId, String)> {
+    work: &openseat_integrations::WorkDir,
+) -> ApiResult<(StoredBundle, String)> {
     use tokio::io::AsyncReadExt;
     let fetched = app
         .integrations
@@ -318,5 +337,5 @@ async fn fetch_into_bundle(
         upload.write(&buffer[..n]).await.map_err(rejected)?;
     }
     let stored = upload.finish(app.now()).await.map_err(rejected)?;
-    Ok((stored.bundle.id, fetched.commit))
+    Ok((stored, fetched.commit))
 }

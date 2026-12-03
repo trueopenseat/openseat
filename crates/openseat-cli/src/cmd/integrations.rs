@@ -1,7 +1,7 @@
 //! `admin integrations`, `integrations` and `source` (stage 2b).
 
 use super::{Ctx, parse_word, space_name};
-use crate::client::{Auth, Payload};
+use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, table};
 use openseat_types::api::Method;
 use openseat_types::api::integrations::{
@@ -10,6 +10,7 @@ use openseat_types::api::integrations::{
     integration_path,
 };
 use openseat_types::api::sources::{SetSource, Source, source_path};
+use openseat_types::error::ErrorCode;
 use std::path::{Path, PathBuf};
 
 #[derive(clap::Subcommand)]
@@ -364,6 +365,27 @@ pub fn run(ctx: &Ctx, args: IntegrationsArgs) -> Result<()> {
     Ok(())
 }
 
+/// A Hub older than this CLI has no route for a space's source: say so,
+/// rather than that nothing was found.
+pub fn older_hub(client: &Client, e: Failure) -> Failure {
+    match &e {
+        Failure::Api(body)
+            if body.code == ErrorCode::RequestNotFound
+                && body
+                    .message
+                    .starts_with("The Hub has nothing at this address") =>
+        {
+            Failure::unreachable(format!(
+                "the Hub at {} (version {}) does not know Git sources: it is older than this \
+                 CLI. Upgrade the Hub, or use the CLI release that matches it.",
+                client.server,
+                output::clean(&client.meta.server_version)
+            ))
+        }
+        _ => e,
+    }
+}
+
 fn print_source(source: &Source) {
     println!("integration: {}", output::clean(&source.integration));
     println!("repository:  {}", output::clean(&source.repository));
@@ -381,7 +403,9 @@ pub fn source(ctx: &Ctx, args: SourceArgs) -> Result<()> {
     match args.command {
         SourceCommand::Show { space } => {
             let space = space_name(space.as_deref())?;
-            let source: Source = client.get(&source_path(&space))?;
+            let source: Source = client
+                .get(&source_path(&space))
+                .map_err(|e| older_hub(&client, e))?;
             ctx.out.emit(&source, || print_source(&source));
         }
         SourceCommand::Set {
@@ -392,17 +416,19 @@ pub fn source(ctx: &Ctx, args: SourceArgs) -> Result<()> {
             path,
         } => {
             let space = space_name(space.as_deref())?;
-            let source: Source = client.call(
-                Method::Put,
-                &source_path(&space),
-                &SetSource {
-                    integration,
-                    repository,
-                    git_ref,
-                    path,
-                },
-                None,
-            )?;
+            let source: Source = client
+                .call(
+                    Method::Put,
+                    &source_path(&space),
+                    &SetSource {
+                        integration,
+                        repository,
+                        git_ref,
+                        path,
+                    },
+                    None,
+                )
+                .map_err(|e| older_hub(&client, e))?;
             ctx.out.emit(&source, || {
                 print_source(&source);
                 println!("Deploy it with `openseat deploy --from-source`.");
@@ -410,13 +436,15 @@ pub fn source(ctx: &Ctx, args: SourceArgs) -> Result<()> {
         }
         SourceCommand::Clear { space } => {
             let space = space_name(space.as_deref())?;
-            client.send(
-                Method::Delete,
-                &source_path(&space),
-                Payload::Empty,
-                None,
-                Auth::Token,
-            )?;
+            client
+                .send(
+                    Method::Delete,
+                    &source_path(&space),
+                    Payload::Empty,
+                    None,
+                    Auth::Token,
+                )
+                .map_err(|e| older_hub(&client, e))?;
             ctx.out
                 .emit(&serde_json::json!({ "cleared": space.as_str() }), || {
                     println!("Space `{space}` has no Git source now.");
@@ -424,4 +452,32 @@ pub fn source(ctx: &Ctx, args: SourceArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openseat_types::Error;
+
+    #[test]
+    fn a_hub_without_the_route_of_sources_is_named_as_older() {
+        let client = Client::offline("https://hub.example.com", "2.1.0");
+        let unrouted = Failure::from(Error::new(
+            ErrorCode::RequestNotFound,
+            "The Hub has nothing at this address. The API is under /api/v1.",
+        ));
+        match older_hub(&client, unrouted) {
+            Failure::Unreachable(text) => {
+                assert!(text.contains("older than this CLI"), "{text}");
+                assert!(text.contains("2.1.0"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // A space that does not exist stays what it is.
+        let missing = Failure::from(Error::new(
+            ErrorCode::RequestNotFound,
+            "There is no space `x`, or you may not see it.",
+        ));
+        assert!(matches!(older_hub(&client, missing), Failure::Api(_)));
+    }
 }

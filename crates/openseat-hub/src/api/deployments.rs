@@ -107,10 +107,15 @@ pub async fn create(
             (bundle_id, None)
         }
         (None, Some(expected)) => {
-            let fetched =
+            // Refused before anything is fetched, when it would be refused
+            // after.
+            if !body.wait {
+                refuse_while_in_progress(&app, &granted.space).await?;
+            }
+            let (stored, source) =
                 super::sources::fetch_for_deployment(&app, &caller, &granted.space, &expected)
                     .await?;
-            (fetched.0, Some(fetched.1))
+            (stored.bundle.id, Some((source, stored.existing)))
         }
         _ => {
             return Err(super::invalid(
@@ -119,18 +124,50 @@ pub async fn create(
             ));
         }
     };
-    let deployment = app
+    let created = app
         .deployer
-        .create_deployment(granted.space.id, bundle_id, caller.user_id(), body.wait)
-        .await?;
-    if let Some(fetched) = fetched {
-        app.store
-            .set_deployment_source(deployment.id, &fetched)
-            .await?;
-    }
+        .create_deployment_from(
+            granted.space.id,
+            bundle_id,
+            caller.user_id(),
+            body.wait,
+            fetched.as_ref().map(|(source, _)| source.clone()),
+        )
+        .await;
+    let deployment = match created {
+        Ok(deployment) => deployment,
+        Err(e) => {
+            // A bundle fetched for this deployment alone is not left behind.
+            if let Some((_, false)) = fetched {
+                let _ = app
+                    .deployer
+                    .bundles()
+                    .discard(granted.space.id, bundle_id)
+                    .await;
+            }
+            return Err(e.into());
+        }
+    };
     Ok(accepted(
         &deployment_out(&app, deployment, &granted.space.name).await?,
     ))
+}
+
+/// `deploy.in_progress` if the space has a deployment that is not over.
+async fn refuse_while_in_progress(app: &App, space: &model::Space) -> ApiResult<()> {
+    let latest = app.store.list_deployments(space.id, None, 1).await?;
+    if latest.iter().any(|d| !d.state.is_terminal()) {
+        return Err(Error::new(
+            ErrorCode::DeployInProgress,
+            format!(
+                "Space `{}` has a deployment in progress; wait for it to end, or deploy with \
+                 `wait`.",
+                space.name
+            ),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 pub async fn list(

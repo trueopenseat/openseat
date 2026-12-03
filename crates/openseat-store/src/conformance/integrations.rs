@@ -231,7 +231,10 @@ pub async fn sources_and_removal<S: Store>(store: &S) {
         commit: "c0ffee".to_owned(),
     };
     store.set_deployment_source(d.id, &fetched).await.unwrap();
-    assert_eq!(store.deployment_source(d.id).await.unwrap(), Some(fetched.clone()));
+    assert_eq!(
+        store.deployment_source(d.id).await.unwrap(),
+        Some(fetched.clone())
+    );
     assert_eq!(
         store.deployment(d.id).await.unwrap().unwrap().source,
         Some(fetched.clone())
