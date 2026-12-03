@@ -8,7 +8,10 @@
 //! (S2B-24); the socket therefore identifies the space, not the unit.
 //!
 //! The Hub answers HTTP/1.1 with JSON bodies of at most 16 KiB, and counts
-//! requests per socket and again per space (S2B-25).
+//! requests per socket and again per space (S2B-25). A connection serves
+//! one request, which must arrive whole within a deadline; the connections
+//! open at once are capped per socket and per space, so that the code of a
+//! space cannot use up the Hub's file descriptors.
 
 mod backend;
 mod requests;
@@ -25,7 +28,10 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use openseat_exec::HubSocketPlace;
 use openseat_types::api::ErrorBody;
-use openseat_types::api::hub_socket::{MAX_BODY, RATE_BURST, RATE_PER_SECOND, SPACE_RATE_FACTOR};
+use openseat_types::api::hub_socket::{
+    CONNECTION_SECONDS, MAX_BODY, MAX_CONNECTIONS, RATE_BURST, RATE_PER_SECOND, REQUEST_SECONDS,
+    SPACE_RATE_FACTOR,
+};
 use openseat_types::id::{InstanceId, SpaceId, VersionId};
 use openseat_types::paths::HUB_SOCKET_NAME;
 use openseat_types::{Error, ErrorCode};
@@ -34,13 +40,41 @@ use std::convert::Infallible;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 
-/// How long a client may take to send a request's headers.
-const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the accept loop waits after a failed accept at first, and at
+/// most; and how often it logs that accepting fails.
+const ACCEPT_BACKOFF_FIRST: Duration = Duration::from_millis(100);
+const ACCEPT_BACKOFF_MOST: Duration = Duration::from_secs(5);
+const ACCEPT_LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// The limits of the connections on the Hub sockets.
+#[derive(Clone, Copy, Debug)]
+pub struct SocketLimits {
+    /// From the connection to the end of the request's body.
+    pub request: Duration,
+    /// From the connection to the end of the answer.
+    pub connection: Duration,
+    /// Connections open at once on one socket.
+    pub per_socket: usize,
+    /// Connections open at once on all the sockets of one space.
+    pub per_space: usize,
+}
+
+impl Default for SocketLimits {
+    fn default() -> Self {
+        Self {
+            request: Duration::from_secs(REQUEST_SECONDS),
+            connection: Duration::from_secs(CONNECTION_SECONDS),
+            per_socket: MAX_CONNECTIONS,
+            per_space: MAX_CONNECTIONS * SPACE_RATE_FACTOR as usize,
+        }
+    }
+}
 
 /// A token bucket: `rate` a second, at most `burst` at once.
 #[derive(Debug)]
@@ -93,6 +127,8 @@ pub struct UnitContext {
     pub state: Option<String>,
     pub peer_uid: u32,
     bucket: Mutex<Bucket>,
+    /// Connections open on this socket.
+    connections: AtomicUsize,
 }
 
 struct Bound {
@@ -105,6 +141,28 @@ pub struct HubSockets {
     app: OnceLock<Weak<App>>,
     units: Mutex<HashMap<InstanceId, Bound>>,
     spaces: Mutex<HashMap<SpaceId, Bucket>>,
+    /// Connections open on all the sockets of a space.
+    open: Mutex<HashMap<SpaceId, usize>>,
+    limits: SocketLimits,
+}
+
+/// A connection's place in the counts; given back when it closes.
+struct Slot {
+    sockets: Arc<HubSockets>,
+    context: Arc<UnitContext>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut open = lock(&self.sockets.open);
+        self.context.connections.fetch_sub(1, Ordering::SeqCst);
+        if let Some(n) = open.get_mut(&self.context.space) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                open.remove(&self.context.space);
+            }
+        }
+    }
 }
 
 impl Default for HubSockets {
@@ -115,11 +173,38 @@ impl Default for HubSockets {
 
 impl HubSockets {
     pub fn new() -> Self {
+        Self::with_limits(SocketLimits::default())
+    }
+
+    pub fn with_limits(limits: SocketLimits) -> Self {
         Self {
             app: OnceLock::new(),
             units: Mutex::default(),
             spaces: Mutex::default(),
+            open: Mutex::default(),
+            limits,
         }
+    }
+
+    /// Counts a new connection on the unit's socket, if both the socket
+    /// and its space have room for it.
+    fn take_slot(self: &Arc<Self>, context: &Arc<UnitContext>) -> Option<Slot> {
+        let mut open = lock(&self.open);
+        let in_space = open.entry(context.space).or_default();
+        if *in_space >= self.limits.per_space
+            || context.connections.load(Ordering::SeqCst) >= self.limits.per_socket
+        {
+            if *in_space == 0 {
+                open.remove(&context.space);
+            }
+            return None;
+        }
+        *in_space += 1;
+        context.connections.fetch_add(1, Ordering::SeqCst);
+        Some(Slot {
+            sockets: Arc::clone(self),
+            context: Arc::clone(context),
+        })
     }
 
     /// Gives the sockets the Hub they answer for. The Hub is made after
@@ -177,6 +262,7 @@ impl HubSockets {
             state,
             peer_uid: place.peer_uid,
             bucket: Mutex::new(Bucket::new(RATE_PER_SECOND, RATE_BURST, Instant::now())),
+            connections: AtomicUsize::new(0),
         });
         let accept = tokio::spawn(accept_loop(
             Arc::downgrade(self),
@@ -244,12 +330,30 @@ fn clear_stale(socket: &Path) -> io::Result<()> {
 }
 
 async fn accept_loop(sockets: Weak<HubSockets>, listener: UnixListener, context: Arc<UnitContext>) {
+    let mut backoff = ACCEPT_BACKOFF_FIRST;
+    let mut failed: u64 = 0;
+    let mut logged: Option<Instant> = None;
     loop {
         let stream = match listener.accept().await {
-            Ok((stream, _)) => stream,
+            Ok((stream, _)) => {
+                backoff = ACCEPT_BACKOFF_FIRST;
+                stream
+            }
             Err(e) => {
-                tracing::warn!(instance = %context.instance, "the Hub socket failed to accept: {e}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                // Out of descriptors, most likely: wait longer each time,
+                // and say so once a minute rather than at every try.
+                failed += 1;
+                if logged.is_none_or(|at| at.elapsed() >= ACCEPT_LOG_EVERY) {
+                    tracing::warn!(
+                        instance = %context.instance,
+                        failed,
+                        "the Hub socket failed to accept: {e}"
+                    );
+                    logged = Some(Instant::now());
+                    failed = 0;
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(ACCEPT_BACKOFF_MOST);
                 continue;
             }
         };
@@ -267,18 +371,30 @@ async fn accept_loop(sockets: Weak<HubSockets>, listener: UnixListener, context:
         let Some(sockets) = sockets.upgrade() else {
             return;
         };
+        let Some(slot) = sockets.take_slot(&context) else {
+            // Too many connections at once on this socket or this space:
+            // closed without an answer.
+            drop(stream);
+            continue;
+        };
+        let limits = sockets.limits;
+        let deadline = tokio::time::Instant::now() + limits.request;
         let context = Arc::clone(&context);
         tokio::spawn(async move {
+            let _slot = slot;
             let service = service_fn(move |request: Request<Incoming>| {
                 let sockets = Arc::clone(&sockets);
                 let context = Arc::clone(&context);
-                async move { Ok::<_, Infallible>(handle(&sockets, &context, request).await) }
+                async move {
+                    Ok::<_, Infallible>(handle(&sockets, &context, request, deadline).await)
+                }
             });
-            let _ = http1::Builder::new()
+            let connection = http1::Builder::new()
                 .timer(TokioTimer::new())
-                .header_read_timeout(HEADER_TIMEOUT)
-                .serve_connection(TokioIo::new(stream), service)
-                .await;
+                .header_read_timeout(limits.request)
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(stream), service);
+            let _ = tokio::time::timeout(limits.connection, connection).await;
         });
     }
 }
@@ -308,7 +424,12 @@ pub fn error_answer(error: impl Into<ErrorBody>, url: Option<String>) -> Answer 
     json_answer(status, &value)
 }
 
-async fn handle(sockets: &HubSockets, context: &UnitContext, request: Request<Incoming>) -> Answer {
+async fn handle(
+    sockets: &HubSockets,
+    context: &UnitContext,
+    request: Request<Incoming>,
+    deadline: tokio::time::Instant,
+) -> Answer {
     if !sockets.admit(context) {
         let mut answer = error_answer(
             Error::new(
@@ -344,10 +465,23 @@ async fn handle(sockets: &HubSockets, context: &UnitContext, request: Request<In
         return too_large();
     }
     let (parts, body) = request.into_parts();
-    let body = match Limited::new(body, MAX_BODY).collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(e) if e.is::<http_body_util::LengthLimitError>() => return too_large(),
+    let collected = tokio::time::timeout_at(deadline, Limited::new(body, MAX_BODY).collect()).await;
+    let body = match collected {
+        Ok(Ok(collected)) => collected.to_bytes(),
+        Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => return too_large(),
         Err(_) => {
+            return error_answer(
+                Error::new(
+                    ErrorCode::RequestInvalid,
+                    format!(
+                        "the request did not arrive whole within {} seconds of the connection",
+                        sockets.limits.request.as_secs()
+                    ),
+                ),
+                None,
+            );
+        }
+        Ok(Err(_)) => {
             return error_answer(
                 Error::new(
                     ErrorCode::RequestInvalid,
@@ -476,6 +610,7 @@ mod tests {
                 state: None,
                 peer_uid: 1,
                 bucket: Mutex::new(Bucket::new(RATE_PER_SECOND, RATE_BURST, Instant::now())),
+                connections: AtomicUsize::new(0),
             })
             .collect();
         let mut admitted = 0;
@@ -488,5 +623,146 @@ mod tests {
         }
         // Ten units with a burst of 20 each, and the space's burst is 100.
         assert!((100..=101).contains(&admitted), "{admitted}");
+    }
+
+    fn short_limits() -> SocketLimits {
+        SocketLimits {
+            request: Duration::from_millis(300),
+            connection: Duration::from_secs(2),
+            per_socket: 2,
+            per_space: 3,
+        }
+    }
+
+    fn own_place(dir: &Path) -> HubSocketPlace {
+        HubSocketPlace {
+            dir: dir.to_owned(),
+            peer_uid: rustix::process::geteuid().as_raw(),
+        }
+    }
+
+    /// Reads until the Hub closes the connection; panics if it does not
+    /// within `limit`.
+    async fn read_until_closed(stream: &mut tokio::net::UnixStream, limit: Duration) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut answer = Vec::new();
+        tokio::time::timeout(limit, stream.read_to_end(&mut answer))
+            .await
+            .expect("the Hub kept the connection open")
+            .unwrap();
+        answer
+    }
+
+    #[tokio::test]
+    async fn a_request_that_does_not_arrive_whole_in_time_is_closed() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sockets = Arc::new(HubSockets::with_limits(short_limits()));
+        let socket = sockets
+            .bind(
+                &own_place(dir.path()),
+                &InstanceId::new(),
+                SpaceId::new(),
+                VersionId::new(),
+                None,
+            )
+            .unwrap();
+        // Headers that announce a body, and no body.
+        let started = Instant::now();
+        let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        stream
+            .write_all(
+                b"POST /v1/integrations/x/token HTTP/1.1\r\nHost: hub\r\n\
+                  Content-Length: 100\r\n\r\n{",
+            )
+            .await
+            .unwrap();
+        let answer = read_until_closed(&mut stream, Duration::from_secs(5)).await;
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+        assert!(answer.contains("did not arrive whole"), "{answer}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // Nothing at all: closed too.
+        let started = Instant::now();
+        let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        read_until_closed(&mut stream, Duration::from_secs(5)).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // Half the headers.
+        let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        stream.write_all(b"GET /v1/space HTTP/1.1\r\n").await.unwrap();
+        read_until_closed(&mut stream, Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn connections_beyond_the_cap_of_a_socket_and_of_a_space_are_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = SocketLimits {
+            request: Duration::from_secs(30),
+            connection: Duration::from_secs(30),
+            ..short_limits()
+        };
+        let sockets = Arc::new(HubSockets::with_limits(limits));
+        let space = SpaceId::new();
+        let first_dir = dir.path().join("a");
+        let second_dir = dir.path().join("b");
+        std::fs::create_dir(&first_dir).unwrap();
+        std::fs::create_dir(&second_dir).unwrap();
+        let first = sockets
+            .bind(
+                &own_place(&first_dir),
+                &InstanceId::new(),
+                space,
+                VersionId::new(),
+                None,
+            )
+            .unwrap();
+        let second = sockets
+            .bind(
+                &own_place(&second_dir),
+                &InstanceId::new(),
+                space,
+                VersionId::new(),
+                None,
+            )
+            .unwrap();
+        let wait = |n: usize| {
+            let sockets = Arc::clone(&sockets);
+            async move {
+                for _ in 0..200 {
+                    if lock(&sockets.open).get(&space).copied().unwrap_or(0) == n {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!("not {n} connections open");
+            }
+        };
+        // Two idle connections fill the first socket.
+        let a = tokio::net::UnixStream::connect(&first).await.unwrap();
+        let b = tokio::net::UnixStream::connect(&first).await.unwrap();
+        wait(2).await;
+        let mut refused = tokio::net::UnixStream::connect(&first).await.unwrap();
+        assert!(
+            read_until_closed(&mut refused, Duration::from_secs(5))
+                .await
+                .is_empty()
+        );
+        // The second socket of the space takes one more, then the space is
+        // full.
+        let c = tokio::net::UnixStream::connect(&second).await.unwrap();
+        wait(3).await;
+        let mut refused = tokio::net::UnixStream::connect(&second).await.unwrap();
+        assert!(
+            read_until_closed(&mut refused, Duration::from_secs(5))
+                .await
+                .is_empty()
+        );
+        // A connection that closes gives its place back.
+        drop(a);
+        wait(2).await;
+        let answer = String::from_utf8(ask(&first).await).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+        drop((b, c));
+        wait(0).await;
     }
 }

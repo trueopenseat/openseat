@@ -21,6 +21,15 @@ pub const RATE_PER_SECOND: u32 = 10;
 pub const RATE_BURST: u32 = 20;
 /// The limit per space is this many times the limit per socket (S2B-25).
 pub const SPACE_RATE_FACTOR: u32 = 5;
+/// Connections open at once on one unit's socket; the space's sockets
+/// together take [`SPACE_RATE_FACTOR`] times as many. A connection beyond
+/// is closed at once.
+pub const MAX_CONNECTIONS: usize = 8;
+/// The time a client has, from its connection, to send a whole request,
+/// its headers and its body. A connection serves one request.
+pub const REQUEST_SECONDS: u64 = 10;
+/// The longest a connection stays open, its answer included.
+pub const CONNECTION_SECONDS: u64 = 60;
 
 /// `GET /spaces/{name}/integrations`. `collaborator`, scope `read`.
 /// Answers `200` with a list of [`Attachment`].

@@ -33,6 +33,15 @@ integration, and users connect their accounts on the account page.
     10 requests a second with bursts of 20, and all the sockets of one
     space together five times that (`429` `request.rate_limited`, with
     `Retry-After: 1`).
+*   **One request per connection.** The Hub closes a connection after its
+    answer. A request must arrive whole, headers and body, within 10
+    seconds of the connection (`400` `request.invalid` for a body that
+    does not); a connection that sends nothing, or only part of its
+    headers, is closed after that time without an answer, and no
+    connection stays open longer than 60 seconds. At most 8 connections
+    may be open at once on one socket and 40 on all the sockets of a
+    space; a connection beyond that is closed at once without an answer.
+    Open a connection for each request, as the examples below do.
 
 On the `process` backend, which is for testing only, every process runs
 as the Hub's own user, so the socket's directory separates nothing.
