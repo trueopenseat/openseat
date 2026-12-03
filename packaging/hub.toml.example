@@ -19,6 +19,9 @@ data_dir = "/var/lib/openseat"
 keys_dir = "/etc/openseat/keys"
 # Development only: set cookies over plain HTTP.
 allow_insecure_cookies = false
+# A proxy for the Hub's own calls to external services (integrations):
+# an http:// or https:// URL. By default they go out directly.
+# outbound_proxy = "http://proxy.example.com:3128"
 
 [content]
 # "subdomain", "host" or "same-origin". Required.
@@ -42,6 +45,20 @@ domain = "example-apps.com"
 # tls_key = "/etc/openseat/tls/apps.key"
 # Must be true to use "same-origin", which is for a development machine.
 allow_insecure_same_origin = false
+# Custom domains: "off"; "admin", for administrators only; or a list of
+# suffixes under which a space's owner may attach names, such as
+# ["apps.example.com"]. A page at such a name can set cookies for the
+# suffix, so list a suffix used for nothing else, or a registered domain of
+# its own. See docs/custom-domains.md.
+custom_domains = "off"
+# Certificates for custom domains, beside the Hub's and the content
+# domain's. Read at start; a domain no certificate covers is not served.
+# certificates = [{ cert = "/etc/openseat/tls/sales.crt", key = "/etc/openseat/tls/sales.key" }]
+# True when a proxy in front of the Hub ends TLS for custom domains: every
+# attached domain is then served to the peers in server.trusted_proxies.
+tls_terminated_upstream = false
+# First labels an owner may not attach under a suffix.
+reserved_labels = ["www", "mail", "login", "auth", "sso", "api", "admin", "hub"]
 
 [isolation]
 # User ids the helper may give to spaces and builds: first and last.
@@ -83,6 +100,10 @@ output_size = "1GiB"
 output_files = 50000
 # The most aliases one space may have.
 aliases_per_space = 5
+# The most custom domains one space may have.
+domains_per_space = 3
+# The largest repository archive a deployment from a Git source downloads.
+source_download = "1GiB"
 
 [defaults.resources]
 # Used where a space sets none.
@@ -157,6 +178,21 @@ check_without_limits = false
 eval_timeout = "2s"
 eval_memory = "64MiB"
 max_file = "1MiB"
+
+[integrations]
+# External services on an internal network, whose names resolve to
+# loopback, link-local or private addresses. Any other such address is
+# refused. See docs/integrations.md.
+allow_private_hosts = []
+# Certificate authorities, in one PEM file, trusted for calls to external
+# services besides the system's.
+# ca_file = "/etc/openseat/tls/internal-ca.pem"
+
+[integrations.download_hosts]
+# The hosts a repository download may be redirected to, per template.
+github = ["codeload.github.com"]
+# A GitLab server's own host is always allowed.
+gitlab = []
 
 [retention]
 env_unused = "30d"

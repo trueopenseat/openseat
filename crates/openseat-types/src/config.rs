@@ -2428,7 +2428,10 @@ path = "/usr/bin/python3.12"
                 .unwrap_or_else(|e| panic!("with `{setting}` enabled: {e}"));
             enabled += 1;
         }
-        assert_eq!(enabled, 4, "host_memory, TZ, r and otlp_endpoint");
+        assert_eq!(
+            enabled, 6,
+            "host_memory, TZ, r, otlp_endpoint, outbound_proxy and ca_file"
+        );
 
         let both = EXAMPLE
             .replace("# tls_cert", "tls_cert")
