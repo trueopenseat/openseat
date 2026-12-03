@@ -489,8 +489,11 @@ async fn a_public_space_is_served_to_anyone_without_identity_headers() {
     );
 }
 
+/// With `identity = "start"` the user and groups headers are left out,
+/// but the signed identity token is sent (stage 2b §5, M5 of the second
+/// review).
 #[tokio::test]
-async fn identity_headers_are_not_added_when_the_space_does_not_use_them() {
+async fn an_instance_started_for_a_user_gets_the_identity_token_but_no_user_headers() {
     let (hub, upstream) = hub().await;
     let space = hub.resolver.add("sales");
     hub.resolver
@@ -503,7 +506,9 @@ async fn identity_headers_are_not_added_when_the_space_does_not_use_them() {
         .await;
     assert_eq!(reply.status, 200);
     assert_eq!(upstream.last().header("x-openseat-user"), None);
-    assert_eq!(upstream.last().header("x-openseat-identity"), None);
+    assert_eq!(upstream.last().header("x-openseat-groups"), None);
+    let token = upstream.last().header("x-openseat-identity");
+    assert!(token.as_deref().is_some_and(|t| !t.is_empty()), "{token:?}");
 }
 
 #[tokio::test]

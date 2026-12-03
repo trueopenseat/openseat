@@ -849,6 +849,10 @@ the events and every answer the tests recorded).
 - `docs/hub-socket.md` and `docs/jobs.md` say that the owner's approval
   does not cover the space's data directory, which every version's units
   can write and the approved code may read.
+- An instance started for one user (`identity = "start"`) is sent the
+  identity token `X-OpenSeat-Identity` of each request's viewer, as stage
+  2b §5 expects, so that it can ask for that viewer's token; it still gets
+  no `X-OpenSeat-User` or `X-OpenSeat-Groups`.
 
 ### Not in this state
 

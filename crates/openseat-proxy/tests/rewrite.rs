@@ -58,6 +58,7 @@ fn rewritten(
         &Outgoing {
             viewer,
             identity_headers: identity,
+            identity_token: identity,
             space_id: SpaceId::new(),
             signer: &TestSigner,
             forwarded: &forwarded,
@@ -340,6 +341,7 @@ fn the_viewer_is_named_in_headers_and_in_a_signed_token() {
         &Outgoing {
             viewer: Some(&alice),
             identity_headers: true,
+            identity_token: true,
             space_id: space,
             signer: &TestSigner,
             forwarded: &forwarded,
@@ -426,6 +428,58 @@ fn identity_headers_are_left_out_without_a_viewer_or_when_the_space_does_not_use
             assert!(!out.contains_key(name), "{name}");
         }
     }
+}
+
+/// M5 of the second review: an instance started for one user
+/// (`identity = "start"`) gets the signed identity token of the request's
+/// viewer, to present on its Hub socket, and still no user or groups
+/// header: those are in its environment.
+#[test]
+fn an_instance_started_for_a_user_gets_the_identity_token_only() {
+    let alice = viewer("alice", &["staff"]);
+    let mut map = headers(&[
+        ("x-openseat-user", "mallory"),
+        ("x-openseat-identity", "forged"),
+    ]);
+    let forwarded = forwarded();
+    request_headers(
+        &mut map,
+        &Outgoing {
+            viewer: Some(&alice),
+            identity_headers: false,
+            identity_token: true,
+            space_id: SpaceId::new(),
+            signer: &TestSigner,
+            forwarded: &forwarded,
+            prefix: "",
+            request_id: "req-1",
+            websocket: false,
+            now_s: 1_800_000_000,
+        },
+    );
+    assert!(!map.contains_key("x-openseat-user"));
+    assert!(!map.contains_key("x-openseat-groups"));
+    let token = get(&map, "x-openseat-identity").unwrap();
+    assert_ne!(token, "forged");
+    assert!(!token.is_empty());
+    // Without a viewer there is nothing to name.
+    let mut map = headers(&[("x-openseat-identity", "forged")]);
+    request_headers(
+        &mut map,
+        &Outgoing {
+            viewer: None,
+            identity_headers: false,
+            identity_token: true,
+            space_id: SpaceId::new(),
+            signer: &TestSigner,
+            forwarded: &forwarded,
+            prefix: "",
+            request_id: "req-1",
+            websocket: false,
+            now_s: 1_800_000_000,
+        },
+    );
+    assert!(!map.contains_key("x-openseat-identity"));
 }
 
 #[test]
@@ -568,6 +622,7 @@ fn under_a_path_prefix_the_instance_is_told_the_prefix_and_a_client_cannot_say_i
     let outgoing = |prefix| Outgoing {
         viewer: None,
         identity_headers: false,
+        identity_token: false,
         space_id: SpaceId::new(),
         signer: &TestSigner,
         forwarded: &forwarded,

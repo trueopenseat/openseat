@@ -1535,11 +1535,13 @@ fn a_run_of_an_unapproved_version_keeps_the_owners_token_from_every_run() {
     assert!(owner_run(&w, "alice", "overlap").starts_with("OWNER-TOKEN ok "));
 }
 
-/// An instance started for one user (`identity = "start"`) gets no
-/// shortcut: its bound user does not stand in for an identity token
-/// (§5), so a request without one is refused like any other.
+/// An instance started for one user (`identity = "start"`) is sent the
+/// identity token of the request's viewer like any other (§5, M5 of the
+/// second review): it obtains its viewer's token with it, its bound user
+/// is no shortcut, and another viewer's identity token presented on it is
+/// judged by the same checks as anywhere else.
 #[test]
-fn an_instance_started_for_a_user_still_needs_the_identity_token() {
+fn an_instance_started_for_a_user_presents_its_viewers_identity_token() {
     let w = start("");
     create_integrations(&w);
     let dir = project(&w.hub, "hub-socket", "per-user");
@@ -1561,12 +1563,92 @@ fn an_instance_started_for_a_user_still_needs_the_identity_token() {
         None,
     )
     .ok();
-    let bob_hub = w.hub.browser_sign_in("bob", BOB_PASSWORD);
+    let mut bob_hub = w.hub.browser_sign_in("bob", BOB_PASSWORD);
     let (_, bob_space) = w.hub.open_space("per-user", "/", &bob_hub);
+    let seen = fixture(&w, "per-user", &bob_space, "/");
+    let bob_socket = PathBuf::from(seen["socket"].as_str().unwrap());
+    assert!(
+        seen["identity"].as_str().is_some_and(|i| !i.is_empty()),
+        "the instance is sent the identity token: {seen}"
+    );
+    // Without it, refused: the bound user is no shortcut.
     let without = fixture(&w, "per-user", &bob_space, "/token/gh?identity=0");
     assert_eq!(
         (without["status"].as_u64(), code_of(&without).as_str()),
         (Some(403), "integration.identity_invalid"),
         "{without}"
+    );
+    // With it, the checks of §5 run for bob: he connects and agrees, and
+    // his instance gets his token.
+    let answer = fixture(&w, "per-user", &bob_space, "/token/gh");
+    assert_eq!(code_of(&answer), "integration.not_connected", "{answer}");
+    let url = answer["body"]["url"].as_str().unwrap().to_owned();
+    w.si.with(|s| {
+        s.account = Account {
+            id: "2002".into(),
+            name: "octo-bob".into(),
+        };
+        s.granted = Some("repo read:user".into());
+    });
+    let consent = connect_then_consent(&w, &mut bob_hub, &url);
+    let agreed = decide(&w, &bob_hub, &consent, "agree");
+    assert_eq!(agreed.status, 303, "{}", agreed.text());
+    let answer = fixture(&w, "per-user", &bob_space, "/token/gh");
+    assert_eq!(answer["status"], 200, "{answer}");
+    assert_eq!(answer["body"]["account"], "octo-bob", "{answer}");
+    assert!(
+        answer["body"]["access_token"]
+            .as_str()
+            .unwrap()
+            .starts_with(TOKEN_PREFIX)
+    );
+
+    // Alice opens the space and gets an instance of her own. Her identity
+    // token, presented on bob's instance's socket, is judged as it is on
+    // hers: she has no connection, so neither socket gives a token, and
+    // both say the same.
+    let alice_hub = w.hub.browser_sign_in("alice", ALICE_PASSWORD);
+    let (_, alice_space) = w.hub.open_space("per-user", "/", &alice_hub);
+    let hers = fixture(&w, "per-user", &alice_space, "/");
+    let alice_socket = PathBuf::from(hers["socket"].as_str().unwrap());
+    assert_ne!(alice_socket, bob_socket, "one instance per user");
+    let alice_identity = hers["identity"].as_str().unwrap().to_owned();
+    let on_hers = on_socket(
+        &alice_socket,
+        "POST",
+        "/v1/integrations/gh/token",
+        &token_body(Some(&alice_identity)),
+    );
+    let on_bobs = on_socket(
+        &bob_socket,
+        "POST",
+        "/v1/integrations/gh/token",
+        &token_body(Some(&alice_identity)),
+    );
+    assert_eq!(
+        (on_hers.0, on_hers.1["code"].as_str()),
+        (409, Some("integration.not_connected")),
+        "{}",
+        on_hers.1
+    );
+    assert_eq!(
+        (on_bobs.0, on_bobs.1["code"].as_str()),
+        (on_hers.0, on_hers.1["code"].as_str()),
+        "{}",
+        on_bobs.1
+    );
+    // Bob's identity token on alice's instance gets bob's token, as the
+    // checks of §5 allow: the token names the viewer, not the instance.
+    let bob_identity = seen["identity"].as_str().unwrap().to_owned();
+    let (status, body) = on_socket(
+        &alice_socket,
+        "POST",
+        "/v1/integrations/gh/token",
+        &token_body(Some(&bob_identity)),
+    );
+    assert_eq!(
+        (status, &body["account"]),
+        (200, &serde_json::json!("octo-bob")),
+        "{body}"
     );
 }

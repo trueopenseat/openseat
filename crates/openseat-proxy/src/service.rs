@@ -785,6 +785,11 @@ impl ProxyService {
             &rewrite::Outgoing {
                 viewer: viewer.as_ref(),
                 identity_headers: route.identity == Identity::Header,
+                // The signed identity token of the request's viewer, with
+                // either `identity`: an instance started for one user
+                // presents it on its Hub socket like any other (stage 2b
+                // §5). Its user and groups stay in its environment only.
+                identity_token: matches!(route.identity, Identity::Header | Identity::Start),
                 space_id: route.space_id,
                 signer: inner.signer.as_ref(),
                 forwarded: &forwarded,

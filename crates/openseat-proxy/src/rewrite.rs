@@ -190,8 +190,13 @@ pub struct Outgoing<'a> {
     /// The signed-in viewer; `None` for an anonymous visitor of a public
     /// space.
     pub viewer: Option<&'a Viewer>,
-    /// Whether the identity headers are added (`identity = "header"`).
+    /// Whether the identity headers `X-OpenSeat-User` and
+    /// `X-OpenSeat-Groups` are added (`identity = "header"`).
     pub identity_headers: bool,
+    /// Whether the identity token `X-OpenSeat-Identity` is added: with
+    /// either `identity`, since an instance started for one user also
+    /// presents it on its Hub socket (stage 2b §5).
+    pub identity_token: bool,
     pub space_id: SpaceId,
     pub signer: &'a dyn Signer,
     pub forwarded: &'a Forwarded,
@@ -243,15 +248,19 @@ pub fn request_headers(headers: &mut HeaderMap, out: &Outgoing<'_>) {
             .iter()
             .map(|group| header_text(group, b","))
             .collect();
-        let token = identity_token(out.signer, viewer, out.space_id, out.now_s);
         for (name, value) in [
             (USER, header_text(&viewer.name, b"")),
             (GROUPS, groups.join(",")),
-            (IDENTITY, token),
         ] {
             if let Ok(value) = HeaderValue::from_str(&value) {
                 headers.insert(name, value);
             }
+        }
+    }
+    if let (Some(viewer), true) = (out.viewer, out.identity_token) {
+        let token = identity_token(out.signer, viewer, out.space_id, out.now_s);
+        if let Ok(value) = HeaderValue::from_str(&token) {
+            headers.insert(IDENTITY, value);
         }
     }
 

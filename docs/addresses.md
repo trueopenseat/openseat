@@ -314,6 +314,12 @@ With `identity = "start"`:
 *   The instance serves only that user. All their tabs and requests go to
     it. No other user's request ever reaches it. The binding is to the
     account, not to its name.
+*   Each request carries the identity token `X-OpenSeat-Identity`, as with
+    `identity = "header"`, but not `X-OpenSeat-User` or
+    `X-OpenSeat-Groups`. An application presents the token on its Hub
+    socket to ask for the viewer's token from an integration; the bound
+    user is no substitute for it, because the instance outlives the
+    user's sessions ([hub-socket.md](./hub-socket.md)).
 *   A browser sees the "starting" page while the instance starts. Other
     clients wait up to `wait_timeout`.
 *   `slots_per_instance` is how many sessions that one user may have open,

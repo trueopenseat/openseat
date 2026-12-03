@@ -122,7 +122,7 @@ The R types take `r = "4.3"` in the same way.
 | `session_idle_timeout` | duration | `"15m"` | A session with no request for this long ends and frees its slot. |
 | `session_confirm_timeout` | duration | `"60s"` | How long a new session may take to be confirmed before its slot is freed. |
 | `max_sessions_per_user` | integer | `10` | The most sessions one user may hold on the space. At least 1. |
-| `identity` | `"header"` or `"start"` | `"header"` | How the application learns who the viewer is. `header` sends `X-Openseat-User` and `X-Openseat-Groups` with each request. `start` runs one instance for each user and tells it the user in `OPENSEAT_USER` and `OPENSEAT_GROUPS` when it starts; then `max_instances` is the number of users served at once and `slots_per_instance` counts one user's sessions or requests. It is refused on a public space, on a script or document, and with `min_instances` or `spare_slots` above 0. See [addresses.md](./addresses.md#one-instance-per-user). |
+| `identity` | `"header"` or `"start"` | `"header"` | How the application learns who the viewer is. `header` sends `X-Openseat-User` and `X-Openseat-Groups` with each request. `start` runs one instance for each user and tells it the user in `OPENSEAT_USER` and `OPENSEAT_GROUPS` when it starts; it sends neither header. Both send the identity token `X-OpenSeat-Identity` with each request, for the [Hub socket](./hub-socket.md); then `max_instances` is the number of users served at once and `slots_per_instance` counts one user's sessions or requests. It is refused on a public space, on a script or document, and with `min_instances` or `spare_slots` above 0. See [addresses.md](./addresses.md#one-instance-per-user). |
 
 ## `[launch]`
 

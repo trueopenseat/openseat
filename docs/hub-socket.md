@@ -79,7 +79,10 @@ The body is a JSON object with two optional members:
 
 *   `identity`: the identity token of the request the application is
     handling, the value of its `X-OpenSeat-Identity` header. Needed for an
-    integration attached for viewers.
+    integration attached for viewers. An instance started for one user
+    (`identity = "start"`) receives the header too and must send it: its
+    bound user is no substitute, since the instance outlives the user's
+    sessions.
 *   `return`: a path on the space's address to send the viewer back to
     after connecting or agreeing; `/` if absent. It must begin with one `/`
     that is not followed by `/` or `\`, and hold no control character and
