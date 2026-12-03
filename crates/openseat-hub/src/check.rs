@@ -275,6 +275,19 @@ async fn check_sign_in(out: &mut String, config: &HubConfig, problems: &mut u32)
 
 /// Checks a configuration that parsed. Returns the report and whether
 /// the Hub would serve deployments with it.
+/// With `server.outbound_proxy`, the Hub checks the private-address rule
+/// against its own resolution of a name, not the address the proxy then
+/// connects to: the proxy must apply the rule itself.
+pub fn outbound_proxy_warning(config: &HubConfig) -> Option<String> {
+    let proxy = config.server.outbound_proxy.as_ref()?;
+    Some(format!(
+        "`server.outbound_proxy` ({proxy}) carries the calls of integrations; the Hub checks \
+         that a service's name does not resolve to a loopback, link-local or private address \
+         with its own resolver, but the proxy resolves the name again and connects where its \
+         answer says. Make the proxy refuse such addresses (see docs/integrations.md)"
+    ))
+}
+
 pub async fn report(config: &HubConfig) -> (String, bool) {
     let handle = startup::backend(config, &config::layout(config));
     report_with(config, &handle).await
@@ -398,6 +411,9 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
 
     // The standing warning of a testing-only backend is the first line.
     for warning in warnings(config, &caps) {
+        let _ = writeln!(out, "warning: {warning}");
+    }
+    if let Some(warning) = outbound_proxy_warning(config) {
         let _ = writeln!(out, "warning: {warning}");
     }
     let _ = writeln!(out, "configuration: valid");
@@ -850,5 +866,16 @@ mod tests {
         let (text, ok) = run(&path).await;
         assert!(!ok);
         assert!(text.contains("server.hub_host"), "{text}");
+    }
+
+    #[test]
+    fn an_outbound_proxy_is_warned_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = process_config(dir.path(), "/usr/bin/python3");
+        assert_eq!(outbound_proxy_warning(&config), None);
+        config.server.outbound_proxy = Some("http://proxy.example.com:3128".into());
+        let warning = outbound_proxy_warning(&config).unwrap();
+        assert!(warning.contains("server.outbound_proxy"), "{warning}");
+        assert!(warning.contains("private address"), "{warning}");
     }
 }

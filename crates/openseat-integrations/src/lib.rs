@@ -17,11 +17,13 @@ use openseat_secrets::{Sealer, row_binding};
 use openseat_store::model::{Connection, Integration, Millis, SealedTokens};
 use openseat_store::repo::IntegrationRepo;
 use openseat_types::api::integrations::{ConnectionState, IntegrationKind, Sensitive, Template};
+use openseat_types::event::{Event, EventSink};
 use openseat_types::id::{ConnectionId, IntegrationId, UserId};
 use openseat_types::{Error, ErrorCode, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use template::{Places, Service};
 
@@ -43,6 +45,8 @@ pub struct Settings {
     pub hub_origin: String,
     /// `limits.source_download`.
     pub source_download: u64,
+    /// `limits.source_download_time`.
+    pub source_download_time: std::time::Duration,
 }
 
 /// The state of a connection flow, kept in the browser in a sealed
@@ -97,6 +101,78 @@ pub enum TokenProblem {
     Unavailable(String),
 }
 
+/// A work directory for one fetch, under the Hub's data directory.
+///
+/// It is removed when the last holder lets go: the request that made it
+/// and, while it runs, the blocking repack. Dropping the request's
+/// handle, also when the request is cancelled because its client went
+/// away, tells the repack to stop at its next entry, so nothing is
+/// written after the directory is gone.
+pub struct WorkDir {
+    inner: Arc<WorkInner>,
+}
+
+struct WorkInner {
+    path: PathBuf,
+    cancelled: AtomicBool,
+}
+
+impl Drop for WorkInner {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        self.inner.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+impl WorkDir {
+    /// The prefix of every work directory's name, by which the Hub finds
+    /// those left over by a stop and removes them at start.
+    pub const PREFIX: &'static str = "source-";
+
+    /// Makes `<parent>/source-<unique>`.
+    pub fn create(parent: &Path) -> std::io::Result<WorkDir> {
+        let path = parent.join(format!(
+            "{}{}",
+            Self::PREFIX,
+            openseat_types::id::BundleId::new()
+        ));
+        std::fs::create_dir_all(&path)?;
+        Ok(WorkDir {
+            inner: Arc::new(WorkInner {
+                path,
+                cancelled: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    /// Removes the work directories under `parent` that a Hub stopped
+    /// while fetching left behind. Returns how many.
+    pub fn sweep(parent: &Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let is_work = name.to_str().is_some_and(|n| n.starts_with(Self::PREFIX));
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            if is_work && is_dir && std::fs::remove_dir_all(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+}
+
 /// What a fetch of a source gave: the commit and a bundle archive.
 #[derive(Debug)]
 pub struct Fetched {
@@ -113,7 +189,67 @@ pub struct Integrations<S> {
     settings: Settings,
     locks: Mutex<HashMap<ConnectionId, Arc<tokio::sync::Mutex<()>>>>,
     pending: Mutex<HashMap<String, Pending>>,
+    /// Callbacks of each user whose code is being exchanged: they count
+    /// towards [`MAX_PENDING`] before their tokens are held.
+    exchanging: Mutex<HashMap<UserId, usize>>,
     service_tokens: Mutex<HashMap<IntegrationId, (Sensitive, Millis)>>,
+    events: Option<Arc<dyn EventSink>>,
+}
+
+/// A place among a user's pending connections, held while the code is
+/// exchanged; given back when dropped.
+struct Slot<'a> {
+    exchanging: &'a Mutex<HashMap<UserId, usize>>,
+    user: UserId,
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut exchanging = self.exchanging.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = exchanging.get_mut(&self.user) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                exchanging.remove(&self.user);
+            }
+        }
+    }
+}
+
+/// Why the Hub asked a service to revoke a token, for the event that
+/// records a revocation that did not happen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevokeReason {
+    /// The user declined the connection.
+    Declined,
+    /// The pending connection waited more than ten minutes.
+    Expired,
+    /// A connection flow failed after the tokens were obtained.
+    FlowFailed,
+    /// The connection was replaced by a new one.
+    Replaced,
+    /// The connection was removed.
+    Disconnected,
+    /// The integration was removed.
+    IntegrationRemoved,
+    /// The user was deleted.
+    UserDeleted,
+    /// A refresh finished after the connection changed.
+    RefreshDiscarded,
+}
+
+impl RevokeReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RevokeReason::Declined => "declined",
+            RevokeReason::Expired => "expired",
+            RevokeReason::FlowFailed => "flow_failed",
+            RevokeReason::Replaced => "replaced",
+            RevokeReason::Disconnected => "disconnected",
+            RevokeReason::IntegrationRemoved => "integration_removed",
+            RevokeReason::UserDeleted => "user_deleted",
+            RevokeReason::RefreshDiscarded => "refresh_discarded",
+        }
+    }
 }
 
 const FLOW_PURPOSE: &[u8] = b"openseat integration connect flow";
@@ -149,8 +285,17 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
             settings,
             locks: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
+            exchanging: Mutex::new(HashMap::new()),
             service_tokens: Mutex::new(HashMap::new()),
+            events: None,
         })
+    }
+
+    /// Where the events of revocations that did not happen go.
+    #[must_use]
+    pub fn with_events(mut self, events: Arc<dyn EventSink>) -> Self {
+        self.events = Some(events);
+        self
     }
 
     pub fn outbound(&self) -> &Outbound {
@@ -350,13 +495,17 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
                 format!("{} did not give access", integration.display_name),
             )
         })?;
-        {
+        // The place is taken before the code is exchanged, so that
+        // callbacks arriving together cannot pass the limit between them.
+        let _slot = {
             let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            let mine = pending
+            let mut exchanging = self.exchanging.lock().unwrap_or_else(|e| e.into_inner());
+            let held = pending
                 .values()
                 .filter(|p| p.user == user && now.saturating_sub(p.created) <= FLOW_LIFE)
                 .count();
-            if mine >= MAX_PENDING {
+            let busy = exchanging.get(&user).copied().unwrap_or(0);
+            if held + busy >= MAX_PENDING {
                 return Err(Error::new(
                     ErrorCode::AuthThrottled,
                     format!(
@@ -364,7 +513,12 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
                     ),
                 ));
             }
-        }
+            *exchanging.entry(user).or_default() += 1;
+            Slot {
+                exchanging: &self.exchanging,
+                user,
+            }
+        };
         let service = self.service(integration)?;
         let secret = self.client_secret(integration)?;
         let granted = oauth::exchange_code(
@@ -381,14 +535,8 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
         let account = match oauth::account(&self.out, &service, &granted.access).await {
             Ok(account) => account,
             Err(e) => {
-                oauth::revoke(
-                    &self.out,
-                    &service,
-                    &integration.client_id,
-                    &secret,
-                    &granted.access,
-                )
-                .await;
+                self.revoke_granted(integration, &granted, user, RevokeReason::FlowFailed)
+                    .await;
                 return Err(token_error(&integration.display_name, e));
             }
         };
@@ -396,12 +544,16 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
             .scopes
             .clone()
             .unwrap_or_else(|| integration.scopes.clone());
-        let replaces = self
-            .store
-            .connection(user, integration.id)
-            .await?
-            .filter(|c| c.account_id != account.id)
-            .map(|c| cut(&c.account_name, SHOWN_NAME_LEN));
+        let replaces = match self.store.connection(user, integration.id).await {
+            Ok(found) => found
+                .filter(|c| c.account_id != account.id)
+                .map(|c| cut(&c.account_name, SHOWN_NAME_LEN)),
+            Err(e) => {
+                self.revoke_granted(integration, &granted, user, RevokeReason::FlowFailed)
+                    .await;
+                return Err(e.into());
+            }
+        };
         let view = PendingView {
             integration: integration.name.clone(),
             display_name: integration.display_name.clone(),
@@ -465,6 +617,31 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
         now: Millis,
     ) -> Result<Connection> {
         let p = self.take_pending(reference, user, session, integration, now)?;
+        match self.store_pending(&p, user, integration, now).await {
+            Ok((stored, existing)) => {
+                if let Some(old) = existing {
+                    self.revoke_connection(integration, &old, RevokeReason::Replaced)
+                        .await;
+                }
+                Ok(stored)
+            }
+            Err(e) => {
+                // Not stored, by an error or a confirmation of another
+                // flow at the same moment: these tokens are nobody's.
+                self.revoke_granted(integration, &p.granted, user, RevokeReason::FlowFailed)
+                    .await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn store_pending(
+        &self,
+        p: &Pending,
+        user: UserId,
+        integration: &Integration,
+        now: Millis,
+    ) -> Result<(Connection, Option<Connection>)> {
         let existing = self.store.connection(user, integration.id).await?;
         let id = existing.as_ref().map_or_else(ConnectionId::new, |c| c.id);
         let connection = Connection {
@@ -483,10 +660,7 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
             connected_at: now,
         };
         let stored = self.store.put_connection(&connection).await?;
-        if let Some(old) = existing {
-            self.revoke_connection(integration, &old).await;
-        }
-        Ok(stored)
+        Ok((stored, existing))
     }
 
     /// The user declined: the tokens are discarded and revoked.
@@ -499,7 +673,8 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
         now: Millis,
     ) -> Result<()> {
         let p = self.take_pending(reference, user, session, integration, now)?;
-        self.revoke_granted(integration, &p.granted).await;
+        self.revoke_granted(integration, &p.granted, user, RevokeReason::Declined)
+            .await;
         Ok(())
     }
 
@@ -518,7 +693,8 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
         let count = old.len();
         for p in old {
             if let Ok(Some(integration)) = self.store.integration(p.integration).await {
-                self.revoke_granted(&integration, &p.granted).await;
+                self.revoke_granted(&integration, &p.granted, p.user, RevokeReason::Expired)
+                    .await;
             }
         }
         count
@@ -529,13 +705,28 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    async fn revoke_granted(&self, integration: &Integration, granted: &Granted) {
-        let (Ok(service), Ok(secret)) =
-            (self.service(integration), self.client_secret(integration))
-        else {
-            return;
+    /// Asks the service to revoke the tokens: the access token, and the
+    /// refresh token if that did not succeed. A revocation the service
+    /// refused, or that could not be asked, is recorded as the event
+    /// `connection.revoke_failed` (G-2); one the service does not offer is
+    /// not an event.
+    async fn revoke_granted(
+        &self,
+        integration: &Integration,
+        granted: &Granted,
+        user: UserId,
+        reason: RevokeReason,
+    ) -> oauth::Revocation {
+        let (service, secret) = match (self.service(integration), self.client_secret(integration))
+        {
+            (Ok(service), Ok(secret)) => (service, secret),
+            (Err(e), _) | (_, Err(e)) => {
+                let outcome = oauth::Revocation::Failed(e.message);
+                self.revoke_failed(integration, user, reason, &outcome);
+                return outcome;
+            }
         };
-        let done = oauth::revoke(
+        let mut outcome = oauth::revoke(
             &self.out,
             &service,
             &integration.client_id,
@@ -543,8 +734,11 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
             &granted.access,
         )
         .await;
-        if !done && let Some(refresh) = &granted.refresh {
-            oauth::revoke(
+        if !outcome.done()
+            && outcome != oauth::Revocation::NotOffered
+            && let Some(refresh) = &granted.refresh
+        {
+            outcome = oauth::revoke(
                 &self.out,
                 &service,
                 &integration.client_id,
@@ -553,13 +747,56 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
             )
             .await;
         }
+        self.revoke_failed(integration, user, reason, &outcome);
+        outcome
     }
 
-    async fn revoke_connection(&self, integration: &Integration, connection: &Connection) {
+    fn revoke_failed(
+        &self,
+        integration: &Integration,
+        user: UserId,
+        reason: RevokeReason,
+        outcome: &oauth::Revocation,
+    ) {
+        let why = match outcome {
+            oauth::Revocation::Done | oauth::Revocation::NotOffered => return,
+            oauth::Revocation::Refused(status) => format!("the service answered {status}"),
+            oauth::Revocation::Failed(why) => why.clone(),
+        };
+        tracing::warn!(
+            integration = %integration.name,
+            user = %user,
+            reason = reason.as_str(),
+            "a token could not be revoked: {why}"
+        );
+        if let Some(events) = &self.events {
+            events.record(
+                Event::new("connection.revoke_failed", now_millis()).detail(serde_json::json!({
+                    "integration": integration.name,
+                    "user_id": user.to_string(),
+                    "reason": reason.as_str(),
+                    "why": why,
+                })),
+            );
+        }
+    }
+
+    async fn revoke_connection(
+        &self,
+        integration: &Integration,
+        connection: &Connection,
+        reason: RevokeReason,
+    ) {
         let (Ok(Some(access)), Ok(refresh)) = (
             self.open_token(connection, false),
             self.open_token(connection, true),
         ) else {
+            self.revoke_failed(
+                integration,
+                connection.user_id,
+                reason,
+                &oauth::Revocation::Failed("the stored tokens do not open".to_owned()),
+            );
             return;
         };
         self.revoke_granted(
@@ -570,8 +807,21 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
                 expires_in: None,
                 scopes: None,
             },
+            connection.user_id,
+            reason,
         )
         .await;
+    }
+
+    /// Asks the services to revoke the tokens of a deleted user's
+    /// connections, which the deletion removed.
+    pub async fn revoke_deleted(&self, connections: &[Connection]) {
+        for connection in connections {
+            if let Ok(Some(integration)) = self.store.integration(connection.integration_id).await {
+                self.revoke_connection(&integration, connection, RevokeReason::UserDeleted)
+                    .await;
+            }
+        }
     }
 
     /// Removes the user's connection and asks the service to revoke its
@@ -579,7 +829,8 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
     pub async fn disconnect(&self, user: UserId, integration: &Integration) -> Result<bool> {
         match self.store.delete_connection(user, integration.id).await? {
             Some(connection) => {
-                self.revoke_connection(integration, &connection).await;
+                self.revoke_connection(integration, &connection, RevokeReason::Disconnected)
+                    .await;
                 Ok(true)
             }
             None => Ok(false),
@@ -595,7 +846,8 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&integration.id);
         for connection in &removed {
-            self.revoke_connection(integration, connection).await;
+            self.revoke_connection(integration, connection, RevokeReason::IntegrationRemoved)
+                .await;
         }
         Ok(removed.len())
     }
@@ -656,16 +908,33 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
         )
         .await
         {
-            Ok(granted) => {
+            Ok(mut granted) => {
+                // A service that does not send a new refresh token means
+                // the old one to be used again.
+                if granted.refresh.is_none() {
+                    granted.refresh = Some(refresh_token.clone());
+                }
                 let tokens = self.seal_tokens(connection.id, &granted, now)?;
                 let stored = self
                     .store
                     .replace_connection_tokens(connection.id, connection.generation, &tokens, now)
                     .await?;
                 if !stored {
-                    // Replaced or removed meanwhile: these tokens are not
-                    // the connection's.
-                    self.revoke_granted(integration, &granted).await;
+                    // Replaced, removed or marked for reconnecting
+                    // meanwhile: these tokens are not the connection's.
+                    // Only the new access token is revoked: the refresh
+                    // token may be the one the connection keeps.
+                    let access_only = Granted {
+                        refresh: None,
+                        ..granted
+                    };
+                    self.revoke_granted(
+                        integration,
+                        &access_only,
+                        user,
+                        RevokeReason::RefreshDiscarded,
+                    )
+                    .await;
                     return Ok(Err(TokenProblem::Reconnect(ConnectionState::Broken)));
                 }
                 Ok(Ok(granted.access))
@@ -729,9 +998,10 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
         )
         .await
         .map_err(|e| token_error(&integration.display_name, e))?;
-        let until = granted
-            .expires_in
-            .map_or(now + 5 * 60 * 1000, |s| now + s * 1000 - REFRESH_MARGIN);
+        let until = granted.expires_in.map_or(now.saturating_add(5 * 60 * 1000), |s| {
+            now.saturating_add(s.saturating_mul(1000))
+                .saturating_sub(REFRESH_MARGIN)
+        });
         self.service_tokens
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -862,15 +1132,15 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
         repository: &str,
         git_ref: &str,
         path: &str,
-        work: &Path,
+        work: &WorkDir,
     ) -> Result<Fetched> {
         let commit = self
             .resolve(integration, access, repository, git_ref)
             .await?;
         let service = self.service(integration)?;
         let limit = self.settings.source_download;
-        let downloaded = work.join("download.tar.gz");
-        let archive = work.join("bundle.tar.gz");
+        let downloaded = work.path().join("download.tar.gz");
+        let archive = work.path().join("bundle.tar.gz");
         self.out
             .download(
                 service.archive_url(repository, &commit, path),
@@ -878,6 +1148,7 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
                 oauth::api_headers(&service, access),
                 &service.download_hosts,
                 limit,
+                self.settings.source_download_time,
                 &downloaded,
             )
             .await
@@ -896,9 +1167,13 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
         // The part of the archive outside `path` is read too, up to four
         // times the download limit unpacked.
         let unpacked = limit.saturating_mul(4);
-        let repacked =
-            tokio::task::spawn_blocking(move || archive::repack(&from, &to, &keep, unpacked))
-                .await
+        // The blocking work holds the directory too, so that it is removed
+        // only after the work stopped writing to it.
+        let held = Arc::clone(&work.inner);
+        let repacked = tokio::task::spawn_blocking(move || {
+            archive::repack_until(&from, &to, &keep, unpacked, &held.cancelled)
+        })
+        .await
                 .map_err(|_| {
                     Error::new(ErrorCode::SourceRejected, "the archive could not be read")
                 })?;
@@ -915,6 +1190,10 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
             Err(archive::RepackError::Rejected(why)) => {
                 Err(Error::new(ErrorCode::SourceRejected, why))
             }
+            Err(archive::RepackError::Cancelled) => Err(Error::new(
+                ErrorCode::SourceUnavailable,
+                "the fetch was given up",
+            )),
             Err(archive::RepackError::PathMissing) => Err(Error::new(
                 ErrorCode::SourceNotFound,
                 format!("`{repository}` has no directory `{path}` at {commit}"),
@@ -997,6 +1276,12 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
         }
         Ok((count, skipped))
     }
+}
+
+fn now_millis() -> Millis {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 fn too_large(limit: u64) -> Error {

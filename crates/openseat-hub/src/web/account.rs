@@ -209,6 +209,11 @@ pub async fn connect(
             ),
         );
     };
+    app.events.record(
+        Event::new("connection.started", app.now())
+            .actor(p.user.id, Some(ctx.client))
+            .detail(serde_json::json!({ "integration": i.name })),
+    );
     let mut response = redirect(StatusCode::SEE_OTHER, &url);
     add_cookie(
         &mut response,
@@ -370,6 +375,13 @@ async fn finish(
         app.integrations
             .decline(&reference, p.user.id, &session, &i, now)
             .await
+            .map(|()| {
+                app.events.record(
+                    Event::new("connection.declined", now)
+                        .actor(p.user.id, Some(ctx.client))
+                        .detail(serde_json::json!({ "integration": i.name })),
+                );
+            })
     };
     let mut response = match result {
         Ok(()) => redirect(StatusCode::SEE_OTHER, ACCOUNT_PAGE_PATH),

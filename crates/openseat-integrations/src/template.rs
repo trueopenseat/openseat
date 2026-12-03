@@ -458,4 +458,40 @@ mod tests {
         assert!(s.revoke.is_none());
         assert_eq!(s.hosts(), vec!["id.example.com".to_owned()]);
     }
+
+    #[test]
+    fn every_part_is_encoded_where_it_needs_to_be() {
+        // The rules of a source allow none of these characters; the
+        // addresses encode them all the same.
+        let gh = Service::of(&integration(Template::Github), &Places::default()).unwrap();
+        assert_eq!(
+            gh.branch_url("ac me/x%y", "a#b?c/d e").as_str(),
+            "https://api.github.com/repos/ac%20me/x%25y/git/ref/heads/a%23b%3Fc/d%20e"
+        );
+        assert_eq!(
+            gh.tag_url("a/b", "v1+2&x").as_str(),
+            "https://api.github.com/repos/a/b/git/ref/tags/v1%2B2%26x"
+        );
+        assert_eq!(
+            gh.tag_object_url("a/b", "ab/cd").as_str(),
+            "https://api.github.com/repos/a/b/git/tags/ab%2Fcd"
+        );
+        assert_eq!(
+            gh.archive_url("a/b", "c?d", "x").as_str(),
+            "https://api.github.com/repos/a/b/tarball/c%3Fd"
+        );
+        let gl = Service::of(&integration(Template::Gitlab), &Places::default()).unwrap();
+        assert_eq!(
+            gl.branch_url("g/s p/q#", "rel/1 2").as_str(),
+            "https://gitlab.example.com/api/v4/projects/g%2Fs%20p%2Fq%23/repository/branches/rel%2F1%202"
+        );
+        assert_eq!(
+            gl.tag_url("g/p", "v1?x").as_str(),
+            "https://gitlab.example.com/api/v4/projects/g%2Fp/repository/tags/v1%3Fx"
+        );
+        assert_eq!(
+            gl.archive_url("g/p", "abc", "a b/c&d").as_str(),
+            "https://gitlab.example.com/api/v4/projects/g%2Fp/repository/archive.tar.gz?sha=abc&path=a+b%2Fc%26d"
+        );
+    }
 }

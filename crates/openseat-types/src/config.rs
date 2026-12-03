@@ -262,6 +262,9 @@ pub struct LimitsConfig {
     pub domains_per_space: u32,
     /// The largest archive downloaded for a deployment from a source.
     pub source_download: ByteSize,
+    /// The longest the download of a source's archive may take, start to
+    /// end, so that a service that sends slowly cannot hold a request.
+    pub source_download_time: Duration,
 }
 
 impl Default for LimitsConfig {
@@ -287,9 +290,14 @@ impl Default for LimitsConfig {
             aliases_per_space: 5,
             domains_per_space: 3,
             source_download: ByteSize::from_gib(1),
+            source_download_time: Duration::from_mins(10),
         }
     }
 }
+
+/// The range of `limits.source_download_time`: the CLI waits a little
+/// longer than the most for a deployment from a source.
+pub const SOURCE_DOWNLOAD_TIME_RANGE: (u64, u64) = (10, 30 * 60);
 
 /// The `[defaults.resources]` table.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1125,6 +1133,13 @@ impl HubConfig {
             self.limits.source_download.as_bytes() > 0,
             "limits.source_download",
             "must be more than 0",
+        )?;
+        let seconds = self.limits.source_download_time.as_millis() / 1000;
+        let (low, high) = SOURCE_DOWNLOAD_TIME_RANGE;
+        ensure(
+            (low..=high).contains(&seconds),
+            "limits.source_download_time",
+            "must be from 10 seconds to 30 minutes",
         )
     }
 
@@ -2504,6 +2519,17 @@ path = "/usr/bin/python3.12"
             "invalid value",
         );
         refused(&with("limits", "memory = \"16 gigs\""), "line", "");
+        refused(
+            &with("limits", "source_download_time = \"2h\""),
+            "limits.source_download_time",
+            "30 minutes",
+        );
+        refused(
+            &with("limits", "source_download_time = \"1s\""),
+            "limits.source_download_time",
+            "10 seconds",
+        );
+        assert!(HubConfig::parse(&with("limits", "source_download_time = \"20m\"")).is_ok());
         refused(&with("builds", "timeout = 30"), "line", "");
         refused(&with("server", "listen = \"everywhere\""), "line", "");
         refused(

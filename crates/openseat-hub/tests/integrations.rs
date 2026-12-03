@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 const PASSWORD: &str = "a long password for the test";
 const HOUR: i64 = 3_600_000;
+const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -133,6 +134,24 @@ async fn fixture() -> Fixture {
         o2,
         other,
     }
+}
+
+/// Starts a flow and comes back from the service: the flow, the code and
+/// the state.
+fn started(
+    f: &Fixture,
+    integrations: &Integrations<openseat_store::sqlite::SqliteStore>,
+    session: &str,
+) -> (openseat_integrations::Flow, String, String) {
+    let (url, flow) = integrations.start(&f.o2, session, now()).unwrap();
+    let back = f.si.authorize(&url);
+    let query = back.split_once('?').unwrap().1;
+    let pairs: std::collections::BTreeMap<String, String> = query
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .map(|(k, v)| (k.to_owned(), standin::decode(v)))
+        .collect();
+    (flow, pairs["code"].clone(), pairs["state"].clone())
 }
 
 /// Connects `user` to the integration as the pages would, and returns
@@ -477,6 +496,7 @@ async fn loopback_private_and_link_local_targets_are_refused_unless_listed() {
             headers.clone(),
             &["localhost".to_owned()],
             1 << 20,
+            MINUTE,
             &into,
         )
         .await
@@ -493,7 +513,15 @@ async fn loopback_private_and_link_local_targets_are_refused_unless_listed() {
     // A redirect to a host that is no download host is not followed
     // either, listed or not.
     let refused = outbound(&si, &["127.0.0.1", "localhost"])
-        .download(url.clone(), &api, headers.clone(), &[], 1 << 20, &into)
+        .download(
+            url.clone(),
+            &api,
+            headers.clone(),
+            &[],
+            1 << 20,
+            MINUTE,
+            &into,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -509,6 +537,7 @@ async fn loopback_private_and_link_local_targets_are_refused_unless_listed() {
             headers,
             &["localhost".to_owned()],
             1 << 20,
+            MINUTE,
             &into,
         )
         .await
@@ -521,4 +550,324 @@ async fn loopback_private_and_link_local_targets_are_refused_unless_listed() {
         .collect();
     assert_eq!(codeload.len(), 1);
     assert_eq!(codeload[0].authorization, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_answer_without_a_refresh_token_keeps_the_stored_one() {
+    let f = fixture().await;
+    let i = &f.app.integrations;
+    connect(&f, i, f.admin, "s1").await;
+    f.si.with(|s| s.keep_refresh = true);
+    let later = now() + HOUR - 30_000;
+    let first = i.access_token(f.admin, &f.o2, later).await.unwrap().unwrap();
+    let stored = f
+        .app
+        .store
+        .connection(f.admin, f.o2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored.tokens.refresh_ciphertext.is_some());
+    // An hour on, the same refresh token refreshes again.
+    let second = i
+        .access_token(f.admin, &f.o2, later + HOUR)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(first.expose(), second.expose());
+    assert_eq!(f.si.with(|s| s.refreshes), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_in_flight_does_not_undo_reconnect_needed() {
+    let f = fixture().await;
+    let i = &f.app.integrations;
+    connect(&f, i, f.admin, "s1").await;
+    f.si.with(|s| s.refresh_delay_ms = 1500);
+    let app = Arc::clone(&f.app);
+    let o2 = f.o2.clone();
+    let user = f.admin;
+    let later = now() + HOUR - 30_000;
+    let refreshing =
+        tokio::spawn(async move { app.integrations.access_token(user, &o2, later).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Meanwhile the administrator changes the scopes.
+    let mut changed = f.app.store.integration(f.o2.id).await.unwrap().unwrap();
+    changed.scopes = vec!["files".into(), "more".into()];
+    f.app
+        .store
+        .update_integration(&changed, true, now())
+        .await
+        .unwrap();
+    let outcome = refreshing.await.unwrap().unwrap();
+    assert_eq!(
+        outcome,
+        Err(TokenProblem::Reconnect(ConnectionState::Broken))
+    );
+    let stored = f
+        .app
+        .store
+        .connection(f.admin, f.o2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, ConnectionState::ReconnectNeeded);
+    assert_eq!(
+        i.access_token(f.admin, &f.o2, later).await.unwrap(),
+        Err(TokenProblem::Reconnect(ConnectionState::ReconnectNeeded))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pending_limit_holds_for_callbacks_that_arrive_together() {
+    let f = fixture().await;
+    let i = &f.app.integrations;
+    let flows: Vec<_> = (0..5).map(|_| started(&f, i, "s1")).collect();
+    // Every exchange takes a while: all five are under way at once.
+    f.si.with(|s| s.exchange_delay_ms = 500);
+    let results = futures_util::future::join_all(flows.iter().map(|(flow, code, state)| {
+        i.callback(
+            &f.o2,
+            Some(flow),
+            "s1",
+            f.admin,
+            Some(code),
+            Some(state),
+            now(),
+        )
+    }))
+    .await;
+    let accepted = results.iter().filter(|r| r.is_ok()).count();
+    let throttled = results
+        .iter()
+        .filter(|r| matches!(r, Err(e) if e.code == ErrorCode::AuthThrottled))
+        .count();
+    assert_eq!((accepted, throttled), (3, 2));
+    assert_eq!(i.pending_count(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tokens_of_a_flow_that_was_not_stored_are_revoked() {
+    let f = fixture().await;
+    let i = &f.app.integrations;
+    // Two flows of one user, confirmed together: one connection is stored,
+    // the other flow's tokens are revoked, however the two meet.
+    let mut references = Vec::new();
+    for session in ["s1", "s2"] {
+        let (flow, code, state) = started(&f, i, session);
+        let (reference, _) = i
+            .callback(
+                &f.o2,
+                Some(&flow),
+                session,
+                f.admin,
+                Some(&code),
+                Some(&state),
+                now(),
+            )
+            .await
+            .unwrap();
+        references.push((reference, session));
+    }
+    let (a, b) = tokio::join!(
+        i.confirm(&references[0].0, f.admin, references[0].1, &f.o2, now()),
+        i.confirm(&references[1].0, f.admin, references[1].1, &f.o2, now()),
+    );
+    assert!(a.is_ok() || b.is_ok());
+    let live = i
+        .access_token(f.admin, &f.o2, now())
+        .await
+        .unwrap()
+        .unwrap();
+    let left: Vec<String> = f.si.with(|s| s.access.keys().cloned().collect());
+    assert_eq!(left, vec![live.expose().to_owned()]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_the_service_refuses_is_an_event() {
+    let f = fixture().await;
+    let i = &f.app.integrations;
+    connect(&f, i, f.admin, "s1").await;
+    f.si.with(|s| s.refuse_revoke = true);
+    assert!(i.disconnect(f.admin, &f.o2).await.unwrap());
+    f.app.events.flush().await;
+    use openseat_store::repo::EventRepo;
+    let events = f.app.store.list_events(None, None, 1000).await.unwrap();
+    let failed: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "connection.revoke_failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{events:?}");
+    assert_eq!(failed[0].detail["integration"], "o2");
+    assert_eq!(failed[0].detail["reason"], "disconnected");
+    assert_eq!(failed[0].detail["user_id"], f.admin.to_string());
+    assert_eq!(failed[0].detail["why"], "the service answered 503");
+    assert!(standin::tokens_in(&serde_json::to_string(&events).unwrap()).is_empty());
+}
+
+/// A GitHub integration on the stand-in, and a token it accepts.
+async fn github(f: &Fixture) -> (model::Integration, Sensitive) {
+    let mut gh = model::Integration {
+        id: IntegrationId::new(),
+        created_at: now(),
+        updated_at: now(),
+        revision: 1,
+        name: "gh".into(),
+        display_name: "GitHub".into(),
+        template: Template::Github,
+        kind: IntegrationKind::User,
+        base_url: None,
+        endpoints: None,
+        client_id: "gh-client".into(),
+        client_secret_key_id: String::new(),
+        client_secret_ciphertext: Vec::new(),
+        scopes: vec!["repo".into()],
+    };
+    f.app
+        .integrations
+        .seal_client_secret(&mut gh, &Sensitive::new(CLIENT_SECRET))
+        .unwrap();
+    f.app.store.insert_integration(&gh).await.unwrap();
+    f.si.with(|s| {
+        s.access.insert(
+            "sbxtok-gh".into(),
+            standin::Account {
+                id: "1".into(),
+                name: "a".into(),
+            },
+        )
+    });
+    (gh, Sensitive::new("sbxtok-gh"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tag_is_peeled_to_its_commit_and_an_unusable_commit_id_is_refused() {
+    let f = fixture().await;
+    let (gh, token) = github(&f).await;
+    let i = &f.app.integrations;
+    let commit = standin::sha("tagged");
+    let tag_object = standin::sha("tag-object");
+    f.si.with(|s| {
+        s.tags
+            .insert(("acme/app".into(), "v1".into()), tag_object.clone());
+        s.tag_objects.insert(tag_object.clone(), commit.clone());
+    });
+    // The tag points to a tag object, which points to the commit.
+    assert_eq!(
+        i.resolve(&gh, &token, "acme/app", "v1").await.unwrap(),
+        commit
+    );
+    let requests = f.si.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.target == format!("/gh-api/repos/acme/app/git/tags/{tag_object}"))
+    );
+    // A branch whose commit id is short, not hexadecimal, or missing is
+    // refused: nothing is fetched at such an id.
+    for bad in [
+        "abc123".to_owned(),
+        "z".repeat(40),
+        format!("{commit}0"),
+        String::new(),
+    ] {
+        f.si.with(|s| {
+            s.branches
+                .insert(("acme/app".into(), "main".into()), bad.clone())
+        });
+        let refused = i.resolve(&gh, &token, "acme/app", "main").await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::SourceUnavailable, "{bad:?}");
+        assert!(refused.message.contains("does not understand"), "{bad:?}");
+    }
+    // A tag object whose id is not a commit id is not asked for.
+    f.si.with(|s| {
+        s.tags
+            .insert(("acme/app".into(), "v3".into()), "nothex".into());
+        s.tag_objects.insert("nothex".into(), commit.clone());
+    });
+    let before = f.si.requests().len();
+    let refused = i.resolve(&gh, &token, "acme/app", "v3").await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::SourceUnavailable);
+    assert!(
+        !f.si.requests()[before..]
+            .iter()
+            .any(|r| r.target.contains("/git/tags/"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redirect_on_the_api_host_gets_no_token_and_a_slow_download_is_cut_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let si = StandIn::start(dir.path());
+    let port = si.port;
+    let sha = standin::sha("y");
+    si.with(|s| {
+        s.access.insert(
+            "t".into(),
+            standin::Account {
+                id: "1".into(),
+                name: "a".into(),
+            },
+        );
+        s.archives.insert(
+            sha.clone(),
+            standin::tarball("top", &[("openseat.toml", b"x")]),
+        );
+        // The archive answer sends the download on to the API's own host.
+        s.redirect = standin::Redirect::To(format!("https://127.0.0.1:{port}/codeload/{sha}"));
+    });
+    let out = outbound(&si, &["127.0.0.1", "localhost"]);
+    let api = reqwest::Url::parse(&format!("https://127.0.0.1:{port}/gh-api")).unwrap();
+    let url = reqwest::Url::parse(&format!(
+        "https://127.0.0.1:{port}/gh-api/repos/a/b/tarball/{sha}"
+    ))
+    .unwrap();
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("authorization", "Bearer t".parse().unwrap());
+    let into = dir.path().join("archive");
+    let size = out
+        .download(
+            url.clone(),
+            &api,
+            headers.clone(),
+            &["127.0.0.1".to_owned()],
+            1 << 20,
+            MINUTE,
+            &into,
+        )
+        .await
+        .unwrap();
+    assert!(size > 0);
+    let requests = si.requests();
+    let first = requests
+        .iter()
+        .find(|r| r.target.starts_with("/gh-api/"))
+        .unwrap();
+    assert_eq!(first.authorization.as_deref(), Some("Bearer t"));
+    let hop = requests
+        .iter()
+        .find(|r| r.target.starts_with("/codeload/"))
+        .unwrap();
+    assert!(hop.host.starts_with("127.0.0.1:"), "{}", hop.host);
+    assert_eq!(hop.authorization, None);
+
+    // A service that takes longer than the deadline is cut off, though no
+    // single wait reaches the per-read limit.
+    si.with(|s| s.download_delay_ms = 2_500);
+    let refused = out
+        .download(
+            url,
+            &api,
+            headers,
+            &["127.0.0.1".to_owned()],
+            1 << 20,
+            std::time::Duration::from_secs(1),
+            &into,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, DownloadError::Unavailable(ref why) if why.contains("source_download_time")),
+        "{refused:?}"
+    );
 }

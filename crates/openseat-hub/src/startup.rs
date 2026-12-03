@@ -358,7 +358,7 @@ pub async fn build_with_clock(
         dispatcher: dispatcher.clone(),
         registry: Arc::clone(&registry),
         sealer: keys.sealer(),
-        events: sink,
+        events: Arc::clone(&sink),
         clock,
         metrics: metrics.clone(),
         layout: layout.clone(),
@@ -387,8 +387,12 @@ pub async fn build_with_clock(
             keys.sealer(),
             config::integrations_settings(&config)?,
         )
-        .map_err(|e| format!("integrations cannot be set up: {e}"))?,
+        .map_err(|e| format!("integrations cannot be set up: {e}"))?
+        .with_events(Arc::clone(&sink)),
     );
+    if let Some(warning) = crate::check::outbound_proxy_warning(&config) {
+        tracing::warn!("{warning}");
+    }
     let app = Arc::new(App {
         integrations,
         hub_origin: config::hub_origin(&config),
@@ -485,6 +489,16 @@ pub async fn recover(app: &App) -> Result<(), String> {
     // What runs that are over left in `runs/`: a Hub or a host that
     // stopped at the wrong moment leaves such directories.
     sweep_runs(app).await;
+    // What fetches of a Git source cut short by a stop left behind.
+    let swept = tokio::task::spawn_blocking({
+        let tmp = app.layout.data_dir().join("tmp");
+        move || openseat_integrations::WorkDir::sweep(&tmp)
+    })
+    .await
+    .unwrap_or(0);
+    if swept > 0 {
+        tracing::info!(swept, "work directories of fetches cut short were removed");
+    }
     app.deployer
         .load_outputs()
         .await

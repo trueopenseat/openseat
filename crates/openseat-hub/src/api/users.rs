@@ -159,8 +159,15 @@ pub async fn delete(
 ) -> ApiResult<Response> {
     caller.require_admin()?;
     let user = by_name(&app, &name).await?;
+    // The deletion removes the user's connections; the services are then
+    // asked to revoke their tokens.
+    let connections = {
+        use openseat_store::repo::IntegrationRepo;
+        app.store.list_connections_of_user(user.id).await?
+    };
     app.auth
         .delete_user(&caller.p, user.id, user.revision)
         .await?;
+    app.integrations.revoke_deleted(&connections).await;
     Ok(no_content())
 }

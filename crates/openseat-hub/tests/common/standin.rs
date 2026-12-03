@@ -86,6 +86,13 @@ pub struct State {
     pub refreshes: u64,
     /// How long a refresh waits before it is answered.
     pub refresh_delay_ms: u64,
+    /// A refresh answers without a new refresh token, and the one used
+    /// stays good, as some services do.
+    pub keep_refresh: bool,
+    /// How long the exchange of a code waits before it is answered.
+    pub exchange_delay_ms: u64,
+    /// How long a download from `/codeload/` waits before it is answered.
+    pub download_delay_ms: u64,
 }
 
 pub struct StandIn {
@@ -122,6 +129,57 @@ pub fn tarball(top: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
             .unwrap();
     }
     builder.into_inner().unwrap().finish().unwrap()
+}
+
+/// A project's files under `top`, with one special entry beside them
+/// under `special`: a symbolic link out of the tree, a hard link, or a
+/// character device.
+pub fn tarball_with(top: &str, files: &[(&str, &[u8])], special: &str, kind: Special) -> Vec<u8> {
+    let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    for (name, data) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::Regular);
+        builder
+            .append_data(&mut header, format!("{top}/{name}"), *data)
+            .unwrap();
+    }
+    let mut header = tar::Header::new_gnu();
+    header.set_size(0);
+    header.set_mode(0o644);
+    let name = format!("{top}/{special}");
+    match kind {
+        Special::SymlinkOut => {
+            header.set_entry_type(tar::EntryType::Symlink);
+            builder
+                .append_link(&mut header, &name, "../../../../etc/passwd")
+                .unwrap();
+        }
+        Special::HardLink(target) => {
+            header.set_entry_type(tar::EntryType::Link);
+            builder
+                .append_link(&mut header, &name, format!("{top}/{target}"))
+                .unwrap();
+        }
+        Special::Device => {
+            header.set_entry_type(tar::EntryType::Char);
+            header.set_device_major(1).unwrap();
+            header.set_device_minor(3).unwrap();
+            builder.append_data(&mut header, &name, &[][..]).unwrap();
+        }
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Special {
+    SymlinkOut,
+    HardLink(&'static str),
+    Device,
 }
 
 /// A gzip tar with one entry whose name climbs out of the tree.
@@ -265,6 +323,9 @@ impl StandIn {
             counter: 0,
             refreshes: 0,
             refresh_delay_ms: 0,
+            keep_refresh: false,
+            exchange_delay_ms: 0,
+            download_delay_ms: 0,
         }));
         let (stop, mut stopped) = tokio::sync::watch::channel(false);
         let shared = Arc::clone(&state);
@@ -402,9 +463,18 @@ async fn handle(
         .await
         .map(|b| String::from_utf8_lossy(&b.to_bytes()).into_owned())
         .unwrap_or_default();
-    let delay = state.lock().unwrap().refresh_delay_ms;
+    let (delay, exchange_delay, download_delay) = {
+        let s = state.lock().unwrap();
+        (s.refresh_delay_ms, s.exchange_delay_ms, s.download_delay_ms)
+    };
     if delay > 0 && body.contains("grant_type=refresh_token") {
         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    }
+    if exchange_delay > 0 && body.contains("grant_type=authorization_code") {
+        tokio::time::sleep(std::time::Duration::from_millis(exchange_delay)).await;
+    }
+    if download_delay > 0 && target.starts_with("/codeload/") {
+        tokio::time::sleep(std::time::Duration::from_millis(download_delay)).await;
     }
     let mut s = state.lock().unwrap();
     s.requests.push(Recorded {
@@ -454,8 +524,14 @@ async fn handle(
                 if s.refuse_refresh {
                     return json(400, serde_json::json!({"error": "invalid_grant"}));
                 }
-                // Single use: a refresh token is spent by its use.
-                let Some(account) = s.refresh.remove(&f["refresh_token"]) else {
+                // Single use: a refresh token is spent by its use, unless
+                // the service keeps it.
+                let found = if s.keep_refresh {
+                    s.refresh.get(&f["refresh_token"]).cloned()
+                } else {
+                    s.refresh.remove(&f["refresh_token"])
+                };
+                let Some(account) = found else {
                     return json(400, serde_json::json!({"error": "invalid_grant"}));
                 };
                 (account, None)
@@ -472,7 +548,10 @@ async fn handle(
         let access = fresh(&mut s, "access");
         s.access.insert(access.clone(), account.clone());
         let mut answer = serde_json::json!({ "access_token": access, "token_type": "bearer" });
-        if !github {
+        let kept = s.keep_refresh && f.get("grant_type").map(String::as_str) == Some("refresh_token");
+        if kept {
+            answer["expires_in"] = s.expires_in.into();
+        } else if !github {
             let refresh = fresh(&mut s, "refresh");
             s.refresh.insert(refresh.clone(), account);
             answer["refresh_token"] = refresh.into();

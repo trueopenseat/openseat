@@ -35,7 +35,7 @@ pub const MAX_REDIRECTS: usize = 3;
 pub fn is_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(a) => {
-            let [first, second, ..] = a.octets();
+            let [first, second, third, _] = a.octets();
             a.is_loopback()
                 || a.is_private()
                 || a.is_link_local()
@@ -46,12 +46,28 @@ pub fn is_private(ip: IpAddr) -> bool {
                 || first == 0
                 // 100.64.0.0/10, shared address space.
                 || (first == 100 && (64..128).contains(&second))
+                // 198.18.0.0/15, benchmarking.
+                || (first == 198 && (second & 0xfe) == 18)
+                // 192.0.0.0/24, protocol assignments.
+                || (first == 192 && second == 0 && third == 0)
+                // 240.0.0.0/4, reserved.
+                || first >= 240
         }
         IpAddr::V6(a) => {
             if let Some(v4) = a.to_ipv4_mapped() {
                 return is_private(IpAddr::V4(v4));
             }
+            if let Some(v4) = embedded_ipv4(a) {
+                return is_private(IpAddr::V4(v4));
+            }
             let first = a.segments()[0];
+            // 64:ff9b:1::/48 is for NAT64 inside a network (RFC 8215):
+            // where the address of the IPv4 host sits in it depends on a
+            // prefix length only that network knows, so all of it is
+            // refused.
+            if first == 0x64 && a.segments()[1] == 0xff9b && a.segments()[2] == 1 {
+                return true;
+            }
             a.is_loopback()
                 || a.is_unspecified()
                 || a.is_multicast()
@@ -62,6 +78,30 @@ pub fn is_private(ip: IpAddr) -> bool {
                 || (first & 0xffc0) == 0xfec0
         }
     }
+}
+
+/// The IPv4 address inside an IPv6 address that carries one to an IPv4
+/// host: NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`) and the old
+/// IPv4-compatible form (`::a.b.c.d`). Connecting to such an address
+/// reaches that IPv4 host, so the rule is applied to it.
+fn embedded_ipv4(a: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let s = a.segments();
+    let v4 = |high: u16, low: u16| {
+        let [a, b] = high.to_be_bytes();
+        let [c, d] = low.to_be_bytes();
+        std::net::Ipv4Addr::new(a, b, c, d)
+    };
+    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return Some(v4(s[6], s[7]));
+    }
+    if s[0] == 0x2002 {
+        return Some(v4(s[1], s[2]));
+    }
+    // `::` and `::1` are themselves, not IPv4-compatible addresses.
+    if s[..6] == [0; 6] && (s[6] != 0 || s[7] > 1) {
+        return Some(v4(s[6], s[7]));
+    }
+    None
 }
 
 /// Why a call was not made, or did not succeed.
@@ -86,11 +126,20 @@ impl std::fmt::Display for CallError {
 }
 
 /// An answer that was read whole.
-#[derive(Debug)]
 pub struct Answer {
     pub status: u16,
     pub headers: HeaderMap,
     pub body: Vec<u8>,
+}
+
+// The body may hold tokens: `{:?}` shows only its length.
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Answer")
+            .field("status", &self.status)
+            .field("body_len", &self.body.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Answer {
@@ -338,11 +387,39 @@ impl Outbound {
 
     /// Downloads `url` into the file at `into`, with at most `limit` bytes.
     ///
-    /// `headers` (the caller's token) go only to a URL whose host and port
-    /// are `api`'s. A redirect is followed only to a host in
-    /// `redirect_hosts`, at most [`MAX_REDIRECTS`] times, under the same
-    /// rules as any call; the token never goes with it.
+    /// `headers` (the caller's token) go only with the first request, and
+    /// only if its host and port are `api`'s. A redirect is followed only
+    /// to a host in `redirect_hosts`, at most [`MAX_REDIRECTS`] times, under
+    /// the same rules as any call; the token never goes with it, even to
+    /// the API's own host. The whole download, redirects included, must
+    /// end within `deadline`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn download(
+        &self,
+        url: Url,
+        api: &Url,
+        headers: HeaderMap,
+        redirect_hosts: &[String],
+        limit: u64,
+        deadline: Duration,
+        into: &Path,
+    ) -> Result<u64, DownloadError> {
+        match tokio::time::timeout(
+            deadline,
+            self.download_within(url, api, headers, redirect_hosts, limit, into),
+        )
+        .await
+        {
+            Ok(done) => done,
+            Err(_) => Err(DownloadError::Unavailable(format!(
+                "the download did not finish within {} seconds \
+                 (`limits.source_download_time`)",
+                deadline.as_secs()
+            ))),
+        }
+    }
+
+    async fn download_within(
         &self,
         url: Url,
         api: &Url,
@@ -358,7 +435,7 @@ impl Outbound {
                 .await
                 .map_err(|e| DownloadError::Unavailable(e.to_string()))?;
             let mut request = self.download.get(url.clone());
-            if same_origin(&url, api) {
+            if redirects == 0 && same_origin(&url, api) {
                 request = request.headers(headers.clone());
             }
             let mut response = request
@@ -498,6 +575,27 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
             "::ffff:10.1.2.3",
+            // Benchmarking, protocol assignments, reserved.
+            "198.18.0.1",
+            "198.19.255.255",
+            "192.0.0.8",
+            "240.0.0.1",
+            "250.1.2.3",
+            // NAT64 of private addresses.
+            "64:ff9b::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::10.0.0.1",
+            // Local-use NAT64, whatever it holds.
+            "64:ff9b:1::8.8.8.8",
+            "64:ff9b:1:ffff::1",
+            // 6to4 of private addresses.
+            "2002:7f00:1::",
+            "2002:a9fe:a9fe::1",
+            "2002:c0a8:0101::",
+            // IPv4-compatible forms of private addresses.
+            "::127.0.0.1",
+            "::10.1.2.3",
+            "::169.254.169.254",
         ] {
             assert!(is_private(private.parse().unwrap()), "{private}");
         }
@@ -508,6 +606,14 @@ mod tests {
             "100.128.0.1",
             "2606:50c0:8000::153",
             "::ffff:140.82.112.3",
+            "198.20.0.1",
+            "198.17.255.255",
+            "192.0.1.1",
+            "223.1.2.3",
+            "64:ff9b::8c52:7003",
+            "64:ff9b::8.8.8.8",
+            "2002:8c52:7003::",
+            "::8.8.8.8",
         ] {
             assert!(!is_private(public.parse().unwrap()), "{public}");
         }

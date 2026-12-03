@@ -45,6 +45,9 @@ impl From<CallError> for TokenError {
 }
 
 /// `application/x-www-form-urlencoded` text of the pairs.
+/// The longest token lifetime taken from a service: ten years.
+pub const MAX_EXPIRES_IN: i64 = 10 * 365 * 24 * 3600;
+
 pub fn form_body(pairs: &[(&str, &str)]) -> String {
     let mut url = reqwest::Url::parse("https://form.invalid/").unwrap_or_else(|_| unreachable!());
     url.query_pairs_mut().extend_pairs(pairs);
@@ -171,10 +174,15 @@ fn granted(answer: &Answer) -> Result<Granted, TokenError> {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(Sensitive::new),
-        expires_in: json.get("expires_in").and_then(|v| {
-            v.as_i64()
-                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-        }),
+        // A negative or absurd lifetime from a hostile service is kept in
+        // range, so that nothing computed from it overflows.
+        expires_in: json
+            .get("expires_in")
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+            })
+            .map(|n| n.clamp(0, MAX_EXPIRES_IN)),
         scopes: json.get("scope").and_then(|v| v.as_str()).map(split_scopes),
     })
 }
@@ -302,15 +310,33 @@ pub async fn account(
 
 /// Asks the service to revoke a token, where it offers that. Returns
 /// whether it said it did.
+/// How a request to revoke a token ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Revocation {
+    Done,
+    /// The service has no way to revoke a token.
+    NotOffered,
+    /// The service answered with this status.
+    Refused(u16),
+    /// The service could not be asked.
+    Failed(String),
+}
+
+impl Revocation {
+    pub fn done(&self) -> bool {
+        *self == Revocation::Done
+    }
+}
+
 pub async fn revoke(
     out: &Outbound,
     service: &Service,
     client_id: &str,
     client_secret: &Sensitive,
     token: &Sensitive,
-) -> bool {
+) -> Revocation {
     let Some(url) = &service.revoke else {
-        return false;
+        return Revocation::NotOffered;
     };
     let request = match service.template {
         Template::Github => out
@@ -329,8 +355,9 @@ pub async fn revoke(
             .form(&[("token", token.expose())]),
     };
     match out.send(url, request).await {
-        Ok(answer) => (200..300).contains(&answer.status),
-        Err(_) => false,
+        Ok(answer) if (200..300).contains(&answer.status) => Revocation::Done,
+        Ok(answer) => Revocation::Refused(answer.status),
+        Err(e) => Revocation::Failed(e.to_string()),
     }
 }
 
@@ -354,6 +381,40 @@ mod tests {
         assert_eq!(split_scopes("repo,read:user"), vec!["read:user", "repo"]);
         assert_eq!(split_scopes("a b  a"), vec!["a", "b"]);
         assert!(split_scopes("").is_empty());
+    }
+
+    #[test]
+    fn a_lifetime_out_of_range_is_kept_in_range() {
+        let answer = |expires: &str| Answer {
+            status: 200,
+            headers: Default::default(),
+            body: format!(r#"{{"access_token":"a","expires_in":{expires}}}"#).into_bytes(),
+        };
+        let lifetime = |expires: &str| granted(&answer(expires)).unwrap().expires_in;
+        assert_eq!(lifetime("3600"), Some(3600));
+        assert_eq!(lifetime("\"60\""), Some(60));
+        assert_eq!(lifetime("-5"), Some(0));
+        assert_eq!(lifetime("9223372036854775807"), Some(MAX_EXPIRES_IN));
+        assert_eq!(lifetime("1e300"), None);
+        let none = Answer {
+            status: 200,
+            headers: Default::default(),
+            body: br#"{"access_token":"a"}"#.to_vec(),
+        };
+        let g = granted(&none).unwrap();
+        assert_eq!((g.expires_in, g.refresh.is_none()), (None, true));
+    }
+
+    #[test]
+    fn an_answer_shows_no_body_in_debug() {
+        let answer = Answer {
+            status: 200,
+            headers: Default::default(),
+            body: br#"{"access_token":"sbxtok-secret"}"#.to_vec(),
+        };
+        let shown = format!("{answer:?}");
+        assert!(!shown.contains("sbxtok"), "{shown}");
+        assert!(shown.contains("200"), "{shown}");
     }
 
     #[test]

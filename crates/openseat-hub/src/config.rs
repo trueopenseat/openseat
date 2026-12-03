@@ -339,6 +339,7 @@ pub fn integrations_settings(
         },
         hub_origin: hub_origin(config),
         source_download: config.limits.source_download.as_bytes(),
+        source_download_time: config.limits.source_download_time.as_std(),
     })
 }
 
