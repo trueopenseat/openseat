@@ -357,7 +357,8 @@ own process, and never calls its `detect` or `plan` there:
 *   Deployments and detections have places of their own: four plans and
     two detections run at a time, and neither waits for the other or for
     `content-types check`, which has a turn of its own. A plan waits for a
-    place for at most 30 s.
+    place for at most 30 s. When a deployment is cancelled or runs out of
+    time, the child that plans it is ended and its place is free at once.
 *   Detection is open to every user who may read, so it is bounded: two
     detections run, four wait, and one user has at most two that run or
     wait. A further request is answered at once with `auth.throttled`

@@ -34,6 +34,9 @@
 //! `MAX_OUTSIDE_DETECTS`, apart from each other and from the one turn of
 //! the checks: a detection, which any reader may ask for, cannot hold up
 //! a deployment. A place is taken before a thread is made for the wait.
+//! The child of a deployment that was cancelled or ran out of time is
+//! ended, and its place given back, when that happens and not at the
+//! child's time limit (`BundleFacts::given_up`).
 //! The children are started also where a child cannot lower its limits:
 //! the definitions are the operator's own, and the parent's time limit
 //! holds everywhere. The built-in definitions are evaluated in the Hub's
