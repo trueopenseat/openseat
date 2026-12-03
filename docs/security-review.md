@@ -10,6 +10,12 @@ running system, not from the authors' notes. That is less than a person's
 reading. A reading by a person who knows systemd sandboxing and HTTP proxies
 is still advised before a release, and nobody has done one.
 
+**Not read by either reading:** the Hub socket of stage 2b, milestone 3
+(the socket server, its peer check and limits, the helper's sharing and
+binding of each unit's socket directory, the token checks and the consent
+pages; see [hub-socket.md](./hub-socket.md)). It was written after them and
+is covered only by its own tests.
+
 ## Reading 1: the running code (2026-12-01)
 
 Read and exercised: the API, sign-in, the proxy, bundles and the CLI.

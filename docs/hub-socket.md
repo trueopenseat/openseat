@@ -1,0 +1,242 @@
+# The Hub socket
+
+Every instance of a space, and every run of a script or a document, has a
+Unix socket on which the Hub answers. Through it an application asks for
+an external service's token for the viewer it is serving, a job asks for
+its owner's token, and, if the owner allows it, a space reads its own
+state. The path of the socket is in the environment as
+`OPENSEAT_HUB_SOCKET`.
+
+This is the third milestone of stage 2b. It builds on
+[integrations](./integrations.md): an administrator registers an
+integration, and users connect their accounts on the account page.
+
+## What the socket is
+
+*   **One per unit.** Each instance and each run has a directory of its
+    own, `/run/openseat/h/<instance id>/`, with the socket `s` in it. On
+    the `systemd` backend the directory belongs to the Hub's user and to
+    the space's group, mode 0750, and it is bound read-only into that unit
+    and no other. A unit of another space does not see it, by its path or
+    through `/proc`.
+*   **It identifies the space.** The Hub serves a connection only if the
+    connecting process runs as the space's user, and closes any other at
+    once. Units of the same space share that user, so one of them can
+    reach another's socket; everything the socket gives belongs to the
+    space anyway. Which unit asks is not checked.
+*   **It stays.** When the Hub restarts, it binds the socket again in the
+    same directory, and the instance's next request is answered; the
+    instance does not restart. When the unit ends, the directory is
+    removed.
+*   **HTTP/1.1 with JSON.** The host name of a request is ignored. A body
+    is at most 16 KiB (`413` `request.too_large` beyond). Each socket takes
+    10 requests a second with bursts of 20, and all the sockets of one
+    space together five times that (`429` `request.rate_limited`, with
+    `Retry-After: 1`).
+
+On the `process` backend, which is for testing only, every process runs
+as the Hub's own user, so the socket's directory separates nothing.
+
+## Requests
+
+| Request | What it does | Allowed when |
+| --- | --- | --- |
+| `POST /v1/integrations/{name}/token` | Hands out a token; see below. | The integration is attached to the space in a way that fits. |
+| `GET /v1/space` | The space, as `GET /api/v1/spaces/{name}` shows it. | The space's self-access is on. |
+| `GET /v1/space/instances` | The space's instances. | As above. |
+| `GET /v1/space/versions` | The space's versions, newest first. | As above. |
+| `POST /v1/space/runs` | Starts a run, as the owner would through the API; its trigger is `self`. | As above, and the space is a script or a document. |
+
+**Self-access** is off by default. The owner switches it on with
+`openseat settings -s <space> --self-access on`, with a recent sign-in.
+A bundle cannot switch it on.
+
+### Asking for a token
+
+The body is a JSON object with two optional members:
+
+*   `identity`: the identity token of the request the application is
+    handling, the value of its `X-OpenSeat-Identity` header. Needed for an
+    integration attached for viewers.
+*   `return`: a path on the space's address to send the viewer back to
+    after connecting or agreeing; `/` if absent. It must begin with one `/`
+    that is not followed by `/` or `\`, and hold no control character.
+
+An answer that succeeded:
+
+```json
+{ "access_token": "...", "token_type": "bearer", "expires_at": "2026-12-03T10:00:00Z",
+  "scopes": ["repo"], "account": "octo-alice" }
+```
+
+`expires_at` is `null` if the service's tokens do not end, and for a
+service integration's token. The application may keep the token until
+then. The Hub refreshes a token that ends within a minute before it hands
+it out.
+
+| Attached as | The Hub checks | It hands out |
+| --- | --- | --- |
+| `viewer` | The identity token is genuine and names this space; its content session and the sign-in session behind it are going; the viewer's account is enabled and may open the space; the viewer has a working connection; the viewer agreed for this space, and the account, the scopes and the space's owner are those they agreed for. | The viewer's token. |
+| `service` | The integration is of kind `service`. | The integration's own token, from the client-credentials flow, kept in memory only. |
+| `owner` | The space is a script or a document; the owner's account is enabled; the space's state is one the owner put in place or approved; the owner has a working connection. | The owner's token. |
+
+A refusal is an error body as the API gives it. For
+`integration.not_connected`, `integration.reconnect_needed` and
+`integration.consent_needed` of a viewer it also holds `url`: send the
+viewer's browser there with an ordinary link or redirect. The page is on
+the Hub host; it lets the viewer connect and agree, then sends the browser
+back to `return` on the address the viewer came from.
+
+| Code | HTTP | Meaning |
+| --- | --- | --- |
+| `integration.not_attached` | 403 | The integration is not attached to this space in a way that fits. |
+| `integration.identity_invalid` | 403 | The identity token is missing, not genuine, for another space, or its session ended; or the viewer may no longer open the space. |
+| `integration.not_connected` | 409 | The viewer has no connection. Has `url`. |
+| `integration.reconnect_needed` | 409 | The connection must be made again. Has `url`. |
+| `integration.consent_needed` | 409 | The viewer has not agreed for this space, or what they agreed for changed. Has `url`. |
+| `integration.owner_approval_needed` | 409 | The owner's token is withheld until the owner approves the space's state. |
+| `integration.unavailable` | 503 | The service did not answer and the stored token has ended, or the Hub could not decide. |
+| `hub.self_access_off` | 403 | The space's self-access is off. |
+| `request.invalid` | 400 | The body is not a token request, or `return` cannot be used. |
+
+Every token request is counted in the metric
+`openseat.integration.token_requests`, by space, integration and result.
+
+## From Python
+
+The standard library is enough:
+
+```python
+import http.client, json, os, socket
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path, timeout=30):
+        super().__init__("hub", timeout=timeout)
+        self.unix_path = path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self.unix_path)
+        self.sock = sock
+
+def hub(method, path, body=None):
+    connection = UnixHTTPConnection(os.environ["OPENSEAT_HUB_SOCKET"])
+    data = None if body is None else json.dumps(body).encode()
+    connection.request(method, path, body=data,
+                       headers={"Content-Type": "application/json"})
+    answer = connection.getresponse()
+    return answer.status, json.loads(answer.read() or b"null")
+
+# In a request handler of a web framework:
+status, body = hub("POST", "/v1/integrations/github/token",
+                   {"identity": request.headers["X-OpenSeat-Identity"],
+                    "return": "/report"})
+if status == 200:
+    token = body["access_token"]
+elif "url" in body:
+    redirect_to(body["url"])  # connect, or agree
+```
+
+## From R
+
+With the `curl` package, which `httr2` also uses:
+
+```r
+library(curl)
+
+hub <- function(method, path, body = NULL) {
+  h <- new_handle(unix_socket_path = Sys.getenv("OPENSEAT_HUB_SOCKET"),
+                  customrequest = method)
+  if (!is.null(body)) {
+    handle_setopt(h, postfields = jsonlite::toJSON(body, auto_unbox = TRUE))
+    handle_setheaders(h, "Content-Type" = "application/json")
+  }
+  r <- curl_fetch_memory(paste0("http://hub", path), handle = h)
+  list(status = r$status_code, body = jsonlite::fromJSON(rawToChar(r$content)))
+}
+
+answer <- hub("POST", "/v1/integrations/github/token",
+              list(identity = req$HTTP_X_OPENSEAT_IDENTITY))
+```
+
+Base R alone cannot speak HTTP over a Unix socket.
+
+## From a shell
+
+```bash
+curl --unix-socket "$OPENSEAT_HUB_SOCKET" http://hub/v1/space
+curl --unix-socket "$OPENSEAT_HUB_SOCKET" -X POST -H 'Content-Type: application/json' \
+     -d '{}' http://hub/v1/integrations/github/token
+```
+
+The `curl` program is not in every base system; the R and Python ways need
+nothing beyond what the space's environment has.
+
+## Attaching an integration
+
+| As | Who | Further rule |
+| --- | --- | --- |
+| `viewer` | The space's owner | The integration is of kind `user`. In `host` mode the space must have a custom domain, because any other space on the content host could otherwise act as the viewer towards this one. |
+| `service` | An administrator | The integration is of kind `service`. |
+| `owner` | The space's owner | The integration is of kind `user`; the space is a script or a document; the owner has a working connection. Attaching approves the space's state as it is. |
+
+```bash
+openseat integrations attach team-repos github --as viewer
+openseat integrations attached team-repos
+openseat integrations detach team-repos github
+```
+
+An integration is attached in one way at a time; attaching it another way
+ends the grants given for it. Attaching, detaching, approving and switching
+self-access need a sign-in with `openseat login` within the last 15
+minutes, and are recorded as events. A token from `openseat tokens create`
+never counts as such a sign-in. They take effect at the next request on
+the socket.
+
+## Consent
+
+The first time an application asks for a viewer's token, the viewer is
+sent to the consent page. It shows the space, its owner and how many other
+people or groups may deploy to it (they control what it does too), the
+viewer's account at the service and the scopes of the connection, with the
+sentence "This space will be able to do everything these scopes allow, as
+you." Agreeing stores a grant; declining stores nothing. Either way the
+browser goes back to the space.
+
+The page cannot be framed. It trusts nothing in its address: it checks the
+signed-in user, that the space may be opened by them, that the integration
+is attached for viewers, that the address belongs to the space, and
+`return`; the form it posts is checked again.
+
+A grant ends, and the viewer is asked again, when:
+
+*   the viewer withdraws it on the account page or with `openseat
+    integrations grants --withdraw <id>`;
+*   the viewer connects another account, or connects again with other
+    scopes;
+*   the space gets another owner;
+*   the integration is detached from the space, or attached another way;
+*   the user, the space, the connection or the integration is removed.
+
+A new deployment does not end it. Withdrawing stops the Hub from handing
+out the token to that space; a token already handed out stays valid at the
+service until it expires. To end it sooner, revoke the application's access
+in your account settings at the service.
+
+## The owner's approval
+
+A job attached `as owner` gets its owner's token only while the space's
+state (its active version, its settings and its secrets) is one the owner
+put in place or approved. The owner's own deployment, rollback, change of
+settings or secrets approves the part it changed; the same changes by a
+collaborator do not, so the next run is refused with
+`integration.owner_approval_needed` until the owner runs:
+
+```bash
+openseat integrations approve nightly-sync
+```
+
+A deployment from a Git source counts as the owner's only if the owner
+also set the source. A run is judged by the version it runs. The owner
+sees `owner_approval` in `GET /api/v1/spaces/{name}`; nobody else does.

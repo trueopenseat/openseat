@@ -259,6 +259,12 @@ openseat settings set capacity.max_instances=5 resources.memory=2GiB launch.env.
 `--no-wait`. The keys are those of
 [project-file.md](./project-file.md).
 
+`openseat settings -s <SPACE> --self-access on|off` lets the space read its
+own state and start its own runs on its Hub socket
+([hub-socket.md](./hub-socket.md)), or stops it. Only the owner can, with a
+sign-in with `openseat login` within the last 15 minutes. It is off by
+default.
+
 ### `openseat secrets`
 
 A secret is a variable of the instances whose value the Hub stores sealed
@@ -390,6 +396,11 @@ openseat tokens create --label ci --scope deploy:sales-dashboard
 | `integrations list` | The integrations you can connect to, and your connections with their state. |
 | `integrations connect <NAME>` | Print the address of the account page, where you connect in a browser. |
 | `integrations disconnect <NAME>` | Remove your connection; the service is asked to revoke its tokens. |
+| `integrations grants [--withdraw <ID>]` | The spaces you agreed may use your accounts at a service, or end one such grant. Tokens already handed out stay valid at the service until they expire. |
+| `integrations attach <SPACE> <NAME> --as viewer\|service\|owner` | Attach an integration to a space, so that the space can ask for tokens on its Hub socket ([hub-socket.md](./hub-socket.md)). `viewer` and `owner` are for the space's owner, `service` for administrators. Needs a sign-in with `openseat login` within the last 15 minutes. |
+| `integrations detach <SPACE> <NAME>` | Detach it; viewers' grants for it end. Needs a recent sign-in. |
+| `integrations attached <SPACE>` | The integrations attached to a space. |
+| `integrations approve <SPACE>` | Approve the space's current state, so that its runs get your token again after someone else changed the space. Owner only; needs a recent sign-in. |
 
 ### `openseat source`
 

@@ -142,8 +142,10 @@ digit. These names are reserved and are refused with
 The Hub sets these variables for every instance: `OPENSEAT_SPACE`,
 `OPENSEAT_SPACE_ID`, `OPENSEAT_CONTENT_TYPE`, `OPENSEAT_VERSION`,
 `OPENSEAT_INSTANCE`, `OPENSEAT_URL`, `OPENSEAT_BASE_PATH`,
-`OPENSEAT_DATA_DIR` and `HOME`. `OPENSEAT_DATA_DIR` and `HOME` are the
-space's writable data directory, which is kept across versions.
+`OPENSEAT_DATA_DIR`, `OPENSEAT_HUB_SOCKET` and `HOME`. `OPENSEAT_DATA_DIR`
+and `HOME` are the space's writable data directory, which is kept across
+versions. `OPENSEAT_HUB_SOCKET` is the path of the instance's Hub socket
+([hub-socket.md](./hub-socket.md)).
 
 Do not put a secret in `[launch] env`: the project file is part of the
 bundle. Use `openseat secrets set`. A secret reaches the instance as a

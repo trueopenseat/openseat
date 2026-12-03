@@ -752,10 +752,48 @@ the events and every answer the tests recorded).
   `connection.revoke_failed`; deleting a user asks the services to revoke
   that user's tokens.
 
+### Stage 2b, milestone 3: the Hub socket
+
+- Every instance and run has its own Hub socket, in `/run/openseat/h/<instance>/s`,
+  named in `OPENSEAT_HUB_SOCKET`. On the `systemd` backend its directory is
+  the Hub's user's with the space's group, mode 0750, and is bound
+  read-only into that unit only. The Hub serves a connection only from the
+  space's user (its peer credentials), binds the socket again after a
+  restart, and removes the directory when the unit ends or, at start,
+  when no unit is left for it. See `docs/hub-socket.md`.
+- HTTP/1.1 with JSON on the socket; a body of at most 16 KiB; 10 requests
+  a second with bursts of 20 per socket and five times that per space.
+  Requests: `POST /v1/integrations/{name}/token`, and, with the space's
+  self-access, `GET /v1/space`, `/v1/space/instances`, `/v1/space/versions`
+  and `POST /v1/space/runs` (trigger `self`).
+- Attaching integrations: `openseat integrations attach|detach|attached`,
+  as `viewer`, `service` (administrators) or `owner` (jobs):
+  `GET /api/v1/spaces/{name}/integrations`, `PUT|DELETE
+  /api/v1/spaces/{name}/integrations/{integration}`,
+  `POST /api/v1/spaces/{name}/owner-approval`, `GET
+  /api/v1/users/me/grants` and `DELETE /api/v1/users/me/grants/{id}`. In `host`
+  mode a space attached for viewers needs a custom domain.
+- Consent: `GET /auth/connect`, `POST /auth/consent` and
+  `POST /auth/grants/{id}/withdraw`; the grants on the account page and in
+  `openseat integrations grants [--withdraw]`. The pages cannot be framed
+  and check everything they are given. A grant lapses when the viewer
+  connects another account or other scopes, the space changes owner, or
+  the integration is detached or attached another way.
+- The owner's approval: a job's owner token is handed out only while the
+  space's version, settings and secrets are the owner's or approved with
+  `openseat integrations approve`.
+- `openseat settings -s <space> --self-access on|off`.
+- Attaching, detaching, approving and self-access need a sign-in within the
+  last 15 minutes.
+- The metric `openseat.integration.token_requests`.
+- Migration 8 (`0008_hub_socket.sql`): attached integrations, grants, and
+  each space's self-access and approval.
+- The helper's protocol is version 2. The helper still answers a request
+  of version 1 in version 1, which cannot name a Hub socket directory.
+
 ### Not in this state
 
-- Anything after the second milestone of stage 2b: schedules, tokens for
-  applications, consent, attaching integrations to spaces.
+- Anything after the third milestone of stage 2b: schedules.
 - A sign-in test against a real identity provider other than dex.
 - HTTP/2.
 - A published or signed release: the project has no release key.

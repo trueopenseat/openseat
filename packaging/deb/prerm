@@ -32,9 +32,10 @@ remove | deconfigure)
     # removes an instance's directory when it stops the instance, with the
     # helper's help for what the instance's own user left there; both are
     # gone now. Only what is inside goes: the three directories are made
-    # by tmpfiles. `find` does not follow links, so a link that an
+    # by tmpfiles (/run/openseat/h, of the units' Hub sockets, by the
+    # Hub). `find` does not follow links, so a link that an
     # instance left is removed, not what it points to.
-    for dir in /run/openseat/i /run/openseat/b /run/openseat/p /run/openseat/r; do
+    for dir in /run/openseat/i /run/openseat/b /run/openseat/p /run/openseat/r /run/openseat/h; do
         if [ -d "$dir" ] && [ ! -L "$dir" ]; then
             find "$dir" -xdev -mindepth 1 -delete || true
         fi

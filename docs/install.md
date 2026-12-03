@@ -548,7 +548,7 @@ sudo apt-get remove -y openseat-hub
 
 This stops and disables the Hub and the helper, and stops every instance,
 build and network unit: nothing is left to supervise them. It clears their
-runtime directories in `/run/openseat/i`, `b` and `p`. It keeps
+runtime directories in `/run/openseat/i`, `b`, `p`, `r` and `h`. It keeps
 `/var/lib/openseat`, `/etc/openseat` with the keys and the configuration,
 and the user `openseat`, because they cannot be made again. Remove them by
 hand when they are no longer needed. `apt-get purge` keeps them too.

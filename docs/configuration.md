@@ -391,6 +391,11 @@ The Hub's calls to external services. See [integrations.md](./integrations.md).
 | `download_hosts.github` | list of host names | `["codeload.github.com"]` | Where GitHub's archive answer may redirect a download. |
 | `download_hosts.gitlab` | list of host names | `[]` | Where a GitLab server's archive answer may redirect a download, besides the server's own host. |
 
+The Hub socket ([hub-socket.md](./hub-socket.md)) has no key of its own:
+each unit's socket lives under the `run_dir` of the helper, in
+`/run/openseat/h/`, and its limits (a body of 16 KiB, 10 requests a second
+with bursts of 20 per socket, five times that per space) are fixed.
+
 `[integrations.testing]`, with `github_url` and `github_api_url`, replaces
 GitHub's addresses for the Hub's own tests. It is not for production, and
 `openseat-hub check` warns when it is set.

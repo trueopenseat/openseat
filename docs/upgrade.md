@@ -181,6 +181,23 @@ What happens, and what the test checks:
     token that is not made by a sign-in either. The store's tests apply it,
     with the sixth, to a database of stage 2a
     (`a_database_of_stage_2a_takes_custom_domains_after_the_sixth_migration`).
+    The eighth migration, `0008_hub_socket.sql`, adds the tables of
+    attached integrations, viewers' grants and each space's self-access and
+    owner's approval. It only adds tables: no space has an integration
+    attached, self-access is off, and nothing is approved for an owner's
+    token until the owner attaches one.
+*   **The helper's protocol.** The Hub of stage 2b, milestone 3, speaks
+    version 2 of the helper's protocol, which names each unit's Hub socket
+    directory. The new helper answers a request of version 1 in version 1,
+    so a Hub that is not yet restarted keeps working while the helper is
+    replaced; such a request cannot name a Hub socket directory. The new
+    Hub refuses an old helper, which is why the package restarts the helper
+    first.
+*   **The Hub socket.** Instances that ran before the upgrade were started
+    without a Hub socket directory, and get none while they run: they have
+    no `OPENSEAT_HUB_SOCKET`. Redeploy a space, or restart its instances, to
+    give them one. Instances started after the upgrade keep their socket
+    across later restarts of the Hub.
 *   **Secret keys.** `openseat-hub rotate-keys`, with the Hub stopped, adds
     a key and encrypts every stored secret again under it. Keep the older
     keys while a backup made before the rotation may be restored.

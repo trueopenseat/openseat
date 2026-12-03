@@ -93,6 +93,15 @@ from source, or build the package yourself.
     [docs/deploy-from-git.md](./docs/deploy-from-git.md)). Tested against
     stand-ins for GitHub, GitLab and an OAuth 2.0 server in the test
     process; not against the real services, and not in a real browser.
+*   **The Hub socket exists.** This is the third milestone of stage 2b.
+    Every instance and run has a Unix socket on which it asks the Hub for
+    the token of the viewer it serves (after the viewer agrees on a
+    consent page), the integration's own token, or, for a job, its
+    owner's token; with the owner's leave a space reads its own state and
+    starts its own runs ([docs/hub-socket.md](./docs/hub-socket.md)).
+    Tested end to end with the `process` backend and stand-ins for the
+    services, and on the `systemd` backend for the socket's isolation; not
+    against the real services, and not in a real browser.
 
 Before it is used for code you do not trust, know what has **not** been
 done: no person but its authors has read the helper and the proxy; it is
@@ -137,6 +146,7 @@ deploy a FastAPI application, on one Linux machine with Rust and uv.
 | [docs/host-mode.md](./docs/host-mode.md) | The `host` mode in one paragraph, and where in addresses.md each part of it is described. |
 | [docs/integrations.md](./docs/integrations.md) | Integrations with external services: templates, registering one, connecting an account, tokens, and the rules of the Hub's outbound calls. |
 | [docs/deploy-from-git.md](./docs/deploy-from-git.md) | A space's Git source and deploying from it: the rules, the steps, and the errors. |
+| [docs/hub-socket.md](./docs/hub-socket.md) | The Hub socket of each instance and run: tokens for viewers, services and owners, consent, the owner's approval, self-access, and examples in Python, R and shell. |
 | [docs/troubleshooting.md](./docs/troubleshooting.md) | One entry for each error code. |
 | [docs/from-connect.md](./docs/from-connect.md) | For people who know Posit Connect. |
 | [docs/performance.md](./docs/performance.md) | The performance targets, as measured. |
@@ -144,7 +154,7 @@ deploy a FastAPI application, on one Linux machine with Rust and uv.
 
 The design is in the specification repository,
 [openseat-apps-server-spec](https://github.com/trueopenseat/openseat-apps-server-spec).
-This repository implements its stages 1 and 2a, and the first milestone of stage 2b. The documents here describe what the
+This repository implements its stages 1 and 2a, and the first three milestones of stage 2b. The documents here describe what the
 code does, which in places is less than the specification plans.
 
 ## Known limitations

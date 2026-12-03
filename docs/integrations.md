@@ -90,7 +90,12 @@ than 0, or more than ten years) is kept in range. If the service refuses the
 renewal, the connection becomes `broken`.
 
 No token or client secret appears in the Hub's log, its events, its
-telemetry, the API's answers or its error messages.
+telemetry, the API's answers or its error messages. The one place the Hub
+hands a token out is a space's Hub socket, to a space the integration is
+attached to: a viewer's token after the viewer agreed on the consent page,
+the integration's own token, or a job owner's token. See
+[hub-socket.md](./hub-socket.md), which also describes consent and how to
+withdraw it.
 
 `openseat-hub rotate-keys`, run while the Hub is stopped, adds a secret key
 and encrypts every stored secret again under it: space secrets, client
