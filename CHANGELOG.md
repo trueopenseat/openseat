@@ -862,6 +862,15 @@ the events and every answer the tests recorded).
 - The test of overlapping runs checks exact statuses, that the
   unapproved run's own socket is refused, and that the unapproved run is
   refused when it asks on the approved run's socket.
+- The owner's own change approves only the part it changed (the version
+  with the settings, the settings, or the secrets); a part the owner never
+  approved is no longer filled with its current value, which could be a
+  collaborator's the owner never saw. This is stricter than §6 of the
+  design, where the owner's change records the whole resulting state.
+  Attaching as `owner` approves the state the owner was shown while the
+  space has no complete approval by its current owner, not only while
+  nothing was ever approved; a previous owner's approved parts do not
+  count for the new owner.
 
 ### Not in this state
 

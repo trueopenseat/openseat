@@ -195,10 +195,11 @@ pub async fn attach(
     }
     // The owner attaches their token to the state they saw, as they
     // approve one (M1 of the second review). Attaching approves that state
-    // only while nothing was ever approved for the space: once something
-    // was, the space's approval is changed only by the owner's own changes
-    // and by `approve`, whichever integration is attached, detached or
-    // attached again.
+    // only while the space has no complete approval by its current owner
+    // (the owner's own changes approve only the parts they changed): once
+    // it has one, the space's approval is changed only by the owner's own
+    // changes and by `approve`, whichever integration is attached,
+    // detached or attached again.
     let mut approves = false;
     if body.attached_as == AttachedAs::Owner {
         let Some(state) = body.state.as_deref() else {
@@ -213,7 +214,7 @@ pub async fn attach(
         if state != seen.current_state {
             return Err(stale_state(&space, &seen));
         }
-        approves = hub.approved == model::Approved::default();
+        approves = !approval::has_complete_approval(&hub.approved, &space);
     }
     let attachment = model::Attachment {
         space_id: space.id,

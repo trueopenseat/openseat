@@ -12,9 +12,11 @@
 //!
 //! A change by anyone else leaves the approved parts as they were, so the
 //! state no longer matches until the owner approves it
-//! (`openseat integrations approve`). A part the owner never approved is
-//! filled with the current value when the owner next changes any part:
-//! that change puts the whole state in place as it then is.
+//! (`openseat integrations approve`). The owner's change approves only the
+//! part it changed: a part the owner never approved stays unapproved, since
+//! its value may be a collaborator's that the owner never saw. The whole
+//! state is approved only by `approve`, or by attaching an integration as
+//! the owner's, both with the state the owner was shown.
 
 use openseat_store::model::{Approved, Millis, Space};
 use openseat_store::repo::{IntegrationRepo, StoreResult};
@@ -145,6 +147,13 @@ pub fn approved_digest(approved: &Approved) -> Option<String> {
     }
 }
 
+/// Whether the space's current owner approved every part of some state,
+/// the current one or an earlier one. While not, attaching an integration
+/// as the owner's approves the state the owner was shown.
+pub fn has_complete_approval(approved: &Approved, space: &Space) -> bool {
+    approved.by == Some(space.owner_id) && approved_digest(approved).is_some()
+}
+
 /// Why the owner's token is withheld from a space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Withheld {
@@ -224,25 +233,21 @@ pub fn after_change(
     if actor != space.owner_id {
         return None;
     }
-    let mut next = approved.clone();
+    // Parts approved by someone else, a previous owner, are not this
+    // owner's approval.
+    let mut next = if approved.by == Some(actor) {
+        approved.clone()
+    } else {
+        Approved::default()
+    };
     let settings = settings_digest(&space.settings);
     match part {
         Part::Version => {
             next.version_id = space.active_version_id;
-            next.settings = Some(settings.clone());
+            next.settings = Some(settings);
         }
-        Part::Settings => next.settings = Some(settings.clone()),
+        Part::Settings => next.settings = Some(settings),
         Part::Secrets => next.secrets_revision = Some(space.secrets_revision),
-    }
-    // What the owner never approved is put in place by this change.
-    if next.version_id.is_none() {
-        next.version_id = space.active_version_id;
-    }
-    if next.settings.is_none() {
-        next.settings = Some(settings);
-    }
-    if next.secrets_revision.is_none() {
-        next.secrets_revision = Some(space.secrets_revision);
     }
     next.by = Some(actor);
     next.at = Some(now);
@@ -462,11 +467,39 @@ mod tests {
     }
 
     #[test]
-    fn the_owners_first_change_puts_the_whole_state_in_place() {
+    fn the_owners_change_approves_only_the_part_it_changed() {
+        // The owner created the job, a collaborator deployed its first
+        // version, then the owner set a secret: the collaborator's version
+        // is not approved by that.
         let owner = UserId::new();
         let space = space(owner);
-        let after = after_change(&Approved::default(), &space, owner, Part::Settings, 1).unwrap();
+        let after = after_change(&Approved::default(), &space, owner, Part::Secrets, 1).unwrap();
+        assert_eq!(after.version_id, None);
+        assert_eq!(after.settings, None);
+        assert_eq!(after.secrets_revision, Some(space.secrets_revision));
+        assert!(!is_approved(&after, &space, space.active_version_id));
+        assert_eq!(approved_digest(&after), None);
+        assert_eq!(differing(&after, &space), [Part::Version, Part::Settings]);
+        // A change of settings leaves the version unapproved too.
+        let after = after_change(&after, &space, owner, Part::Settings, 2).unwrap();
+        assert!(!is_approved(&after, &space, space.active_version_id));
+        assert_eq!(differing(&after, &space), [Part::Version]);
+        // The owner's own deployment approves the version and the settings.
+        let after = after_change(&after, &space, owner, Part::Version, 3).unwrap();
         assert!(is_approved(&after, &space, space.active_version_id));
         assert_eq!(after.by, Some(owner));
+    }
+
+    #[test]
+    fn a_previous_owners_parts_are_not_the_new_owners() {
+        let previous = UserId::new();
+        let mut space = space(previous);
+        let approved = everything(&space, previous, 1);
+        let owner = UserId::new();
+        space.owner_id = owner;
+        let after = after_change(&approved, &space, owner, Part::Secrets, 2).unwrap();
+        assert_eq!(after.version_id, None);
+        assert_eq!(after.settings, None);
+        assert!(!is_approved(&after, &space, space.active_version_id));
     }
 }

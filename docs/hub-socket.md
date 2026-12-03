@@ -268,9 +268,12 @@ in your account settings at the service.
 A job attached `as owner` gets its owner's token only while the space's
 state (its active version, its settings and its secrets) is one the owner
 put in place or approved. The owner's own deployment, rollback, change of
-settings or secrets approves the part it changed; the same changes by a
-collaborator do not, so the next run is refused with
-`integration.owner_approval_needed` until the owner runs:
+settings or secrets approves the part it changed, and only that part: a
+part the owner never approved, such as the version a collaborator
+deployed first, stays unapproved however many other parts the owner
+changes. The same changes by a collaborator approve nothing, so the next
+run is refused with `integration.owner_approval_needed` until the owner
+runs:
 
 ```bash
 openseat integrations approve nightly-sync
@@ -292,12 +295,14 @@ the state is no longer that one and with `400` `request.invalid` without
 it. `openseat integrations attach <space> <integration> --as owner` shows
 the state, what differs from what was approved and who changed it, and
 asks first, also the first time (`--yes` skips the question). Attaching
-approves that state only while nothing was ever approved for the space,
-which is the case only for a space its owner never deployed to or
-changed. Once something was approved, attaching, detaching and attaching
-again, or attaching another integration as the owner's approves nothing:
-the approval is the space's, not the integration's, and only the owner's
-own changes and `approve` change it.
+approves that state while the space has no complete approval by its
+current owner: while some part (the version, the settings or the
+secrets) was never approved by them, for instance for a space the owner
+created and deployed to but never set a secret of. Once every part was
+approved, attaching, detaching and attaching again, or attaching another
+integration as the owner's approves nothing: the approval is the space's,
+not the integration's, and only the owner's own changes and `approve`
+change it.
 
 A deployment from a Git source counts as the owner's only if the owner
 also set the source. The owner sees `owner_approval` in `GET
