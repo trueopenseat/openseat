@@ -6,7 +6,7 @@
 //! are [`External`], which also signs a person in again on request
 //! (`prompt=login`), for the `admin` scope of the device flow.
 
-use crate::oidc::{Discovery, KeyCache};
+use crate::oidc::{DiscoveryCache, KeyCache};
 use crate::{Auth, db};
 use openseat_store::model::{Identity, IdentityId, Millis, User};
 use openseat_store::repo::{Store, StoreResult};
@@ -222,7 +222,7 @@ pub(crate) struct External {
     pub(crate) config: ProviderConfig,
     secret: std::result::Result<String, String>,
     http: std::result::Result<reqwest::Client, String>,
-    pub(crate) discovery: tokio::sync::Mutex<Option<(Discovery, Millis)>>,
+    pub(crate) discovery: DiscoveryCache,
     pub(crate) keys: tokio::sync::Mutex<KeyCache>,
     /// Why the provider must not be used: what the database holds does
     /// not fit the configuration.
@@ -253,7 +253,7 @@ impl External {
                     config: setup.config,
                     secret: setup.client_secret,
                     http: http.clone(),
-                    discovery: tokio::sync::Mutex::new(None),
+                    discovery: DiscoveryCache::default(),
                     keys: tokio::sync::Mutex::new(KeyCache::default()),
                     fault: Mutex::new(None),
                 })

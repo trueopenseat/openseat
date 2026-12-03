@@ -16,6 +16,11 @@ use serde_json::{Map, Value};
 const DISCOVERY_LIFE: Millis = HOUR;
 /// How long it counts as just read, at the start of a sign-in.
 pub const DISCOVERY_FRESH: Millis = 5 * SECOND;
+/// How long a failure to read it is remembered. For these seconds a
+/// sign-in is answered with the failure and the issuer is not asked: a
+/// provider that is down is not sent a request for every sign-in that
+/// starts, and a sign-in does not wait for an answer that will not come.
+pub const DISCOVERY_FAILED_LIFE: Millis = 3 * SECOND;
 /// Keys are fetched again for a token that names an unknown key at most
 /// this often.
 pub const KEY_REFETCH_INTERVAL: Millis = MINUTE;
@@ -43,6 +48,85 @@ pub(crate) struct Discovery {
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub jwks_uri: String,
+}
+
+/// What is known of what an issuer publishes, and the one request for
+/// it that is under way.
+///
+/// The lock is never held while the provider is asked, nor while one
+/// caller waits for another: it guards a few assignments.
+#[derive(Default)]
+pub(crate) struct DiscoveryCache {
+    state: std::sync::Mutex<DiscoveryState>,
+}
+
+#[derive(Default)]
+struct DiscoveryState {
+    /// What was read last, and when the request for it began.
+    known: Option<(Discovery, Millis)>,
+    /// The last failure, and when the request that failed began. Unset
+    /// by a success.
+    failed: Option<(openseat_types::Error, Millis)>,
+    /// Where the answer of the request under way will appear. One
+    /// request at a time: the others who need an answer wait for it.
+    fetching: Option<Answer>,
+}
+
+type Answer = tokio::sync::watch::Receiver<Option<Result<Discovery>>>;
+
+/// What a caller does who found nothing usable.
+enum Turn {
+    Ask(tokio::sync::watch::Sender<Option<Result<Discovery>>>),
+    Wait(Answer),
+}
+
+/// Held by the caller that asks the provider. If that caller goes away
+/// before it has an answer, the request is no longer under way, and one
+/// of those who waited asks instead.
+struct Asking<'a> {
+    cache: &'a DiscoveryCache,
+    answered: bool,
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.cache.lock().fetching = None;
+        }
+    }
+}
+
+impl DiscoveryCache {
+    fn lock(&self) -> std::sync::MutexGuard<'_, DiscoveryState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Records the answer to the request that began at `began` and is
+    /// now over. An answer never replaces what a later request read.
+    fn answered(&self, result: &Result<Discovery>, began: Millis) {
+        let mut state = self.lock();
+        state.fetching = None;
+        match result {
+            Ok(discovery) => {
+                if state.known.as_ref().is_none_or(|(_, at)| *at <= began) {
+                    state.known = Some((discovery.clone(), began));
+                }
+                if state.failed.as_ref().is_some_and(|(_, at)| *at <= began) {
+                    state.failed = None;
+                }
+            }
+            Err(error) => {
+                let newer = |at: Millis| at > began;
+                if !state.known.as_ref().is_some_and(|(_, at)| newer(*at))
+                    && !state.failed.as_ref().is_some_and(|(_, at)| newer(*at))
+                {
+                    state.failed = Some((error.clone(), began));
+                }
+            }
+        }
+    }
 }
 
 /// The provider's published keys.
@@ -210,24 +294,67 @@ impl External {
     /// few requests. The steps after it use what was read, for at most an
     /// hour.
     ///
-    /// The lock is not held while the provider is asked: a provider that
-    /// answers slowly must not hold up the callbacks of other sign-ins,
-    /// which only need what is known already.
+    /// One request to the issuer is under way at a time. A caller that
+    /// needs an answer while one is under way waits for that answer and
+    /// sends no request of its own, so a provider that answers slowly
+    /// gets one request, not one for every sign-in that starts meanwhile.
+    /// A failure is remembered for [`DISCOVERY_FAILED_LIFE`] and given to
+    /// those who would ask in that time.
+    ///
+    /// No lock is held while the provider is asked or waited for: a
+    /// provider that answers slowly must not hold up the callbacks of
+    /// other sign-ins, which only need what is known already.
     pub(crate) async fn discovered(&self, now: Millis, fresh: bool) -> Result<Discovery> {
         let life = if fresh {
             DISCOVERY_FRESH
         } else {
             DISCOVERY_LIFE
         };
-        if let Some((discovery, at)) = self.discovery.lock().await.as_ref()
-            && now >= *at
-            && now - at < life
-        {
-            return Ok(discovery.clone());
+        let within = |at: Millis, life: Millis| now >= at && now - at < life;
+        loop {
+            let turn = {
+                let mut state = self.discovery.lock();
+                if let Some((discovery, at)) = &state.known
+                    && within(*at, life)
+                {
+                    return Ok(discovery.clone());
+                }
+                if let Some(answer) = &state.fetching {
+                    Turn::Wait(answer.clone())
+                } else if let Some((error, at)) = &state.failed
+                    && within(*at, DISCOVERY_FAILED_LIFE)
+                {
+                    return Err(error.clone());
+                } else {
+                    let (answer, waiting) = tokio::sync::watch::channel(None);
+                    state.fetching = Some(waiting);
+                    Turn::Ask(answer)
+                }
+            };
+            match turn {
+                Turn::Ask(answer) => {
+                    let mut asking = Asking {
+                        cache: &self.discovery,
+                        answered: false,
+                    };
+                    let result = self.discover().await;
+                    self.discovery.answered(&result, now);
+                    asking.answered = true;
+                    // Nobody may be waiting.
+                    let _ = answer.send(Some(result.clone()));
+                    return result;
+                }
+                Turn::Wait(mut answer) => {
+                    if let Ok(result) = answer.wait_for(Option::is_some).await
+                        && let Some(result) = result.clone()
+                    {
+                        return result;
+                    }
+                    // Whoever asked went away without an answer: look
+                    // again, and ask if nobody else does.
+                }
+            }
         }
-        let discovery = self.discover().await?;
-        *self.discovery.lock().await = Some((discovery.clone(), now));
-        Ok(discovery)
     }
 
     async fn discover(&self) -> Result<Discovery> {
@@ -613,5 +740,258 @@ mod tests {
     fn a_query_is_added_to_an_address_with_or_without_one() {
         assert_eq!(with_query("https://a/b", "x=1"), "https://a/b?x=1");
         assert_eq!(with_query("https://a/b?t=2", "x=1"), "https://a/b?t=2&x=1");
+    }
+
+    // ----- reading what the issuer publishes -----
+
+    use crate::provider::{External, ProviderSetup};
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// An issuer on this machine that publishes its configuration, and
+    /// nothing else. A test says how long an answer takes and whether it
+    /// is a failure.
+    struct Issuer {
+        provider: Arc<External>,
+        asked: Arc<AtomicU32>,
+        delay: Arc<AtomicU64>,
+        failing: Arc<AtomicBool>,
+    }
+
+    fn issuer() -> Issuer {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let asked = Arc::new(AtomicU32::new(0));
+        let delay = Arc::new(AtomicU64::new(0));
+        let failing = Arc::new(AtomicBool::new(false));
+        let (counted, waits, fails, issuer) = (
+            Arc::clone(&asked),
+            Arc::clone(&delay),
+            Arc::clone(&failing),
+            url.clone(),
+        );
+        // The thread ends with the test process.
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (counted, waits, fails, issuer) = (
+                    Arc::clone(&counted),
+                    Arc::clone(&waits),
+                    Arc::clone(&fails),
+                    issuer.clone(),
+                );
+                std::thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buffer) {
+                            Ok(n) if n > 0 => request.extend_from_slice(&buffer[..n]),
+                            _ => return,
+                        }
+                    }
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let failing = fails.load(Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(waits.load(Ordering::SeqCst)));
+                    let body = json!({
+                        "issuer": issuer,
+                        "authorization_endpoint": format!("{issuer}/authorize"),
+                        "token_endpoint": format!("{issuer}/token"),
+                        "jwks_uri": format!("{issuer}/keys"),
+                    })
+                    .to_string();
+                    let status = if failing { "503 Unavailable" } else { "200 OK" };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
+            }
+        });
+        let config = serde_json::from_value(json!({
+            "id": "corp", "name": "Example Corp", "type": "oidc", "issuer": url,
+            "client_id": CLIENT, "client_secret_file": "/nonexistent",
+        }))
+        .unwrap();
+        let provider = External::build(vec![ProviderSetup {
+            config,
+            client_secret: Ok("secret".to_owned()),
+        }])
+        .pop()
+        .unwrap();
+        Issuer {
+            provider,
+            asked,
+            delay,
+            failing,
+        }
+    }
+
+    impl Issuer {
+        fn asked(&self) -> u32 {
+            self.asked.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_ins_that_start_at_one_moment_ask_the_provider_once() {
+        let issuer = issuer();
+        issuer.delay.store(300, Ordering::SeqCst);
+        let ask = || issuer.provider.discovered(NOW, true);
+        let (a, b, c, d, e) = tokio::join!(ask(), ask(), ask(), ask(), ask());
+        for found in [a, b, c, d, e] {
+            assert!(found.unwrap().token_endpoint.ends_with("/token"));
+        }
+        assert_eq!(issuer.asked(), 1);
+        // Those that start while the answer is fresh ask nothing either.
+        ask().await.unwrap();
+        issuer
+            .provider
+            .discovered(NOW + DISCOVERY_FRESH - 1, true)
+            .await
+            .unwrap();
+        assert_eq!(issuer.asked(), 1);
+        issuer
+            .provider
+            .discovered(NOW + DISCOVERY_FRESH, true)
+            .await
+            .unwrap();
+        assert_eq!(issuer.asked(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failure_is_remembered_for_a_few_seconds_and_no_longer() {
+        let issuer = issuer();
+        issuer.failing.store(true, Ordering::SeqCst);
+        issuer.delay.store(100, Ordering::SeqCst);
+        // Those that wait for the request that fails get its failure.
+        let ask = |at| issuer.provider.discovered(at, true);
+        let (a, b, c) = tokio::join!(ask(NOW), ask(NOW), ask(NOW));
+        for failed in [a, b, c] {
+            let error = failed.unwrap_err();
+            assert_eq!(
+                error.code,
+                openseat_types::ErrorCode::AuthProviderUnavailable
+            );
+        }
+        assert_eq!(issuer.asked(), 1);
+        // For the next seconds the provider is not asked again, at a
+        // start or at a callback, and the answer is the same failure.
+        issuer.delay.store(0, Ordering::SeqCst);
+        for (at, fresh) in [(NOW + 1, true), (NOW + DISCOVERY_FAILED_LIFE - 1, false)] {
+            let error = issuer.provider.discovered(at, fresh).await.unwrap_err();
+            assert_eq!(
+                error.code,
+                openseat_types::ErrorCode::AuthProviderUnavailable
+            );
+        }
+        assert_eq!(issuer.asked(), 1);
+        // Then it is asked again; it still fails, and that is remembered
+        // from then on.
+        ask(NOW + DISCOVERY_FAILED_LIFE).await.unwrap_err();
+        assert_eq!(issuer.asked(), 2);
+        ask(NOW + DISCOVERY_FAILED_LIFE + 1).await.unwrap_err();
+        assert_eq!(issuer.asked(), 2);
+        // A provider that is back is found at the next request, and the
+        // failure is forgotten.
+        issuer.failing.store(false, Ordering::SeqCst);
+        ask(NOW + 2 * DISCOVERY_FAILED_LIFE).await.unwrap();
+        assert_eq!(issuer.asked(), 3);
+        ask(NOW + 2 * DISCOVERY_FAILED_LIFE + 1).await.unwrap();
+        assert_eq!(issuer.asked(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_failure_at_a_start_leaves_callbacks_what_was_read_before() {
+        let issuer = issuer();
+        let known = issuer.provider.discovered(NOW, true).await.unwrap();
+        issuer.failing.store(true, Ordering::SeqCst);
+        let later = NOW + DISCOVERY_FRESH;
+        issuer.provider.discovered(later, true).await.unwrap_err();
+        // A sign-in that is on its way back completes.
+        assert_eq!(
+            issuer.provider.discovered(later, false).await.unwrap(),
+            known
+        );
+        assert_eq!(issuer.asked(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_callback_does_not_wait_for_the_request_a_start_is_making() {
+        let issuer = issuer();
+        issuer.provider.discovered(NOW, true).await.unwrap();
+        issuer.delay.store(1_000, Ordering::SeqCst);
+        let later = NOW + DISCOVERY_FRESH;
+        let start = issuer.provider.discovered(later, true);
+        let callback = async {
+            // After the start has sent its request.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let began = Instant::now();
+            issuer.provider.discovered(later, false).await.unwrap();
+            began.elapsed()
+        };
+        let (started, took) = tokio::join!(start, callback);
+        started.unwrap();
+        assert!(took < Duration::from_millis(500), "{took:?}");
+        assert_eq!(issuer.asked(), 2);
+    }
+
+    #[tokio::test]
+    async fn when_the_one_who_asks_goes_away_another_who_waits_asks() {
+        let issuer = issuer();
+        issuer.delay.store(400, Ordering::SeqCst);
+        // The first caller's request is dropped before its answer came:
+        // its browser went away.
+        let gone = tokio::time::timeout(
+            Duration::from_millis(100),
+            issuer.provider.discovered(NOW, true),
+        );
+        let waits = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            issuer.provider.discovered(NOW, true).await
+        };
+        let (gone, found) = tokio::join!(gone, waits);
+        assert!(gone.is_err(), "the first caller was to give up");
+        found.unwrap();
+        assert_eq!(issuer.asked(), 2);
+        // Nothing is left under way.
+        assert!(issuer.provider.discovery.lock().fetching.is_none());
+    }
+
+    #[test]
+    fn the_answer_of_an_older_request_does_not_replace_what_a_newer_one_read() {
+        let cache = DiscoveryCache::default();
+        let read = |token: &str| Discovery {
+            issuer: ISSUER.to_owned(),
+            authorization_endpoint: format!("{ISSUER}/authorize"),
+            token_endpoint: format!("{ISSUER}/{token}"),
+            jwks_uri: format!("{ISSUER}/keys"),
+        };
+        let failure =
+            || openseat_types::Error::new(openseat_types::ErrorCode::AuthProviderUnavailable, "x");
+        let known = |cache: &DiscoveryCache| cache.lock().known.clone();
+        cache.answered(&Ok(read("newer")), 2_000);
+        // A request that began earlier and took longer.
+        cache.answered(&Ok(read("older")), 1_000);
+        assert_eq!(known(&cache), Some((read("newer"), 2_000)));
+        // Nor does its failure count against what is known since.
+        cache.answered(&Err(failure()), 1_500);
+        assert!(cache.lock().failed.is_none());
+        // A later answer replaces it, and a later failure is remembered
+        // beside it.
+        cache.answered(&Ok(read("latest")), 3_000);
+        assert_eq!(known(&cache), Some((read("latest"), 3_000)));
+        cache.answered(&Err(failure()), 4_000);
+        assert_eq!(known(&cache), Some((read("latest"), 3_000)));
+        assert_eq!(cache.lock().failed.as_ref().map(|(_, at)| *at), Some(4_000));
+        // An older success does not hide the newer failure; a newer one
+        // clears it.
+        cache.answered(&Ok(read("late")), 3_500);
+        assert!(cache.lock().failed.is_some());
+        cache.answered(&Ok(read("last")), 4_000);
+        assert!(cache.lock().failed.is_none());
     }
 }

@@ -90,7 +90,12 @@ When a token is signed with a key the Hub has not seen, the Hub fetches the
 provider's keys again, at most once a minute.
 
 At the start of each sign-in the Hub reads the provider's published
-configuration, unless it read it in the last 5 seconds. One client address
+configuration, unless it read it in the last 5 seconds. One request for it
+is under way at a time: sign-ins that start while the provider has not
+answered wait for that answer. When the provider cannot be read, the
+sign-ins that start in the next 3 seconds get `auth.provider_unavailable`
+at once, without another request. A sign-in that is on its way back from
+the provider uses what was read before, for up to an hour. One client address
 can start 300 sign-ins through providers a minute; after that it gets
 `auth.throttled` until the minute has passed. An IPv6 address is counted
 with its /64 network. The figure allows for some hundreds of people behind
