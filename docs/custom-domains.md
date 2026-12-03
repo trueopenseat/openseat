@@ -222,22 +222,36 @@ With the real `openseat-hub` and `openseat` programs on the `process`
 backend (`crates/openseat-hub/tests/e2e_domains.rs`):
 
 *   The rules of a suffix list, `"admin"` and `"off"`, with the exact
-    status and code of every refusal; the limit of three; the events with
-    the caller; the address list from the CLI.
+    status and code of every refusal (among them a name under the suffix
+    but not at a label boundary, a name under no suffix, a name under the
+    Hub host, the content host, and a name under the content domain); the
+    limit of three; the events with the caller; the address list from the
+    CLI.
 *   A Hub with TLS and certificates the test makes: the choice of the
     certificate by server name, exact before wildcard; no certificate for
     a name none covers; `421` when `Host` differs from the server name, for
     a name that is no address, and for a removed one; a missing listed
     certificate reported in the log and by `check`, with the Hub started.
+*   A deployed FastAPI fixture at a domain over TLS: the connection
+    presents the listed certificate, and the fixture answers at the root.
+*   One `server.tls_cert` for the Hub and `*.<content domain>`, with
+    custom domains on: a space's name under the content domain completes
+    the handshake.
 *   A Hub behind a proxy that ends TLS: a domain served to the trusted peer
     and refused (`421`) to another; the content-session flow at the domain,
-    with `__Host-` cookies.
-*   `host` mode: the `404` on the content host, the first domain made
-    primary, the CLI's notice, and the flow at the domain.
+    with `__Host-` cookies; the domain's session presented at the space's
+    other address, over HTTPS, sent to sign in.
+*   `host` mode: the `404` on the content host, also over TLS for a domain
+    no certificate covers; the first domain made primary, the CLI's
+    notice, and the flow at the domain; the content host refused as an own
+    origin at the domain, for a request and for a WebSocket; WebSockets of
+    a deployed fixture at `/s/<space>/` and at an alias path closed when
+    the first domain is attached, and new ones kept once it is removed.
 *   The warning of `check` when a suffix is the Hub host's.
 
-The spaces in these tests are never deployed: a request that reaches the
-space is answered `space.not_deployed`. The proxy's own tests
+Most spaces in these tests are never deployed: a request that reaches the
+space is answered `space.not_deployed`. The tests that deploy a fixture
+need a network that reaches `pypi.org`. The proxy's own tests
 (`crates/openseat-proxy/tests/domains.rs`) cover serving at the root of a
 domain and the origin rule with a stub upstream. Not tested: a real browser
 at a custom domain, and a real proxy in front of the Hub.
