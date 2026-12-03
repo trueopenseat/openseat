@@ -6,7 +6,7 @@
 //! command is the helper's own.
 
 use crate::files::{self, Owner};
-use crate::probe::{self, Printed, Role};
+use crate::probe::{self, Printed, Reached, Role};
 use crate::request::{Caller, Done, Helper, Refusal};
 use crate::unit::{self, Handles, ProbeParams, ProbeProfile};
 use crate::users;
@@ -14,11 +14,13 @@ use openseat_types::config::Protection;
 use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome, ProbeScope, Reply, UnitState};
 use openseat_types::settings::Network;
 use std::ffi::OsStr;
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr as UnixAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long one probe unit is given to make its attempts.
@@ -60,6 +62,16 @@ fn merged(earlier: ProbeCheck, later: ProbeCheck) -> ProbeCheck {
     if take_later { later } else { earlier }
 }
 
+/// Stops the thread that answers on the helper's listener when the run
+/// of the probe is over, however it ends.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// A name for one run of the probe: twelve hexadecimal characters from the
 /// kernel's random source.
 fn run_name() -> Done<String> {
@@ -74,6 +86,20 @@ fn run_name() -> Done<String> {
         return Err(Refusal::failed("the kernel gave no random name"));
     }
     Ok(name)
+}
+
+/// What the listeners of one run of the probe answer a connection with,
+/// so that a connection to one of them can be told from a connection to
+/// something else on the same port number: 32 hexadecimal characters
+/// from the kernel's random source.
+fn run_token() -> Done<String> {
+    let text = std::fs::read_to_string("/proc/sys/kernel/random/uuid")
+        .map_err(|e| Refusal::failed(format!("cannot read a random token: {e}")))?;
+    let token: String = text.chars().filter(char::is_ascii_hexdigit).collect();
+    if token.len() != 32 {
+        return Err(Refusal::failed("the kernel gave no random token"));
+    }
+    Ok(token)
 }
 
 /// The control-group path of a process, from `/proc/<pid>/cgroup`.
@@ -113,25 +139,36 @@ const NEEDS_HOST_LISTENER: [&str; 3] = [
 
 /// Tries, from the host, a TCP port a unit bound. The unit's namespace is
 /// its own, so the host's network stack must answer that nothing listens
-/// there. Anything else is not a refusal: a connection means the port is
-/// open to the host, and another error means the attempt was not made.
-fn from_host_tcp(port: u16) -> (ProbeOutcome, String) {
+/// there. A connection that the unit answers with the token of this run
+/// means the port is open to the host. A connection that something else
+/// accepts is a refusal too: another program of the host holds that port
+/// number, so the host's network stack did not lead to the unit. Another
+/// error means the attempt was not made.
+fn from_host_tcp(port: u16, token: &str) -> (ProbeOutcome, String) {
     let address = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    match TcpStream::connect_timeout(&address, Duration::from_millis(1500)) {
-        Ok(_) => (
+    match probe::reach(address, token) {
+        Reached::Listener => (
             ProbeOutcome::Allowed,
             format!(
-                "the unit listens on TCP port {port}, and a connection from the host to that port was accepted"
+                "the unit listens on TCP port {port}, and a connection from the host to that port was accepted and answered by the unit"
             ),
         ),
-        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => (
+        Reached::SomethingElse(sent) => (
+            ProbeOutcome::Refused,
+            format!(
+                "the unit listens on TCP port {port} in a network namespace of its own; a \
+                 connection from the host to that port number was accepted by another \
+                 program of the host, not by the unit ({sent} where the unit sends its token)"
+            ),
+        ),
+        Reached::NotConnected(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => (
             ProbeOutcome::Refused,
             format!(
                 "the unit listens on TCP port {port} in a network namespace of its own; a \
                  connection from the host to that port was refused"
             ),
         ),
-        Err(e) => (
+        Reached::NotConnected(e) => (
             ProbeOutcome::Unknown,
             format!(
                 "the unit listens on TCP port {port}, but the helper could not try it from \
@@ -521,11 +558,20 @@ impl Helper {
         // And a real TCP listener on the host's loopback address, which
         // no unit may reach. It counts only if the helper itself can
         // reach it: a listener nobody can connect to proves nothing.
+        // Each listener of the run answers with a token of its own.
+        let (host_token, unit_token, build_token) = (run_token()?, run_token()?, run_token()?);
+        let stop_host_listener = StopOnDrop(Arc::default());
         let host_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .and_then(|listener| {
                 let address = listener.local_addr()?;
-                TcpStream::connect_timeout(&address, Duration::from_millis(1500))?;
-                Ok((listener, address.port()))
+                probe::serve_token(&listener, &host_token, Arc::clone(&stop_host_listener.0))?;
+                match probe::reach(address, &host_token) {
+                    Reached::Listener => Ok((listener, address.port())),
+                    Reached::SomethingElse(sent) => Err(std::io::Error::other(format!(
+                        "the listener did not answer the helper with its token ({sent})"
+                    ))),
+                    Reached::NotConnected(e) => Err(e),
+                }
             })
             .map_err(|e| {
                 format!(
@@ -554,6 +600,7 @@ impl Helper {
             }
             if let Some(port) = host_port {
                 arguments.push(format!("host_port={port}"));
+                arguments.push(format!("host_token={host_token}"));
             }
             arguments
         };
@@ -572,6 +619,7 @@ impl Helper {
                         format!("keys={}", text(policy.keys_dir.clone())),
                         format!("abstract={peer_abstract}"),
                         format!("abstract_host={host_abstract}"),
+                        format!("token={unit_token}"),
                     ]),
                     true,
                 ),
@@ -592,6 +640,7 @@ impl Helper {
                     ]);
                     if let Some(port) = peer_port {
                         arguments.push(format!("peer_port={port}"));
+                        arguments.push(format!("peer_token={unit_token}"));
                     }
                     (arguments, false)
                 }
@@ -603,7 +652,12 @@ impl Helper {
                 ),
                 Role::Memory => (Vec::new(), false),
                 Role::Build => (
-                    with_host(vec![secret.clone(), ro.clone(), peer_socket.clone()]),
+                    with_host(vec![
+                        secret.clone(),
+                        ro.clone(),
+                        peer_socket.clone(),
+                        format!("token={build_token}"),
+                    ]),
                     true,
                 ),
             };
@@ -616,6 +670,11 @@ impl Helper {
                 with_network,
                 attempt,
                 &peer_abstract,
+                if role == Role::Build {
+                    &build_token
+                } else {
+                    &unit_token
+                },
             );
             // A unit that did not get to all its attempts is started
             // again, a few times: what was not attempted is evidence of
@@ -646,6 +705,11 @@ impl Helper {
                     with_network,
                     attempt,
                     &peer_abstract,
+                    if role == Role::Build {
+                        &build_token
+                    } else {
+                        &unit_token
+                    },
                 );
                 of_role = of_role
                     .into_iter()
@@ -711,7 +775,7 @@ impl Helper {
                 check.detail = why.clone();
             }
         }
-        drop(host_listener);
+        drop((host_listener, stop_host_listener));
 
         let uid_of = |role: Role| {
             printed_by
@@ -761,6 +825,7 @@ impl Helper {
         with_network: bool,
         attempt: u32,
         peer_abstract: &str,
+        token: &str,
     ) -> (Vec<ProbeCheck>, Printed) {
         let started = self.probe_role(run, role, arguments, wait_for_ready, with_network, attempt);
         let (printed, missing) = match started {
@@ -785,7 +850,7 @@ impl Helper {
             if check.outcome == ProbeOutcome::NotAttempted
                 && let Some(port) = printed.ports.get(&check.name)
             {
-                (check.outcome, check.detail) = from_host_tcp(*port);
+                (check.outcome, check.detail) = from_host_tcp(*port, token);
             }
         }
         if role == Role::First {
@@ -971,6 +1036,85 @@ impl Helper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The port of a listener on the host's loopback address that
+    /// answers with `token`, and what stops it.
+    fn listener_with(token: &str) -> (TcpListener, u16, StopOnDrop) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = StopOnDrop(Arc::default());
+        probe::serve_token(&listener, token, Arc::clone(&stop.0)).unwrap();
+        (listener, port, stop)
+    }
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn another_program_of_the_host_on_the_units_port_number_does_not_open_the_unit_to_the_host() {
+        // The unit's port is in a namespace of its own. Here some other
+        // program of the host holds the same port number in the host's
+        // namespace, as the many servers of a test run can: it accepts
+        // the helper's connection and sends nothing.
+        let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = other.local_addr().unwrap().port();
+        let (outcome, detail) = from_host_tcp(port, TOKEN);
+        assert_eq!(outcome, ProbeOutcome::Refused, "{detail}");
+        assert!(
+            detail.contains("accepted by another program of the host, not by the unit"),
+            "{detail}"
+        );
+        // Or it answers, but not with this run's token: the listener of
+        // another run of the probe, for one.
+        let (_listener, port, _stop) = listener_with("fedcba9876543210fedcba9876543210");
+        let (outcome, detail) = from_host_tcp(port, TOKEN);
+        assert_eq!(outcome, ProbeOutcome::Refused, "{detail}");
+        assert!(detail.contains("it sent something else"), "{detail}");
+    }
+
+    #[test]
+    fn a_port_of_the_unit_that_the_host_reaches_is_reported_as_open() {
+        // A listener in the host's own namespace that answers with the
+        // run's token stands for a unit without a namespace of its own:
+        // on a host with the protection there is no such unit to show.
+        let (_listener, port, _stop) = listener_with(TOKEN);
+        let (outcome, detail) = from_host_tcp(port, TOKEN);
+        assert_eq!(outcome, ProbeOutcome::Allowed, "{detail}");
+        assert!(detail.contains("answered by the unit"), "{detail}");
+    }
+
+    #[test]
+    fn a_port_number_nothing_on_the_host_listens_on_is_refused_by_the_host() {
+        let unused = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = unused.local_addr().unwrap().port();
+        drop(unused);
+        let (outcome, detail) = from_host_tcp(port, TOKEN);
+        assert_eq!(outcome, ProbeOutcome::Refused, "{detail}");
+        assert!(
+            detail.contains("a connection from the host to that port was refused"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn the_listener_of_a_run_stops_answering_when_the_run_is_over() {
+        let (listener, port, stop) = listener_with(TOKEN);
+        assert_eq!(from_host_tcp(port, TOKEN).0, ProbeOutcome::Allowed);
+        drop((listener, stop));
+        let begun = Instant::now();
+        // The thread closes its copy of the listener shortly after.
+        while from_host_tcp(port, TOKEN).1.contains("accepted") {
+            assert!(begun.elapsed() < Duration::from_secs(5), "still listening");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn every_token_of_a_run_is_32_hexadecimal_characters_and_no_two_are_the_same() {
+        let (a, b) = (run_token().unwrap(), run_token().unwrap());
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()), "{a}");
+        assert_ne!(a, b);
+    }
 
     #[test]
     fn a_unit_inside_the_callers_control_group_is_noticed() {

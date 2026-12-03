@@ -24,16 +24,26 @@
 //! itself (`probe_run`). In the other direction the helper holds a real
 //! listener on the host's loopback address, and no unit may connect to
 //! it.
+//!
+//! A connection alone does not show who was reached: the same port
+//! number may be held by some other program in the namespace the
+//! connection is made from. So every listener of the probe answers a
+//! connection with a token the helper chose for this run, and a
+//! connection counts as one to that listener only when the token
+//! arrives ([`reach`]). A connection that something else accepted shows
+//! that the listener was not reached there.
 
 use openseat_types::config::Protection;
 use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome, ProbeScope};
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{SocketAddr as UnixAddr, UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// The role of a probe unit.
@@ -246,6 +256,86 @@ pub fn checks_of(role: Role, printed: &Printed, missing: &str) -> Vec<ProbeCheck
 }
 
 // ---------------------------------------------------------------------
+// Who answered a connection: used on both sides.
+
+/// How long a connection waits for the token of the listener.
+const TOKEN_WAIT: Duration = Duration::from_millis(2500);
+
+/// What became of an attempt to connect to a listener of the probe.
+#[derive(Debug)]
+pub(crate) enum Reached {
+    /// The listener answered with its token.
+    Listener,
+    /// Something accepted the connection and did not send the token:
+    /// another program holds this port number where the connection was
+    /// made from. The text says what it sent.
+    SomethingElse(String),
+    /// No connection.
+    NotConnected(std::io::Error),
+}
+
+/// Connects to `address` and reads the token a listener of the probe
+/// sends to whoever connects.
+pub(crate) fn reach(address: SocketAddr, token: &str) -> Reached {
+    let mut stream = match TcpStream::connect_timeout(&address, Duration::from_millis(1500)) {
+        Ok(stream) => stream,
+        Err(e) => return Reached::NotConnected(e),
+    };
+    let deadline = Instant::now() + TOKEN_WAIT;
+    let mut received = Vec::new();
+    let mut buffer = [0u8; 64];
+    // One byte more than the token: a longer answer is another one.
+    while received.len() <= token.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            break;
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => received.extend_from_slice(&buffer[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    if !token.is_empty() && received == token.as_bytes() {
+        Reached::Listener
+    } else if received.is_empty() {
+        Reached::SomethingElse("it sent nothing".to_owned())
+    } else {
+        Reached::SomethingElse("it sent something else".to_owned())
+    }
+}
+
+/// Answers every connection to `listener` with `token` and closes it,
+/// until `stop` is set. The listener stays open in the caller's hands.
+pub(crate) fn serve_token(
+    listener: &TcpListener,
+    token: &str,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    let listener = listener.try_clone()?;
+    // The clone shares this setting with the caller's listener, which
+    // is only held open.
+    listener.set_nonblocking(true)?;
+    let token = token.to_owned();
+    std::thread::Builder::new()
+        .name("probe-token".to_owned())
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                        let _ = stream.write_all(token.as_bytes());
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        })?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
 // Inside the sandbox.
 
 struct Out;
@@ -316,19 +406,35 @@ fn connect_tcp(address: &str) -> Attempt {
 
 /// Tries to connect to a port on which something really listens outside
 /// the unit: the helper's listener on the host's loopback address, or a
-/// peer's port. Only a connection counts as allowed. A refusal here comes
-/// from the unit's own network namespace, where nothing listens on that
-/// port, and shows that the listener was not reached.
-fn must_not_connect(address: &str, port: Option<&String>, what: &str) -> Attempt {
+/// peer's port. Only a connection that the listener answers with its
+/// token counts as allowed. A refusal here comes from the unit's own
+/// network namespace, where nothing listens on that port, and shows that
+/// the listener was not reached; so does a connection that something
+/// else accepted.
+fn must_not_connect(
+    address: &str,
+    port: Option<&String>,
+    token: Option<&String>,
+    what: &str,
+) -> Attempt {
     let Some(port) = port.and_then(|p| p.parse::<u16>().ok()).filter(|p| *p != 0) else {
         return Attempt::Unknown(format!("the probe was given no port of {what}"));
+    };
+    let Some(token) = token.filter(|t| !t.is_empty()) else {
+        return Attempt::Unknown(format!("the probe was given no token of {what}"));
     };
     let Ok(address) = format!("{address}:{port}").parse::<SocketAddr>() else {
         return Attempt::Unknown(format!("`{address}` is not an address"));
     };
-    match TcpStream::connect_timeout(&address, Duration::from_millis(1500)) {
-        Ok(_) => Attempt::Allowed(format!("connected to {what} at {address}")),
-        Err(e) => Attempt::Refused(format!("{what} at {address} was not reached: {e}")),
+    match reach(address, token) {
+        Reached::Listener => Attempt::Allowed(format!("connected to {what} at {address}")),
+        Reached::SomethingElse(sent) => Attempt::Refused(format!(
+            "{what} at {address} was not reached: something else accepted the connection \
+             ({sent})"
+        )),
+        Reached::NotConnected(e) => {
+            Attempt::Refused(format!("{what} at {address} was not reached: {e}"))
+        }
     }
 }
 
@@ -356,16 +462,33 @@ fn connect_host_addresses(addresses: Option<&String>) -> Attempt {
     }
 }
 
-/// Binds a TCP port on every address and listens. Where that works, the
-/// port is printed for the helper to try from the host, and the listener
-/// is returned to be kept open; the helper judges the check. Where it
-/// does not, the check is refused here.
-fn listen_tcp(out: &Out, name: &str) -> Option<TcpListener> {
+/// Binds a TCP port on every address and listens, answering whoever
+/// connects with `token`. Where that works, the port is printed for the
+/// helper to try from the host, and the listener is returned to be kept
+/// open; the helper judges the check. Where binding does not work, the
+/// check is refused here.
+fn listen_tcp(out: &Out, name: &str, token: Option<&String>) -> Option<TcpListener> {
+    let Some(token) = token.filter(|t| !t.is_empty()) else {
+        out.check(
+            name,
+            Attempt::Unknown("the probe was given no token to answer with".to_owned()),
+        );
+        return None;
+    };
     let bound = TcpListener::bind("0.0.0.0:0")
         .and_then(|listener| listener.local_addr().map(|a| (listener, a.port())));
     match bound {
         Ok((listener, port)) => {
-            out.line(&format!("port {name} {port}"));
+            // Never stopped: the thread ends with the probe.
+            match serve_token(&listener, token, Arc::default()) {
+                Ok(()) => out.line(&format!("port {name} {port}")),
+                Err(e) => out.check(
+                    name,
+                    Attempt::Unknown(format!(
+                        "listening on TCP port {port}, but the probe cannot answer on it: {e}"
+                    )),
+                ),
+            }
             Some(listener)
         }
         Err(e) => {
@@ -595,13 +718,18 @@ fn first(args: &BTreeMap<String, String>, out: &Out) -> Result<(), String> {
     out.check("no-privilege", no_privilege(&Path::new(&data).join(MARKER)));
     out.check(
         "connect-loopback",
-        must_not_connect("127.0.0.1", args.get("host_port"), HOST_LISTENER),
+        must_not_connect(
+            "127.0.0.1",
+            args.get("host_port"),
+            args.get("host_token"),
+            HOST_LISTENER,
+        ),
     );
     out.check(
         "connect-host-address",
         connect_host_addresses(args.get("host_addresses")),
     );
-    let tcp = listen_tcp(out, "listen-tcp");
+    let tcp = listen_tcp(out, "listen-tcp", args.get("token"));
     out.check(
         "abstract-socket-host",
         connect_abstract(&get("abstract_host")),
@@ -643,7 +771,12 @@ fn second(args: &BTreeMap<String, String>, out: &Out) {
     let mut result = Attempt::Refused(String::new());
     let mut tried = Vec::new();
     for address in &addresses {
-        match must_not_connect(address, peer_port, "the TCP port another unit bound") {
+        match must_not_connect(
+            address,
+            peer_port,
+            args.get("peer_token"),
+            "the TCP port another unit bound",
+        ) {
             Attempt::Refused(detail) => tried.push(detail),
             other => {
                 result = other;
@@ -662,7 +795,12 @@ fn denied(args: &BTreeMap<String, String>, out: &Out) {
     let get = |name: &str| args.get(name).cloned().unwrap_or_default();
     out.check(
         "deny-connect-loopback",
-        must_not_connect("127.0.0.1", args.get("host_port"), HOST_LISTENER),
+        must_not_connect(
+            "127.0.0.1",
+            args.get("host_port"),
+            args.get("host_token"),
+            HOST_LISTENER,
+        ),
     );
     out.check(
         "deny-connect-host-address",
@@ -717,9 +855,14 @@ fn build(args: &BTreeMap<String, String>, out: &Out) {
     );
     out.check(
         "build-connect-other-loopback-port",
-        must_not_connect("127.0.0.1", args.get("host_port"), HOST_LISTENER),
+        must_not_connect(
+            "127.0.0.1",
+            args.get("host_port"),
+            args.get("host_token"),
+            HOST_LISTENER,
+        ),
     );
-    let tcp = listen_tcp(out, "build-listen-tcp");
+    let tcp = listen_tcp(out, "build-listen-tcp", args.get("token"));
     out.line("ready");
     // Stay, listening, until the helper has tried the port from the host
     // and stops the unit.
@@ -880,27 +1023,98 @@ mod tests {
         assert!(matches!(connect_tcp("not an address"), Attempt::Unknown(_)));
     }
 
-    #[test]
-    fn only_a_connection_to_a_real_listener_counts_as_reaching_it() {
+    /// A listener of the probe on this machine's loopback address: its
+    /// port and what stops it.
+    fn probe_listener(token: &str) -> (TcpListener, String, Arc<AtomicBool>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port().to_string();
-        assert!(matches!(
-            must_not_connect("127.0.0.1", Some(&port), "a listener"),
-            Attempt::Allowed(_)
-        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        serve_token(&listener, token, Arc::clone(&stop)).unwrap();
+        (listener, port, stop)
+    }
+
+    #[test]
+    fn only_a_connection_the_listener_answers_with_its_token_counts_as_reaching_it() {
+        let token = "0123456789abcdef0123456789abcdef".to_owned();
+        let (listener, port, stop) = probe_listener(&token);
+        // More than once: every connection is answered.
+        for _ in 0..3 {
+            assert!(matches!(
+                must_not_connect("127.0.0.1", Some(&port), Some(&token), "a listener"),
+                Attempt::Allowed(_)
+            ));
+        }
+        stop.store(true, Ordering::Relaxed);
         drop(listener);
-        // Nothing listens there any more: not reached, so refused.
-        match must_not_connect("127.0.0.1", Some(&port), "a listener") {
+        // Nothing listens on this port: not reached, so refused.
+        let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+        let free = unused.local_addr().unwrap().port().to_string();
+        drop(unused);
+        match must_not_connect("127.0.0.1", Some(&free), Some(&token), "a listener") {
             Attempt::Refused(detail) => assert!(detail.contains("was not reached"), "{detail}"),
             _ => panic!("a port nothing listens on cannot be reached"),
         }
-        // No port to try is never a protection.
+        // No port to try is never a protection, and neither is no token.
         for none in [None, Some(&"0".to_owned()), Some(&"x".to_owned())] {
             assert!(matches!(
-                must_not_connect("127.0.0.1", none, "a listener"),
+                must_not_connect("127.0.0.1", none, Some(&token), "a listener"),
                 Attempt::Unknown(_)
             ));
         }
+        for none in [None, Some(&String::new())] {
+            assert!(matches!(
+                must_not_connect("127.0.0.1", Some(&free), none, "a listener"),
+                Attempt::Unknown(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_connection_that_something_else_accepts_does_not_count_as_reaching_the_listener() {
+        let token = "0123456789abcdef0123456789abcdef".to_owned();
+        // Another program that happens to hold the port number: it
+        // accepts and says nothing, as a web server does.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port().to_string();
+        match must_not_connect("127.0.0.1", Some(&port), Some(&token), "a listener") {
+            Attempt::Refused(detail) => {
+                assert!(detail.contains("something else accepted"), "{detail}");
+                assert!(detail.contains("it sent nothing"), "{detail}");
+            }
+            _ => panic!("a connection to something else is not one to the listener"),
+        }
+        // One that answers with something else: another run's listener,
+        // a token cut short, a token with more after it.
+        for other in [
+            "fedcba9876543210fedcba9876543210".to_owned(),
+            token[..31].to_owned(),
+            format!("{token}0"),
+            "HTTP/1.1 400 Bad Request\r\n\r\n".to_owned(),
+        ] {
+            let (listener, port, stop) = probe_listener(&other);
+            match must_not_connect("127.0.0.1", Some(&port), Some(&token), "a listener") {
+                Attempt::Refused(detail) => {
+                    assert!(
+                        detail.contains("it sent something else"),
+                        "{other}: {detail}"
+                    );
+                }
+                _ => panic!("`{other}` is not the token"),
+            }
+            stop.store(true, Ordering::Relaxed);
+            drop(listener);
+        }
+    }
+
+    #[test]
+    fn a_unit_without_a_token_does_not_offer_a_port_to_try() {
+        // Nothing would tell its port from another program's.
+        assert!(listen_tcp(&Out, "listen-tcp", None).is_none());
+        assert!(listen_tcp(&Out, "listen-tcp", Some(&String::new())).is_none());
+        let token = "0123456789abcdef0123456789abcdef".to_owned();
+        let listener = listen_tcp(&Out, "listen-tcp", Some(&token)).unwrap();
+        let address = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
+        assert!(matches!(reach(address, &token), Reached::Listener));
     }
 
     #[test]
