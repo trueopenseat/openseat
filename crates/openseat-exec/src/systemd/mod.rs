@@ -1014,6 +1014,41 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_refusal_to_report_on_a_run_is_told_apart_from_a_helper_that_cannot_be_reached() {
+        let dir = tempfile::Builder::new()
+            .prefix("oss")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        let run = RunRef {
+            run_id: openseat_types::id::RunId::new(),
+            instance_id: InstanceId::new(),
+        };
+        // Reached, and it refuses: an answer about the run, which a
+        // caller counts.
+        let helper = FakeHelper::start(Arc::new(|_| Outcome::Error {
+            code: HelperErrorCode::Refused,
+            message: "this instance id was not started for this run".into(),
+        }));
+        let backend = SystemdBackend::new(
+            layout.clone(),
+            HelperClient::new(&helper.socket),
+            BuildSettings::default(),
+        );
+        let err = backend.run_status(&run).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::RunLost);
+        assert!(err.message.contains("was not started for this run"));
+        // Not reached: no answer about the run.
+        let backend = SystemdBackend::new(
+            layout,
+            HelperClient::new(dir.path().join("no-helper.sock")),
+            BuildSettings::default(),
+        );
+        let err = backend.run_status(&run).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::IsolationProtectionMissing);
+    }
+
     fn spec() -> InstanceSpec {
         let mut env = BTreeMap::new();
         env.insert("API_KEY".to_owned(), "s3cret-value".to_owned());
