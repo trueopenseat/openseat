@@ -12,10 +12,11 @@ know, and how `openseat login` works once a provider exists.
 
 **What was tested.** Every statement of behaviour in this guide is covered
 by an automated test against a small test provider that runs inside the
-test (`crates/openseat-hub/tests/sign_in.rs`). No real identity provider
-was used: not dex, not Keycloak, not a hosted service. The test provider
-signs its tokens with ES256 only. Expect to find differences with a real
-provider, and report them.
+test (`crates/openseat-hub/tests/sign_in.rs`) and signs its tokens with
+ES256. The main paths were also tested against one real provider, dex; see
+[Tested against dex](#tested-against-dex) for what was and was not. No
+other provider was tried: not Keycloak, not a hosted service. Expect to
+find differences with other providers, and report them.
 
 ## Configure a provider
 
@@ -69,6 +70,11 @@ provider, and report them.
     provider's configuration. Then restart the Hub. The sign-in page shows
     a link "Sign in with Example Corp".
 
+6.  Sign in through the provider once. `check` cannot tell whether the
+    provider accepts the client id and secret; only a sign-in shows it. If
+    the provider refuses them, the sign-in fails with
+    `auth.provider_misconfigured`, and the page and the Hub's log say so.
+
 A provider that cannot be used does not stop the Hub. The Hub starts
 without it, logs a warning, and a sign-in through it shows
 `auth.provider_misconfigured`. Local sign-in keeps working.
@@ -84,7 +90,10 @@ provider's published keys, and its issuer, audience, expiry and nonce, with
 name this client in `azp`. It accepts RS256, RS384, PS256,
 PS384, ES256, ES384 and EdDSA. It reads the claims from the ID token only;
 it does not ask the user-info address. If your provider puts groups only in
-the user-info answer, the Hub does not see them.
+the user-info answer, the Hub does not see them. Some providers put the
+groups in the token only when they are asked for a scope: dex, for one,
+needs `scopes = ["openid", "profile", "email", "groups"]`. Without it dex
+sends no groups claim, and the groups never change (see [Groups](#groups)).
 
 When a token is signed with a key the Hub has not seen, the Hub fetches the
 provider's keys again, at most once a minute.
@@ -325,6 +334,45 @@ another issuer under the same id, the Hub does not use the provider:
 sign-ins through it fail with `auth.provider_misconfigured`, and
 `openseat-hub check` reports it with the recorded issuer. Restore the
 address, or give the new provider a new id and link the accounts again.
+
+## Tested against dex
+
+`crates/openseat-hub/tests/sign_in_dex.rs` runs the real `openseat-hub` and
+`openseat` programs against dex 2.46.1, with the configuration in
+`tests/e2e/idp/dex.yaml`: dex's own password database, its login and grant
+pages, and its RS256 signatures. CI runs dex from its official image,
+pinned by digest. The tests find dex through the variable
+`OPENSEAT_TEST_DEX`; without it they print a line that says they were
+skipped. The browser's part is played by requests as a browser sends
+them, at the Hub and at dex.
+
+Tested against dex:
+
+*   The authorization code flow with PKCE and a nonce, the scopes of the
+    configuration, and the secret sent with `client_secret_basic` (the test
+    secret has spaces and a comma, which must be encoded).
+*   An ID token signed with RS256, checked against dex's published keys.
+*   An account created for a member of an allowed group, with the e-mail
+    address and the mapped groups dex reports; an unmapped group ignored;
+    the same account found by dex's subject at the next sign-in; a person
+    outside the allowed groups refused with `auth.no_account`.
+*   `openseat login` through the device page, with the sign-in at dex on
+    the way, and the token the client then holds.
+*   A client secret dex refuses: `auth.provider_misconfigured`, and the
+    reason on the page and in the Hub's log.
+*   An issuer that differs from the one dex publishes (here by a closing
+    `/`): `openseat-hub check` reports it, and sign-ins through the
+    provider fail with `auth.provider_misconfigured`.
+*   Another issuer under the id that dex had: the provider is not used
+    until the address is restored.
+
+Not tested against dex: groups from an upstream directory (dex's
+connectors to LDAP, GitHub and others), the new sign-in that the `admin`
+scope needs, a change of dex's signing keys while the Hub runs, dex being
+down, the Deny button, and dex over `https` with a real certificate (it was
+plain HTTP on this machine). These are covered against the test provider
+only. Plain OAuth 2.0 (`type = "oauth2"`) was not tried against any real
+service.
 
 ## Errors
 

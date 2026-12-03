@@ -251,7 +251,8 @@ Tested against a test provider that runs inside the tests
 (`crates/openseat-hub/tests/sign_in.rs`, `tests/common/idp.rs`), not
 against dex as the design planned, because the tests must run without a
 container runtime. Not tested against any real identity provider. The test
-provider signs with ES256 only.
+provider signs with ES256 only. (Tests against dex came later; see
+"Verification after stage 2a".)
 
 ### Jobs: scripts and documents (stage 2a, milestone 2a.2)
 
@@ -465,10 +466,27 @@ Not tested in this milestone: `host` mode in a real browser and over TLS;
 Streamlit in `host` mode; one instance per user with a type that counts
 sessions, against the real programs.
 
+### Verification after stage 2a
+
+- Sign-in against a real identity provider: dex 2.46.1, which signs with
+  RS256 (`crates/openseat-hub/tests/sign_in_dex.rs`, configuration in
+  `tests/e2e/idp/dex.yaml`). The code flow with PKCE, accounts and groups
+  from dex, `openseat login` through the device page, a refused client
+  secret and a changed issuer. CI runs dex from its official image, pinned
+  by digest; elsewhere the tests skip without `OPENSEAT_TEST_DEX` and say
+  so. What was not tested against dex is in `docs/sign-in.md`.
+- Fixed: a client secret that the provider refused could be found nowhere
+  but on the visitor's page. `openseat-hub check` reports such a provider as
+  usable, yet the page sent the operator to it, and the event
+  `sign_in.provider_refused` held only the code, not the check that failed,
+  although `docs/troubleshooting.md` said it named it. The page now names the
+  client id and secret, every failed sign-in through a provider is a line
+  in the Hub's log with its reason, and the event holds the reason.
+
 ### Not in this state
 
 - Anything after stage 2a: schedules, integrations, deploying from Git.
-- A sign-in test against a real identity provider.
+- A sign-in test against a real identity provider other than dex.
 - HTTP/2.
 - A published or signed release: the project has no release key.
 - Packages for Debian 13, RHEL 9 and aarch64. The helper's host tests pass

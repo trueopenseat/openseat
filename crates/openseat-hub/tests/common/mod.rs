@@ -7,7 +7,7 @@
 
 use futures_util::{SinkExt, StreamExt};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -372,6 +372,69 @@ pub fn cli_command(config_dir: &Path, args: &[&str]) -> Command {
     command
 }
 
+/// `openseat login` running against a server with a sign-in provider,
+/// and the user code it printed.
+pub struct CliLogin {
+    child: Child,
+    pub user_code: String,
+    pub printed: String,
+    /// Reads what the CLI prints after the code.
+    rest: std::thread::JoinHandle<String>,
+}
+
+impl CliLogin {
+    /// Starts `openseat login --server <server>` with its configuration in
+    /// `config_dir` and waits until it printed the code.
+    pub fn start(config_dir: &Path, server: &str, extra: &[&str]) -> CliLogin {
+        let mut args = vec!["login", "--server", server];
+        args.extend_from_slice(extra);
+        let mut command = cli_command(config_dir, &args);
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The code is the line after the one that announces it.
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let mut printed = String::new();
+        let mut user_code = None;
+        let mut announced = false;
+        for line in lines.by_ref() {
+            let line = line.unwrap();
+            printed.push_str(&line);
+            printed.push('\n');
+            let word = line.trim();
+            if announced && !word.is_empty() {
+                user_code = Some(word.to_owned());
+            }
+            announced = announced && word.is_empty() || line.contains("type this code");
+            if line.contains("Waiting for the approval") {
+                break;
+            }
+        }
+        // Whatever is printed later must not block the CLI.
+        let rest =
+            std::thread::spawn(move || lines.map_while(Result::ok).collect::<Vec<_>>().join("\n"));
+        CliLogin {
+            child,
+            user_code: user_code.unwrap_or_else(|| panic!("no code was printed:\n{printed}")),
+            printed,
+            rest,
+        }
+    }
+
+    /// Waits for the CLI to end.
+    pub fn finish(self) -> Ran {
+        let output = self.child.wait_with_output().unwrap();
+        Ran {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: format!("{}{}", self.printed, self.rest.join().unwrap()),
+        }
+    }
+}
+
 /// Runs a command to its end, with `stdin` as its standard input.
 pub fn run(command: Command, stdin: Option<&str>) -> Ran {
     run_with_stdin(command, stdin)
@@ -424,11 +487,16 @@ impl Hub {
     /// A Hub whose whole configuration the test writes itself, from the
     /// Hub's directory and port. Nothing runs yet.
     pub fn with_config(config: impl FnOnce(&Path, u16) -> String) -> Hub {
+        Self::with_config_at(free_port(), config)
+    }
+
+    /// As [`Hub::with_config`], on a port the test chooses: for a provider
+    /// that knows the Hub's redirect address in advance.
+    pub fn with_config_at(port: u16, config: impl FnOnce(&Path, u16) -> String) -> Hub {
         let dir = tempfile::Builder::new()
             .prefix("osh")
             .tempdir_in("/tmp")
             .unwrap();
-        let port = free_port();
         std::fs::write(dir.path().join("hub.toml"), config(dir.path(), port)).unwrap();
         Hub {
             dir,

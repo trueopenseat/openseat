@@ -328,7 +328,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if let Err(e) = &outcome {
             let mut event = Event::new("sign_in.provider_refused", self.now());
             event.source_addr = Some(callback.client_addr);
-            event.detail = json!({ "provider": provider.id(), "code": e.code.as_str() });
+            event.detail = json!({
+                "provider": provider.id(), "code": e.code.as_str(), "reason": e.message,
+            });
             self.record(event);
         }
         outcome

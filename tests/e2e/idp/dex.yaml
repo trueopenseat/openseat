@@ -1,0 +1,65 @@
+# dex as the identity provider of the sign-in tests against a real
+# provider (crates/openseat-hub/tests/sign_in_dex.rs). Every secret and
+# password in this file is a test value, published here on purpose; none
+# of them protects anything.
+#
+# The tests expect dex at the issuer below. On the hosted machines the CI
+# job runs the official dex image with this file; on another machine run
+# the dex binary of the same version:
+#
+#     dex serve tests/e2e/idp/dex.yaml
+#
+# and set OPENSEAT_TEST_DEX=http://127.0.0.1:5556/dex for the tests.
+issuer: http://127.0.0.1:5556/dex
+
+storage:
+  type: memory
+
+web:
+  http: 0.0.0.0:5556
+
+logger:
+  level: info
+
+oauth2:
+  # The Hub asks for the code flow only.
+  responseTypes: [code]
+  # dex's page that asks the person to allow the client is part of a real
+  # sign-in at dex; the tests answer it.
+  skipApprovalScreen: false
+
+expiry:
+  idTokens: 10m
+
+# The people, each with a password, signed in through dex's login form.
+# Every password is "<name> test password, not a secret"; the hashes are
+# bcrypt. dex sends the groups when the Hub asks for the scope `groups`.
+enablePasswordDB: true
+staticPasswords:
+  - email: ada@example.com
+    hash: "$2b$10$HpkJZz3if2wujTwa0MJOl.zQdwiAAtC53nuHbymw3T2NyjA392Q2m"
+    username: ada
+    preferredUsername: ada
+    userID: 6f3c2a1e-0d6b-4b8e-9a51-ada000000001
+    groups: [data-team, traders-eu, unmapped]
+  - email: eve@example.com
+    hash: "$2b$10$d7JsBYOBUoRChyzc9tBM9eaoJ1v/8vwYkXAqHY9bjYFPBxVDYIs.K"
+    username: eve
+    preferredUsername: eve
+    userID: 6f3c2a1e-0d6b-4b8e-9a51-e7e000000002
+    groups: [traders-eu]
+
+# The Hub of each test listens on one of these ports: a confidential client
+# at dex must name its redirect addresses exactly.
+staticClients:
+  - id: openseat-dex-test
+    name: True Open Seat Hub (test)
+    # A test value, not a secret.
+    secret: "dex test secret, not a real one"
+    redirectURIs:
+      - http://localhost:5581/auth/callback/dex
+      - http://localhost:5582/auth/callback/dex
+      - http://localhost:5583/auth/callback/dex
+      - http://localhost:5584/auth/callback/dex
+      - http://localhost:5585/auth/callback/dex
+      - http://localhost:5586/auth/callback/dex

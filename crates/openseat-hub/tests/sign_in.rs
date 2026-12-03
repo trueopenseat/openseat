@@ -12,7 +12,7 @@ mod common;
 #[path = "common/idp.rs"]
 mod idp;
 
-use common::{Hub, Jar, Reply, cli_command, free_port, http, run};
+use common::{CliLogin, Hub, Jar, Reply, cli_command, free_port, http, run};
 use idp::{CLIENT_SECRET, Idp, Person, Tamper};
 use openseat_auth::Clock;
 use openseat_hub::state::App;
@@ -20,11 +20,9 @@ use openseat_hub::{listener, startup};
 use openseat_store::repo::{EventRepo, TokenRepo, UserRepo};
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
 use openseat_types::config::HubConfig;
-use std::io::{BufRead, BufReader};
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -783,6 +781,42 @@ fn an_id_token_with_a_wrong_nonce_audience_issuer_or_expiry_is_refused() {
 }
 
 #[test]
+fn a_client_secret_the_provider_refuses_is_named_on_the_page_and_in_the_event() {
+    let world = World::start_with("", |issuer, secret| {
+        let wrong = secret.with_file_name("wrong-secret");
+        std::fs::write(&wrong, "not the provider's secret\n").unwrap();
+        std::fs::set_permissions(&wrong, std::fs::Permissions::from_mode(0o600)).unwrap();
+        oidc_provider("corp", issuer, &wrong)
+    });
+    world.idp.person(ada());
+    let mut browser = world.browser();
+    let reply = browser.sign_in("corp", "sub-ada");
+    refused(&reply, 503, "auth.provider_misconfigured");
+    assert!(
+        reply
+            .text()
+            .contains("does not accept the Hub&#39;s client id and secret"),
+        "{}",
+        reply.text()
+    );
+    // `openseat-hub check` cannot see this; the event says it.
+    let reasons = world.runtime.block_on(async {
+        world.app.events.flush().await;
+        let events = world.app.store.list_events(None, None, 1000).await.unwrap();
+        events
+            .into_iter()
+            .filter(|e| e.kind == "sign_in.provider_refused")
+            .map(|e| e.detail["reason"].as_str().unwrap_or("").to_owned())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(
+        reasons[0].contains("does not accept the Hub's client id and secret"),
+        "{reasons:?}"
+    );
+}
+
+#[test]
 fn a_return_address_on_another_site_is_not_followed() {
     let world = World::start();
     world.idp.person(ada());
@@ -1121,66 +1155,6 @@ fn a_token_signed_with_a_key_the_hub_has_not_seen_causes_one_key_fetch_and_then_
 
 // ----- G-1: the device flow -----
 
-/// `openseat login` running, and the user code it printed.
-struct CliLogin {
-    child: std::process::Child,
-    user_code: String,
-    printed: String,
-    /// Reads what the CLI prints after the code.
-    rest: std::thread::JoinHandle<String>,
-}
-
-impl CliLogin {
-    fn start(world: &World, profile: &str, extra: &[&str]) -> CliLogin {
-        let server = world.origin();
-        let mut args = vec!["login", "--server", &server, "--label", "ada's laptop"];
-        args.extend_from_slice(extra);
-        let mut command = cli_command(&world.dir.path().join("cli").join(profile), &args);
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        // The code is the line after the one that announces it.
-        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
-        let mut printed = String::new();
-        let mut user_code = None;
-        let mut announced = false;
-        for line in lines.by_ref() {
-            let line = line.unwrap();
-            printed.push_str(&line);
-            printed.push('\n');
-            let word = line.trim();
-            if announced && !word.is_empty() {
-                user_code = Some(word.to_owned());
-            }
-            announced = announced && word.is_empty() || line.contains("type this code");
-            if line.contains("Waiting for the approval") {
-                break;
-            }
-        }
-        // Whatever is printed later must not block the CLI.
-        let rest =
-            std::thread::spawn(move || lines.map_while(Result::ok).collect::<Vec<_>>().join("\n"));
-        CliLogin {
-            child,
-            user_code: user_code.unwrap_or_else(|| panic!("no code was printed:\n{printed}")),
-            printed,
-            rest,
-        }
-    }
-
-    fn finish(self) -> common::Ran {
-        let output = self.child.wait_with_output().unwrap();
-        common::Ran {
-            code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: format!("{}{}", self.printed, self.rest.join().unwrap()),
-        }
-    }
-}
-
 #[test]
 fn the_device_flow_completes_after_code_entry_and_approval() {
     let world = World::start();
@@ -1202,7 +1176,11 @@ fn the_device_flow_completes_after_code_entry_and_approval() {
     );
 
     // The server lists a provider, so the CLI signs in through the browser.
-    let login = CliLogin::start(&world, "ada", &[]);
+    let login = CliLogin::start(
+        &world.dir.path().join("cli").join("ada"),
+        &world.origin(),
+        &["--label", "ada's laptop"],
+    );
     assert!(
         login
             .printed
@@ -1280,7 +1258,11 @@ fn deny_yields_access_denied_at_the_cli() {
     world.idp.person(ada());
     let mut browser = world.browser();
     assert_eq!(browser.sign_in("corp", "sub-ada").status, 303);
-    let login = CliLogin::start(&world, "ada", &[]);
+    let login = CliLogin::start(
+        &world.dir.path().join("cli").join("ada"),
+        &world.origin(),
+        &["--label", "ada's laptop"],
+    );
     let denied = browser.post(
         "/auth/device",
         &[("user_code", &login.user_code), ("action", "deny")],

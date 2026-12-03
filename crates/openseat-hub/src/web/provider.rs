@@ -10,8 +10,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use openseat_auth::accounts::{Callback, CallbackOutcome};
 use openseat_auth::session::CookieKind;
-use openseat_types::Error;
 use openseat_types::api::encode_segment;
+use openseat_types::{Error, Fault};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -43,8 +43,15 @@ fn private(response: &mut Response) {
 }
 
 /// The page of a sign-in that did not succeed. It shows the error's code,
-/// so that the person can tell an administrator what happened.
+/// so that the person can tell an administrator what happened, and the
+/// Hub's log says why: a wrong client secret, for one, shows nowhere else.
 pub fn failed(app: &App, ctx: &Ctx, error: &Error, return_to: &str) -> Response {
+    let code = error.code.as_str();
+    if error.code.fault() == Fault::Operator {
+        tracing::warn!(code, client = %ctx.client, "a sign-in through a provider failed: {}", error.message);
+    } else {
+        tracing::info!(code, client = %ctx.client, "a sign-in through a provider was refused: {}", error.message);
+    }
     let body = format!(
         "<p>Code: <code>{}</code></p>\
          <a class=\"choice\" href=\"{SIGNIN_PATH}?return={}\">Back to the sign-in page</a>",

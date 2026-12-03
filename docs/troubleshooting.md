@@ -168,10 +168,17 @@ HTTP 503. Fault: operator.
 
 The Hub refuses to use this provider as it is configured: the same `id` now
 names a different issuer than the one recorded at first use, its
-`client_secret_file` cannot be read, the provider refused the Hub's client
-id or secret, or its `group_map` names a Hub group that is local or belongs
-to another provider. `openseat-hub check` says which. Other providers and
-local passwords are not affected.
+`client_secret_file` cannot be read, or its `group_map` names a Hub group
+that is local or belongs to another provider. `openseat-hub check` says
+which. Other providers and local passwords are not affected.
+
+The code also comes when the provider refuses the Hub's client id or
+secret. `openseat-hub check` cannot find that, because only a sign-in
+shows it: it reports the provider as usable. The page of the failed
+sign-in says so, and so do the Hub's log (a warning at every failed
+sign-in through a provider, with the reason) and the event
+`sign_in.provider_refused`. Compare `client_id` and the secret in
+`client_secret_file` with the provider's registration of the Hub.
 
 ### `auth.provider_error`
 
@@ -181,8 +188,9 @@ The sign-in at the provider did not complete: it was cancelled there, the
 link was used twice or is older than ten minutes, it came back on another
 provider's address, or what the provider sent failed a check (signature,
 issuer, audience, expiry or `nonce`). Start again from the Hub's sign-in
-page. If it happens every time, the operator reads the Hub's log for the
-event `sign_in.provider_refused`, which names the check that failed.
+page. If it happens every time, the operator reads the Hub's log: each
+refused sign-in through a provider is a line there that names the check
+that failed. The event `sign_in.provider_refused` holds the same reason.
 
 ## Requests
 

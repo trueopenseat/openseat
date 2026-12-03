@@ -6,7 +6,7 @@ use crate::oidc::with_query;
 use crate::provider::{External, ExternalIdentity, url_encode, url_pairs};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use openseat_types::Result;
+use openseat_types::{Error, ErrorCode, Result};
 use serde_json::Value;
 
 /// What the token address answered. Neither token is kept.
@@ -58,9 +58,17 @@ impl External {
         let answer: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let error = error_name(answer.get("error"));
         if status == 401 || error == "invalid_client" {
-            return Err(
-                self.misconfigured("the provider does not accept the Hub's client id and secret")
-            );
+            // `openseat-hub check` cannot find this: only a code shows
+            // whether the provider takes the secret.
+            return Err(Error::new(
+                ErrorCode::AuthProviderMisconfigured,
+                format!(
+                    "The sign-in provider `{}` does not accept the Hub's client id and secret. \
+                     The operator compares `client_id` and the secret in `client_secret_file` \
+                     with the provider's registration of the Hub.",
+                    self.config.name
+                ),
+            ));
         }
         if status != 200 || !error.is_empty() {
             let why = if error.is_empty() {

@@ -50,8 +50,8 @@ from source, or build the package yourself.
     People can sign in through an OpenID Connect or OAuth 2.0 provider, and
     `openseat login` then works through the browser
     ([docs/sign-in.md](./docs/sign-in.md)). This is the first milestone of
-    stage 2a. It is tested against a test provider inside the tests, not
-    against a real identity provider.
+    stage 2a. It is tested against a test provider inside the tests, and
+    its main paths against one real identity provider, dex.
 *   **Scripts and documents exist.** A Python, R or bash script runs to
     completion when a run is asked for, and a Quarto or R Markdown document
     is rendered when it is deployed; the Hub serves the rendered files
@@ -235,8 +235,10 @@ Accounts and storage:
 
 *   Sign-in is by local password or through an OIDC or OAuth 2.0 provider.
     No SAML, LDAP or PAM. Sign-in through a provider was tested against a
-    test provider inside the tests only, which signs with ES256; no real
-    identity provider was used.
+    test provider inside the tests, which signs with ES256, and against
+    dex, which signs with RS256
+    ([what was tested against dex](./docs/sign-in.md#tested-against-dex)).
+    No other real identity provider was tried.
 *   The Hub learns a user's groups at the provider only when the user signs
     in. A person removed there keeps access until their session or token
     ends, unless the account is disabled

@@ -120,6 +120,26 @@ jobs:
           npm install --global playwright@1.63.0
           echo "NODE_PATH=$(npm root --global)" >> "$GITHUB_ENV"
           sudo env "PATH=$PATH" npx playwright install --with-deps chromium
+      # dex, the identity provider of the sign-in tests against a real
+      # provider (sign_in_dex.rs): the official image of v2.46.1, pinned
+      # by digest, with the configuration in tests/e2e/idp/dex.yaml. The
+      # tests find it through OPENSEAT_TEST_DEX; without the variable they
+      # skip and say so.
+      - name: Start dex
+        env:
+          DEX_IMAGE: ghcr.io/dexidp/dex@sha256:65b72ca0f4b0bf6d4ada84ec21da8851782563404ac7b8f926923d27ceced9ab
+        run: |
+          docker run --detach --name dex --publish 127.0.0.1:5556:5556 \
+            --volume "$GITHUB_WORKSPACE/tests/e2e/idp/dex.yaml:/etc/dex/openseat.yaml:ro" \
+            "$DEX_IMAGE" dex serve /etc/dex/openseat.yaml
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:5556/dex/.well-known/openid-configuration >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:5556/dex/.well-known/openid-configuration
+          echo "OPENSEAT_TEST_DEX=http://127.0.0.1:5556/dex" >> "$GITHUB_ENV"
       # Some tests act as another user, which must be able to reach the
       # programs in the checkout.
       - name: Let other users into the checkout
@@ -132,7 +152,10 @@ jobs:
       # their own groups, so they run as root. They build real Python and R
       # environments and need the network.
       - name: Test
-        run: sudo --preserve-env=OPENSEAT_SKIP_HOST_TESTS,OPENSEAT_TEST_QUARTO,OPENSEAT_TEST_PANDOC,NODE_PATH,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" "$(which cargo)" test --workspace --locked
+        run: sudo --preserve-env=OPENSEAT_SKIP_HOST_TESTS,OPENSEAT_TEST_QUARTO,OPENSEAT_TEST_PANDOC,OPENSEAT_TEST_DEX,NODE_PATH,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" "$(which cargo)" test --workspace --locked
+      - name: dex's log
+        if: failure()
+        run: docker logs dex 2>&1 | tail -n 100 || true
       - name: Give the build files back to the runner's user
         if: always()
         run: sudo chown -R "$(id -u):$(id -g)" target "$HOME/.cargo" || true
