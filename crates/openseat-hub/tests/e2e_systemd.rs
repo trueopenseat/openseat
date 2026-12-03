@@ -2274,3 +2274,129 @@ fn an_r_markdown_document_is_rendered_in_a_unit_that_reaches_no_network() {
     eprintln!("rmarkdown on systemd: {line}");
     delete_job_space(&hub, space);
 }
+
+/// What a space of the `hub-socket` fixture answers the administrator.
+fn hub_socket_fixture(hub: &Hub, space: &str, method: &str, path: &str) -> serde_json::Value {
+    let bearer = format!("Bearer {}", hub.token("admin"));
+    hub.wait_for("the fixture's answer", Duration::from_secs(60), || {
+        let reply = common::http(
+            hub.port,
+            method,
+            &hub.space_host(space),
+            path,
+            &[("Authorization", bearer.as_str())],
+            (method == "POST").then_some(b"".as_slice()),
+        );
+        (reply.status == 200).then(|| reply.json())
+    })
+}
+
+#[test]
+fn each_unit_reaches_its_own_hub_socket_and_no_other_spaces_unit_does() {
+    let Some(host) = host_or_skip() else {
+        return;
+    };
+    let mut hub = serving_hub(&host);
+    for space in ["socket-a", "socket-b"] {
+        let dir = project(&hub, "hub-socket", space);
+        hub.cli("admin", Some(&dir), &["init"], None).ok();
+        deploy(&hub, &dir);
+    }
+    hub.cli(
+        "admin",
+        None,
+        &["settings", "-s", "socket-a", "--self-access", "on"],
+        None,
+    )
+    .ok();
+
+    // An instance reaches its socket, named in OPENSEAT_HUB_SOCKET.
+    let seen = hub_socket_fixture(&hub, "socket-a", "GET", "/");
+    let socket = PathBuf::from(seen["socket"].as_str().unwrap());
+    let dir = socket.parent().unwrap().to_owned();
+    let own = hub_socket_fixture(&hub, "socket-a", "GET", "/own");
+    assert_eq!(own["status"], 200, "{own}");
+    assert_eq!(own["body"]["name"], "socket-a");
+    let instance = ready_instance(&hub, "socket-a");
+    assert!(dir.ends_with(&instance), "{dir:?}");
+    // The directory is the Hub's, of the space's group, 0750; the socket
+    // in it is open, and the directory decides.
+    let unit_user = assert_sandboxed_unit(&host, &instance);
+    let meta = std::fs::metadata(&dir).unwrap();
+    assert_eq!(
+        (meta.uid(), meta.gid(), meta.mode() & 0o7777),
+        (my_user_id(), unit_user, 0o750)
+    );
+
+    // Another space's unit can neither see nor reach it: not by its
+    // path, and not through /proc/<pid>/root of the unit that has it.
+    let pid = systemctl(&[
+        "show",
+        &format!("openseat-i-{instance}.service"),
+        "-p",
+        "MainPID",
+        "--value",
+    ]);
+    let through_proc = format!("/proc/{}/root{}", pid.trim(), socket.display());
+    for path in [socket.display().to_string(), through_proc] {
+        let probed = hub_socket_fixture(
+            &hub,
+            "socket-b",
+            "GET",
+            &format!("/probe?path={}", path.replace('/', "%2F")),
+        );
+        assert_ne!(probed["stat"], "ok", "{path}: {probed}");
+        assert_ne!(probed["connect"], "answered", "{path}: {probed}");
+    }
+    // A process of another user (this test runs as the Hub's user) is
+    // closed on without an answer.
+    {
+        use std::io::{Read, Write};
+        let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let _ = stream.write_all(b"GET /v1/space HTTP/1.1\r\nHost: hub\r\n\r\n");
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer);
+        assert!(answer.is_empty(), "{}", String::from_utf8_lossy(&answer));
+    }
+
+    // The socket is bound again in the same place after a restart.
+    hub.stop();
+    hub.start();
+    let own = hub_socket_fixture(&hub, "socket-a", "GET", "/own");
+    assert_eq!(own["status"], 200, "{own}\n{}", hub.log());
+
+    // A run reaches its socket too: the job asks for a token it was not
+    // given and is told so by the Hub.
+    let root = dir.parent().unwrap().to_owned();
+    let listed = || {
+        let mut names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let dir_job = project(&hub, "hub-socket-job", "socket-job");
+    hub.cli("admin", Some(&dir_job), &["init"], None).ok();
+    deploy(&hub, &dir_job);
+    let ran = hub.cli("admin", None, &["run", "socket-job", "--follow"], None);
+    assert!(
+        ran.stdout
+            .contains("OWNER-TOKEN refused 403 integration.not_attached"),
+        "{}\n{}",
+        ran.all(),
+        hub.log()
+    );
+    // Its directory is gone once it ended: those left are the two
+    // instances'.
+    hub.wait_for("the run's directory to go", Duration::from_secs(30), || {
+        (listed().len() == 2).then_some(())
+    });
+    assert!(listed().contains(&instance));
+
+    // The instance's directory is gone once the instance stopped.
+    delete_space(&hub, "socket-a", &instance);
+    hub.wait_for("the directory to go", Duration::from_secs(30), || {
+        (!dir.exists()).then_some(())
+    });
+}

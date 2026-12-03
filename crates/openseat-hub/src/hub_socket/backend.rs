@@ -210,8 +210,11 @@ impl DynBackend for SocketBackend {
     ) -> BoxFuture<'a, Result<RunFinished>> {
         Box::pin(async move {
             let finished = self.inner.finish_run(run, keep_output).await;
-            // The run has ended: nothing answers on its socket any more.
-            self.sockets.release(&run.instance_id);
+            // The run has ended: nothing answers on its socket any more,
+            // and its directory goes.
+            if finished.is_ok() {
+                self.close(&run.instance_id).await;
+            }
             finished
         })
     }

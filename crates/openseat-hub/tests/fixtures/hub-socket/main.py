@@ -68,3 +68,25 @@ def own_part(what: str):
 @app.post("/own/runs")
 def own_run():
     return hub("POST", "/v1/space/runs")
+
+
+@app.get("/probe")
+def probe(path: str):
+    # What this unit can do with a path of another unit: the host tests
+    # show it can neither see nor reach another space's socket.
+    seen = {}
+    try:
+        os.stat(path)
+        seen["stat"] = "ok"
+    except OSError as e:
+        seen["stat"] = type(e).__name__
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(5)
+        sock.connect(path)
+        sock.sendall(b"GET /v1/space HTTP/1.1\r\nHost: hub\r\nConnection: close\r\n\r\n")
+        seen["connect"] = "answered" if sock.recv(64) else "closed"
+        sock.close()
+    except OSError as e:
+        seen["connect"] = type(e).__name__
+    return seen
