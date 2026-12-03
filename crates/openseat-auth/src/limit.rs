@@ -8,8 +8,11 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Mutex;
 
-/// The most addresses counted at one time. When that many are counted, an
-/// address that is not among them is refused until a window has passed.
+/// The most addresses counted at one time. When that many are counted and
+/// none of their windows has passed, an address that is not among them is
+/// let through without being counted: refusing it would let whoever fills
+/// the table keep everyone else out, and what the limit protects, the
+/// provider, is asked once in a few seconds however many starts there are.
 const MAX_ENTRIES: usize = 10_000;
 
 /// What an address is counted as: an IPv4 address by itself, an IPv6
@@ -32,20 +35,32 @@ pub fn client_net(addr: IpAddr) -> String {
 /// use.
 #[derive(Default)]
 pub(crate) struct StartLimiter {
-    counts: Mutex<HashMap<String, (Millis, u32)>>,
+    counts: Mutex<Counts>,
+}
+
+#[derive(Default)]
+struct Counts {
+    by_net: HashMap<String, (Millis, u32)>,
+    /// Set when the table was found full of windows that have not
+    /// passed: the time it was looked through, and the first time at
+    /// which one of them will have passed. Between the two there is
+    /// nothing to remove, and the table is not looked through again.
+    full: Option<(Millis, Millis)>,
 }
 
 impl StartLimiter {
     /// Counts one start from `addr` at `now`. `false` when the address
-    /// has made `max` starts within `window` already.
+    /// has made `max` starts within `window` already. An address that
+    /// cannot be counted because the table is full is not refused.
     pub(crate) fn allow(&self, addr: IpAddr, now: Millis, window: Millis, max: u32) -> bool {
         let key = client_net(addr);
-        let mut counts = self
+        let mut guard = self
             .counts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let counts = &mut *guard;
         let passed = |started: Millis| now < started || now.saturating_sub(started) >= window;
-        if let Some((started, count)) = counts.get_mut(&key) {
+        if let Some((started, count)) = counts.by_net.get_mut(&key) {
             if passed(*started) {
                 *started = now;
                 *count = 1;
@@ -57,13 +72,22 @@ impl StartLimiter {
             *count += 1;
             return true;
         }
-        if counts.len() >= MAX_ENTRIES {
-            counts.retain(|_, (started, _)| !passed(*started));
-            if counts.len() >= MAX_ENTRIES {
-                return false;
+        if counts.by_net.len() >= MAX_ENTRIES {
+            if let Some((looked_at, until)) = counts.full
+                && (looked_at..until).contains(&now)
+            {
+                return true;
+            }
+            counts.by_net.retain(|_, (started, _)| !passed(*started));
+            if counts.by_net.len() >= MAX_ENTRIES {
+                let first = counts.by_net.values().map(|(started, _)| *started).min();
+                counts.full = first.map(|started| (now, started.saturating_add(window)));
+                // Not counted, and not refused.
+                return true;
             }
         }
-        counts.insert(key, (now, 1));
+        counts.full = None;
+        counts.by_net.insert(key, (now, 1));
         true
     }
 }
@@ -117,11 +141,56 @@ mod tests {
             assert!(limiter.allow(IpAddr::V4(n.into()), 0, 60_000, 3));
         }
         let late = addr("203.0.113.9");
-        assert!(!limiter.allow(late, 1, 60_000, 3));
-        // Those already counted are served.
-        assert!(limiter.allow(IpAddr::V4(5.into()), 1, 60_000, 3));
+        for _ in 0..10 {
+            assert!(limiter.allow(late, 1, 60_000, 3));
+        }
+        assert_eq!(limiter.counts.lock().unwrap().by_net.len(), MAX_ENTRIES);
         // After the window the table is emptied of what has passed.
         assert!(limiter.allow(late, 60_000, 60_000, 3));
-        assert!(limiter.counts.lock().unwrap().len() <= 2);
+        assert_eq!(limiter.counts.lock().unwrap().by_net.len(), 1);
+    }
+
+    #[test]
+    fn a_full_table_does_not_keep_new_addresses_out() {
+        let limiter = StartLimiter::default();
+        for n in 0..MAX_ENTRIES as u32 {
+            // Half of them a little later, so that they pass later.
+            let at = if n % 2 == 0 { 0 } else { 30_000 };
+            assert!(limiter.allow(IpAddr::V4(n.into()), at, 60_000, 3));
+        }
+        // An address that is not counted is served, more often than the
+        // limit: it cannot be counted, and it is not refused for that.
+        let late = addr("203.0.113.9");
+        for _ in 0..5 {
+            assert!(limiter.allow(late, 30_001, 60_000, 3));
+        }
+        // Those that are counted keep their limit.
+        let counted = IpAddr::V4(5.into());
+        assert!(limiter.allow(counted, 30_002, 60_000, 3));
+        assert!(limiter.allow(counted, 30_002, 60_000, 3));
+        assert!(!limiter.allow(counted, 30_002, 60_000, 3));
+        // When the first windows have passed there is room, and the new
+        // address is counted and limited like any other.
+        for _ in 0..3 {
+            assert!(limiter.allow(late, 60_000, 60_000, 3));
+        }
+        assert!(!limiter.allow(late, 60_001, 60_000, 3));
+        assert_eq!(
+            limiter.counts.lock().unwrap().by_net.len(),
+            MAX_ENTRIES / 2 + 1
+        );
+    }
+
+    #[test]
+    fn a_full_table_is_looked_through_again_when_the_clock_was_set_back() {
+        let limiter = StartLimiter::default();
+        for n in 0..MAX_ENTRIES as u32 {
+            assert!(limiter.allow(IpAddr::V4(n.into()), 100_000, 60_000, 3));
+        }
+        let late = addr("203.0.113.9");
+        assert!(limiter.allow(late, 100_001, 60_000, 3));
+        // A count from a time that is now in the future has passed.
+        assert!(limiter.allow(late, 50_000, 60_000, 3));
+        assert_eq!(limiter.counts.lock().unwrap().by_net.len(), 1);
     }
 }
