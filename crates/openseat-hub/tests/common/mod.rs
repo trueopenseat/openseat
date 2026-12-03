@@ -200,6 +200,19 @@ pub fn http(
     stream
         .set_read_timeout(Some(Duration::from_secs(120)))
         .unwrap();
+    exchange(&mut stream, method, host, path, headers, body)
+}
+
+/// Sends one request on a connection that is open already, such as a TLS
+/// stream, and reads the whole answer. The connection is closed after it.
+pub fn exchange(
+    stream: &mut (impl Read + Write),
+    method: &str,
+    host: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> Reply {
     let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
     for (name, value) in headers {
         request.push_str(&format!("{name}: {value}\r\n"));

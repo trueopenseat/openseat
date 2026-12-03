@@ -429,6 +429,25 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
             let _ = writeln!(out, "  PROBLEM: {e}");
         }
     }
+    // The Hub starts without a listed certificate it cannot use; only the
+    // domains it covered are not served.
+    for problem in &listed.problems {
+        let _ = writeln!(out, "  warning: {problem}");
+    }
+    if !config.content.custom_domains.is_off() {
+        let names = listed.names();
+        let _ = writeln!(
+            out,
+            "  custom domains: {}",
+            if config.content.tls_terminated_upstream {
+                "TLS ends at the proxy in front; every attached domain is served".to_owned()
+            } else if names.is_empty() {
+                "no listed certificate covers any name; no domain is served".to_owned()
+            } else {
+                format!("certificates for {}", names.join(", "))
+            }
+        );
+    }
 
     let _ = writeln!(out, "interpreters:");
     check_interpreters(
