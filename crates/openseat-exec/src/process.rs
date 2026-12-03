@@ -476,8 +476,10 @@ impl Backend for ProcessBackend {
                     }
                     return Ok(RunStatus::Running);
                 }
-                // Ended, and the record of it is being written.
-                _ if self.is_recording(&run.instance_id) && Instant::now() < deadline => {
+                // Ended, and the record of it is being written: by this
+                // object, or by whatever outlived the object that started
+                // the run.
+                _ if Instant::now() < deadline => {
                     tokio::time::sleep(POLL).await;
                 }
                 _ => return Ok(RunStatus::Lost),
