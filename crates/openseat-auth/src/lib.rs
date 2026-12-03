@@ -185,11 +185,44 @@ pub struct Principal {
     pub session: Option<SessionId>,
     /// The token, when the request came with one.
     pub token: Option<TokenId>,
+    /// For an interactive token, issued by `openseat login`: when its
+    /// person signed in. `None` for any other credential.
+    pub signed_in_at: Option<Millis>,
     /// The address the request came from, for the event log.
     pub source_addr: Option<IpAddr>,
 }
 
+/// How long after a sign-in in person an action that needs one may be
+/// taken with its token (B14).
+pub const RECENT_SIGN_IN: Millis = 15 * MINUTE;
+
 impl Principal {
+    /// Refuses, with `auth.recent_signin_required`, unless the credential
+    /// is a token from `openseat login` whose sign-in was within the last
+    /// 15 minutes. A sign-in session's cookie, a token made with `tokens
+    /// create` and a token of an earlier sign-in do not count (B14).
+    pub fn require_recent_sign_in(&self, now: Millis) -> Result<()> {
+        let recent = self
+            .signed_in_at
+            .is_some_and(|at| at <= now + MINUTE && now - at <= RECENT_SIGN_IN);
+        if recent {
+            return Ok(());
+        }
+        let why = if self.signed_in_at.is_some() {
+            "Your sign-in is more than 15 minutes old."
+        } else {
+            "This token was not issued by `openseat login` to a person signing in (a token made \
+             with `openseat tokens create` never is)."
+        };
+        Err(Error::new(
+            ErrorCode::AuthRecentSigninRequired,
+            format!(
+                "{why} This action needs a sign-in in person within the last 15 minutes: run \
+                 `openseat login` and try again."
+            ),
+        ))
+    }
+
     /// The user as the access rules see it.
     pub fn subject(&self) -> Subject {
         Subject {
@@ -371,6 +404,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             scopes: None,
             session: Some(session.id),
             token: None,
+            signed_in_at: None,
             source_addr,
         })
     }
@@ -391,6 +425,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 scopes: Some(found.scopes),
                 session: None,
                 token: Some(found.token.id),
+                signed_in_at: found
+                    .token
+                    .interactive
+                    .then_some(found.token.signed_in_at)
+                    .flatten(),
                 source_addr,
             }),
             TokenLookup::Unknown => Err(Error::new(

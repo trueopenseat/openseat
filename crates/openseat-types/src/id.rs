@@ -85,6 +85,8 @@ uuid_id! {
     RunId;
     OutputId;
     AddressId;
+    IntegrationId;
+    ConnectionId;
 }
 
 const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";

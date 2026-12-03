@@ -42,6 +42,7 @@ Value types used below:
 | `trusted_proxies` | list of IP addresses | `[]` | Peers whose forwarded headers (`X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`) are believed. Single addresses, not ranges. |
 | `data_dir` | path | `"/var/lib/openseat"` | The database, bundles, environments, logs and each space's data directory. The Hub creates it with mode 0700 if it is absent. |
 | `keys_dir` | path | `"/etc/openseat/keys"` | The key files. The Hub creates the keys at first start if there are none. |
+| `outbound_proxy` | URL | unset | An `http://` or `https://` proxy for the Hub's own calls to external services ([integrations.md](./integrations.md)). Unset: they go out directly; a proxy from the environment is never used. |
 | `allow_insecure_cookies` | true or false | `false` | For development only. Cookies are set over plain HTTP, and the addresses the Hub prints are `http://` with the listener's port. The Hub warns at start when it is `true`. |
 
 How the Hub decides its public address:
@@ -161,6 +162,8 @@ The most a space may ask for, and the budget of the host.
 | `output_files` | integer | `50000` | The most files and directories in an output. |
 | `aliases_per_space` | integer | `5` | The most aliases one space may have. One more is refused with `conflict.address_limit`. See [addresses.md](./addresses.md). |
 | `domains_per_space` | integer | `3` | The most custom domains one space may have, counted apart from aliases. One more is refused with `conflict.address_limit`. See [custom-domains.md](./custom-domains.md). |
+
+| `source_download` | size | `"1GiB"` | The largest repository archive a deployment from a Git source downloads. Beyond it: `source.too_large`. What it unpacks to, the part outside the project's directory included, may be four times this. See [deploy-from-git.md](./deploy-from-git.md). |
 
 A space that asks for more than a limit fails with `plan.limit_exceeded`.
 
@@ -375,6 +378,21 @@ check`, and each new or changed file of `dir`) is evaluated in a process of
 its own with these limits. That process may have 256 MiB of address space
 plus twice `eval_memory`, and is ended after four times `eval_timeout` plus
 five seconds, whatever it does.
+
+## `[integrations]`
+
+The Hub's calls to external services. See [integrations.md](./integrations.md).
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `allow_private_hosts` | list of host names | `[]` | Hosts of external services that may be, or resolve to, loopback, link-local or private addresses, such as a GitLab server on an internal network. Any other such address is refused, at creation and at every call. |
+| `ca_file` | path | unset | Certificate authorities, in one PEM file, trusted for calls to external services besides the system's. Read at start. |
+| `download_hosts.github` | list of host names | `["codeload.github.com"]` | Where GitHub's archive answer may redirect a download. |
+| `download_hosts.gitlab` | list of host names | `[]` | Where a GitLab server's archive answer may redirect a download, besides the server's own host. |
+
+`[integrations.testing]`, with `github_url` and `github_api_url`, replaces
+GitHub's addresses for the Hub's own tests. It is not for production, and
+`openseat-hub check` warns when it is set.
 
 ## `[retention]`
 

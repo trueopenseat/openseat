@@ -2312,12 +2312,14 @@ dependencies = [
  "openseat-deploy",
  "openseat-dispatch",
  "openseat-exec",
+ "openseat-integrations",
  "openseat-proxy",
  "openseat-secrets",
  "openseat-store",
  "openseat-telemetry",
  "openseat-types",
  "rcgen",
+ "reqwest",
  "rustix",
  "serde",
  "serde_json",
@@ -2330,6 +2332,26 @@ dependencies = [
  "tokio-tungstenite",
  "toml",
  "tower",
+ "tracing",
+]
+
+[[package]]
+name = "openseat-integrations"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "openseat-secrets",
+ "openseat-store",
+ "openseat-types",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "tokio",
  "tracing",
 ]
 

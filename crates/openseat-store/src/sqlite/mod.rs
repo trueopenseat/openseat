@@ -6,6 +6,7 @@ mod addresses;
 mod deploys;
 mod environments;
 mod events;
+mod integrations;
 mod leases;
 mod providers;
 mod runs;
@@ -44,6 +45,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         6,
         include_str!("../../migrations/sqlite/0006_custom_domains.sql"),
+    ),
+    (
+        7,
+        include_str!("../../migrations/sqlite/0007_integrations.sql"),
     ),
 ];
 

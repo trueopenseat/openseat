@@ -1,5 +1,6 @@
 //! Deployments and their log.
 
+use super::sources::{DeployedSource, ExpectedSource};
 use super::{ErrorBody, LogStream, Method, Phase, QueryBuilder, Route, SseFrame, Timestamp, path};
 use crate::id::{BundleId, DeploymentId, RunId, SpaceName};
 use serde::{Deserialize, Serialize};
@@ -120,6 +121,9 @@ pub struct Deployment {
     /// The run its start phase made, for a type that renders on deploy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<RunId>,
+    /// The repository, ref and commit of a deployment from a source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<DeployedSource>,
     pub error: Option<ErrorBody>,
     /// The name of the user who started it.
     pub user: String,
@@ -130,7 +134,13 @@ pub struct Deployment {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateDeployment {
-    pub bundle_id: BundleId,
+    /// The bundle to deploy. Absent when `from_source` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<BundleId>,
+    /// Deploy from the space's Git source, which must be exactly this
+    /// (B7); otherwise the answer is `409` `source.changed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_source: Option<ExpectedSource>,
     /// Queue behind a deployment in progress, where the request would
     /// otherwise be refused with `deploy.in_progress`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -251,6 +261,7 @@ mod tests {
                 phase: Some(Phase::Restore),
                 version: None,
                 run_id: None,
+                source: None,
                 error: None,
                 user: "alice".into(),
                 created_at: ts("2026-11-29T12:00:00Z"),
@@ -282,6 +293,7 @@ mod tests {
                 phase: Some(Phase::Restore),
                 version: None,
                 run_id: None,
+                source: None,
                 error: Some(error),
                 user: "alice".into(),
                 created_at: ts("2026-11-29T12:00:00Z"),
@@ -344,7 +356,8 @@ mod tests {
         let body = json!({"bundle_id": BUNDLE});
         round_trip(
             &CreateDeployment {
-                bundle_id: BUNDLE.parse().unwrap(),
+                bundle_id: Some(BUNDLE.parse().unwrap()),
+                from_source: None,
                 wait: false,
             },
             body.clone(),
@@ -352,7 +365,8 @@ mod tests {
         refuses_unknown::<CreateDeployment>(body);
         round_trip(
             &CreateDeployment {
-                bundle_id: BUNDLE.parse().unwrap(),
+                bundle_id: Some(BUNDLE.parse().unwrap()),
+                from_source: None,
                 wait: true,
             },
             json!({"bundle_id": BUNDLE, "wait": true}),

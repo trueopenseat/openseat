@@ -412,6 +412,29 @@ async fn the_login_exchange_gives_a_token_and_a_scope_limited_to_one_space_is_fo
     assert!(!text.contains(&response.token) && !text.contains(&limited.value));
     assert!(!text.contains(&limited.token.hash));
     assert_eq!(hub.events.count("token.created"), 2);
+
+    // The login token is from a sign-in in person (B14); the one made with
+    // `tokens create` is not, however new.
+    assert_eq!(cli.signed_in_at, Some(hub.now()));
+    cli.require_recent_sign_in(hub.now()).unwrap();
+    assert_eq!(ci.signed_in_at, None);
+    assert_eq!(
+        ci.require_recent_sign_in(hub.now()).unwrap_err().code,
+        ErrorCode::AuthRecentSigninRequired
+    );
+    // Fifteen minutes later the login token is still good for the rest,
+    // but no longer counts as recent.
+    hub.clock.advance(15 * MINUTE);
+    let cli = hub
+        .auth
+        .authenticate_bearer(&response.token, None)
+        .await
+        .unwrap();
+    cli.require_recent_sign_in(hub.now()).unwrap();
+    hub.clock.advance(1);
+    let err = cli.require_recent_sign_in(hub.now()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
+    assert!(err.message.contains("openseat login"), "{}", err.message);
 }
 
 #[tokio::test]
@@ -2369,6 +2392,8 @@ async fn a_token_of_an_account_that_must_change_its_password_is_refused_and_dies
         expires_at: hub.now() + DAY,
         last_used_at: None,
         label: "stale".to_owned(),
+        interactive: false,
+        signed_in_at: None,
     };
     hub.store.insert_token(&stale).await.unwrap();
     let err = hub

@@ -37,6 +37,9 @@ pub struct Version {
     pub active: bool,
     /// The interpreter it runs with, for example `3.12.4`.
     pub interpreter_version: Option<String>,
+    /// The repository, ref and commit of a version deployed from a source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<super::sources::DeployedSource>,
     pub created_at: Timestamp,
 }
 
@@ -64,6 +67,7 @@ mod tests {
                 bundle_id: "0193a5b0-0000-7000-8000-000000000030".parse().unwrap(),
                 active: true,
                 interpreter_version: Some("4.4.1".into()),
+                source: None,
                 created_at: ts("2026-11-29T12:00:00Z"),
             },
             json!({

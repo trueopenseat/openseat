@@ -42,6 +42,11 @@ enum AdminCommand {
     },
     /// The node, backend, protections, database, versions and host budget.
     Status,
+    /// Integrations with external services, and users' connections.
+    Integrations {
+        #[command(subcommand)]
+        command: Box<super::integrations::AdminIntegrationsCommand>,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -653,6 +658,7 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
         AdminCommand::Users { command } => users(ctx, command),
         AdminCommand::Groups { command } => groups(ctx, command),
         AdminCommand::Status => status(ctx),
+        AdminCommand::Integrations { command } => super::integrations::admin(ctx, *command),
         AdminCommand::Tokens { command } => {
             let client = ctx.client()?;
             match command {

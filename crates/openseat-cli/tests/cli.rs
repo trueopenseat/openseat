@@ -947,6 +947,7 @@ fn deploy_mock(
         space: "demo".parse().unwrap(),
         bundle_id,
         run_id: None,
+        source: None,
         state,
         phase: error.as_ref().and_then(|e| e.phase),
         version: (state == DeploymentState::Succeeded).then_some(5),
@@ -984,7 +985,7 @@ fn deploy_mock(
         }
         if r.is("POST", "/api/v1/spaces/demo/deployments") {
             let request: CreateDeployment = r.json();
-            assert_eq!(request.bundle_id, bundle_id);
+            assert_eq!(request.bundle_id, Some(bundle_id));
             if !request.wait && end.state == DeploymentState::Cancelled {
                 return error(
                     ErrorCode::DeployInProgress,
@@ -1487,6 +1488,7 @@ fn lists_follow_every_page_and_print_the_api_types() {
             bundle_id: BundleId::new(),
             active: number == 3,
             interpreter_version: Some("3.12.4".into()),
+            source: None,
             created_at: ts(),
         })
         .collect();

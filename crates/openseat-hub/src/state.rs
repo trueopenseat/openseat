@@ -87,6 +87,8 @@ pub struct App {
     /// Checks a submitted content type definition in a process of its
     /// own.
     pub checker: crate::eval_child::Checker,
+    /// Integrations with external services, and users' connections.
+    pub integrations: Arc<openseat_integrations::Integrations<SqliteStore>>,
 }
 
 impl App {

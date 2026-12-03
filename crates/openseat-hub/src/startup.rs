@@ -379,7 +379,18 @@ pub async fn build_with_clock(
             certificates: Arc::clone(&certificates),
         },
     ));
+    // The client of the integrations needs the TLS provider chosen.
+    listener::install_crypto_provider();
+    let integrations = Arc::new(
+        openseat_integrations::Integrations::new(
+            store.clone(),
+            keys.sealer(),
+            config::integrations_settings(&config)?,
+        )
+        .map_err(|e| format!("integrations cannot be set up: {e}"))?,
+    );
     let app = Arc::new(App {
+        integrations,
         hub_origin: config::hub_origin(&config),
         certificates,
         backend_config: config.default_backend().clone(),
@@ -568,6 +579,7 @@ pub async fn housekeeping(app: &App) {
     if let Err(e) = app.auth.sweep().await {
         tracing::warn!("removing expired sessions failed: {}", e.message);
     }
+    app.integrations.sweep(now_ms()).await;
     if let BackendHandle::Process(process) = &app.backend_handle {
         let process = process.clone();
         let rotated = tokio::task::spawn_blocking(move || {

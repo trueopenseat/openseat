@@ -648,10 +648,64 @@ sessions, against the real programs.
 Not tested in this milestone: a real browser at a custom domain, and a real
 proxy in front of the Hub.
 
+### Stage 2b, milestone 2: integrations and Git
+
+- Integrations: OAuth 2.0 clients of external services, with the templates
+  `github` (an OAuth App), `gitlab` (with `base_url`) and `oauth2`, of kind
+  `user` or, for `oauth2` only, `service`. `openseat admin integrations
+  create|list|show|update|delete|disconnect`; the client secret is read
+  from a file and never shown again. See `docs/integrations.md`.
+- Connecting on the Hub's pages: `GET /auth/account` and
+  `POST /auth/integrations/<name>/connect|confirm|decline|disconnect`, with
+  the callback at `/auth/integrations/<name>/callback`. PKCE, a sealed flow
+  cookie bound to the sign-in session, and a confirmation page that names
+  both accounts before anything is stored. At most three connections wait
+  for confirmation per user, ten minutes, in memory only.
+- `openseat integrations list|connect|disconnect`, and
+  `GET /api/v1/users/me/connections`.
+- Tokens are sealed and bound to their table, row and column; refreshed one
+  at a time per connection with a compare-and-set on a generation; a
+  refused refresh makes the connection `broken`; tokens are revoked where
+  the service offers it. Client-credentials tokens are kept in memory only.
+- A space's Git source: `openseat source show|set|clear` and
+  `/api/v1/spaces/<name>/source`. Setting it needs a sign-in with
+  `openseat login` within 15 minutes (`auth.recent_signin_required`).
+- `openseat deploy --from-source`, with `--accept-source` and
+  `--expect-repository|--expect-ref|--expect-path`;
+  `POST .../deployments` with `from_source`. The ref is resolved to a
+  commit (branch first, then tag), the archive downloaded with the caller's
+  token, the top directory dropped and `path` kept, and the result checked
+  as an uploaded bundle. Deployments and versions show the repository, ref
+  and commit. See `docs/deploy-from-git.md`.
+- The Hub's calls to services: HTTPS only, the named hosts and download
+  hosts only, no loopback, link-local or private address unless listed in
+  `integrations.allow_private_hosts`, 10 s and 1 MiB per call,
+  `server.outbound_proxy`, redirects only for downloads (three at most, to
+  the download hosts, without the token).
+- New configuration: `server.outbound_proxy`, `limits.source_download`
+  (default 1 GiB), `[integrations]` with `allow_private_hosts`, `ca_file`
+  and `download_hosts`; `[integrations.testing]` for tests only.
+- New error codes: `integration.not_found`, `integration.invalid`,
+  `integration.kind_mismatch`, `auth.recent_signin_required`,
+  `source.invalid`, `source.not_set`, `source.changed`,
+  `source.connection_missing`, `source.not_found`, `source.too_large`,
+  `source.rejected`, `source.unavailable`.
+- `openseat-hub rotate-keys` encrypts every stored secret again under a new
+  key.
+- Every page of the Hub host now takes its style from `/auth/style.css` and
+  sends `default-src 'none'; style-src 'self'; frame-ancestors 'none';
+  form-action 'self'`, with the hosts of spaces (sign-in pages) or the
+  services (account page) added to `form-action`.
+- The database migration `0007_integrations.sql`.
+
+Not tested in this milestone: the real GitHub and GitLab, a real browser,
+and telemetry received by a collector (the scan for tokens covers the log,
+the events and every answer the tests recorded).
+
 ### Not in this state
 
-- Anything after the first milestone of stage 2b: schedules, integrations,
-  deploying from Git.
+- Anything after the second milestone of stage 2b: schedules, tokens for
+  applications, consent, attaching integrations to spaces.
 - A sign-in test against a real identity provider other than dex.
 - HTTP/2.
 - A published or signed release: the project has no release key.

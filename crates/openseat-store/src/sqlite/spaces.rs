@@ -199,6 +199,7 @@ impl SpaceRepo for SqliteStore {
         // space fails and its addresses stay with it.
         for sql in [
             "DELETE FROM addresses WHERE space_id = ?",
+            "DELETE FROM sources WHERE space_id = ?",
             "DELETE FROM spaces WHERE id = ?",
         ] {
             execute(sqlx::query(sql).bind(id.to_string()), &mut *tx).await?;
@@ -226,6 +227,7 @@ impl SpaceRepo for SqliteStore {
             "DELETE FROM addresses WHERE space_id = ?",
             "DELETE FROM access_rules WHERE space_id = ?",
             "DELETE FROM secrets WHERE space_id = ?",
+            "DELETE FROM sources WHERE space_id = ?",
             "DELETE FROM changes WHERE space_id = ?",
             "DELETE FROM outputs WHERE space_id = ?",
             "DELETE FROM deployments WHERE space_id = ?",

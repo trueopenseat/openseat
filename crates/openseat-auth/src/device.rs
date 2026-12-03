@@ -627,8 +627,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Ok(Err(DevicePollError::AccessDenied));
         }
         let expires_at = now + DEFAULT_TOKEN_LIFE;
+        // The person approved the code in a browser, signed in: the token
+        // is interactive, and the approval is its sign-in.
         let issued = self
-            .insert_token(&user, &row.label, scopes, expires_at)
+            .insert_token(&user, &row.label, scopes, expires_at, Some(row.updated_at))
             .await?;
         let event = Event::new("token.created", now)
             .actor(user.id, Some(client_addr))

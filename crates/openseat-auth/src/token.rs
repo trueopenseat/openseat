@@ -126,6 +126,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         label: &str,
         scopes: Vec<TokenScope>,
         expires_at: Millis,
+        signed_in_at: Option<Millis>,
     ) -> Result<IssuedToken> {
         let now = self.now();
         let value = format!("{TOKEN_PREFIX}{}", random_value()?);
@@ -140,6 +141,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             expires_at,
             last_used_at: None,
             label: label.to_owned(),
+            interactive: signed_in_at.is_some(),
+            signed_in_at,
         };
         self.inner.store.insert_token(&token).await.map_err(db)?;
         Ok(IssuedToken {
@@ -213,7 +216,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let mut scopes = new.scopes;
         scopes.sort();
         scopes.dedup();
-        let issued = self.insert_token(&owner, label, scopes, expires_at).await?;
+        // A token made with `tokens create` is never interactive (B14).
+        let issued = self
+            .insert_token(&owner, label, scopes, expires_at, None)
+            .await?;
         self.record(
             self.event_by("token.created", actor)
                 .detail(token_detail(&issued.token, &owner.name)),
@@ -282,8 +288,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
             scopes.push(TokenScope::Admin);
         }
         let label = clean_label(&request.label, "openseat login");
-        let expires_at = self.now() + DEFAULT_TOKEN_LIFE;
-        let issued = self.insert_token(&user, &label, scopes, expires_at).await?;
+        let now = self.now();
+        let expires_at = now + DEFAULT_TOKEN_LIFE;
+        // The person typed their password just now: the token is
+        // interactive, and this is its sign-in.
+        let issued = self
+            .insert_token(&user, &label, scopes, expires_at, Some(now))
+            .await?;
         let event = Event::new("token.created", self.now())
             .actor(user.id, Some(client_addr))
             .detail(token_detail(&issued.token, &user.name));

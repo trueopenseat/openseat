@@ -1,0 +1,30 @@
+[package]
+name = "openseat-integrations"
+description = "Integrations with external services: connections, refreshing, and fetching Git sources."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+openseat-types.workspace = true
+openseat-store.workspace = true
+openseat-secrets.workspace = true
+base64.workspace = true
+flate2.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tokio = { workspace = true, features = ["net", "fs", "io-util"] }
+tracing.workspace = true
+
+[dev-dependencies]
+rustls.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

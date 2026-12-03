@@ -68,6 +68,10 @@ enum Command {
     ContentTypes(cmd::content_types::ContentTypesArgs),
     /// Create, list and revoke your own tokens.
     Tokens(cmd::admin::OwnTokensArgs),
+    /// Your connections to external services such as GitHub.
+    Integrations(cmd::integrations::IntegrationsArgs),
+    /// Show, set or clear a space's Git source.
+    Source(cmd::integrations::SourceArgs),
     /// Administration; needs the admin role and a token from `login --admin`.
     Admin(cmd::admin::AdminArgs),
 }
@@ -102,6 +106,8 @@ fn main() -> ExitCode {
         Command::Delete(args) => cmd::space::delete(&ctx, args),
         Command::ContentTypes(args) => cmd::content_types::run(&ctx, args),
         Command::Tokens(args) => cmd::admin::own_tokens(&ctx, args),
+        Command::Integrations(args) => cmd::integrations::run(&ctx, args),
+        Command::Source(args) => cmd::integrations::source(&ctx, args),
         Command::Admin(args) => cmd::admin::run(&ctx, args),
     };
     match result {

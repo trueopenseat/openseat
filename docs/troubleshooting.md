@@ -782,6 +782,120 @@ not full or read-only, and that no second Hub uses the same data directory.
 While the database is away, spaces that are already serving keep serving to
 known viewers for up to `access.max_stale`.
 
+## Integrations and Git sources
+
+### `integration.not_found`
+
+HTTP 404. Fault: caller.
+
+No integration has this name. `openseat integrations list` shows the ones
+this Hub has; an administrator creates one with `openseat admin
+integrations create`.
+
+### `integration.invalid`
+
+HTTP 400. Fault: caller.
+
+An administrator's request to create or change an integration breaks a rule:
+a name that is not lower-case letters, digits and `-`; an address that does
+not begin with `https://`; a host that is, or resolves to, a loopback,
+link-local or private address while it is not listed in
+`integrations.allow_private_hosts`; `kind = "service"` for a template other
+than `oauth2`; a field of another template; a missing `base_url` (gitlab) or
+`authorize_url`, `token_url` and `userinfo_url` (oauth2). The message names
+the rule. See [integrations.md](integrations.md).
+
+### `integration.kind_mismatch`
+
+HTTP 400. Fault: caller.
+
+The integration is not of the kind the request needs: users connect only to
+integrations of kind `user`, and a space's Git source must use a `github` or
+`gitlab` integration of kind `user`.
+
+### `auth.recent_signin_required`
+
+HTTP 403. Fault: caller.
+
+Setting a space's Git source needs a token from `openseat login` signed in
+within the last 15 minutes. A token made with `openseat tokens create`, such
+as one for automation, is never enough: a stolen automation token must not
+be able to point a space at another repository. Run `openseat login` and try
+again.
+
+### `source.invalid`
+
+HTTP 400. Fault: caller.
+
+The repository, ref or path of `openseat source set` breaks a rule: an empty
+part, `.` or `..` as a part, a character other than letters, digits, `.`,
+`_`, `-` (and `/` between parts), a ref that begins with `-` or `refs/`, a
+commit id instead of a branch or tag, or a path that begins with `/`. See
+[deploy-from-git.md](deploy-from-git.md).
+
+### `source.not_set`
+
+HTTP 409. Fault: caller.
+
+The space has no Git source, so there is nothing to deploy from. Set one with
+`openseat source set`, or deploy the directory with `openseat deploy`.
+
+### `source.changed`
+
+HTTP 409. Fault: caller.
+
+The space's source is no longer the repository, ref and path the deployment
+expected: someone changed it since it was read. Nothing was fetched. The
+answer's `detail` holds the current source; check it with `openseat source
+show` and deploy again if it is the one to deploy.
+
+### `source.connection_missing`
+
+HTTP 409. Fault: caller.
+
+You have no working connection to the source's integration: you never
+connected, you disconnected, the administrator changed the integration's
+scopes, or the service refused to renew the connection. Connect on the
+account page, `/auth/account` on the Hub, and try again. A deployment from a
+source always uses the connection of the person who asks for it.
+
+### `source.not_found`
+
+HTTP 422. Fault: bundle.
+
+The service has no branch or tag of that name in the repository, the
+connected account cannot see the repository, or the directory `path` is not
+in it at the resolved commit. A branch is looked for first, then a tag.
+
+### `source.too_large`
+
+HTTP 413. Fault: bundle.
+
+The repository's archive is larger than `limits.source_download`, or the
+bundle made from it is larger than `limits.bundle_size`. Keep the
+application in a smaller repository, or ask the operator to raise the limit.
+
+### `source.rejected`
+
+HTTP 422. Fault: bundle.
+
+The archive cannot be a bundle: it is not a gzip tar archive, an entry's
+name climbs out of the tree, a link points outside it, it unpacks to more
+than four times `limits.source_download`, or the directory has no
+`openseat.toml`. The message names the entry or rule. Nothing was deployed
+and the active version is unchanged.
+
+### `source.unavailable`
+
+HTTP 502. Fault: operator.
+
+The service could not be reached, did not answer in time, or answered
+something the Hub does not understand; or the download was redirected to a
+host that is not one of the service's download hosts, more than three times,
+or to a private address. The operator checks the Hub's network,
+`server.outbound_proxy`, `integrations.download_hosts` and
+`integrations.allow_private_hosts`.
+
 ## Problems without a code
 
 ### The Hub does not start

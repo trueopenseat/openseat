@@ -1,0 +1,427 @@
+//! `admin integrations`, `integrations` and `source` (stage 2b).
+
+use super::{Ctx, parse_word, space_name};
+use crate::client::{Auth, Payload};
+use crate::output::{self, Failure, Result, table};
+use openseat_types::api::Method;
+use openseat_types::api::integrations::{
+    self, ACCOUNT_PAGE_PATH, Connection, CreateIntegration, Integration, IntegrationKind,
+    Sensitive, Template, UpdateIntegration, disconnect_mine_path, disconnect_user_path,
+    integration_path,
+};
+use openseat_types::api::sources::{SetSource, Source, source_path};
+use std::path::{Path, PathBuf};
+
+#[derive(clap::Subcommand)]
+pub enum AdminIntegrationsCommand {
+    /// List the integrations, with how many users are connected.
+    List,
+    /// Show one integration and the redirect address to register.
+    Show { name: String },
+    /// Register an OAuth client of an external service. Prints the
+    /// redirect address to register at the service.
+    Create {
+        name: String,
+        /// github, gitlab or oauth2.
+        #[arg(long, value_parser = parse_word::<Template>)]
+        template: Template,
+        /// user (the default), or service for an oauth2 client of its own.
+        #[arg(long, value_parser = parse_word::<IntegrationKind>, default_value = "user")]
+        kind: IntegrationKind,
+        /// The name shown on pages; by default the name.
+        #[arg(long)]
+        display_name: Option<String>,
+        /// gitlab: the server's https address.
+        #[arg(long)]
+        base_url: Option<String>,
+        /// oauth2: where users authorize.
+        #[arg(long)]
+        authorize_url: Option<String>,
+        /// oauth2: the token endpoint.
+        #[arg(long)]
+        token_url: Option<String>,
+        /// oauth2: where the account is read.
+        #[arg(long)]
+        userinfo_url: Option<String>,
+        /// oauth2: where tokens are revoked, if the service offers it.
+        #[arg(long)]
+        revoke_url: Option<String>,
+        /// oauth2: the field of the account's unchanging id (default `sub`).
+        #[arg(long)]
+        account_id_field: Option<String>,
+        /// oauth2: the field of the account's name.
+        #[arg(long)]
+        account_name_field: Option<String>,
+        #[arg(long)]
+        client_id: String,
+        /// A file holding the client secret, which is never typed on a
+        /// command line. `-` reads standard input.
+        #[arg(long, value_name = "FILE")]
+        client_secret_file: PathBuf,
+        /// A scope every connection asks for; repeat for more.
+        #[arg(long = "scope", value_name = "SCOPE")]
+        scopes: Vec<String>,
+    },
+    /// Change the display name, the client secret or the scopes. New
+    /// scopes make every user connect again.
+    Update {
+        name: String,
+        #[arg(long)]
+        display_name: Option<String>,
+        #[arg(long, value_name = "FILE")]
+        client_secret_file: Option<PathBuf>,
+        /// The new scopes, all of them; repeat for more.
+        #[arg(long = "scope", value_name = "SCOPE")]
+        scopes: Vec<String>,
+        /// Ask for no scope at all.
+        #[arg(long, conflicts_with = "scopes")]
+        no_scopes: bool,
+    },
+    /// Remove an integration with its connections and sources; the
+    /// service is asked to revoke each token.
+    Delete {
+        name: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Remove a user's connection.
+    Disconnect { user: String, integration: String },
+}
+
+#[derive(clap::Args)]
+pub struct IntegrationsArgs {
+    #[command(subcommand)]
+    command: IntegrationsCommand,
+}
+
+#[derive(clap::Subcommand)]
+enum IntegrationsCommand {
+    /// The integrations, and your connections to them.
+    List,
+    /// Print the address of the page where you connect, in a browser.
+    Connect { integration: String },
+    /// Remove your connection; the service is asked to revoke its tokens.
+    Disconnect { integration: String },
+}
+
+#[derive(clap::Args)]
+pub struct SourceArgs {
+    #[command(subcommand)]
+    command: SourceCommand,
+}
+
+#[derive(clap::Subcommand)]
+enum SourceCommand {
+    /// Show the space's Git source.
+    Show {
+        #[arg(short, long, value_name = "NAME")]
+        space: Option<String>,
+    },
+    /// Set the space's Git source. Needs a sign-in with `openseat login`
+    /// within the last 15 minutes, and your connection to the integration.
+    Set {
+        #[arg(short, long, value_name = "NAME")]
+        space: Option<String>,
+        /// The GitHub or GitLab integration.
+        #[arg(long)]
+        integration: String,
+        /// `owner/name` on GitHub, `group/project` on GitLab.
+        #[arg(long)]
+        repository: String,
+        /// A branch or a tag: a branch of that name is looked for first.
+        #[arg(long = "ref", value_name = "REF")]
+        git_ref: String,
+        /// The directory of the project in the repository.
+        #[arg(long, default_value = ".")]
+        path: String,
+    },
+    /// Remove the space's Git source.
+    Clear {
+        #[arg(short, long, value_name = "NAME")]
+        space: Option<String>,
+    },
+}
+
+fn read_secret(path: &Path) -> Result<Sensitive> {
+    let text = if path == Path::new("-") {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+            .map_err(|e| Failure::usage(format!("cannot read standard input: {e}")))?;
+        text
+    } else {
+        std::fs::read_to_string(path)
+            .map_err(|e| Failure::usage(format!("cannot read {}: {e}", path.display())))?
+    };
+    let text = text.trim_end_matches(['\n', '\r']).to_owned();
+    if text.is_empty() {
+        return Err(Failure::usage(format!("{} is empty", path.display())));
+    }
+    Ok(Sensitive::new(text))
+}
+
+fn print_integration(i: &Integration) {
+    println!("integration:  {}", output::clean(&i.name));
+    println!("display name: {}", output::clean(&i.display_name));
+    println!("template:     {}", i.template.as_str());
+    println!("kind:         {}", i.kind.as_str());
+    if let Some(base) = &i.base_url {
+        println!("base url:     {}", output::clean(base));
+    }
+    if let Some(e) = &i.endpoints {
+        println!("authorize:    {}", output::clean(&e.authorize_url));
+        println!("token:        {}", output::clean(&e.token_url));
+    }
+    println!("client id:    {}", output::clean(&i.client_id));
+    println!("scopes:       {}", output::clean(&i.scopes.join(" ")));
+    if let Some(n) = i.connections {
+        println!("connections:  {n}");
+    }
+    if i.kind == IntegrationKind::User {
+        println!("redirect address to register at the service:");
+        println!("  {}", output::clean(&i.redirect_uri));
+    }
+}
+
+pub fn admin(ctx: &Ctx, command: AdminIntegrationsCommand) -> Result<()> {
+    let client = ctx.client()?;
+    let shown: Integration = match command {
+        AdminIntegrationsCommand::List => {
+            let list: Vec<Integration> = client.get(integrations::LIST.path)?;
+            ctx.out.emit(&list, || {
+                let rows: Vec<_> = list
+                    .iter()
+                    .map(|i| {
+                        vec![
+                            i.name.clone(),
+                            i.template.as_str().to_owned(),
+                            i.kind.as_str().to_owned(),
+                            i.connections.map(|n| n.to_string()).unwrap_or_default(),
+                        ]
+                    })
+                    .collect();
+                table(&["NAME", "TEMPLATE", "KIND", "CONNECTIONS"], &rows);
+            });
+            return Ok(());
+        }
+        AdminIntegrationsCommand::Show { name } => client.get(&integration_path(&name))?,
+        AdminIntegrationsCommand::Create {
+            name,
+            template,
+            kind,
+            display_name,
+            base_url,
+            authorize_url,
+            token_url,
+            userinfo_url,
+            revoke_url,
+            account_id_field,
+            account_name_field,
+            client_id,
+            client_secret_file,
+            scopes,
+        } => client.call(
+            Method::Post,
+            integrations::CREATE.path,
+            &CreateIntegration {
+                name,
+                display_name,
+                template,
+                kind,
+                base_url,
+                authorize_url,
+                token_url,
+                userinfo_url,
+                revoke_url,
+                account_id_field,
+                account_name_field,
+                client_id,
+                client_secret: read_secret(&client_secret_file)?,
+                scopes,
+            },
+            None,
+        )?,
+        AdminIntegrationsCommand::Update {
+            name,
+            display_name,
+            client_secret_file,
+            scopes,
+            no_scopes,
+        } => {
+            let scopes = if no_scopes {
+                Some(Vec::new())
+            } else if scopes.is_empty() {
+                None
+            } else {
+                Some(scopes)
+            };
+            let changes_scopes = scopes.is_some();
+            let body = UpdateIntegration {
+                display_name,
+                client_secret: client_secret_file.as_deref().map(read_secret).transpose()?,
+                scopes,
+            };
+            let updated: Integration =
+                client.call(Method::Patch, &integration_path(&name), &body, None)?;
+            if changes_scopes && !ctx.out.json {
+                eprintln!(
+                    "If the scopes changed, every connected user must connect again on the \
+                     account page."
+                );
+            }
+            updated
+        }
+        AdminIntegrationsCommand::Delete { name, yes } => {
+            if !yes
+                && !output::confirm(&format!(
+                    "Remove the integration `{name}`, every connection to it and every source \
+                     that uses it?"
+                ))
+            {
+                return Err(Failure::usage("not confirmed; nothing was removed"));
+            }
+            client.send(
+                Method::Delete,
+                &integration_path(&name),
+                Payload::Empty,
+                None,
+                Auth::Token,
+            )?;
+            ctx.out.emit(&serde_json::json!({ "deleted": name }), || {
+                println!("Removed the integration {name}.");
+            });
+            return Ok(());
+        }
+        AdminIntegrationsCommand::Disconnect { user, integration } => {
+            client.send(
+                Method::Delete,
+                &disconnect_user_path(&user, &integration),
+                Payload::Empty,
+                None,
+                Auth::Token,
+            )?;
+            ctx.out.emit(
+                &serde_json::json!({ "disconnected": user, "integration": integration }),
+                || println!("Removed the connection of {user} to {integration}."),
+            );
+            return Ok(());
+        }
+    };
+    ctx.out.emit(&shown, || print_integration(&shown));
+    Ok(())
+}
+
+pub fn run(ctx: &Ctx, args: IntegrationsArgs) -> Result<()> {
+    let client = ctx.client()?;
+    match args.command {
+        IntegrationsCommand::List => {
+            let list: Vec<Integration> = client.get(integrations::LIST.path)?;
+            let mine: Vec<Connection> = client.get(integrations::MY_CONNECTIONS.path)?;
+            let value = serde_json::json!({ "integrations": list, "connections": mine });
+            ctx.out.emit(&value, || {
+                let rows: Vec<_> = list
+                    .iter()
+                    .filter(|i| i.kind == IntegrationKind::User)
+                    .map(|i| {
+                        let c = mine.iter().find(|c| c.integration == i.name);
+                        vec![
+                            i.name.clone(),
+                            output::clean(&i.display_name),
+                            c.map(|c| output::clean(&c.account)).unwrap_or_default(),
+                            c.map_or("not connected", |c| c.state.as_str()).to_owned(),
+                        ]
+                    })
+                    .collect();
+                table(&["NAME", "SERVICE", "ACCOUNT", "STATE"], &rows);
+            });
+        }
+        IntegrationsCommand::Connect { integration } => {
+            let url = format!("{}{ACCOUNT_PAGE_PATH}", client.server.trim_end_matches('/'));
+            ctx.out.emit(
+                &serde_json::json!({ "integration": integration, "url": url }),
+                || {
+                    println!(
+                        "Connecting is done in a browser. Open this page, signed in to the Hub, \
+                         and choose Connect under `{integration}`:"
+                    );
+                    println!("  {url}");
+                },
+            );
+        }
+        IntegrationsCommand::Disconnect { integration } => {
+            client.send(
+                Method::Delete,
+                &disconnect_mine_path(&integration),
+                Payload::Empty,
+                None,
+                Auth::Token,
+            )?;
+            ctx.out
+                .emit(&serde_json::json!({ "disconnected": integration }), || {
+                    println!("Removed your connection to {integration}.")
+                });
+        }
+    }
+    Ok(())
+}
+
+fn print_source(source: &Source) {
+    println!("integration: {}", output::clean(&source.integration));
+    println!("repository:  {}", output::clean(&source.repository));
+    println!("ref:         {}", output::clean(&source.git_ref));
+    println!("path:        {}", output::clean(&source.path));
+    println!(
+        "set by:      {} at {}",
+        output::clean(&source.set_by),
+        source.set_at
+    );
+}
+
+pub fn source(ctx: &Ctx, args: SourceArgs) -> Result<()> {
+    let client = ctx.client()?;
+    match args.command {
+        SourceCommand::Show { space } => {
+            let space = space_name(space.as_deref())?;
+            let source: Source = client.get(&source_path(&space))?;
+            ctx.out.emit(&source, || print_source(&source));
+        }
+        SourceCommand::Set {
+            space,
+            integration,
+            repository,
+            git_ref,
+            path,
+        } => {
+            let space = space_name(space.as_deref())?;
+            let source: Source = client.call(
+                Method::Put,
+                &source_path(&space),
+                &SetSource {
+                    integration,
+                    repository,
+                    git_ref,
+                    path,
+                },
+                None,
+            )?;
+            ctx.out.emit(&source, || {
+                print_source(&source);
+                println!("Deploy it with `openseat deploy --from-source`.");
+            });
+        }
+        SourceCommand::Clear { space } => {
+            let space = space_name(space.as_deref())?;
+            client.send(
+                Method::Delete,
+                &source_path(&space),
+                Payload::Empty,
+                None,
+                Auth::Token,
+            )?;
+            ctx.out
+                .emit(&serde_json::json!({ "cleared": space.as_str() }), || {
+                    println!("Space `{space}` has no Git source now.");
+                });
+        }
+    }
+    Ok(())
+}

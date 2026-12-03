@@ -171,6 +171,16 @@ What happens, and what the test checks:
     sign-in that waits while the Hub is upgraded counts on its own network
     until it expires, ten minutes at most
     (`a_device_code_that_waits_through_the_fifth_migration_gets_its_network_as_its_prefix`).
+    The seventh migration, `0007_integrations.sql`, adds the tables of
+    integrations, connections and space sources, the source columns of
+    deployments, and marks each token as made by a sign-in or not. Tokens
+    of before count as not made by a sign-in: setting a space's Git source
+    needs an `openseat login` after the upgrade. The store's tests apply it,
+    with the sixth, to a database of stage 2a
+    (`a_database_of_stage_2a_takes_custom_domains_after_the_sixth_migration`).
+*   **Secret keys.** `openseat-hub rotate-keys`, with the Hub stopped, adds
+    a key and encrypts every stored secret again under it. Keep the older
+    keys while a backup made before the rotation may be restored.
 *   **The configuration and the keys are untouched**: content, owner, mode
     and time of change of every file under `/etc/openseat`, and owner and
     mode of every directory. The package may add a directory there: from

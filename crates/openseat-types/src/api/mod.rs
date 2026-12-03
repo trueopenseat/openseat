@@ -17,10 +17,12 @@ pub mod device;
 pub mod groups;
 pub mod identities;
 pub mod instances;
+pub mod integrations;
 pub mod logs;
 pub mod meta;
 pub mod runs;
 pub mod secrets;
+pub mod sources;
 pub mod spaces;
 pub mod tokens;
 pub mod users;
@@ -792,6 +794,18 @@ pub const ROUTES: &[Route] = &[
     // Stage 2a.4.
     content_types::CHECK,
     content_types::RELOAD,
+    // Stage 2b.2.
+    integrations::LIST,
+    integrations::CREATE,
+    integrations::GET,
+    integrations::UPDATE,
+    integrations::DELETE,
+    integrations::MY_CONNECTIONS,
+    integrations::DISCONNECT_MINE,
+    integrations::DISCONNECT_USER,
+    sources::GET,
+    sources::PUT,
+    sources::DELETE,
 ];
 
 #[cfg(test)]
@@ -837,7 +851,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 60);
+        assert_eq!(ROUTES.len(), 71);
     }
 
     #[test]

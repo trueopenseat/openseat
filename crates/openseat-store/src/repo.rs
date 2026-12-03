@@ -14,16 +14,18 @@
 
 use crate::model::{
     AccessRule, Address, AddressAdded, AttemptPolicy, AuthCode, Bundle, Change, ChangeState,
-    ContentSession, Deployment, DeploymentState, DeviceCode, DeviceCodeId, DevicePoll, DeviceStart,
-    DeviceStartLimit, Environment, EnvironmentState, Group, Identity, IdentityId, Lease,
-    LoginAttempt, LoginReservation, Millis, Output, Principal, ProviderRecord, Run, Secret,
-    SecretChange, Session, Space, Token, User, Version,
+    Connection, ContentSession, Deployment, DeploymentSource, DeploymentState, DeviceCode,
+    DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit, Environment, EnvironmentState, Group,
+    Identity, IdentityId, Integration, Lease, LoginAttempt, LoginReservation, Millis, Output,
+    Principal, ProviderRecord, Run, SealedTokens, Secret, SecretChange, Session, Source, Space,
+    Token, User, Version,
 };
+use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::runs::RunState;
 use openseat_types::event::Event;
 use openseat_types::id::{
-    AddressId, BundleId, ChangeId, DeploymentId, EnvironmentId, EventId, GroupId, OutputId, RunId,
-    SessionId, SpaceId, TokenId, UserId, VersionId,
+    AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, EventId, GroupId,
+    IntegrationId, OutputId, RunId, SessionId, SpaceId, TokenId, UserId, VersionId,
 };
 use openseat_types::{Error, ErrorCode};
 use std::fmt;
@@ -811,6 +813,151 @@ pub trait RunRepo: Send + Sync {
     fn delete_output(&self, id: OutputId) -> impl Future<Output = StoreResult<()>> + Send;
 }
 
+/// Integrations, connections and sources (stage 2b).
+pub trait IntegrationRepo: Send + Sync {
+    /// [`StoreError::NameTaken`] if another integration has the name.
+    fn insert_integration(
+        &self,
+        integration: &Integration,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn integration(
+        &self,
+        id: IntegrationId,
+    ) -> impl Future<Output = StoreResult<Option<Integration>>> + Send;
+    fn integration_by_name(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = StoreResult<Option<Integration>>> + Send;
+    /// Every integration, by name.
+    fn list_integrations(&self) -> impl Future<Output = StoreResult<Vec<Integration>>> + Send;
+    /// Writes the display name, the client secret and the scopes if the
+    /// stored revision is the given one. With `scopes_changed`, every
+    /// connection of the integration becomes `reconnect_needed` in the same
+    /// update (B2). Returns the stored row.
+    fn update_integration(
+        &self,
+        integration: &Integration,
+        scopes_changed: bool,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Integration>> + Send;
+    /// Deletes the integration with its connections and sources. Returns the
+    /// connections that were deleted, whose tokens the caller asks the
+    /// service to revoke. Deleting one that does not exist returns none.
+    fn delete_integration(
+        &self,
+        id: IntegrationId,
+    ) -> impl Future<Output = StoreResult<Vec<Connection>>> + Send;
+
+    fn count_connections(
+        &self,
+        integration: IntegrationId,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+    fn connection(
+        &self,
+        user: UserId,
+        integration: IntegrationId,
+    ) -> impl Future<Output = StoreResult<Option<Connection>>> + Send;
+    fn connection_by_id(
+        &self,
+        id: ConnectionId,
+    ) -> impl Future<Output = StoreResult<Option<Connection>>> + Send;
+    fn list_connections_of_user(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<Vec<Connection>>> + Send;
+    /// Every connection, for re-sealing under a new key.
+    fn list_connections(&self) -> impl Future<Output = StoreResult<Vec<Connection>>> + Send;
+    /// Stores the user's connection to the integration: a new row, or the
+    /// replacement of the row with the same id, whose generation then goes
+    /// up by one. [`StoreError::Conflict`] if the user has a connection to
+    /// the integration under another id. Returns the stored row.
+    fn put_connection(
+        &self,
+        connection: &Connection,
+    ) -> impl Future<Output = StoreResult<Connection>> + Send;
+    /// Replaces the tokens of a connection whose generation is still
+    /// `generation`, raises the generation and sets the state `ok`.
+    /// Returns false, and writes nothing, if the connection was replaced or
+    /// removed meanwhile.
+    fn replace_connection_tokens(
+        &self,
+        id: ConnectionId,
+        generation: i64,
+        tokens: &SealedTokens,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Sets the state of a connection whose generation is still
+    /// `generation`. Returns whether it did.
+    fn set_connection_state(
+        &self,
+        id: ConnectionId,
+        generation: i64,
+        state: ConnectionState,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Deletes the user's connection to the integration and returns it.
+    fn delete_connection(
+        &self,
+        user: UserId,
+        integration: IntegrationId,
+    ) -> impl Future<Output = StoreResult<Option<Connection>>> + Send;
+
+    fn source(&self, space: SpaceId) -> impl Future<Output = StoreResult<Option<Source>>> + Send;
+    /// Sets the source of a space, replacing the one it had. Returns the
+    /// stored row.
+    fn put_source(&self, source: &Source) -> impl Future<Output = StoreResult<Source>> + Send;
+    /// Removes the source of a space. Returns whether it had one.
+    fn delete_source(&self, space: SpaceId) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Records what a deployment from a source fetched. The deployment's
+    /// revision stays as it is.
+    fn set_deployment_source(
+        &self,
+        deployment: DeploymentId,
+        source: &DeploymentSource,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn deployment_source(
+        &self,
+        deployment: DeploymentId,
+    ) -> impl Future<Output = StoreResult<Option<DeploymentSource>>> + Send;
+    /// The source of the deployment that made the version.
+    fn version_source(
+        &self,
+        version: VersionId,
+    ) -> impl Future<Output = StoreResult<Option<DeploymentSource>>> + Send;
+
+    /// Every space secret, for re-sealing under a new key.
+    fn list_all_secrets(&self) -> impl Future<Output = StoreResult<Vec<Secret>>> + Send;
+    /// Replaces a sealed space secret if it is still sealed with
+    /// `old_key_id`. Neither the secret's revision nor the space's changes:
+    /// the value is the same. Returns whether it did.
+    fn reseal_secret(
+        &self,
+        space: SpaceId,
+        name: &str,
+        old_key_id: &str,
+        key_id: &str,
+        ciphertext: &[u8],
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Replaces an integration's sealed client secret if it is still sealed
+    /// with `old_key_id`.
+    fn reseal_integration_secret(
+        &self,
+        id: IntegrationId,
+        old_key_id: &str,
+        key_id: &str,
+        ciphertext: &[u8],
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Replaces a connection's sealed tokens, the same tokens under a new
+    /// key, if its generation is still `generation`. The generation does
+    /// not change.
+    fn reseal_connection(
+        &self,
+        id: ConnectionId,
+        generation: i64,
+        tokens: &SealedTokens,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+}
+
 /// Everything a database implementation provides.
 pub trait Store:
     UserRepo
@@ -826,6 +973,7 @@ pub trait Store:
     + EnvironmentRepo
     + LeaseRepo
     + EventRepo
+    + IntegrationRepo
 {
 }
 
@@ -843,5 +991,6 @@ impl<T> Store for T where
         + EnvironmentRepo
         + LeaseRepo
         + EventRepo
+        + IntegrationRepo
 {
 }

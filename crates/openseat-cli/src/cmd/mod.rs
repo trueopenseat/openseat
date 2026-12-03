@@ -5,6 +5,7 @@ pub mod admin;
 pub mod content_types;
 pub mod deploy;
 pub mod init;
+pub mod integrations;
 pub mod login;
 pub mod runs;
 pub mod space;

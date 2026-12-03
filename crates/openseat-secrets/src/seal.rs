@@ -145,6 +145,21 @@ pub fn secret_binding(space_id: &str, name: &str) -> Vec<u8> {
     out
 }
 
+/// The associated data of a value sealed into a column of a row: the
+/// table, the row's id and the column, each with its length. A ciphertext
+/// copied to another row, another column or another table does not open,
+/// so someone able to write to the database cannot have one user's token
+/// delivered as another's.
+pub fn row_binding(table: &str, row_id: &str, column: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(table.len() + row_id.len() + column.len() + 32);
+    out.extend_from_slice(b"row\0");
+    for part in [table, row_id, column] {
+        out.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        out.extend_from_slice(part.as_bytes());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,6 +321,29 @@ mod tests {
             let (_, sealed) = s.seal(b"same", b"same").unwrap();
             assert!(nonces.insert(sealed[1..1 + NONCE_LEN].to_vec()));
             assert!(bodies.insert(sealed[1 + NONCE_LEN..].to_vec()));
+        }
+    }
+
+    #[test]
+    fn a_value_bound_to_a_row_opens_in_that_row_and_column_only() {
+        let (_tmp, s) = sealer();
+        let ad = row_binding("connections", "row-1", "access_ciphertext");
+        let (key_id, sealed) = s.seal(b"token-of-row-1", &ad).unwrap();
+        assert_eq!(
+            s.open(&key_id, &sealed, &ad).unwrap().as_slice(),
+            b"token-of-row-1"
+        );
+        for other in [
+            row_binding("connections", "row-2", "access_ciphertext"),
+            row_binding("connections", "row-1", "refresh_ciphertext"),
+            row_binding("integrations", "row-1", "access_ciphertext"),
+            row_binding("connections", "row-1a", "ccess_ciphertext"),
+            secret_binding("connections", "row-1"),
+        ] {
+            assert!(matches!(
+                s.open(&key_id, &sealed, &other),
+                Err(Error::NotOpened)
+            ));
         }
     }
 }
