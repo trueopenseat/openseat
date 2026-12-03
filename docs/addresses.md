@@ -9,14 +9,20 @@ What was tested and what was not is stated at the [end](#what-was-tested).
 ## The addresses of a space
 
 Every space has one address made from its name. An owner can give it up to
-five more, called aliases. Where an address is served depends on
-`content.mode` in `hub.toml`:
+five more, called aliases. Where the operator allows it, a space can also
+have custom domains, host names of its own such as `sales.apps.example.com`,
+served at their root in `subdomain` and `host` mode; they are described in
+[custom-domains.md](./custom-domains.md). Where an address is served depends
+on `content.mode` in `hub.toml`:
 
 | Mode | The address made from the name | An alias |
 | --- | --- | --- |
 | `subdomain` | `https://<space>.<content.domain>/` | `https://<alias>.<content.domain>/` |
 | `host` | `https://<content.host>/s/<space>/` | `https://<content.host>/<alias>/` |
 | `same-origin` | `https://<hub host>/s/<space>/` | `https://<hub host>/s/<alias>/` |
+
+In `host` mode, a space with a custom domain is no longer served on the
+content host: its paths there answer `404`.
 
 The rules:
 

@@ -62,6 +62,10 @@ How the Hub decides its public address:
 | `tls_cert` | path | unset | A wildcard certificate for the content domain; in `host` mode, the certificate of `content.host`. Give it with `tls_key`, or neither. |
 | `tls_key` | path | unset | The key of `tls_cert`. |
 | `allow_insecure_same_origin` | true or false | `false` | Must be `true` for `mode = "same-origin"` to be accepted. |
+| `custom_domains` | `"off"`, `"admin"`, or a list of suffixes | `"off"` | Who may attach a custom domain to a space. `"admin"`: administrators, any name. A list such as `["apps.example.com"]`: the owner of a space, a name under a listed suffix. Not accepted in `same-origin` mode. A suffix must not be `server.hub_host`, a name under it, or the content domain or host; the Hub warns when `server.hub_host` is under a listed suffix, because a page there could set cookies that reach the Hub. List a suffix used for nothing else. See [custom-domains.md](./custom-domains.md). |
+| `certificates` | list of `{ cert, key }` | `[]` | Certificates and keys for custom domains, as absolute paths. Read at start; a file that cannot be used is reported and left out, and the Hub starts. Needs `server.tls_cert`. |
+| `tls_terminated_upstream` | true or false | `false` | `true` when a proxy in front ends TLS for custom domains. Every attached domain is then served, to peers in `server.trusted_proxies` only, which must not be empty. |
+| `reserved_labels` | list of labels | `["www", "mail", "login", "auth", "sso", "api", "admin", "hub"]` | First labels that cannot be attached under a suffix. |
 
 ### Host mode
 
@@ -156,6 +160,7 @@ The most a space may ask for, and the budget of the host.
 | `output_size` | size | `"1GiB"` | The largest output of a run that is published. Beyond it: `run.output_too_large`. |
 | `output_files` | integer | `50000` | The most files and directories in an output. |
 | `aliases_per_space` | integer | `5` | The most aliases one space may have. One more is refused with `conflict.address_limit`. See [addresses.md](./addresses.md). |
+| `domains_per_space` | integer | `3` | The most custom domains one space may have, counted apart from aliases. One more is refused with `conflict.address_limit`. See [custom-domains.md](./custom-domains.md). |
 
 A space that asks for more than a limit fails with `plan.limit_exceeded`.
 

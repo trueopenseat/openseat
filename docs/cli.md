@@ -296,19 +296,24 @@ the `process` backend.
 
 ### `openseat addresses`
 
-The addresses of a space: the one made from its name, and its aliases. The
-changes need the `owner` role. See [addresses.md](./addresses.md).
+The addresses of a space: the one made from its name, its aliases, and its
+custom domains. The changes need the `owner` role; under
+`content.custom_domains = "admin"`, attaching a domain needs the `admin`
+role. See [addresses.md](./addresses.md) and
+[custom-domains.md](./custom-domains.md).
 
 | Command | Meaning |
 | --- | --- |
-| `addresses list [SPACE]` | List the addresses, with their kind, which one is primary, and the URL. Without `SPACE`: the space of `openseat.toml` in this directory. |
+| `addresses list [SPACE]` | List the addresses, with their kind, which one is primary, the URL, and for a custom domain its certificate state (`yes` or `no certificate`). Without `SPACE`: the space of `openseat.toml` in this directory. |
 | `addresses add <SPACE> <ALIAS>` | Give the space a further address. It serves at once. |
-| `addresses remove <SPACE> <ALIAS>` | Take an alias away. It stops serving at once. The address made from the name and the primary address cannot be removed. |
-| `addresses set-primary <SPACE> <ADDRESS>` | Choose the address the space is shown under and its application is told as `OPENSEAT_URL`. `<ADDRESS>` is an alias, or the space's name to return to the address made from it. The instances are replaced; `--no-wait` returns before that is done. |
+| `addresses add <SPACE> <NAME> --domain` | Attach a custom domain, such as `sales.apps.example.com`. It prints `no certificate` when the Hub has no certificate for the name. In `host` mode, before the first domain of a space, it says that the space will answer `404` on the content host and that the domain becomes its primary address. |
+| `addresses remove <SPACE> <ADDRESS>` | Take an alias or a custom domain away. It stops serving at once. The address made from the name and the primary address cannot be removed. |
+| `addresses set-primary <SPACE> <ADDRESS>` | Choose the address the space is shown under and its application is told as `OPENSEAT_URL`. `<ADDRESS>` is an alias, a custom domain, or the space's name to return to the address made from it. The instances are replaced; `--no-wait` returns before that is done. |
 
 ```bash
 openseat addresses add sales shop
 openseat addresses set-primary sales shop
+openseat addresses add sales sales.apps.example.com --domain
 ```
 
 ### `openseat restart`
@@ -435,7 +440,8 @@ Only one Hub may use a data directory at a time.
 Validate the configuration and test the host, without starting the server.
 
 It prints the warnings, the addresses of the Hub and of spaces, the
-listener, each interpreter and uv as found or not, each tool of
+listener (with any listed certificate of `content.certificates` that cannot
+be used, and the names custom domains are served for), each interpreter and uv as found or not, each tool of
 `[[tools.installed]]` with the version it reports, and each of the six
 protections with how it is established. It ends with a result line. The exit
 status is 0 when the Hub would serve deployments, and 1 otherwise.

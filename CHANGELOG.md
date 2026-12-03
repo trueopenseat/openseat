@@ -576,9 +576,54 @@ sessions, against the real programs.
   password, deploy, status, logs, delete. Run once on a development
   machine, it passed and needed no change.
 
+### Stage 2b, milestone 1: custom domains
+
+- An address of the kind `domain`: a host name of its own for a space,
+  served at its root in `subdomain` and `host` mode.
+  `openseat addresses add <space> <name> --domain`, and
+  `POST /api/v1/spaces/<name>/addresses` with `"kind": "domain"`. Remove
+  and set-primary take a domain too. See `docs/custom-domains.md`.
+- New configuration: `content.custom_domains` (`"off"`, `"admin"`, or a
+  list of suffixes), `content.certificates`,
+  `content.tls_terminated_upstream`, `content.reserved_labels` and
+  `limits.domains_per_space` (default 3).
+- New error codes: `address.domain_not_allowed` (403) and
+  `address.invalid_domain` (400). One domain beyond the limit is
+  `conflict.address_limit` (409). Attaching and removing are the events
+  `space.address_added` and `space.address_removed`, with the caller and
+  the kind.
+- The listener picks a listed certificate by the server name, an exact
+  name before a wildcard. With custom domains on, a name that is not the
+  Hub's, not a content name and not covered gets no certificate. A domain
+  shows `"certificate": false` ("no certificate") in the address list
+  then.
+- On a TLS connection a request whose `Host` differs from the server name
+  is answered `421`, for every host, except from a trusted proxy.
+- With `content.tls_terminated_upstream`, domains are served to peers in
+  `server.trusted_proxies` only, and found from `Host`.
+- Content sessions at a domain have `__Host-` cookies and belong to the
+  space and that address, in both modes. The code of the flow comes back in
+  a redirect to the domain, also in `host` mode.
+- The origin rule takes the origins of all the space's addresses that can
+  be served as the space's own.
+- In `host` mode, a space with a domain answers `404` under `/s/<space>/`
+  and at its alias paths. Its first domain becomes its primary address; the
+  CLI says both before it attaches.
+- A listed certificate that cannot be used is reported at start and by
+  `openseat-hub check`; the Hub starts. `check` warns when a listed suffix
+  is also the suffix of the Hub host.
+- The database migration `0006_custom_domains.sql` adds an index. A
+  database of stage 2a is upgraded in place.
+- A client older than this change still adds aliases. It cannot list the
+  addresses of a space that has a custom domain.
+
+Not tested in this milestone: a real browser at a custom domain, and a real
+proxy in front of the Hub.
+
 ### Not in this state
 
-- Anything after stage 2a: schedules, integrations, deploying from Git.
+- Anything after the first milestone of stage 2b: schedules, integrations,
+  deploying from Git.
 - A sign-in test against a real identity provider other than dex.
 - HTTP/2.
 - A published or signed release: the project has no release key.

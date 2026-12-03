@@ -77,6 +77,13 @@ from source, or build the package yourself.
     This is the fourth and last milestone of stage 2a. Only Flask was run
     as an operator's type, on both backends, with its health and warm-up
     checks.
+*   **Custom domains exist.** This is the first milestone of stage 2b. A
+    space can be served at a host name of its own, attached by an
+    administrator or by its owner under suffixes the operator lists; the
+    Hub picks the certificate by server name, or a proxy in front ends TLS
+    ([docs/custom-domains.md](./docs/custom-domains.md)). Tested with the
+    real programs and certificates the tests make; not in a real browser,
+    and not behind a real proxy.
 
 Before it is used for code you do not trust, know what has **not** been
 done: no person but its authors has read the helper and the proxy; it is
@@ -117,6 +124,7 @@ deploy a FastAPI application, on one Linux machine with Rust and uv.
 | [docs/content-type-authoring.md](./docs/content-type-authoring.md) | Content types of the operator: where the files go, check and reload, the rules, and what the interface promises. |
 | [docs/jobs.md](./docs/jobs.md) | Scripts and documents: runs, their settings, published output, and the tools the operator installs. |
 | [docs/addresses.md](./docs/addresses.md) | Aliases, the `host` mode that serves every space on one host, and one instance per user. |
+| [docs/custom-domains.md](./docs/custom-domains.md) | Custom domains: who may attach one, certificates by server name, a proxy that ends TLS, sessions, and the `host` mode. |
 | [docs/host-mode.md](./docs/host-mode.md) | The `host` mode in one paragraph, and where in addresses.md each part of it is described. |
 | [docs/troubleshooting.md](./docs/troubleshooting.md) | One entry for each error code. |
 | [docs/from-connect.md](./docs/from-connect.md) | For people who know Posit Connect. |
@@ -125,7 +133,7 @@ deploy a FastAPI application, on one Linux machine with Rust and uv.
 
 The design is in the specification repository,
 [openseat-apps-server-spec](https://github.com/trueopenseat/openseat-apps-server-spec).
-This repository implements its stages 1 and 2a. The documents here describe what the
+This repository implements its stages 1 and 2a, and the first milestone of stage 2b. The documents here describe what the
 code does, which in places is less than the specification plans.
 
 ## Known limitations
