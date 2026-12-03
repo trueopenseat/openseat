@@ -39,16 +39,18 @@ impl SocketBackend {
         state: Option<String>,
     ) -> Result<PathBuf> {
         let place: HubSocketPlace = self.inner.hub_socket_dir(space, id).await?;
-        self.sockets.bind(&place, id, space, version, state).map_err(|e| {
-            Error::new(
-                if e.kind() == std::io::ErrorKind::StorageFull {
-                    ErrorCode::StorageNoSpace
-                } else {
-                    ErrorCode::InstanceLost
-                },
-                format!("the unit's Hub socket cannot be made: {e}"),
-            )
-        })
+        self.sockets
+            .bind(&place, id, space, version, state)
+            .map_err(|e| {
+                Error::new(
+                    if e.kind() == std::io::ErrorKind::StorageFull {
+                        ErrorCode::StorageNoSpace
+                    } else {
+                        ErrorCode::InstanceLost
+                    },
+                    format!("the unit's Hub socket cannot be made: {e}"),
+                )
+            })
     }
 
     async fn close(&self, id: &InstanceId) {

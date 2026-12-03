@@ -181,6 +181,19 @@ fn decide(w: &World, jar: &Jar, consent: &Reply, decision: &str) -> Reply {
     page(w, "POST", "/auth/consent", jar, Some(&form))
 }
 
+/// The message of `integration.identity_invalid`, for a token that is
+/// not genuine.
+fn body_message_of_invalid(socket: &Path) -> String {
+    let (status, body) = on_socket(
+        socket,
+        "POST",
+        "/v1/integrations/gh/token",
+        &token_body(Some("not-a-token")),
+    );
+    assert_eq!(status, 403, "{body}");
+    body["message"].as_str().unwrap().to_owned()
+}
+
 fn grant_viewer(w: &World, owner: &str, space: &str, user: &str) {
     w.hub
         .cli(
@@ -356,7 +369,23 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
         None,
     );
     assert_eq!(refused.status, 403, "{}", refused.text());
-    // Another space's id with this space's address.
+    // Another space's id with this space's address, where the other space
+    // has the integration attached for viewers too: the address itself is
+    // refused.
+    w.cli(
+        "alice",
+        &[
+            "integrations",
+            "attach",
+            "other-space",
+            "gh",
+            "--as",
+            "viewer",
+        ],
+        None,
+    )
+    .ok();
+    assert!(good.contains("&address="), "{good}");
     let refused = page(
         &w,
         "GET",
@@ -364,7 +393,12 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
         &bob_hub,
         None,
     );
-    assert!(refused.status >= 400, "{}", refused.text());
+    assert_eq!(refused.status, 400, "{}", refused.text());
+    assert!(
+        refused.text().contains("is not one of space"),
+        "{}",
+        refused.text()
+    );
     // Bad `return` values.
     for bad in ["%2F%2Fevil.example", "%2F%5Cevil", "%2Fa%0Ab"] {
         let path = format!("{}&return={bad}", good.split("&return=").next().unwrap());
@@ -383,6 +417,30 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
         )),
     );
     assert_eq!(forged.status, 404, "{}", forged.text());
+    // A consent posted from a foreign page is refused before it is read.
+    let cookie = bob_hub.header();
+    let foreign = http(
+        w.hub.port,
+        "POST",
+        &w.hub.hub_host(),
+        "/auth/consent",
+        &[
+            ("Cookie", cookie.as_str()),
+            ("Origin", "https://evil.example"),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ],
+        Some(
+            format!("space={this_space}&integration=gh&address=&return=%2F&decision=agree")
+                .as_bytes(),
+        ),
+    );
+    assert_eq!(foreign.status, 403, "{}", foreign.text());
+    assert!(
+        foreign.text().contains("auth.origin_refused") || foreign.text().contains("Origin"),
+        "{}",
+        foreign.text()
+    );
+    assert!(foreign.header("location").is_none());
 
     // --- identity tokens ---
     let socket_token = |identity: Option<&str>| {
@@ -395,17 +453,22 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
     };
     let (status, body) = socket_token(Some(&identity));
     assert_eq!(status, 200, "{body}");
+    // Every identity token that gives nothing has the same answer (§5).
+    let invalid = serde_json::json!({
+        "code": "integration.identity_invalid",
+        "message": body_message_of_invalid(&socket),
+    });
+    let same_as_invalid = |(status, body): (u16, serde_json::Value)| {
+        assert_eq!(status, 403, "{body}");
+        assert_eq!(body["code"], invalid["code"], "{body}");
+        assert_eq!(body["message"], invalid["message"], "{body}");
+    };
     for bad in [
         None,
         Some(format!("{identity}x")),
         Some(format!("x{identity}")),
     ] {
-        let (status, body) = socket_token(bad.as_deref());
-        assert_eq!(
-            (status, body["code"].as_str()),
-            (403, Some("integration.identity_invalid")),
-            "{body}"
-        );
+        same_as_invalid(socket_token(bad.as_deref()));
     }
     // One issued for another space.
     let (_, bob_other) = w.hub.open_space("other-space", "/", &bob_hub);
@@ -413,8 +476,32 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
         .as_str()
         .unwrap()
         .to_owned();
-    let (status, _) = socket_token(Some(&elsewhere));
-    assert_eq!(status, 403);
+    same_as_invalid(socket_token(Some(&elsewhere)));
+    // One whose content session was ended: setting the space's access
+    // ends its content sessions.
+    w.hub
+        .cli(
+            "alice",
+            None,
+            &["access", "visibility", "private", "--space", "viewer-token"],
+            None,
+        )
+        .ok();
+    same_as_invalid(socket_token(Some(&identity)));
+    let (_, bob_space) = w.hub.open_space("viewer-token", "/", &bob_hub);
+    let identity = fixture(&w, "viewer-token", &bob_space, "/")["identity"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let socket_token = |identity: Option<&str>| {
+        on_socket(
+            &socket,
+            "POST",
+            "/v1/integrations/gh/token",
+            &token_body(identity),
+        )
+    };
+    assert_eq!(socket_token(Some(&identity)).0, 200);
     // The fixture without an identity token.
     let answer = fixture(&w, "viewer-token", &bob_space, "/token/gh?identity=0");
     assert_eq!(code_of(&answer), "integration.identity_invalid");
@@ -588,6 +675,11 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
         (status, body["code"].as_str()),
         (403, Some("integration.identity_invalid"))
     );
+    // The same answer as for a token that is not genuine (§5).
+    assert_eq!(
+        body["message"].as_str(),
+        Some(body_message_of_invalid(&socket).as_str())
+    );
     grant_viewer(&w, "alice", "viewer-token", "bob");
     let (_, bob_space) = w.hub.open_space("viewer-token", "/", &bob_hub);
     let identity = fixture(&w, "viewer-token", &bob_space, "/")["identity"]
@@ -608,7 +700,7 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
         None,
     )
     .ok();
-    let (status, _) = w
+    let (status, body) = w
         .hub
         .wait_for("the account to be off", Duration::from_secs(10), || {
             let answer = on_socket(
@@ -619,7 +711,10 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
             );
             (answer.0 != 200).then_some(answer)
         });
-    assert_eq!(status, 403);
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("integration.identity_invalid"))
+    );
     // Detached; then the integration is removed.
     w.cli(
         "alice",
@@ -656,13 +751,16 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
         None,
     )
     .ok();
-    let (status, _) = on_socket(
+    let (status, body) = on_socket(
         &socket,
         "POST",
         "/v1/integrations/gh/token",
         &token_body(Some(&identity)),
     );
-    assert_eq!(status, 403);
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("integration.not_attached"))
+    );
     // --- G-8: no token outside the answers on Hub sockets ---
     let mut outside = w.seen.0.borrow().clone();
     // The fixture's answers carry tokens by design: they are the answers
@@ -1066,12 +1164,7 @@ fn a_run_of_an_unapproved_version_keeps_the_owners_token_from_every_run() {
         owner_run(&w, "alice", "overlap"),
         "OWNER-TOKEN refused 409 integration.owner_approval_needed"
     );
-    let cancelled = w.api(
-        "POST",
-        &format!("/api/v1/runs/{held}/cancel"),
-        &bob,
-        None,
-    );
+    let cancelled = w.api("POST", &format!("/api/v1/runs/{held}/cancel"), &bob, None);
     assert!(cancelled.status < 300, "{}", cancelled.text());
     wait_for_run(&w, &bob, &held, "cancelled");
     assert!(owner_run(&w, "alice", "overlap").starts_with("OWNER-TOKEN ok "));

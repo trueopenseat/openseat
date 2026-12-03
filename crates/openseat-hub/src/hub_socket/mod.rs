@@ -17,6 +17,7 @@ mod backend;
 mod requests;
 
 pub use backend::SocketBackend;
+pub use requests::UNKNOWN_INTEGRATION;
 
 use crate::state::App;
 use bytes::Bytes;
@@ -385,9 +386,7 @@ async fn accept_loop(sockets: Weak<HubSockets>, listener: UnixListener, context:
             let service = service_fn(move |request: Request<Incoming>| {
                 let sockets = Arc::clone(&sockets);
                 let context = Arc::clone(&context);
-                async move {
-                    Ok::<_, Infallible>(handle(&sockets, &context, request, deadline).await)
-                }
+                async move { Ok::<_, Infallible>(handle(&sockets, &context, request, deadline).await) }
             });
             let connection = http1::Builder::new()
                 .timer(TokioTimer::new())
@@ -689,7 +688,10 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         // Half the headers.
         let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
-        stream.write_all(b"GET /v1/space HTTP/1.1\r\n").await.unwrap();
+        stream
+            .write_all(b"GET /v1/space HTTP/1.1\r\n")
+            .await
+            .unwrap();
         read_until_closed(&mut stream, Duration::from_secs(5)).await;
     }
 

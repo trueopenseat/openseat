@@ -2318,6 +2318,8 @@ dependencies = [
  "openseat-store",
  "openseat-telemetry",
  "openseat-types",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "rcgen",
  "reqwest",
  "rustix",

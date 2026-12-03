@@ -2,7 +2,10 @@
 //! refreshing one at a time, a lost refresh, a refresh that finishes after
 //! its connection was replaced, a ciphertext copied to another row, keys
 //! rotated, pending connections that expire or are too many; and the
-//! outbound rules without `integrations.allow_private_hosts`.
+//! outbound rules without `integrations.allow_private_hosts`; and token
+//! requests on a Hub socket bound in process: refreshing once for many
+//! requests, the stored token while the service is away, the metric's
+//! labels, and the owner's token judged for the whole space.
 
 #[path = "common/standin.rs"]
 mod standin;
@@ -30,6 +33,8 @@ const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
 
 struct Fixture {
     dir: tempfile::TempDir,
+    exporter: opentelemetry_sdk::metrics::InMemoryMetricExporter,
+    meters: opentelemetry_sdk::metrics::SdkMeterProvider,
     app: Arc<App>,
     si: StandIn,
     o2: model::Integration,
@@ -88,7 +93,15 @@ async fn fixture() -> Fixture {
         si.hub_config(),
     ))
     .unwrap();
-    let app = startup::build(config, None).await.unwrap();
+    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let meters = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+        .with_reader(opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build())
+        .build();
+    let metrics = openseat_telemetry::Metrics::new(
+        &opentelemetry::metrics::MeterProvider::meter(&meters, "test"),
+        Arc::new(openseat_telemetry::DropCounts::default()),
+    );
+    let app = startup::build(config, Some(metrics)).await.unwrap();
     let otp = app.auth.init_admin("admin", None).await.unwrap();
     let principal = admin_principal(&app, &otp.password).await;
     let other = app
@@ -128,6 +141,8 @@ async fn fixture() -> Fixture {
     app.store.insert_integration(&o2).await.unwrap();
     Fixture {
         dir,
+        exporter,
+        meters,
         admin: principal.user.id,
         app,
         si,
@@ -876,5 +891,301 @@ async fn a_redirect_on_the_api_host_gets_no_token_and_a_slow_download_is_cut_off
     assert!(
         matches!(refused, DownloadError::Unavailable(ref why) if why.contains("source_download_time")),
         "{refused:?}"
+    );
+}
+
+/// One request on a Hub socket: the status and the JSON body.
+async fn on_socket(socket: &std::path::Path, path: &str, body: &str) -> (u16, serde_json::Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: hub\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    let text = String::from_utf8_lossy(&answer).into_owned();
+    let status = text
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    (status, serde_json::from_str(body).unwrap_or_default())
+}
+
+/// A job of the admin's with `o2` attached as its owner's, its state
+/// approved, and `units` Hub sockets bound in process, each for a run made
+/// from the approved state.
+async fn owner_job(f: &Fixture, units: usize) -> (model::Space, Vec<std::path::PathBuf>, String) {
+    use openseat_store::repo::SpaceRepo;
+    let now = now();
+    let space = model::Space {
+        id: openseat_types::id::SpaceId::new(),
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        name: "nightly".parse().unwrap(),
+        content_type: "script-python".into(),
+        kind: model::SpaceKind::Job,
+        title: None,
+        owner_id: f.admin,
+        visibility: openseat_types::project::Visibility::Private,
+        settings: Default::default(),
+        active_version_id: Some(openseat_types::id::VersionId::new()),
+        secrets_revision: 0,
+        node_id: f.app.deployer.config().node_id.clone(),
+    };
+    f.app.store.insert_space(&space).await.unwrap();
+    f.app
+        .store
+        .put_attachment(&model::Attachment {
+            space_id: space.id,
+            integration_id: f.o2.id,
+            attached_as: openseat_types::api::hub_socket::AttachedAs::Owner,
+            attached_by: f.admin,
+            attached_at: now,
+        })
+        .await
+        .unwrap();
+    let approved = openseat_deploy::approval::everything(&space, f.admin, now);
+    f.app
+        .store
+        .set_approved(space.id, &approved, now)
+        .await
+        .unwrap();
+    let version = space.active_version_id.unwrap();
+    let state = openseat_deploy::approval::unit_digest(&space, version);
+    let mut sockets = Vec::new();
+    for n in 0..units {
+        let dir = f.dir.path().join(format!("unit-{n}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let place = openseat_exec::HubSocketPlace {
+            peer_uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap()),
+            dir,
+        };
+        sockets.push(
+            f.app
+                .hub_sockets
+                .bind(
+                    &place,
+                    &openseat_types::id::InstanceId::new(),
+                    space.id,
+                    version,
+                    Some(state.clone()),
+                )
+                .unwrap(),
+        );
+    }
+    (space, sockets, state)
+}
+
+/// The values of the `openseat.integration` label of the token request
+/// metric, with their counts.
+fn token_request_labels(f: &Fixture) -> std::collections::BTreeMap<String, u64> {
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+    f.meters.force_flush().unwrap();
+    let mut seen = std::collections::BTreeMap::new();
+    for resource in f.exporter.get_finished_metrics().unwrap() {
+        for scope in resource.scope_metrics() {
+            for metric in scope.metrics() {
+                if metric.name() != "openseat.integration.token_requests" {
+                    continue;
+                }
+                let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+                    panic!("not a counter");
+                };
+                for point in sum.data_points() {
+                    let label = point
+                        .attributes()
+                        .find(|kv| kv.key.as_str() == "openseat.integration")
+                        .map(|kv| kv.value.to_string())
+                        .unwrap_or_default();
+                    seen.insert(label, point.value());
+                }
+            }
+        }
+    }
+    seen
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owner_token_requests_on_hub_sockets_refresh_once_and_fall_back_to_the_stored_token() {
+    let f = fixture().await;
+    let connected = connect(&f, &f.app.integrations, f.admin, "s1").await;
+    let (_, sockets, _) = owner_job(&f, 3).await;
+    let ask = |n: usize| {
+        let socket = sockets[n % sockets.len()].clone();
+        async move { on_socket(&socket, "/v1/integrations/o2/token", "{}").await }
+    };
+    let (status, body) = ask(0).await;
+    assert_eq!(status, 200, "{body}");
+    let first = body["access_token"].as_str().unwrap().to_owned();
+    assert!(body["expires_at"].is_string(), "{body}");
+
+    // The token ends within a minute: twenty requests at once, on three
+    // sockets of the space, cause one refresh, and all get its token.
+    let ends_soon = |c: &model::Connection, at: i64| model::SealedTokens {
+        access_expires_at: Some(at),
+        ..c.tokens.clone()
+    };
+    let stored = f
+        .app
+        .store
+        .connection_by_id(connected.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        f.app
+            .store
+            .replace_connection_tokens(
+                stored.id,
+                stored.generation,
+                &ends_soon(&stored, now() + 30_000),
+                now()
+            )
+            .await
+            .unwrap()
+    );
+    f.si.with(|s| s.refresh_delay_ms = 300);
+    let before = f.si.with(|s| s.refreshes);
+    let answers = futures_util::future::join_all((0..20).map(ask)).await;
+    assert_eq!(f.si.with(|s| s.refreshes), before + 1);
+    let tokens: Vec<&str> = answers
+        .iter()
+        .map(|(status, body)| {
+            assert_eq!(*status, 200, "{body}");
+            body["access_token"].as_str().unwrap()
+        })
+        .collect();
+    assert!(tokens.iter().all(|t| *t == tokens[0]));
+    assert_ne!(tokens[0], first);
+    let refreshed = tokens[0].to_owned();
+
+    // The service is away: the stored token while it lasts, then 503.
+    f.si.stop();
+    let stored = f
+        .app
+        .store
+        .connection_by_id(connected.id)
+        .await
+        .unwrap()
+        .unwrap();
+    f.app
+        .store
+        .replace_connection_tokens(
+            stored.id,
+            stored.generation,
+            &ends_soon(&stored, now() + 30_000),
+            now(),
+        )
+        .await
+        .unwrap();
+    let (status, body) = ask(1).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["access_token"], refreshed.as_str());
+    let stored = f
+        .app
+        .store
+        .connection_by_id(connected.id)
+        .await
+        .unwrap()
+        .unwrap();
+    f.app
+        .store
+        .replace_connection_tokens(
+            stored.id,
+            stored.generation,
+            &ends_soon(&stored, now() - 1_000),
+            now(),
+        )
+        .await
+        .unwrap();
+    let (status, body) = ask(2).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (503, Some("integration.unavailable")),
+        "{body}"
+    );
+    assert!(!body.to_string().contains(&refreshed));
+
+    // The metric is labelled with the stored integration's name only: a
+    // name the application made up counts as `unknown`.
+    for made_up in ["made-up-1", "made-up-2", "O2"] {
+        let (status, body) = on_socket(
+            &sockets[0],
+            &format!("/v1/integrations/{made_up}/token"),
+            "{}",
+        )
+        .await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (403, Some("integration.not_attached"))
+        );
+    }
+    let labels = token_request_labels(&f);
+    assert_eq!(
+        labels.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["o2", openseat_hub::hub_socket::UNKNOWN_INTEGRATION],
+        "{labels:?}"
+    );
+    assert_eq!(labels[openseat_hub::hub_socket::UNKNOWN_INTEGRATION], 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_owners_token_needs_every_unit_of_the_space_made_from_the_approved_state() {
+    use openseat_store::repo::SpaceRepo;
+    let f = fixture().await;
+    connect(&f, &f.app.integrations, f.admin, "s1").await;
+    let (space, sockets, _) = owner_job(&f, 2).await;
+    let ask = |socket: std::path::PathBuf| async move {
+        on_socket(&socket, "/v1/integrations/o2/token", "{}").await
+    };
+    assert_eq!(ask(sockets[0].clone()).await.0, 200);
+    let needed = (409, Some("integration.owner_approval_needed".to_owned()));
+    let code =
+        |answer: (u16, serde_json::Value)| (answer.0, answer.1["code"].as_str().map(str::to_owned));
+    // A unit made from another version, and one whose state the Hub does
+    // not know: every socket of the space is refused while either lasts.
+    let dir = f.dir.path().join("other-unit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let place = openseat_exec::HubSocketPlace {
+        peer_uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap()),
+        dir,
+    };
+    let other_version = openseat_types::id::VersionId::new();
+    for state in [
+        Some(openseat_deploy::approval::unit_digest(
+            &space,
+            other_version,
+        )),
+        None,
+    ] {
+        let unit = openseat_types::id::InstanceId::new();
+        let other = f
+            .app
+            .hub_sockets
+            .bind(&place, &unit, space.id, other_version, state)
+            .unwrap();
+        assert_eq!(code(ask(sockets[0].clone()).await), needed);
+        assert_eq!(code(ask(other).await), needed);
+        f.app.hub_sockets.release(&unit);
+        assert_eq!(ask(sockets[1].clone()).await.0, 200);
+    }
+    // The space gets another owner (nothing in the Hub does this yet):
+    // what the previous owner attached and approved does not count.
+    let mut moved = f.app.store.space(space.id).await.unwrap().unwrap();
+    moved.owner_id = f.other;
+    moved.updated_at = now();
+    f.app.store.update_space(&moved).await.unwrap();
+    assert_eq!(code(ask(sockets[0].clone()).await), needed);
+    // The store's lapse removes the attachment as the owner's.
+    f.app.store.owner_changed(space.id).await.unwrap();
+    assert_eq!(
+        code(ask(sockets[0].clone()).await),
+        (403, Some("integration.not_attached".to_owned()))
     );
 }

@@ -47,6 +47,9 @@ httparse.workspace = true
 # For the test provider, which signs ID tokens. The Hub itself validates
 # tokens in `openseat-auth` only.
 jsonwebtoken.workspace = true
+# For the metric of token requests, read back in process.
+opentelemetry.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 rcgen.workspace = true
 reqwest.workspace = true
 tar.workspace = true

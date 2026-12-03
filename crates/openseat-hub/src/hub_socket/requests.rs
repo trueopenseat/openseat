@@ -47,9 +47,12 @@ impl From<crate::api::ApiError> for Refusal {
 impl From<openseat_store::repo::StoreError> for Refusal {
     fn from(e: openseat_store::repo::StoreError) -> Self {
         // The Hub cannot decide: the answer says so, and nothing is given.
+        // What the database said stays in the Hub's log: the application
+        // is the adversary.
+        tracing::warn!("a request on a Hub socket could not be decided: {e}");
         Self::from(Error::new(
             ErrorCode::IntegrationUnavailable,
-            format!("the Hub could not decide: its database did not answer ({e})"),
+            "the Hub could not decide: its database did not answer; try again in a moment",
         ))
     }
 }
@@ -86,18 +89,28 @@ pub async fn route(
     }
 }
 
+/// The integration label of the metric for a request whose integration
+/// was not found: the name in the request's path is the application's
+/// choice, and would make the metric's labels unbounded.
+pub const UNKNOWN_INTEGRATION: &str = "unknown";
+
 async fn token_request(app: &App, context: &UnitContext, name: &str, body: &[u8]) -> Answer {
     let space_name = match app.store.space(context.space).await {
         Ok(Some(space)) => space.name.to_string(),
         _ => context.space.to_string(),
     };
-    let result = token(app, context, name, body).await;
+    let mut found = None;
+    let result = token(app, context, name, body, &mut found).await;
     let label = match &result {
         Ok(_) => "ok",
         Err(refusal) => refusal.error.code.as_str(),
     };
     if let Some(metrics) = &app.metrics {
-        metrics.token_request(&space_name, name, label);
+        metrics.token_request(
+            &space_name,
+            found.as_deref().unwrap_or(UNKNOWN_INTEGRATION),
+            label,
+        );
     }
     match result {
         Ok(answer) => json_answer(StatusCode::OK, &answer),
@@ -120,6 +133,7 @@ async fn token(
     context: &UnitContext,
     name: &str,
     body: &[u8],
+    found: &mut Option<String>,
 ) -> Result<TokenAnswer, Refusal> {
     let request: TokenRequest = if body.iter().all(u8::is_ascii_whitespace) {
         TokenRequest::default()
@@ -149,6 +163,7 @@ async fn token(
         .integration_by_name(name)
         .await?
         .ok_or_else(|| not_attached(name))?;
+    *found = Some(integration.name.clone());
     let attachment = app
         .store
         .attachment(space.id, integration.id)
@@ -192,6 +207,16 @@ async fn token(
     }
 }
 
+/// The one answer for every identity token that gives nothing (§5): which
+/// check failed is not the application's to know.
+fn identity_invalid() -> Refusal {
+    refuse(
+        ErrorCode::IntegrationIdentityInvalid,
+        "the identity token cannot be used; send the `X-OpenSeat-Identity` header of the \
+         request being handled as `identity`",
+    )
+}
+
 /// The user and the address an identity token names, if it is genuine,
 /// names this space and its content session is going.
 async fn identity(
@@ -200,14 +225,7 @@ async fn identity(
     token: Option<&str>,
     now: i64,
 ) -> Result<(UserId, Option<AddressId>), Refusal> {
-    let invalid = || {
-        refuse(
-            ErrorCode::IntegrationIdentityInvalid,
-            "the identity token is missing, not genuine, for another space, or its content \
-             session has ended; send the `X-OpenSeat-Identity` header of the request being \
-             handled as `identity`",
-        )
-    };
+    let invalid = identity_invalid;
     let token = token.ok_or_else(invalid)?;
     let payload = app
         .signer
@@ -374,12 +392,7 @@ async fn viewer_token(
     let (user, address) = identity(app, space, identity_token, now).await?;
     match app.auth.cache().user_may_open(user, space.id).await {
         Some(true) => {}
-        Some(false) => {
-            return Err(refuse(
-                ErrorCode::IntegrationIdentityInvalid,
-                "the viewer may no longer open this space",
-            ));
-        }
+        Some(false) => return Err(identity_invalid()),
         None => {
             return Err(refuse(
                 ErrorCode::IntegrationUnavailable,
@@ -579,4 +592,23 @@ async fn own(app: &App, context: &UnitContext, what: Own) -> Result<Answer, Refu
             )
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openseat_store::repo::StoreError;
+
+    #[test]
+    fn what_the_database_said_is_not_given_to_the_application() {
+        let said = "disk I/O error at /var/lib/openseat/hub.db";
+        let refusal = Refusal::from(StoreError::Unavailable(said.to_owned()));
+        assert_eq!(refusal.error.code, ErrorCode::IntegrationUnavailable);
+        assert!(
+            !refusal.error.message.contains("disk"),
+            "{}",
+            refusal.error.message
+        );
+        assert!(!refusal.error.message.contains("hub.db"));
+    }
 }
