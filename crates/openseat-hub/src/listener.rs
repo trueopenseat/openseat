@@ -2,6 +2,7 @@
 //! host to the API and pages, to the proxy, or refused with `421`.
 
 use crate::api::{Ctx, ErrorMark, error_response};
+use crate::certs::{Certificates, certified};
 use crate::origin;
 use crate::state::App;
 use axum::Router;
@@ -19,7 +20,6 @@ use openseat_types::config::HubConfig;
 use openseat_types::{Error, ErrorCode};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -27,8 +27,6 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::crypto::ring;
-use tokio_rustls::rustls::pki_types::pem::PemObject;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert};
 use tokio_rustls::rustls::sign::CertifiedKey;
 use tokio_rustls::rustls::{self, ServerConfig};
@@ -51,12 +49,17 @@ pub struct Server {
 }
 
 /// Chooses the certificate by the server name the client asks for: the
-/// content certificate for a name under the content domain, the Hub's for
-/// everything else.
+/// content certificate for a name under the content domain, a listed
+/// certificate for a custom domain, the Hub's for everything else.
 #[derive(Debug)]
 struct ByServerName {
     hub: Arc<CertifiedKey>,
     content: Option<(ContentNames, Arc<CertifiedKey>)>,
+    /// With custom domains on: the Hub host, and the listed certificates.
+    /// A name that is neither the Hub's, nor content, nor covered by a
+    /// listed certificate then gets no certificate, so that a domain
+    /// without one is not answered with another name's certificate.
+    domains: Option<(String, Arc<Certificates>)>,
 }
 
 /// The server names the content certificate is for.
@@ -82,35 +85,27 @@ impl ContentNames {
 
 impl ResolvesServerCert for ByServerName {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        if let (Some(name), Some((names, content))) = (hello.server_name(), &self.content)
+        let name = hello.server_name();
+        if let (Some(name), Some((names, content))) = (name, &self.content)
             && names.covers(name)
         {
             return Some(Arc::clone(content));
+        }
+        if let (Some(name), Some((hub_host, listed))) = (name, &self.domains)
+            && !name.eq_ignore_ascii_case(hub_host)
+        {
+            return listed.choose(name);
         }
         Some(Arc::clone(&self.hub))
     }
 }
 
-fn certified(cert: &Path, key: &Path) -> Result<Arc<CertifiedKey>, String> {
-    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
-        .and_then(Iterator::collect)
-        .map_err(|e| format!("cannot read the certificate {}: {e}", cert.display()))?;
-    if chain.is_empty() {
-        return Err(format!(
-            "{} holds no certificate; it must be a PEM file with the certificate chain",
-            cert.display()
-        ));
-    }
-    let key_der = PrivateKeyDer::from_pem_file(key)
-        .map_err(|e| format!("cannot read the private key {}: {e}", key.display()))?;
-    let signing = ring::sign::any_supported_type(&key_der)
-        .map_err(|e| format!("the private key {} cannot be used: {e}", key.display()))?;
-    Ok(Arc::new(CertifiedKey::new(chain, signing)))
-}
-
 /// The TLS set-up of the configuration; `None` when the Hub serves plain
 /// HTTP. The provider is `ring`, so nothing needs a C toolchain.
-pub fn tls_config(config: &HubConfig) -> Result<Option<Arc<ServerConfig>>, String> {
+pub fn tls_config(
+    config: &HubConfig,
+    listed: &Arc<Certificates>,
+) -> Result<Option<Arc<ServerConfig>>, String> {
     let (Some(cert), Some(key)) = (&config.server.tls_cert, &config.server.tls_key) else {
         return Ok(None);
     };
@@ -124,11 +119,17 @@ pub fn tls_config(config: &HubConfig) -> Result<Option<Arc<ServerConfig>>, Strin
         (Some(cert), Some(key), Some(names)) => Some((names, certified(cert, key)?)),
         _ => None,
     };
+    let domains = (!config.content.custom_domains.is_off())
+        .then(|| (config.server.hub_host.clone(), Arc::clone(listed)));
     let mut tls = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS cannot be set up: {e}"))?
         .with_no_client_auth()
-        .with_cert_resolver(Arc::new(ByServerName { hub, content }));
+        .with_cert_resolver(Arc::new(ByServerName {
+            hub,
+            content,
+            domains,
+        }));
     // HTTP/1.1 only: the framing guard of the proxy reads HTTP/1.
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Some(Arc::new(tls)))
@@ -174,6 +175,12 @@ pub fn client_of(
     };
     let host = text("x-forwarded-host").map(|h| h.split(',').next().unwrap_or(h).trim().to_owned());
     (client, https, host)
+}
+
+/// Whether the peer is in `server.trusted_proxies`.
+fn is_trusted(peer: SocketAddr, trusted: &[IpAddr]) -> bool {
+    let peer = peer.ip().to_canonical();
+    trusted.iter().any(|t| t.to_canonical() == peer)
 }
 
 fn set(headers: &mut HeaderMap, name: HeaderName, value: &'static str) {
@@ -236,6 +243,15 @@ impl Server {
             .map(str::to_owned)
             .or_else(|| request.uri().authority().map(|a| a.as_str().to_owned()))
             .unwrap_or_default();
+        // A connection made for one name serves that name only: a request
+        // whose `Host` differs from the server name of the handshake is
+        // not answered. A trusted proxy's connections carry many names.
+        if let Some(sni) = &conn.server_name
+            && !is_trusted(conn.peer, trusted)
+            && normalize_host(&host_header).as_deref() != Some(sni.to_ascii_lowercase().as_str())
+        {
+            return misdirected();
+        }
         let raw_host = forwarded_host.unwrap_or(host_header);
         let host = normalize_host(&raw_host);
         if host.as_deref() == Some(self.hub_host()) {
@@ -251,20 +267,50 @@ impl Server {
         {
             return self.proxy.handle(request, conn).await.map(Body::new);
         }
-        let id = request_id::generate();
-        let mut response = error_response(
-            Error::new(
-                ErrorCode::RequestInvalid,
-                "This server does not serve the host the request names. Use the Hub's own \
-                 host name, or a space's.",
-            )
-            .into(),
-            Some(StatusCode::MISDIRECTED_REQUEST),
-        );
-        finish(&mut response, &id);
-        response
+        if let Some(domain) = host.filter(|_| !self.app.config.content.custom_domains.is_off())
+            && self.may_serve_domain(&domain, &conn)
+        {
+            return self.proxy.handle(request, conn).await.map(Body::new);
+        }
+        misdirected()
     }
 
+    /// Whether a request for a host that may be a custom domain is served.
+    /// Behind a proxy that ends TLS, only a request from a peer in
+    /// `server.trusted_proxies` is. Otherwise only one that came over TLS
+    /// for that name, with a listed certificate that covers it. Whether the
+    /// name is a space's domain is the proxy's question.
+    fn may_serve_domain(&self, domain: &str, conn: &ConnInfo) -> bool {
+        let config = &self.app.config;
+        if config.content.tls_terminated_upstream {
+            return is_trusted(conn.peer, &config.server.trusted_proxies);
+        }
+        conn.tls
+            && conn
+                .server_name
+                .as_deref()
+                .is_some_and(|sni| sni.eq_ignore_ascii_case(domain))
+            && self.app.certificates.covers(domain)
+    }
+}
+
+/// The answer for a host this server does not serve.
+fn misdirected() -> Response<Body> {
+    let id = request_id::generate();
+    let mut response = error_response(
+        Error::new(
+            ErrorCode::RequestInvalid,
+            "This server does not serve the host the request names on this connection. Use the \
+             Hub's own host name, or a space's.",
+        )
+        .into(),
+        Some(StatusCode::MISDIRECTED_REQUEST),
+    );
+    finish(&mut response, &id);
+    response
+}
+
+impl Server {
     /// A request for the Hub host: the API and the pages.
     async fn hub(
         &self,
@@ -395,13 +441,16 @@ async fn connection<I>(
     io: I,
     peer: SocketAddr,
     tls: bool,
+    server_name: Option<String>,
     mut stop: watch::Receiver<bool>,
 ) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     // The guard sees the bytes before the HTTP library does.
     let (guarded, watch) = Guarded::new(io);
-    let info = ConnInfo::new(peer, tls).framing(watch);
+    let info = ConnInfo::new(peer, tls)
+        .server_name(server_name)
+        .framing(watch);
     let service = service_fn(move |request: Request<Incoming>| {
         let server = Arc::clone(&server);
         let info = info.clone();
@@ -461,10 +510,11 @@ pub async fn serve(
                     let handshake =
                         tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream));
                     if let Ok(Ok(stream)) = handshake.await {
-                        connection(server, stream, peer, true, stop).await;
+                        let name = stream.get_ref().1.server_name().map(str::to_owned);
+                        connection(server, stream, peer, true, name, stop).await;
                     }
                 }
-                None => connection(server, stream, peer, false, stop).await,
+                None => connection(server, stream, peer, false, None, stop).await,
             }
         });
     }

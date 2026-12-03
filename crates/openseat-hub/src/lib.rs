@@ -9,6 +9,7 @@
 
 pub mod api;
 pub mod backup;
+pub mod certs;
 pub mod check;
 pub mod config;
 pub mod content_dir;

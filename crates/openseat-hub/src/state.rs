@@ -16,7 +16,7 @@ use openseat_store::sqlite::{EventWriter, SqliteStore};
 use openseat_telemetry::Metrics;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::config::{BackendConfig, HubConfig, Protection};
-use openseat_types::id::{SpaceId, SpaceName};
+use openseat_types::id::SpaceId;
 use openseat_types::paths::Layout;
 use openseat_types::plan::SlotUnit;
 use openseat_types::ports::{PortFuture, Signer};
@@ -74,6 +74,9 @@ pub struct App {
     pub signer: Arc<dyn Signer>,
     /// The Hub's own origin, as browsers see it.
     pub hub_origin: String,
+    /// The certificates of `content.certificates` that could be read at
+    /// start. They decide which custom domains can be served.
+    pub certificates: Arc<crate::certs::Certificates>,
     /// The aliases with open WebSockets, which end when their alias is
     /// removed.
     pub open_addresses: Arc<openseat_proxy::OpenAddresses>,
@@ -264,9 +267,34 @@ impl RouteCache {
 /// Finds a space by one of its addresses in the store. Answers are kept for a few
 /// seconds, and for `access.max_stale` while the database cannot be
 /// reached, so that proxying survives a database outage.
+/// Which custom domains can be served, as worked out at start.
+pub struct ServableDomains {
+    /// `content.tls_terminated_upstream`: every attached domain is.
+    pub upstream: bool,
+    pub certificates: Arc<crate::certs::Certificates>,
+}
+
+impl ServableDomains {
+    /// Whether a custom domain can be served: a proxy in front ends TLS
+    /// for it, or a listed certificate covers it.
+    pub fn can_serve(&self, domain: &str) -> bool {
+        self.upstream || self.certificates.covers(domain)
+    }
+}
+
+/// The origin of an address's URL: the scheme, the host and the port.
+fn origin_of(url: &str) -> String {
+    let after_scheme = url.find("://").map_or(0, |at| at + 3);
+    match url[after_scheme..].find('/') {
+        Some(end) => url[..after_scheme + end].to_owned(),
+        None => url.to_owned(),
+    }
+}
+
 pub struct StoreResolver {
     store: SqliteStore,
     deploy: DeployConfig,
+    pub domains: ServableDomains,
     ttl: Duration,
     max_stale: Duration,
     cache: Mutex<RouteCache>,
@@ -277,10 +305,16 @@ impl StoreResolver {
     /// made through this Hub's API invalidate at once.
     pub const TTL: Duration = Duration::from_secs(5);
 
-    pub fn new(store: SqliteStore, deploy: DeployConfig, max_stale: Duration) -> Self {
+    pub fn new(
+        store: SqliteStore,
+        deploy: DeployConfig,
+        max_stale: Duration,
+        domains: ServableDomains,
+    ) -> Self {
         Self {
             store,
             deploy,
+            domains,
             ttl: Self::TTL,
             max_stale,
             cache: Mutex::new(RouteCache::default()),
@@ -314,6 +348,21 @@ impl StoreResolver {
         let Some(space) = self.store.space(address.space_id).await.map_err(drop)? else {
             return Ok(None);
         };
+        let addresses = self
+            .store
+            .addresses_of_space(space.id)
+            .await
+            .map_err(drop)?;
+        let has_domain = addresses.iter().any(|a| a.kind == AddressKind::Domain);
+        // The space's own origins are those of its addresses that can be
+        // served; a domain without a certificate is not one.
+        let mut own_origins: Vec<String> = addresses
+            .iter()
+            .filter(|a| a.kind != AddressKind::Domain || self.domains.can_serve(&a.value))
+            .map(|a| origin_of(&self.deploy.address.url(&a.value, a.kind)))
+            .collect();
+        own_origins.sort();
+        own_origins.dedup();
         let version = match space.active_version_id {
             Some(id) => self.store.version(id).await.map_err(drop)?,
             None => None,
@@ -324,6 +373,9 @@ impl StoreResolver {
             space_id: space.id,
             address_id: address.id,
             alias: address.kind == AddressKind::Alias,
+            domain: address.kind == AddressKind::Domain,
+            has_domain,
+            own_origins,
             name: space.name.clone(),
             strip_prefix: true,
             base_path_header: None,
@@ -349,9 +401,9 @@ impl StoreResolver {
 }
 
 impl SpaceResolver for StoreResolver {
-    fn resolve<'a>(&'a self, name: &'a SpaceName) -> PortFuture<'a, Resolved> {
+    fn resolve<'a>(&'a self, address: &'a str) -> PortFuture<'a, Resolved> {
         Box::pin(async move {
-            let key = name.as_str();
+            let key = address;
             let answer = |route: &Option<SpaceRoute>| match route {
                 Some(route) => Resolved::Found(route.clone()),
                 None => Resolved::NotFound,
@@ -407,6 +459,9 @@ mod route_cache_tests {
             space_id: space,
             address_id: AddressId::new(),
             alias: true,
+            domain: false,
+            has_domain: false,
+            own_origins: Vec::new(),
             name: name.parse().unwrap(),
             strip_prefix: true,
             slot_unit: SlotUnit::Request,

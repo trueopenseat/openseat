@@ -1157,7 +1157,7 @@ async fn the_listener_picks_the_certificate_by_server_name_and_routes_by_host() 
     config.content.tls_cert = Some(certs.path().join("content.pem"));
     config.content.tls_key = Some(certs.path().join("content.key"));
     config.validate().unwrap();
-    let tls = listener::tls_config(&config)
+    let tls = listener::tls_config(&config, &Default::default())
         .unwrap()
         .expect("TLS is configured");
     let app = startup::build(config, None).await.unwrap();

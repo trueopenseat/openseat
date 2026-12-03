@@ -1,4 +1,5 @@
-//! The addresses of a space: the one made from its name, and its aliases.
+//! The addresses of a space: the one made from its name, its aliases, and
+//! its custom domains.
 
 use super::changes::change_out;
 use super::{ApiResult, Caller, Json, Role, accepted, created, invalid, no_content, ok, space_for};
@@ -8,7 +9,9 @@ use axum::response::Response;
 use openseat_store::model;
 use openseat_store::repo::AddressRepo;
 use openseat_types::api::addresses::{AddAddress, Address, AddressKind};
+use openseat_types::api::meta::ContentMode;
 use openseat_types::api::tokens::Needed;
+use openseat_types::domain::{DomainName, Policy};
 use openseat_types::id::SpaceName;
 use std::sync::Arc;
 
@@ -18,6 +21,39 @@ fn address_out(app: &App, address: &model::Address) -> Address {
         kind: address.kind,
         primary: address.is_primary,
         url: app.deployer.address_url(address),
+        // Worked out from the certificates read at start; not stored.
+        certificate: (address.kind == AddressKind::Domain)
+            .then(|| app.resolver.domains.can_serve(&address.value)),
+    }
+}
+
+/// The value of an address in a path: a name by the rule for space names,
+/// or a custom domain, which has a dot.
+fn any_value_of(text: &str) -> ApiResult<String> {
+    if text.contains('.') {
+        return text
+            .parse::<DomainName>()
+            .map(|name| name.to_string())
+            .map_err(|e| invalid(e.0));
+    }
+    value_of(text).map(|name| name.to_string())
+}
+
+/// The rules a custom domain is checked against, from the configuration.
+fn policy(app: &App) -> Policy<'_> {
+    let content = &app.config.content;
+    Policy {
+        setting: &content.custom_domains,
+        reserved_labels: &content.reserved_labels,
+        hub_host: &app.config.server.hub_host,
+        content_domain: content
+            .domain
+            .as_deref()
+            .filter(|_| content.mode == ContentMode::Subdomain),
+        content_host: content
+            .host
+            .as_deref()
+            .filter(|_| content.mode == ContentMode::Host),
     }
 }
 
@@ -40,11 +76,14 @@ pub async fn list(
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
     let mut listed = app.deployer.addresses(granted.space.id).await?;
-    // The one made from the name first, then the aliases by value.
-    listed.sort_by(|a, b| {
-        (a.kind != AddressKind::Generated, a.value.as_str())
-            .cmp(&(b.kind != AddressKind::Generated, b.value.as_str()))
-    });
+    // The one made from the name first, then the aliases, then the
+    // domains, each by value.
+    let rank = |kind: AddressKind| match kind {
+        AddressKind::Generated => 0,
+        AddressKind::Alias => 1,
+        AddressKind::Domain => 2,
+    };
+    listed.sort_by(|a, b| (rank(a.kind), a.value.as_str()).cmp(&(rank(b.kind), b.value.as_str())));
     let out: Vec<Address> = listed.iter().map(|a| address_out(&app, a)).collect();
     Ok(ok(&out))
 }
@@ -56,6 +95,15 @@ pub async fn add(
     Json(body): Json<AddAddress>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
+    if body.kind == Some(AddressKind::Domain) {
+        return add_domain(&app, &caller, &granted.space, &body.value).await;
+    }
+    if let Some(kind) = body.kind.filter(|kind| *kind != AddressKind::Alias) {
+        return Err(invalid(format!(
+            "an address of kind `{}` cannot be added; add an `alias` or a `domain`",
+            kind.as_str()
+        )));
+    }
     let value = value_of(&body.value)?;
     let added = app
         .deployer
@@ -66,25 +114,63 @@ pub async fn add(
     Ok(created(&address_out(&app, &added)))
 }
 
+/// Attaches a custom domain. In `host` mode the space is no longer served
+/// on the content host once it has one, so the first domain becomes its
+/// primary address; the answer comes when that change has ended.
+async fn add_domain(
+    app: &App,
+    caller: &Caller,
+    space: &model::Space,
+    text: &str,
+) -> ApiResult<Response> {
+    let is_admin = caller.require_admin().is_ok();
+    let domain = policy(app).check(text, is_admin)?;
+    let first_in_host_mode = app.config.content.mode == ContentMode::Host
+        && !app
+            .deployer
+            .addresses(space.id)
+            .await?
+            .iter()
+            .any(|a| a.kind == AddressKind::Domain);
+    let (added, change) = app
+        .deployer
+        .add_domain(space.id, caller.user_id(), &domain, first_in_host_mode)
+        .await?;
+    app.address_changed(space, domain.as_str());
+    let Some(change) = change else {
+        return Ok(created(&address_out(app, &added)));
+    };
+    // The change stores the primary address once an instance that was
+    // told it is ready; a failed change leaves the domain attached.
+    let _ = app.deployer.wait_change(change.id).await;
+    app.address_changed(space, domain.as_str());
+    let now = app
+        .store
+        .address_by_value(domain.as_str())
+        .await?
+        .unwrap_or(added);
+    Ok(created(&address_out(app, &now)))
+}
+
 pub async fn remove(
     State(app): State<Arc<App>>,
     caller: Caller,
     Path((name, value)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
-    let value = value_of(&value)?;
+    let value = any_value_of(&value)?;
     let before = app
         .store
-        .address_by_value(value.as_str())
+        .address_by_value(&value)
         .await?
         .filter(|address| address.space_id == granted.space.id);
     let removed = app
         .deployer
-        .remove_alias(granted.space.id, caller.user_id(), &value)
+        .remove_address(granted.space.id, caller.user_id(), &value)
         .await;
     // Whatever the answer, what is cached about the address is dropped:
-    // a removed alias stops serving at once.
-    app.address_changed(&granted.space, value.as_str());
+    // a removed alias or domain stops serving at once.
+    app.address_changed(&granted.space, &value);
     removed?;
     // What is open through the alias ends with it: from now on the
     // address is not this space's, and may be another's tomorrow.
@@ -100,7 +186,7 @@ pub async fn set_primary(
     Path((name, value)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
-    let value = value_of(&value)?;
+    let value = any_value_of(&value)?;
     let change = app
         .deployer
         .set_primary_address(granted.space.id, caller.user_id(), &value)

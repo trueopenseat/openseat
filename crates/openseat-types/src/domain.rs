@@ -68,7 +68,11 @@ impl std::str::FromStr for DomainName {
 
     fn from_str(text: &str) -> Result<Self, InvalidDomain> {
         let shown: String = text.chars().take(80).collect();
-        let fail = |why: &str| Err(InvalidDomain(format!("`{shown}` cannot be a domain: {why}")));
+        let fail = |why: &str| {
+            Err(InvalidDomain(format!(
+                "`{shown}` cannot be a domain: {why}"
+            )))
+        };
         if text.is_empty() {
             return fail("it is empty");
         }
@@ -184,7 +188,8 @@ impl Policy<'_> {
     /// the caller attach this name; `address.invalid_domain` when the text
     /// is not a domain name, or names the Hub or the content host.
     pub fn check(&self, text: &str, caller_is_admin: bool) -> Result<DomainName, Error> {
-        let not_allowed = |message: String| Err(Error::new(ErrorCode::AddressDomainNotAllowed, message));
+        let not_allowed =
+            |message: String| Err(Error::new(ErrorCode::AddressDomainNotAllowed, message));
         match self.setting {
             CustomDomains::Off => {
                 return not_allowed(
@@ -328,7 +333,12 @@ mod tests {
         let long = format!("{}.com", vec!["a".repeat(62); 4].join("."));
         assert!(long.len() > MAX_LEN);
         assert!(name(&long).is_err());
-        assert!(name("Sales.example.com").unwrap_err().0.contains("lower case"));
+        assert!(
+            name("Sales.example.com")
+                .unwrap_err()
+                .0
+                .contains("lower case")
+        );
         assert!(name("*.example.com").unwrap_err().0.contains("wildcard"));
         assert!(name("localhost").unwrap_err().0.contains("two labels"));
     }
@@ -340,7 +350,11 @@ mod tests {
         assert!(a.is_under("example.com"));
         assert!(!a.is_under("a.apps.example.com"));
         assert!(a.is_at_or_under("a.apps.example.com"));
-        assert!(!name("badapps.example.com").unwrap().is_under("apps.example.com"));
+        assert!(
+            !name("badapps.example.com")
+                .unwrap()
+                .is_under("apps.example.com")
+        );
         assert!(!a.is_under(""));
         assert_eq!(a.first_label(), "a");
     }
@@ -378,7 +392,10 @@ mod tests {
     }
 
     fn reserved() -> Vec<String> {
-        DEFAULT_RESERVED_LABELS.iter().map(|s| (*s).to_owned()).collect()
+        DEFAULT_RESERVED_LABELS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
     }
 
     fn code(result: Result<DomainName, Error>) -> ErrorCode {
@@ -406,7 +423,10 @@ mod tests {
             ErrorCode::AddressDomainNotAllowed
         );
         let p = policy(&only_admin, &reserved);
-        assert_eq!(p.check("a.example.org", true).unwrap().as_str(), "a.example.org");
+        assert_eq!(
+            p.check("a.example.org", true).unwrap().as_str(),
+            "a.example.org"
+        );
         // An administrator is not held to the reserved labels.
         assert!(p.check("www.example.org", true).is_ok());
     }
@@ -491,7 +511,10 @@ mod tests {
         assert!(covers("a.apps.example.com", "a.apps.example.com"));
         assert!(!covers("a.apps.example.com", "b.apps.example.com"));
         assert_eq!(
-            best_match(["*.apps.example.com", "a.apps.example.com"], "a.apps.example.com"),
+            best_match(
+                ["*.apps.example.com", "a.apps.example.com"],
+                "a.apps.example.com"
+            ),
             Some(Match::Exact)
         );
         assert_eq!(

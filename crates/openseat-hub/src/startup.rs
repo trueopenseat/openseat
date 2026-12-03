@@ -4,7 +4,8 @@
 
 use crate::listener::{self, Server};
 use crate::state::{
-    App, BackendConnector, BackendHandle, StoreResolver, established_text, now_ms, warnings,
+    App, BackendConnector, BackendHandle, ServableDomains, StoreResolver, established_text, now_ms,
+    warnings,
 };
 use crate::{api, config, shutdown};
 use openseat_auth::Auth;
@@ -363,13 +364,24 @@ pub async fn build_with_clock(
         layout: layout.clone(),
         config: deploy_config.clone(),
     });
+    // A listed certificate that cannot be used is reported, and the Hub
+    // starts: the domains only it covered are not served.
+    let certificates = Arc::new(crate::certs::Certificates::read(&config));
+    for problem in &certificates.problems {
+        tracing::warn!("{problem}");
+    }
     let resolver = Arc::new(StoreResolver::new(
         store.clone(),
         deploy_config,
         config.access.max_stale.as_std(),
+        ServableDomains {
+            upstream: config.content.tls_terminated_upstream,
+            certificates: Arc::clone(&certificates),
+        },
     ));
     let app = Arc::new(App {
         hub_origin: config::hub_origin(&config),
+        certificates,
         backend_config: config.default_backend().clone(),
         config,
         layout,
@@ -707,8 +719,8 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     listener::install_crypto_provider();
     let telemetry = openseat_telemetry::init(&config::telemetry_config(&config))
         .map_err(|e| format!("telemetry cannot be set up: {e:?}"))?;
-    let tls = listener::tls_config(&config)?;
     let app = build(config, Some(telemetry.metrics().clone())).await?;
+    let tls = listener::tls_config(&app.config, &app.certificates)?;
     announce(&app);
     recover(&app).await?;
 

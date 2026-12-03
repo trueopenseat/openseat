@@ -291,6 +291,7 @@ pub fn telemetry_config(config: &HubConfig) -> TelemetryConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openseat_types::api::addresses::AddressKind;
 
     fn config(extra: &str) -> HubConfig {
         HubConfig::parse(&format!(
@@ -306,7 +307,9 @@ mod tests {
         let c = config("listen = \"127.0.0.1:8080\"");
         assert_eq!(hub_origin(&c), "https://hub.example.com");
         assert_eq!(
-            deploy_config(&c).address.url("sales", false),
+            deploy_config(&c)
+                .address
+                .url("sales", AddressKind::Generated),
             "https://sales.apps.example.com/"
         );
         assert_eq!(space_host_sources(&c), "https://*.apps.example.com");
@@ -317,12 +320,14 @@ mod tests {
         let c = config("listen = \"127.0.0.1:8080\"\nallow_insecure_cookies = true");
         assert_eq!(hub_origin(&c), "http://hub.example.com:8080");
         assert_eq!(
-            deploy_config(&c).address.url("sales", false),
+            deploy_config(&c)
+                .address
+                .url("sales", AddressKind::Generated),
             "http://sales.apps.example.com:8080/"
         );
         let auth = auth_config(&c);
         assert_eq!(
-            auth.space_origins.origin(&"sales".parse().unwrap()),
+            auth.space_origins.origin("sales", AddressKind::Generated),
             "http://sales.apps.example.com:8080"
         );
         assert_eq!(space_host_sources(&c), "http://*.apps.example.com:8080");
@@ -344,13 +349,12 @@ mod tests {
         assert_eq!(address.url, "http://dev.example.com:8080/s/sales/");
         assert_eq!(address.base_path, "/s/sales");
         let auth = auth_config(&c);
-        let sales = "sales".parse().unwrap();
         assert_eq!(
-            auth.space_origins.origin(&sales),
+            auth.space_origins.origin("sales", AddressKind::Generated),
             "http://dev.example.com:8080"
         );
         assert_eq!(
-            auth.space_origins.base(&sales, false),
+            auth.space_origins.base("sales", AddressKind::Generated),
             "http://dev.example.com:8080/s/sales"
         );
         assert_eq!(space_host_sources(&c), "");
@@ -370,21 +374,20 @@ mod tests {
         );
         let rule = deploy_config(&c).address;
         assert_eq!(
-            rule.url("sales", false),
+            rule.url("sales", AddressKind::Generated),
             "https://apps.example-apps.com/s/sales/"
         );
         assert_eq!(
-            rule.url("shop", true),
+            rule.url("shop", AddressKind::Alias),
             "https://apps.example-apps.com/shop/"
         );
         let auth = auth_config(&c);
-        let sales = "sales".parse().unwrap();
         assert_eq!(
-            auth.space_origins.origin(&sales),
+            auth.space_origins.origin("sales", AddressKind::Generated),
             "https://apps.example-apps.com"
         );
         assert_eq!(
-            auth.space_origins.base(&sales, true),
+            auth.space_origins.base("sales", AddressKind::Alias),
             "https://apps.example-apps.com/sales"
         );
         assert!(auth.space_origins.host_wide_sessions());

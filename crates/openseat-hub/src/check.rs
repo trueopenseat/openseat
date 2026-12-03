@@ -405,11 +405,15 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
         out,
         "  hub: {}   spaces: {}",
         config::hub_origin(config),
-        config::deploy_config(config).address.url("<space>", false)
+        config::deploy_config(config).address.url(
+            "<space>",
+            openseat_types::api::addresses::AddressKind::Generated
+        )
     );
 
     let _ = writeln!(out, "listener:");
-    match listener::tls_config(config) {
+    let listed = std::sync::Arc::new(crate::certs::Certificates::read(config));
+    match listener::tls_config(config, &listed) {
         Ok(Some(_)) => {
             let _ = writeln!(out, "  TLS on {}: certificates read", config.server.listen);
         }

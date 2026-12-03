@@ -2545,7 +2545,12 @@ path = "/usr/bin/python3.12"
             "custom_domains",
             "not a value",
         );
-        for clash in ["hub.example.com", "x.hub.example.com", "example-apps.com", "a.example-apps.com"] {
+        for clash in [
+            "hub.example.com",
+            "x.hub.example.com",
+            "example-apps.com",
+            "a.example-apps.com",
+        ] {
             refused(
                 &with("content", &format!("custom_domains = [\"{clash}\"]")),
                 "content.custom_domains",
@@ -2597,11 +2602,14 @@ path = "/usr/bin/python3.12"
     #[test]
     fn a_suffix_that_the_hub_host_is_under_is_warned_about() {
         let warned = |suffix: &str| {
-            HubConfig::parse(&with("content", &format!("custom_domains = [\"{suffix}\"]")))
-                .unwrap()
-                .warnings()
-                .iter()
-                .any(|w| w.contains("content.custom_domains") && w.contains(suffix))
+            HubConfig::parse(&with(
+                "content",
+                &format!("custom_domains = [\"{suffix}\"]"),
+            ))
+            .unwrap()
+            .warnings()
+            .iter()
+            .any(|w| w.contains("content.custom_domains") && w.contains(suffix))
         };
         assert!(warned("example.com"));
         assert!(!warned("apps.example.com"));
