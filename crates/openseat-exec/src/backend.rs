@@ -475,6 +475,12 @@ pub trait Backend: Send + Sync + 'static {
     /// What is known about a run: running, ended and how, never got to
     /// its program, or lost. It can be asked at any time, also by a Hub
     /// that did not start the run.
+    ///
+    /// An error is one of two kinds. With the code `run.lost` the backend
+    /// was reached and refuses to say anything about this run; a caller
+    /// that gets that answer again and again gives the run up. Any other
+    /// error means the backend could not be asked at the moment, and says
+    /// nothing about the run: ask again.
     fn run_status(&self, run: &RunRef) -> impl Future<Output = Result<RunStatus>> + Send;
 
     /// Ends a run that is still going: asks, then ends it by force after

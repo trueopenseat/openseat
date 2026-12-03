@@ -465,7 +465,15 @@ impl Backend for SystemdBackend {
     }
 
     async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
-        Ok(self.client.run_status(run.run_id, &run.instance_id).await?)
+        match self.client.run_status(run.run_id, &run.instance_id).await {
+            Ok(status) => Ok(status),
+            // The helper was reached and will not say: that is an answer
+            // about the run. Anything else is no answer at all.
+            Err(refused @ HelperError::Refused { .. }) => {
+                Err(Error::new(ErrorCode::RunLost, refused.to_string()))
+            }
+            Err(other) => Err(other.into()),
+        }
     }
 
     async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {

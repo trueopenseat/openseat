@@ -188,8 +188,13 @@ pub struct RunLimits {
     /// waits twice as long.
     pub remove_retries: u32,
     pub remove_backoff: Duration,
-    /// The most directories of runs one sweep removes.
+    /// The most directories of runs one sweep removes, and the most
+    /// removals that may fail in one sweep before it stops.
     pub sweep_batch: usize,
+    /// How often in a row the backend may refuse to say how a run is
+    /// doing before the run is given up as lost. A backend that cannot
+    /// be reached is not counted: it is asked until it answers.
+    pub status_refusals: u32,
 }
 
 impl Default for RunLimits {
@@ -206,6 +211,8 @@ impl Default for RunLimits {
             remove_retries: 6,
             remove_backoff: Duration::from_secs(2),
             sweep_batch: 100,
+            // A quarter of a minute at the default interval.
+            status_refusals: 30,
         }
     }
 }

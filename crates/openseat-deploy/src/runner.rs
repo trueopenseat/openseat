@@ -60,6 +60,9 @@ pub(crate) struct Jobs {
     started: AtomicBool,
     /// Set when this process is to stop looking after runs.
     released: AtomicBool,
+    /// The last directory the last sweep tried, when that sweep stopped
+    /// before the end. The next one goes on after it.
+    swept_to: Mutex<Option<RunId>>,
     pub index: OutputIndex,
     /// Held from reading what a space serves to remembering it, so that
     /// of two refreshes the one that read last also writes last.
@@ -77,6 +80,7 @@ impl Jobs {
             turn: Mutex::new(None),
             started: AtomicBool::new(false),
             released: AtomicBool::new(false),
+            swept_to: Mutex::new(None),
             index: OutputIndex::default(),
             refresh: tokio::sync::Mutex::new(()),
         }
@@ -110,11 +114,11 @@ pub struct SweepReport {
     /// Directories of runs that are over, or that the database does not
     /// know, which were removed.
     pub removed: Vec<RunId>,
-    /// Those that could not be removed, with why. The next sweep tries
+    /// Those that could not be removed, with why. A later sweep tries
     /// again.
     pub failed: Vec<(RunId, String)>,
     /// Directories left for a later sweep because this one had removed
-    /// as many as one sweep removes.
+    /// as many as one sweep removes, or had failed to remove as many.
     pub postponed: usize,
     /// Entries of the runs directory that are not named by a run's id.
     /// They are left alone.
@@ -532,7 +536,13 @@ impl<S: Store + 'static> Deployer<S> {
     /// does not know: what a removal that failed, or a Hub that was
     /// stopped at the wrong moment, left in `runs/`. The backend removes
     /// them, so on `systemd` the helper removes what belongs to a space's
-    /// user. At most `sweep_batch` directories in one call.
+    /// user. At most `sweep_batch` directories are removed in one call,
+    /// and the call stops when as many removals have failed.
+    ///
+    /// Removals that fail do not use up what one call removes, and a call
+    /// that stopped early is continued by the next one where it stopped:
+    /// directories that cannot be removed, however many, do not keep a
+    /// sweep from reaching the others.
     ///
     /// Call it at start, after [`Deployer::resume_runs`], and from time
     /// to time.
@@ -548,6 +558,17 @@ impl<S: Store + 'static> Deployer<S> {
             unknown,
             ..SweepReport::default()
         };
+        // In the order of ids, beginning after the directory the last
+        // sweep stopped at.
+        let mut found = found;
+        found.sort_unstable();
+        if let Some(last) = locked(&inner.jobs.swept_to).take() {
+            let behind = found.partition_point(|id| *id <= last);
+            found.rotate_left(behind);
+        }
+        let batch = inner.config.runs.sweep_batch;
+        let mut stopped_at = None;
+        let mut tried = None;
         for id in found {
             // A run this process looks after is removed by its task.
             if locked(&inner.jobs.watched).contains(&id) {
@@ -557,10 +578,12 @@ impl<S: Store + 'static> Deployer<S> {
             if row.as_ref().is_some_and(|row| !row.state.is_terminal()) {
                 continue;
             }
-            if report.removed.len() + report.failed.len() >= inner.config.runs.sweep_batch {
+            if report.removed.len() >= batch || report.failed.len() >= batch {
                 report.postponed += 1;
+                stopped_at = stopped_at.or(tried);
                 continue;
             }
+            tried = Some(id);
             // The instance id names the run's unit. The run's record has
             // it; without a record, the file the helper left has it. A
             // run with neither was never started, and any id will do.
@@ -582,6 +605,7 @@ impl<S: Store + 'static> Deployer<S> {
                 Err(why) => report.failed.push((id, why)),
             }
         }
+        *locked(&inner.jobs.swept_to) = stopped_at;
         Ok(report)
     }
 
@@ -871,12 +895,25 @@ impl<S: Store + 'static> Deployer<S> {
         let log = openseat_exec::runs::run_log(&inner.layout, run.id);
         let limit = inner.config.runs.log_limit;
         let mut log_over = false;
+        let mut refusals = 0;
         let status = loop {
             match inner.backend.run_status(&target).await {
-                Ok(RunStatus::Running) => {}
+                Ok(RunStatus::Running) => refusals = 0,
                 Ok(status) => break status,
+                // The backend was reached and will not say how this run
+                // is doing. A refusal that does not pass would keep the
+                // run going for ever, and its space from running again:
+                // after so many in a row the run is given up.
+                Err(error) if error.code == ErrorCode::RunLost => {
+                    refusals += 1;
+                    if refusals >= inner.config.runs.status_refusals {
+                        self.give_up(&run, &target, &context, refusals, &error.message)
+                            .await;
+                        return;
+                    }
+                }
                 // The backend cannot be asked right now: ask again.
-                Err(_) => {}
+                Err(_) => refusals = 0,
             }
             if std::fs::metadata(&log).is_ok_and(|meta| meta.len() > limit) {
                 log_over = true;
@@ -950,6 +987,35 @@ impl<S: Store + 'static> Deployer<S> {
         };
         self.remove_run(&target).await;
         self.conclude(&run, &context, ending, output).await;
+    }
+
+    /// Ends a run the backend refuses to say anything about, as lost.
+    /// What the backend holds of it is stopped and removed as far as the
+    /// backend lets it be; the run's directory is left to
+    /// [`Deployer::sweep_runs`] where it does not.
+    async fn give_up(
+        &self,
+        run: &Run,
+        target: &RunRef,
+        context: &Context,
+        refusals: u32,
+        why: &str,
+    ) {
+        let inner = &self.inner;
+        let _ = inner
+            .backend
+            .stop_run(target, inner.config.runs.stop_grace)
+            .await;
+        let _ = inner.backend.finish_run(target, false).await;
+        self.remove_run(target).await;
+        let ending = Ending::failed(
+            ErrorCode::RunLost,
+            format!(
+                "the backend refused {refusals} times in a row to say how the run is doing, \
+                 so the run was given up: {why}"
+            ),
+        );
+        self.conclude(run, context, ending, None).await;
     }
 
     async fn launch(&self, run: &Run, target: &RunRef, context: &Context) -> Result<()> {

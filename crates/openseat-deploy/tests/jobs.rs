@@ -700,6 +700,119 @@ async fn a_sweep_removes_the_directories_of_runs_that_are_over_or_unknown() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directories_that_cannot_be_removed_do_not_keep_a_sweep_from_the_others() {
+    let hub = Hub::with(with_runs(RunLimits {
+        sweep_batch: 2,
+        ..RunLimits::default()
+    }))
+    .await;
+    // Seven directories the database does not know. The four a sweep
+    // comes to first cannot be removed, whatever is tried: twice what
+    // one sweep removes.
+    let mut ids: Vec<RunId> = (0..7).map(|_| RunId::new()).collect();
+    ids.sort();
+    let (stuck, removable) = ids.split_at(4);
+    for id in &ids {
+        std::fs::create_dir_all(hub.layout.run_scratch(*id).join("output")).unwrap();
+    }
+    for id in stuck {
+        hub.fake.fail_removals_of(*id);
+    }
+    let mut removed = Vec::new();
+    let mut failed = std::collections::HashSet::new();
+    for sweep in 1..=4 {
+        let report = hub.deployer.sweep_runs().await.unwrap();
+        // One sweep stays within its bounds, for removals and for
+        // failures each.
+        assert!(report.removed.len() <= 2, "sweep {sweep}: {report:?}");
+        assert!(report.failed.len() <= 2, "sweep {sweep}: {report:?}");
+        removed.extend(report.removed);
+        failed.extend(report.failed.into_iter().map(|(id, _)| id));
+    }
+    removed.sort();
+    assert_eq!(removed, removable, "those that can be removed are");
+    for id in removable {
+        assert!(!hub.layout.run_scratch(*id).exists(), "{id}");
+    }
+    // Each of the others was tried, and is still there.
+    assert_eq!(failed, stuck.iter().copied().collect());
+    for id in stuck {
+        assert!(hub.layout.run_scratch(*id).exists(), "{id}");
+    }
+    // What is left is tried again by every sweep, two at a time.
+    let again = hub.deployer.sweep_runs().await.unwrap();
+    assert!(again.removed.is_empty(), "{again:?}");
+    assert_eq!(again.failed.len(), 2, "{again:?}");
+    assert_eq!(again.postponed, 2, "{again:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_the_backend_keeps_refusing_to_report_on_ends_as_lost() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+
+    // A backend that cannot be reached says nothing about the run: it is
+    // asked for as long as it takes, and the run goes on.
+    hub.fake.fail_run_status(Some(Error::new(
+        ErrorCode::IsolationProtectionMissing,
+        "cannot reach openseat-helper",
+    )));
+    for _ in 0..200 {
+        tick(&hub).await;
+    }
+    let run = hub.deployer.run(going.id).await.unwrap();
+    assert_eq!(run.state, RunState::Running);
+    // A refusal now and then is not counted against the run either.
+    let refusal = Error::new(
+        ErrorCode::RunLost,
+        "openseat-helper refused (Refused): this instance id was not started for this run",
+    );
+    for _ in 0..3 {
+        hub.fake.fail_run_status(Some(refusal.clone()));
+        for _ in 0..20 {
+            tick(&hub).await;
+        }
+        hub.fake.fail_run_status(None);
+        for _ in 0..3 {
+            tick(&hub).await;
+        }
+    }
+    let run = hub.deployer.run(going.id).await.unwrap();
+    assert_eq!(run.state, RunState::Running);
+
+    // A backend that is reached and refuses every time: the run would
+    // stay running for ever and its space could never run again. After a
+    // bounded number of refusals it is lost.
+    hub.fake.fail_run_status(Some(refusal));
+    hub.fake.fail_removals_of(going.id);
+    std::fs::create_dir_all(hub.layout.run_scratch(going.id)).unwrap();
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Lost);
+    assert_eq!(run.reason, Some(ErrorCode::RunLost));
+    let message = run.message.clone().unwrap_or_default();
+    assert!(message.contains("refused 30 times in a row"), "{message}");
+    assert!(
+        message.contains("was not started for this run"),
+        "{message}"
+    );
+    // The space runs again.
+    hub.fake.fail_run_status(None);
+    hub.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
+    let next = request(&hub, space.id).await;
+    assert_eq!(ended(&hub, next.id).await.state, RunState::Succeeded);
+    // The lost run's directory, which the backend would not remove, is
+    // no longer skipped by the sweep: it is tried, and reported.
+    let report = hub.deployer.sweep_runs().await.unwrap();
+    assert_eq!(
+        report.failed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [going.id]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_document_is_rendered_by_its_deployment_and_served_when_it_succeeds() {
     let hub = Hub::new().await;
     let space = job_space(&hub, "report", "quarto").await;

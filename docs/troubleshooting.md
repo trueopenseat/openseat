@@ -613,6 +613,11 @@ The Hub found neither a result nor a unit for the run. This happens when the
 host restarts while a run is going. A run with `retries` set is tried again;
 otherwise start it again with `openseat run <space>`.
 
+The same code ends a run about which the helper refused to answer 30 times
+in a row; the message has the helper's reason. If the Hub's log then says
+every hour that the directory of that run could not be removed, see
+"The time limit and the Hub" in [jobs.md](./jobs.md).
+
 ## Serving
 
 ### `space.not_deployed`

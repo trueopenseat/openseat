@@ -193,8 +193,20 @@ written to a file that the Hub reads when it is back.
 After a restart of the host there are no units and no results. A run that
 was going then ends as `lost` when the Hub is back, and its working copy
 and unfinished output are removed. The helper can do that because it wrote
-the run's instance id into the run's directory on the disk when it started
-the run.
+the run's id and its instance id into the run's directory on the disk
+before it started the run (the file `started`, which belongs to root). The
+file is written whole or not at all. One that says nothing about the run,
+because it is empty, cut off or another run's, counts as no file: the run
+ends as `lost`, and what the Hub's user owns of it is removed. What was
+given to the space's user stays then, because nothing says which unit it
+was given to; the hourly pass reports that directory each time, and an
+administrator removes it (`rm -rf <data>/runs/<run id>` as root, when no
+unit `openseat-r-*` runs).
+
+If the helper is reached and refuses 30 times in a row to say how a run is
+doing, about a quarter of a minute, the Hub gives the run up as `lost`, so
+that its space can run again. A helper that cannot be reached is asked
+until it answers, and the run goes on meanwhile.
 
 ### Directories of runs that are left behind
 
@@ -203,7 +215,10 @@ removed when the run is over. If the removal fails, the Hub tries again six
 times, first after 2 seconds and then after twice as long each time. A Hub
 also looks through `runs/` when it starts and once an hour, and removes the
 directory of every run that is over or that the database does not know, at
-most 100 in one pass. It logs what it removed and what it could not remove.
+most 100 in one pass. A pass also stops when 100 removals have failed, and
+the next pass goes on where it stopped, so directories that cannot be
+removed do not keep the others from being reached. It logs what it removed
+and what it could not remove.
 Entries of `runs/` that are not named by a run's id are left alone and
 logged.
 

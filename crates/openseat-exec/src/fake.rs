@@ -216,6 +216,10 @@ struct Inner {
     runs: BTreeMap<RunId, FakeRun>,
     removed_runs: Vec<RunId>,
     failing_removals: u32,
+    /// Runs whose removal fails every time.
+    stuck_removals: std::collections::HashSet<RunId>,
+    /// What `run_status` answers instead of a status, while set.
+    failing_status: Option<Error>,
     started_runs: Vec<RunSpec>,
 }
 
@@ -261,6 +265,8 @@ impl FakeBackend {
                 runs: BTreeMap::new(),
                 removed_runs: Vec::new(),
                 failing_removals: 0,
+                stuck_removals: std::collections::HashSet::new(),
+                failing_status: None,
                 started_runs: Vec::new(),
             })),
         }
@@ -394,6 +400,17 @@ impl FakeBackend {
     /// helper still works on the run.
     pub fn fail_run_removals(&self, count: u32) {
         self.lock().failing_removals = count;
+    }
+
+    /// The removal of this run fails every time from now on, as it does
+    /// when the helper refuses the run for a reason that does not pass.
+    pub fn fail_removals_of(&self, run: RunId) {
+        self.lock().stuck_removals.insert(run);
+    }
+
+    /// `run_status` answers with this error from now on; `None` ends it.
+    pub fn fail_run_status(&self, error: Option<Error>) {
+        self.lock().failing_status = error;
     }
 
     pub fn set_run_behaviour(&self, behaviour: RunBehaviour) {
@@ -707,6 +724,9 @@ impl Backend for FakeBackend {
 
     async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
         let inner = self.lock();
+        if let Some(error) = &inner.failing_status {
+            return Err(error.clone());
+        }
         Ok(inner
             .runs
             .get(&run.run_id)
@@ -799,6 +819,12 @@ impl Backend for FakeBackend {
             return Err(Error::new(
                 ErrorCode::RunLost,
                 format!("run `{run}` is still running; stop it first"),
+            ));
+        }
+        if inner.stuck_removals.contains(&run.run_id) {
+            return Err(Error::new(
+                ErrorCode::RunLost,
+                "this run was started under another instance id",
             ));
         }
         if inner.failing_removals > 0 {
