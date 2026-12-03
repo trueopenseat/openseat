@@ -1,0 +1,677 @@
+//! The Hub socket (acceptance gates G-4 to G-7 and the 2b.3 part of G-8),
+//! against a real `openseat-hub` process with the `process` backend, the
+//! real CLI, the stand-ins of `common/standin.rs`, and two fixtures that
+//! speak the socket with Python's standard library: `hub-socket` (a
+//! FastAPI application, the `viewer-token` and `self-status` fixture) and
+//! `hub-socket-job` (a script, the `owner-token` fixture).
+//!
+//! Needs uv on the `PATH`, Python at `/usr/local/bin/python3`, and a
+//! network that reaches `pypi.org` and `files.pythonhosted.org`.
+
+mod common;
+#[path = "common/standin.rs"]
+mod standin;
+#[path = "common/world.rs"]
+mod world;
+
+use common::{Jar, Reply, http, project};
+use standin::{Account, TOKEN_PREFIX, tokens_in};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use world::*;
+
+/// One request on a Hub socket, as an application makes it.
+fn on_socket(socket: &Path, method: &str, path: &str, body: &[u8]) -> (u16, serde_json::Value) {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: hub\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    let text = String::from_utf8_lossy(&answer).into_owned();
+    let status = text
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    (status, serde_json::from_str(body).unwrap_or_default())
+}
+
+fn token_body(identity: Option<&str>) -> Vec<u8> {
+    match identity {
+        Some(identity) => serde_json::json!({ "identity": identity })
+            .to_string()
+            .into_bytes(),
+        None => b"{}".to_vec(),
+    }
+}
+
+/// A space of the `hub-socket` fixture, deployed by `owner`.
+fn deploy_fixture(w: &World, fixture: &str, owner: &str, space: &str) -> PathBuf {
+    let dir = project(&w.hub, fixture, space);
+    w.hub.cli(owner, Some(&dir), &["init"], None).ok();
+    let deployed = w.hub.cli(owner, Some(&dir), &["deploy"], None);
+    assert_eq!(deployed.code, 0, "{}", deployed.all());
+    dir
+}
+
+/// What the fixture answered a viewer with the space's cookies.
+fn fixture(w: &World, space: &str, jar: &Jar, path: &str) -> serde_json::Value {
+    let cookie = jar.header();
+    let reply = http(
+        w.hub.port,
+        "GET",
+        &w.hub.space_host(space),
+        path,
+        &[("Cookie", cookie.as_str())],
+        None,
+    );
+    w.seen.keep(&reply);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    reply.json()
+}
+
+fn code_of(answer: &serde_json::Value) -> String {
+    answer["body"]["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// A page of the Hub host as a browser asks for it; a form is posted
+/// with `form` as its body.
+fn page(w: &World, method: &str, path: &str, jar: &Jar, form: Option<&str>) -> Reply {
+    let cookie = jar.header();
+    let origin = w.hub.hub_origin();
+    let mut headers = vec![("Cookie", cookie.as_str())];
+    if method == "POST" {
+        headers.push(("Origin", origin.as_str()));
+        headers.push(("Content-Type", "application/x-www-form-urlencoded"));
+    }
+    let reply = http(
+        w.hub.port,
+        method,
+        &w.hub.hub_host(),
+        path,
+        &headers,
+        Some(form.unwrap_or("").as_bytes()).filter(|_| method == "POST"),
+    );
+    w.seen.keep(&reply);
+    reply
+}
+
+fn local(w: &World, url: &str) -> String {
+    url.strip_prefix(&w.hub.hub_origin())
+        .unwrap_or_else(|| panic!("not on the Hub host: {url}"))
+        .to_owned()
+}
+
+/// The value of an attribute after `marker` in a page.
+fn attribute(html: &str, marker: &str, name: &str) -> String {
+    let rest = &html[html
+        .find(marker)
+        .unwrap_or_else(|| panic!("{marker} in {html}"))..];
+    let rest = &rest[rest.find(&format!("{name}=\"")).unwrap() + name.len() + 2..];
+    rest[..rest.find('"').unwrap()].replace("&amp;", "&")
+}
+
+/// Follows the `url` of a refusal through connecting to the consent
+/// page, as the viewer's browser does. Returns the consent page.
+fn connect_then_consent(w: &World, jar: &mut Jar, url: &str) -> Reply {
+    let first = page(w, "GET", &local(w, url), jar, None);
+    assert_eq!(first.status, 200, "{}", first.text());
+    let html = first.text();
+    if html.contains("name=\"decision\"") {
+        return first;
+    }
+    // No connection yet: the Connect button starts the flow, which comes
+    // back to this page.
+    let action = attribute(&html, "<form method=\"post\"", "action");
+    assert!(action.contains("next="), "{action}");
+    let started = page(w, "POST", &action, jar, None);
+    assert_eq!(started.status, 303, "{}", started.text());
+    jar.take(&started);
+    let back = w.si.authorize(started.header("location").unwrap());
+    let confirm = page(w, "GET", &local(w, &back), jar, None);
+    jar.take(&confirm);
+    let action = attribute(&confirm.text(), "<form method=\"post\"", "action");
+    let done = page(w, "POST", &action, jar, None);
+    assert_eq!(done.status, 303, "{}", done.text());
+    jar.take(&done);
+    let next = done.header("location").unwrap().to_owned();
+    assert!(next.starts_with("/auth/connect?"), "{next}");
+    let consent = page(w, "GET", &next, jar, None);
+    assert_eq!(consent.status, 200, "{}", consent.text());
+    consent
+}
+
+/// Percent-encodes a form value.
+fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// The consent form's fields, with the decision.
+fn decide(w: &World, jar: &Jar, consent: &Reply, decision: &str) -> Reply {
+    let html = consent.text();
+    let field = |name: &str| attribute(&html, &format!("name=\"{name}\""), "value");
+    let form = format!(
+        "space={}&integration={}&address={}&return={}&decision={decision}",
+        field("space"),
+        field("integration"),
+        field("address"),
+        encode(&field("return")),
+    );
+    page(w, "POST", "/auth/consent", jar, Some(&form))
+}
+
+fn grant_viewer(w: &World, owner: &str, space: &str, user: &str) {
+    w.hub
+        .cli(
+            owner,
+            None,
+            &[
+                "access", "grant", "--user", user, "--role", "viewer", "--space", space,
+            ],
+            None,
+        )
+        .ok();
+}
+
+#[test]
+fn g4_g5_a_viewers_token_and_when_it_stops() {
+    let mut w = start("\n[access]\ncache_ttl = \"2s\"\nmax_stale = \"10s\"\n");
+    create_integrations(&w);
+    let alice = w.hub.token("alice");
+    deploy_fixture(&w, "hub-socket", "alice", "viewer-token");
+    deploy_fixture(&w, "hub-socket", "alice", "other-space");
+    for space in ["viewer-token", "other-space"] {
+        grant_viewer(&w, "alice", space, "bob");
+    }
+
+    // Attaching for viewers: the owner, with a recent sign-in.
+    w.cli(
+        "alice",
+        &[
+            "integrations",
+            "attach",
+            "viewer-token",
+            "gh",
+            "--as",
+            "viewer",
+        ],
+        None,
+    )
+    .ok();
+    let listed = w.api(
+        "GET",
+        "/api/v1/spaces/viewer-token/integrations",
+        &alice,
+        None,
+    );
+    assert_eq!(listed.json()[0]["as"], "viewer", "{}", listed.text());
+
+    // Bob opens the space; the fixture shows its socket and his identity.
+    let mut bob_hub = w.hub.browser_sign_in("bob", BOB_PASSWORD);
+    let (_, bob_space) = w.hub.open_space("viewer-token", "/", &bob_hub);
+    let seen = fixture(&w, "viewer-token", &bob_space, "/");
+    let socket = PathBuf::from(seen["socket"].as_str().unwrap());
+    let identity = seen["identity"].as_str().unwrap().to_owned();
+    assert!(socket.ends_with("s"), "{socket:?}");
+
+    // --- G-4: not connected, then connecting, then consent ---
+    let answer = fixture(&w, "viewer-token", &bob_space, "/token/gh?back=/report");
+    assert_eq!(answer["status"], 409, "{answer}");
+    assert_eq!(code_of(&answer), "integration.not_connected");
+    let url = answer["body"]["url"].as_str().unwrap().to_owned();
+    assert!(
+        url.starts_with(&format!("{}/auth/connect?", w.hub.hub_origin())),
+        "{url}"
+    );
+    assert!(url.contains("return=%2Freport"), "{url}");
+    w.si.with(|s| {
+        s.account = Account {
+            id: "2002".into(),
+            name: "octo-bob".into(),
+        };
+        s.granted = Some("repo read:user".into());
+    });
+    let consent = connect_then_consent(&w, &mut bob_hub, &url);
+    let html = consent.text();
+    for wanted in [
+        "viewer-token",
+        "<strong>alice</strong>",
+        "0 besides the owner",
+        "octo-bob",
+        "<dd>repo</dd>",
+        "<dd>read:user</dd>",
+        "This space will be able to do everything these scopes allow, as you.",
+        "A token already handed out stays valid",
+    ] {
+        assert!(
+            html.contains(wanted),
+            "`{wanted}` is not on the consent page: {html}"
+        );
+    }
+    // It cannot be framed, and runs nothing.
+    assert_eq!(consent.header("x-frame-options"), Some("DENY"));
+    assert!(
+        consent
+            .header("content-security-policy")
+            .unwrap()
+            .contains("frame-ancestors 'none'")
+    );
+    assert!(!html.contains("<script"));
+
+    // With a connection and no grant: consent needed. Declining stores
+    // nothing and returns to the fixture's address.
+    let answer = fixture(&w, "viewer-token", &bob_space, "/token/gh");
+    assert_eq!(code_of(&answer), "integration.consent_needed", "{answer}");
+    let declined = decide(&w, &bob_hub, &consent, "decline");
+    assert_eq!(declined.status, 303, "{}", declined.text());
+    let back = declined.header("location").unwrap();
+    assert!(
+        back.starts_with("http://viewer-token.") && back.ends_with("/report"),
+        "{back}"
+    );
+    let answer = fixture(&w, "viewer-token", &bob_space, "/token/gh");
+    assert_eq!(code_of(&answer), "integration.consent_needed");
+    let agreed = decide(&w, &bob_hub, &consent, "agree");
+    assert_eq!(agreed.status, 303, "{}", agreed.text());
+    let answer = fixture(&w, "viewer-token", &bob_space, "/token/gh");
+    assert_eq!(answer["status"], 200, "{answer}");
+    let bob_token = answer["body"]["access_token"].as_str().unwrap().to_owned();
+    assert!(bob_token.starts_with(TOKEN_PREFIX));
+    assert_eq!(answer["body"]["account"], "octo-bob");
+    assert_eq!(answer["body"]["token_type"], "bearer");
+    let grants = w.api("GET", "/api/v1/users/me/grants", &w.hub.token("bob"), None);
+    assert_eq!(grants.status, 200, "{}", grants.text());
+    assert_eq!(grants.json()[0]["space"], "viewer-token");
+    assert!(
+        grants.json()[0]["last_used_at"].is_string(),
+        "{}",
+        grants.text()
+    );
+
+    // A second viewer gets their own token.
+    let mut alice_hub = w.hub.browser_sign_in("alice", ALICE_PASSWORD);
+    let (_, alice_space) = w.hub.open_space("viewer-token", "/", &alice_hub);
+    let answer = fixture(&w, "viewer-token", &alice_space, "/token/gh");
+    w.si.with(|s| {
+        s.account = Account {
+            id: "1001".into(),
+            name: "octo-alice".into(),
+        };
+    });
+    let consent = connect_then_consent(&w, &mut alice_hub, answer["body"]["url"].as_str().unwrap());
+    assert_eq!(decide(&w, &alice_hub, &consent, "agree").status, 303);
+    let answer = fixture(&w, "viewer-token", &alice_space, "/token/gh");
+    assert_eq!(answer["status"], 200, "{answer}");
+    assert_ne!(answer["body"]["access_token"].as_str().unwrap(), bob_token);
+    assert_eq!(answer["body"]["account"], "octo-alice");
+
+    // --- the connect page trusts nothing in its address ---
+    let good = local(&w, &url);
+    let other_space = w
+        .api("GET", "/api/v1/spaces/other-space", &alice, None)
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let this_space = w
+        .api("GET", "/api/v1/spaces/viewer-token", &alice, None)
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cleo_hub = {
+        add_user(&w, "cleo", "publisher", "cleo has a long password");
+        w.hub.browser_sign_in("cleo", "cleo has a long password")
+    };
+    // A space the user may not open.
+    let refused = page(&w, "GET", &good, &cleo_hub, None);
+    assert_eq!(refused.status, 404, "{}", refused.text());
+    // An integration not attached for viewers.
+    let refused = page(
+        &w,
+        "GET",
+        &good.replace("integration=gh", "integration=o2"),
+        &bob_hub,
+        None,
+    );
+    assert_eq!(refused.status, 403, "{}", refused.text());
+    // Another space's id with this space's address.
+    let refused = page(
+        &w,
+        "GET",
+        &good.replace(&this_space, &other_space),
+        &bob_hub,
+        None,
+    );
+    assert!(refused.status >= 400, "{}", refused.text());
+    // Bad `return` values.
+    for bad in ["%2F%2Fevil.example", "%2F%5Cevil", "%2Fa%0Ab"] {
+        let path = format!("{}&return={bad}", good.split("&return=").next().unwrap());
+        let refused = page(&w, "GET", &path, &bob_hub, None);
+        assert_eq!(refused.status, 400, "{bad}: {}", refused.text());
+        assert!(!refused.text().contains("evil.example\""));
+    }
+    // A forged consent for a space Cleo may not open stores nothing.
+    let forged = page(
+        &w,
+        "POST",
+        "/auth/consent",
+        &cleo_hub,
+        Some(&format!(
+            "space={this_space}&integration=gh&address=&return=%2F&decision=agree"
+        )),
+    );
+    assert_eq!(forged.status, 404, "{}", forged.text());
+
+    // --- identity tokens ---
+    let socket_token = |identity: Option<&str>| {
+        on_socket(
+            &socket,
+            "POST",
+            "/v1/integrations/gh/token",
+            &token_body(identity),
+        )
+    };
+    let (status, body) = socket_token(Some(&identity));
+    assert_eq!(status, 200, "{body}");
+    for bad in [
+        None,
+        Some(format!("{identity}x")),
+        Some(format!("x{identity}")),
+    ] {
+        let (status, body) = socket_token(bad.as_deref());
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (403, Some("integration.identity_invalid")),
+            "{body}"
+        );
+    }
+    // One issued for another space.
+    let (_, bob_other) = w.hub.open_space("other-space", "/", &bob_hub);
+    let elsewhere = fixture(&w, "other-space", &bob_other, "/")["identity"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, _) = socket_token(Some(&elsewhere));
+    assert_eq!(status, 403);
+    // The fixture without an identity token.
+    let answer = fixture(&w, "viewer-token", &bob_space, "/token/gh?identity=0");
+    assert_eq!(code_of(&answer), "integration.identity_invalid");
+
+    // --- not attached; forged requests; limits ---
+    let (status, body) = on_socket(
+        &socket,
+        "POST",
+        "/v1/integrations/o2/token",
+        &token_body(Some(&identity)),
+    );
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("integration.not_attached"))
+    );
+    let (status, _) = on_socket(&socket, "POST", "/v1/integrations/nosuch/token", b"{}");
+    assert_eq!(status, 403);
+    let (status, body) = on_socket(
+        &socket,
+        "POST",
+        "/v1/integrations/gh/token",
+        b"{\"identity\":1}",
+    );
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (400, Some("request.invalid"))
+    );
+    let (status, body) = on_socket(
+        &socket,
+        "POST",
+        "/v1/integrations/gh/token",
+        format!(r#"{{"identity":"{identity}","return":"//evil.example"}}"#).as_bytes(),
+    );
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (400, Some("request.invalid"))
+    );
+    let big = vec![b' '; 17 * 1024];
+    let (status, body) = on_socket(&socket, "POST", "/v1/integrations/gh/token", &big);
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (413, Some("request.too_large"))
+    );
+    std::thread::sleep(Duration::from_secs(3));
+    let statuses: Vec<u16> = (0..40)
+        .map(|_| on_socket(&socket, "GET", "/v1/space", b"").0)
+        .collect();
+    assert!(statuses.contains(&429), "{statuses:?}");
+    assert!(statuses.iter().take(15).all(|s| *s == 403), "{statuses:?}");
+    std::thread::sleep(Duration::from_secs(3));
+
+    // --- a restart of the Hub: the same socket answers again ---
+    w.hub.stop();
+    w.hub.start();
+    let answer = fixture(&w, "viewer-token", &bob_space, "/token/gh");
+    assert_eq!(answer["status"], 200, "{answer}\n{}", w.hub.log());
+
+    // --- G-5: each lapse stops the token ---
+    let bob = w.hub.token("bob");
+    let ask = || fixture(&w, "viewer-token", &bob_space, "/token/gh");
+    // Withdrawn.
+    let grant_id = w.api("GET", "/api/v1/users/me/grants", &bob, None).json()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let withdrawn = w
+        .cli(
+            "bob",
+            &["integrations", "grants", "--withdraw", &grant_id],
+            None,
+        )
+        .ok();
+    assert!(
+        withdrawn.stdout.contains("stays valid at the service"),
+        "{}",
+        withdrawn.stdout
+    );
+    assert_eq!(code_of(&ask()), "integration.consent_needed");
+    let agree_again = |w: &World, jar: &mut Jar| {
+        let url = ask()["body"]["url"].as_str().unwrap().to_owned();
+        let consent = connect_then_consent(w, jar, &url);
+        assert_eq!(decide(w, jar, &consent, "agree").status, 303);
+        assert_eq!(ask()["status"], 200);
+    };
+    agree_again(&w, &mut bob_hub);
+    // Another external account.
+    w.si.with(|s| {
+        s.account = Account {
+            id: "2003".into(),
+            name: "octo-bob-2".into(),
+        };
+    });
+    let started = page(&w, "POST", "/auth/integrations/gh/connect", &bob_hub, None);
+    bob_hub.take(&started);
+    let back = w.si.authorize(started.header("location").unwrap());
+    let confirm = page(&w, "GET", &local(&w, &back), &bob_hub, None);
+    bob_hub.take(&confirm);
+    assert_eq!(
+        page(&w, "POST", "/auth/integrations/gh/confirm", &bob_hub, None).status,
+        303
+    );
+    assert_eq!(code_of(&ask()), "integration.consent_needed");
+    agree_again(&w, &mut bob_hub);
+    // Other scopes for the same account.
+    w.si.with(|s| s.granted = Some("repo".into()));
+    let started = page(&w, "POST", "/auth/integrations/gh/connect", &bob_hub, None);
+    bob_hub.take(&started);
+    let back = w.si.authorize(started.header("location").unwrap());
+    let confirm = page(&w, "GET", &local(&w, &back), &bob_hub, None);
+    bob_hub.take(&confirm);
+    assert_eq!(
+        page(&w, "POST", "/auth/integrations/gh/confirm", &bob_hub, None).status,
+        303
+    );
+    assert_eq!(code_of(&ask()), "integration.consent_needed");
+    agree_again(&w, &mut bob_hub);
+    // Disconnected.
+    w.cli("bob", &["integrations", "disconnect", "gh"], None)
+        .ok();
+    assert_eq!(code_of(&ask()), "integration.not_connected");
+    agree_again(&w, &mut bob_hub);
+    // The integration's scopes change.
+    w.cli(
+        "admin",
+        &[
+            "admin",
+            "integrations",
+            "update",
+            "gh",
+            "--scope",
+            "repo",
+            "--scope",
+            "gist",
+        ],
+        None,
+    )
+    .ok();
+    assert_eq!(code_of(&ask()), "integration.reconnect_needed");
+    w.si.with(|s| s.granted = Some("repo gist".into()));
+    agree_again(&w, &mut bob_hub);
+    // Bob loses his access to the space; then his account is disabled.
+    w.hub
+        .cli(
+            "alice",
+            None,
+            &[
+                "access",
+                "revoke",
+                "--user",
+                "bob",
+                "--space",
+                "viewer-token",
+            ],
+            None,
+        )
+        .ok();
+    // The proxy refuses Bob now; his identity token is refused on the
+    // socket within the cache's time.
+    let (status, body) = w
+        .hub
+        .wait_for("the access to lapse", Duration::from_secs(10), || {
+            let answer = on_socket(
+                &socket,
+                "POST",
+                "/v1/integrations/gh/token",
+                &token_body(Some(&identity)),
+            );
+            (answer.0 != 200).then_some(answer)
+        });
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("integration.identity_invalid"))
+    );
+    grant_viewer(&w, "alice", "viewer-token", "bob");
+    let (_, bob_space) = w.hub.open_space("viewer-token", "/", &bob_hub);
+    let identity = fixture(&w, "viewer-token", &bob_space, "/")["identity"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, body) = on_socket(
+        &socket,
+        "POST",
+        "/v1/integrations/gh/token",
+        &token_body(Some(&identity)),
+    );
+    assert_eq!(status, 200, "{body}");
+    // Disabling the account also ends its sessions and content sessions.
+    w.cli(
+        "admin",
+        &["admin", "users", "update", "bob", "--disable"],
+        None,
+    )
+    .ok();
+    let (status, _) = w
+        .hub
+        .wait_for("the account to be off", Duration::from_secs(10), || {
+            let answer = on_socket(
+                &socket,
+                "POST",
+                "/v1/integrations/gh/token",
+                &token_body(Some(&identity)),
+            );
+            (answer.0 != 200).then_some(answer)
+        });
+    assert_eq!(status, 403);
+    // Detached; then the integration is removed.
+    w.cli(
+        "alice",
+        &["integrations", "detach", "viewer-token", "gh"],
+        None,
+    )
+    .ok();
+    let (status, body) = on_socket(
+        &socket,
+        "POST",
+        "/v1/integrations/gh/token",
+        &token_body(Some(&identity)),
+    );
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("integration.not_attached"))
+    );
+    w.cli(
+        "alice",
+        &[
+            "integrations",
+            "attach",
+            "viewer-token",
+            "gh",
+            "--as",
+            "viewer",
+        ],
+        None,
+    )
+    .ok();
+    w.cli(
+        "admin",
+        &["admin", "integrations", "delete", "gh", "--yes"],
+        None,
+    )
+    .ok();
+    let (status, _) = on_socket(
+        &socket,
+        "POST",
+        "/v1/integrations/gh/token",
+        &token_body(Some(&identity)),
+    );
+    assert_eq!(status, 403);
+    // --- G-8: no token outside the answers on Hub sockets ---
+    let mut outside = w.seen.0.borrow().clone();
+    // The fixture's answers carry tokens by design: they are the answers
+    // on the Hub socket, passed on.
+    outside = outside
+        .lines()
+        .filter(|l| !l.contains("\"access_token\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    outside.push_str(&w.hub.log());
+    assert_eq!(tokens_in(&outside), Vec::<String>::new());
+}
