@@ -9,6 +9,9 @@
 
 mod common;
 
+#[path = "common/types_dir.rs"]
+mod types_dir;
+
 use common::{ADMIN_PASSWORD, Hub, Ran, http};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -58,10 +61,7 @@ impl Site {
         let mut hub = Hub::new();
         // Not under `/tmp`, which every user of the host may write: the
         // Hub refuses a directory of types below such a directory.
-        let holder = tempfile::Builder::new()
-            .prefix("types")
-            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-            .unwrap();
+        let holder = types_dir::new();
         let types = holder.path().to_path_buf();
         std::fs::set_permissions(
             &types,

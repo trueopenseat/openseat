@@ -2,6 +2,9 @@
 //! a configuration, its routes are asked directly, and nothing is
 //! deployed. The check's child process is the real `openseat-hub` binary.
 
+#[path = "common/types_dir.rs"]
+mod types_dir;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
@@ -90,10 +93,7 @@ async fn fixture(before: impl FnOnce(&Path)) -> Fixture {
         .prefix("osh")
         .tempdir_in("/tmp")
         .unwrap();
-    let holder = tempfile::Builder::new()
-        .prefix("types")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .unwrap();
+    let holder = types_dir::new();
     let types = holder.path().to_path_buf();
     std::fs::set_permissions(&types, std::fs::Permissions::from_mode(0o755)).unwrap();
     before(&types);

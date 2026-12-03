@@ -409,6 +409,12 @@ pub async fn load(app: &App) -> Result<ReloadResponse, String> {
     })
 }
 
+/// Where a test puts a directory of content types; shared with the test
+/// programs.
+#[cfg(test)]
+#[path = "../tests/common/types_dir.rs"]
+mod types_dir;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,17 +422,9 @@ mod tests {
 
     const VALID: &str = "content_type()\n";
 
-    /// A directory this test's user is trusted for: beside the test
-    /// program, where no directory on the way is open to others as
-    /// `/tmp` is.
+    /// A directory this test's user is trusted for.
     fn dir() -> tempfile::TempDir {
-        let beside = std::env::current_exe().unwrap();
-        let dir = tempfile::Builder::new()
-            .prefix("types")
-            .tempdir_in(beside.parent().unwrap())
-            .unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        dir
+        types_dir::new()
     }
 
     fn write(dir: &Path, name: &str, text: &[u8], mode: u32) {
