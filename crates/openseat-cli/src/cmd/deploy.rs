@@ -9,6 +9,7 @@ use openseat_types::api::deployments::{
     CreateDeployment, Deployment, DeploymentLogEvent, DeploymentLogQuery, DeploymentState,
     PhaseStatus, ResultEvent, deployment_path, deployments_path, log_path,
 };
+use openseat_types::api::sources::{ExpectedSource, Source, source_path};
 use openseat_types::api::spaces::{self, CreateSpace, Space, SpaceState, space_path};
 use openseat_types::api::{ErrorBody, Method, Phase};
 use openseat_types::error::{Error, ErrorCode};
@@ -36,6 +37,26 @@ pub struct DeployArgs {
     /// Write the bundle to a file and stop; nothing is sent.
     #[arg(long, short, value_name = "FILE")]
     output: Option<PathBuf>,
+    /// Deploy the space's Git source instead of the directory: the Hub
+    /// fetches it with your connection. Asks first, showing the source.
+    #[arg(long, conflicts_with_all = ["output", "follow"])]
+    from_source: bool,
+    /// With --from-source: the space, instead of the one openseat.toml names.
+    #[arg(long, requires = "from_source")]
+    space: Option<String>,
+    /// With --from-source: deploy the source as it is now without asking.
+    #[arg(long, requires = "from_source")]
+    accept_source: bool,
+    /// With --from-source: the repository the source must have, else
+    /// nothing is deployed. Give all three --expect options, for scripts.
+    #[arg(long, value_name = "REPOSITORY", requires_all = ["from_source", "expect_ref", "expect_path"])]
+    expect_repository: Option<String>,
+    /// With --from-source: the branch or tag the source must have.
+    #[arg(long = "expect-ref", value_name = "REF", requires_all = ["from_source", "expect_repository", "expect_path"])]
+    expect_ref: Option<String>,
+    /// With --from-source: the path the source must have (`.` for the root).
+    #[arg(long, value_name = "PATH", requires_all = ["from_source", "expect_repository", "expect_ref"])]
+    expect_path: Option<String>,
 }
 
 /// The last lines of output kept for the report of a failure.
@@ -341,6 +362,10 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
         return follow(ctx, &client, &deployment, false);
     }
 
+    if args.from_source {
+        return deploy_from_source(ctx, &args);
+    }
+
     // Everything that can be checked here is checked before the upload.
     let file = read_project(&args.dir)?;
     check_locally(&file)?;
@@ -435,6 +460,85 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
         },
         None,
     )?;
+    if args.detach {
+        ctx.out.emit(&deployment, || {
+            println!("{}", follow_hint(deployment.id));
+        });
+        return Ok(());
+    }
+    follow(ctx, &client, &deployment, had_version)
+}
+
+/// `deploy --from-source`: the Hub fetches the space's Git source with
+/// the caller's connection and deploys it, if the source is still the one
+/// the caller saw (B7).
+fn deploy_from_source(ctx: &Ctx, args: &DeployArgs) -> Result<()> {
+    let space = match &args.space {
+        Some(name) => super::space_name(Some(name))?,
+        None => read_project(&args.dir)?.space.name,
+    };
+    let client = ctx.client()?;
+    let expected = match (&args.expect_repository, &args.expect_ref, &args.expect_path) {
+        (Some(repository), Some(git_ref), Some(path)) => ExpectedSource {
+            repository: repository.clone(),
+            git_ref: git_ref.clone(),
+            path: path.clone(),
+        },
+        _ => {
+            let source: Source = client.get(&source_path(&space))?;
+            let shown = format!(
+                "{} `{}` at `{}`, path `{}` (set by {})",
+                output::clean(&source.integration),
+                output::clean(&source.repository),
+                output::clean(&source.git_ref),
+                output::clean(&source.path),
+                output::clean(&source.set_by),
+            );
+            if !args.accept_source {
+                if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                    return Err(Failure::usage(format!(
+                        "the source of `{space}` is {shown}; confirm it with --accept-source, \
+                         or give --expect-repository, --expect-ref and --expect-path"
+                    )));
+                }
+                if !output::confirm(&format!("Deploy `{space}` from {shown}?")) {
+                    return Err(Failure::usage("not confirmed; nothing was deployed"));
+                }
+            }
+            ExpectedSource {
+                repository: source.repository,
+                git_ref: source.git_ref,
+                path: source.path,
+            }
+        }
+    };
+    let had_version = client
+        .get::<Space>(&space_path(&space))?
+        .active_version
+        .is_some();
+    ctx.out.progress(&format!(
+        "Fetching `{}` at `{}` on the Hub...",
+        output::clean(&expected.repository),
+        output::clean(&expected.git_ref)
+    ));
+    let deployment: Deployment = client.call(
+        Method::Post,
+        &deployments_path(&space),
+        &CreateDeployment {
+            bundle_id: None,
+            from_source: Some(expected),
+            wait: args.wait,
+        },
+        None,
+    )?;
+    if let Some(source) = &deployment.source {
+        ctx.out.progress(&format!(
+            "Deploying commit {} of `{}` at `{}`.",
+            output::clean(&source.commit),
+            output::clean(&source.repository),
+            output::clean(&source.git_ref)
+        ));
+    }
     if args.detach {
         ctx.out.emit(&deployment, || {
             println!("{}", follow_hint(deployment.id));

@@ -176,14 +176,16 @@ fn concrete(template: &str) -> String {
         .replace("{number}", "1")
         .replace("{secret}", "A_NAME")
         .replace("{value}", "an-alias")
+        .replace("{integration}", "nothing-here")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_route_of_the_api_is_mounted() {
     let fixture = fixture().await;
     // 48 of stage 1 and sign-in, the six of runs and outputs, the four
-    // of addresses, and the two of operator content types.
-    assert_eq!(ROUTES.len(), 60);
+    // of addresses, the two of operator content types, and the eleven of
+    // integrations and sources.
+    assert_eq!(ROUTES.len(), 71);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];
@@ -216,12 +218,14 @@ async fn every_route_of_the_api_is_mounted() {
             route.method,
             route.path
         );
-        // A `404` here is a handler saying that the made-up space, user or
-        // deployment does not exist, in the API's own shape.
+        // A `404` here is a handler saying that the made-up space, user,
+        // deployment or integration does not exist, in the API's own shape.
         if answer.status == StatusCode::NOT_FOUND {
-            assert_eq!(
-                answer.error.as_deref(),
-                Some("request.not_found"),
+            assert!(
+                matches!(
+                    answer.error.as_deref(),
+                    Some("request.not_found" | "integration.not_found")
+                ),
                 "{} {}",
                 route.method,
                 route.path
