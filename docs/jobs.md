@@ -180,6 +180,11 @@ its memory, or whose output was refused or too large is never tried again:
 the same would happen. The render of a deployment is not tried again; the
 deployment fails.
 
+A script with `retries` must be safe to run again. A run that failed or was
+lost may have done part of its work, such as sending mail or writing to a
+database, before it ended, and the retry does it again from the start.
+Check first whether the work is already done, or leave `retries` at `0`.
+
 These settings can be changed without a deployment, with
 `openseat settings set`. No render follows a change of settings.
 
