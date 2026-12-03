@@ -360,13 +360,12 @@ impl<S: Store + 'static> Deployer<S> {
     /// The space's primary address, as stored: the one its instances are
     /// told in `OPENSEAT_URL`.
     pub(crate) async fn primary_address(&self, space: &Space) -> Result<PrimaryAddress> {
-        use openseat_types::api::addresses::AddressKind;
         let addresses = self.inner.store.addresses_of_space(space.id).await?;
         Ok(addresses.into_iter().find(|a| a.is_primary).map_or_else(
             || PrimaryAddress::generated(space.name.as_str()),
             |a| PrimaryAddress {
-                value: a.value.to_string(),
-                alias: a.kind == AddressKind::Alias,
+                value: a.value.clone(),
+                kind: a.kind,
             },
         ))
     }

@@ -16,13 +16,14 @@ use crate::{Deployer, KnownChange, locked};
 use openseat_dispatch::{ChangeHandle, Gate};
 use openseat_secrets::secret_binding;
 use openseat_store::model::{
-    Address, AliasAdded, Change, ChangeKind, ChangeState, SecretChange, Space, SpaceKind, Version,
+    Address, AddressAdded, Change, ChangeKind, ChangeState, SecretChange, Space, SpaceKind, Version,
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::ErrorBody;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::runs::RunTrigger;
 use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::domain::DomainName;
 use openseat_types::id::{AddressId, ChangeId, SpaceId, SpaceName, UserId};
 use openseat_types::plan::{PLAN_VERSION, Plan, Readiness, Routing, SlotUnit};
 use openseat_types::project::Visibility;
@@ -63,7 +64,7 @@ enum Work {
     Restart,
     /// Makes the address with this value the primary one.
     Primary {
-        value: SpaceName,
+        value: String,
     },
 }
 
@@ -413,8 +414,8 @@ impl<S: Store + 'static> Deployer<S> {
                         secrets,
                         space.secrets_revision,
                         PrimaryAddress {
-                            value: address.value.to_string(),
-                            alias: address.kind == AddressKind::Alias,
+                            value: address.value.clone(),
+                            kind: address.kind,
                         },
                     )
                     .await?;
@@ -869,12 +870,12 @@ impl<S: Store + 'static> Deployer<S> {
         self.inner
             .config
             .address
-            .url(address.value.as_str(), address.kind == AddressKind::Alias)
+            .url(address.value.as_str(), address.kind)
     }
 
     /// The address of the space with this value.
-    async fn address_of(&self, space: &Space, value: &SpaceName) -> Result<Address> {
-        let found = self.inner.store.address_by_value(value.as_str()).await?;
+    async fn address_of(&self, space: &Space, value: &str) -> Result<Address> {
+        let found = self.inner.store.address_by_value(value).await?;
         found.filter(|a| a.space_id == space.id).ok_or_else(|| {
             Error::new(
                 ErrorCode::RequestNotFound,
@@ -883,11 +884,11 @@ impl<S: Store + 'static> Deployer<S> {
         })
     }
 
-    async fn store_primary(&self, space: &Space, value: &SpaceName) -> Result<Address> {
+    async fn store_primary(&self, space: &Space, value: &str) -> Result<Address> {
         let stored = self
             .inner
             .store
-            .set_primary_address(space.id, value.as_str(), self.now())
+            .set_primary_address(space.id, value, self.now())
             .await?;
         stored.ok_or_else(|| {
             Error::new(
@@ -935,13 +936,13 @@ impl<S: Store + 'static> Deployer<S> {
             revision: 1,
             space_id,
             kind: AddressKind::Alias,
-            value: value.clone(),
+            value: value.to_string(),
             is_primary: false,
         };
         let limit = inner.config.aliases_per_space;
-        match inner.store.insert_alias(&alias, limit).await {
-            Ok(AliasAdded::Added) => {}
-            Ok(AliasAdded::LimitReached) => {
+        match inner.store.insert_address(&alias, limit).await {
+            Ok(AddressAdded::Added) => {}
+            Ok(AddressAdded::LimitReached) => {
                 return Err(Error::new(
                     ErrorCode::ConflictAddressLimit,
                     format!(
@@ -967,23 +968,88 @@ impl<S: Store + 'static> Deployer<S> {
             space_id,
             Some(user),
             None,
-            json!({ "address": value.as_str() }),
+            json!({ "address": value.as_str(), "kind": "alias" }),
         );
         Ok(alias)
     }
 
-    /// Removes an alias of the space. It stops serving at once, and the
-    /// content sessions issued for it end.
+    /// Adds a custom domain to the space. The caller has checked that the
+    /// name may be attached. It serves once a certificate covers it, or at
+    /// once where TLS ends in front of the Hub. With `make_primary` it
+    /// becomes the primary address: the instances are replaced by the usual
+    /// sequence, which the returned change follows.
+    ///
+    /// Errors: `conflict.address_taken` when the name is an address
+    /// already, of this space or another; `conflict.address_limit` when the
+    /// space has as many domains as `limits.domains_per_space` allows.
+    pub async fn add_domain(
+        &self,
+        space_id: SpaceId,
+        user: UserId,
+        value: &DomainName,
+        make_primary: bool,
+    ) -> Result<(Address, Option<Change>)> {
+        let inner = &self.inner;
+        let space = self.space(space_id).await?;
+        let now = self.now();
+        let domain = Address {
+            id: AddressId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            space_id,
+            kind: AddressKind::Domain,
+            value: value.to_string(),
+            is_primary: false,
+        };
+        let limit = inner.config.domains_per_space;
+        match inner.store.insert_address(&domain, limit).await {
+            Ok(AddressAdded::Added) => {}
+            Ok(AddressAdded::LimitReached) => {
+                return Err(Error::new(
+                    ErrorCode::ConflictAddressLimit,
+                    format!(
+                        "space `{}` has {limit} custom domains already, which is as many as \
+                         this server allows (`limits.domains_per_space`). Remove one first",
+                        space.name
+                    ),
+                ));
+            }
+            Err(StoreError::NameTaken) => {
+                return Err(Error::new(
+                    ErrorCode::ConflictAddressTaken,
+                    format!("`{value}` is an address of a space already; an address belongs to one space"),
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.event(
+            "space.address_added",
+            space_id,
+            Some(user),
+            None,
+            json!({ "address": value.as_str(), "kind": "domain" }),
+        );
+        let change = if make_primary {
+            Some(self.set_primary_address(space_id, user, value.as_str()).await?)
+        } else {
+            None
+        };
+        Ok((domain, change))
+    }
+
+    /// Removes an alias or a custom domain of the space. It stops serving
+    /// at once, and the content sessions issued for it end.
     ///
     /// Errors: `request.not_found` when the space has no such address;
     /// `request.invalid` for the address made from the space's name, which
     /// cannot be removed, and for the primary address, which the space's
     /// instances were told: another address is made primary first.
-    pub async fn remove_alias(
+    pub async fn remove_address(
         &self,
         space_id: SpaceId,
         user: UserId,
-        value: &SpaceName,
+        value: &str,
     ) -> Result<()> {
         let space = self.space(space_id).await?;
         // Under the gate, so that the alias does not become primary
@@ -1013,7 +1079,7 @@ impl<S: Store + 'static> Deployer<S> {
         let removed = self
             .inner
             .store
-            .delete_alias(space_id, value.as_str(), self.now())
+            .delete_address(space_id, value, self.now())
             .await?;
         if removed.is_none() {
             return Err(Error::new(
@@ -1026,7 +1092,7 @@ impl<S: Store + 'static> Deployer<S> {
             space_id,
             Some(user),
             None,
-            json!({ "address": value.as_str() }),
+            json!({ "address": value, "kind": address.kind.as_str() }),
         );
         Ok(())
     }
@@ -1041,7 +1107,7 @@ impl<S: Store + 'static> Deployer<S> {
         &self,
         space_id: SpaceId,
         user: UserId,
-        value: &SpaceName,
+        value: &str,
     ) -> Result<Change> {
         let space = self.space(space_id).await?;
         self.address_of(&space, value).await?;
@@ -1050,7 +1116,7 @@ impl<S: Store + 'static> Deployer<S> {
             user,
             ChangeKind::Address,
             Work::Primary {
-                value: value.clone(),
+                value: value.to_owned(),
             },
         )
         .await

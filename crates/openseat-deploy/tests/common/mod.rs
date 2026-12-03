@@ -284,6 +284,7 @@ pub fn config() -> DeployConfig {
             .collect(),
         runs: RunLimits::default(),
         aliases_per_space: 5,
+        domains_per_space: 3,
     }
 }
 

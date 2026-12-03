@@ -99,7 +99,7 @@ async fn a_space_has_the_address_of_its_name_and_aliases_can_be_added_and_remove
     assert!(hub.stops().is_empty());
 
     hub.deployer
-        .remove_alias(space.id, hub.user, &name("shop"))
+        .remove_address(space.id, hub.user, "shop")
         .await
         .unwrap();
     assert_eq!(values(&hub, &space).await.len(), 1);
@@ -109,13 +109,13 @@ async fn a_space_has_the_address_of_its_name_and_aliases_can_be_added_and_remove
     // What is not an alias of this space cannot be removed.
     let gone = hub
         .deployer
-        .remove_alias(space.id, hub.user, &name("shop"))
+        .remove_address(space.id, hub.user, "shop")
         .await
         .unwrap_err();
     assert_eq!(gone.code, ErrorCode::RequestNotFound);
     let generated = hub
         .deployer
-        .remove_alias(space.id, hub.user, &name("sales"))
+        .remove_address(space.id, hub.user, "sales")
         .await
         .unwrap_err();
     assert_eq!(generated.code, ErrorCode::RequestInvalid);
@@ -242,7 +242,7 @@ async fn a_sixth_alias_is_refused_and_the_limit_is_the_operator_s() {
     assert_eq!(values(&hub, &space).await.len(), 6);
     // Removing one makes room for one.
     hub.deployer
-        .remove_alias(space.id, hub.user, &name("alias-3"))
+        .remove_address(space.id, hub.user, "alias-3")
         .await
         .unwrap();
     hub.deployer
@@ -280,7 +280,7 @@ async fn the_primary_address_is_what_a_new_instance_is_told_and_can_return_to_th
 
     let change = hub
         .deployer
-        .set_primary_address(space.id, hub.user, &name("shop"))
+        .set_primary_address(space.id, hub.user, "shop")
         .await
         .unwrap();
     assert_eq!(change.kind, ChangeKind::Address);
@@ -309,7 +309,7 @@ async fn the_primary_address_is_what_a_new_instance_is_told_and_can_return_to_th
     // The primary address cannot be removed from under the instances.
     let error = hub
         .deployer
-        .remove_alias(space.id, hub.user, &name("shop"))
+        .remove_address(space.id, hub.user, "shop")
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::RequestInvalid);
@@ -318,7 +318,7 @@ async fn the_primary_address_is_what_a_new_instance_is_told_and_can_return_to_th
     // Back to the address made from the name.
     let change = hub
         .deployer
-        .set_primary_address(space.id, hub.user, &name("sales"))
+        .set_primary_address(space.id, hub.user, "sales")
         .await
         .unwrap();
     hub.succeeded(&change).await;
@@ -333,7 +333,7 @@ async fn the_primary_address_is_what_a_new_instance_is_told_and_can_return_to_th
     );
     // Now the alias can go.
     hub.deployer
-        .remove_alias(space.id, hub.user, &name("shop"))
+        .remove_address(space.id, hub.user, "shop")
         .await
         .unwrap();
 
@@ -342,7 +342,7 @@ async fn the_primary_address_is_what_a_new_instance_is_told_and_can_return_to_th
     for missing in ["shop", "other", "nothing"] {
         let error = hub
             .deployer
-            .set_primary_address(space.id, hub.user, &name(missing))
+            .set_primary_address(space.id, hub.user, missing)
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::RequestNotFound, "{missing}");
@@ -364,7 +364,7 @@ async fn a_primary_address_whose_instance_does_not_start_is_not_stored() {
         .push_behaviour(openseat_exec::fake::Behaviour::ExitsAtStart { code: 3 });
     let change = hub
         .deployer
-        .set_primary_address(space.id, hub.user, &name("shop"))
+        .set_primary_address(space.id, hub.user, "shop")
         .await
         .unwrap();
     let ended = hub.finish_change(&change).await;
@@ -394,7 +394,7 @@ async fn a_space_that_is_not_deployed_takes_a_new_primary_address_at_once() {
         .unwrap();
     let change = hub
         .deployer
-        .set_primary_address(space.id, hub.user, &name("shop"))
+        .set_primary_address(space.id, hub.user, "shop")
         .await
         .unwrap();
     hub.succeeded(&change).await;
@@ -440,7 +440,7 @@ async fn in_host_mode_an_instance_is_told_the_prefix_of_its_primary_address() {
     );
     let change = hub
         .deployer
-        .set_primary_address(space.id, hub.user, &name("shop"))
+        .set_primary_address(space.id, hub.user, "shop")
         .await
         .unwrap();
     hub.succeeded(&change).await;
@@ -677,4 +677,83 @@ async fn one_instance_per_user_is_refused_on_a_script_or_a_document() {
     assert_eq!(error.code, ErrorCode::SettingsInvalid);
     assert!(error.message.contains("no user"), "{}", error.message);
     assert_eq!(hub.reload(space.id).await.settings.session.identity, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_custom_domain_is_counted_apart_and_can_become_the_primary_address() {
+    let hub = Hub::with(host_mode()).await;
+    let space = deployed(&hub, "sales").await;
+    let first = only_ready(&hub, &space);
+    let domain = |text: &str| -> openseat_types::domain::DomainName { text.parse().unwrap() };
+
+    let (added, change) = hub
+        .deployer
+        .add_domain(space.id, hub.user, &domain("sales.example.org"), true)
+        .await
+        .unwrap();
+    assert_eq!(added.kind, AddressKind::Domain);
+    assert_eq!(
+        hub.deployer.address_url(&added),
+        "https://sales.example.org/"
+    );
+    let event = hub.events.last("space.address_added").unwrap();
+    assert_eq!(event.detail["address"], "sales.example.org");
+    assert_eq!(event.detail["kind"], "domain");
+    // Made primary by the usual sequence: the new instance is told the
+    // domain, at its root.
+    let change = change.expect("the domain is made primary");
+    hub.succeeded(&change).await;
+    let second = replaced(&hub, &space, &first).await;
+    let spec = hub.spec_of(&second);
+    assert_eq!(spec.env["OPENSEAT_URL"], "https://sales.example.org/");
+    assert_eq!(spec.env["OPENSEAT_BASE_PATH"], "");
+
+    // Without it, a further domain changes nothing that runs.
+    let (_, none) = hub
+        .deployer
+        .add_domain(space.id, hub.user, &domain("b.example.org"), false)
+        .await
+        .unwrap();
+    assert!(none.is_none());
+    hub.deployer
+        .add_domain(space.id, hub.user, &domain("c.example.org"), false)
+        .await
+        .unwrap();
+    // The limit counts domains, not aliases.
+    let error = hub
+        .deployer
+        .add_domain(space.id, hub.user, &domain("d.example.org"), false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ConflictAddressLimit);
+    assert!(error.message.contains("limits.domains_per_space"));
+    hub.deployer
+        .add_alias(space.id, hub.user, &name("shop"))
+        .await
+        .unwrap();
+    // A name of another space is taken.
+    let other = hub.space("other").await;
+    let error = hub
+        .deployer
+        .add_domain(other.id, hub.user, &domain("b.example.org"), false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ConflictAddressTaken);
+
+    // The primary domain is not removed; another is, with an event that
+    // names its kind.
+    let error = hub
+        .deployer
+        .remove_address(space.id, hub.user, "sales.example.org")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RequestInvalid);
+    hub.deployer
+        .remove_address(space.id, hub.user, "c.example.org")
+        .await
+        .unwrap();
+    let event = hub.events.last("space.address_removed").unwrap();
+    assert_eq!(event.detail["address"], "c.example.org");
+    assert_eq!(event.detail["kind"], "domain");
+    assert_eq!(event.actor_id, Some(hub.user));
 }

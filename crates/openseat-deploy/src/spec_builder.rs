@@ -581,6 +581,7 @@ mod tests {
                 .collect(),
             runs: crate::config::RunLimits::default(),
             aliases_per_space: 5,
+            domains_per_space: 3,
         }
     }
 

@@ -3,6 +3,7 @@
 use crate::bundle::BundleLimits;
 use openseat_content::Platform;
 use openseat_exec::Protection;
+use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::meta::ContentMode;
 use openseat_types::config::HubConfig;
 use openseat_types::settings::{OperatorLimits, ServerDefaults};
@@ -28,9 +29,9 @@ pub enum AddressRule {
 /// `OPENSEAT_URL`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrimaryAddress {
-    /// The address's value: the space's name, or an alias.
+    /// The address's value: the space's name, an alias or a domain.
     pub value: String,
-    pub alias: bool,
+    pub kind: AddressKind,
 }
 
 impl PrimaryAddress {
@@ -38,7 +39,7 @@ impl PrimaryAddress {
     pub fn generated(name: &str) -> Self {
         Self {
             value: name.to_owned(),
-            alias: false,
+            kind: AddressKind::Generated,
         }
     }
 }
@@ -55,6 +56,19 @@ pub struct SpaceAddress {
 impl AddressRule {
     pub fn address(&self, address: &PrimaryAddress) -> SpaceAddress {
         let value = address.value.as_str();
+        if address.kind == AddressKind::Domain {
+            // A custom domain is a host of its own, served at its root,
+            // with the scheme and the port of the other addresses.
+            let (scheme, port) = self.scheme_and_port();
+            let host = match port {
+                Some(port) => format!("{value}:{port}"),
+                None => value.to_owned(),
+            };
+            return SpaceAddress {
+                url: format!("{scheme}://{host}/"),
+                base_path: String::new(),
+            };
+        }
         let (origin, base_path) = match self {
             AddressRule::Subdomain { scheme, domain } => {
                 return SpaceAddress {
@@ -66,7 +80,9 @@ impl AddressRule {
                 origin,
                 openseat_types::api::meta::same_origin_base_path(value),
             ),
-            AddressRule::Host { origin } if address.alias => (origin, format!("/{value}")),
+            AddressRule::Host { origin } if address.kind == AddressKind::Alias => {
+                (origin, format!("/{value}"))
+            }
             AddressRule::Host { origin } => (
                 origin,
                 openseat_types::api::meta::same_origin_base_path(value),
@@ -78,11 +94,27 @@ impl AddressRule {
         }
     }
 
+    /// The scheme of the addresses of spaces, and their port when it is
+    /// not the scheme's own.
+    fn scheme_and_port(&self) -> (&str, Option<&str>) {
+        let (scheme, authority) = match self {
+            AddressRule::Subdomain { scheme, domain } => (scheme.as_str(), domain.as_str()),
+            AddressRule::SameOrigin { origin } | AddressRule::Host { origin } => origin
+                .split_once("://")
+                .unwrap_or(("https", origin.as_str())),
+        };
+        let port = authority
+            .rsplit_once(':')
+            .map(|(_, port)| port)
+            .filter(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+        (scheme, port)
+    }
+
     /// The URL of any address of a space, as the API shows it.
-    pub fn url(&self, value: &str, alias: bool) -> String {
+    pub fn url(&self, value: &str, kind: AddressKind) -> String {
         self.address(&PrimaryAddress {
             value: value.to_owned(),
-            alias,
+            kind,
         })
         .url
     }
@@ -160,6 +192,8 @@ pub struct DeployConfig {
     pub runs: RunLimits,
     /// `limits.aliases_per_space`: aliases one space may have.
     pub aliases_per_space: u32,
+    /// `limits.domains_per_space`: custom domains one space may have.
+    pub domains_per_space: u32,
 }
 
 /// The server's limits on runs of jobs, and the times the runner keeps.
@@ -316,6 +350,7 @@ impl DeployConfig {
                 ..RunLimits::default()
             },
             aliases_per_space: config.limits.aliases_per_space,
+            domains_per_space: config.limits.domains_per_space,
         }
     }
 }
@@ -333,7 +368,7 @@ mod tests {
         let sales = PrimaryAddress::generated("sales");
         let shop = PrimaryAddress {
             value: "shop".into(),
-            alias: true,
+            kind: AddressKind::Alias,
         };
         assert_eq!(sub.address(&shop).url, "https://shop.apps.example.com/");
         assert!(!sub.under_prefix());
@@ -356,7 +391,7 @@ mod tests {
             }
         );
         assert_eq!(
-            host.url("shop", true),
+            host.url("shop", AddressKind::Alias),
             "https://apps.example-apps.com/shop/"
         );
         assert!(host.under_prefix());
@@ -382,6 +417,43 @@ mod tests {
     }
 
     #[test]
+    fn a_domain_is_served_at_its_root_with_the_scheme_and_port_of_the_others() {
+        let domain = PrimaryAddress {
+            value: "sales.example.org".into(),
+            kind: AddressKind::Domain,
+        };
+        let sub = AddressRule::Subdomain {
+            scheme: "https".into(),
+            domain: "apps.example.com".into(),
+        };
+        assert_eq!(
+            sub.address(&domain),
+            SpaceAddress {
+                url: "https://sales.example.org/".into(),
+                base_path: String::new(),
+            }
+        );
+        let dev = AddressRule::Subdomain {
+            scheme: "http".into(),
+            domain: "apps.test:8080".into(),
+        };
+        assert_eq!(
+            dev.url("sales.example.org", AddressKind::Domain),
+            "http://sales.example.org:8080/"
+        );
+        let host = AddressRule::Host {
+            origin: "https://apps.example-apps.com:8443".into(),
+        };
+        assert_eq!(
+            host.address(&domain),
+            SpaceAddress {
+                url: "https://sales.example.org:8443/".into(),
+                base_path: String::new(),
+            }
+        );
+    }
+
+    #[test]
     fn the_server_configuration_gives_limits_and_protections() {
         let mut hub = HubConfig::default();
         hub.content.domain = Some("apps.example.com".into());
@@ -394,7 +466,7 @@ mod tests {
         assert_eq!(config.bundle_limits.archive_bytes, 1 << 30);
         assert_eq!(config.default_env["HTTPS_PROXY"], "http://proxy:3128");
         assert_eq!(
-            config.address.url("a", false),
+            config.address.url("a", AddressKind::Generated),
             "https://a.apps.example.com/"
         );
         assert_eq!(config.aliases_per_space, 5);
