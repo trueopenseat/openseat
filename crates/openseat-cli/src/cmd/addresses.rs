@@ -146,17 +146,32 @@ pub fn run(ctx: &Ctx, args: AddressesArgs) -> Result<()> {
         AddressesCommand::Remove { space, alias } => {
             let name = space_name(Some(&space))?;
             let alias = any_address(&alias)?;
-            ctx.client()?.send(
+            let client = ctx.client()?;
+            client.send(
                 Method::Delete,
                 &address_path(&name, &alias),
                 Payload::Empty,
                 None,
                 Auth::Token,
             )?;
-            ctx.out
-                .emit(&serde_json::json!({ "removed": alias.as_str() }), || {
+            let stopped = viewer_tokens_stopped(&client, &name);
+            ctx.out.emit(
+                &serde_json::json!({
+                    "removed": alias.as_str(),
+                    "viewer_tokens_stopped": stopped,
+                }),
+                || {
                     println!("`{alias}` is no longer an address of `{name}`.");
-                });
+                    if stopped {
+                        eprintln!(
+                            "note: `{name}` has no custom domain left. In `host` mode the Hub \
+                             no longer hands out the tokens of its viewers for the integrations \
+                             attached to it for viewers, until it has a custom domain again (or \
+                             detach them with `openseat integrations detach`)."
+                        );
+                    }
+                },
+            );
             Ok(())
         }
         AddressesCommand::SetPrimary {
@@ -227,4 +242,23 @@ fn add_domain(ctx: &Ctx, space: &str, text: &str) -> Result<()> {
         }
     });
     Ok(())
+}
+
+/// Whether removing an address left a space in `host` mode without a
+/// custom domain while an integration is attached to it for viewers: the
+/// Hub then refuses their tokens (B12). `false` when it cannot be told.
+fn viewer_tokens_stopped(client: &crate::client::Client, name: &SpaceName) -> bool {
+    use openseat_types::api::hub_socket::{AttachedAs, Attachment, attachments_path};
+    if client.meta.content_mode != ContentMode::Host {
+        return false;
+    }
+    let Ok(addresses) = client.get::<Vec<Address>>(&addresses_path(name)) else {
+        return false;
+    };
+    if addresses.iter().any(|a| a.kind == AddressKind::Domain) {
+        return false;
+    }
+    client
+        .get::<Vec<Attachment>>(&attachments_path(name.as_str()))
+        .is_ok_and(|list| list.iter().any(|a| a.attached_as == AttachedAs::Viewer))
 }

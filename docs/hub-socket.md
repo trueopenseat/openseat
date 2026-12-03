@@ -186,7 +186,7 @@ nothing beyond what the space's environment has.
 
 | As | Who | Further rule |
 | --- | --- | --- |
-| `viewer` | The space's owner | The integration is of kind `user`. In `host` mode the space must have a custom domain, because any other space on the content host could otherwise act as the viewer towards this one. |
+| `viewer` | The space's owner | The integration is of kind `user`. In `host` mode the space must have a custom domain, because any other space on the content host could otherwise act as the viewer towards this one. This is checked again at every token request and on the connect and consent pages: once the space's last domain is removed, its viewers' tokens are refused with `integration.not_attached` until it has one again, and `openseat addresses remove` says so. |
 | `service` | An administrator | The integration is of kind `service`. |
 | `owner` | The space's owner | The integration is of kind `user`; the space is a script or a document; the owner has a working connection. Attaching approves the space's state as it is. |
 

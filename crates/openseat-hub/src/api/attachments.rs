@@ -89,6 +89,28 @@ async fn has_domain(app: &App, space: &Space) -> ApiResult<bool> {
         .any(|a| a.kind == AddressKind::Domain))
 }
 
+/// Why an attachment for viewers cannot be used now, if it cannot: in
+/// `host` mode the space must have a custom domain (B12), and the last
+/// one may have been removed since the integration was attached. Checked
+/// at every token request and on the connect and consent pages.
+pub async fn viewer_attachment_problem(
+    app: &App,
+    space: &Space,
+) -> Result<Option<String>, StoreError> {
+    if app.config.content.mode != ContentMode::Host {
+        return Ok(None);
+    }
+    let addresses = app.store.addresses_of_space(space.id).await?;
+    if addresses.iter().any(|a| a.kind == AddressKind::Domain) {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "space `{}` is served on the content host, where any other space could act as its \
+         viewers, so it cannot use an integration for them until it has a custom domain again",
+        space.name
+    )))
+}
+
 pub async fn attach(
     State(app): State<Arc<App>>,
     caller: Caller,

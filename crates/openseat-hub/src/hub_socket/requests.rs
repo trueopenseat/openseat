@@ -171,6 +171,12 @@ async fn token(
         .ok_or_else(|| not_attached(name))?;
     match attachment.attached_as {
         AttachedAs::Viewer => {
+            // B12 holds now, not only when the integration was attached.
+            if let Some(why) =
+                crate::api::attachments::viewer_attachment_problem(app, &space).await?
+            {
+                return Err(refuse(ErrorCode::IntegrationNotAttached, why));
+            }
             viewer_token(
                 app,
                 &space,

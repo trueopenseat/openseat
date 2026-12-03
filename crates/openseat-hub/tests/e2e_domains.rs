@@ -1261,3 +1261,103 @@ fn check_warns_when_a_listed_suffix_is_also_the_suffix_of_the_hub_host() {
         check.all()
     );
 }
+
+/// B12 holds at every use, not only when attaching: in `host` mode an
+/// integration for viewers needs a custom domain when it is attached, on
+/// the connect page, and once the last domain is removed the CLI says the
+/// viewers' tokens stop.
+#[test]
+fn in_host_mode_an_integration_for_viewers_needs_a_custom_domain_whenever_it_is_used() {
+    let hub = started(Hub::with_config(|dir, port| {
+        behind_proxy(
+            dir,
+            port,
+            &format!("mode = \"host\"\nhost = \"{CONTENT_HOST}\""),
+        )
+    }));
+    let admin = hub.token("admin");
+    let made = hub.api(
+        "POST",
+        "/api/v1/integrations",
+        Some(&admin),
+        Some(
+            r#"{"name":"gh","template":"github","kind":"user","client_id":"gh-client","client_secret":"a secret of the test","scopes":["repo"]}"#,
+        ),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    let alice = hub.token("alice");
+    let attach = || {
+        hub.api(
+            "PUT",
+            &format!("/api/v1/spaces/{SPACE}/integrations/gh"),
+            Some(&alice),
+            Some(r#"{"as":"viewer"}"#),
+        )
+    };
+    let refused = attach();
+    assert_eq!(
+        (refused.status, code_of(&refused).as_str()),
+        (409, "integration.attach_refused"),
+        "{}",
+        refused.text()
+    );
+    assert_eq!(add_domain(&hub, SPACE, SALES, &alice).status, 201);
+    let attached = attach();
+    assert_eq!(attached.status, 200, "{}", attached.text());
+    let space_id = hub
+        .api(
+            "GET",
+            &format!("/api/v1/spaces/{SPACE}"),
+            Some(&alice),
+            None,
+        )
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let jar = hub.browser_sign_in("alice", ALICE_PASSWORD);
+    let cookie = jar.header();
+    let connect_page = || {
+        http(
+            hub.port,
+            "GET",
+            &hub.hub_host(),
+            &format!("/auth/connect?space={space_id}&integration=gh&return=%2F"),
+            &[("Cookie", cookie.as_str())],
+            None,
+        )
+    };
+    let shown = connect_page();
+    assert_eq!(shown.status, 200, "{}", shown.text());
+
+    // The last domain goes: the CLI says so, and the connect page refuses.
+    hub.cli(
+        "alice",
+        None,
+        &["addresses", "set-primary", SPACE, SPACE],
+        None,
+    )
+    .ok();
+    let removed = hub
+        .cli("alice", None, &["addresses", "remove", SPACE, SALES], None)
+        .ok();
+    assert!(
+        removed.stderr.contains("no custom domain left"),
+        "{}",
+        removed.all()
+    );
+    let json = hub.cli(
+        "alice",
+        None,
+        &["--json", "addresses", "remove", SPACE, SALES],
+        None,
+    );
+    assert_ne!(json.code, 0, "removed twice: {}", json.all());
+    let refused = connect_page();
+    assert_eq!(refused.status, 403, "{}", refused.text());
+    assert!(
+        refused.text().contains("custom domain"),
+        "{}",
+        refused.text()
+    );
+}

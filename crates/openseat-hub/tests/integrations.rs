@@ -78,6 +78,11 @@ async fn admin_principal(app: &App, otp: &str) -> Principal {
 }
 
 async fn fixture() -> Fixture {
+    fixture_in("mode = \"subdomain\"\ndomain = \"apps.test\"").await
+}
+
+/// The fixture with this `[content]` table.
+async fn fixture_in(content: &str) -> Fixture {
     let dir = tempfile::Builder::new()
         .prefix("osh")
         .tempdir_in("/tmp")
@@ -86,11 +91,12 @@ async fn fixture() -> Fixture {
     let config = HubConfig::parse(&format!(
         "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8443\"\n\
          data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
-         [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+         [content]\n{2}\n\
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
          [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n{1}",
         dir.path().display(),
         si.hub_config(),
+        content,
     ))
     .unwrap();
     let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
@@ -920,6 +926,23 @@ async fn on_socket(socket: &std::path::Path, path: &str, body: &str) -> (u16, se
 /// approved, and `units` Hub sockets bound in process, each for a run made
 /// from the approved state.
 async fn owner_job(f: &Fixture, units: usize) -> (model::Space, Vec<std::path::PathBuf>, String) {
+    bound_space(
+        f,
+        model::SpaceKind::Job,
+        openseat_types::api::hub_socket::AttachedAs::Owner,
+        units,
+    )
+    .await
+}
+
+/// A space of the admin's of `kind`, with `o2` attached `attached_as`, its
+/// state approved, and `units` Hub sockets bound in process.
+async fn bound_space(
+    f: &Fixture,
+    kind: model::SpaceKind,
+    attached_as: openseat_types::api::hub_socket::AttachedAs,
+    units: usize,
+) -> (model::Space, Vec<std::path::PathBuf>, String) {
     use openseat_store::repo::SpaceRepo;
     let now = now();
     let space = model::Space {
@@ -929,7 +952,7 @@ async fn owner_job(f: &Fixture, units: usize) -> (model::Space, Vec<std::path::P
         revision: 1,
         name: "nightly".parse().unwrap(),
         content_type: "script-python".into(),
-        kind: model::SpaceKind::Job,
+        kind,
         title: None,
         owner_id: f.admin,
         visibility: openseat_types::project::Visibility::Private,
@@ -944,7 +967,7 @@ async fn owner_job(f: &Fixture, units: usize) -> (model::Space, Vec<std::path::P
         .put_attachment(&model::Attachment {
             space_id: space.id,
             integration_id: f.o2.id,
-            attached_as: openseat_types::api::hub_socket::AttachedAs::Owner,
+            attached_as,
             attached_by: f.admin,
             attached_at: now,
         })
@@ -1187,5 +1210,33 @@ async fn the_owners_token_needs_every_unit_of_the_space_made_from_the_approved_s
     assert_eq!(
         code(ask(sockets[0].clone()).await),
         (403, Some("integration.not_attached".to_owned()))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_host_mode_a_viewers_token_needs_a_custom_domain_at_every_request() {
+    use openseat_types::api::hub_socket::AttachedAs;
+    // Attached for viewers while the space had a domain, which is gone:
+    // refused before the identity token is looked at.
+    let f = fixture_in("mode = \"host\"\nhost = \"content.test\"").await;
+    let (_, sockets, _) = bound_space(&f, model::SpaceKind::Service, AttachedAs::Viewer, 1).await;
+    let (status, body) = on_socket(&sockets[0], "/v1/integrations/o2/token", "{}").await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("integration.not_attached")),
+        "{body}"
+    );
+    assert!(
+        body["message"].as_str().unwrap().contains("custom domain"),
+        "{body}"
+    );
+    // In `subdomain` mode the same request goes on to the identity token.
+    let f = fixture().await;
+    let (_, sockets, _) = bound_space(&f, model::SpaceKind::Service, AttachedAs::Viewer, 1).await;
+    let (status, body) = on_socket(&sockets[0], "/v1/integrations/o2/token", "{}").await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("integration.identity_invalid")),
+        "{body}"
     );
 }

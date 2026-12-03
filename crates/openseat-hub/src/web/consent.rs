@@ -120,6 +120,20 @@ async fn check(app: &App, p: &Principal, target: &Target) -> Result<Checked, Err
         Some(a) if a.attached_as == AttachedAs::Viewer => {}
         _ => return Err(not_attached()),
     }
+    // B12, as it holds now.
+    if let Some(why) = crate::api::attachments::viewer_attachment_problem(app, &space)
+        .await
+        .map_err(Error::from)?
+    {
+        let mut why = why;
+        if let Some(first) = why.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        return Err(refusal(
+            ErrorCode::IntegrationNotAttached,
+            format!("{why}."),
+        ));
+    }
     let return_to = target.return_to.as_deref().unwrap_or("/");
     if let Some(why) = return_path_problem(return_to) {
         return Err(refusal(
