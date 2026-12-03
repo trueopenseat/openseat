@@ -2376,6 +2376,8 @@ fn each_unit_reaches_its_own_hub_socket_and_no_other_spaces_unit_does() {
         names.sort();
         names
     };
+    // Units of earlier tests of this run may still have theirs.
+    let before = listed();
     let dir_job = project(&hub, "hub-socket-job", "socket-job");
     hub.cli("admin", Some(&dir_job), &["init"], None).ok();
     deploy(&hub, &dir_job);
@@ -2387,10 +2389,10 @@ fn each_unit_reaches_its_own_hub_socket_and_no_other_spaces_unit_does() {
         ran.all(),
         hub.log()
     );
-    // Its directory is gone once it ended: those left are the two
-    // instances'.
+    // Its directory is gone once it ended: those left are those of
+    // before.
     hub.wait_for("the run's directory to go", Duration::from_secs(30), || {
-        (listed().len() == 2).then_some(())
+        (listed() == before).then_some(())
     });
     assert!(listed().contains(&instance));
 
