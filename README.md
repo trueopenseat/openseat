@@ -44,7 +44,9 @@ from source, or build the package yourself.
     on a normally booted Ubuntu 24.04, with R 4.3 from Ubuntu and the
     packages of Posit Package Manager.
 
-*   **Sign-in through a provider exists; the rest of stage 2a does not.**
+*   **Stage 2a is implemented: sign-in through a provider, scripts and
+    documents, addresses and one instance per user, and content types of
+    the operator.** None of it is released.
     People can sign in through an OpenID Connect or OAuth 2.0 provider, and
     `openseat login` then works through the browser
     ([docs/sign-in.md](./docs/sign-in.md)). This is the first milestone of
@@ -63,6 +65,13 @@ from source, or build the package yourself.
     ([docs/addresses.md](./docs/addresses.md)). This is the third milestone
     of stage 2a. `host` mode was tested with requests as a browser sends
     them over plain HTTP, not in a browser and not over TLS.
+*   **Content types of the operator exist.** Definitions placed in a
+    directory are loaded, checked and reloaded without a restart of the
+    Hub, and are evaluated in a process of their own
+    ([docs/content-type-authoring.md](./docs/content-type-authoring.md)).
+    This is the fourth and last milestone of stage 2a. Only Flask was run
+    as an operator's type; health and warm-up checks were not run on the
+    `systemd` backend.
 
 Before it is used for code you do not trust, know what has **not** been
 done: no person but its authors has read the helper and the proxy; it is
@@ -110,7 +119,7 @@ deploy a FastAPI application, on one Linux machine with Rust and uv.
 
 The design is in the specification repository,
 [openseat-apps-server-spec](https://github.com/trueopenseat/openseat-apps-server-spec).
-This repository implements its stage 1, and sign-in from stage 2a. The documents here describe what the
+This repository implements its stages 1 and 2a. The documents here describe what the
 code does, which in places is less than the specification plans.
 
 ## Known limitations

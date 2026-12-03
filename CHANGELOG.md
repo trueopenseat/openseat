@@ -426,8 +426,7 @@ sessions, against the real programs.
 
 ### Not in this state
 
-- Stage 2a beyond sign-in, jobs, addresses and per-user instances:
-  schedules, and content types installed by the operator.
+- Anything after stage 2a: schedules, integrations, deploying from Git.
 - A sign-in test against a real identity provider.
 - HTTP/2.
 - A published or signed release: the project has no release key.
