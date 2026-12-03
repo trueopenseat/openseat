@@ -475,12 +475,14 @@ async fn owner_token(
         _ => return Err(not_approved("the space's owner's account is disabled")),
     }
     let hub = app.store.space_hub(space.id).await?;
+    // Every deployment of the space that is not over, not only the newest
+    // (L1 of the second review).
     let deploying = app
         .store
-        .list_deployments(space.id, None, 1)
+        .list_unfinished_deployments()
         .await?
-        .first()
-        .is_some_and(|d| !d.state.is_terminal());
+        .iter()
+        .any(|d| d.space_id == space.id && !d.state.is_terminal());
     let units = space_units(app, space).await?;
     match approval::owner_token_allowed(
         &hub.approved,

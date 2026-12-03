@@ -1220,6 +1220,52 @@ async fn the_owners_token_needs_every_unit_of_the_space_made_from_the_approved_s
         f.app.store.put_stray_unit(&past, now() - 10).await.unwrap();
         assert_eq!(ask(sockets[0].clone()).await.0, 200);
     }
+    // A deployment under way (L1 of the second review: every deployment
+    // that is not over counts, though the deploy lock lets a space have
+    // only one).
+    {
+        use openseat_store::repo::DeploymentRepo;
+        let bundle = model::Bundle {
+            id: openseat_types::id::BundleId::new(),
+            created_at: now(),
+            space_id: space.id,
+            content_hash: "sha256:aaaa".to_owned(),
+            size: 1,
+            file_count: 1,
+        };
+        f.app.store.insert_bundle(&bundle).await.unwrap();
+        let going = model::Deployment {
+            id: openseat_types::id::DeploymentId::new(),
+            created_at: now(),
+            updated_at: now(),
+            revision: 1,
+            space_id: space.id,
+            bundle_id: bundle.id,
+            user_id: f.admin,
+            state: model::DeploymentState::Queued,
+            error_code: None,
+            fault: None,
+            version_id: None,
+            finished_at: None,
+            node_id: f.app.deployer.config().node_id.clone(),
+            run_id: None,
+            source: None,
+        };
+        f.app.store.lock_space(&going).await.unwrap();
+        assert_eq!(code(ask(sockets[0].clone()).await), needed);
+        let ended = model::Deployment {
+            state: model::DeploymentState::Failed,
+            finished_at: Some(now()),
+            updated_at: now(),
+            ..going.clone()
+        };
+        f.app
+            .store
+            .update_deployment(&ended, model::DeploymentState::Queued)
+            .await
+            .unwrap();
+        assert_eq!(ask(sockets[0].clone()).await.0, 200);
+    }
     // The space gets another owner (nothing in the Hub does this yet):
     // what the previous owner attached and approved does not count.
     let mut moved = f.app.store.space(space.id).await.unwrap().unwrap();

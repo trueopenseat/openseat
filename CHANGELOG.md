@@ -844,6 +844,8 @@ the events and every answer the tests recorded).
   stop succeeds or its time limit has surely ended it. Such units are kept
   in the new table `stray_units` of migration 8, so this holds across a
   restart.
+- A deployment under way is looked for among all the space's deployments
+  that are not over, not only the newest.
 
 ### Not in this state
 
