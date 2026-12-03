@@ -7,71 +7,22 @@
 //! index), and Node with Playwright and its Chromium. Without those two
 //! the tests fail; `OPENSEAT_SKIP_BROWSER_TESTS=1` skips them and says so.
 
+#[path = "common/browser.rs"]
+mod browser;
 mod common;
 
+use browser::{require_playwright, skipped};
 use common::{ADMIN_PASSWORD, CONTENT_DOMAIN, HUB_HOST, Hub, project};
 use serde_json::{Value, json};
-use std::path::Path;
-use std::process::Command;
 
-const SKIP: &str = "OPENSEAT_SKIP_BROWSER_TESTS";
 const ALICE_PASSWORD: &str = "alice has a long password";
 const API: &str = "api-a";
 const SHINY: &str = "shiny-b";
 const STREAMLIT: &str = "streamlit-c";
 
-/// Whether the browser tests were switched off. Said aloud, so that a
-/// run without them cannot be mistaken for a run with them.
-fn skipped() -> bool {
-    let skip = std::env::var(SKIP).is_ok_and(|v| v == "1");
-    if skip {
-        eprintln!("SKIPPED: {SKIP}=1, so nothing was checked in a browser.");
-    }
-    skip
-}
-
-/// Fails, naming the way out, unless Node can load Playwright.
-fn require_playwright() {
-    let how = format!(
-        "The browser tests need Node with the `playwright` package and its Chromium. \
-         Install them, or set {SKIP}=1 to skip these tests."
-    );
-    let probe = Command::new("node")
-        .args(["-e", "require('playwright').chromium.executablePath()"])
-        .output()
-        .unwrap_or_else(|e| panic!("`node` could not be run ({e}). {how}"));
-    assert!(
-        probe.status.success(),
-        "Node cannot load Playwright:\n{}\n{how}",
-        String::from_utf8_lossy(&probe.stderr)
-    );
-}
-
 /// Runs the driver script and returns what it observed.
 fn drive(hub: &Hub, input: &Value) -> Value {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/browser/g5.cjs");
-    let output = Command::new("node")
-        .arg(script)
-        .env("OPENSEAT_BROWSER_TEST", input.to_string())
-        .output()
-        .expect("node runs");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let seen: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
-        panic!(
-            "the browser script printed no result ({e}):\n{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-    });
-    assert!(
-        output.status.success() && seen["ok"] == true,
-        "the browser script failed after {}:\n{}\nthe pages then: {:#}\nthe browser's console: {:#}\nthe Hub's log:\n{}",
-        seen["steps"],
-        seen["error"].as_str().unwrap_or(""),
-        seen["pages"],
-        seen["console_errors"],
-        hub.log()
-    );
-    seen
+    browser::drive("g5.cjs", input, || hub.log())
 }
 
 /// A started Hub with the publisher `alice`.

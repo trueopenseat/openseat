@@ -542,6 +542,13 @@ impl Hub {
 
     /// Starts `openseat-hub serve` and waits until it answers.
     pub fn start(&mut self) {
+        self.start_until(|hub| hub.api("GET", "/api/v1/meta", None, None).status == 200);
+    }
+
+    /// Starts `openseat-hub serve` and waits until it takes connections
+    /// and `ready` says it answers: for a Hub that the plain HTTP of
+    /// [`Hub::api`] cannot reach, such as one that serves TLS.
+    pub fn start_until(&mut self, ready: impl Fn(&Hub) -> bool) {
         assert!(self.child.is_none(), "the Hub runs already");
         let log = std::fs::OpenOptions::new()
             .create(true)
@@ -560,11 +567,8 @@ impl Hub {
         self.child = Some(child);
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            if TcpStream::connect(("127.0.0.1", self.port)).is_ok() {
-                let reply = self.api("GET", "/api/v1/meta", None, None);
-                if reply.status == 200 {
-                    return;
-                }
+            if TcpStream::connect(("127.0.0.1", self.port)).is_ok() && ready(self) {
+                return;
             }
             if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
                 panic!("the Hub ended at start ({status}):\n{}", self.log());

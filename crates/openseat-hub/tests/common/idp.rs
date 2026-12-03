@@ -8,6 +8,8 @@
 //! code, as a provider does after a person signed in. A test can also ask
 //! for an ID token that is wrong in one way ([`Idp::tamper`]).
 
+#![allow(dead_code)]
+
 use axum::Router;
 use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
