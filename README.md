@@ -84,6 +84,15 @@ from source, or build the package yourself.
     ([docs/custom-domains.md](./docs/custom-domains.md)). Tested with the
     real programs and certificates the tests make; not in a real browser,
     and not behind a real proxy.
+*   **Integrations and deploying from Git exist.** This is the second
+    milestone of stage 2b. An administrator registers a GitHub OAuth App, a
+    GitLab application or another OAuth 2.0 client; users connect their
+    account on the Hub's account page; and a space deploys, on request, from
+    a branch or tag of a repository with the connection of the person who
+    asks ([docs/integrations.md](./docs/integrations.md),
+    [docs/deploy-from-git.md](./docs/deploy-from-git.md)). Tested against
+    stand-ins for GitHub, GitLab and an OAuth 2.0 server in the test
+    process; not against the real services, and not in a real browser.
 
 Before it is used for code you do not trust, know what has **not** been
 done: no person but its authors has read the helper and the proxy; it is
@@ -126,6 +135,8 @@ deploy a FastAPI application, on one Linux machine with Rust and uv.
 | [docs/addresses.md](./docs/addresses.md) | Aliases, the `host` mode that serves every space on one host, and one instance per user. |
 | [docs/custom-domains.md](./docs/custom-domains.md) | Custom domains: who may attach one, certificates by server name, a proxy that ends TLS, sessions, and the `host` mode. |
 | [docs/host-mode.md](./docs/host-mode.md) | The `host` mode in one paragraph, and where in addresses.md each part of it is described. |
+| [docs/integrations.md](./docs/integrations.md) | Integrations with external services: templates, registering one, connecting an account, tokens, and the rules of the Hub's outbound calls. |
+| [docs/deploy-from-git.md](./docs/deploy-from-git.md) | A space's Git source and deploying from it: the rules, the steps, and the errors. |
 | [docs/troubleshooting.md](./docs/troubleshooting.md) | One entry for each error code. |
 | [docs/from-connect.md](./docs/from-connect.md) | For people who know Posit Connect. |
 | [docs/performance.md](./docs/performance.md) | The performance targets, as measured. |

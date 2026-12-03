@@ -132,6 +132,7 @@ openseat deploy
 | `--detach` | Start the deployment and return without following it. |
 | `--follow <ID>` | Follow a deployment that was started before, by its id. |
 | `-o`, `--output <FILE>` | Write the bundle to a file and stop. Nothing is sent. |
+| `--from-source` | Deploy the space's Git source instead of the directory; see `openseat source` below and [deploy-from-git.md](./deploy-from-git.md). With `--space`, `--accept-source`, `--expect-repository`, `--expect-ref`, `--expect-path`. |
 
 The first deployment creates the space. The phases are `upload`, `plan`,
 `restore`, `start` and `activate`. If a deployment fails, the version that
@@ -382,6 +383,30 @@ by default in 30 days.
 openseat tokens create --label ci --scope deploy:sales-dashboard
 ```
 
+### `openseat integrations`
+
+| Command | Meaning |
+| --- | --- |
+| `integrations list` | The integrations you can connect to, and your connections with their state. |
+| `integrations connect <NAME>` | Print the address of the account page, where you connect in a browser. |
+| `integrations disconnect <NAME>` | Remove your connection; the service is asked to revoke its tokens. |
+
+### `openseat source`
+
+A space's Git source ([deploy-from-git.md](./deploy-from-git.md)).
+
+| Command | Meaning |
+| --- | --- |
+| `source show [-s <SPACE>]` | Show it. |
+| `source set [-s <SPACE>] --integration <NAME> --repository <REPO> --ref <REF> [--path <DIR>]` | Set it. Needs a sign-in with `openseat login` within the last 15 minutes and your connection to the integration. |
+| `source clear [-s <SPACE>]` | Remove it. |
+
+`openseat deploy --from-source [--space <SPACE>]` deploys the source: the
+CLI shows it and asks first. `--accept-source` deploys without asking;
+`--expect-repository`, `--expect-ref` and `--expect-path` (all three) deploy
+only if the source is that one. Without a terminal, one of the two is
+required.
+
 ### `openseat admin`
 
 Administration. Needs the admin role and a token from `openseat login
@@ -407,6 +432,12 @@ Administration. Needs the admin role and a token from `openseat login
 | `admin tokens create --label <LABEL> --scope <SCOPE> [--user <NAME>] [--expires <TIME>]` | Create a token, for yourself or another user. The scope is `read`, `deploy`, `deploy:<space>`, `run`, `run:<space>` or `admin`, and may be repeated. The value is printed once. |
 | `admin tokens revoke <ID>` | Revoke a token by its id. |
 | `admin status` | The node, backend, protections, database, versions and host budget. |
+| `admin integrations list` | The integrations, with how many users are connected. |
+| `admin integrations show <NAME>` | One integration and the redirect address to register at the service. |
+| `admin integrations create <NAME> --template <github\|gitlab\|oauth2> --client-id <ID> --client-secret-file <FILE> [--scope <SCOPE>]...` | Register an integration; prints the redirect address. Also `--kind service` (oauth2 only), `--display-name`, `--base-url` (gitlab), `--authorize-url`, `--token-url`, `--userinfo-url`, `--revoke-url`, `--account-id-field`, `--account-name-field` (oauth2). `-` as the file reads standard input. See [integrations.md](./integrations.md). |
+| `admin integrations update <NAME> [--display-name <TEXT>] [--client-secret-file <FILE>] [--scope <SCOPE>]... [--no-scopes]` | Change what may be changed. New scopes make every user connect again. |
+| `admin integrations delete <NAME> [--yes]` | Remove an integration with its connections and sources; the service is asked to revoke each token. |
+| `admin integrations disconnect <USER> <INTEGRATION>` | Remove a user's connection. |
 
 ```bash
 openseat admin users create alice --role publisher
@@ -476,6 +507,18 @@ error. Run it while the Hub is stopped.
 
 Find installed Python and R and print them as `[[interpreters.*]]` entries
 for the configuration. Takes no `--config`.
+
+### `openseat-hub rotate-keys`
+
+```bash
+openseat-hub rotate-keys --config /etc/openseat/hub.toml
+```
+
+Run while the Hub is stopped. Adds a secret-encryption key and encrypts every
+stored secret value again under it: space secrets, integrations' client
+secrets and connections' tokens. Older keys stay in `keys_dir`, so that a
+backup made before can still be opened. A connection whose tokens do not
+decrypt is left as it is and counted; its user connects again.
 
 ### `openseat-hub backup`
 

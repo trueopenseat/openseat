@@ -1,0 +1,127 @@
+# Integrations
+
+An integration is an OAuth 2.0 client of one external service, registered
+on the Hub by an administrator. Users connect their own account at the
+service to it on the Hub's account page. In this version a connection is
+used for one thing: deploying a space from a Git repository on GitHub or
+GitLab ([deploy-from-git.md](deploy-from-git.md)). Handing tokens to
+applications comes with a later version.
+
+## Templates
+
+| Template | Service | What the administrator gives |
+| --- | --- | --- |
+| `github` | A GitHub OAuth App (not a GitHub App) | `client_id`, the client secret, scopes such as `repo` |
+| `gitlab` | GitLab.com or a GitLab server | `base_url`, such as `https://gitlab.example.com`; `client_id`, the client secret, scopes such as `read_api` |
+| `oauth2` | Any OAuth 2.0 service | `authorize_url`, `token_url`, `userinfo_url` (for kind `user`), optionally `revoke_url`, `account_id_field` (default `sub`) and `account_name_field` (default `preferred_username`) |
+
+Kind `user` (the default) is connected to by users. Kind `service` is only
+for the `oauth2` template: the Hub gets a token with the client-credentials
+grant when one is needed, keeps it in memory until shortly before it ends,
+and never stores it.
+
+## Registering one
+
+At the service, register an OAuth client whose redirect address is
+`https://<hub host>/auth/integrations/<name>/callback`. Then, with the client
+secret in a file (it is never typed on a command line):
+
+```bash
+openseat admin integrations create github --template github \
+    --display-name GitHub --client-id Iv1.0123 \
+    --client-secret-file ./github-secret --scope repo
+```
+
+The command prints the redirect address. Other commands:
+
+| Command | Meaning |
+| --- | --- |
+| `admin integrations list` | The integrations, with how many users are connected. |
+| `admin integrations show <NAME>` | One integration and its redirect address. |
+| `admin integrations update <NAME> [--display-name <TEXT>] [--client-secret-file <FILE>] [--scope <SCOPE>]... [--no-scopes]` | Change the display name, the client secret or the scopes. New scopes set every connection to `reconnect_needed`: each user connects again. The client id, template and addresses cannot be changed: remove the integration and create a new one. |
+| `admin integrations delete <NAME> [--yes]` | Remove it, with every connection to it and every space source that uses it. The service is asked to revoke each connection's tokens. |
+| `admin integrations disconnect <USER> <INTEGRATION>` | Remove a user's connection. |
+
+The secret is stored encrypted with the Hub's secret keys and is never
+returned by the API or shown by the CLI.
+
+## Connecting
+
+A user opens the account page, `https://<hub host>/auth/account`, signed
+in, and chooses **Connect**. `openseat integrations connect <NAME>` prints
+that address. The browser goes to the service, the user agrees there, and
+comes back to a page that names both accounts, the Hub account and the
+account at the service, and the scopes the service granted. Nothing is
+stored until the user chooses **Confirm**: a link someone else made cannot
+tie a Hub account to their account at the service.
+
+*   The connection flow lasts ten minutes and belongs to the sign-in session
+    that started it.
+*   A user may have three connections waiting for confirmation. Declining,
+    or letting ten minutes pass, discards the tokens and asks the service to
+    revoke them. A restart of the Hub discards them too.
+*   Connecting again replaces the connection, also with another account at
+    the service.
+*   `openseat integrations list` shows the integrations and your
+    connections; `openseat integrations disconnect <NAME>` removes yours and
+    asks the service to revoke its tokens. The account page has the same
+    button.
+
+A connection's state is `ok`, `reconnect_needed` (the administrator changed
+the scopes) or `broken` (the service refused to renew the token). In the
+last two the user connects again.
+
+## Tokens
+
+The access and refresh tokens are encrypted, each bound to its row and
+column: a value copied to another row does not decrypt. When a token that
+ends within a minute is needed, the Hub renews it first, one renewal at a
+time per connection, and stores the result only if the connection was not
+replaced meanwhile. A token is renewed only when the service gave both a
+refresh token and an end time. If the service refuses the renewal, the
+connection becomes `broken`.
+
+No token or client secret appears in the Hub's log, its events, its
+telemetry, the API's answers or its error messages.
+
+`openseat-hub rotate-keys`, run while the Hub is stopped, adds a secret key
+and encrypts every stored secret again under it: space secrets, client
+secrets and connection tokens. Tokens that do not decrypt are left as they
+are and reported; their users connect again.
+
+## The Hub's calls to services
+
+| Rule | Detail |
+| --- | --- |
+| HTTPS only | An address with another scheme is refused when the integration is created. |
+| Where | Only the hosts the template or the integration names, and the download hosts of [deploy-from-git.md](deploy-from-git.md). |
+| Private addresses | A host that is, or resolves to, a loopback, link-local or private address is refused, at creation and at every call, unless it is listed in `integrations.allow_private_hosts`. The rule applies to the address actually connected to, and to every redirect. |
+| Limits | 10 seconds per call, answers of at most 1 MiB, except downloads. |
+| Proxy | `server.outbound_proxy`, if set; the proxy's own host is allowed. Behind a proxy, the Hub resolves the target itself first and refuses a private address. |
+| Redirects | Not followed, except by a download. |
+| Certificates | The system's authorities, and those in `integrations.ca_file`. |
+
+For a GitLab server on an internal network:
+
+```toml
+[integrations]
+allow_private_hosts = ["gitlab.internal.example.com"]
+ca_file = "/etc/openseat/tls/internal-ca.pem"
+```
+
+## The API
+
+| Route | Who | Answer |
+| --- | --- | --- |
+| `GET /api/v1/integrations` | any user | The integrations; `connections` for administrators. |
+| `POST /api/v1/integrations` | admin | `201`, or `400` `integration.invalid`, `409` `conflict.name_taken`. |
+| `GET /api/v1/integrations/{name}` | any user | `200`, or `404` `integration.not_found`. |
+| `PATCH /api/v1/integrations/{name}` | admin | `display_name`, `client_secret`, `scopes`; another field is `400` `request.invalid`. |
+| `DELETE /api/v1/integrations/{name}` | admin | `204`. |
+| `GET /api/v1/users/me/connections` | any user | Your connections. |
+| `DELETE /api/v1/users/me/connections/{integration}` | any user | `204`. |
+| `DELETE /api/v1/users/{name}/connections/{integration}` | admin | `204`. |
+
+Each change is recorded as an event: `integration.created`,
+`integration.updated`, `integration.removed`, `connection.created`,
+`connection.removed`.
