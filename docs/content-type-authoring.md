@@ -212,6 +212,12 @@ One good answer starts the count again. An instance that is draining is no
 longer asked. `readiness` is still what decides when a new instance gets
 requests; a plan without `health` is not asked anything once it is ready.
 
+The path of `readiness`, `health` and `warmup` starts with one `/`, has at
+most 1024 bytes and only visible ASCII characters; write others
+percent-encoded (`/caf%C3%A9`). An instance that is to be stopped while one
+of these requests is unanswered is stopped at once; the request is given
+up.
+
 ### `warmup`: one request before the first one of a visitor
 
 ```python
@@ -219,7 +225,8 @@ warmup = http_get(path = "/warm", expect_status = [200], timeout = "30s"),
 ```
 
 Sent once to each new instance, after its readiness check passed and
-before it gets a request. The timeout is at most 10 minutes; `interval`
+before it gets a request. The timeout is at most 10 minutes, and never
+longer than what is left of the space's `startup_timeout`; `interval`
 has no meaning here and is refused. If the answer is not the expected one,
 the instance is stopped and counts as one that failed to start: the event
 is `instance.warmup_failed`, the error of the deployment or of the start
@@ -259,7 +266,10 @@ and with the network a restore has. Both a `service_plan` and a
 `job_plan` may have steps; a plan with `no_environment()` may not.
 
 *   At most 8 steps, 64 arguments per step, 4096 bytes per argument and 32
-    variables per step.
+    variables per step. The 4096 bytes are counted after `{env}` and
+    `{bundle}` are replaced, each taken as 512 bytes long, which is the
+    most the directories may be: what `content-types check` accepts is
+    not refused for its size later.
 *   A step knows the placeholders `{env}` and `{bundle}` only. Its program,
     the first argument, must begin with `{env}/`, `{bundle}/` or `/usr/`.
 *   A variable of `env` may not be one the build sandbox sets or the
@@ -273,8 +283,12 @@ and with the network a restore has. Both a `service_plan` and a
     is not shared with another space and is built again for a new bundle,
     also when the lockfile is the same.
 *   A step that ends with a status other than 0 fails the deployment with
-    `restore.package_build_failed`; the message names the step by number
-    and command, and the build log has what it wrote.
+    `restore.package_build_failed`. The publisher's message and the build
+    log name the step by its number and the name of its program, never by
+    its command: a command, and a script written into one, is text of
+    your definition and may hold what a publisher should not read. The
+    Hub's log has the commands of each deployment's steps. What a step
+    itself prints goes to the build log, which the publisher reads.
 
 On the `process` backend, which is for development, a step runs as the
 Hub's user without a sandbox, like the restore itself.
@@ -327,19 +341,32 @@ The Hub never evaluates an operator's definition for the first time in its
 own process, and never calls its `detect` or `plan` there:
 
 *   The new or changed files of a start or a reload are loaded by one
-    child process of the Hub, all of them. If that process ends without a
-    result, each file is loaded in a process of its own, so that only the
-    file that ended it is refused.
+    child process of the Hub, all of them. The child answers after each
+    file, and each file has the time of one check (four times
+    `eval_timeout` and 5 s: 13 s unless set). A file at which the child
+    ends or stops answering is the one refused, and a new child goes on
+    with the files after it.
 *   Every call of `plan`, at a deployment, runs in a child process, with
     the evaluation limits of `[content_types]`, a hard time limit and,
     where the Hub may set them, limits on address space and processor
-    time. The child lists and reads the unpacked bundle itself.
+    time. The child lists and reads the unpacked bundle itself. The Hub
+    checks the plan the child answers once more before it uses it.
 *   A detection (`openseat init`, `POST /api/v1/content-types/detect`)
     asks all the operator's types in one child, and each in a child of
     its own if that one ends.
-*   Up to four such calls run at a time; a further one waits, for at most
-    30 s. They do not wait for `content-types check`, which has a turn of
-    its own.
+*   Deployments and detections have places of their own: four plans and
+    two detections run at a time, and neither waits for the other or for
+    `content-types check`, which has a turn of its own. A plan waits for a
+    place for at most 30 s.
+*   Detection is open to every user who may read, so it is bounded: two
+    detections run, four wait, and one user has at most two that run or
+    wait. A further request is answered at once with `auth.throttled`
+    (HTTP 429) and `Retry-After`; the CLI's user tries again.
+
+The Hub loads the directory before it starts to serve. A file that hangs in
+a way the evaluator cannot interrupt therefore delays the start by the time
+of one check, 13 s unless `eval_timeout` is set, for each such file; all
+other files take milliseconds.
 
 The built-in types are part of the release and are evaluated in the Hub's
 process, as before.
@@ -353,8 +380,7 @@ Measured on the development machine, with the optimized program
 is what a deployment of an operator's type takes longer than before; a
 reload of 50 new definitions takes 65 ms, and of the same 50, unchanged,
 1 ms. With the unoptimized program the figures are 51 ms, about 400 ms and
-5 ms. A reload that falls back to one child per file takes about as long
-as 50 times the first figure.
+5 ms.
 
 ## What was tested
 

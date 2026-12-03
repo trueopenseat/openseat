@@ -88,6 +88,11 @@ too many sign-ins started from one address (through a provider: 30 a
 minute; from the CLI: 10 in 10 minutes), and too many CLI sign-ins of all
 clients waiting for approval. Wait and try again.
 
+It also answers a detection (`openseat init`, `POST
+/api/v1/content-types/detect`) when two of the same user's are running or
+waiting already, or when the server examines two projects and four more
+wait. The response has `Retry-After`; try again in a few seconds.
+
 ### `auth.password_change_required`
 
 HTTP 403. Fault: caller.
@@ -374,7 +379,7 @@ type with an ordinary project this is a defect: report it.
 For a content type of the operator, `detect` and `plan` run in a child
 process of the Hub. The code is also given when that process used up its
 stack or its memory, was stopped at its time limit, or when four other
-evaluations kept it waiting for more than 30 s. The message says which, and
+plans of other deployments kept it waiting for more than 30 s. The message says which, and
 names the type and its file; the operator finds the cause with `openseat
 content-types check <file> --project <dir>`.
 
@@ -422,8 +427,9 @@ operator to install the system library.
 
 A content type of the operator may run build steps of its own after the
 restore. When one of them fails, the message says `build step N of the
-content type` with the command and its status, and the build log has what
-the step wrote. That is for the operator who wrote the definition, unless
+content type` with the name of its program, and the build log has its
+status and what the step wrote. The step's whole command is in the Hub's
+log, where the deployment began. That is for the operator who wrote the definition, unless
 the step reads a file of the project that is missing or wrong.
 
 ### `restore.unsupported_source`

@@ -121,6 +121,24 @@ See the status and the known limitations in the [README](./README.md).
   The new files of a reload are loaded by one child instead of one each,
   with a child per file only when that one ends. Measured with the optimized program: a `plan` in a child takes
   14 ms, a reload of 50 new definitions 65 ms.
+- Operator content types, after a review of the parts above.
+  Deployments and detections have separate places for their child
+  processes, and `POST /api/v1/content-types/detect` admits two at a
+  time, four waiting and two per user; a further one gets `auth.throttled`
+  (429) at once. The child that loads new files answers per file, so a
+  file that hangs costs the time of one check and is named. The Hub
+  checks again the plan a child answers. An instance is stopped at once
+  also while a readiness, warm-up or health request to it is unanswered,
+  and a request of a starting instance has no longer than what is left of
+  `startup_timeout`. The path of every such request must be visible ASCII,
+  which is what the probe sends. The size of a build step is counted
+  after `{env}` and `{bundle}` are replaced. Which build step failed is
+  taken from the status of the helper's relay (200 plus the step's
+  number, a range the relay gives no other command) and no longer from
+  the build log; the build log and the publisher's message name a step by
+  number and program, and the commands are in the Hub's log. The base
+  path header a client sent is removed also when the Hub's value cannot
+  be set.
 - A WebSocket whose upgrade completes after its alias was removed is
   closed at once (the proxy remembers the last 4096 removed addresses).
   Other long responses through a removed alias end at `request_timeout`.
