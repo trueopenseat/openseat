@@ -834,7 +834,7 @@ fn one_systemd_backend() -> Vec<BackendConfig> {
 }
 
 /// The `[integrations]` table (stage 2b).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct IntegrationsConfig {
     /// Host names of external services that may resolve to loopback,
@@ -848,15 +848,27 @@ pub struct IntegrationsConfig {
     /// with a certificate of the organisation's own authority.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ca_file: Option<PathBuf>,
+    /// For tests only: other addresses for GitHub, so that the `github`
+    /// template can be tried against a stand-in. `check` warns when set.
+    #[serde(skip_serializing_if = "IntegrationsTesting::is_empty")]
+    pub testing: IntegrationsTesting,
 }
 
-impl Default for IntegrationsConfig {
-    fn default() -> Self {
-        Self {
-            allow_private_hosts: Vec::new(),
-            download_hosts: DownloadHosts::default(),
-            ca_file: None,
-        }
+/// `[integrations.testing]`: never for production.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IntegrationsTesting {
+    /// Replaces `https://github.com`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github_url: Option<String>,
+    /// Replaces `https://api.github.com`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github_api_url: Option<String>,
+}
+
+impl IntegrationsTesting {
+    pub fn is_empty(&self) -> bool {
+        self.github_url.is_none() && self.github_api_url.is_none()
     }
 }
 
@@ -1072,6 +1084,21 @@ impl HubConfig {
             )?;
         }
         let i = &self.integrations;
+        for (key, url) in [
+            ("integrations.testing.github_url", &i.testing.github_url),
+            (
+                "integrations.testing.github_api_url",
+                &i.testing.github_api_url,
+            ),
+        ] {
+            if let Some(url) = url {
+                ensure(
+                    url.starts_with("https://") && is_http_url(url),
+                    key,
+                    "must be a URL that begins with https://",
+                )?;
+            }
+        }
         for (key, hosts) in [
             ("integrations.allow_private_hosts", &i.allow_private_hosts),
             (
@@ -1834,6 +1861,12 @@ impl HubConfig {
     /// What an operator is warned about at start and in `admin status`.
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
+        if !self.integrations.testing.is_empty() {
+            warnings.push(
+                "[integrations.testing] is set: NOT FOR PRODUCTION. The `github` template calls the addresses given there instead of GitHub."
+                    .to_owned(),
+            );
+        }
         if self.content.mode == ContentMode::SameOrigin {
             warnings.push(
                 "content.mode is \"same-origin\": NOT FOR PRODUCTION. Every space is served on the Hub's own host under /s/<space>/, so the page of any space runs in the same browser origin as the Hub's sign-in pages and as every other space. A hostile application can read other spaces as the viewer who opens it, and can drive the sign-in pages. Use it on a development machine only, where every publisher is trusted; in production use \"subdomain\"."

@@ -49,6 +49,15 @@ const ALLOWED: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "openseat-integrations",
+        &[
+            "openseat-types",
+            "openseat-telemetry",
+            "openseat-store",
+            "openseat-secrets",
+        ],
+    ),
+    (
         "openseat-hub",
         &[
             "openseat-types",
@@ -61,6 +70,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "openseat-auth",
             "openseat-proxy",
             "openseat-deploy",
+            "openseat-integrations",
         ],
     ),
     ("openseat-cli", &["openseat-types", "openseat-telemetry"]),

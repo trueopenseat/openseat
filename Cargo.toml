@@ -22,6 +22,7 @@ openseat-dispatch = { path = "crates/openseat-dispatch" }
 openseat-auth = { path = "crates/openseat-auth" }
 openseat-proxy = { path = "crates/openseat-proxy" }
 openseat-deploy = { path = "crates/openseat-deploy" }
+openseat-integrations = { path = "crates/openseat-integrations" }
 openseat-hub = { path = "crates/openseat-hub" }
 openseat-cli = { path = "crates/openseat-cli" }
 rustix = { version = "1", features = ["process", "fs"] }

@@ -1,0 +1,989 @@
+//! Integrations with external services (stage 2b): the templates, the
+//! Hub's calls to the services, users' connections and their tokens, and
+//! fetching a space's Git source.
+//!
+//! No token or client secret leaves this crate except as a
+//! [`Sensitive`], whose `Debug` shows nothing, and none is put in a
+//! message, a log line or an error.
+
+pub mod archive;
+pub mod http;
+pub mod oauth;
+pub mod template;
+
+use http::{DownloadError, Outbound, OutboundConfig};
+use oauth::{Account, Granted, TokenError};
+use openseat_secrets::{Sealer, row_binding};
+use openseat_store::model::{Connection, Integration, Millis, SealedTokens};
+use openseat_store::repo::IntegrationRepo;
+use openseat_types::api::integrations::{ConnectionState, IntegrationKind, Sensitive, Template};
+use openseat_types::id::{ConnectionId, IntegrationId, UserId};
+use openseat_types::{Error, ErrorCode, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use template::{Places, Service};
+
+/// How long a connection flow, and a pending connection, lasts.
+pub const FLOW_LIFE: Millis = 10 * 60 * 1000;
+/// How many pending connections a user may have.
+pub const MAX_PENDING: usize = 3;
+/// A token that ends within this is refreshed before it is handed out.
+pub const REFRESH_MARGIN: Millis = 60 * 1000;
+/// The external account's name is cut to this on pages.
+pub const SHOWN_NAME_LEN: usize = 200;
+
+/// What the integrations need from the Hub's configuration.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub places: Places,
+    pub outbound: OutboundConfig,
+    /// The Hub's own origin, for redirect addresses.
+    pub hub_origin: String,
+    /// `limits.source_download`.
+    pub source_download: u64,
+}
+
+/// The state of a connection flow, kept in the browser in a sealed
+/// cookie.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Flow {
+    pub integration: String,
+    pub state: String,
+    pub verifier: String,
+    /// The sign-in session that started it.
+    pub session: String,
+    pub started: Millis,
+}
+
+impl std::fmt::Debug for Flow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Flow")
+            .field("integration", &self.integration)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Tokens waiting for the user to confirm, in memory only.
+struct Pending {
+    user: UserId,
+    session: String,
+    integration: IntegrationId,
+    account: Account,
+    granted: Granted,
+    scopes: Vec<String>,
+    created: Millis,
+}
+
+/// What the confirmation page shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingView {
+    pub integration: String,
+    pub display_name: String,
+    /// The external account's name, cut to [`SHOWN_NAME_LEN`].
+    pub account_name: String,
+    /// The account of the connection this one replaces, if another.
+    pub replaces: Option<String>,
+    pub scopes: Vec<String>,
+}
+
+/// Why no token could be handed out for a connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokenProblem {
+    /// The user has no connection, or must connect again.
+    Reconnect(ConnectionState),
+    /// The service could not be reached and the stored token has ended.
+    Unavailable(String),
+}
+
+/// What a fetch of a source gave: the commit and a bundle archive.
+#[derive(Debug)]
+pub struct Fetched {
+    pub commit: String,
+    /// A gzip tar archive in `work`, for the bundle intake.
+    pub archive: PathBuf,
+}
+
+/// Integrations, connections and their tokens.
+pub struct Integrations<S> {
+    store: S,
+    sealer: Sealer,
+    out: Outbound,
+    settings: Settings,
+    locks: Mutex<HashMap<ConnectionId, Arc<tokio::sync::Mutex<()>>>>,
+    pending: Mutex<HashMap<String, Pending>>,
+    service_tokens: Mutex<HashMap<IntegrationId, (Sensitive, Millis)>>,
+}
+
+const CLIENT_SECRET: (&str, &str) = ("integrations", "client_secret");
+const ACCESS: (&str, &str) = ("connections", "access_token");
+const REFRESH: (&str, &str) = ("connections", "refresh_token");
+
+fn binding(which: (&str, &str), id: &str) -> Vec<u8> {
+    row_binding(which.0, id, which.1)
+}
+
+fn sealing(e: openseat_secrets::Error) -> Error {
+    Error::new(
+        ErrorCode::StorageDatabaseUnavailable,
+        format!("a stored value cannot be used: {e}"),
+    )
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::RequestInvalid, message)
+}
+
+fn cut(text: &str, len: usize) -> String {
+    text.chars().take(len).collect()
+}
+
+impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
+    pub fn new(store: S, sealer: Sealer, settings: Settings) -> std::result::Result<Self, String> {
+        Ok(Integrations {
+            out: Outbound::new(&settings.outbound)?,
+            store,
+            sealer,
+            settings,
+            locks: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            service_tokens: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn outbound(&self) -> &Outbound {
+        &self.out
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// How an integration's service is reached.
+    pub fn service(&self, integration: &Integration) -> Result<Service> {
+        Service::of(integration, &self.settings.places)
+            .map_err(|why| Error::new(ErrorCode::IntegrationInvalid, why))
+    }
+
+    /// The address to register at the service.
+    pub fn redirect_uri(&self, integration: &str) -> String {
+        openseat_types::api::integrations::redirect_uri(&self.settings.hub_origin, integration)
+    }
+
+    /// Seals a client secret into the integration's row.
+    pub fn seal_client_secret(
+        &self,
+        integration: &mut Integration,
+        secret: &Sensitive,
+    ) -> Result<()> {
+        let (key_id, ciphertext) = self
+            .sealer
+            .seal(
+                secret.expose().as_bytes(),
+                &binding(CLIENT_SECRET, &integration.id.to_string()),
+            )
+            .map_err(sealing)?;
+        integration.client_secret_key_id = key_id;
+        integration.client_secret_ciphertext = ciphertext;
+        Ok(())
+    }
+
+    pub fn client_secret(&self, integration: &Integration) -> Result<Sensitive> {
+        let plain = self
+            .sealer
+            .open(
+                &integration.client_secret_key_id,
+                &integration.client_secret_ciphertext,
+                &binding(CLIENT_SECRET, &integration.id.to_string()),
+            )
+            .map_err(sealing)?;
+        Ok(Sensitive::new(String::from_utf8_lossy(&plain).into_owned()))
+    }
+
+    fn seal_tokens(
+        &self,
+        id: ConnectionId,
+        granted: &Granted,
+        now: Millis,
+    ) -> Result<SealedTokens> {
+        let id = id.to_string();
+        let (key_id, access) = self
+            .sealer
+            .seal(granted.access.expose().as_bytes(), &binding(ACCESS, &id))
+            .map_err(sealing)?;
+        let refresh = match &granted.refresh {
+            Some(r) => {
+                let (refresh_key, sealed) = self
+                    .sealer
+                    .seal(r.expose().as_bytes(), &binding(REFRESH, &id))
+                    .map_err(sealing)?;
+                // Both are sealed with the newest key.
+                debug_assert_eq!(refresh_key, key_id);
+                Some(sealed)
+            }
+            None => None,
+        };
+        Ok(SealedTokens {
+            key_id,
+            access_ciphertext: access,
+            refresh_ciphertext: refresh,
+            access_expires_at: granted
+                .expires_in
+                .map(|s| now.saturating_add(s.saturating_mul(1000))),
+        })
+    }
+
+    fn open_token(&self, connection: &Connection, refresh: bool) -> Result<Option<Sensitive>> {
+        let (which, ciphertext) = if refresh {
+            match &connection.tokens.refresh_ciphertext {
+                Some(c) => (REFRESH, c),
+                None => return Ok(None),
+            }
+        } else {
+            (ACCESS, &connection.tokens.access_ciphertext)
+        };
+        let plain = self
+            .sealer
+            .open(
+                &connection.tokens.key_id,
+                ciphertext,
+                &binding(which, &connection.id.to_string()),
+            )
+            .map_err(sealing)?;
+        Ok(Some(Sensitive::new(
+            String::from_utf8_lossy(&plain).into_owned(),
+        )))
+    }
+
+    /// Starts connecting: the address of the service's page and the flow
+    /// to keep in the browser.
+    pub fn start(
+        &self,
+        integration: &Integration,
+        session: &str,
+        now: Millis,
+    ) -> Result<(String, Flow)> {
+        if integration.kind != IntegrationKind::User {
+            return Err(Error::new(
+                ErrorCode::IntegrationKindMismatch,
+                format!(
+                    "`{}` is a service integration: users do not connect to it",
+                    integration.name
+                ),
+            ));
+        }
+        let service = self.service(integration)?;
+        let flow = Flow {
+            integration: integration.name.clone(),
+            state: oauth::random_token(),
+            verifier: oauth::random_token(),
+            session: session.to_owned(),
+            started: now,
+        };
+        let url = service.authorize_url(
+            &integration.client_id,
+            &self.redirect_uri(&integration.name),
+            &integration.scopes,
+            &flow.state,
+            &oauth::challenge(&flow.verifier),
+        );
+        Ok((url.to_string(), flow))
+    }
+
+    /// The service sent the browser back. Checks the flow, exchanges the
+    /// code and reads the account; the tokens wait for the user's
+    /// confirmation under the returned reference.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn callback(
+        &self,
+        integration: &Integration,
+        flow: Option<&Flow>,
+        session: &str,
+        user: UserId,
+        code: Option<&str>,
+        state: Option<&str>,
+        now: Millis,
+    ) -> Result<(String, PendingView)> {
+        let flow = flow.ok_or_else(|| {
+            invalid("no connection was started in this browser, or it took more than ten minutes; start again from the account page")
+        })?;
+        if flow.integration != integration.name {
+            return Err(invalid(
+                "this answer is for another integration than the one being connected; start again",
+            ));
+        }
+        if flow.session != session {
+            return Err(invalid(
+                "the connection was started in another sign-in session; start again",
+            ));
+        }
+        if state != Some(flow.state.as_str()) {
+            return Err(invalid(
+                "the answer does not belong to the connection that was started; start again",
+            ));
+        }
+        if now.saturating_sub(flow.started) > FLOW_LIFE {
+            return Err(invalid(
+                "the connection took more than ten minutes; start again",
+            ));
+        }
+        let code = code.filter(|c| !c.is_empty()).ok_or_else(|| {
+            Error::new(
+                ErrorCode::AuthProviderError,
+                format!("{} did not give access", integration.display_name),
+            )
+        })?;
+        {
+            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mine = pending
+                .values()
+                .filter(|p| p.user == user && now.saturating_sub(p.created) <= FLOW_LIFE)
+                .count();
+            if mine >= MAX_PENDING {
+                return Err(Error::new(
+                    ErrorCode::AuthThrottled,
+                    format!(
+                        "you have {MAX_PENDING} connections waiting for confirmation; confirm or decline one, or wait ten minutes"
+                    ),
+                ));
+            }
+        }
+        let service = self.service(integration)?;
+        let secret = self.client_secret(integration)?;
+        let granted = oauth::exchange_code(
+            &self.out,
+            &service,
+            &integration.client_id,
+            &secret,
+            code,
+            &flow.verifier,
+            &self.redirect_uri(&integration.name),
+        )
+        .await
+        .map_err(|e| token_error(&integration.display_name, e))?;
+        let account = match oauth::account(&self.out, &service, &granted.access).await {
+            Ok(account) => account,
+            Err(e) => {
+                oauth::revoke(
+                    &self.out,
+                    &service,
+                    &integration.client_id,
+                    &secret,
+                    &granted.access,
+                )
+                .await;
+                return Err(token_error(&integration.display_name, e));
+            }
+        };
+        let scopes = granted
+            .scopes
+            .clone()
+            .unwrap_or_else(|| integration.scopes.clone());
+        let replaces = self
+            .store
+            .connection(user, integration.id)
+            .await?
+            .filter(|c| c.account_id != account.id)
+            .map(|c| cut(&c.account_name, SHOWN_NAME_LEN));
+        let view = PendingView {
+            integration: integration.name.clone(),
+            display_name: integration.display_name.clone(),
+            account_name: cut(&account.name, SHOWN_NAME_LEN),
+            replaces,
+            scopes: scopes.clone(),
+        };
+        let reference = oauth::random_token();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                reference.clone(),
+                Pending {
+                    user,
+                    session: session.to_owned(),
+                    integration: integration.id,
+                    account,
+                    granted,
+                    scopes,
+                    created: now,
+                },
+            );
+        Ok((reference, view))
+    }
+
+    fn take_pending(
+        &self,
+        reference: &str,
+        user: UserId,
+        session: &str,
+        integration: &Integration,
+        now: Millis,
+    ) -> Result<Pending> {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let found = pending.get(reference).is_some_and(|p| {
+            p.user == user && p.session == session && p.integration == integration.id
+        });
+        if !found {
+            return Err(invalid(
+                "there is no connection waiting for confirmation here; start again from the account page",
+            ));
+        }
+        let p = pending.remove(reference).ok_or_else(|| invalid("gone"))?;
+        if now.saturating_sub(p.created) > FLOW_LIFE {
+            drop(pending);
+            return Err(invalid(
+                "the connection waited more than ten minutes; start again",
+            ));
+        }
+        Ok(p)
+    }
+
+    /// The user confirmed: the connection is stored, replacing any other.
+    pub async fn confirm(
+        &self,
+        reference: &str,
+        user: UserId,
+        session: &str,
+        integration: &Integration,
+        now: Millis,
+    ) -> Result<Connection> {
+        let p = self.take_pending(reference, user, session, integration, now)?;
+        let existing = self.store.connection(user, integration.id).await?;
+        let id = existing.as_ref().map_or_else(ConnectionId::new, |c| c.id);
+        let connection = Connection {
+            id,
+            created_at: existing.as_ref().map_or(now, |c| c.created_at),
+            updated_at: now,
+            revision: existing.as_ref().map_or(1, |c| c.revision),
+            user_id: user,
+            integration_id: integration.id,
+            account_id: p.account.id.clone(),
+            account_name: p.account.name.clone(),
+            tokens: self.seal_tokens(id, &p.granted, now)?,
+            granted_scopes: p.scopes.clone(),
+            state: ConnectionState::Ok,
+            generation: existing.as_ref().map_or(1, |c| c.generation),
+            connected_at: now,
+        };
+        let stored = self.store.put_connection(&connection).await?;
+        if let Some(old) = existing {
+            self.revoke_connection(integration, &old).await;
+        }
+        Ok(stored)
+    }
+
+    /// The user declined: the tokens are discarded and revoked.
+    pub async fn decline(
+        &self,
+        reference: &str,
+        user: UserId,
+        session: &str,
+        integration: &Integration,
+        now: Millis,
+    ) -> Result<()> {
+        let p = self.take_pending(reference, user, session, integration, now)?;
+        self.revoke_granted(integration, &p.granted).await;
+        Ok(())
+    }
+
+    /// Discards the pending connections older than ten minutes and asks the
+    /// services to revoke their tokens. Returns how many.
+    pub async fn sweep(&self, now: Millis) -> usize {
+        let old: Vec<Pending> = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<String> = pending
+                .iter()
+                .filter(|(_, p)| now.saturating_sub(p.created) > FLOW_LIFE)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.iter().filter_map(|k| pending.remove(k)).collect()
+        };
+        let count = old.len();
+        for p in old {
+            if let Ok(Some(integration)) = self.store.integration(p.integration).await {
+                self.revoke_granted(&integration, &p.granted).await;
+            }
+        }
+        count
+    }
+
+    /// How many pending connections the Hub holds.
+    pub fn pending_count(&self) -> usize {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    async fn revoke_granted(&self, integration: &Integration, granted: &Granted) {
+        let (Ok(service), Ok(secret)) =
+            (self.service(integration), self.client_secret(integration))
+        else {
+            return;
+        };
+        let done = oauth::revoke(
+            &self.out,
+            &service,
+            &integration.client_id,
+            &secret,
+            &granted.access,
+        )
+        .await;
+        if !done && let Some(refresh) = &granted.refresh {
+            oauth::revoke(
+                &self.out,
+                &service,
+                &integration.client_id,
+                &secret,
+                refresh,
+            )
+            .await;
+        }
+    }
+
+    async fn revoke_connection(&self, integration: &Integration, connection: &Connection) {
+        let (Ok(Some(access)), Ok(refresh)) = (
+            self.open_token(connection, false),
+            self.open_token(connection, true),
+        ) else {
+            return;
+        };
+        self.revoke_granted(
+            integration,
+            &Granted {
+                access,
+                refresh,
+                expires_in: None,
+                scopes: None,
+            },
+        )
+        .await;
+    }
+
+    /// Removes the user's connection and asks the service to revoke its
+    /// tokens. Returns whether there was one.
+    pub async fn disconnect(&self, user: UserId, integration: &Integration) -> Result<bool> {
+        match self.store.delete_connection(user, integration.id).await? {
+            Some(connection) => {
+                self.revoke_connection(integration, &connection).await;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Removes an integration with its connections and sources, and asks
+    /// the service to revoke each token. Returns how many connections.
+    pub async fn remove(&self, integration: &Integration) -> Result<usize> {
+        let removed = self.store.delete_integration(integration.id).await?;
+        self.service_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&integration.id);
+        for connection in &removed {
+            self.revoke_connection(integration, connection).await;
+        }
+        Ok(removed.len())
+    }
+
+    fn lock_of(&self, id: ConnectionId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(locks.entry(id).or_default())
+    }
+
+    fn due(connection: &Connection, now: Millis) -> bool {
+        connection.tokens.refresh_ciphertext.is_some()
+            && connection
+                .tokens
+                .access_expires_at
+                .is_some_and(|end| end.saturating_sub(REFRESH_MARGIN) <= now)
+    }
+
+    /// The user's access token for the integration, refreshed first if it
+    /// ends within a minute. One refresh at a time per connection; its
+    /// result is stored only if the connection was not replaced meanwhile.
+    pub async fn access_token(
+        &self,
+        user: UserId,
+        integration: &Integration,
+        now: Millis,
+    ) -> Result<std::result::Result<Sensitive, TokenProblem>> {
+        let Some(connection) = self.store.connection(user, integration.id).await? else {
+            return Ok(Err(TokenProblem::Reconnect(ConnectionState::Broken)));
+        };
+        if connection.state != ConnectionState::Ok {
+            return Ok(Err(TokenProblem::Reconnect(connection.state)));
+        }
+        if !Self::due(&connection, now) {
+            return Ok(Ok(self.open_token(&connection, false)?.unwrap_or_default()));
+        }
+        let lock = self.lock_of(connection.id);
+        let _held = lock.lock().await;
+        // Another request may have refreshed while this one waited.
+        let Some(connection) = self.store.connection_by_id(connection.id).await? else {
+            return Ok(Err(TokenProblem::Reconnect(ConnectionState::Broken)));
+        };
+        if connection.state != ConnectionState::Ok {
+            return Ok(Err(TokenProblem::Reconnect(connection.state)));
+        }
+        let access = self.open_token(&connection, false)?.unwrap_or_default();
+        if !Self::due(&connection, now) {
+            return Ok(Ok(access));
+        }
+        let refresh_token = self.open_token(&connection, true)?.unwrap_or_default();
+        let service = self.service(integration)?;
+        let secret = self.client_secret(integration)?;
+        match oauth::refresh(
+            &self.out,
+            &service,
+            &integration.client_id,
+            &secret,
+            &refresh_token,
+        )
+        .await
+        {
+            Ok(granted) => {
+                let tokens = self.seal_tokens(connection.id, &granted, now)?;
+                let stored = self
+                    .store
+                    .replace_connection_tokens(connection.id, connection.generation, &tokens, now)
+                    .await?;
+                if !stored {
+                    // Replaced or removed meanwhile: these tokens are not
+                    // the connection's.
+                    self.revoke_granted(integration, &granted).await;
+                    return Ok(Err(TokenProblem::Reconnect(ConnectionState::Broken)));
+                }
+                Ok(Ok(granted.access))
+            }
+            Err(TokenError::Refused(why)) => {
+                tracing::warn!(
+                    integration = %integration.name,
+                    connection = %connection.id,
+                    "the service refused to refresh a connection's token ({why}); the user must connect again"
+                );
+                self.store
+                    .set_connection_state(
+                        connection.id,
+                        connection.generation,
+                        ConnectionState::Broken,
+                        now,
+                    )
+                    .await?;
+                Ok(Err(TokenProblem::Reconnect(ConnectionState::Broken)))
+            }
+            Err(TokenError::Failed(why)) => {
+                let ended = connection
+                    .tokens
+                    .access_expires_at
+                    .is_some_and(|end| end <= now);
+                if ended {
+                    Ok(Err(TokenProblem::Unavailable(why)))
+                } else {
+                    Ok(Ok(access))
+                }
+            }
+        }
+    }
+
+    /// A service integration's token, from the client-credentials flow.
+    /// Kept in memory until a minute before it ends; never stored.
+    pub async fn service_token(&self, integration: &Integration, now: Millis) -> Result<Sensitive> {
+        if integration.kind != IntegrationKind::Service {
+            return Err(Error::new(
+                ErrorCode::IntegrationKindMismatch,
+                format!("`{}` is not a service integration", integration.name),
+            ));
+        }
+        if let Some((token, until)) = self
+            .service_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&integration.id)
+            && *until > now
+        {
+            return Ok(token.clone());
+        }
+        let service = self.service(integration)?;
+        let secret = self.client_secret(integration)?;
+        let granted = oauth::client_credentials(
+            &self.out,
+            &service,
+            &integration.client_id,
+            &secret,
+            &integration.scopes,
+        )
+        .await
+        .map_err(|e| token_error(&integration.display_name, e))?;
+        let until = granted
+            .expires_in
+            .map_or(now + 5 * 60 * 1000, |s| now + s * 1000 - REFRESH_MARGIN);
+        self.service_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(integration.id, (granted.access.clone(), until));
+        Ok(granted.access)
+    }
+
+    /// The commit a branch, or else a tag, points to.
+    pub async fn resolve(
+        &self,
+        integration: &Integration,
+        access: &Sensitive,
+        repository: &str,
+        git_ref: &str,
+    ) -> Result<String> {
+        let service = self.service(integration)?;
+        let get = |url: reqwest::Url| {
+            let request = self
+                .out
+                .request(reqwest::Method::GET, url.clone())
+                .headers(oauth::api_headers(&service, access));
+            async move { self.out.send(&url, request).await }
+        };
+        let unavailable = |e: http::CallError| match e {
+            http::CallError::Refused(why) => Error::new(ErrorCode::SourceUnavailable, why),
+            other => Error::new(
+                ErrorCode::SourceUnavailable,
+                format!(
+                    "{} could not be asked for `{git_ref}`: {other}",
+                    integration.display_name
+                ),
+            ),
+        };
+        let answer_problem = |status: u16| -> Option<Error> {
+            match status {
+                200..=299 | 404 => None,
+                401 => Some(Error::new(
+                    ErrorCode::SourceConnectionMissing,
+                    format!(
+                        "{} refused the connection's token; connect again on the account page",
+                        integration.display_name
+                    ),
+                )),
+                403 => Some(Error::new(
+                    ErrorCode::SourceNotFound,
+                    format!("the connected account may not read `{repository}`"),
+                )),
+                other => Some(Error::new(
+                    ErrorCode::SourceUnavailable,
+                    format!("{} answered {other}", integration.display_name),
+                )),
+            }
+        };
+        let branch = get(service.branch_url(repository, git_ref))
+            .await
+            .map_err(unavailable)?;
+        if let Some(e) = answer_problem(branch.status) {
+            return Err(e);
+        }
+        let (answer, tag) = if branch.status == 404 {
+            let tag = get(service.tag_url(repository, git_ref))
+                .await
+                .map_err(unavailable)?;
+            if let Some(e) = answer_problem(tag.status) {
+                return Err(e);
+            }
+            (tag, true)
+        } else {
+            (branch, false)
+        };
+        if answer.status == 404 {
+            return Err(Error::new(
+                ErrorCode::SourceNotFound,
+                format!(
+                    "`{repository}` has no branch or tag `{git_ref}`, or the connected account cannot see the repository"
+                ),
+            ));
+        }
+        let malformed = || {
+            Error::new(
+                ErrorCode::SourceUnavailable,
+                format!(
+                    "{} gave an answer about `{git_ref}` that the Hub does not understand",
+                    integration.display_name
+                ),
+            )
+        };
+        let commit = match service.template {
+            Template::Gitlab => answer.json()["commit"]["id"].as_str().map(str::to_owned),
+            _ => {
+                let json = answer.json();
+                let mut kind = json["object"]["type"].as_str().map(str::to_owned);
+                let mut sha = json["object"]["sha"].as_str().map(str::to_owned);
+                // An annotated tag points to a tag object.
+                let mut hops = 0;
+                while tag && kind.as_deref() == Some("tag") && hops < 4 {
+                    let object = sha.clone().ok_or_else(malformed)?;
+                    if !is_commit_id(&object) {
+                        return Err(malformed());
+                    }
+                    let a = get(service.tag_object_url(repository, &object))
+                        .await
+                        .map_err(unavailable)?;
+                    if let Some(e) = answer_problem(a.status) {
+                        return Err(e);
+                    }
+                    let json = a.json();
+                    kind = json["object"]["type"].as_str().map(str::to_owned);
+                    sha = json["object"]["sha"].as_str().map(str::to_owned);
+                    hops += 1;
+                }
+                if kind.as_deref() != Some("commit") {
+                    return Err(malformed());
+                }
+                sha
+            }
+        };
+        let commit = commit.filter(|c| is_commit_id(c)).ok_or_else(malformed)?;
+        Ok(commit.to_ascii_lowercase())
+    }
+
+    /// Resolves the ref, downloads the archive of the commit into `work`,
+    /// and makes from it a bundle archive of `path`.
+    pub async fn fetch(
+        &self,
+        integration: &Integration,
+        access: &Sensitive,
+        repository: &str,
+        git_ref: &str,
+        path: &str,
+        work: &Path,
+    ) -> Result<Fetched> {
+        let commit = self
+            .resolve(integration, access, repository, git_ref)
+            .await?;
+        let service = self.service(integration)?;
+        let limit = self.settings.source_download;
+        let downloaded = work.join("download.tar.gz");
+        let archive = work.join("bundle.tar.gz");
+        self.out
+            .download(
+                service.archive_url(repository, &commit, path),
+                &service.api,
+                oauth::api_headers(&service, access),
+                &service.download_hosts,
+                limit,
+                &downloaded,
+            )
+            .await
+            .map_err(|e| match e {
+                DownloadError::NotFound => Error::new(
+                    ErrorCode::SourceNotFound,
+                    format!(
+                        "{} has no archive of `{repository}` at {commit}",
+                        integration.display_name
+                    ),
+                ),
+                DownloadError::TooLarge => too_large(limit),
+                DownloadError::Unavailable(why) => Error::new(ErrorCode::SourceUnavailable, why),
+            })?;
+        let (from, to, keep) = (downloaded.clone(), archive.clone(), path.to_owned());
+        // The part of the archive outside `path` is read too, up to four
+        // times the download limit unpacked.
+        let unpacked = limit.saturating_mul(4);
+        let repacked =
+            tokio::task::spawn_blocking(move || archive::repack(&from, &to, &keep, unpacked))
+                .await
+                .map_err(|_| {
+                    Error::new(ErrorCode::SourceRejected, "the archive could not be read")
+                })?;
+        let _ = tokio::fs::remove_file(&downloaded).await;
+        match repacked {
+            Ok(_) => Ok(Fetched { commit, archive }),
+            Err(archive::RepackError::TooLarge) => Err(too_large(limit)),
+            Err(archive::RepackError::Rejected(why)) => {
+                Err(Error::new(ErrorCode::SourceRejected, why))
+            }
+            Err(archive::RepackError::PathMissing) => Err(Error::new(
+                ErrorCode::SourceNotFound,
+                format!("`{repository}` has no directory `{path}` at {commit}"),
+            )),
+        }
+    }
+
+    /// Seals every integration's client secret and connection's tokens
+    /// again under the newest key. Returns how many values were sealed.
+    pub async fn reseal_all(&self) -> Result<usize> {
+        let current = self.sealer.current_key_id();
+        let mut count = 0;
+        for mut integration in self.store.list_integrations().await? {
+            if integration.client_secret_key_id == current {
+                continue;
+            }
+            let old = integration.client_secret_key_id.clone();
+            let secret = self.client_secret(&integration)?;
+            self.seal_client_secret(&mut integration, &secret)?;
+            if self
+                .store
+                .reseal_integration_secret(
+                    integration.id,
+                    &old,
+                    &integration.client_secret_key_id,
+                    &integration.client_secret_ciphertext,
+                )
+                .await?
+            {
+                count += 1;
+            }
+        }
+        for connection in self.store.list_connections().await? {
+            if connection.tokens.key_id == current {
+                continue;
+            }
+            let access = self.open_token(&connection, false)?.unwrap_or_default();
+            let refresh = self.open_token(&connection, true)?;
+            let id = connection.id.to_string();
+            let (key_id, access_ciphertext) = self
+                .sealer
+                .seal(access.expose().as_bytes(), &binding(ACCESS, &id))
+                .map_err(sealing)?;
+            let refresh_ciphertext = match refresh {
+                Some(r) => Some(
+                    self.sealer
+                        .seal(r.expose().as_bytes(), &binding(REFRESH, &id))
+                        .map_err(sealing)?
+                        .1,
+                ),
+                None => None,
+            };
+            let tokens = SealedTokens {
+                key_id,
+                access_ciphertext,
+                refresh_ciphertext,
+                access_expires_at: connection.tokens.access_expires_at,
+            };
+            if self
+                .store
+                .reseal_connection(connection.id, connection.generation, &tokens)
+                .await?
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+}
+
+fn too_large(limit: u64) -> Error {
+    Error::new(
+        ErrorCode::SourceTooLarge,
+        format!("the repository's archive is larger than `limits.source_download` ({limit} bytes)"),
+    )
+}
+
+fn token_error(service: &str, e: TokenError) -> Error {
+    match e {
+        TokenError::Refused(why) => Error::new(
+            ErrorCode::AuthProviderError,
+            format!("{service} refused to give a token ({why}); start again"),
+        ),
+        TokenError::Failed(why) => Error::new(
+            ErrorCode::AuthProviderUnavailable,
+            format!("{service} could not be asked for a token: {why}"),
+        ),
+    }
+}
+
+/// A full commit id: 40 or 64 hexadecimal digits.
+pub fn is_commit_id(text: &str) -> bool {
+    (text.len() == 40 || text.len() == 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}

@@ -2334,6 +2334,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "openseat-integrations"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "openseat-secrets",
+ "openseat-store",
+ "openseat-types",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "openseat-proxy"
 version = "0.1.0"
 dependencies = [
