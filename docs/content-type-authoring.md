@@ -208,6 +208,8 @@ recorded as the event `instance.health_check_failed`. After
 `health_failures` failures in a row (a setting of the space's `[capacity]`
 table, 3 unless set) the instance is stopped as failed, with the cause
 `unhealthy`, and the dispatcher starts another as it does after a crash.
+It gets no further request. If it was answering one, it is asked to end
+and has the space's `stop_grace` to finish; otherwise it is ended at once.
 One good answer starts the count again. An instance that is draining is no
 longer asked. `readiness` is still what decides when a new instance gets
 requests; a plan without `health` is not asked anything once it is ready.
