@@ -80,7 +80,7 @@ fn source_from(row: &SqliteRow) -> StoreResult<Source> {
     })
 }
 
-fn deployment_source_from(row: &SqliteRow) -> StoreResult<Option<DeploymentSource>> {
+pub(super) fn deployment_source_from(row: &SqliteRow) -> StoreResult<Option<DeploymentSource>> {
     let repository: Option<String> = get(row, "source_repository")?;
     let git_ref: Option<String> = get(row, "source_ref")?;
     let commit: Option<String> = get(row, "source_commit")?;
@@ -214,7 +214,7 @@ impl IntegrationRepo for SqliteStore {
             execute(
                 sqlx::query(
                     "UPDATE connections SET state = 'reconnect_needed', updated_at = ?,
-                        revision = revision + 1
+                        revision = revision + 1, generation = generation + 1
                      WHERE integration_id = ?",
                 )
                 .bind(now)
@@ -375,8 +375,8 @@ impl IntegrationRepo for SqliteStore {
             sqlx::query(
                 "UPDATE connections SET updated_at = ?, revision = revision + 1, key_id = ?,
                     access_ciphertext = ?, refresh_ciphertext = ?, access_expires_at = ?,
-                    state = 'ok', generation = generation + 1
-                 WHERE id = ? AND generation = ?",
+                    generation = generation + 1
+                 WHERE id = ? AND generation = ? AND state = 'ok'",
             )
             .bind(now)
             .bind(&tokens.key_id)

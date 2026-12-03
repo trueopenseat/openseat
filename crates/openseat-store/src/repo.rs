@@ -832,8 +832,9 @@ pub trait IntegrationRepo: Send + Sync {
     fn list_integrations(&self) -> impl Future<Output = StoreResult<Vec<Integration>>> + Send;
     /// Writes the display name, the client secret and the scopes if the
     /// stored revision is the given one. With `scopes_changed`, every
-    /// connection of the integration becomes `reconnect_needed` in the same
-    /// update (B2). Returns the stored row.
+    /// connection of the integration becomes `reconnect_needed`, and its
+    /// generation goes up, in the same update (B2): a refresh that read the
+    /// connection before then writes nothing. Returns the stored row.
     fn update_integration(
         &self,
         integration: &Integration,
@@ -876,9 +877,9 @@ pub trait IntegrationRepo: Send + Sync {
         connection: &Connection,
     ) -> impl Future<Output = StoreResult<Connection>> + Send;
     /// Replaces the tokens of a connection whose generation is still
-    /// `generation`, raises the generation and sets the state `ok`.
-    /// Returns false, and writes nothing, if the connection was replaced or
-    /// removed meanwhile.
+    /// `generation` and whose state is `ok`, and raises the generation.
+    /// Returns false, and writes nothing, if the connection was replaced,
+    /// removed or marked for reconnecting meanwhile.
     fn replace_connection_tokens(
         &self,
         id: ConnectionId,

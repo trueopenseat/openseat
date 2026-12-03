@@ -137,16 +137,35 @@ pub async fn integrations_and_connections<S: Store>(store: &S) {
         Err(StoreError::Conflict)
     );
     assert_eq!(store.count_connections(github.id).await.unwrap(), 1);
+    // The change raised the generation: a refresh that read the connection
+    // before it writes nothing, and cannot undo `reconnect_needed`, nor can
+    // one that read it after.
+    let marked = store.connection_by_id(conn.id).await.unwrap().unwrap();
+    assert_eq!(marked.generation, 4);
+    for read in [3, 4] {
+        assert!(
+            !store
+                .replace_connection_tokens(conn.id, read, &tokens(8), T0 + 6)
+                .await
+                .unwrap(),
+            "{read}"
+        );
+    }
+    let now = store.connection_by_id(conn.id).await.unwrap().unwrap();
+    assert_eq!(
+        (now.state, now.generation, now.tokens),
+        (ConnectionState::ReconnectNeeded, 4, tokens(4))
+    );
 
     // A re-sealed connection keeps its generation.
     assert!(
         store
-            .reseal_connection(conn.id, 3, &tokens(9))
+            .reseal_connection(conn.id, 4, &tokens(9))
             .await
             .unwrap()
     );
     let now = store.connection_by_id(conn.id).await.unwrap().unwrap();
-    assert_eq!((now.generation, now.tokens), (3, tokens(9)));
+    assert_eq!((now.generation, now.tokens), (4, tokens(9)));
     assert!(
         store
             .reseal_integration_secret(github.id, "1", "2", &[7])
@@ -212,7 +231,24 @@ pub async fn sources_and_removal<S: Store>(store: &S) {
         commit: "c0ffee".to_owned(),
     };
     store.set_deployment_source(d.id, &fetched).await.unwrap();
-    assert_eq!(store.deployment_source(d.id).await.unwrap(), Some(fetched));
+    assert_eq!(store.deployment_source(d.id).await.unwrap(), Some(fetched.clone()));
+    assert_eq!(
+        store.deployment(d.id).await.unwrap().unwrap().source,
+        Some(fetched.clone())
+    );
+    // A deployment created with its source stores both in one write.
+    let other = space("reports", &ada);
+    store.insert_space(&other).await.unwrap();
+    let ob = bundle(&other, "hash-2");
+    store.insert_bundle(&ob).await.unwrap();
+    let mut with = deployment(&ob, &ada);
+    with.source = Some(fetched.clone());
+    store.lock_space(&with).await.unwrap();
+    assert_eq!(
+        store.deployment_source(with.id).await.unwrap(),
+        Some(fetched.clone())
+    );
+    assert_eq!(store.deployment(with.id).await.unwrap().unwrap(), with);
 
     // Removing the integration removes its connections and sources.
     let removed = store.delete_integration(github.id).await.unwrap();
