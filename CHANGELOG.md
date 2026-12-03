@@ -846,6 +846,9 @@ the events and every answer the tests recorded).
   restart.
 - A deployment under way is looked for among all the space's deployments
   that are not over, not only the newest.
+- `docs/hub-socket.md` and `docs/jobs.md` say that the owner's approval
+  does not cover the space's data directory, which every version's units
+  can write and the approved code may read.
 
 ### Not in this state
 

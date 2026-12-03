@@ -136,7 +136,10 @@ A run has the sandbox of an instance, with these differences:
 *   It has no socket and receives no requests.
 *   `HOME` is `/tmp/home`, a private temporary directory that is removed
     with the run. The space's data directory is at `OPENSEAT_DATA_DIR` and
-    is kept across runs and versions.
+    is kept across runs and versions. Every run of every version, and
+    whoever can deploy to the space, can write to it; the owner's approval
+    of a space's state does not cover it (see
+    [hub-socket.md](./hub-socket.md#the-owners-approval)).
 *   A type that writes beside its sources (`quarto`, `rmarkdown`) gets a
     writable copy of the bundle. Other types see the bundle read-only.
 *   A document type gets an output directory, named by

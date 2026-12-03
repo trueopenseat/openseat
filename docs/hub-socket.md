@@ -321,6 +321,20 @@ holds at the moment of the request:
     when the unit has surely ended. This is kept in the database, so it
     holds across a restart of the Hub.
 
+**What the approval does not cover: the data directory.** The approved
+state is the version, the settings and the secrets. The space's data
+directory (`OPENSEAT_DATA_DIR`) is not part of it: it is shared by every
+run and instance of the space, of every version, and each of them can
+write to it. A run of a version the owner never approved, which a
+collaborator deployed, gets no owner's token, but it can leave files there
+that the owner's approved code reads later, with the owner's token in
+hand. Approved code should treat what it reads from the data directory as
+input from anyone who can deploy to the space: not run it, not load it as
+code or as a configuration that decides what is done with the token. Give
+the people who may deploy to a space with an owner's integration the
+trust that this needs, or keep such a job in a space only its owner
+deploys to.
+
 For example: the owner deployed version 1 and attached the integration; a
 collaborator deploys version 2, starts a run of it that keeps running, and
 rolls back to version 1. The space's state is the approved one again, but
