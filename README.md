@@ -112,6 +112,7 @@ deploy a FastAPI application, on one Linux machine with Rust and uv.
 | [docs/content-type-authoring.md](./docs/content-type-authoring.md) | Content types of the operator: where the files go, check and reload, the rules, and what the interface promises. |
 | [docs/jobs.md](./docs/jobs.md) | Scripts and documents: runs, their settings, published output, and the tools the operator installs. |
 | [docs/addresses.md](./docs/addresses.md) | Aliases, the `host` mode that serves every space on one host, and one instance per user. |
+| [docs/host-mode.md](./docs/host-mode.md) | The `host` mode in one paragraph, and where in addresses.md each part of it is described. |
 | [docs/troubleshooting.md](./docs/troubleshooting.md) | One entry for each error code. |
 | [docs/from-connect.md](./docs/from-connect.md) | For people who know Posit Connect. |
 | [docs/performance.md](./docs/performance.md) | The performance targets, as measured. |
