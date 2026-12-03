@@ -629,10 +629,18 @@ impl ProxyService {
         if origin::is_checked(request.method(), websocket) {
             let own = origin::own(https, &forwarded.host);
             // The space's own origins are those of its addresses that can
-            // be served, beside the one the request came to.
+            // be served, beside the one the request came to. In `host` mode
+            // a space with a domain is not served on the content host, so
+            // the origin every space there shares is never its own.
+            let shared = inner
+                .config
+                .content_host
+                .as_deref()
+                .filter(|_| route.has_domain);
             let accepted: Vec<String> = route
                 .own_origins
                 .iter()
+                .filter(|origin| shared.is_none_or(|host| !origin_is_of(origin, host)))
                 .chain(&route.allowed_origins)
                 .cloned()
                 .collect();
@@ -1218,6 +1226,13 @@ fn redirect_permanently(target: &str) -> Option<Response<ProxyBody>> {
         .headers_mut()
         .insert(LOCATION, HeaderValue::from_str(target).ok()?);
     Some(response)
+}
+
+/// Whether an origin is one of `host`, whatever its scheme and port.
+fn origin_is_of(origin: &str, host: &str) -> bool {
+    let authority = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+    resolve::normalize_host(authority)
+        .is_some_and(|name| Some(name) == resolve::normalize_host(host))
 }
 
 /// The host a request names: the authority of an absolute request target,

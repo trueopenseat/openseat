@@ -495,6 +495,39 @@ fn in_host_mode_a_space_with_a_domain_leaves_the_content_host_and_the_domain_bec
     assert_eq!(second.status, 201);
     assert_eq!(second.json()["primary"], false);
 
+    // The content host is no origin of the space any more: a page of
+    // another space there can neither send it a state-changing request nor
+    // open a WebSocket at its domain. A page at its domain can.
+    let content_origin = format!("http://{CONTENT_HOST}");
+    let content_origin_port = format!("http://{content}");
+    let from = |origin: &str, websocket: bool| {
+        let mut headers = vec![
+            ("X-Forwarded-Proto", "https"),
+            ("Origin", origin),
+            ("Authorization", bearer.as_str()),
+        ];
+        let (method, body): (_, Option<&[u8]>) = if websocket {
+            headers.extend([
+                ("Upgrade", "websocket"),
+                ("Connection", "Upgrade"),
+                ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ("Sec-WebSocket-Version", "13"),
+            ]);
+            ("GET", None)
+        } else {
+            ("POST", Some(b"x=1"))
+        };
+        let reply = http(hub.port, method, SALES, "/ws", &headers, body);
+        (reply.status, code_of_or_status(&reply))
+    };
+    let refused = (403, "auth.origin_refused".to_owned());
+    for origin in [&content_origin, &content_origin_port] {
+        assert_eq!(from(origin, false), refused, "{origin}");
+        assert_eq!(from(origin, true), refused, "{origin}");
+    }
+    let own = format!("https://{SALES}");
+    assert_eq!(from(&own, false), before);
+
     // At the domain, the code comes back in a redirect, and the session
     // is the domain's.
     let hub_jar = hub.browser_sign_in("alice", ALICE_PASSWORD);

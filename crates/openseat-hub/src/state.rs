@@ -4,7 +4,7 @@
 use openseat_auth::Auth;
 use openseat_content::Registry;
 use openseat_deploy::spec_builder::effective_settings;
-use openseat_deploy::{DeployConfig, Deployer};
+use openseat_deploy::{AddressRule, DeployConfig, Deployer};
 use openseat_dispatch::{Dispatcher, Lease};
 use openseat_exec::process::ProcessBackend;
 use openseat_exec::systemd::SystemdBackend;
@@ -264,9 +264,6 @@ impl RouteCache {
     }
 }
 
-/// Finds a space by one of its addresses in the store. Answers are kept for a few
-/// seconds, and for `access.max_stale` while the database cannot be
-/// reached, so that proxying survives a database outage.
 /// Which custom domains can be served, as worked out at start.
 pub struct ServableDomains {
     /// `content.tls_terminated_upstream`: every attached domain is.
@@ -291,6 +288,37 @@ fn origin_of(url: &str) -> String {
     }
 }
 
+/// The origins of a space's own addresses that can be served: a request
+/// from a page of one of them is from the space itself. A domain without
+/// a certificate is not one. In `host` mode a space with a domain is not
+/// served on the content host, whose origin every space shares, so its
+/// addresses there are not among them.
+fn own_origins<'a>(
+    addresses: impl Iterator<Item = (&'a str, AddressKind)>,
+    host_mode: bool,
+    can_serve: impl Fn(&str) -> bool,
+    url: impl Fn(&str, AddressKind) -> String,
+) -> Vec<String> {
+    let addresses: Vec<_> = addresses.collect();
+    let has_domain = addresses
+        .iter()
+        .any(|(_, kind)| *kind == AddressKind::Domain);
+    let mut origins: Vec<String> = addresses
+        .into_iter()
+        .filter(|(value, kind)| match kind {
+            AddressKind::Domain => can_serve(value),
+            _ => !(host_mode && has_domain),
+        })
+        .map(|(value, kind)| origin_of(&url(value, kind)))
+        .collect();
+    origins.sort();
+    origins.dedup();
+    origins
+}
+
+/// Finds a space by one of its addresses in the store. Answers are kept
+/// for a few seconds, and for `access.max_stale` while the database cannot
+/// be reached, so that proxying survives a database outage.
 pub struct StoreResolver {
     store: SqliteStore,
     deploy: DeployConfig,
@@ -354,15 +382,13 @@ impl StoreResolver {
             .await
             .map_err(drop)?;
         let has_domain = addresses.iter().any(|a| a.kind == AddressKind::Domain);
-        // The space's own origins are those of its addresses that can be
-        // served; a domain without a certificate is not one.
-        let mut own_origins: Vec<String> = addresses
-            .iter()
-            .filter(|a| a.kind != AddressKind::Domain || self.domains.can_serve(&a.value))
-            .map(|a| origin_of(&self.deploy.address.url(&a.value, a.kind)))
-            .collect();
-        own_origins.sort();
-        own_origins.dedup();
+        let host_mode = matches!(self.deploy.address, AddressRule::Host { .. });
+        let own_origins = own_origins(
+            addresses.iter().map(|a| (a.value.as_str(), a.kind)),
+            host_mode,
+            |domain| self.domains.can_serve(domain),
+            |value, kind| self.deploy.address.url(value, kind),
+        );
         let version = match space.active_version_id {
             Some(id) => self.store.version(id).await.map_err(drop)?,
             None => None,
@@ -520,5 +546,56 @@ mod route_cache_tests {
         }
         assert!(matches!(cache.get("sales", LONG), Some(Some(_))));
         assert_eq!(cache.found.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod own_origin_tests {
+    use super::*;
+
+    fn origins(host_mode: bool, addresses: &[(&str, AddressKind)]) -> Vec<String> {
+        let rule = if host_mode {
+            AddressRule::Host {
+                origin: "https://content.example-apps.com".into(),
+            }
+        } else {
+            AddressRule::Subdomain {
+                scheme: "https".into(),
+                domain: "example-apps.com".into(),
+            }
+        };
+        own_origins(
+            addresses.iter().copied(),
+            host_mode,
+            |domain| domain != "bare.example.org",
+            |value, kind| rule.url(value, kind),
+        )
+    }
+
+    #[test]
+    fn in_host_mode_the_content_host_is_no_own_origin_of_a_space_with_a_domain() {
+        let name = ("sales", AddressKind::Generated);
+        let alias = ("shop", AddressKind::Alias);
+        let domain = ("sales.example.org", AddressKind::Domain);
+        assert_eq!(
+            origins(true, &[name, alias]),
+            ["https://content.example-apps.com"]
+        );
+        assert_eq!(
+            origins(true, &[name, alias, domain]),
+            ["https://sales.example.org"]
+        );
+        // Also while the domain cannot be served: then the space has none.
+        let bare = ("bare.example.org", AddressKind::Domain);
+        assert!(origins(true, &[name, alias, bare]).is_empty());
+        // In `subdomain` mode every address is a host of its own.
+        assert_eq!(
+            origins(false, &[name, alias, domain, bare]),
+            [
+                "https://sales.example-apps.com",
+                "https://sales.example.org",
+                "https://shop.example-apps.com",
+            ]
+        );
     }
 }

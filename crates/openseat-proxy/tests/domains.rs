@@ -224,3 +224,35 @@ async fn in_host_mode_the_flow_at_a_domain_ends_at_the_domain_and_the_host_s_ses
         .await;
     assert_eq!(page.status, 200, "{}", page.text());
 }
+
+#[tokio::test]
+async fn in_host_mode_the_content_host_is_never_an_own_origin_of_a_space_with_a_domain() {
+    let (hub, upstream) = host_hub().await;
+    let space = hub.resolver.add("sales");
+    hub.resolver.domain("sales", DOMAIN_NAME);
+    hub.access.public.lock().unwrap().insert(space);
+    // Whatever the resolver says, a page on the content host is a page of
+    // whichever space is served there, and not of this one.
+    hub.resolver.change(DOMAIN_NAME, |route| {
+        route.own_origins = vec![
+            format!("https://{CONTENT_HOST}"),
+            format!("https://{DOMAIN_NAME}"),
+        ];
+    });
+    let post = |origin: String| {
+        call("POST", DOMAIN_NAME, "/form")
+            .header("Origin", &origin)
+            .body(b"x=1")
+    };
+    for origin in [
+        format!("https://{CONTENT_HOST}"),
+        format!("http://{CONTENT_HOST}:8080"),
+    ] {
+        let refused = post(origin.clone()).send(hub.addr).await;
+        assert_eq!(refused.status, 403, "{origin}");
+        assert_eq!(refused.json()["code"], "auth.origin_refused");
+    }
+    assert!(upstream.seen().is_empty());
+    let own = post(format!("https://{DOMAIN_NAME}")).send(hub.addr).await;
+    assert_eq!(own.status, 200, "{}", own.text());
+}
