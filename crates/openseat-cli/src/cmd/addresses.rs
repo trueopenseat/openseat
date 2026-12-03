@@ -103,7 +103,7 @@ pub fn run(ctx: &Ctx, args: AddressesArgs) -> Result<()> {
                     .map(|a| {
                         vec![
                             output::clean(&a.value),
-                            a.kind.as_str().to_owned(),
+                            output::clean(a.kind_word()),
                             if a.primary { "yes" } else { "" }.to_owned(),
                             output::clean(&a.url),
                             certificate(a).to_owned(),

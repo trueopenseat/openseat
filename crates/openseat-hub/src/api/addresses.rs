@@ -19,6 +19,7 @@ fn address_out(app: &App, address: &model::Address) -> Address {
     Address {
         value: address.value.to_string(),
         kind: address.kind,
+        unknown_kind: None,
         primary: address.is_primary,
         url: app.deployer.address_url(address),
         // Worked out from the certificates read at start; not stored.
@@ -82,6 +83,7 @@ pub async fn list(
         AddressKind::Generated => 0,
         AddressKind::Alias => 1,
         AddressKind::Domain => 2,
+        AddressKind::Unknown => 3,
     };
     listed.sort_by(|a, b| (rank(a.kind), a.value.as_str()).cmp(&(rank(b.kind), b.value.as_str())));
     let out: Vec<Address> = listed.iter().map(|a| address_out(&app, a)).collect();

@@ -182,11 +182,25 @@ addresses add --domain` says both things.
 The primary address can still be set back to the space's name. The space is
 then not reachable at its primary address until the domain is removed.
 
-## Older clients
+## Older clients and older Hubs
 
 A client older than custom domains adds aliases as before. It cannot list
 the addresses of a space that has a custom domain, because it does not know
-the kind `domain`.
+the kind `domain`: `openseat addresses list` fails for that space. Use a
+client of this release.
+
+From this release on, a client reads an address of a kind it does not know
+instead of failing: `openseat addresses list` shows the kind by the word
+the server sent, and `--json` gives it back as it came. The next new kind
+does not break this client.
+
+A Hub of stage 2a does not know the kind `domain` either: it fails on a
+space that has one. The way back to stage 2a is the backup taken before
+the upgrade ([upgrade.md](./upgrade.md#if-the-upgrade-fails)), and a Hub of
+stage 2a refuses the database of this release in any case. If the
+database is to be kept in another way, remove every custom domain first
+(`openseat addresses remove <space> <domain>`, after setting the primary
+address back to the space's name).
 
 ## What was tested
 
