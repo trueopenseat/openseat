@@ -1,8 +1,8 @@
 //! Reading and writing each kind of row.
 
 use super::{
-    T0, alias, auth_code, domain, bundle, change, content_session, deployment, device_code, environment,
-    generated_address, group, session, space, token, user, version,
+    T0, alias, auth_code, bundle, change, content_session, deployment, device_code, domain,
+    environment, generated_address, group, session, space, token, user, version,
 };
 use crate::model::{
     AccessRule, AddressAdded, AttemptPolicy, ChangeKind, ChangeState, DeploymentState, DeviceCode,
@@ -2693,7 +2693,10 @@ pub async fn addresses<S: Store>(store: &S) {
     // Removing: only an alias, only of this space. Removing the primary
     // alias makes the generated address primary again.
     assert_eq!(
-        store.delete_address(sales.id, "sales", T0 + 9).await.unwrap(),
+        store
+            .delete_address(sales.id, "sales", T0 + 9)
+            .await
+            .unwrap(),
         None
     );
     assert_eq!(

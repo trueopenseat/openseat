@@ -636,8 +636,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let address = store.address(verified.address_id).await.map_err(db)?;
         // A custom domain is not on the content host, and its session is
         // for it alone.
-        let Some(address) = address
-            .filter(|a| a.space_id == verified.space_id && a.kind != AddressKind::Domain)
+        let Some(address) =
+            address.filter(|a| a.space_id == verified.space_id && a.kind != AddressKind::Domain)
         else {
             return Err(flow_refused());
         };

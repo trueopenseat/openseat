@@ -86,14 +86,13 @@ impl AddressRepo for SqliteStore {
             return Err(StoreError::NotFound);
         }
         // Aliases and domains are counted apart, each against its limit.
-        let aliases: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM addresses WHERE space_id = ? AND kind = ?",
-        )
-        .bind(alias.space_id.to_string())
-        .bind(alias.kind.as_str())
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_error)?;
+        let aliases: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM addresses WHERE space_id = ? AND kind = ?")
+                .bind(alias.space_id.to_string())
+                .bind(alias.kind.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_error)?;
         if aliases >= i64::from(limit) {
             return Ok(AddressAdded::LimitReached);
         }

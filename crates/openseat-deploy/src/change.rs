@@ -22,8 +22,8 @@ use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::ErrorBody;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::runs::RunTrigger;
-use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::domain::DomainName;
+use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{AddressId, ChangeId, SpaceId, SpaceName, UserId};
 use openseat_types::plan::{PLAN_VERSION, Plan, Readiness, Routing, SlotUnit};
 use openseat_types::project::Visibility;
@@ -1018,7 +1018,9 @@ impl<S: Store + 'static> Deployer<S> {
             Err(StoreError::NameTaken) => {
                 return Err(Error::new(
                     ErrorCode::ConflictAddressTaken,
-                    format!("`{value}` is an address of a space already; an address belongs to one space"),
+                    format!(
+                        "`{value}` is an address of a space already; an address belongs to one space"
+                    ),
                 ));
             }
             Err(e) => return Err(e.into()),
@@ -1031,7 +1033,10 @@ impl<S: Store + 'static> Deployer<S> {
             json!({ "address": value.as_str(), "kind": "domain" }),
         );
         let change = if make_primary {
-            Some(self.set_primary_address(space_id, user, value.as_str()).await?)
+            Some(
+                self.set_primary_address(space_id, user, value.as_str())
+                    .await?,
+            )
         } else {
             None
         };
@@ -1045,12 +1050,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// `request.invalid` for the address made from the space's name, which
     /// cannot be removed, and for the primary address, which the space's
     /// instances were told: another address is made primary first.
-    pub async fn remove_address(
-        &self,
-        space_id: SpaceId,
-        user: UserId,
-        value: &str,
-    ) -> Result<()> {
+    pub async fn remove_address(&self, space_id: SpaceId, user: UserId, value: &str) -> Result<()> {
         let space = self.space(space_id).await?;
         // Under the gate, so that the alias does not become primary
         // between the check and the removal.

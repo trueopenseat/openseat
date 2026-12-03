@@ -83,7 +83,11 @@ async fn the_flow_at_a_domain_returns_to_it_and_its_session_is_good_there_only()
     assert_eq!(begun.status, 302);
     let state_cookie = begun.set_cookie(STATE).expect("a state cookie");
     assert!(state_cookie.contains("Path=/;"), "{state_cookie}");
-    let state = cookie_pair(state_cookie).split_once('=').unwrap().1.to_owned();
+    let state = cookie_pair(state_cookie)
+        .split_once('=')
+        .unwrap()
+        .1
+        .to_owned();
     // The flow names the domain's address.
     assert_eq!(hub.access.flows.lock().unwrap()[&state].0, at);
 
@@ -98,7 +102,10 @@ async fn the_flow_at_a_domain_returns_to_it_and_its_session_is_good_there_only()
     assert_eq!(back.status, 302, "{}", back.text());
     assert_eq!(back.header("location"), Some("/report"));
     let session = back.set_cookie(CONTENT).expect("a content session");
-    assert!(session.contains("HttpOnly; Secure; SameSite=Lax; Path=/"), "{session}");
+    assert!(
+        session.contains("HttpOnly; Secure; SameSite=Lax; Path=/"),
+        "{session}"
+    );
 
     let page = get(DOMAIN_NAME, "/report")
         .browser()
@@ -148,7 +155,10 @@ async fn in_host_mode_a_space_with_a_domain_answers_404_on_the_content_host() {
     let other = hub.resolver.add("other");
     hub.access.public.lock().unwrap().insert(space);
     hub.access.public.lock().unwrap().insert(other);
-    assert_eq!(get(CONTENT_HOST, "/s/sales/").send(hub.addr).await.status, 200);
+    assert_eq!(
+        get(CONTENT_HOST, "/s/sales/").send(hub.addr).await.status,
+        200
+    );
 
     hub.resolver.domain("sales", DOMAIN_NAME);
     let forwarded = upstream.seen().len();
@@ -160,7 +170,10 @@ async fn in_host_mode_a_space_with_a_domain_answers_404_on_the_content_host() {
     assert_eq!(upstream.seen().len(), forwarded);
     // Other spaces are served as before; the space at its domain, at the
     // root.
-    assert_eq!(get(CONTENT_HOST, "/s/other/").send(hub.addr).await.status, 200);
+    assert_eq!(
+        get(CONTENT_HOST, "/s/other/").send(hub.addr).await.status,
+        200
+    );
     let page = get(DOMAIN_NAME, "/x").send(hub.addr).await;
     assert_eq!(page.status, 200, "{}", page.text());
     assert_eq!(upstream.last().request_line(), "GET /x HTTP/1.1");
@@ -187,7 +200,11 @@ async fn in_host_mode_the_flow_at_a_domain_ends_at_the_domain_and_the_host_s_ses
     assert_eq!(begun.status, 302);
     // The domain keeps a state cookie, as a host of its own does.
     let state_cookie = begun.set_cookie(STATE).expect("a state cookie");
-    let state = cookie_pair(state_cookie).split_once('=').unwrap().1.to_owned();
+    let state = cookie_pair(state_cookie)
+        .split_once('=')
+        .unwrap()
+        .1
+        .to_owned();
     let back = get(
         DOMAIN_NAME,
         &format!("/.openseat/callback?code={GOOD_CODE}&state={state}"),

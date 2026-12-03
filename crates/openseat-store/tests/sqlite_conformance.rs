@@ -623,7 +623,10 @@ async fn a_database_of_stage_2a_takes_custom_domains_after_the_sixth_migration()
     );
     assert_eq!(
         store
-            .insert_address(&address(&sales, AddressKind::Domain, "b.apps.example.com"), 1)
+            .insert_address(
+                &address(&sales, AddressKind::Domain, "b.apps.example.com"),
+                1
+            )
             .await
             .unwrap(),
         AddressAdded::LimitReached
@@ -648,7 +651,10 @@ async fn a_database_of_stage_2a_takes_custom_domains_after_the_sixth_migration()
         .unwrap();
     assert_eq!(removed, Some(first));
     assert_eq!(
-        store.address_by_value("sales.apps.example.com").await.unwrap(),
+        store
+            .address_by_value("sales.apps.example.com")
+            .await
+            .unwrap(),
         None
     );
 }

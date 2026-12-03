@@ -3537,7 +3537,10 @@ async fn in_host_mode_a_custom_domain_gets_its_code_in_a_redirect_and_a_session_
         other => panic!("{other:?}"),
     }
     assert_eq!(
-        hub.auth.cache().may_open(Visitor::Viewer(&viewer), at_domain).await,
+        hub.auth
+            .cache()
+            .may_open(Visitor::Viewer(&viewer), at_domain)
+            .await,
         AccessDecision::Allow
     );
     // Not at the space's address on the content host.
