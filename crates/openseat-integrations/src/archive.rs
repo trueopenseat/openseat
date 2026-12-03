@@ -162,8 +162,14 @@ pub fn repack_until(
                         .append_link(&mut header, &rest, &target)
                         .map_err(write)?;
                 }
-                _ => builder
+                tar::EntryType::Regular | tar::EntryType::Continuous => builder
                     .append_data(&mut header, &rest, entry)
+                    .map_err(write)?,
+                // The header of any other entry says it has no data, and
+                // none is written: data it brought would be read as
+                // further entries by whoever unpacks the result.
+                _ => builder
+                    .append_data(&mut header, &rest, io::empty())
                     .map_err(write)?,
             }
             kept += 1;

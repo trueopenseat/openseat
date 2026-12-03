@@ -490,6 +490,7 @@ pub fn must_confirm(source: &Source, me: &str, remembered: Option<&RememberedSou
             && r.path == source.path
             && r.set_by == source.set_by
             && r.set_at == source.set_at
+            && r.deployed_by == me
     });
     !same
 }
@@ -561,7 +562,7 @@ fn deploy_from_source(ctx: &Ctx, args: &DeployArgs) -> Result<()> {
                 git_ref: source.git_ref.clone(),
                 path: source.path.clone(),
             };
-            shown_source = Some(source);
+            shown_source = Some((source, me.name));
             expected
         }
     };
@@ -587,7 +588,7 @@ fn deploy_from_source(ctx: &Ctx, args: &DeployArgs) -> Result<()> {
     )?;
     // Remembered once the Hub accepted it: the next deployment from the
     // same source, set by the same person, is not asked about again.
-    if let Some(source) = shown_source
+    if let Some((source, deployed_by)) = shown_source
         && let Ok(path) = DeployedSources::path()
     {
         let mut remembered = DeployedSources::load_from(&path);
@@ -602,6 +603,7 @@ fn deploy_from_source(ctx: &Ctx, args: &DeployArgs) -> Result<()> {
                 path: source.path,
                 set_by: source.set_by,
                 set_at: source.set_at,
+                deployed_by,
             },
         );
         if remembered.save_to(&path).is_err() {
@@ -653,6 +655,7 @@ mod tests {
             path: of.path.clone(),
             set_by: of.set_by.clone(),
             set_at: of.set_at,
+            deployed_by: "alice".into(),
         }
     }
 
@@ -674,5 +677,7 @@ mod tests {
         let mut other = bobs.clone();
         other.integration = "gl".into();
         assert!(must_confirm(&other, "alice", Some(&remembered(&bobs))));
+        // Another user of the same profile has not seen it.
+        assert!(must_confirm(&bobs, "dave", Some(&remembered(&bobs))));
     }
 }

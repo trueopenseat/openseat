@@ -704,6 +704,11 @@ the events and every answer the tests recorded).
 
 #### Changed after the review
 
+- From the second reading: an entry of a fetched archive that is not a
+  file is written without data, whatever size it claims; a connection
+  that waited more than ten minutes is revoked at the service also when
+  the user confirms or declines it late; the command line remembers who
+  deployed from a source, so another user of the same profile is asked.
 - A deployment from a source names the integration it expects as well as
   the repository, ref and path; a source moved to another integration is
   `source.changed`. `openseat deploy --from-source` sends it, and takes

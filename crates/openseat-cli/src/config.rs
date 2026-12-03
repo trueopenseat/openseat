@@ -211,6 +211,10 @@ pub struct RememberedSource {
     pub path: String,
     pub set_by: String,
     pub set_at: Timestamp,
+    /// Who deployed from it: another user of the same profile has not
+    /// seen this source.
+    #[serde(default)]
+    pub deployed_by: String,
 }
 
 const DEPLOYED_FILE_NAME: &str = "deployed-sources.toml";
@@ -414,6 +418,7 @@ mod tests {
             path: ".".into(),
             set_by: "bob".into(),
             set_at: Timestamp::from_millis(5),
+            deployed_by: "alice".into(),
         };
         let mut file = DeployedSources::default();
         file.set("work", "sales", source.clone());

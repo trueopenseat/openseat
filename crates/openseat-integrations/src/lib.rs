@@ -586,7 +586,6 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
         user: UserId,
         session: &str,
         integration: &Integration,
-        now: Millis,
     ) -> Result<Pending> {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let found = pending.get(reference).is_some_and(|p| {
@@ -597,9 +596,21 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
                 "there is no connection waiting for confirmation here; start again from the account page",
             ));
         }
-        let p = pending.remove(reference).ok_or_else(|| invalid("gone"))?;
+        pending.remove(reference).ok_or_else(|| invalid("gone"))
+    }
+
+    /// A pending connection that waited too long is discarded as the sweep
+    /// discards it: the service is asked to revoke its tokens.
+    async fn not_expired(
+        &self,
+        p: Pending,
+        user: UserId,
+        integration: &Integration,
+        now: Millis,
+    ) -> Result<Pending> {
         if now.saturating_sub(p.created) > FLOW_LIFE {
-            drop(pending);
+            self.revoke_granted(integration, &p.granted, user, RevokeReason::Expired)
+                .await;
             return Err(invalid(
                 "the connection waited more than ten minutes; start again",
             ));
@@ -616,7 +627,8 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
         integration: &Integration,
         now: Millis,
     ) -> Result<Connection> {
-        let p = self.take_pending(reference, user, session, integration, now)?;
+        let p = self.take_pending(reference, user, session, integration)?;
+        let p = self.not_expired(p, user, integration, now).await?;
         match self.store_pending(&p, user, integration, now).await {
             Ok((stored, existing)) => {
                 if let Some(old) = existing {
@@ -672,8 +684,15 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
         integration: &Integration,
         now: Millis,
     ) -> Result<()> {
-        let p = self.take_pending(reference, user, session, integration, now)?;
-        self.revoke_granted(integration, &p.granted, user, RevokeReason::Declined)
+        let p = self.take_pending(reference, user, session, integration)?;
+        // One that waited too long is discarded the same way, under its
+        // own reason.
+        let reason = if now.saturating_sub(p.created) > FLOW_LIFE {
+            RevokeReason::Expired
+        } else {
+            RevokeReason::Declined
+        };
+        self.revoke_granted(integration, &p.granted, user, reason)
             .await;
         Ok(())
     }
