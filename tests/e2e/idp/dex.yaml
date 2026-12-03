@@ -3,13 +3,14 @@
 # password in this file is a test value, published here on purpose; none
 # of them protects anything.
 #
-# The tests expect dex at the issuer below. On the hosted machines the CI
-# job runs the official dex image with this file; on another machine run
-# the dex binary of the same version:
+# The tests expect dex 2.46.1 at the issuer below. On the hosted machines
+# the CI job runs dex's official image (ghcr.io/dexidp/dex, pinned by
+# digest) with this file. dex publishes its program in that image only; on
+# another machine take it from there and run
 #
 #     dex serve tests/e2e/idp/dex.yaml
 #
-# and set OPENSEAT_TEST_DEX=http://127.0.0.1:5556/dex for the tests.
+# then set OPENSEAT_TEST_DEX=http://127.0.0.1:5556/dex for the tests.
 issuer: http://127.0.0.1:5556/dex
 
 storage:

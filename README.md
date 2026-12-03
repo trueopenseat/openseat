@@ -321,6 +321,15 @@ The tests need:
     `OPENSEAT_TEST_PANDOC` name the two programs. Without a variable the
     tests that need the tool are skipped and say so. The fixtures of jobs
     are in `tests/fixtures/`.
+*   **Node with Playwright and its Chromium**, for the tests in a browser
+    (`crates/openseat-hub/tests/e2e_browser*.rs`). Without them they fail;
+    `OPENSEAT_SKIP_BROWSER_TESTS=1` skips them and says so.
+*   **dex**, for the sign-in tests against a real provider
+    (`crates/openseat-hub/tests/sign_in_dex.rs`). Run dex 2.46.1 with
+    `tests/e2e/idp/dex.yaml` and set `OPENSEAT_TEST_DEX` to its issuer,
+    `http://127.0.0.1:5556/dex`. dex publishes its program in its image
+    only (`ghcr.io/dexidp/dex`); CI runs that image. Without the variable
+    the tests are skipped and say so.
 
 `OPENSEAT_SKIP_HOST_TESTS` exists for the host tests: the tests that need
 systemd as the service manager and a running `openseat-helper`. They are
