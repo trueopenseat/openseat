@@ -18,27 +18,7 @@ pub async fn list(
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
-    let active = granted.space.active_version_id;
-    let mut versions = app.store.list_versions(granted.space.id).await?;
-    // Newest first.
-    versions.sort_by_key(|v| std::cmp::Reverse(v.number));
-    let mut items: Vec<Version> = Vec::with_capacity(versions.len());
-    for v in versions {
-        let source = app
-            .store
-            .version_source(v.id)
-            .await?
-            .map(crate::api::sources::deployed_source_out);
-        items.push(Version {
-            id: v.id,
-            number: u32::try_from(v.number).unwrap_or(u32::MAX),
-            bundle_id: v.bundle_id,
-            active: Some(v.id) == active,
-            interpreter_version: v.interpreter_version,
-            source,
-            created_at: Timestamp::from_millis(v.created_at),
-        });
-    }
+    let items = versions_of(&app, &granted.space).await?;
     Ok(ok(&page(
         items,
         |v| v.number.to_string(),
@@ -68,4 +48,33 @@ pub async fn activate(
         .await?;
     app.space_changed(&granted.space);
     Ok(accepted(&change_out(&app, change, &granted.space.name)))
+}
+
+/// The versions of a space, newest first, as the API lists them.
+pub async fn versions_of(
+    app: &App,
+    space: &openseat_store::model::Space,
+) -> ApiResult<Vec<Version>> {
+    let active = space.active_version_id;
+    let mut versions = app.store.list_versions(space.id).await?;
+    // Newest first.
+    versions.sort_by_key(|v| std::cmp::Reverse(v.number));
+    let mut items: Vec<Version> = Vec::with_capacity(versions.len());
+    for v in versions {
+        let source = app
+            .store
+            .version_source(v.id)
+            .await?
+            .map(crate::api::sources::deployed_source_out);
+        items.push(Version {
+            id: v.id,
+            number: u32::try_from(v.number).unwrap_or(u32::MAX),
+            bundle_id: v.bundle_id,
+            active: Some(v.id) == active,
+            interpreter_version: v.interpreter_version,
+            source,
+            created_at: Timestamp::from_millis(v.created_at),
+        });
+    }
+    Ok(items)
 }

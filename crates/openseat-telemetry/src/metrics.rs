@@ -22,6 +22,7 @@ pub mod names {
     pub const BUILD_DURATION: &str = "openseat.build.duration";
     pub const ENVIRONMENT_REUSED: &str = "openseat.environment.reused";
     pub const TELEMETRY_DROPPED: &str = "openseat.telemetry.dropped";
+    pub const INTEGRATION_TOKEN_REQUESTS: &str = "openseat.integration.token_requests";
 
     /// Every metric name.
     pub const ALL: &[&str] = &[
@@ -37,6 +38,7 @@ pub mod names {
         BUILD_DURATION,
         ENVIRONMENT_REUSED,
         TELEMETRY_DROPPED,
+        INTEGRATION_TOKEN_REQUESTS,
     ];
 }
 
@@ -56,6 +58,7 @@ pub mod attr {
     pub const KIND: &str = "kind";
     pub const SIGNAL: &str = "signal";
     pub const STREAM: &str = "stream";
+    pub const INTEGRATION: &str = "openseat.integration";
 }
 
 /// The span names.
@@ -130,6 +133,7 @@ pub struct Metrics {
     pub deployments: Counter<u64>,
     pub build_duration: Histogram<f64>,
     pub environment_reused: Counter<u64>,
+    pub integration_token_requests: Counter<u64>,
     /// `openseat.telemetry.dropped` is observed from these counts.
     pub telemetry_dropped: Arc<DropCounts>,
 }
@@ -217,6 +221,10 @@ impl Metrics {
             environment_reused: counter(
                 names::ENVIRONMENT_REUSED,
                 "Deployments that reused an existing environment.",
+            ),
+            integration_token_requests: counter(
+                names::INTEGRATION_TOKEN_REQUESTS,
+                "Token requests on Hub sockets, by space, integration and result.",
             ),
             telemetry_dropped: dropped,
         }
@@ -313,6 +321,19 @@ impl Metrics {
     pub fn environment_reuse(&self, kind: &str) {
         self.environment_reused
             .add(1, &[KeyValue::new(attr::KIND, kind.to_owned())]);
+    }
+
+    /// A token request on a Hub socket was answered. `result` is `ok` or
+    /// the error code of the refusal.
+    pub fn token_request(&self, space: &str, integration: &str, result: &str) {
+        self.integration_token_requests.add(
+            1,
+            &[
+                KeyValue::new(attr::SPACE, space.to_owned()),
+                KeyValue::new(attr::INTEGRATION, integration.to_owned()),
+                KeyValue::new(attr::RESULT, result.to_owned()),
+            ],
+        );
     }
 
     /// Telemetry was dropped.

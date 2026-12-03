@@ -334,6 +334,16 @@ impl<S: Store + 'static> Deployer<S> {
     ///
     /// The caller's right to start a run is checked by the API.
     pub async fn request_run(&self, space_id: SpaceId, user: Option<UserId>) -> Result<Run> {
+        self.request_run_by(space_id, user, RunTrigger::Api).await
+    }
+
+    /// As [`Self::request_run`], recording what asked for the run.
+    pub async fn request_run_by(
+        &self,
+        space_id: SpaceId,
+        user: Option<UserId>,
+        trigger: RunTrigger,
+    ) -> Result<Run> {
         let inner = &self.inner;
         let space = self.space(space_id).await?;
         if space.kind != SpaceKind::Job {
@@ -396,7 +406,7 @@ impl<S: Store + 'static> Deployer<S> {
                 ),
             ));
         }
-        let run = self.new_run(&space, &version, RunTrigger::Api, user);
+        let run = self.new_run(&space, &version, trigger, user);
         inner.store.insert_run(&run).await?;
         let _ = self.track(run.id);
         drop(admitted);
@@ -405,7 +415,11 @@ impl<S: Store + 'static> Deployer<S> {
             space_id,
             user,
             None,
-            json!({ "run": run.id.to_string(), "version": run.version_number, "trigger": "api" }),
+            json!({
+                "run": run.id.to_string(),
+                "version": run.version_number,
+                "trigger": trigger.as_str(),
+            }),
         );
         inner.jobs.wake.notify_one();
         Ok(run)
@@ -1358,7 +1372,10 @@ impl<S: Store + 'static> Deployer<S> {
     ) {
         let inner = &self.inner;
         if let Some(output) = &output
-            && matches!(run.trigger, RunTrigger::Api | RunTrigger::Retry)
+            && matches!(
+                run.trigger,
+                RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess
+            )
         {
             match self.publish(output).await {
                 Ok(true) => {}
@@ -1390,7 +1407,10 @@ impl<S: Store + 'static> Deployer<S> {
                 stored.reason,
                 Some(ErrorCode::RunFailed | ErrorCode::RunLost)
             )
-            && matches!(stored.trigger, RunTrigger::Api | RunTrigger::Retry)
+            && matches!(
+                stored.trigger,
+                RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess
+            )
             && stored.attempt <= i64::from(context.settings.retries);
         if retried {
             // 30 seconds, then twice as long each time.

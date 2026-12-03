@@ -105,14 +105,18 @@ pub enum RunTrigger {
     Deploy,
     Rollback,
     Retry,
+    /// A unit of the space asked on its Hub socket (stage 2b).
+    #[serde(rename = "self")]
+    SelfAccess,
 }
 
 impl RunTrigger {
-    pub const ALL: [RunTrigger; 4] = [
+    pub const ALL: [RunTrigger; 5] = [
         RunTrigger::Api,
         RunTrigger::Deploy,
         RunTrigger::Rollback,
         RunTrigger::Retry,
+        RunTrigger::SelfAccess,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -121,6 +125,7 @@ impl RunTrigger {
             RunTrigger::Deploy => "deploy",
             RunTrigger::Rollback => "rollback",
             RunTrigger::Retry => "retry",
+            RunTrigger::SelfAccess => "self",
         }
     }
 

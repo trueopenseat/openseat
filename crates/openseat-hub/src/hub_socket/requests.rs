@@ -1,0 +1,525 @@
+//! The requests of the Hub socket (§5 of the stage 2b design).
+
+use super::{Answer, UnitContext, error_answer, json_answer};
+use crate::state::App;
+use http::{Method, StatusCode};
+use openseat_deploy::approval;
+use openseat_integrations::TokenProblem;
+use openseat_store::model::{Connection, Integration, Space, SpaceKind};
+use openseat_store::repo::{AddressRepo, IntegrationRepo, SessionRepo, SpaceRepo, UserRepo};
+use openseat_types::api::hub_socket::{
+    AttachedAs, CONNECT_PAGE_PATH, TokenAnswer, TokenRequest, return_path_problem,
+};
+use openseat_types::api::integrations::ConnectionState;
+use openseat_types::api::integrations::IntegrationKind;
+use openseat_types::api::runs::RunTrigger;
+use openseat_types::api::{ErrorBody, Timestamp};
+use openseat_types::id::{AddressId, SpaceId, UserId};
+use openseat_types::ports::SignPurpose;
+use openseat_types::{Error, ErrorCode};
+
+/// A refusal, with the address of the connect page where it has one.
+struct Refusal {
+    error: ErrorBody,
+    url: Option<String>,
+}
+
+impl From<Error> for Refusal {
+    fn from(error: Error) -> Self {
+        Self {
+            error: error.into(),
+            url: None,
+        }
+    }
+}
+
+impl From<crate::api::ApiError> for Refusal {
+    fn from(error: crate::api::ApiError) -> Self {
+        Self {
+            error: *error.0,
+            url: None,
+        }
+    }
+}
+
+impl From<openseat_store::repo::StoreError> for Refusal {
+    fn from(e: openseat_store::repo::StoreError) -> Self {
+        // The Hub cannot decide: the answer says so, and nothing is given.
+        Self::from(Error::new(
+            ErrorCode::IntegrationUnavailable,
+            format!("the Hub could not decide: its database did not answer ({e})"),
+        ))
+    }
+}
+
+fn refuse(code: ErrorCode, message: impl Into<String>) -> Refusal {
+    Refusal::from(Error::new(code, message))
+}
+
+pub async fn route(
+    app: &App,
+    context: &UnitContext,
+    method: &Method,
+    path: &str,
+    body: &[u8],
+) -> Answer {
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    match (method, segments.as_slice()) {
+        (&Method::POST, ["v1", "integrations", name, "token"]) => {
+            token_request(app, context, name, body).await
+        }
+        (&Method::GET, ["v1", "space"]) => own_state(app, context, Own::Space).await,
+        (&Method::GET, ["v1", "space", "instances"]) => {
+            own_state(app, context, Own::Instances).await
+        }
+        (&Method::GET, ["v1", "space", "versions"]) => own_state(app, context, Own::Versions).await,
+        (&Method::POST, ["v1", "space", "runs"]) => own_state(app, context, Own::Run).await,
+        _ => error_answer(
+            Error::new(
+                ErrorCode::RequestNotFound,
+                format!("the Hub socket has no `{method} {path}`"),
+            ),
+            None,
+        ),
+    }
+}
+
+async fn token_request(app: &App, context: &UnitContext, name: &str, body: &[u8]) -> Answer {
+    let space_name = match app.store.space(context.space).await {
+        Ok(Some(space)) => space.name.to_string(),
+        _ => context.space.to_string(),
+    };
+    let result = token(app, context, name, body).await;
+    let label = match &result {
+        Ok(_) => "ok",
+        Err(refusal) => refusal.error.code.as_str(),
+    };
+    if let Some(metrics) = &app.metrics {
+        metrics.token_request(&space_name, name, label);
+    }
+    match result {
+        Ok(answer) => json_answer(StatusCode::OK, &answer),
+        Err(refusal) => error_answer(refusal.error, refusal.url),
+    }
+}
+
+fn not_attached(name: &str) -> Refusal {
+    refuse(
+        ErrorCode::IntegrationNotAttached,
+        format!(
+            "the integration `{}` is not attached to this space in a way that fits the request",
+            name.escape_default()
+        ),
+    )
+}
+
+async fn token(
+    app: &App,
+    context: &UnitContext,
+    name: &str,
+    body: &[u8],
+) -> Result<TokenAnswer, Refusal> {
+    let request: TokenRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        TokenRequest::default()
+    } else {
+        serde_json::from_slice(body).map_err(|e| {
+            refuse(
+                ErrorCode::RequestInvalid,
+                format!("the body is not a token request: {e}"),
+            )
+        })?
+    };
+    let return_path = request.return_path.as_deref().unwrap_or("/");
+    if let Some(why) = return_path_problem(return_path) {
+        return Err(refuse(
+            ErrorCode::RequestInvalid,
+            format!("`return` cannot be used: {why}"),
+        ));
+    }
+    let now = app.now();
+    let space = app
+        .store
+        .space(context.space)
+        .await?
+        .ok_or_else(|| not_attached(name))?;
+    let integration = app
+        .store
+        .integration_by_name(name)
+        .await?
+        .ok_or_else(|| not_attached(name))?;
+    let attachment = app
+        .store
+        .attachment(space.id, integration.id)
+        .await?
+        .ok_or_else(|| not_attached(name))?;
+    match attachment.attached_as {
+        AttachedAs::Viewer => {
+            viewer_token(
+                app,
+                &space,
+                &integration,
+                request.identity.as_deref(),
+                return_path,
+                now,
+            )
+            .await
+        }
+        AttachedAs::Service => {
+            if integration.kind != IntegrationKind::Service {
+                return Err(not_attached(name));
+            }
+            let token = app
+                .integrations
+                .service_token(&integration, now)
+                .await
+                .map_err(|e| {
+                    refuse(
+                        ErrorCode::IntegrationUnavailable,
+                        format!("no token from {}: {}", integration.display_name, e.message),
+                    )
+                })?;
+            Ok(TokenAnswer {
+                access_token: token.expose().to_owned(),
+                token_type: "bearer".to_owned(),
+                expires_at: None,
+                scopes: integration.scopes.clone(),
+                account: integration.name.clone(),
+            })
+        }
+        AttachedAs::Owner => owner_token(app, context, &space, &integration, now).await,
+    }
+}
+
+/// The user and the address an identity token names, if it is genuine,
+/// names this space and its content session is going.
+async fn identity(
+    app: &App,
+    space: &Space,
+    token: Option<&str>,
+    now: i64,
+) -> Result<(UserId, Option<AddressId>), Refusal> {
+    let invalid = || {
+        refuse(
+            ErrorCode::IntegrationIdentityInvalid,
+            "the identity token is missing, not genuine, for another space, or its content \
+             session has ended; send the `X-OpenSeat-Identity` header of the request being \
+             handled as `identity`",
+        )
+    };
+    let token = token.ok_or_else(invalid)?;
+    let payload = app
+        .signer
+        .verify(SignPurpose::Identity, token)
+        .ok_or_else(invalid)?;
+    let claims: serde_json::Value = serde_json::from_slice(&payload).map_err(|_| invalid())?;
+    let user: UserId = claims
+        .get("user_id")
+        .and_then(|v| v.as_str())
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(invalid)?;
+    let named_space: SpaceId = claims
+        .get("space_id")
+        .and_then(|v| v.as_str())
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(invalid)?;
+    if named_space != space.id {
+        return Err(invalid());
+    }
+    let session_id = claims
+        .get("content_session")
+        .and_then(|v| v.as_str())
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(invalid)?;
+    let content = app
+        .store
+        .content_session(session_id)
+        .await?
+        .ok_or_else(invalid)?;
+    if content.expires_at <= now || content.at.is_some_and(|at| at.space_id != space.id) {
+        return Err(invalid());
+    }
+    let session = app
+        .store
+        .session(content.session_id)
+        .await?
+        .ok_or_else(invalid)?;
+    if session.user_id != user || session.expires_at <= now {
+        return Err(invalid());
+    }
+    Ok((user, content.at.map(|at| at.address_id)))
+}
+
+/// The page a viewer is sent to, on the Hub host.
+async fn connect_url(
+    app: &App,
+    space: &Space,
+    integration: &Integration,
+    address: Option<AddressId>,
+    return_path: &str,
+) -> Result<String, Refusal> {
+    let address = match address {
+        Some(id) => Some(id),
+        None => app
+            .store
+            .addresses_of_space(space.id)
+            .await?
+            .into_iter()
+            .find(|a| a.is_primary)
+            .map(|a| a.id),
+    };
+    let encode = openseat_integrations::template::encode_component;
+    let mut url = format!(
+        "{}{CONNECT_PAGE_PATH}?space={}&integration={}",
+        app.hub_origin,
+        space.id,
+        encode(&integration.name)
+    );
+    if let Some(address) = address {
+        url.push_str(&format!("&address={address}"));
+    }
+    url.push_str(&format!("&return={}", encode(return_path)));
+    Ok(url)
+}
+
+fn same_scopes(a: &[String], b: &[String]) -> bool {
+    let mut a = a.to_vec();
+    let mut b = b.to_vec();
+    a.sort();
+    a.dedup();
+    b.sort();
+    b.dedup();
+    a == b
+}
+
+/// Why a connection gives no token, as an answer.
+fn connection_problem(connection: Option<&Connection>, display: &str) -> Option<Error> {
+    match connection {
+        None => Some(Error::new(
+            ErrorCode::IntegrationNotConnected,
+            format!("no account at {display} is connected; send the viewer to `url`"),
+        )),
+        Some(c) if c.state != ConnectionState::Ok => Some(Error::new(
+            ErrorCode::IntegrationReconnectNeeded,
+            format!("the connection to {display} must be made again; send the viewer to `url`"),
+        )),
+        Some(_) => None,
+    }
+}
+
+async fn hand_out(
+    app: &App,
+    user: UserId,
+    integration: &Integration,
+    now: i64,
+    url: Option<String>,
+) -> Result<TokenAnswer, Refusal> {
+    let token = app
+        .integrations
+        .access_token(user, integration, now)
+        .await
+        .map_err(Refusal::from)?;
+    let token = match token {
+        Ok(token) => token,
+        Err(TokenProblem::Reconnect(_)) => {
+            let connection = app.store.connection(user, integration.id).await?;
+            let error = connection_problem(connection.as_ref(), &integration.display_name)
+                .unwrap_or_else(|| {
+                    Error::new(
+                        ErrorCode::IntegrationReconnectNeeded,
+                        format!(
+                            "the connection to {} must be made again",
+                            integration.display_name
+                        ),
+                    )
+                });
+            return Err(Refusal {
+                error: error.into(),
+                url,
+            });
+        }
+        Err(TokenProblem::Unavailable(why)) => {
+            return Err(refuse(
+                ErrorCode::IntegrationUnavailable,
+                format!("{} did not answer: {why}", integration.display_name),
+            ));
+        }
+    };
+    // What the token is: read after a refresh, which changes it.
+    let connection = app.store.connection(user, integration.id).await?;
+    Ok(TokenAnswer {
+        access_token: token.expose().to_owned(),
+        token_type: "bearer".to_owned(),
+        expires_at: connection
+            .as_ref()
+            .and_then(|c| c.tokens.access_expires_at)
+            .map(Timestamp::from_millis),
+        scopes: connection
+            .as_ref()
+            .map(|c| c.granted_scopes.clone())
+            .unwrap_or_default(),
+        account: connection.map(|c| c.account_name).unwrap_or_default(),
+    })
+}
+
+async fn viewer_token(
+    app: &App,
+    space: &Space,
+    integration: &Integration,
+    identity_token: Option<&str>,
+    return_path: &str,
+    now: i64,
+) -> Result<TokenAnswer, Refusal> {
+    let (user, address) = identity(app, space, identity_token, now).await?;
+    match app.auth.cache().user_may_open(user, space.id).await {
+        Some(true) => {}
+        Some(false) => {
+            return Err(refuse(
+                ErrorCode::IntegrationIdentityInvalid,
+                "the viewer may no longer open this space",
+            ));
+        }
+        None => {
+            return Err(refuse(
+                ErrorCode::IntegrationUnavailable,
+                "the Hub could not decide the viewer's access: its database did not answer",
+            ));
+        }
+    }
+    let url = connect_url(app, space, integration, address, return_path).await?;
+    let connection = app.store.connection(user, integration.id).await?;
+    if let Some(error) = connection_problem(connection.as_ref(), &integration.display_name) {
+        return Err(Refusal {
+            error: error.into(),
+            url: Some(url),
+        });
+    }
+    let connection = connection.expect("checked above");
+    let consent_needed = || Refusal {
+        error: ErrorBody::from(Error::new(
+            ErrorCode::IntegrationConsentNeeded,
+            format!(
+                "the viewer has not agreed that this space may use their {} account; send \
+                 them to `url`",
+                integration.display_name
+            ),
+        )),
+        url: Some(url.clone()),
+    };
+    let grant = app
+        .store
+        .grant(user, space.id, integration.id)
+        .await?
+        .ok_or_else(consent_needed)?;
+    // A grant lapses when what it was given for changed (B10).
+    if grant.account_id != connection.account_id
+        || !same_scopes(&grant.granted_scopes, &connection.granted_scopes)
+        || grant.owner_id != space.owner_id
+    {
+        app.store.delete_grant(grant.id).await?;
+        return Err(consent_needed());
+    }
+    let answer = hand_out(app, user, integration, now, Some(url.clone())).await?;
+    app.store.touch_grant(grant.id, now).await?;
+    Ok(answer)
+}
+
+async fn owner_token(
+    app: &App,
+    context: &UnitContext,
+    space: &Space,
+    integration: &Integration,
+    now: i64,
+) -> Result<TokenAnswer, Refusal> {
+    if space.kind != SpaceKind::Job || integration.kind != IntegrationKind::User {
+        return Err(not_attached(&integration.name));
+    }
+    let not_approved = |why: &str| {
+        refuse(
+            ErrorCode::IntegrationOwnerApprovalNeeded,
+            format!(
+                "{why}; the owner approves the space's current state with `openseat \
+                 integrations approve {}`",
+                space.name
+            ),
+        )
+    };
+    match app.store.user(space.owner_id).await? {
+        Some(owner) if !owner.disabled => {}
+        _ => return Err(not_approved("the space's owner's account is disabled")),
+    }
+    let hub = app.store.space_hub(space.id).await?;
+    if !approval::is_approved(&hub.approved, space, Some(context.version)) {
+        return Err(not_approved(
+            "the space's state is not one its owner put in place or approved",
+        ));
+    }
+    let connection = app.store.connection(space.owner_id, integration.id).await?;
+    if let Some(error) = connection_problem(connection.as_ref(), &integration.display_name) {
+        return Err(Refusal::from(error));
+    }
+    hand_out(app, space.owner_id, integration, now, None).await
+}
+
+enum Own {
+    Space,
+    Instances,
+    Versions,
+    Run,
+}
+
+async fn own_state(app: &App, context: &UnitContext, what: Own) -> Answer {
+    match own(app, context, what).await {
+        Ok(answer) => answer,
+        Err(refusal) => error_answer(refusal.error, None),
+    }
+}
+
+async fn own(app: &App, context: &UnitContext, what: Own) -> Result<Answer, Refusal> {
+    let hub = app.store.space_hub(context.space).await?;
+    if !hub.self_access {
+        return Err(refuse(
+            ErrorCode::HubSelfAccessOff,
+            "the space's access to its own state is off; its owner switches it on with \
+             `openseat settings <space> --self-access on`",
+        ));
+    }
+    let space = app
+        .store
+        .space(context.space)
+        .await?
+        .ok_or_else(|| refuse(ErrorCode::RequestNotFound, "the space is gone"))?;
+    let api = Refusal::from;
+    Ok(match what {
+        Own::Space => {
+            let owner = space.owner_id;
+            json_answer(
+                StatusCode::OK,
+                &crate::api::spaces::space_out(app, space, owner)
+                    .await
+                    .map_err(api)?,
+            )
+        }
+        Own::Instances => json_answer(
+            StatusCode::OK,
+            &crate::api::instances::instances_of(app, space.id),
+        ),
+        Own::Versions => json_answer(
+            StatusCode::OK,
+            &crate::api::versions::versions_of(app, &space)
+                .await
+                .map_err(api)?,
+        ),
+        Own::Run => {
+            let run = app
+                .deployer
+                .request_run_by(space.id, Some(space.owner_id), RunTrigger::SelfAccess)
+                .await?;
+            json_answer(
+                StatusCode::CREATED,
+                &crate::api::runs::run_out(app, run, &space.name)
+                    .await
+                    .map_err(api)?,
+            )
+        }
+    })
+}

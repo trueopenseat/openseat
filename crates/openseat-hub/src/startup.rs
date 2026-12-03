@@ -313,7 +313,13 @@ pub async fn build_with_clock(
     let backend_handle = backend(&config, &layout);
     let required = config.required_protections(config.default_backend());
     establish_at_start(&backend_handle, required).await;
-    let backend: Arc<dyn DynBackend> = backend_handle.dynamic();
+    // Every unit gets its Hub socket through this wrapper.
+    let hub_sockets = Arc::new(crate::hub_socket::HubSockets::new());
+    let socket_backend = Arc::new(crate::hub_socket::SocketBackend::new(
+        backend_handle.dynamic(),
+        Arc::clone(&hub_sockets),
+    ));
+    let backend: Arc<dyn DynBackend> = socket_backend.clone();
     let events = EventWriter::start(store.clone());
     let sink: Arc<dyn EventSink> = Arc::new(events.clone());
     let signer: Arc<dyn Signer> = Arc::new(keys.signer());
@@ -394,6 +400,8 @@ pub async fn build_with_clock(
         tracing::warn!("{warning}");
     }
     let app = Arc::new(App {
+        hub_sockets,
+        socket_backend,
         integrations,
         hub_origin: config::hub_origin(&config),
         certificates,
@@ -416,6 +424,7 @@ pub async fn build_with_clock(
         detects: Arc::default(),
         checker: crate::eval_child::Checker::of_this_program(),
     });
+    app.hub_sockets.attach(&app);
     // `detect` and `plan` of the operator's definitions run in a process
     // of their own, at every call.
     app.registry
@@ -470,6 +479,9 @@ pub async fn recover(app: &App) -> Result<(), String> {
             "the Hub stopped while work was in progress; it is marked `deploy.interrupted`"
         );
     }
+    // The Hub sockets of runs that went on while no Hub looked are bound
+    // again in the directories the runs see.
+    bind_running_runs(app).await;
     // Runs go on while no Hub looks. Those found going are watched
     // again, those that ended meanwhile are recorded with how they ended,
     // and those that wait are started when their turn comes.
@@ -524,12 +536,14 @@ pub async fn recover(app: &App) -> Result<(), String> {
         );
         let dispatcher = app.dispatcher.clone();
         let wanted = specs.wanted;
+        let sockets = Arc::clone(&app.socket_backend);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(ADOPT_RETRY).await;
                 match dispatcher.adopt(wanted.clone()).await {
                     Ok(adopted) => {
                         tracing::info!(spaces = adopted.spaces, "instances adopted");
+                        sweep_hub_sockets(&sockets).await;
                         return;
                     }
                     Err(e) => tracing::warn!("adoption failed again: {}", e.message),
@@ -540,8 +554,41 @@ pub async fn recover(app: &App) -> Result<(), String> {
     Ok(())
 }
 
+/// Binds the Hub socket of every run the store says is running.
+async fn bind_running_runs(app: &App) {
+    let runs = match openseat_store::repo::RunRepo::list_unfinished_runs(&app.store).await {
+        Ok(runs) => runs,
+        Err(e) => {
+            tracing::warn!("the runs whose Hub sockets to bind cannot be read: {e}");
+            return;
+        }
+    };
+    for run in runs {
+        if run.state == openseat_types::api::runs::RunState::Running
+            && let Some(instance) = &run.instance_id
+        {
+            app.socket_backend
+                .adopt(run.space_id, instance, run.version_id)
+                .await;
+        }
+    }
+}
+
+/// Removes the Hub socket directories no unit uses, once every unit that
+/// runs was adopted.
+async fn sweep_hub_sockets(sockets: &crate::hub_socket::SocketBackend) {
+    let removed = sockets.sweep().await;
+    if removed > 0 {
+        tracing::info!(
+            removed,
+            "Hub socket directories of units that ended were removed"
+        );
+    }
+}
+
 async fn adopt(app: &App, wanted: Vec<(SpaceId, WantedSpec)>) -> openseat_types::Result<()> {
     let adopted = app.dispatcher.adopt(wanted).await?;
+    sweep_hub_sockets(&app.socket_backend).await;
     tracing::info!(
         spaces = adopted.spaces,
         ready = adopted.ready.len(),
