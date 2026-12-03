@@ -831,6 +831,10 @@ the events and every answer the tests recorded).
   attaching another integration nor detaching and attaching again approves
   a collaborator's change. `openseat integrations attach --as owner` shows
   the state and what changed, by whom, and asks first (`--yes`).
+- The owner's approval names what changed where the Hub knows it: the
+  number of the active version, and the names (never the values) of the
+  settings and secrets a change named. Changes of settings and secrets
+  record those names in their events.
 
 ### Not in this state
 

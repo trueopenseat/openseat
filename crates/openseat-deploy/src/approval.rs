@@ -70,6 +70,49 @@ pub fn settings_digest(settings: &SpaceSettings) -> String {
     hex(&Sha256::digest(text.as_bytes()))
 }
 
+/// The names of the settings that differ between `old` and `new`, such as
+/// `capacity.max_instances` or `launch.env.MODE`; never their values.
+/// Recorded with a change, so that the owner sees what a collaborator
+/// changed before approving it.
+pub fn changed_settings(old: &SpaceSettings, new: &SpaceSettings) -> Vec<String> {
+    fn walk(path: &str, old: &serde_json::Value, new: &serde_json::Value, out: &mut Vec<String>) {
+        use serde_json::Value;
+        match (old, new) {
+            (Value::Object(a), Value::Object(b)) => {
+                let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
+                keys.sort();
+                keys.dedup();
+                for key in keys {
+                    let inner = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    walk(
+                        &inner,
+                        a.get(key).unwrap_or(&Value::Null),
+                        b.get(key).unwrap_or(&Value::Null),
+                        out,
+                    );
+                }
+            }
+            // A table left out, such as `job` when nothing in it is set.
+            (Value::Object(_), Value::Null) => {
+                walk(path, old, &Value::Object(Default::default()), out);
+            }
+            (Value::Null, Value::Object(_)) => {
+                walk(path, &Value::Object(Default::default()), new, out);
+            }
+            (a, b) if a != b => out.push(path.to_owned()),
+            _ => {}
+        }
+    }
+    let as_value = |s: &SpaceSettings| serde_json::to_value(s).unwrap_or(serde_json::Value::Null);
+    let mut out = Vec::new();
+    walk("", &as_value(old), &as_value(new), &mut out);
+    out
+}
+
 /// A digest of a whole state, for display.
 pub fn state_digest(version: Option<VersionId>, settings: &str, secrets_revision: i64) -> String {
     let text = format!(
@@ -398,6 +441,23 @@ mod tests {
         assert_eq!(
             owner_token_allowed(&Approved::default(), &space, false, []),
             Err(Withheld::StateNotApproved)
+        );
+    }
+
+    #[test]
+    fn the_names_of_changed_settings_are_given_without_their_values() {
+        let old = SpaceSettings::default();
+        let mut new = old.clone();
+        new.capacity.max_instances = Some(2);
+        new.launch
+            .env
+            .insert("MODE".into(), "secret-looking".into());
+        let names = changed_settings(&old, &new);
+        assert_eq!(names, ["capacity.max_instances", "launch.env.MODE"]);
+        assert!(changed_settings(&new, &new).is_empty());
+        assert_eq!(
+            changed_settings(&new, &old),
+            ["capacity.max_instances", "launch.env.MODE"]
         );
     }
 

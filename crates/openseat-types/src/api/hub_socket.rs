@@ -198,6 +198,14 @@ pub struct StateChange {
     pub by: Option<String>,
     #[serde(default)]
     pub at: Option<super::Timestamp>,
+    /// For `version`: the number of the version now active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
+    /// For `settings` and `secrets`: the names of the settings and secrets
+    /// changed since the approval, as far as the event log still says;
+    /// never their values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
 }
 
 /// The body of `POST /spaces/{name}/owner-approval`: the state the owner

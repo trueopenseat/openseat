@@ -575,7 +575,15 @@ fn show_state(space: &str, seen: &OwnerApproval) {
             c.by.as_deref()
                 .map_or_else(|| "someone".to_owned(), output::clean);
         let at = c.at.map(|t| format!(" at {t}")).unwrap_or_default();
-        eprintln!("  {}: changed by {by}{at}", c.part);
+        let what = match (c.version, c.names.is_empty()) {
+            (Some(number), _) => format!("; version {number} is active"),
+            (None, false) => {
+                let names: Vec<String> = c.names.iter().map(|n| output::clean(n)).collect();
+                format!(": {}", names.join(", "))
+            }
+            (None, true) => String::new(),
+        };
+        eprintln!("  {}: changed by {by}{at}{what}", c.part);
     }
 }
 

@@ -7,7 +7,9 @@ use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_deploy::approval;
 use openseat_store::model::{self, Space, SpaceKind};
-use openseat_store::repo::{AddressRepo, EventRepo, IntegrationRepo, SpaceRepo, StoreError};
+use openseat_store::repo::{
+    AddressRepo, DeploymentRepo, EventRepo, IntegrationRepo, SpaceRepo, StoreError,
+};
 use openseat_types::api::Timestamp;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::hub_socket::{
@@ -318,18 +320,40 @@ pub async fn approval_out(
     let since = approved.at.unwrap_or(0);
     let events = app.store.list_events(Some(space.id), None, 500).await?;
     for part in differing {
-        let last = events
+        let changes: Vec<&Event> = events
             .iter()
             .filter(|e| e.created_at > since && part_changed_by(e) == Some(part))
-            .max_by_key(|e| e.created_at);
+            .collect();
+        let last = changes.iter().max_by_key(|e| e.created_at);
         let by = match last.and_then(|e| e.actor_id) {
             Some(id) => Some(user_name(app, id).await),
             None => None,
         };
+        // What changed, where the Hub knows it (L4 of the second review):
+        // the version's number, and the names, never the values, of the
+        // settings and secrets the changes named.
+        let version = match (part, space.active_version_id) {
+            (approval::Part::Version, Some(id)) => app.store.version(id).await?.map(|v| v.number),
+            _ => None,
+        };
+        let mut names: Vec<String> = if part == approval::Part::Version {
+            Vec::new()
+        } else {
+            changes
+                .iter()
+                .filter_map(|e| e.detail.get("names").and_then(|n| n.as_array()))
+                .flatten()
+                .filter_map(|n| n.as_str().map(str::to_owned))
+                .collect()
+        };
+        names.sort();
+        names.dedup();
         view.changed.push(StateChange {
             part: part.as_str().to_owned(),
             by,
             at: last.map(|e| Timestamp::from_millis(e.created_at)),
+            version,
+            names,
         });
     }
     Ok(view)

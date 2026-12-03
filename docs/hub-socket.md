@@ -271,8 +271,10 @@ collaborator do not, so the next run is refused with
 openseat integrations approve nightly-sync
 ```
 
-The command shows which parts differ from what was approved and who
-changed each last, and asks before it approves. It approves the state it
+The command shows which parts differ from what was approved, who changed
+each last, and what changed where the Hub knows it: the number of the
+version now active, and the names of the settings and secrets changed
+(never their values). It asks before it approves. It approves the state it
 showed: `POST /api/v1/spaces/{name}/owner-approval` carries that state as
 `{"state": "<current_state>"}`, the digest from `owner_approval` in `GET
 /api/v1/spaces/{name}`, and is refused with `409` `conflict.revision` if

@@ -153,6 +153,21 @@ impl<S: Store + 'static> Deployer<S> {
             error_code: None,
             finished_at: None,
         };
+        // What the change touches, by name, for the owner's approval
+        // (L4 of the second review): the settings that differ, or the
+        // secret. Never a value.
+        let names: Vec<String> = match &work {
+            Work::Settings { settings, .. } => match self.space(space).await {
+                Ok(current) => crate::approval::changed_settings(&current.settings, settings),
+                Err(_) => Vec::new(),
+            },
+            Work::Secret { change, .. } => match change {
+                SecretChange::Set { name, .. } | SecretChange::Delete { name } => {
+                    vec![name.clone()]
+                }
+            },
+            _ => Vec::new(),
+        };
         inner.store.insert_change(&change).await?;
         let change = inner.store.change(change.id).await?.unwrap_or(change);
         let (done_tx, done_rx) = watch::channel(false);
@@ -182,7 +197,7 @@ impl<S: Store + 'static> Deployer<S> {
             space,
             Some(user),
             None,
-            json!({ "change": change.id.to_string(), "kind": kind.as_str() }),
+            json!({ "change": change.id.to_string(), "kind": kind.as_str(), "names": names }),
         );
         let deployer = self.clone();
         let row = change.clone();
@@ -667,6 +682,7 @@ impl<S: Store + 'static> Deployer<S> {
                 None => SpaceSettings::default(),
             };
             self.resolve_job(&settings, &defaults)?;
+            let names = crate::approval::changed_settings(&space.settings, &settings);
             let gate = self.gate(space_id);
             let _held = gate.lock().await;
             let stored = self
@@ -677,7 +693,7 @@ impl<S: Store + 'static> Deployer<S> {
                 space_id,
                 Some(user),
                 None,
-                json!({ "restart": false }),
+                json!({ "restart": false, "names": names }),
             );
             self.record_settings_approval(&stored, user).await;
             return Ok(SettingsOutcome::Applied(Box::new(stored)));
@@ -722,6 +738,7 @@ impl<S: Store + 'static> Deployer<S> {
             return Ok(SettingsOutcome::Change(change));
         }
 
+        let names = crate::approval::changed_settings(&space.settings, &settings);
         let gate = self.gate(space_id);
         let _held = gate.lock().await;
         let stored = self
@@ -740,7 +757,7 @@ impl<S: Store + 'static> Deployer<S> {
             space_id,
             Some(user),
             None,
-            json!({ "restart": false }),
+            json!({ "restart": false, "names": names }),
         );
         self.record_settings_approval(&stored, user).await;
         Ok(SettingsOutcome::Applied(Box::new(stored)))

@@ -1036,7 +1036,9 @@ fn g6_g7_service_and_owner_tokens_and_the_spaces_own_state() {
         .ok();
     let needs = "OWNER-TOKEN refused 409 integration.owner_approval_needed";
     // The CLI shows what changed and who changed it, and asks first.
-    let approve = |w: &World| {
+    // It names what changed (L4 of the second review): the version's
+    // number, and the names, not the values, of settings and secrets.
+    let approve = |w: &World, what: &str| {
         let approved = w
             .cli(
                 "alice",
@@ -1045,8 +1047,8 @@ fn g6_g7_service_and_owner_tokens_and_the_spaces_own_state() {
             )
             .ok();
         assert!(
-            approved.stderr.contains("changed by bob"),
-            "{}",
+            approved.stderr.contains("changed by bob") && approved.stderr.contains(what),
+            "{what}: {}",
             approved.all()
         );
         assert!(owner_run(w, "alice", "owner-job").starts_with("OWNER-TOKEN ok"));
@@ -1151,6 +1153,11 @@ fn g6_g7_service_and_owner_tokens_and_the_spaces_own_state() {
         shown["owner_approval"]["changed"][0]["by"], "bob",
         "{shown}"
     );
+    assert_eq!(
+        shown["owner_approval"]["changed"][0]["names"],
+        serde_json::json!(["API_KEY"]),
+        "{shown}"
+    );
     w.cli(
         "bob",
         &["secrets", "set", "OTHER_KEY", "-s", "owner-job"],
@@ -1191,7 +1198,7 @@ fn g6_g7_service_and_owner_tokens_and_the_spaces_own_state() {
         (refused.status, code(&refused).as_str()),
         (403, "auth.recent_signin_required")
     );
-    approve(&w);
+    approve(&w, "API_KEY, OTHER_KEY");
     // A launch setting.
     w.cli(
         "bob",
@@ -1200,19 +1207,19 @@ fn g6_g7_service_and_owner_tokens_and_the_spaces_own_state() {
     )
     .ok();
     assert_eq!(owner_run(&w, "alice", "owner-job"), needs);
-    approve(&w);
+    approve(&w, "launch.env.MODE");
     // A deployment.
     let dir = w.hub.dir.path().join("projects").join("owner-job");
     std::fs::write(dir.join("extra.txt"), "a change").unwrap();
     let deployed = w.hub.cli("bob", Some(&dir), &["deploy"], None);
     assert_eq!(deployed.code, 0, "{}", deployed.all());
     assert_eq!(owner_run(&w, "alice", "owner-job"), needs);
-    approve(&w);
+    approve(&w, " is active");
     // A rollback.
     let rolled = w.hub.cli("bob", Some(&dir), &["rollback", "1"], None);
     assert_eq!(rolled.code, 0, "{}", rolled.all());
     assert_eq!(owner_run(&w, "alice", "owner-job"), needs);
-    approve(&w);
+    approve(&w, "; version 1 is active");
     // The owner's own change keeps it approved.
     w.cli(
         "alice",
