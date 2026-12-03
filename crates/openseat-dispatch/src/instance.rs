@@ -83,6 +83,11 @@ pub(crate) struct Instance {
     pub memory: u64,
     /// Read the instance's output when stopping it.
     pub want_tail: bool,
+    /// The instance counts as crashed for its failed health checks while
+    /// its process may still run, and it had work in hand then: it is
+    /// stopped with the stop grace, so that what it was answering can be
+    /// answered to the end.
+    pub ends_gently: bool,
     /// The user it was started for (`identity = "start"`). Only this
     /// user's requests are ever sent to it.
     pub user: Option<UserId>,
@@ -199,6 +204,7 @@ impl SpaceCore {
             forgotten: HashSet::new(),
             memory: spec.settings.memory.as_bytes(),
             want_tail: false,
+            ends_gently: false,
             user: bound.as_ref().map(|b| b.user),
         };
         let cause = match role {
@@ -327,8 +333,11 @@ impl SpaceCore {
             return;
         };
         // A crashed instance has nothing left to end gently; the stop
-        // only clears what the backend kept for it.
-        let grace = if instance.state == InstanceState::Crashed {
+        // only clears what the backend kept for it. One that counts as
+        // crashed for its health checks is another matter: its process
+        // may run and be half-way through an answer, which a visitor
+        // would get cut off. It is asked to end first, like any other.
+        let grace = if instance.state == InstanceState::Crashed && !instance.ends_gently {
             Duration::ZERO
         } else {
             self.spec_of(instance)
@@ -590,6 +599,7 @@ impl SpaceCore {
             return;
         }
         let at_start = instance.state == InstanceState::Starting;
+        instance.ends_gently = cause == "unhealthy" && instance.in_use > 0;
         instance.state = InstanceState::Crashed;
         instance.next_check = now;
         let role = instance.role;

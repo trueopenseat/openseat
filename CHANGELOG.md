@@ -374,6 +374,12 @@ a run on a schedule. `openseat-hub backup` does not include outputs.
   evaluated its content type kept one of the four places for such
   processes until that process's time limit. The process is now ended and
   the place is free at once.
+- An instance that counted as crashed for its failed health checks was
+  killed at once, also while it answered a request: the visitor got an
+  answer that was cut off after its head. Such an instance is now asked
+  to end and given `stop_grace`, like an instance that is stopped for any
+  other reason, when it has a request or a session in hand. Another
+  instance is started at once, as before.
 - `openseat-hub backup` wrote `hub.db` and `layout_version` with mode 0644.
   Every file of a backup now has mode 0600.
 - Removing the package left the runtime directories of the instances it

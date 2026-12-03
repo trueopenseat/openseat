@@ -212,6 +212,7 @@ impl Dispatcher {
                         forgotten: HashSet::new(),
                         memory,
                         want_tail: false,
+                        ends_gently: false,
                         // The binding is what the instance itself carries.
                         user: found.metadata.user_id,
                     };

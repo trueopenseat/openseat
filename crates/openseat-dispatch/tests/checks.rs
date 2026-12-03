@@ -8,10 +8,12 @@
 mod common;
 
 use common::{App, Hub, secs};
-use openseat_dispatch::{Gate, InstanceState, SpaceState};
+use openseat_dispatch::{Gate, InstanceState, Request, SpaceState};
 use openseat_exec::fake::{Behaviour, Call};
 use openseat_types::error::ErrorCode;
 use openseat_types::id::InstanceId;
+use openseat_types::units;
+use std::time::Duration;
 
 /// The paths the backend was asked to probe, in order.
 fn probed(h: &Hub) -> Vec<String> {
@@ -138,6 +140,60 @@ async fn an_instance_that_fails_its_health_check_often_enough_has_crashed_and_is
     assert_eq!(ready.len(), 1);
     assert_ne!(ready[0], first);
     assert!(h.stops().iter().any(|(id, _)| id == &first));
+}
+
+#[tokio::test]
+async fn an_unhealthy_instance_that_is_answering_a_request_is_asked_to_end_before_it_is_killed() {
+    let h = Hub::new();
+    let app = App::request().with_health("/healthz", secs(5)).tune(|s| {
+        s.capacity.min_instances = Some(1);
+        s.capacity.health_failures = Some(1);
+        s.capacity.stop_grace = Some(units::Duration::from_secs(7));
+    });
+    // The health check fails until one more instance has crashed.
+    async fn one_turns_unhealthy(h: &Hub) {
+        let before = h.events.count("instance.crashed");
+        h.fake.fail_probes_of("/healthz", true);
+        for _ in 0..10 {
+            if h.events.count("instance.crashed") > before {
+                break;
+            }
+            h.run(secs(1)).await;
+        }
+        h.fake.fail_probes_of("/healthz", false);
+        assert_eq!(h.events.count("instance.crashed"), before + 1);
+        assert_eq!(
+            h.events.last_cause("instance.crashed").as_deref(),
+            Some("unhealthy")
+        );
+        h.settle().await;
+    }
+    let stop_of = |id: &InstanceId| {
+        h.stops()
+            .into_iter()
+            .find(|(stopped, _)| stopped == id)
+            .map(|(_, grace)| grace)
+    };
+
+    // With a request in hand: the stop gives it the stop grace, so that
+    // the visitor's answer is not cut off half-way.
+    let busy = deployed(&h, &app, "h1").await;
+    let lease = h.lease(app.space, Request::page()).await;
+    assert_eq!(lease.instance_id(), &busy);
+    one_turns_unhealthy(&h).await;
+    assert_eq!(h.state_of(app.space, &busy), Some(InstanceState::Crashed));
+    assert_eq!(stop_of(&busy), Some(secs(7)));
+    drop(lease);
+    // Another takes its place, as after any crash.
+    h.run(secs(10)).await;
+    let ready = h.in_state(app.space, InstanceState::Ready);
+    assert_eq!(ready.len(), 1);
+    let idle = ready[0].clone();
+    assert_ne!(idle, busy);
+
+    // With nothing in hand there is nothing to wait for.
+    one_turns_unhealthy(&h).await;
+    assert_eq!(stop_of(&idle), Some(Duration::ZERO));
 }
 
 #[tokio::test]
