@@ -25,6 +25,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -539,6 +540,8 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 pub struct UnpackedBundle {
     root: PathBuf,
     files: Vec<FileEntry>,
+    /// Set when nobody waits for an answer about the bundle any more.
+    given_up: Option<Arc<AtomicBool>>,
 }
 
 impl UnpackedBundle {
@@ -577,7 +580,16 @@ impl UnpackedBundle {
         Ok(Self {
             root: root.to_path_buf(),
             files,
+            given_up: None,
         })
+    }
+
+    /// The same bundle, given up when `flag` is set: see
+    /// `BundleFacts::given_up`.
+    #[must_use]
+    pub fn given_up_when(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.given_up = Some(flag);
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -592,6 +604,12 @@ impl BundleFacts for UnpackedBundle {
 
     fn directory(&self) -> Option<&Path> {
         Some(&self.root)
+    }
+
+    fn given_up(&self) -> bool {
+        self.given_up
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
     }
 
     fn read(&self, path: &str, max_bytes: u64) -> Option<Vec<u8>> {

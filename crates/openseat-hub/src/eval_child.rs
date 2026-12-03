@@ -432,7 +432,20 @@ enum ChildFailure {
     /// The child could not be started, ended badly in another way, or
     /// wrote something that is not a result.
     Broken(String),
+    /// Nobody waited for the result any more, and the child was stopped.
+    GivenUp,
 }
+
+/// Says whether whoever asked no longer waits for the result.
+type GivenUp<'a> = &'a (dyn Fn() -> bool + Sync);
+
+/// For a result somebody waits for until it is there.
+fn waited_for() -> bool {
+    false
+}
+
+/// How often a wait for a child looks whether it was given up.
+const GIVEN_UP_POLL: Duration = Duration::from_millis(50);
 
 impl ChildFailure {
     /// What to tell the person whose definition it was.
@@ -461,6 +474,9 @@ impl ChildFailure {
             ChildFailure::Broken(why) => {
                 format!("the definition could not be evaluated: {why}. The Hub's log says more")
             }
+            ChildFailure::GivenUp => "the definition was not evaluated to the end: the \
+                 deployment it was evaluated for was cancelled or ran out of time"
+                .to_owned(),
         }
     }
 }
@@ -551,9 +567,23 @@ impl Program {
     }
 
     async fn run_child(&self, input: &[u8], limit: Duration) -> Result<Vec<u8>, ChildFailure> {
+        self.run_child_unless(input, limit, &waited_for).await
+    }
+
+    /// Runs a child to its result, for at most `limit`, and stops it
+    /// earlier when `given_up` says that nobody waits for the result.
+    async fn run_child_unless(
+        &self,
+        input: &[u8],
+        limit: Duration,
+        given_up: GivenUp<'_>,
+    ) -> Result<Vec<u8>, ChildFailure> {
         let broken = |what: &str, e: &dyn std::fmt::Display| {
             ChildFailure::Broken(format!("the evaluating process {what} ({e})"))
         };
+        if given_up() {
+            return Err(ChildFailure::GivenUp);
+        }
         let mut child = self
             .command(&[])
             .spawn()
@@ -599,21 +629,35 @@ impl Program {
             let status = child.wait().await?;
             Ok::<_, std::io::Error>(Some((status, output, said)))
         };
-        let outcome = tokio::time::timeout(limit, work).await;
+        let abandoned = async {
+            while !given_up() {
+                tokio::time::sleep(GIVEN_UP_POLL).await;
+            }
+        };
+        let outcome = tokio::select! {
+            outcome = tokio::time::timeout(limit, work) => Some(outcome),
+            () = abandoned => None,
+        };
         match outcome {
-            Err(_) => {
+            None => {
+                // Ended and waited for, so that nothing of it is left
+                // when the place it had is given to another.
+                let _ = child.kill().await;
+                Err(ChildFailure::GivenUp)
+            }
+            Some(Err(_)) => {
                 let _ = child.kill().await;
                 Err(ChildFailure::TimedOut)
             }
-            Ok(Err(e)) => {
+            Some(Ok(Err(e))) => {
                 let _ = child.kill().await;
                 Err(broken("failed", &e))
             }
-            Ok(Ok(None)) => {
+            Some(Ok(Ok(None))) => {
                 let _ = child.kill().await;
                 Err(ChildFailure::TooLarge)
             }
-            Ok(Ok(Some((status, output, said)))) => {
+            Some(Ok(Ok(Some((status, output, said))))) => {
                 if status.success() {
                     Ok(output)
                 } else {
@@ -730,9 +774,22 @@ impl Program {
     /// One evaluation in a child, which the parent stops after `limit`.
     async fn evaluate<T: serde::de::DeserializeOwned>(
         &self,
+        request: ChildRequest,
+        limits: &Limits,
+        limit: Duration,
+    ) -> Result<T, ChildFailure> {
+        self.evaluate_unless(request, limits, limit, &waited_for)
+            .await
+    }
+
+    /// One evaluation in a child, which the parent stops after `limit`
+    /// or when `given_up` says that nobody waits for it.
+    async fn evaluate_unless<T: serde::de::DeserializeOwned>(
+        &self,
         mut request: ChildRequest,
         limits: &Limits,
         limit: Duration,
+        given_up: GivenUp<'_>,
     ) -> Result<T, ChildFailure> {
         request.eval_timeout_ms =
             u64::try_from(limits.eval_timeout.as_millis()).unwrap_or(u64::MAX);
@@ -741,7 +798,7 @@ impl Program {
         request.cpu_seconds = limit.as_secs() + 1;
         let input = serde_json::to_vec(&request)
             .map_err(|e| ChildFailure::Broken(format!("the request could not be written ({e})")))?;
-        let output = self.run_child(&input, limit).await?;
+        let output = self.run_child_unless(&input, limit, given_up).await?;
         serde_json::from_slice::<T>(&output).map_err(|e| {
             ChildFailure::Broken(format!("the evaluating process wrote no result ({e})"))
         })
@@ -1086,6 +1143,7 @@ impl OutsideChild {
         bundle_dir: Option<&Path>,
         project: Option<&DetectRequest>,
         limits: &Limits,
+        given_up: GivenUp<'_>,
     ) -> Result<OutsideAnswer, Error> {
         let limit = Checker::time_limit(limits);
         let request = ChildRequest {
@@ -1097,7 +1155,7 @@ impl OutsideChild {
         };
         match self
             .program
-            .evaluate::<Option<OutsideAnswer>>(request, limits, limit)
+            .evaluate_unless::<Option<OutsideAnswer>>(request, limits, limit, given_up)
             .await
         {
             Ok(Some(answer)) => Ok(answer),
@@ -1119,9 +1177,10 @@ impl OutsideChild {
         bundle_dir: Option<&Path>,
         project: Option<&DetectRequest>,
         limits: &Limits,
+        given_up: GivenUp<'_>,
     ) -> Vec<Result<OutsideAnswer, Error>> {
         if let [call] = calls {
-            return vec![self.one(call, bundle_dir, project, limits).await];
+            return vec![self.one(call, bundle_dir, project, limits, given_up).await];
         }
         // No more text than fits in one message to a child.
         let sizes: Vec<usize> = calls
@@ -1132,7 +1191,9 @@ impl OutsideChild {
         if runs.len() > 1 {
             let mut answers = Vec::with_capacity(calls.len());
             for run in runs {
-                answers.extend(Box::pin(self.ask(&calls[run], bundle_dir, project, limits)).await);
+                answers.extend(
+                    Box::pin(self.ask(&calls[run], bundle_dir, project, limits, given_up)).await,
+                );
             }
             return answers;
         }
@@ -1146,10 +1207,15 @@ impl OutsideChild {
         };
         match self
             .program
-            .evaluate::<Vec<OutsideAnswer>>(request, limits, limit)
+            .evaluate_unless::<Vec<OutsideAnswer>>(request, limits, limit, given_up)
             .await
         {
             Ok(answers) if answers.len() == calls.len() => answers.into_iter().map(Ok).collect(),
+            // Nobody waits for any of the answers.
+            Err(ChildFailure::GivenUp) => calls
+                .iter()
+                .map(|call| Err(Self::failed(call, &ChildFailure::GivenUp, limit)))
+                .collect(),
             outcome => {
                 tracing::warn!(
                     "the process that asked {} content types gave no result ({}); each is \
@@ -1162,7 +1228,7 @@ impl OutsideChild {
                 );
                 let mut answers = Vec::with_capacity(calls.len());
                 for call in calls {
-                    answers.push(self.one(call, bundle_dir, project, limits).await);
+                    answers.push(self.one(call, bundle_dir, project, limits, given_up).await);
                 }
                 answers
             }
@@ -1206,6 +1272,13 @@ impl OutsideChild {
         let Some(_slot) = slots.take(self.max_wait) else {
             return calls.iter().map(|call| Err(self.busy(call))).collect();
         };
+        if facts.given_up() {
+            // Given up while it waited for the place.
+            return calls
+                .iter()
+                .map(|call| Err(Self::failed(call, &ChildFailure::GivenUp, self.max_wait)))
+                .collect();
+        }
         let project = match facts.directory() {
             Some(_) => None,
             None => Some(described(facts, limits)),
@@ -1220,11 +1293,16 @@ impl OutsideChild {
                         .map_err(|e| {
                             tracing::warn!("no runtime to wait for a process: {e}");
                         })?;
+                    // A deployment that was cancelled does not keep its
+                    // place until the child's time limit: the child is
+                    // ended and the place is free.
+                    let given_up = || facts.given_up();
                     Ok::<_, ()>(runtime.block_on(self.ask(
                         calls,
                         bundle_dir,
                         project.as_ref(),
                         limits,
+                        &given_up,
                     )))
                 })
                 .join()
@@ -1690,5 +1768,120 @@ mod tests {
         // detection that had a place, and one for the plan.
         let children = std::fs::read_dir(&started_marks).unwrap().count();
         assert_eq!(children, MAX_OUTSIDE_DETECTS + 1);
+    }
+    /// Facts that can be given up, as those of a deployment's bundle.
+    struct Abandonable {
+        facts: openseat_types::api::content_types::DetectFacts,
+        given_up: std::sync::atomic::AtomicBool,
+    }
+
+    impl BundleFacts for Abandonable {
+        fn files(&self) -> &[openseat_types::ports::FileEntry] {
+            self.facts.files()
+        }
+
+        fn read(&self, path: &str, max_bytes: u64) -> Option<Vec<u8>> {
+            self.facts.read(path, max_bytes)
+        }
+
+        fn given_up(&self) -> bool {
+            self.given_up.load(Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn a_plan_nobody_waits_for_any_more_ends_its_child_and_frees_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let started_marks = dir.path().join("started");
+        std::fs::create_dir(&started_marks).unwrap();
+        // Every child leaves a mark named by its process and would then
+        // run for a minute, which is longer than its time limit.
+        let program = script(
+            dir.path(),
+            &format!(
+                "if [ \"$2\" = --probe ]; then exit 0; fi\n/usr/bin/touch {}/$$\nexec /bin/sleep 60",
+                started_marks.display()
+            ),
+        );
+        let outside = OutsideChild {
+            program: Arc::new(Program {
+                path: program,
+                may_limit: tokio::sync::Mutex::new(None),
+            }),
+            plans: Slots::new(MAX_OUTSIDE_PLANS),
+            detects: Slots::new(MAX_OUTSIDE_DETECTS),
+            max_wait: Duration::from_millis(300),
+        };
+        let facts = Abandonable {
+            facts: DetectRequest::default().into_facts(),
+            given_up: std::sync::atomic::AtomicBool::new(false),
+        };
+        let limits = Limits::default();
+        assert!(Checker::time_limit(&limits) > Duration::from_secs(10));
+        let plan = outside_call(openseat_content::OutsideWork::Plan {
+            runtime: Default::default(),
+            space: openseat_content::SpaceInfo {
+                name: "api".into(),
+                base_path: String::new(),
+            },
+            platform: Platform::default(),
+        });
+        let marks = || -> Vec<String> {
+            std::fs::read_dir(&started_marks)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        std::thread::scope(|scope| {
+            // As many plans as there are places.
+            let plans: Vec<_> = (0..MAX_OUTSIDE_PLANS)
+                .map(|_| scope.spawn(|| outside.call(&plan, &facts, &limits)))
+                .collect();
+            let waited = std::time::Instant::now();
+            while marks().len() < MAX_OUTSIDE_PLANS {
+                assert!(waited.elapsed() < Duration::from_secs(10), "{:?}", marks());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Every place is taken: a further deployment is sent away.
+            let other = Abandonable {
+                facts: DetectRequest::default().into_facts(),
+                given_up: std::sync::atomic::AtomicBool::new(false),
+            };
+            let sent_away = outside.call(&plan, &other, &limits).unwrap_err();
+            assert!(
+                sent_away
+                    .message
+                    .contains("was evaluating other definitions"),
+                "{sent_away:?}"
+            );
+            for pid in marks() {
+                assert!(Path::new("/proc").join(&pid).exists(), "{pid}");
+            }
+
+            // The deployments are cancelled.
+            let cancelled = std::time::Instant::now();
+            facts.given_up.store(true, Ordering::SeqCst);
+            for plan in plans {
+                let error = plan.join().unwrap().unwrap_err();
+                assert!(error.message.contains("was cancelled"), "{error:?}");
+            }
+            // Long before the children's time limit.
+            assert!(cancelled.elapsed() < Duration::from_secs(5));
+        });
+        // No child is left, and every place is free again.
+        let pids = marks();
+        assert_eq!(pids.len(), MAX_OUTSIDE_PLANS);
+        for pid in pids {
+            assert!(!Path::new("/proc").join(&pid).exists(), "{pid}");
+        }
+        let places: Vec<_> = (0..MAX_OUTSIDE_PLANS)
+            .map(|_| outside.plans.take(Duration::ZERO))
+            .collect();
+        assert!(places.iter().all(Option::is_some));
+        // A plan that was given up before it had a place starts nothing.
+        drop(places);
+        let error = outside.call(&plan, &facts, &limits).unwrap_err();
+        assert!(error.message.contains("was cancelled"), "{error:?}");
+        assert_eq!(marks().len(), MAX_OUTSIDE_PLANS);
     }
 }

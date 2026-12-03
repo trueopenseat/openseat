@@ -29,6 +29,14 @@ pub trait BundleFacts: Send + Sync {
     fn directory(&self) -> Option<&std::path::Path> {
         None
     }
+
+    /// Whether whoever asked about these facts no longer waits for the
+    /// answer: a deployment that was cancelled or ran out of time. Work
+    /// that takes long, like a process started to evaluate a definition
+    /// with these facts, may be stopped then; its answer goes nowhere.
+    fn given_up(&self) -> bool {
+        false
+    }
 }
 
 /// Signs and verifies short texts with the Hub's signing key: routing values

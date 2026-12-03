@@ -32,6 +32,8 @@ use openseat_types::project::{self, ProjectFile, Visibility};
 use openseat_types::settings::EffectiveSettings;
 use serde_json::json;
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -73,6 +75,16 @@ fn api_state(state: DeploymentState) -> ApiState {
         DeploymentState::Succeeded => ApiState::Succeeded,
         DeploymentState::Failed => ApiState::Failed,
         DeploymentState::Cancelled => ApiState::Cancelled,
+    }
+}
+
+/// Says that a wait was given up when it is dropped, however that
+/// happens.
+struct GivenUpOnDrop(Arc<AtomicBool>);
+
+impl Drop for GivenUpOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
     }
 }
 
@@ -710,14 +722,21 @@ impl<S: Store + 'static> Deployer<S> {
         let runtime = project.runtime.clone();
         let dir = bundle_dir.to_path_buf();
         // A script is evaluated on a thread of its own: it computes and
-        // must not hold up the Hub.
+        // must not hold up the Hub. The thread cannot be stopped, so it
+        // is told when the deployment was cancelled or ran out of time
+        // and this wait was dropped: a process that evaluates the type's
+        // definition is ended then and its place is free for another
+        // deployment, not only when its own time limit passes.
+        let given_up = GivenUpOnDrop(Arc::new(AtomicBool::new(false)));
+        let flag = Arc::clone(&given_up.0);
         let plan = tokio::task::spawn_blocking(move || {
-            let facts = UnpackedBundle::open(&dir)?;
+            let facts = UnpackedBundle::open(&dir)?.given_up_when(flag);
             registry.plan(&content_type, &facts, &runtime, &info, &platform)
         })
         .await
         .map_err(|e| Error::new(ErrorCode::PlanScriptError, format!("planning failed: {e}")))?
         .map_err(|error| self.without_operator_source(space, error))?;
+        drop(given_up);
         // A space is a service or a job for good: its address, its
         // instances or its runs depend on it. The set of types can be
         // replaced between the creation of a space and its plan, so the
