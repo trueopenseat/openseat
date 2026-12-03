@@ -2748,6 +2748,16 @@ fn the_status_of_a_run_has_four_answers() {
         .systemd
         .set_state(&run.unit(), UnitState::Failed, None);
     assert!(matches!(run.status(&world), RunStatus::SetupFailed { .. }));
+    // Killed for its memory before the result was written: systemd's own
+    // record says so.
+    world.systemd.set_oom_killed(&run.unit());
+    assert_eq!(
+        run.status(&world),
+        RunStatus::Ended {
+            end: RunEnd::OomKilled,
+            exit_code: None
+        }
+    );
     // The result file wins over whatever systemd still says.
     run.end(&world, "exit-code", "exited", "3");
     assert_eq!(

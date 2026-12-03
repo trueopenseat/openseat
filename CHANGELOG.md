@@ -548,6 +548,9 @@ sessions, against the real programs.
   that was given up is not tried again whatever `retries` says, and its
   output is never published, also when its unit ends later. Its message
   says whether the unit could be stopped. See `docs/jobs.md`.
+- A run killed for its memory whose unit could not write its result is
+  `run.oom_killed`, from systemd's own record, no longer `run.lost`. The
+  hosted aarch64 machine showed it.
 - A run whose output finds the disk or a quota full, while the helper
   copies it or the Hub stores or publishes it, ends `failed` with
   `storage.no_space`. It is not tried again, and the space keeps serving

@@ -619,6 +619,14 @@ pub mod fake {
             }
         }
 
+        /// The unit failed because the kernel killed it for its memory.
+        pub fn set_oom_killed(&self, unit: &str) {
+            if let Some(record) = self.state().units.get_mut(unit) {
+                record.info.state = UnitState::Failed;
+                record.info.oom_killed = true;
+            }
+        }
+
         /// Units no longer end when asked to.
         pub fn ignore_sigterm(&self) {
             self.state().ignore_sigterm = true;

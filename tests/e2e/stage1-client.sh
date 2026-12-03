@@ -65,7 +65,10 @@ cleanup() {
         wait "$hub_pid" 2>/dev/null || true
     fi
     if [ "$keep_work" = 0 ]; then
-        rm -rf "$work"
+        # The environments the Hub built have directories without the
+        # write bit.
+        chmod -R u+w "$work" 2>/dev/null || true
+        rm -rf "$work" || true
     fi
 }
 trap cleanup EXIT

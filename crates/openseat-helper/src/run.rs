@@ -391,6 +391,15 @@ impl Helper {
         }
         Ok(match record {
             Some(record) if running(record.info.state) => RunStatus::Running,
+            // The result is written by a process in the unit's own control
+            // group, which a unit at its memory limit may not get to run:
+            // systemd's own record of why the unit failed stands in.
+            Some(record) if record.info.state == UnitState::Failed && record.info.oom_killed => {
+                RunStatus::Ended {
+                    end: RunEnd::OomKilled,
+                    exit_code: None,
+                }
+            }
             Some(record) if record.info.state == UnitState::Failed => RunStatus::SetupFailed {
                 message: "the run's unit failed before it left a result; see the run's log"
                     .to_owned(),
