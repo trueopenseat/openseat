@@ -165,7 +165,7 @@ The most a space may ask for, and the budget of the host.
 
 | `source_download` | size | `"1GiB"` | The largest repository archive a deployment from a Git source downloads. Beyond it: `source.too_large`. What it unpacks to, the part outside the project's directory included, may be four times this. See [deploy-from-git.md](./deploy-from-git.md). |
 | `source_download_time` | duration | `"10m"` | The longest that download may take, start to end, redirects included: a service that sends slowly cannot hold a request. Beyond it: `source.unavailable`. From 10 seconds to 30 minutes; the CLI waits 45 minutes for the answer. |
-| `hub_socket_connections` | integer | `4096` | Connections open at once on all the [Hub sockets](./hub-socket.md) together; a connection beyond it is closed at once without an answer. Keep it well under the Hub's `LimitNOFILE` (65536 in the packaged unit). At least 1. |
+| `hub_socket_connections` | integer | `4096` | Connections open at once on all the [Hub sockets](./hub-socket.md) together; a connection beyond it is closed at once without an answer. Keep it well under the Hub's `LimitNOFILE` (65536 in the packaged unit). At least 160: 4 times the 40 connections one space may hold, so that a few spaces cannot take them all. |
 
 A space that asks for more than a limit fails with `plan.limit_exceeded`.
 

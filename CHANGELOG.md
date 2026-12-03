@@ -888,6 +888,8 @@ the events and every answer the tests recorded).
 - A start that fails may have made the unit (a helper whose answer came
   too late): the Hub stops it, and if that fails records it as a unit of
   unknown state and does not try the run again.
+- `limits.hub_socket_connections` must be at least 160, 4 times the 40
+  connections one space may hold; a configuration with less is refused.
 
 ### Not in this state
 

@@ -30,8 +30,8 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use openseat_exec::HubSocketPlace;
 use openseat_types::api::ErrorBody;
 use openseat_types::api::hub_socket::{
-    CONNECTION_SECONDS, MAX_BODY, MAX_CONNECTIONS, RATE_BURST, RATE_PER_SECOND, REQUEST_SECONDS,
-    SPACE_RATE_FACTOR,
+    CONNECTION_SECONDS, MAX_BODY, MAX_CONNECTIONS, MAX_SPACE_CONNECTIONS, RATE_BURST,
+    RATE_PER_SECOND, REQUEST_SECONDS, SPACE_RATE_FACTOR,
 };
 use openseat_types::id::{InstanceId, SpaceId, VersionId};
 use openseat_types::paths::HUB_SOCKET_NAME;
@@ -76,7 +76,7 @@ impl Default for SocketLimits {
             request: Duration::from_secs(REQUEST_SECONDS),
             connection: Duration::from_secs(CONNECTION_SECONDS),
             per_socket: MAX_CONNECTIONS,
-            per_space: MAX_CONNECTIONS * SPACE_RATE_FACTOR as usize,
+            per_space: MAX_SPACE_CONNECTIONS,
             total: 4096,
         }
     }

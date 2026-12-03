@@ -107,7 +107,8 @@ source_download = "1GiB"
 # The longest that download may take, start to end (10s to 30min).
 source_download_time = "10m"
 # Connections open at once on all the Hub sockets together; one beyond it
-# is closed at once. Keep it well under the Hub's LimitNOFILE (65536).
+# is closed at once. Keep it well under the Hub's LimitNOFILE (65536), and
+# at least 160, 4 times the 40 one space may hold.
 hub_socket_connections = 4096
 
 [defaults.resources]

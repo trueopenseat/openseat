@@ -1402,10 +1402,18 @@ impl HubConfig {
             "limits.output_files",
             "must be at least 1",
         )?;
+        // At least a few times what one space may hold, or a few spaces
+        // could take every connection the Hub's sockets have.
+        let least = crate::api::hub_socket::MAX_SPACE_CONNECTIONS
+            * crate::api::hub_socket::TOTAL_CONNECTIONS_FACTOR;
         ensure(
-            l.hub_socket_connections >= 1,
+            usize::try_from(l.hub_socket_connections).unwrap_or(usize::MAX) >= least,
             "limits.hub_socket_connections",
-            "must be at least 1",
+            &format!(
+                "must be at least {least}, {} times the {} connections one space may hold",
+                crate::api::hub_socket::TOTAL_CONNECTIONS_FACTOR,
+                crate::api::hub_socket::MAX_SPACE_CONNECTIONS
+            ),
         )?;
 
         let d = &self.defaults.resources;
@@ -2539,6 +2547,18 @@ path = "/usr/bin/python3.12"
             "10 seconds",
         );
         assert!(HubConfig::parse(&with("limits", "source_download_time = \"20m\"")).is_ok());
+        // Several times what one space may hold (40 connections).
+        refused(
+            &with("limits", "hub_socket_connections = 159"),
+            "limits.hub_socket_connections",
+            "at least 160",
+        );
+        refused(
+            &with("limits", "hub_socket_connections = 1"),
+            "limits.hub_socket_connections",
+            "4 times the 40 connections",
+        );
+        assert!(HubConfig::parse(&with("limits", "hub_socket_connections = 160")).is_ok());
         refused(&with("builds", "timeout = 30"), "line", "");
         refused(&with("server", "listen = \"everywhere\""), "line", "");
         refused(

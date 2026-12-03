@@ -25,6 +25,12 @@ pub const SPACE_RATE_FACTOR: u32 = 5;
 /// together take [`SPACE_RATE_FACTOR`] times as many. A connection beyond
 /// is closed at once.
 pub const MAX_CONNECTIONS: usize = 8;
+/// Connections open at once on all the sockets of one space.
+pub const MAX_SPACE_CONNECTIONS: usize = MAX_CONNECTIONS * SPACE_RATE_FACTOR as usize;
+/// `limits.hub_socket_connections` is at least this many times
+/// [`MAX_SPACE_CONNECTIONS`], so that a few spaces at their own limit
+/// cannot take every connection of the Hub's sockets.
+pub const TOTAL_CONNECTIONS_FACTOR: usize = 4;
 /// The time a client has, from its connection, to send a whole request,
 /// its headers and its body. A connection serves one request.
 pub const REQUEST_SECONDS: u64 = 10;

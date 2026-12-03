@@ -40,9 +40,9 @@ integration, and users connect their accounts on the account page.
     headers, is closed after that time without an answer, and no
     connection stays open longer than 60 seconds. At most 8 connections
     may be open at once on one socket, 40 on all the sockets of a space,
-    and `limits.hub_socket_connections` (4096 by default) on all the
-    Hub's sockets together; a connection beyond that is closed at once
-    without an answer.
+    and `limits.hub_socket_connections` (4096 by default, at least 160:
+    4 times the limit of a space) on all the Hub's sockets together; a
+    connection beyond that is closed at once without an answer.
     Open a connection for each request, as the examples below do.
 
 On the `process` backend, which is for testing only, every process runs
