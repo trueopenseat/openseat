@@ -407,7 +407,7 @@ mod tests {
         let sockets = HubSockets::new();
         let space = SpaceId::new();
         let units: Vec<UnitContext> = (0..10)
-            .map(|i| UnitContext {
+            .map(|_| UnitContext {
                 instance: InstanceId::new(),
                 space,
                 version: VersionId::new(),

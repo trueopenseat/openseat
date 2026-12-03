@@ -59,6 +59,11 @@ pub struct Flow {
     /// The sign-in session that started it.
     pub session: String,
     pub started: Millis,
+    /// A page of the Hub to return to once the connection is confirmed
+    /// or declined: the connect page of a space (stage 2b §5). Checked
+    /// again when it is used.
+    #[serde(default)]
+    pub next: Option<String>,
 }
 
 impl std::fmt::Debug for Flow {
@@ -441,6 +446,7 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
             verifier: oauth::random_token(),
             session: session.to_owned(),
             started: now,
+            next: None,
         };
         let url = service.authorize_url(
             &integration.client_id,

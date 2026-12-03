@@ -35,7 +35,7 @@ fn action(name: &str, what: &str) -> String {
     format!("/auth/integrations/{}/{what}", encode_segment(name))
 }
 
-async fn signed_in(app: &App, ctx: &Ctx, headers: &HeaderMap) -> Option<Principal> {
+pub async fn signed_in(app: &App, ctx: &Ctx, headers: &HeaderMap) -> Option<Principal> {
     let value = session_cookie(app, headers, ctx.https)?;
     app.auth
         .authenticate_session(value, Some(ctx.client))
@@ -158,6 +158,7 @@ pub async fn show(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap) -> 
     if !any {
         body.push_str("<p>This Hub has no integrations to connect to.</p>");
     }
+    body.push_str(&super::consent::grants_section(&app, p.user.id).await);
     body.push_str(
         "<p class=\"or\">Passwords and command-line tokens are managed with the \
          <code>openseat</code> command.</p>",
@@ -176,10 +177,36 @@ pub async fn show(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap) -> 
 }
 
 fn connect_form(name: &str, label: &str) -> String {
+    connect_form_then(name, label, None)
+}
+
+/// A connect button whose flow ends at `next`, a space's connect page.
+pub fn connect_form_then(name: &str, label: &str, next: Option<&str>) -> String {
     format!(
         "<form method=\"post\" action=\"{}\"><button type=\"submit\">{label}</button></form>",
-        action(name, "connect")
+        escape(&with_next(action(name, "connect"), next))
     )
+}
+
+#[derive(Deserialize, Default)]
+pub struct NextQuery {
+    next: Option<String>,
+}
+
+/// The connect page of a space to return to, if `next` is one.
+pub fn next_page(next: Option<&str>) -> Option<&str> {
+    next.filter(|n| {
+        n.starts_with(super::consent::CONNECT_ROUTE)
+            && n[super::consent::CONNECT_ROUTE.len()..].starts_with('?')
+            && openseat_types::api::hub_socket::return_path_problem(n).is_none()
+    })
+}
+
+fn with_next(path: String, next: Option<&str>) -> String {
+    match next_page(next) {
+        Some(next) => format!("{path}?next={}", encode_segment(next)),
+        None => path,
+    }
 }
 
 pub async fn connect(
@@ -187,6 +214,7 @@ pub async fn connect(
     ctx: Ctx,
     headers: HeaderMap,
     Path(name): Path<String>,
+    Query(query): Query<NextQuery>,
 ) -> Response {
     let Some(p) = signed_in(&app, &ctx, &headers).await else {
         return to_sign_in();
@@ -195,10 +223,11 @@ pub async fn connect(
         Ok(i) => i,
         Err(e) => return error_page(&app, &ctx, &e),
     };
-    let (url, flow) = match app.integrations.start(&i, &session_of(&p), app.now()) {
+    let (url, mut flow) = match app.integrations.start(&i, &session_of(&p), app.now()) {
         Ok(started) => started,
         Err(e) => return error_page(&app, &ctx, &e),
     };
+    flow.next = next_page(query.next.as_deref()).map(str::to_owned);
     let Some(sealed) = app.integrations.seal_flow(&flow) else {
         return error_page(
             &app,
@@ -315,8 +344,14 @@ pub async fn callback(
         "<form method=\"post\" action=\"{}\"><button type=\"submit\">Confirm</button></form>\
          <form method=\"post\" action=\"{}\"><button type=\"submit\" class=\"deny\">Decline\
          </button></form>",
-        action(&i.name, "confirm"),
-        action(&i.name, "decline"),
+        escape(&with_next(
+            action(&i.name, "confirm"),
+            flow.as_ref().and_then(|f| f.next.as_deref())
+        )),
+        escape(&with_next(
+            action(&i.name, "decline"),
+            flow.as_ref().and_then(|f| f.next.as_deref())
+        )),
     ));
     let mut response = plain_page(
         &app,
@@ -342,6 +377,7 @@ async fn finish(
     headers: HeaderMap,
     name: String,
     confirm: bool,
+    next: Option<String>,
 ) -> Response {
     let Some(p) = signed_in(&app, &ctx, &headers).await else {
         return to_sign_in();
@@ -384,7 +420,10 @@ async fn finish(
             })
     };
     let mut response = match result {
-        Ok(()) => redirect(StatusCode::SEE_OTHER, ACCOUNT_PAGE_PATH),
+        Ok(()) => redirect(
+            StatusCode::SEE_OTHER,
+            next_page(next.as_deref()).unwrap_or(ACCOUNT_PAGE_PATH),
+        ),
         Err(e) => error_page(&app, &ctx, &e),
     };
     add_cookie(&mut response, clear);
@@ -396,8 +435,9 @@ pub async fn confirm(
     ctx: Ctx,
     headers: HeaderMap,
     Path(name): Path<String>,
+    Query(query): Query<NextQuery>,
 ) -> Response {
-    finish(app, ctx, headers, name, true).await
+    finish(app, ctx, headers, name, true, query.next).await
 }
 
 pub async fn decline(
@@ -405,8 +445,9 @@ pub async fn decline(
     ctx: Ctx,
     headers: HeaderMap,
     Path(name): Path<String>,
+    Query(query): Query<NextQuery>,
 ) -> Response {
-    finish(app, ctx, headers, name, false).await
+    finish(app, ctx, headers, name, false, query.next).await
 }
 
 pub async fn disconnect(
