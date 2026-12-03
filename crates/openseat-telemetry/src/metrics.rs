@@ -431,6 +431,12 @@ mod tests {
         ),
         ("openseat.environment.reused", "counter", "", &["kind"]),
         ("openseat.telemetry.dropped", "counter", "", &["signal"]),
+        (
+            "openseat.integration.token_requests",
+            "counter",
+            "",
+            &["openseat.space", "openseat.integration", "result"],
+        ),
     ];
 
     struct Seen {
@@ -451,6 +457,7 @@ mod tests {
         m.build("python", "ok", Duration::from_secs(90));
         m.environment_reuse("python");
         m.dropped(Signal::Logs, 7);
+        m.token_request("team", "github", "ok");
     }
 
     fn collect(exporter: &InMemoryMetricExporter) -> BTreeMap<String, Seen> {
