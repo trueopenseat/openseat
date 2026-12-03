@@ -231,8 +231,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let store = &self.inner.store;
         let now = self.now();
         let user = store.user_by_name(username).await.map_err(db)?;
+        // An IPv6 address is counted with its /64 network.
+        let counted = crate::limit::counted_addr(client_addr);
         let reserved = store
-            .reserve_login_attempt(username, client_addr, now, POLICY)
+            .reserve_login_attempt(username, counted, now, POLICY)
             .await
             .map_err(db)?;
         let failures = match reserved {
@@ -272,7 +274,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 }
                 _ => {
                     store
-                        .delete_login_attempt(username, client_addr)
+                        .delete_login_attempt(username, counted)
                         .await
                         .map_err(db)?;
                     return Ok(u.clone());

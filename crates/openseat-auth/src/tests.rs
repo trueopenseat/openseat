@@ -2622,6 +2622,54 @@ async fn whoever_fills_the_places_of_pending_device_codes_does_not_keep_a_newcom
 }
 
 #[tokio::test]
+async fn wrong_passwords_and_wrong_codes_from_one_ipv6_network_are_counted_together() {
+    use crate::local::FREE_FAILURES;
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    // Every wrong password from another address of one /64 network.
+    for n in 0..FREE_FAILURES {
+        let from = addr(&format!("2001:db8:1:2::{n:x}"));
+        let err = hub.auth.sign_in("alice", "wrong", from).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::AuthInvalidCredentials, "{n}");
+    }
+    let err = hub
+        .auth
+        .sign_in("alice", PASSWORD, addr("2001:db8:1:2:ffff::9"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthThrottled);
+    // Another network is another client.
+    hub.auth
+        .sign_in("alice", PASSWORD, addr("2001:db8:1:3::1"))
+        .await
+        .unwrap();
+
+    // The same for the codes typed on the page of `openseat login`.
+    let alice = hub.principal(&alice).await;
+    for n in 0..FREE_FAILURES {
+        let from = addr(&format!("2001:db8:7:7::{n:x}"));
+        let err = hub
+            .auth
+            .device_request(&alice, "ZZZZ-ZZZZ", from)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::RequestInvalid, "{n}");
+    }
+    let err = hub
+        .auth
+        .device_request(&alice, "ZZZZ-ZZZZ", addr("2001:db8:7:7:ffff::9"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthThrottled);
+    let err = hub
+        .auth
+        .device_request(&alice, "ZZZZ-ZZZZ", addr("2001:db8:7:8::1"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RequestInvalid);
+}
+
+#[tokio::test]
 async fn deciding_a_device_code_of_ones_own_buys_no_further_guesses() {
     use crate::device::DeviceDecision;
     use crate::local::{ATTEMPT_MEMORY, FIRST_DELAY, FREE_FAILURES};

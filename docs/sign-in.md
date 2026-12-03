@@ -262,6 +262,8 @@ What the Hub does about the weak points of this grant:
     from, the scopes asked for, and the account that would be granted.
     Only the Approve button grants.
 *   Five wrong codes delay the person's next try, as failed passwords do.
+    Both are counted per account and client address, an IPv6 address
+    with its /64 network.
     Typing a right code in between does not reset the count, and neither
     does a decision, Approve or Deny. The count is forgotten an hour
     after the last delay has passed.

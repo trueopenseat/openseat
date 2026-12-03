@@ -31,6 +31,23 @@ pub fn client_net(addr: IpAddr) -> String {
     }
 }
 
+/// The address that failed attempts of `addr` are counted under: the
+/// address itself for IPv4, the first address of its /64 network for
+/// IPv6. Somebody with one such network has 2^64 addresses, and a count
+/// per address would give each of them its free attempts.
+pub fn counted_addr(addr: IpAddr) -> IpAddr {
+    match addr {
+        IpAddr::V4(_) => addr,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+    }
+}
+
 /// Counts per address within a window that starts at the address's first
 /// use.
 #[derive(Default)]
@@ -115,6 +132,20 @@ mod tests {
         assert_ne!(
             client_net(addr("2001:db8:1:2::1")),
             client_net(addr("2001:db8:1:3::1"))
+        );
+    }
+
+    #[test]
+    fn failed_attempts_of_an_ipv6_address_are_counted_under_its_64_bit_network() {
+        assert_eq!(counted_addr(addr("192.0.2.7")), addr("192.0.2.7"));
+        assert_eq!(counted_addr(addr("::ffff:192.0.2.7")), addr("192.0.2.7"));
+        assert_eq!(
+            counted_addr(addr("2001:db8:1:2:3:4:5:6")),
+            addr("2001:db8:1:2::")
+        );
+        assert_ne!(
+            counted_addr(addr("2001:db8:1:2::1")),
+            counted_addr(addr("2001:db8:1:3::1"))
         );
     }
 

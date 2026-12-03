@@ -8,7 +8,7 @@
 
 use crate::accounts::{Callback, ProviderStart, seconds};
 use crate::flow::Reauthentication;
-use crate::limit::client_net;
+use crate::limit::{client_net, counted_addr};
 use crate::local::{FREE_FAILURES, POLICY, delay_after, throttled};
 use crate::provider::{External, ExternalIdentity};
 use crate::token::{DEFAULT_TOKEN_LIFE, token_detail};
@@ -211,7 +211,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// The pending request a signed-in user's typed code names, and the
     /// name under which the user's wrong codes are counted.
     ///
-    /// Wrong codes are counted per user and client address; after five
+    /// Wrong codes are counted per user and client address, an IPv6
+    /// address with its /64 network; after five
     /// the user must wait, with the growing delay of failed sign-ins. A
     /// right code is not counted, and does not clear the count either:
     /// looking a request up does not use it up, so a user with one right
@@ -238,7 +239,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         // Counted before the look-up, so that of many tries at one moment
         // no more pass than one after the other would.
         let reserved = store
-            .reserve_login_attempt(&counted_as, client_addr, now, POLICY)
+            .reserve_login_attempt(&counted_as, counted_addr(client_addr), now, POLICY)
             .await
             .map_err(db)?;
         let attempt = match reserved {
