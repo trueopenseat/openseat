@@ -301,6 +301,47 @@ pub fn telemetry_config(config: &HubConfig) -> TelemetryConfig {
     )
 }
 
+/// What the integrations take from the configuration. Fails if
+/// `integrations.ca_file` cannot be read.
+pub fn integrations_settings(
+    config: &HubConfig,
+) -> Result<openseat_integrations::Settings, String> {
+    use openseat_integrations::template::{GITHUB_API, GITHUB_WEB, Places};
+    let i = &config.integrations;
+    let extra_roots = match &i.ca_file {
+        Some(path) => Some(std::fs::read(path).map_err(|e| {
+            format!(
+                "`integrations.ca_file` ({}) cannot be read: {e}",
+                path.display()
+            )
+        })?),
+        None => None,
+    };
+    Ok(openseat_integrations::Settings {
+        places: Places {
+            github_web: i
+                .testing
+                .github_url
+                .clone()
+                .unwrap_or_else(|| GITHUB_WEB.to_owned()),
+            github_api: i
+                .testing
+                .github_api_url
+                .clone()
+                .unwrap_or_else(|| GITHUB_API.to_owned()),
+            github_download_hosts: i.download_hosts.github.clone(),
+            gitlab_download_hosts: i.download_hosts.gitlab.clone(),
+        },
+        outbound: openseat_integrations::http::OutboundConfig {
+            allow_private_hosts: i.allow_private_hosts.clone(),
+            proxy: config.server.outbound_proxy.clone(),
+            extra_roots,
+        },
+        hub_origin: hub_origin(config),
+        source_download: config.limits.source_download.as_bytes(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,45 +575,4 @@ mod tests {
         let missing = read_client_secret(&dir.path().join("none")).unwrap_err();
         assert!(missing.contains("cannot be read"), "{missing}");
     }
-}
-
-/// What the integrations take from the configuration. Fails if
-/// `integrations.ca_file` cannot be read.
-pub fn integrations_settings(
-    config: &HubConfig,
-) -> Result<openseat_integrations::Settings, String> {
-    use openseat_integrations::template::{GITHUB_API, GITHUB_WEB, Places};
-    let i = &config.integrations;
-    let extra_roots = match &i.ca_file {
-        Some(path) => Some(std::fs::read(path).map_err(|e| {
-            format!(
-                "`integrations.ca_file` ({}) cannot be read: {e}",
-                path.display()
-            )
-        })?),
-        None => None,
-    };
-    Ok(openseat_integrations::Settings {
-        places: Places {
-            github_web: i
-                .testing
-                .github_url
-                .clone()
-                .unwrap_or_else(|| GITHUB_WEB.to_owned()),
-            github_api: i
-                .testing
-                .github_api_url
-                .clone()
-                .unwrap_or_else(|| GITHUB_API.to_owned()),
-            github_download_hosts: i.download_hosts.github.clone(),
-            gitlab_download_hosts: i.download_hosts.gitlab.clone(),
-        },
-        outbound: openseat_integrations::http::OutboundConfig {
-            allow_private_hosts: i.allow_private_hosts.clone(),
-            proxy: config.server.outbound_proxy.clone(),
-            extra_roots,
-        },
-        hub_origin: hub_origin(config),
-        source_download: config.limits.source_download.as_bytes(),
-    })
 }

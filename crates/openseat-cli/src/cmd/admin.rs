@@ -45,7 +45,7 @@ enum AdminCommand {
     /// Integrations with external services, and users' connections.
     Integrations {
         #[command(subcommand)]
-        command: super::integrations::AdminIntegrationsCommand,
+        command: Box<super::integrations::AdminIntegrationsCommand>,
     },
 }
 
@@ -658,7 +658,7 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
         AdminCommand::Users { command } => users(ctx, command),
         AdminCommand::Groups { command } => groups(ctx, command),
         AdminCommand::Status => status(ctx),
-        AdminCommand::Integrations { command } => super::integrations::admin(ctx, command),
+        AdminCommand::Integrations { command } => super::integrations::admin(ctx, *command),
         AdminCommand::Tokens { command } => {
             let client = ctx.client()?;
             match command {
