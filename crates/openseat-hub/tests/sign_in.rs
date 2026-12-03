@@ -1942,3 +1942,122 @@ fn a_group_conflict_found_at_sign_in_fails_that_sign_in_and_not_the_provider() {
     assert_eq!(world.browser().sign_in("corp", "sub-ada").status, 303);
     assert_eq!(world.groups_of("ada"), ["analysts", "traders"]);
 }
+
+/// B14: attaching, detaching, approving, switching self-access on and
+/// setting a source each refuse a sign-in older than 15 minutes.
+#[test]
+fn each_action_of_b14_refuses_a_sign_in_older_than_15_minutes() {
+    let world = World::start();
+    let made = world.api(
+        "POST",
+        "/api/v1/spaces",
+        Some(&world.admin),
+        Some(r#"{"name":"b14","type":"fastapi"}"#),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    let made = world.api(
+        "POST",
+        "/api/v1/integrations",
+        Some(&world.admin),
+        Some(
+            r#"{"name":"gh","template":"github","kind":"user","client_id":"c","client_secret":"a secret of the test","scopes":["repo"]}"#,
+        ),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    let attach = |token: &str| {
+        world.api(
+            "PUT",
+            "/api/v1/spaces/b14/integrations/gh",
+            Some(token),
+            Some(r#"{"as":"viewer"}"#),
+        )
+    };
+    let fresh = attach(&world.admin);
+    assert_eq!(fresh.status, 200, "{}", fresh.text());
+
+    // A sign-in made 16 minutes ago.
+    world
+        .clock
+        .0
+        .store(-16 * 60 * 1000, std::sync::atomic::Ordering::Relaxed);
+    let old = world.runtime.block_on(async {
+        let request = TokenRequest {
+            username: "admin".to_owned(),
+            password: PASSWORD.to_owned(),
+            label: "old".to_owned(),
+            admin: true,
+        };
+        world
+            .app
+            .auth
+            .exchange_password(&request, [127, 0, 0, 1].into())
+            .await
+            .unwrap()
+            .token
+    });
+    world.clock.0.store(0, std::sync::atomic::Ordering::Relaxed);
+    let revision = world.api("GET", "/api/v1/spaces/b14", Some(&old), None);
+    assert_eq!(revision.status, 200, "{}", revision.text());
+    let revision = revision.json()["revision"].to_string();
+    let bearer = format!("Bearer {old}");
+    let refused = [
+        ("attach", attach(&old)),
+        (
+            "detach",
+            world.api(
+                "DELETE",
+                "/api/v1/spaces/b14/integrations/gh",
+                Some(&old),
+                None,
+            ),
+        ),
+        (
+            "approve",
+            world.api(
+                "POST",
+                "/api/v1/spaces/b14/owner-approval",
+                Some(&old),
+                Some(r#"{"state":"x"}"#),
+            ),
+        ),
+        (
+            "self-access",
+            http(
+                world.port,
+                "PATCH",
+                &world.host(),
+                "/api/v1/spaces/b14",
+                &[
+                    ("Authorization", bearer.as_str()),
+                    ("If-Match", revision.as_str()),
+                    ("Content-Type", "application/json"),
+                ],
+                Some(br#"{"self_access":true}"#),
+            ),
+        ),
+        (
+            "source",
+            world.api(
+                "PUT",
+                "/api/v1/spaces/b14/source",
+                Some(&old),
+                Some(r#"{"integration":"gh","repository":"acme/app","ref":"main","path":""}"#),
+            ),
+        ),
+    ];
+    for (what, reply) in refused {
+        assert_eq!(
+            (
+                reply.status,
+                reply.json()["code"].as_str().map(str::to_owned)
+            ),
+            (403, Some("auth.recent_signin_required".to_owned())),
+            "{what}: {}",
+            reply.text()
+        );
+        assert!(reply.text().contains("more than 15 minutes old"), "{what}");
+    }
+    // Nothing changed: still attached.
+    let listed = world.api("GET", "/api/v1/spaces/b14/integrations", Some(&old), None);
+    assert_eq!(listed.json()[0]["as"], "viewer", "{}", listed.text());
+}

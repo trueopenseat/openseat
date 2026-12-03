@@ -202,6 +202,30 @@ fn body_message_of_invalid(socket: &Path) -> String {
     body["message"].as_str().unwrap().to_owned()
 }
 
+/// The event log of the spaces, as their owner reads it, and the Hub's
+/// database files as text, for G-8: tokens are kept sealed or in memory,
+/// and are never written to an event.
+fn event_log_and_database(w: &World, spaces: &[&str]) -> String {
+    let alice = w.hub.token("alice");
+    let mut text = String::new();
+    for space in spaces {
+        let events = w.api(
+            "GET",
+            &format!("/api/v1/spaces/{space}/events?limit=500"),
+            &alice,
+            None,
+        );
+        assert_eq!(events.status, 200, "{space}: {}", events.text());
+        assert!(events.text().contains("\"kind\""), "{}", events.text());
+        text.push_str(&events.text());
+    }
+    for file in ["hub.db", "hub.db-wal"] {
+        let bytes = std::fs::read(w.hub.data_dir().join(file)).unwrap_or_default();
+        text.push_str(&String::from_utf8_lossy(&bytes));
+    }
+    text
+}
+
 fn grant_viewer(w: &World, owner: &str, space: &str, user: &str) {
     w.hub
         .cli(
@@ -829,6 +853,10 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
         .collect::<Vec<_>>()
         .join("\n");
     outside.push_str(&w.hub.log());
+    outside.push_str(&event_log_and_database(
+        &w,
+        &["viewer-token", "other-space"],
+    ));
     assert_eq!(tokens_in(&outside), Vec::<String>::new());
 }
 
@@ -1268,6 +1296,7 @@ fn g6_g7_service_and_owner_tokens_and_the_spaces_own_state() {
         .collect::<Vec<_>>()
         .join("\n");
     outside.push_str(&w.hub.log());
+    outside.push_str(&event_log_and_database(&w, &["viewer-token", "owner-job"]));
     assert_eq!(tokens_in(&outside), Vec::<String>::new());
 }
 
@@ -1429,4 +1458,40 @@ fn a_run_of_an_unapproved_version_keeps_the_owners_token_from_every_run() {
     assert!(cancelled.status < 300, "{}", cancelled.text());
     wait_for_run(&w, &bob, &held, "cancelled");
     assert!(owner_run(&w, "alice", "overlap").starts_with("OWNER-TOKEN ok "));
+}
+
+/// An instance started for one user (`identity = "start"`) gets no
+/// shortcut: its bound user does not stand in for an identity token
+/// (§5), so a request without one is refused like any other.
+#[test]
+fn an_instance_started_for_a_user_still_needs_the_identity_token() {
+    let w = start("");
+    create_integrations(&w);
+    let dir = project(&w.hub, "hub-socket", "per-user");
+    w.hub.cli("alice", Some(&dir), &["init"], None).ok();
+    let file = dir.join("openseat.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let text = if text.contains("[session]") {
+        text.replace("[session]", "[session]\nidentity = \"start\"")
+    } else {
+        format!("{text}\n[session]\nidentity = \"start\"\n")
+    };
+    std::fs::write(&file, text).unwrap();
+    let deployed = w.hub.cli("alice", Some(&dir), &["deploy"], None);
+    assert_eq!(deployed.code, 0, "{}", deployed.all());
+    grant_viewer(&w, "alice", "per-user", "bob");
+    w.cli(
+        "alice",
+        &["integrations", "attach", "per-user", "gh", "--as", "viewer"],
+        None,
+    )
+    .ok();
+    let bob_hub = w.hub.browser_sign_in("bob", BOB_PASSWORD);
+    let (_, bob_space) = w.hub.open_space("per-user", "/", &bob_hub);
+    let without = fixture(&w, "per-user", &bob_space, "/token/gh?identity=0");
+    assert_eq!(
+        (without["status"].as_u64(), code_of(&without).as_str()),
+        (Some(403), "integration.identity_invalid"),
+        "{without}"
+    );
 }
