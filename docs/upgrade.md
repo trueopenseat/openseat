@@ -175,8 +175,9 @@ What happens, and what the test checks:
     integrations, connections and space sources, the source columns of
     deployments, and marks each token as made by a sign-in or not. Tokens
     of before count as not made by a sign-in: setting a space's Git source
-    needs an `openseat login` after the upgrade. The migration tests apply
-    it to a database of the sixth (`tests/sqlite_conformance.rs`).
+    needs an `openseat login` after the upgrade. The store's tests apply it,
+    with the sixth, to a database of stage 2a
+    (`a_database_of_stage_2a_takes_custom_domains_after_the_sixth_migration`).
 *   **Secret keys.** `openseat-hub rotate-keys`, with the Hub stopped, adds
     a key and encrypts every stored secret again under it. Keep the older
     keys while a backup made before the rotation may be restored.
