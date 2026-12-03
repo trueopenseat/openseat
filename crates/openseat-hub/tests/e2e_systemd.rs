@@ -911,10 +911,37 @@ fn deploy_r(hub: &Hub, host: &HubConfig, dir: &Path) {
     );
 }
 
-/// The one R library a build unit restored that holds `package`: complete,
-/// with both launch scripts, the Hub's and read-only.
-fn assert_r_environment(host: &HubConfig, package: &str, others: &[&str]) {
-    let envs = environments_with(host, &format!("library/{package}/DESCRIPTION"));
+/// The one R library a build unit restored from the fixture's `renv.lock`
+/// (the library holds exactly the packages the lockfile names, beside
+/// renv's own records), with `package`: complete, with both launch
+/// scripts, the Hub's and read-only.
+/// Other R libraries may hold the same package: the lockfiles of the
+/// document fixtures list `shiny` too.
+fn assert_r_environment(host: &HubConfig, fixture: &str, package: &str, others: &[&str]) {
+    let lock: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(common::fixture(fixture).join("renv.lock")).unwrap(),
+    )
+    .unwrap();
+    let locked: std::collections::BTreeSet<String> = lock["Packages"]
+        .as_object()
+        .expect("the lockfile lists packages")
+        .keys()
+        .cloned()
+        .collect();
+    let envs: Vec<PathBuf> = environments_with(host, &format!("library/{package}/DESCRIPTION"))
+        .into_iter()
+        .filter(|env| {
+            let installed: std::collections::BTreeSet<String> =
+                std::fs::read_dir(env.join("library"))
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    // renv's own records, such as `.renv`.
+                    .filter(|name| !name.starts_with('.'))
+                    .collect();
+            installed == locked
+        })
+        .collect();
     assert_eq!(envs.len(), 1, "{envs:?}");
     let env = &envs[0];
     assert_handed_over(env);
@@ -976,7 +1003,7 @@ fn a_shiny_for_r_space_is_restored_in_a_build_unit_and_served_with_its_websocket
     let socket = socket_of(&instance);
     assert!(socket.file_type().is_socket());
     assert_eq!(socket.mode() & 0o007, 0, "{:o}", socket.mode());
-    assert_r_environment(&host, "shiny", &["httpuv", "later", "Rcpp"]);
+    assert_r_environment(&host, "shiny-r", "shiny", &["httpuv", "later", "Rcpp"]);
     delete_space(&hub, SHINY_R, &instance);
 }
 
@@ -1012,7 +1039,7 @@ fn a_plumber_space_is_restored_in_a_build_unit_and_answers_with_json_from_a_unit
     let socket = socket_of(&instance);
     assert!(socket.file_type().is_socket());
     assert_eq!(socket.mode() & 0o007, 0, "{:o}", socket.mode());
-    assert_r_environment(&host, "plumber", &["httpuv", "jsonlite"]);
+    assert_r_environment(&host, "plumber", "plumber", &["httpuv", "jsonlite"]);
     delete_space(&hub, PLUMBER, &instance);
 }
 
