@@ -2,6 +2,7 @@
 //! content-session flow. Self-contained HTML: no script, no external
 //! resource, and a policy that forbids both.
 
+pub mod account;
 pub mod authorize;
 pub mod device;
 pub mod provider;
@@ -13,13 +14,14 @@ use axum::Router;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use axum::routing::{get, post};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use openseat_auth::session::AUTHORIZE_PATH;
-use sha2::{Digest, Sha256};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 const TEMPLATE: &str = include_str!("pages/signin.html");
+/// The style of every page, served from the Hub host so that the policy
+/// can say `style-src 'self'`.
+const STYLE: &str = include_str!("pages/style.css");
+pub const STYLE_PATH: &str = "/auth/style.css";
 
 pub const SIGNIN_PATH: &str = "/auth/signin";
 pub const SIGNOUT_PATH: &str = "/auth/signout";
@@ -42,6 +44,22 @@ pub fn routes() -> Router<Arc<App>> {
         .route(PROVIDER_SIGNIN_ROUTE, get(provider::begin))
         .route(PROVIDER_CALLBACK_ROUTE, get(provider::callback))
         .route(DEVICE_PATH, get(device::show).post(device::submit))
+        .route(STYLE_PATH, get(style))
+        .route(account::ACCOUNT_ROUTE, get(account::show))
+        .route(account::CONNECT_ROUTE, post(account::connect))
+        .route(account::CALLBACK_ROUTE, get(account::callback))
+        .route(account::CONFIRM_ROUTE, post(account::confirm))
+        .route(account::DECLINE_ROUTE, post(account::decline))
+        .route(account::DISCONNECT_ROUTE, post(account::disconnect))
+}
+
+async fn style() -> Response {
+    let mut response = Response::new(axum::body::Body::from(STYLE));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/css; charset=utf-8"),
+    );
+    response
 }
 
 /// Text as it may stand in HTML, in an element or a quoted attribute.
@@ -60,33 +78,24 @@ pub fn escape(text: &str) -> String {
     out
 }
 
-/// The policy of every page: nothing is loaded, nothing runs, only the
-/// page's own style applies, forms post to the Hub only, and the page
+/// The policy of every page (B9): nothing is loaded but the Hub's own
+/// style sheet, nothing runs, forms post to the Hub only, and the page
 /// cannot be framed.
 ///
-/// `space_hosts` is the source expression for the hosts of spaces, such
-/// as `https://*.example-apps.com`, or empty where spaces are on the
-/// Hub's own host. It is allowed as a form target because Chromium also
-/// applies `form-action` to the redirects that follow a form: without
-/// it, the way from the sign-in form back to the space is blocked.
-pub fn content_security_policy(space_hosts: &str) -> String {
-    static STYLE_HASH: OnceLock<String> = OnceLock::new();
-    let hash = STYLE_HASH.get_or_init(|| {
-        let style = TEMPLATE
-            .split_once("<style>")
-            .and_then(|(_, rest)| rest.split_once("</style>"))
-            .map_or("", |(style, _)| style);
-        STANDARD.encode(Sha256::digest(style.as_bytes()))
-    });
-    let targets = if space_hosts.is_empty() {
-        "'self'".to_owned()
-    } else {
-        format!("'self' {space_hosts}")
-    };
-    format!(
-        "default-src 'none'; style-src 'sha256-{hash}'; form-action {targets}; \
-         frame-ancestors 'none'; base-uri 'none'"
-    )
+/// `targets` are further form targets, as source expressions. A browser
+/// applies `form-action` also to the redirects that follow a form, so the
+/// sign-in pages add the hosts of spaces, which a sign-in returns to, and
+/// the account page adds the services its connect buttons lead to. With
+/// none, the policy is exactly the one of stage 2b §3.
+pub fn content_security_policy(targets: &[String]) -> String {
+    let mut policy =
+        "default-src 'none'; style-src 'self'; frame-ancestors 'none'; form-action 'self'"
+            .to_owned();
+    for target in targets.iter().filter(|t| !t.is_empty()) {
+        policy.push(' ');
+        policy.push_str(target);
+    }
+    policy
 }
 
 /// What a page says besides its form.
@@ -105,6 +114,21 @@ pub fn page(
     title: &str,
     note: Note<'_>,
     body: &str,
+) -> Response {
+    let space_hosts = crate::config::space_host_sources(&app.config);
+    page_with_targets(app, ctx, status, title, note, body, &[space_hosts])
+}
+
+/// A page whose forms may also lead to `targets` (see
+/// [`content_security_policy`]).
+pub fn page_with_targets(
+    app: &App,
+    ctx: &Ctx,
+    status: StatusCode,
+    title: &str,
+    note: Note<'_>,
+    body: &str,
+    targets: &[String],
 ) -> Response {
     let note = match note {
         Note::None => String::new(),
@@ -136,7 +160,7 @@ pub fn page(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    let policy = content_security_policy(&crate::config::space_host_sources(&app.config));
+    let policy = content_security_policy(targets);
     if let Ok(policy) = HeaderValue::from_str(&policy) {
         headers.insert(header::CONTENT_SECURITY_POLICY, policy);
     }
@@ -240,18 +264,24 @@ mod tests {
             !TEMPLATE.contains(" style="),
             "inline styles need a looser policy"
         );
-        let policy = content_security_policy("");
-        assert!(policy.starts_with("default-src 'none'; style-src 'sha256-"));
-        assert!(!policy.contains("unsafe"));
-        assert!(policy.contains("form-action 'self';"));
-        assert!(policy.contains("frame-ancestors 'none'"));
+        assert!(!TEMPLATE.contains("<style"));
+        assert!(TEMPLATE.contains("<link rel=\"stylesheet\" href=\"/auth/style.css\">"));
+        assert!(!STYLE.contains("url(") && !STYLE.contains("@import"));
+        assert_eq!(
+            content_security_policy(&[]),
+            "default-src 'none'; style-src 'self'; frame-ancestors 'none'; form-action 'self'"
+        );
+        assert_eq!(
+            content_security_policy(&[String::new()]),
+            content_security_policy(&[])
+        );
     }
 
     #[test]
     fn a_form_may_be_followed_to_the_hosts_of_spaces_and_nowhere_else() {
-        let policy = content_security_policy("https://*.example-apps.com");
+        let policy = content_security_policy(&["https://*.example-apps.com".to_owned()]);
         assert!(
-            policy.contains("; form-action 'self' https://*.example-apps.com; "),
+            policy.ends_with("; form-action 'self' https://*.example-apps.com"),
             "{policy}"
         );
         assert!(policy.contains("default-src 'none'"));

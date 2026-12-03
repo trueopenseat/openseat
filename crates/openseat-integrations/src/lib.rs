@@ -116,6 +116,7 @@ pub struct Integrations<S> {
     service_tokens: Mutex<HashMap<IntegrationId, (Sensitive, Millis)>>,
 }
 
+const FLOW_PURPOSE: &[u8] = b"openseat integration connect flow";
 const CLIENT_SECRET: (&str, &str) = ("integrations", "client_secret");
 const ACCESS: (&str, &str) = ("connections", "access_token");
 const REFRESH: (&str, &str) = ("connections", "refresh_token");
@@ -254,6 +255,21 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
         Ok(Some(Sensitive::new(
             String::from_utf8_lossy(&plain).into_owned(),
         )))
+    }
+
+    /// The flow as the value of its cookie: sealed, so that the browser
+    /// can neither read the verifier nor change any part.
+    pub fn seal_flow(&self, flow: &Flow) -> Option<String> {
+        openseat_secrets::seal_cookie(&self.sealer, FLOW_PURPOSE, &serde_json::to_vec(flow).ok()?)
+    }
+
+    pub fn open_flow(&self, value: &str) -> Option<Flow> {
+        serde_json::from_slice(&openseat_secrets::open_cookie(
+            &self.sealer,
+            FLOW_PURPOSE,
+            value,
+        )?)
+        .ok()
     }
 
     /// Starts connecting: the address of the service's page and the flow

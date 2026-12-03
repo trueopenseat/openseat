@@ -661,7 +661,12 @@ mod tests {
     fn an_empty_body_reads_as_an_empty_object() {
         let read: types::versions::ActivateVersion = parse_json(b"").unwrap();
         assert!(!read.keep_settings);
-        let err = parse_json::<types::deployments::CreateDeployment>(b"").unwrap_err();
+        // A deployment names its bundle or its source; the handler refuses
+        // one that names neither.
+        let read: types::deployments::CreateDeployment = parse_json(b"").unwrap();
+        assert!(read.bundle_id.is_none() && read.from_source.is_none());
+        let err =
+            parse_json::<types::deployments::CreateDeployment>(b"{\"bundle_id\":1}").unwrap_err();
         assert_eq!(err.0.code, ErrorCode::RequestInvalid);
         let err = parse_json::<types::versions::ActivateVersion>(b"{\"x\":1}").unwrap_err();
         assert!(err.0.message.contains("unknown field"), "{}", err.0.message);
