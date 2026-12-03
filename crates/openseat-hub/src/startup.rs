@@ -386,6 +386,7 @@ pub async fn build_with_clock(
         signer,
         open_addresses: Arc::default(),
         follows: Arc::default(),
+        detects: Arc::default(),
         checker: crate::eval_child::Checker::of_this_program(),
     });
     // `detect` and `plan` of the operator's definitions run in a process

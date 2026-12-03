@@ -79,6 +79,8 @@ pub struct App {
     pub open_addresses: Arc<openseat_proxy::OpenAddresses>,
     /// The streams users follow, to bound them.
     pub follows: Arc<crate::api::follow::Follows>,
+    /// Who may ask for a detection now.
+    pub detects: Arc<crate::api::content_types::DetectGate>,
     /// Checks a submitted content type definition in a process of its
     /// own.
     pub checker: crate::eval_child::Checker,
