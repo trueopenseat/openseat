@@ -333,7 +333,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     stage_1_database(&path).await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 5);
+    assert_eq!(SqliteStore::schema_version(), 6);
 
     // Every row is as it was.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
@@ -452,10 +452,10 @@ async fn a_stage_1_database_is_upgraded_in_place() {
             is_primary: false,
         };
         assert_eq!(
-            store.insert_alias(&alias("empty"), 5).await,
+            store.insert_address(&alias("empty"), 5).await,
             Err(StoreError::NameTaken)
         );
-        store.insert_alias(&alias("shop"), 5).await.unwrap();
+        store.insert_address(&alias("shop"), 5).await.unwrap();
     }
 
     // The new tables are there, and references are enforced again.
@@ -486,7 +486,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(applied, [1, 2, 3, 4, 5]);
+    assert_eq!(applied, [1, 2, 3, 4, 5, 6]);
     let broken = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&pool)
         .await
@@ -551,6 +551,8 @@ async fn a_device_code_that_waits_through_the_fifth_migration_gets_its_network_a
         .await
         .unwrap();
     for sql in [
+        "DROP INDEX addresses_space_id_kind",
+        "DELETE FROM schema_migrations WHERE number = 6",
         "DROP INDEX device_codes_pending_prefix",
         "ALTER TABLE device_codes DROP COLUMN client_prefix",
         "DELETE FROM schema_migrations WHERE number = 5",
@@ -574,4 +576,96 @@ async fn a_device_code_that_waits_through_the_fifth_migration_gets_its_network_a
     assert_eq!(code.client_net, "2001:db8:1:2::/64");
     assert_eq!(code.client_prefix, "2001:db8:1:2::/64");
     assert_eq!(code.revision, 1);
+}
+
+#[tokio::test]
+async fn a_database_of_stage_2a_takes_custom_domains_after_the_sixth_migration() {
+    use openseat_store::model::{AddressAdded, Space};
+    use openseat_store::repo::{AddressRepo, SpaceRepo};
+    use openseat_types::api::addresses::AddressKind;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    stage_1_database(&path).await;
+    // The database as stage 2a left it: five migrations, with an alias.
+    {
+        let store = SqliteStore::open(&path, NOW).await.unwrap();
+        let sales = store.space_by_name("sales").await.unwrap().unwrap();
+        let alias = address(&sales, AddressKind::Alias, "shop");
+        store.insert_address(&alias, 5).await.unwrap();
+        store.close().await;
+    }
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    for sql in [
+        "DROP INDEX addresses_space_id_kind",
+        "DELETE FROM schema_migrations WHERE number = 6",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    let sales: Space = store.space_by_name("sales").await.unwrap().unwrap();
+    let before: Vec<String> = store
+        .addresses_of_space(sales.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| a.value)
+        .collect();
+    assert_eq!(before, ["sales", "shop"]);
+    // Domains are counted apart from aliases, each against its limit.
+    let first = address(&sales, AddressKind::Domain, "sales.apps.example.com");
+    assert_eq!(
+        store.insert_address(&first, 1).await.unwrap(),
+        AddressAdded::Added
+    );
+    assert_eq!(
+        store
+            .insert_address(&address(&sales, AddressKind::Domain, "b.apps.example.com"), 1)
+            .await
+            .unwrap(),
+        AddressAdded::LimitReached
+    );
+    assert_eq!(
+        store
+            .insert_address(&address(&sales, AddressKind::Alias, "cart"), 2)
+            .await
+            .unwrap(),
+        AddressAdded::Added
+    );
+    let stored = store
+        .address_by_value("sales.apps.example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.kind, AddressKind::Domain);
+    assert_eq!(stored, first);
+    let removed = store
+        .delete_address(sales.id, "sales.apps.example.com", NOW)
+        .await
+        .unwrap();
+    assert_eq!(removed, Some(first));
+    assert_eq!(
+        store.address_by_value("sales.apps.example.com").await.unwrap(),
+        None
+    );
+}
+
+fn address(
+    of: &openseat_store::model::Space,
+    kind: openseat_types::api::addresses::AddressKind,
+    value: &str,
+) -> openseat_store::model::Address {
+    openseat_store::model::Address {
+        id: openseat_types::id::AddressId::new(),
+        created_at: NOW,
+        updated_at: NOW,
+        revision: 1,
+        space_id: of.id,
+        kind,
+        value: value.to_owned(),
+        is_primary: false,
+    }
 }

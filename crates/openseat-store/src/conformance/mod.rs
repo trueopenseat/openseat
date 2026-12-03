@@ -216,8 +216,15 @@ pub(crate) fn alias(of: &Space, value: &str) -> Address {
         revision: 1,
         space_id: of.id,
         kind: AddressKind::Alias,
-        value: value.parse().expect("a valid alias"),
+        value: value.to_owned(),
         is_primary: false,
+    }
+}
+
+pub(crate) fn domain(of: &Space, value: &str) -> Address {
+    Address {
+        kind: AddressKind::Domain,
+        ..alias(of, value)
     }
 }
 

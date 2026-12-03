@@ -1,11 +1,11 @@
 //! Reading and writing each kind of row.
 
 use super::{
-    T0, alias, auth_code, bundle, change, content_session, deployment, device_code, environment,
+    T0, alias, auth_code, domain, bundle, change, content_session, deployment, device_code, environment,
     generated_address, group, session, space, token, user, version,
 };
 use crate::model::{
-    AccessRule, AliasAdded, AttemptPolicy, ChangeKind, ChangeState, DeploymentState, DeviceCode,
+    AccessRule, AddressAdded, AttemptPolicy, ChangeKind, ChangeState, DeploymentState, DeviceCode,
     DeviceCodeState, DevicePoll, DeviceStart, DeviceStartLimit, EnvironmentKind, EnvironmentState,
     Group, Identity, IdentityId, LoginAttempt, LoginReservation, Principal, SecretChange,
     ServerRole, SpaceRole,
@@ -2500,7 +2500,7 @@ pub async fn addresses<S: Store>(store: &S) {
 
     // A space has the address made from its name, and it is primary.
     let generated = generated_address(store, &sales).await;
-    assert_eq!(generated.value, sales.name);
+    assert_eq!(generated.value, sales.name.as_str());
     assert_eq!(generated.kind, AddressKind::Generated);
     assert!(generated.is_primary);
     assert_eq!(generated.created_at, sales.created_at);
@@ -2522,17 +2522,17 @@ pub async fn addresses<S: Store>(store: &S) {
     let shop = alias(&sales, "shop");
     let cart = alias(&sales, "cart");
     assert_eq!(
-        store.insert_alias(&shop, 2).await.unwrap(),
-        AliasAdded::Added
+        store.insert_address(&shop, 2).await.unwrap(),
+        AddressAdded::Added
     );
     assert_eq!(
-        store.insert_alias(&cart, 2).await.unwrap(),
-        AliasAdded::Added
+        store.insert_address(&cart, 2).await.unwrap(),
+        AddressAdded::Added
     );
     // Repeating an insert is safe, and does not count twice.
     assert_eq!(
-        store.insert_alias(&shop, 2).await.unwrap(),
-        AliasAdded::Added
+        store.insert_address(&shop, 2).await.unwrap(),
+        AddressAdded::Added
     );
     let values = |list: Vec<crate::model::Address>| -> Vec<String> {
         list.iter().map(|a| a.value.to_string()).collect()
@@ -2549,15 +2549,15 @@ pub async fn addresses<S: Store>(store: &S) {
     // The limit counts aliases, not the generated address.
     assert_eq!(
         store
-            .insert_alias(&alias(&sales, "third"), 2)
+            .insert_address(&alias(&sales, "third"), 2)
             .await
             .unwrap(),
-        AliasAdded::LimitReached
+        AddressAdded::LimitReached
     );
     assert_eq!(store.address_by_value("third").await.unwrap(), None);
     assert_eq!(
-        store.insert_alias(&alias(&api, "none"), 0).await.unwrap(),
-        AliasAdded::LimitReached
+        store.insert_address(&alias(&api, "none"), 0).await.unwrap(),
+        AddressAdded::LimitReached
     );
 
     // A value is the address of one space: not the name of another space,
@@ -2565,7 +2565,7 @@ pub async fn addresses<S: Store>(store: &S) {
     for taken in ["api-docs", "shop", "sales"] {
         for of in [&sales, &api] {
             assert_eq!(
-                store.insert_alias(&alias(of, taken), 100).await,
+                store.insert_address(&alias(of, taken), 100).await,
                 Err(StoreError::NameTaken),
                 "{taken}"
             );
@@ -2582,20 +2582,62 @@ pub async fn addresses<S: Store>(store: &S) {
     // a plain alias, are refused.
     let nowhere = space("nowhere", &owner);
     assert_eq!(
-        store.insert_alias(&alias(&nowhere, "lost"), 5).await,
+        store.insert_address(&alias(&nowhere, "lost"), 5).await,
         Err(StoreError::NotFound)
     );
     let mut primary = alias(&api, "first");
     primary.is_primary = true;
     assert_eq!(
-        store.insert_alias(&primary, 5).await,
+        store.insert_address(&primary, 5).await,
         Err(StoreError::Conflict)
     );
     let mut second_generated = alias(&api, "second");
     second_generated.kind = AddressKind::Generated;
     assert_eq!(
-        store.insert_alias(&second_generated, 5).await,
+        store.insert_address(&second_generated, 5).await,
         Err(StoreError::Conflict)
+    );
+
+    // A custom domain is counted apart from the aliases, against its own
+    // limit, and its value is unique with every other address.
+    let shop_domain = domain(&sales, "shop.example.org");
+    assert_eq!(
+        store.insert_address(&shop_domain, 1).await.unwrap(),
+        AddressAdded::Added
+    );
+    assert_eq!(
+        store
+            .insert_address(&domain(&sales, "cart.example.org"), 1)
+            .await
+            .unwrap(),
+        AddressAdded::LimitReached
+    );
+    assert_eq!(
+        store
+            .insert_address(&domain(&api, "shop.example.org"), 5)
+            .await,
+        Err(StoreError::NameTaken)
+    );
+    assert_eq!(
+        store
+            .address_by_value("shop.example.org")
+            .await
+            .unwrap()
+            .map(|a| a.kind),
+        Some(AddressKind::Domain)
+    );
+    let mut primary_domain = domain(&api, "api.example.org");
+    primary_domain.is_primary = true;
+    assert_eq!(
+        store.insert_address(&primary_domain, 5).await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        store
+            .delete_address(sales.id, "shop.example.org", T0)
+            .await
+            .unwrap(),
+        Some(shop_domain)
     );
 
     // The primary address: one at a time, and it can go back.
@@ -2651,16 +2693,16 @@ pub async fn addresses<S: Store>(store: &S) {
     // Removing: only an alias, only of this space. Removing the primary
     // alias makes the generated address primary again.
     assert_eq!(
-        store.delete_alias(sales.id, "sales", T0 + 9).await.unwrap(),
+        store.delete_address(sales.id, "sales", T0 + 9).await.unwrap(),
         None
     );
     assert_eq!(
-        store.delete_alias(api.id, "shop", T0 + 9).await.unwrap(),
+        store.delete_address(api.id, "shop", T0 + 9).await.unwrap(),
         None
     );
     assert_eq!(
         store
-            .delete_alias(sales.id, "nothing", T0 + 9)
+            .delete_address(sales.id, "nothing", T0 + 9)
             .await
             .unwrap(),
         None
@@ -2672,7 +2714,7 @@ pub async fn addresses<S: Store>(store: &S) {
         .unwrap()
         .unwrap();
     let removed = store
-        .delete_alias(sales.id, "cart", T0 + 11)
+        .delete_address(sales.id, "cart", T0 + 11)
         .await
         .unwrap()
         .unwrap();
@@ -2684,8 +2726,8 @@ pub async fn addresses<S: Store>(store: &S) {
     );
     // The value is free again, for any space.
     assert_eq!(
-        store.insert_alias(&alias(&api, "cart"), 5).await.unwrap(),
-        AliasAdded::Added
+        store.insert_address(&alias(&api, "cart"), 5).await.unwrap(),
+        AddressAdded::Added
     );
 
     // Deleting a space frees its name and its aliases.
@@ -2716,7 +2758,7 @@ pub async fn content_sessions_of_addresses<S: Store>(store: &S) {
     let sales = space("sales", &owner);
     store.insert_space(&sales).await.unwrap();
     let shop = alias(&sales, "shop");
-    store.insert_alias(&shop, 5).await.unwrap();
+    store.insert_address(&shop, 5).await.unwrap();
     let signed_in = session(&owner, "s-1");
     store.insert_session(&signed_in).await.unwrap();
 
@@ -2763,7 +2805,7 @@ pub async fn content_sessions_of_addresses<S: Store>(store: &S) {
     // Removing the alias ends the sessions and codes issued for it, and
     // no other.
     store
-        .delete_alias(sales.id, "shop", T0 + 1)
+        .delete_address(sales.id, "shop", T0 + 1)
         .await
         .unwrap()
         .unwrap();

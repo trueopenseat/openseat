@@ -1,0 +1,11 @@
+-- Migration 6: custom domains (stage 2b, milestone 2b.1).
+--
+-- Conventions as in migration 1. `addresses.kind` gains the value `domain`:
+-- a host name of the organisation's choosing, whole in `value`. The column
+-- has no list of values, so no row changes; a database of stage 2a holds
+-- no such address. Whether a domain can be served is worked out from the
+-- certificates the Hub reads at start, and is not stored.
+--
+-- Aliases and domains are counted apart against their limits when one is
+-- added, so the addresses of a space are found by their kind.
+CREATE INDEX addresses_space_id_kind ON addresses (space_id, kind);

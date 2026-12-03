@@ -2,7 +2,7 @@
 
 use super::{T0, alias, auth_code, bundle, deployment, device_code, session, space, user, version};
 use crate::model::{
-    AliasAdded, AttemptPolicy, DeploymentState, DevicePoll, LoginAttempt, LoginReservation,
+    AddressAdded, AttemptPolicy, DeploymentState, DevicePoll, LoginAttempt, LoginReservation,
     SecretChange,
 };
 use crate::repo::{Store, StoreError};
@@ -456,13 +456,13 @@ pub async fn one_alias_claimed_for_many_spaces<S: Store + Clone + 'static>(store
         store.insert_space(&of).await.unwrap();
         let store = store.clone();
         claims.push(tokio::spawn(async move {
-            (of.id, store.insert_alias(&alias(&of, "shop"), 5).await)
+            (of.id, store.insert_address(&alias(&of, "shop"), 5).await)
         }));
     }
     let mut winners = Vec::new();
     for claim in claims {
         match claim.await.unwrap() {
-            (id, Ok(AliasAdded::Added)) => winners.push(id),
+            (id, Ok(AddressAdded::Added)) => winners.push(id),
             (_, Err(StoreError::NameTaken)) => {}
             (_, other) => panic!("neither added nor taken: {other:?}"),
         }
@@ -486,12 +486,12 @@ pub async fn aliases_added_at_one_moment_stay_within_the_limit<S: Store + Clone 
         let store = store.clone();
         let one = alias(&sales, &format!("alias-{n}"));
         adds.push(tokio::spawn(async move {
-            store.insert_alias(&one, 5).await.unwrap()
+            store.insert_address(&one, 5).await.unwrap()
         }));
     }
     let mut added = 0;
     for add in adds {
-        if add.await.unwrap() == AliasAdded::Added {
+        if add.await.unwrap() == AddressAdded::Added {
             added += 1;
         }
     }
@@ -513,13 +513,13 @@ pub async fn a_name_claimed_as_a_space_and_as_an_alias<S: Store + Clone + 'stati
         let as_alias = alias(&sales, &name);
         let (a, b) = (store.clone(), store.clone());
         let insert = tokio::spawn(async move { a.insert_space(&new_space).await });
-        let add = tokio::spawn(async move { b.insert_alias(&as_alias, 100).await });
+        let add = tokio::spawn(async move { b.insert_address(&as_alias, 100).await });
         let (inserted, added) = (insert.await.unwrap(), add.await.unwrap());
         match (&inserted, &added) {
             (Ok(()), Err(StoreError::NameTaken)) => {
                 assert!(store.space_by_name(&name).await.unwrap().is_some());
             }
-            (Err(StoreError::NameTaken), Ok(AliasAdded::Added)) => {
+            (Err(StoreError::NameTaken), Ok(AddressAdded::Added)) => {
                 // The space was not stored without its address.
                 assert_eq!(store.space_by_name(&name).await.unwrap(), None);
             }

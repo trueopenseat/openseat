@@ -13,7 +13,7 @@
 //!   at `now` if `expires_at > now`.
 
 use crate::model::{
-    AccessRule, Address, AliasAdded, AttemptPolicy, AuthCode, Bundle, Change, ChangeState,
+    AccessRule, Address, AddressAdded, AttemptPolicy, AuthCode, Bundle, Change, ChangeState,
     ContentSession, Deployment, DeploymentState, DeviceCode, DeviceCodeId, DevicePoll, DeviceStart,
     DeviceStartLimit, Environment, EnvironmentState, Group, Identity, IdentityId, Lease,
     LoginAttempt, LoginReservation, Millis, Output, Principal, ProviderRecord, Run, Secret,
@@ -438,7 +438,7 @@ pub trait SpaceRepo: Send + Sync {
 /// name, when it is inserted, and loses every address when it is deleted.
 pub trait AddressRepo: Send + Sync {
     /// The addresses of a space: the generated one first, then the aliases
-    /// by value.
+    /// and domains by value.
     fn addresses_of_space(
         &self,
         space: SpaceId,
@@ -449,23 +449,24 @@ pub trait AddressRepo: Send + Sync {
         &self,
         value: &str,
     ) -> impl Future<Output = StoreResult<Option<Address>>> + Send;
-    /// Adds an alias, unless the space then had more than `limit` aliases.
-    /// The count and the insert are one step, so that requests at one
-    /// moment cannot pass the limit together. Fails with
-    /// [`StoreError::NameTaken`] when the value is an address already, of
-    /// this space or another, and with [`StoreError::NotFound`] when the
-    /// space does not exist. The address must be an alias that is not
-    /// primary.
-    fn insert_alias(
+    /// Adds an alias or a custom domain, unless the space then had more
+    /// than `limit` addresses of that kind. The count and the insert are
+    /// one step, so that requests at one moment cannot pass the limit
+    /// together. Fails with [`StoreError::NameTaken`] when the value is an
+    /// address already, of this space or another, and with
+    /// [`StoreError::NotFound`] when the space does not exist. The address
+    /// must be an alias or a domain that is not primary.
+    fn insert_address(
         &self,
         alias: &Address,
         limit: u32,
-    ) -> impl Future<Output = StoreResult<AliasAdded>> + Send;
-    /// Removes an alias of the space, with the content sessions and codes
-    /// issued for it, and returns it. If it was the primary address, the
-    /// generated address is primary again. `None` when the space has no
-    /// such alias; the generated address is never removed.
-    fn delete_alias(
+    ) -> impl Future<Output = StoreResult<AddressAdded>> + Send;
+    /// Removes an alias or a domain of the space, with the content sessions
+    /// and codes issued for it, and returns it. If it was the primary
+    /// address, the generated address is primary again. `None` when the
+    /// space has no such alias or domain; the generated address is never
+    /// removed.
+    fn delete_address(
         &self,
         space: SpaceId,
         value: &str,

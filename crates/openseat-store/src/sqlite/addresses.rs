@@ -1,7 +1,7 @@
 //! `addresses`.
 
 use super::{SqliteStore, execute, fetch_list, fetch_opt, get, map_error, parsed, word};
-use crate::model::{Address, AliasAdded, Millis};
+use crate::model::{Address, AddressAdded, Millis};
 use crate::repo::{AddressRepo, StoreError, StoreResult};
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::id::{AddressId, SpaceId};
@@ -16,7 +16,7 @@ fn address_from(row: &SqliteRow) -> StoreResult<Address> {
         revision: get(row, "revision")?,
         space_id: parsed(row, "space_id")?,
         kind: word(row, "kind", |text| text.parse().ok())?,
-        value: parsed(row, "value")?,
+        value: get(row, "value")?,
         is_primary: primary != 0,
     })
 }
@@ -53,8 +53,8 @@ impl AddressRepo for SqliteStore {
         .await
     }
 
-    async fn insert_alias(&self, alias: &Address, limit: u32) -> StoreResult<AliasAdded> {
-        if alias.kind != AddressKind::Alias || alias.is_primary {
+    async fn insert_address(&self, alias: &Address, limit: u32) -> StoreResult<AddressAdded> {
+        if alias.kind == AddressKind::Generated || alias.is_primary {
             return Err(StoreError::Conflict);
         }
         let mut tx = self.writer.begin().await.map_err(map_error)?;
@@ -72,7 +72,7 @@ impl AddressRepo for SqliteStore {
                 && stored.value == alias.value
                 && stored.created_at == alias.created_at;
             return if same {
-                Ok(AliasAdded::Added)
+                Ok(AddressAdded::Added)
             } else {
                 Err(StoreError::Conflict)
             };
@@ -85,36 +85,39 @@ impl AddressRepo for SqliteStore {
         if space.is_none() {
             return Err(StoreError::NotFound);
         }
+        // Aliases and domains are counted apart, each against its limit.
         let aliases: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM addresses WHERE space_id = ? AND kind = 'alias'",
+            "SELECT COUNT(*) FROM addresses WHERE space_id = ? AND kind = ?",
         )
         .bind(alias.space_id.to_string())
+        .bind(alias.kind.as_str())
         .fetch_one(&mut *tx)
         .await
         .map_err(map_error)?;
         if aliases >= i64::from(limit) {
-            return Ok(AliasAdded::LimitReached);
+            return Ok(AddressAdded::LimitReached);
         }
         execute(
             sqlx::query(
                 "INSERT INTO addresses (id, created_at, updated_at, revision, space_id, kind,
                     value, is_primary)
-                 VALUES (?, ?, ?, ?, ?, 'alias', ?, 0)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
             )
             .bind(alias.id.to_string())
             .bind(alias.created_at)
             .bind(alias.updated_at)
             .bind(alias.revision)
             .bind(alias.space_id.to_string())
+            .bind(alias.kind.as_str())
             .bind(alias.value.as_str()),
             &mut *tx,
         )
         .await?;
         tx.commit().await.map_err(map_error)?;
-        Ok(AliasAdded::Added)
+        Ok(AddressAdded::Added)
     }
 
-    async fn delete_alias(
+    async fn delete_address(
         &self,
         space: SpaceId,
         value: &str,
@@ -123,7 +126,8 @@ impl AddressRepo for SqliteStore {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let Some(alias) = fetch_opt(
             sqlx::query(
-                "SELECT * FROM addresses WHERE space_id = ? AND value = ? AND kind = 'alias'",
+                "SELECT * FROM addresses WHERE space_id = ? AND value = ?
+                 AND kind IN ('alias', 'domain')",
             )
             .bind(space.to_string())
             .bind(value),

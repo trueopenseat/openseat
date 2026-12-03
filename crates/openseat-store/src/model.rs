@@ -441,7 +441,8 @@ pub struct Session {
     pub last_seen_at: Millis,
 }
 
-/// One address of a space: the one made from its name, or an alias.
+/// One address of a space: the one made from its name, an alias, or a
+/// custom domain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Address {
     pub id: AddressId,
@@ -450,18 +451,18 @@ pub struct Address {
     pub revision: i64,
     pub space_id: SpaceId,
     pub kind: AddressKind,
-    /// The label of the host name or the segment of the path. Unique over
-    /// all spaces.
-    pub value: SpaceName,
+    /// The label of the host name or the segment of the path; for a
+    /// custom domain, the whole host name. Unique over all spaces.
+    pub value: String,
     /// The address in `OPENSEAT_URL`. One address of a space is primary.
     pub is_primary: bool,
 }
 
-/// What became of an alias that was to be added.
+/// What became of an alias or a domain that was to be added.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AliasAdded {
+pub enum AddressAdded {
     Added,
-    /// The space has as many aliases as the limit allows.
+    /// The space has as many addresses of that kind as the limit allows.
     LimitReached,
 }
 
