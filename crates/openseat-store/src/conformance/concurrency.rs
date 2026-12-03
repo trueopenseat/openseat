@@ -198,6 +198,7 @@ pub async fn device_codes_started_at_one_moment_stay_within_the_limit<
     let limit = DeviceStartLimit {
         since: T0,
         max_from_net: 3,
+        max_pending_from_net: 1000,
         max_pending: 1000,
     };
     let mut starters = Vec::new();
@@ -214,9 +215,11 @@ pub async fn device_codes_started_at_one_moment_stay_within_the_limit<
     let mut stored = 0;
     for starter in starters {
         match starter.await.unwrap() {
-            DeviceStart::Stored => stored += 1,
+            DeviceStart::Stored { evicted } => {
+                assert_eq!(evicted, 0, "the limit on pending codes was not reached");
+                stored += 1;
+            }
             DeviceStart::TooManyFromNet => {}
-            DeviceStart::TooManyPending => panic!("the limit on pending codes was not reached"),
         }
     }
     assert_eq!(stored, 3);

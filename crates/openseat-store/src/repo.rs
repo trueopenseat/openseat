@@ -219,8 +219,18 @@ pub trait ProviderRepo: Send + Sync {
     /// Stores a device code if the limits allow it, in one step: of
     /// several callers at the same moment, no more are stored than the
     /// limits allow. Counted are the codes with the same `client_net`
-    /// created at or after `limit.since`, whatever became of them, and
-    /// the codes of everyone that are pending and not expired at `now`.
+    /// created at or after `limit.since`, whatever became of them, the
+    /// codes with the same `client_net` that are pending and not expired
+    /// at `now`, and such codes of everyone.
+    ///
+    /// When everyone's pending codes have reached `limit.max_pending`,
+    /// the new code is stored all the same and others make room: the
+    /// oldest pending code of the `client_net` that has the most pending
+    /// expires at `now`, and of several with as many, of the one whose
+    /// oldest code is the oldest. So whoever holds many places loses
+    /// them first, and cannot keep a newcomer out. A code that expired
+    /// this way is polled and deleted like any expired code, and still
+    /// counts for its network's starts.
     /// [`StoreError::NameTaken`] as for [`ProviderRepo::insert_device_code`].
     fn start_device_code(
         &self,

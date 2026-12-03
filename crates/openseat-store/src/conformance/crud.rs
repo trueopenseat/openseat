@@ -562,25 +562,27 @@ pub async fn device_code_starts<S: Store>(store: &S) {
     let limit = DeviceStartLimit {
         since: T0,
         max_from_net: 2,
+        max_pending_from_net: 10,
         max_pending: 3,
     };
-    let from = |device: &str, user: &str, net: &str| DeviceCode {
+    // A code of the network `net`, created `at` after the first.
+    let from = |device: &str, user: &str, net: &str, at: i64| DeviceCode {
         client_net: net.to_owned(),
+        created_at: T0 + at,
         ..device_code(device, user)
     };
+    const STORED: DeviceStart = DeviceStart::Stored { evicted: 0 };
     // One code of this network exists; the second is the last.
-    store
-        .insert_device_code(&device_code("device-1", "user-1"))
-        .await
-        .unwrap();
+    let first = device_code("device-1", "user-1");
+    store.insert_device_code(&first).await.unwrap();
     assert_eq!(
         store
-            .start_device_code(&from("device-s1", "user-s1", "192.0.2.7"), T0, limit)
+            .start_device_code(&from("device-s1", "user-s1", "192.0.2.7", 1), T0, limit)
             .await
             .unwrap(),
-        DeviceStart::Stored
+        STORED
     );
-    let refused = from("device-s2", "user-s2", "192.0.2.7");
+    let refused = from("device-s2", "user-s2", "192.0.2.7", 2);
     assert_eq!(
         store.start_device_code(&refused, T0, limit).await.unwrap(),
         DeviceStart::TooManyFromNet
@@ -588,46 +590,121 @@ pub async fn device_code_starts<S: Store>(store: &S) {
     assert_eq!(store.device_code(refused.id).await.unwrap(), None);
     // Codes from before `since` do not count.
     let later = DeviceStartLimit {
-        since: T0 + 1,
+        since: T0 + 3,
         ..limit
     };
     assert_eq!(
         store
-            .start_device_code(&from("device-s3", "user-s3", "192.0.2.7"), T0, later)
+            .start_device_code(&from("device-s3", "user-s3", "192.0.2.7", 2), T0, later)
             .await
             .unwrap(),
-        DeviceStart::Stored
+        STORED
     );
-    // Three are pending now: nobody starts another, from wherever.
+    // But they count while they are pending, however old they are.
+    let narrow = DeviceStartLimit {
+        max_pending_from_net: 3,
+        ..later
+    };
+    let refused = from("device-s2", "user-s2", "192.0.2.7", 2);
+    assert_eq!(
+        store.start_device_code(&refused, T0, narrow).await.unwrap(),
+        DeviceStart::TooManyFromNet
+    );
+    assert_eq!(store.device_code(refused.id).await.unwrap(), None);
+    // Three are pending now, all of one network. Another network starts
+    // one all the same: the oldest of those three expires for it.
+    let newcomer = from("device-s4", "user-s4", "2001:db8::/64", 5);
     assert_eq!(
         store
-            .start_device_code(&from("device-s4", "user-s4", "2001:db8::/64"), T0, limit)
+            .start_device_code(&newcomer, T0 + 5, limit)
             .await
             .unwrap(),
-        DeviceStart::TooManyPending
+        DeviceStart::Stored { evicted: 1 }
     );
-    // Expired codes are not pending.
+    let gone = store.device_code(first.id).await.unwrap().unwrap();
+    assert_eq!(gone.state, DeviceCodeState::Pending);
+    assert_eq!(gone.expires_at, T0 + 5);
+    assert_eq!(gone.revision, first.revision + 1);
+    assert_eq!(
+        store
+            .poll_device_code("device-1", T0 + 5, 5_000)
+            .await
+            .unwrap(),
+        DevicePoll::Expired
+    );
+    assert_eq!(
+        store.device_code(newcomer.id).await.unwrap(),
+        Some(newcomer.clone())
+    );
+    // The network with the most pending codes makes room, not the one
+    // with the oldest code: a newcomer's one code outlasts the many of
+    // another. Here `192.0.2.7` has two, the newcomer of before one.
+    let third = from("device-s5", "user-s5", "198.51.100.1", 6);
+    assert_eq!(
+        store
+            .start_device_code(&third, T0 + 6, limit)
+            .await
+            .unwrap(),
+        DeviceStart::Stored { evicted: 1 }
+    );
+    let pending_of = async |net: &str| {
+        let mut pending = Vec::new();
+        for user in [
+            "user-1", "user-s1", "user-s3", "user-s4", "user-s5", "user-s6",
+        ] {
+            if let Some(code) = store.device_code_by_user_code(user).await.unwrap()
+                && code.client_net == net
+                && code.expires_at > T0 + 7
+            {
+                pending.push(code.device_code_hash);
+            }
+        }
+        pending
+    };
+    assert_eq!(pending_of("192.0.2.7").await, ["device-s3"]);
+    assert_eq!(pending_of("2001:db8::/64").await, ["device-s4"]);
+    assert_eq!(pending_of("198.51.100.1").await, ["device-s5"]);
+    // When every network has as many, the one with the oldest code makes
+    // room.
+    let fourth = from("device-s6", "user-s6", "203.0.113.5", 7);
+    assert_eq!(
+        store
+            .start_device_code(&fourth, T0 + 7, limit)
+            .await
+            .unwrap(),
+        DeviceStart::Stored { evicted: 1 }
+    );
+    assert_eq!(pending_of("192.0.2.7").await, [""; 0]);
+    assert_eq!(pending_of("203.0.113.5").await, ["device-s6"]);
+    // A code that made room still counts for its network's starts.
+    assert_eq!(
+        store
+            .start_device_code(&from("device-s7", "user-s7", "192.0.2.7", 7), T0 + 7, limit)
+            .await
+            .unwrap(),
+        DeviceStart::TooManyFromNet
+    );
+    // Expired codes are not pending: nothing makes room for this one.
     assert_eq!(
         store
             .start_device_code(
                 &DeviceCode {
-                    created_at: T0 + 600_000,
                     expires_at: T0 + 1_200_000,
-                    ..from("device-s4", "user-s4", "2001:db8::/64")
+                    ..from("device-s8", "user-s8", "2001:db8::/64", 600_010)
                 },
-                T0 + 600_000,
+                T0 + 600_010,
                 limit
             )
             .await
             .unwrap(),
-        DeviceStart::Stored
+        STORED
     );
     // A hash that is taken is reported, as for a plain insert.
     assert_eq!(
         store
             .start_device_code(
-                &from("device-s4", "user-s9", "198.51.100.1"),
-                T0 + 600_000,
+                &from("device-s8", "user-s9", "198.51.100.1", 600_010),
+                T0 + 600_010,
                 limit
             )
             .await,

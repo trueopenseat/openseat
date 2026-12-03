@@ -2564,6 +2564,64 @@ async fn device_starts_are_limited_per_network_of_an_ipv6_address() {
 }
 
 #[tokio::test]
+async fn whoever_fills_the_places_of_pending_device_codes_does_not_keep_a_newcomer_out() {
+    use crate::device::{MAX_PENDING, MAX_PENDING_PER_NET};
+    use openseat_types::api::device::{DevicePollError, DeviceRequest};
+    let hub = hub().await;
+    let request = DeviceRequest {
+        label: "laptop".into(),
+        scopes: None,
+    };
+    // One party with many networks takes every place, ten per network.
+    let nets = MAX_PENDING / MAX_PENDING_PER_NET;
+    let mut oldest = None;
+    for net in 0..nets {
+        for n in 0..MAX_PENDING_PER_NET {
+            let from = addr(&format!(
+                "2001:db8:{:x}:{:x}::{n:x}",
+                net >> 16,
+                net & 0xffff
+            ));
+            let started = hub.auth.device_start(&request, from).await.unwrap();
+            oldest.get_or_insert(started.device_code);
+        }
+        hub.clock.advance(1);
+    }
+    // Somebody else starts a sign-in all the same, and it waits.
+    hub.clock.advance(5_000);
+    let newcomer = hub.auth.device_start(&request, addr(A)).await.unwrap();
+    assert_eq!(
+        hub.auth
+            .device_poll(&newcomer.device_code, addr(A))
+            .await
+            .unwrap()
+            .unwrap_err(),
+        DevicePollError::AuthorizationPending
+    );
+    // The place came from the party that held the most: its oldest code
+    // has expired.
+    assert_eq!(
+        hub.auth
+            .device_poll(&oldest.unwrap(), addr("2001:db8::1"))
+            .await
+            .unwrap()
+            .unwrap_err(),
+        DevicePollError::ExpiredToken
+    );
+    // And a second newcomer does not take the first one's place.
+    hub.auth.device_start(&request, addr(B)).await.unwrap();
+    hub.clock.advance(6_000);
+    assert_eq!(
+        hub.auth
+            .device_poll(&newcomer.device_code, addr(A))
+            .await
+            .unwrap()
+            .unwrap_err(),
+        DevicePollError::AuthorizationPending
+    );
+}
+
+#[tokio::test]
 async fn a_label_with_invisible_characters_is_stored_without_them() {
     use openseat_store::repo::ProviderRepo;
     use openseat_types::api::device::{DeviceRequest, normalize_user_code};

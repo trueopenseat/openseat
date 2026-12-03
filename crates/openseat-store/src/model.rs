@@ -300,18 +300,23 @@ pub struct DeviceStartLimit {
     pub since: Millis,
     /// The most codes one `client_net` may have created since then.
     pub max_from_net: u64,
-    /// The most codes of all clients that may be pending at one time.
+    /// The most codes one `client_net` may have pending at one time.
+    pub max_pending_from_net: u64,
+    /// The most codes of all clients that may be pending at one time. A
+    /// start beyond it is not refused: older pending codes make room.
     pub max_pending: u64,
 }
 
 /// What became of the attempt to store a new device code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceStart {
-    Stored,
-    /// The code's `client_net` has created its share already.
+    Stored {
+        /// How many pending codes of others were expired to make room.
+        evicted: u64,
+    },
+    /// The code's `client_net` has created its share already, or has its
+    /// share pending.
     TooManyFromNet,
-    /// Too many codes of all clients are pending.
-    TooManyPending,
 }
 
 /// What a poll with a device code finds.

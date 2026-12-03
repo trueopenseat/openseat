@@ -85,8 +85,8 @@ password. The response says when.
 
 The same code answers too many wrong codes on the page of `openseat login`,
 too many sign-ins started from one address (through a provider: 300 a
-minute; from the CLI: 10 in 10 minutes), and too many CLI sign-ins of all
-clients waiting for approval. Wait and try again. Everyone
+minute; from the CLI: 10 in 10 minutes, and 10 waiting for approval).
+Wait and try again. Everyone
 behind one gateway has the same address for the Hub: if several hundred
 people behind one start provider sign-ins within the same minute, some of
 them see this for the rest of that minute.

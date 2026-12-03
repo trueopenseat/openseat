@@ -264,10 +264,15 @@ What the Hub does about the weak points of this grant:
 *   Five wrong codes delay the person's next try, as failed passwords do.
     Typing a right code in between does not reset the count; only a
     decision, Approve or Deny, does.
-*   One address can start 10 sign-ins in 10 minutes. An IPv6 address is
-    counted with its /64 network. At most 10 000 sign-ins of all clients
-    wait for approval at one time; beyond that `openseat login` gets
-    `auth.throttled`.
+*   One address can start 10 sign-ins in 10 minutes and have 10 waiting
+    for approval; beyond that `openseat login` gets `auth.throttled`. An
+    IPv6 address is counted with its /64 network. At most 10 000 sign-ins
+    of all clients wait for approval at one time. A further one is not
+    refused: the oldest waiting sign-in of the address that has the most
+    waiting expires for it, and its `openseat login` says that the code
+    expired. So somebody with many addresses cannot keep others from
+    signing in, but while they try, a code that waits long can expire
+    before its ten minutes are over. Run `openseat login` again.
 *   The label is shown without invisible characters and characters that
     change the direction of text, and is cut to 50 characters.
 *   The `admin` scope (`openseat login --admin`) can be approved only by an

@@ -228,6 +228,18 @@ impl ProviderRepo for SqliteStore {
         if u64::try_from(from_net).unwrap_or(u64::MAX) >= limit.max_from_net {
             return Ok(DeviceStart::TooManyFromNet);
         }
+        let pending_from_net: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM device_codes
+             WHERE client_net = ? AND state = 'pending' AND expires_at > ?",
+        )
+        .bind(&code.client_net)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        if u64::try_from(pending_from_net).unwrap_or(u64::MAX) >= limit.max_pending_from_net {
+            return Ok(DeviceStart::TooManyFromNet);
+        }
         let pending: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM device_codes WHERE state = 'pending' AND expires_at > ?",
         )
@@ -235,8 +247,38 @@ impl ProviderRepo for SqliteStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(map_error)?;
-        if u64::try_from(pending).unwrap_or(u64::MAX) >= limit.max_pending {
-            return Ok(DeviceStart::TooManyPending);
+        // Room for one more. Normally one code goes; more only when the
+        // limit was lowered.
+        let over = u64::try_from(pending)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1)
+            .saturating_sub(limit.max_pending);
+        let mut evicted = 0;
+        for _ in 0..over {
+            // The oldest code of the network with the most pending codes.
+            let changed = execute(
+                sqlx::query(
+                    "UPDATE device_codes
+                     SET updated_at = ?1, revision = revision + 1, expires_at = ?1
+                     WHERE id = (
+                        SELECT id FROM device_codes
+                        WHERE state = 'pending' AND expires_at > ?1 AND client_net = (
+                            SELECT client_net FROM device_codes
+                            WHERE state = 'pending' AND expires_at > ?1
+                            GROUP BY client_net
+                            ORDER BY COUNT(*) DESC, MIN(created_at), client_net
+                            LIMIT 1)
+                        ORDER BY created_at, id
+                        LIMIT 1)",
+                )
+                .bind(now),
+                &mut *tx,
+            )
+            .await?;
+            if changed == 0 {
+                break;
+            }
+            evicted += changed;
         }
         let changed = execute(insert_device_code_query(code), &mut *tx).await?;
         if changed == 0 {
@@ -244,7 +286,7 @@ impl ProviderRepo for SqliteStore {
             return Err(StoreError::NameTaken);
         }
         tx.commit().await.map_err(map_error)?;
-        Ok(DeviceStart::Stored)
+        Ok(DeviceStart::Stored { evicted })
     }
 
     async fn device_code(&self, id: DeviceCodeId) -> StoreResult<Option<DeviceCode>> {

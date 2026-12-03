@@ -38,8 +38,14 @@ pub const POLL_INTERVAL: Millis = INTERVAL_SECONDS as Millis * SECOND;
 /// [`START_WINDOW`]. An IPv6 address is counted with its /64 network.
 pub const STARTS_PER_WINDOW: u64 = 10;
 pub const START_WINDOW: Millis = 10 * MINUTE;
+/// The most device codes one client address may have waiting for a
+/// decision at one time, counted like the starts.
+pub const MAX_PENDING_PER_NET: u64 = 10;
 /// The most device codes of all clients that may wait for a decision at
-/// one time. A code waits ten minutes at most.
+/// one time. A code waits ten minutes at most. A start beyond this is
+/// not refused: the oldest waiting code of the address that has the most
+/// waiting expires for it, so that many addresses in one hand cannot
+/// keep everyone else from signing in.
 pub const MAX_PENDING: u64 = 10_000;
 /// A sign-in again at the provider counts for this long.
 pub const FRESH_SIGN_IN: Millis = 5 * MINUTE;
@@ -168,6 +174,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             let limit = DeviceStartLimit {
                 since: now - START_WINDOW,
                 max_from_net: STARTS_PER_WINDOW,
+                max_pending_from_net: MAX_PENDING_PER_NET,
                 max_pending: MAX_PENDING,
             };
             match store.start_device_code(&row, now, limit).await {
@@ -182,18 +189,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     )
                     .with_detail(json!({ "retry_after_seconds": seconds })));
                 }
-                Ok(DeviceStart::TooManyPending) => {
-                    let seconds = DEVICE_CODE_LIFE / SECOND;
-                    return Err(Error::new(
-                        ErrorCode::AuthThrottled,
-                        format!(
-                            "Too many sign-ins from the CLI are waiting for approval on this \
-                             Hub. Try again within {seconds} seconds, or use a token."
-                        ),
-                    )
-                    .with_detail(json!({ "retry_after_seconds": seconds })));
-                }
-                Ok(DeviceStart::Stored) => {
+                Ok(DeviceStart::Stored { .. }) => {
                     return Ok(DeviceResponse {
                         device_code,
                         user_code: display_user_code(&user_code),
