@@ -789,7 +789,7 @@ async fn a_websocket_opened_through_an_alias_ends_when_the_alias_is_removed() {
     assert_eq!(hub.slots.held(), 3);
 
     // Removing some other address closes nothing.
-    open.close(generated(space).address_id);
+    open.close(openseat_types::id::AddressId::new());
     by_alias
         .write_all(&frame(0x1, b"still", true))
         .await
@@ -856,4 +856,40 @@ async fn a_websocket_opened_through_an_alias_ends_when_the_alias_is_removed() {
     )
     .await;
     assert!(ended.is_ok(), "the WebSocket stayed open");
+}
+
+#[tokio::test]
+async fn websockets_on_the_content_host_end_when_their_addresses_stop_serving_and_may_open_again() {
+    let (hub, _upstream) = hub().await;
+    let open = std::sync::Arc::new(openseat_proxy::OpenAddresses::default());
+    hub.proxy.close_with(open.clone());
+    let space = hub.resolver.add("sales");
+    let at_alias = hub.resolver.alias("sales", "shop");
+    hub.access.public.lock().unwrap().insert(space);
+    let at_name = generated(space).address_id;
+
+    let mut by_name = open_socket(&hub, "/s/sales/websocket/").await;
+    let mut by_alias = open_socket(&hub, "/shop/websocket/").await;
+    // The space's first custom domain is attached: the hub closes its
+    // addresses on the content host, the one made from its name too.
+    open.close(at_name);
+    open.close(at_alias.address_id);
+    for socket in [&mut by_name, &mut by_alias] {
+        let mut rest = Vec::new();
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            socket.read_to_end(&mut rest),
+        )
+        .await;
+        assert!(ended.is_ok(), "the WebSocket stayed open");
+    }
+    eventually("the slots to be given back", || hub.slots.held() == 0).await;
+
+    // The domain is removed again: the addresses serve, and what is
+    // opened through them stays open.
+    open.reopen(at_name);
+    open.reopen(at_alias.address_id);
+    let mut again = open_socket(&hub, "/s/sales/websocket/").await;
+    again.write_all(&frame(0x1, b"back", true)).await.unwrap();
+    assert_eq!(read_frame(&mut again).await.unwrap().1, b"back");
 }

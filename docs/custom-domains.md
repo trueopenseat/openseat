@@ -155,6 +155,9 @@ A space with a custom domain attached is not served under `/s/<space>/` or
 at its alias paths on the content host. Requests there are answered `404`
 with `request.not_found`. This holds whether or not the domain can be
 served now, so a lost certificate makes the space unreachable, never shared.
+WebSockets open at `/s/<space>/` or at its alias paths are closed when the
+first domain is attached. Once the last domain is removed, the space is
+served on the content host again.
 
 Attaching the first domain makes it the primary address, since the address
 made from the name no longer answers. The instances are replaced with the

@@ -893,12 +893,13 @@ impl ProxyService {
             watch.set_opaque();
         }
         let options = inner.config.websocket;
-        // A WebSocket that came in through an alias ends when the alias
-        // is removed: from then on the address is not the space's.
+        // A WebSocket ends when the address it came in through stops
+        // serving the space: an alias or a domain that is removed, or, in
+        // `host` mode, an address on the content host once the space has a
+        // custom domain.
         let watched = inner
             .open
             .get()
-            .filter(|_| route.alias || route.domain)
             .map(|open| (Arc::clone(open), open.watch(route.address_id)));
         let address_id = route.address_id;
         tokio::spawn(

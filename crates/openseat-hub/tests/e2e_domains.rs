@@ -2,10 +2,13 @@
 //! `openseat-hub` binary with the testing-only `process` backend and the
 //! `openseat` CLI.
 //!
-//! The spaces here are never deployed: a request that reaches a space
+//! Most spaces here are never deployed: a request that reaches a space
 //! that has nothing running is answered `404` with `space.not_deployed`,
 //! and that answer shows that the request was routed to the space. A
 //! refusal before the space is `421`, or `404` with `request.not_found`.
+//! The tests that deploy a fixture need uv, Python at
+//! `/usr/local/bin/python3`, and a network that reaches `pypi.org` and
+//! `files.pythonhosted.org`.
 //!
 //! Certificates are made by the tests. Names are never looked up: the
 //! clients connect to `127.0.0.1` and name the host themselves, in the
@@ -15,8 +18,9 @@ mod common;
 
 use common::{
     ADMIN_PASSWORD, CONTENT_DOMAIN, HUB_HOST, Hub, Jar, PYTHON, Ran, Reply, cli_command, exchange,
-    find_uv, http, python_version, run,
+    find_uv, http, project, python_version, run,
 };
+use futures_util::{SinkExt, StreamExt};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -25,6 +29,8 @@ use std::time::Duration;
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const ALICE_PASSWORD: &str = "alice has a long password";
 const SUFFIX: &str = "apps.example.org";
@@ -537,6 +543,129 @@ fn in_host_mode_a_space_with_a_domain_leaves_the_content_host_and_the_domain_bec
     let (_, landed) = sign_in_at_domain(&hub, SALES, &hub_jar);
     assert_eq!(landed.status, 404, "{}", landed.text());
     assert_eq!(code_of(&landed), "space.not_deployed");
+}
+
+/// Deploys a fixture as `space` with Alice's CLI.
+fn deploy(hub: &Hub, fixture: &str, space: &str) {
+    let dir = project(hub, fixture, space);
+    hub.cli("alice", Some(&dir), &["init"], None).ok();
+    hub.cli("alice", Some(&dir), &["deploy"], None).ok();
+}
+
+type Socket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+/// Opens the fixture's WebSocket on the content host at `path`, as Alice,
+/// and reads the greeting.
+async fn content_socket(hub: &Hub, path: &str) -> Socket {
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", hub.port))
+        .await
+        .unwrap();
+    let mut request = format!("ws://{CONTENT_HOST}:{}{path}", hub.port)
+        .into_client_request()
+        .unwrap();
+    let token = format!("Bearer {}", hub.token("alice"));
+    request
+        .headers_mut()
+        .insert("Authorization", token.parse().unwrap());
+    let (mut socket, response) = tokio_tungstenite::client_async(request, stream)
+        .await
+        .expect("the WebSocket opens through the proxy");
+    assert_eq!(response.status(), 101);
+    let greeting = tokio::time::timeout(Duration::from_secs(30), socket.next()).await;
+    assert!(matches!(greeting, Ok(Some(Ok(Message::Text(_))))));
+    socket
+}
+
+/// Whether the WebSocket ends within a few seconds.
+async fn ends(socket: &mut Socket) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match tokio::time::timeout_at(deadline, socket.next()).await {
+            Err(_) => return false,
+            Ok(None | Some(Err(_) | Ok(Message::Close(_)))) => return true,
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+}
+
+#[test]
+fn in_host_mode_websockets_on_the_content_host_end_when_the_first_domain_is_attached() {
+    let hub = started(Hub::with_config(|dir, port| {
+        behind_proxy(
+            dir,
+            port,
+            &format!("mode = \"host\"\nhost = \"{CONTENT_HOST}\""),
+        )
+    }));
+    let alice = hub.token("alice");
+    deploy(&hub, "per-user", "kit");
+    let alias = hub.api(
+        "POST",
+        "/api/v1/spaces/kit/addresses",
+        Some(&alice),
+        Some("{\"value\":\"shop\"}"),
+    );
+    assert_eq!(alias.status, 201, "{}", alias.text());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (mut by_name, mut by_alias) = runtime.block_on(async {
+        (
+            content_socket(&hub, "/s/kit/ws").await,
+            content_socket(&hub, "/shop/ws").await,
+        )
+    });
+    // The sockets echo before the domain is attached.
+    runtime.block_on(async {
+        for socket in [&mut by_name, &mut by_alias] {
+            socket.send(Message::text("still")).await.unwrap();
+            let echoed = tokio::time::timeout(Duration::from_secs(30), socket.next()).await;
+            assert!(matches!(echoed, Ok(Some(Ok(Message::Text(t)))) if t.as_str() == "still"));
+        }
+    });
+
+    let added = add_domain(&hub, "kit", SALES, &alice);
+    assert_eq!(added.status, 201, "{}", added.text());
+    runtime.block_on(async {
+        assert!(
+            ends(&mut by_name).await,
+            "the socket at /s/kit/ stayed open"
+        );
+        assert!(
+            ends(&mut by_alias).await,
+            "the socket at /shop/ stayed open"
+        );
+    });
+
+    // The space's name is made primary again and the domain removed: the
+    // content host serves the space again, and what is opened there now
+    // stays open.
+    let back = hub.api(
+        "POST",
+        "/api/v1/spaces/kit/addresses/kit/primary",
+        Some(&alice),
+        None,
+    );
+    assert_eq!(back.status, 202, "{}", back.text());
+    hub.wait_for(
+        "the name to be primary again",
+        Duration::from_secs(120),
+        || {
+            addresses(&hub, "kit", &alice)
+                .iter()
+                .any(|a| a["value"] == "kit" && a["primary"] == true)
+                .then_some(())
+        },
+    );
+    let removed = hub.api(
+        "DELETE",
+        &format!("/api/v1/spaces/kit/addresses/{SALES}"),
+        Some(&alice),
+        None,
+    );
+    assert_eq!(removed.status, 204, "{}", removed.text());
+    runtime.block_on(async {
+        let mut again = content_socket(&hub, "/s/kit/ws").await;
+        assert!(!ends(&mut again).await, "the socket at /s/kit/ was closed");
+    });
 }
 
 // ------------------------------------------------------- TLS and names
