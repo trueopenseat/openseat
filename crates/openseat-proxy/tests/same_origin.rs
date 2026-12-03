@@ -105,13 +105,13 @@ async fn a_session_or_a_flow_of_one_space_is_worth_nothing_at_another_space_s_pa
     *hub.access.flow_user.lock().unwrap() = Some((alice, "alice".to_owned()));
 
     // A browser never sends the cookie there; a client that does gains
-    // nothing by it.
+    // nothing by it: there it is no session.
     let reply = get(HUB, "/s/other/")
         .cookie(&format!("{CONTENT}={session}"))
         .send(hub.addr)
         .await;
-    assert_eq!(reply.status, 403, "{}", reply.text());
-    assert_eq!(reply.json()["code"], "auth.forbidden");
+    assert_eq!(reply.status, 401, "{}", reply.text());
+    assert_eq!(reply.json()["code"], "auth.invalid_credentials");
 
     // A flow begun for `sales` cannot be finished at `other`.
     let first = get(HUB, "/s/sales/").browser().send(hub.addr).await;

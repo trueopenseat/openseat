@@ -68,6 +68,18 @@ pub fn public_port(config: &HubConfig) -> Option<u16> {
     (!behind_proxy && port != default).then_some(port)
 }
 
+/// The port browsers use for a custom domain, when it is not the default
+/// of the scheme: the public port of the other addresses, except behind a
+/// proxy that ends TLS for domains (`content.tls_terminated_upstream`),
+/// which is reached at the default port.
+pub fn domain_port(config: &HubConfig) -> Option<u16> {
+    if config.content.tls_terminated_upstream {
+        None
+    } else {
+        public_port(config)
+    }
+}
+
 fn with_port(host: &str, port: Option<u16>) -> String {
     match port {
         Some(port) => format!("{host}:{port}"),
@@ -117,6 +129,7 @@ pub fn auth_config(config: &HubConfig) -> AuthConfig {
         scheme: scheme(config).to_owned(),
         addressing: addressing(config),
         port: public_port(config),
+        domain_port: domain_port(config),
     };
     let mut auth = AuthConfig::new(hub_origin(config), space_origins);
     auth.allow_insecure_cookies = config.server.allow_insecure_cookies;
@@ -313,6 +326,50 @@ mod tests {
             "https://sales.apps.example.com/"
         );
         assert_eq!(space_host_sources(&c), "https://*.apps.example.com");
+    }
+
+    #[test]
+    fn a_domain_whose_tls_ends_in_front_of_the_hub_is_at_the_default_port() {
+        let mut c = config("listen = \"0.0.0.0:8443\"");
+        c.server.tls_cert = Some("/etc/openseat/tls/hub.pem".into());
+        c.server.tls_key = Some("/etc/openseat/tls/hub.key".into());
+        let domain = |c: &HubConfig| {
+            (
+                auth_config(c)
+                    .space_origins
+                    .origin("sales.example.org", AddressKind::Domain),
+                deploy_config(c).address_url("sales.example.org", AddressKind::Domain),
+            )
+        };
+        // The Hub ends TLS itself: a domain is at the listener's port, as
+        // every other address.
+        assert_eq!(
+            domain(&c),
+            (
+                "https://sales.example.org:8443".to_owned(),
+                "https://sales.example.org:8443/".to_owned()
+            )
+        );
+        // A proxy in front ends TLS for domains: they are at its port, the
+        // default; the other addresses keep the listener's.
+        c.content.tls_terminated_upstream = true;
+        assert_eq!(
+            domain(&c),
+            (
+                "https://sales.example.org".to_owned(),
+                "https://sales.example.org/".to_owned()
+            )
+        );
+        assert_eq!(
+            auth_config(&c)
+                .space_origins
+                .origin("sales", AddressKind::Generated),
+            "https://sales.apps.example.com:8443"
+        );
+        assert_eq!(
+            deploy_config(&c).address_url("sales", AddressKind::Generated),
+            "https://sales.apps.example.com:8443/"
+        );
     }
 
     #[test]

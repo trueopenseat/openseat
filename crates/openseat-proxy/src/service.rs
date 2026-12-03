@@ -629,10 +629,18 @@ impl ProxyService {
         if origin::is_checked(request.method(), websocket) {
             let own = origin::own(https, &forwarded.host);
             // The space's own origins are those of its addresses that can
-            // be served, beside the one the request came to.
+            // be served, beside the one the request came to. In `host` mode
+            // a space with a domain is not served on the content host, so
+            // the origin every space there shares is never its own.
+            let shared = inner
+                .config
+                .content_host
+                .as_deref()
+                .filter(|_| route.has_domain);
             let accepted: Vec<String> = route
                 .own_origins
                 .iter()
+                .filter(|origin| shared.is_none_or(|host| !origin_is_of(origin, host)))
                 .chain(&route.allowed_origins)
                 .cloned()
                 .collect();
@@ -885,12 +893,13 @@ impl ProxyService {
             watch.set_opaque();
         }
         let options = inner.config.websocket;
-        // A WebSocket that came in through an alias ends when the alias
-        // is removed: from then on the address is not the space's.
+        // A WebSocket ends when the address it came in through stops
+        // serving the space: an alias or a domain that is removed, or, in
+        // `host` mode, an address on the content host once the space has a
+        // custom domain.
         let watched = inner
             .open
             .get()
-            .filter(|_| route.alias || route.domain)
             .map(|open| (Arc::clone(open), open.watch(route.address_id)));
         let address_id = route.address_id;
         tokio::spawn(
@@ -1086,16 +1095,23 @@ impl ProxyService {
         if let Some(value) = cookies.read(request.headers(), CookieKind::Content, https) {
             let value = ContentSessionValue::new(value);
             if let Some(viewer) = inner.access.session(&value).await {
-                // The session of the content host is not good at a custom
-                // domain, which has sessions of its own.
-                let host_wide = matches!(
-                    viewer.credential,
+                // A content session counts only where it was issued: at
+                // its one address, or, for the session of the content
+                // host, on that host, which a custom domain is not.
+                // Anywhere else it is no session, and a browser goes
+                // through the content-session flow for this address.
+                let good_here = match viewer.credential {
+                    Credential::ContentSession {
+                        scope: SessionScope::Address(issued_for),
+                        ..
+                    } => issued_for == route.place(),
                     Credential::ContentSession {
                         scope: SessionScope::Host,
                         ..
-                    }
-                );
-                if !(route.domain && host_wide) {
+                    } => inner.config.content_host.is_some() && !route.domain,
+                    Credential::Token { .. } => true,
+                };
+                if good_here {
                     return Some(viewer);
                 }
             }
@@ -1218,6 +1234,13 @@ fn redirect_permanently(target: &str) -> Option<Response<ProxyBody>> {
         .headers_mut()
         .insert(LOCATION, HeaderValue::from_str(target).ok()?);
     Some(response)
+}
+
+/// Whether an origin is one of `host`, whatever its scheme and port.
+fn origin_is_of(origin: &str, host: &str) -> bool {
+    let authority = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+    resolve::normalize_host(authority)
+        .is_some_and(|name| Some(name) == resolve::normalize_host(host))
 }
 
 /// The host a request names: the authority of an absolute request target,

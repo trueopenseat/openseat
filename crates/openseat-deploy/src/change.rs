@@ -869,8 +869,7 @@ impl<S: Store + 'static> Deployer<S> {
     pub fn address_url(&self, address: &Address) -> String {
         self.inner
             .config
-            .address
-            .url(address.value.as_str(), address.kind)
+            .address_url(address.value.as_str(), address.kind)
     }
 
     /// The address of the space with this value.

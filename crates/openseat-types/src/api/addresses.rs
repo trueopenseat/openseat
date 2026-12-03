@@ -55,6 +55,12 @@ pub enum AddressKind {
     /// A host name of the organisation's choosing (stage 2b). A client
     /// older than this kind cannot read a list that holds one.
     Domain,
+    /// A kind this program does not know, from a newer server: a client
+    /// reads it instead of failing. The server never stores or sends it,
+    /// and refuses to add an address of it. [`Address::kind_word`] keeps
+    /// the word the server sent.
+    #[serde(other)]
+    Unknown,
 }
 
 impl AddressKind {
@@ -63,6 +69,7 @@ impl AddressKind {
             AddressKind::Generated => "generated",
             AddressKind::Alias => "alias",
             AddressKind::Domain => "domain",
+            AddressKind::Unknown => "unknown",
         }
     }
 }
@@ -92,10 +99,15 @@ pub struct AddAddress {
 
 /// One address of a space.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "AddressWire", into = "AddressWire")]
 pub struct Address {
-    /// The space's name, or the alias.
+    /// The space's name, the alias or the domain.
     pub value: String,
     pub kind: AddressKind,
+    /// The word the server sent for a kind this program does not know,
+    /// when `kind` is [`AddressKind::Unknown`]; `None` otherwise. It is
+    /// written back as it came.
+    pub unknown_kind: Option<String>,
     /// Whether this is the address the space is told as `OPENSEAT_URL`
     /// and shown under.
     pub primary: bool,
@@ -104,8 +116,55 @@ pub struct Address {
     /// For a custom domain: whether it can be served, because a
     /// certificate the server lists covers it or because TLS ends in front
     /// of the Hub. Absent for the other kinds, which are always served.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate: Option<bool>,
+}
+
+impl Address {
+    /// The kind as the server named it, also one this program does not
+    /// know.
+    pub fn kind_word(&self) -> &str {
+        match (&self.unknown_kind, self.kind) {
+            (Some(word), AddressKind::Unknown) => word,
+            _ => self.kind.as_str(),
+        }
+    }
+}
+
+/// [`Address`] as it is sent: the kind as a word.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct AddressWire {
+    value: String,
+    kind: String,
+    primary: bool,
+    url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    certificate: Option<bool>,
+}
+
+impl From<AddressWire> for Address {
+    fn from(wire: AddressWire) -> Self {
+        let kind = wire.kind.parse().unwrap_or(AddressKind::Unknown);
+        Address {
+            value: wire.value,
+            kind,
+            unknown_kind: (kind == AddressKind::Unknown).then_some(wire.kind),
+            primary: wire.primary,
+            url: wire.url,
+            certificate: wire.certificate,
+        }
+    }
+}
+
+impl From<Address> for AddressWire {
+    fn from(address: Address) -> Self {
+        AddressWire {
+            kind: address.kind_word().to_owned(),
+            value: address.value,
+            primary: address.primary,
+            url: address.url,
+            certificate: address.certificate,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -120,6 +179,7 @@ mod tests {
             &Address {
                 value: "sales".into(),
                 kind: AddressKind::Alias,
+                unknown_kind: None,
                 primary: false,
                 url: "https://sales.example-apps.com/".into(),
                 certificate: None,
@@ -133,6 +193,7 @@ mod tests {
             &Address {
                 value: "sales.apps.example.com".into(),
                 kind: AddressKind::Domain,
+                unknown_kind: None,
                 primary: true,
                 url: "https://sales.apps.example.com/".into(),
                 certificate: Some(true),
@@ -142,6 +203,24 @@ mod tests {
                 "url": "https://sales.apps.example.com/", "certificate": true
             }),
         );
+    }
+
+    #[test]
+    fn a_kind_this_program_does_not_know_is_read_and_kept() {
+        let sent = json!({
+            "value": "sales.example.org", "kind": "tunnel", "primary": false,
+            "url": "https://sales.example.org/", "certificate": true
+        });
+        let listed: Vec<Address> = serde_json::from_value(json!([sent.clone()])).unwrap();
+        assert_eq!(listed[0].kind, AddressKind::Unknown);
+        assert_eq!(listed[0].kind_word(), "tunnel");
+        assert_eq!(serde_json::to_value(&listed[0]).unwrap(), sent);
+        // A kind in a request is read the same way, and the server refuses
+        // it by its kind.
+        let asked: AddAddress =
+            serde_json::from_value(json!({"value": "a", "kind": "tunnel"})).unwrap();
+        assert_eq!(asked.kind, Some(AddressKind::Unknown));
+        assert!("unknown".parse::<AddressKind>().is_err());
     }
 
     #[test]

@@ -19,6 +19,7 @@ fn address_out(app: &App, address: &model::Address) -> Address {
     Address {
         value: address.value.to_string(),
         kind: address.kind,
+        unknown_kind: None,
         primary: address.is_primary,
         url: app.deployer.address_url(address),
         // Worked out from the certificates read at start; not stored.
@@ -82,6 +83,7 @@ pub async fn list(
         AddressKind::Generated => 0,
         AddressKind::Alias => 1,
         AddressKind::Domain => 2,
+        AddressKind::Unknown => 3,
     };
     listed.sort_by(|a, b| (rank(a.kind), a.value.as_str()).cmp(&(rank(b.kind), b.value.as_str())));
     let out: Vec<Address> = listed.iter().map(|a| address_out(&app, a)).collect();
@@ -125,18 +127,21 @@ async fn add_domain(
 ) -> ApiResult<Response> {
     let is_admin = caller.require_admin().is_ok();
     let domain = policy(app).check(text, is_admin)?;
+    let before = app.deployer.addresses(space.id).await?;
     let first_in_host_mode = app.config.content.mode == ContentMode::Host
-        && !app
-            .deployer
-            .addresses(space.id)
-            .await?
-            .iter()
-            .any(|a| a.kind == AddressKind::Domain);
+        && !before.iter().any(|a| a.kind == AddressKind::Domain);
     let (added, change) = app
         .deployer
         .add_domain(space.id, caller.user_id(), &domain, first_in_host_mode)
         .await?;
     app.address_changed(space, domain.as_str());
+    // From now on the content host does not serve the space: what is open
+    // through its addresses there ends, as for a removed address.
+    if first_in_host_mode {
+        for address in before.iter().filter(|a| a.kind != AddressKind::Domain) {
+            app.open_addresses.close(address.id);
+        }
+    }
     let Some(change) = change else {
         return Ok(created(&address_out(app, &added)));
     };
@@ -176,6 +181,20 @@ pub async fn remove(
     // address is not this space's, and may be another's tomorrow.
     if let Some(address) = before {
         app.open_addresses.close(address.id);
+        // In `host` mode, once the last domain is gone the space is
+        // served on the content host again.
+        if address.kind == AddressKind::Domain && app.config.content.mode == ContentMode::Host {
+            let left = app
+                .deployer
+                .addresses(granted.space.id)
+                .await
+                .unwrap_or_default();
+            if !left.is_empty() && !left.iter().any(|a| a.kind == AddressKind::Domain) {
+                for address in &left {
+                    app.open_addresses.reopen(address.id);
+                }
+            }
+        }
     }
     Ok(no_content())
 }

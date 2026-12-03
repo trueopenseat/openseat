@@ -532,12 +532,14 @@ async fn a_session_of_one_space_does_not_open_another() {
     let hr = hub.resolver.add("hr");
     let (alice, session) = hub.access.signed_in("alice", sales);
     hub.access.grants.lock().unwrap().insert((alice, hr));
+    // There it is no session: the browser is sent to sign in for `hr`.
     let reply = get("hr.apps.example.com", "/")
         .browser()
         .cookie(&format!("{CONTENT}={session}"))
         .send(hub.addr)
         .await;
-    assert_eq!(reply.status, 403);
+    assert_eq!(reply.status, 302);
+    assert!(reply.set_cookie("__Host-openseat_state").is_some());
     assert!(upstream.seen().is_empty());
 }
 
@@ -1404,15 +1406,22 @@ async fn an_alias_is_a_host_of_its_own_with_a_content_session_of_its_own() {
         );
     }
     // A content session for one address is not accepted at the other,
-    // though the space and the user are the same.
+    // though the space and the user are the same: there it is no session.
     let forwarded = upstream.seen().len();
     for (host, session) in [(&name_host, &for_alias), (&alias_host, &for_name)] {
         let reply = get(host, "/report")
             .cookie(&format!("__Host-openseat_content={session}"))
             .send(hub.addr)
             .await;
-        assert_eq!(reply.status, 403, "{host}");
-        assert_eq!(reply.json()["code"], "auth.forbidden");
+        assert_eq!(reply.status, 401, "{host}");
+        assert_eq!(reply.json()["code"], "auth.invalid_credentials");
+        let page = get(host, "/report")
+            .browser()
+            .cookie(&format!("__Host-openseat_content={session}"))
+            .send(hub.addr)
+            .await;
+        assert_eq!(page.status, 302, "{host}");
+        assert!(page.set_cookie("__Host-openseat_state").is_some(), "{host}");
     }
     assert_eq!(upstream.seen().len(), forwarded);
 

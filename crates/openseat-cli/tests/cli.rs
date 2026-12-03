@@ -2407,6 +2407,7 @@ fn addresses_are_listed_added_removed_and_made_primary() {
     let alias = || Address {
         value: "shop".into(),
         kind: AddressKind::Alias,
+        unknown_kind: None,
         primary: false,
         url: "https://shop.apps.example.com/".into(),
         certificate: None,
@@ -2416,6 +2417,7 @@ fn addresses_are_listed_added_removed_and_made_primary() {
             let generated = Address {
                 value: "demo".into(),
                 kind: AddressKind::Generated,
+                unknown_kind: None,
                 primary: true,
                 url: URL.into(),
                 certificate: None,
@@ -2538,6 +2540,7 @@ fn a_custom_domain_is_added_with_its_kind_and_host_mode_is_explained_first() {
     let domain = || Address {
         value: "sales.apps.example.org".into(),
         kind: AddressKind::Domain,
+        unknown_kind: None,
         primary: true,
         url: "https://sales.apps.example.org/".into(),
         certificate: Some(false),
@@ -2622,4 +2625,42 @@ fn a_custom_domain_is_added_with_its_kind_and_host_mode_is_explained_first() {
         assert_eq!(ran.code, 2, "{bad}: {ran:#?}");
     }
     assert_eq!(mock.requests().len(), before);
+}
+
+#[test]
+fn an_address_of_a_kind_this_client_does_not_know_is_listed_by_its_word() {
+    let mock = Mock::start(|r| {
+        if r.is("GET", "/api/v1/spaces/demo/addresses") {
+            return Some(Reply::Json(
+                200,
+                serde_json::json!([
+                    {"value": "demo", "kind": "generated", "primary": true,
+                     "url": "https://demo.example-apps.com/"},
+                    {"value": "demo.example.org", "kind": "tunnel", "primary": false,
+                     "url": "https://demo.example.org/"}
+                ]),
+            ));
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock).args(["addresses", "list", "demo"]),
+        "",
+    )
+    .expect(0);
+    let row = ran
+        .stdout
+        .lines()
+        .find(|line| line.contains("demo.example.org"))
+        .unwrap_or_else(|| panic!("{ran:#?}"));
+    assert!(row.contains("tunnel"), "{ran:#?}");
+    let json = run(
+        home.signed_in(&mock)
+            .args(["--json", "addresses", "list", "demo"]),
+        "",
+    )
+    .expect(0);
+    let listed: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+    assert_eq!(listed[1]["kind"], "tunnel");
 }

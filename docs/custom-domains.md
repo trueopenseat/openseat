@@ -39,8 +39,8 @@ The Hub refuses to start when:
 A page at `sales.example.com` can set cookies for all of `example.com`, and
 the Hub cannot prevent that. List a suffix that is used for nothing else,
 such as `apps.example.com`, or better a separate registered domain.
-`openseat-hub check` and the Hub at start warn when the Hub host is under a
-listed suffix.
+`openseat-hub check` and the Hub at start warn when the Hub host, the
+content domain or the content host is under a listed suffix.
 
 ## Attaching a domain
 
@@ -63,6 +63,11 @@ The rules:
 *   It is not the Hub host or a name under it, not the content host, and
     not the content domain or a name under it: `address.invalid_domain`
     (400). For a name under the content domain, use an alias.
+*   It is not a parent of the Hub host, of the content domain or of the
+    content host, such as `example.com` when the Hub is `hub.example.com`:
+    a page there could set cookies that browsers send to the Hub or to
+    every space. `address.invalid_domain` (400), also for an
+    administrator.
 *   Under `"off"`: refused with `address.domain_not_allowed` (403).
 *   Under `"admin"`: the caller needs the `admin` role, or
     `address.domain_not_allowed` (403).
@@ -110,7 +115,11 @@ for the Hub's own certificate. Instances keep running through a restart.
 With custom domains on and TLS on the listener, a server name that is not
 the Hub host, not a content name and not covered by a listed certificate
 gets no certificate. With custom domains off, the listener behaves as
-before: such a name gets the Hub's certificate.
+before: such a name gets the Hub's certificate. The content names (the
+names under the content domain, or the content host) get
+`content.tls_cert`, or the Hub's certificate when there is none, as before:
+one `server.tls_cert` that covers the Hub and `*.<content domain>` keeps
+serving every space.
 
 **`Host` and the server name.** On a TLS connection, a request whose `Host`
 differs from the server name of the handshake is answered `421`, for every
@@ -122,9 +131,23 @@ A request for a name that is no space's address, or no longer one, is
 answered `421`. The Hub does not look at DNS: a name that still points at
 the Hub after its address was removed reaches no space.
 
-The URL of a domain has the scheme and the port of the other addresses of
-the Hub: `https://sales.apps.example.com/` when the Hub serves on port 443
-or behind a proxy.
+The URL of a domain (its `OPENSEAT_URL`, the `url` the API shows, and
+where the content-session flow sends the browser back) has the scheme of
+the other addresses. There is no setting of its own for the port; it
+follows the public port of the Hub's other addresses, which comes from
+`server.listen`:
+
+| The Hub | The port of a domain's URL |
+| --- | --- |
+| Ends TLS itself (`server.tls_cert`) on port 443 | none: `https://sales.apps.example.com/` |
+| Ends TLS itself on another port, such as 8443 | that port: `https://sales.apps.example.com:8443/`, as for the Hub and the content addresses |
+| Serves plain HTTP behind a proxy | none: the proxy's port is taken to be the default, as for the Hub |
+| `content.tls_terminated_upstream = true` | none, whatever `server.listen` says: the proxy in front serves the domain on the default port of `https` |
+
+So a proxy in front that ends TLS for domains has to listen on port 443
+for them. A Hub that ends TLS itself on another port serves its domains
+on that port; to serve them on 443, listen on 443, or put a proxy in front
+and set `content.tls_terminated_upstream`.
 
 ## Sessions and origins
 
@@ -134,10 +157,20 @@ A custom domain is a browser origin of its own.
     comes back to the domain. The code comes back in a redirect to
     `/.openseat/callback` at the domain, also in `host` mode.
 *   The content session made there belongs to the space and that address,
-    in both content modes. It is not taken at another address of the space.
+    in both content modes. It is not taken at another address of the space:
+    there it counts as no session, and the visitor goes through the
+    content-session flow for that address.
     In `host` mode, the content session of the content host is not taken at
     the domain.
 *   The cookies there carry the `__Host-` prefix and the path `/`.
+*   A domain that is removed from one space and attached to another keeps
+    the browser's cookies: browsers know the host, not the space. The
+    cookies the earlier application set there are sent to the new one,
+    and nothing on the Hub can remove them. The Hub's own content session
+    is not taken, because it is bound to the address the earlier space
+    had, and the visitor signs in again. Before moving a domain, consider
+    what the earlier application kept in cookies; the new application
+    should not trust cookies it did not set.
 *   A state-changing request or a WebSocket from a page of another address
     of the same space is accepted when that address can be served: the
     space's own origins are its addresses that can be served. A domain with
@@ -149,6 +182,9 @@ A space with a custom domain attached is not served under `/s/<space>/` or
 at its alias paths on the content host. Requests there are answered `404`
 with `request.not_found`. This holds whether or not the domain can be
 served now, so a lost certificate makes the space unreachable, never shared.
+WebSockets open at `/s/<space>/` or at its alias paths are closed when the
+first domain is attached. Once the last domain is removed, the space is
+served on the content host again.
 
 Attaching the first domain makes it the primary address, since the address
 made from the name no longer answers. The instances are replaced with the
@@ -160,11 +196,25 @@ addresses add --domain` says both things.
 The primary address can still be set back to the space's name. The space is
 then not reachable at its primary address until the domain is removed.
 
-## Older clients
+## Older clients and older Hubs
 
 A client older than custom domains adds aliases as before. It cannot list
 the addresses of a space that has a custom domain, because it does not know
-the kind `domain`.
+the kind `domain`: `openseat addresses list` fails for that space. Use a
+client of this release.
+
+From this release on, a client reads an address of a kind it does not know
+instead of failing: `openseat addresses list` shows the kind by the word
+the server sent, and `--json` gives it back as it came. The next new kind
+does not break this client.
+
+A Hub of stage 2a does not know the kind `domain` either: it fails on a
+space that has one. The way back to stage 2a is the backup taken before
+the upgrade ([upgrade.md](./upgrade.md#if-the-upgrade-fails)), and a Hub of
+stage 2a refuses the database of this release in any case. If the
+database is to be kept in another way, remove every custom domain first
+(`openseat addresses remove <space> <domain>`, after setting the primary
+address back to the space's name).
 
 ## What was tested
 
@@ -172,22 +222,36 @@ With the real `openseat-hub` and `openseat` programs on the `process`
 backend (`crates/openseat-hub/tests/e2e_domains.rs`):
 
 *   The rules of a suffix list, `"admin"` and `"off"`, with the exact
-    status and code of every refusal; the limit of three; the events with
-    the caller; the address list from the CLI.
+    status and code of every refusal (among them a name under the suffix
+    but not at a label boundary, a name under no suffix, a name under the
+    Hub host, the content host, and a name under the content domain); the
+    limit of three; the events with the caller; the address list from the
+    CLI.
 *   A Hub with TLS and certificates the test makes: the choice of the
     certificate by server name, exact before wildcard; no certificate for
     a name none covers; `421` when `Host` differs from the server name, for
     a name that is no address, and for a removed one; a missing listed
     certificate reported in the log and by `check`, with the Hub started.
+*   A deployed FastAPI fixture at a domain over TLS: the connection
+    presents the listed certificate, and the fixture answers at the root.
+*   One `server.tls_cert` for the Hub and `*.<content domain>`, with
+    custom domains on: a space's name under the content domain completes
+    the handshake.
 *   A Hub behind a proxy that ends TLS: a domain served to the trusted peer
     and refused (`421`) to another; the content-session flow at the domain,
-    with `__Host-` cookies.
-*   `host` mode: the `404` on the content host, the first domain made
-    primary, the CLI's notice, and the flow at the domain.
+    with `__Host-` cookies; the domain's session presented at the space's
+    other address, over HTTPS, sent to sign in.
+*   `host` mode: the `404` on the content host, also over TLS for a domain
+    no certificate covers; the first domain made primary, the CLI's
+    notice, and the flow at the domain; the content host refused as an own
+    origin at the domain, for a request and for a WebSocket; WebSockets of
+    a deployed fixture at `/s/<space>/` and at an alias path closed when
+    the first domain is attached, and new ones kept once it is removed.
 *   The warning of `check` when a suffix is the Hub host's.
 
-The spaces in these tests are never deployed: a request that reaches the
-space is answered `space.not_deployed`. The proxy's own tests
+Most spaces in these tests are never deployed: a request that reaches the
+space is answered `space.not_deployed`. The tests that deploy a fixture
+need a network that reaches `pypi.org`. The proxy's own tests
 (`crates/openseat-proxy/tests/domains.rs`) cover serving at the root of a
 domain and the origin rule with a stub upstream. Not tested: a real browser
 at a custom domain, and a real proxy in front of the Hub.

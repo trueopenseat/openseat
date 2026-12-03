@@ -69,6 +69,10 @@ pub struct SpaceOrigins {
     pub addressing: Addressing,
     /// The port, when it is not the default of the scheme.
     pub port: Option<u16>,
+    /// The port of a custom domain, when it is not the default of the
+    /// scheme: `port`, except behind a proxy that ends TLS for domains,
+    /// which is reached at the scheme's own port.
+    pub domain_port: Option<u16>,
 }
 
 impl SpaceOrigins {
@@ -76,7 +80,12 @@ impl SpaceOrigins {
     /// host it is the same for every space; a custom domain is its own.
     pub fn origin(&self, value: &str, kind: AddressKind) -> String {
         let host = self.addressing.host(value, kind);
-        match self.port {
+        let port = if kind == AddressKind::Domain {
+            self.domain_port
+        } else {
+            self.port
+        };
+        match port {
             Some(port) => format!("{}://{host}:{port}", self.scheme),
             None => format!("{}://{host}", self.scheme),
         }

@@ -258,7 +258,7 @@ impl SpecTemplate for Template {
 /// Errors: those of [`effective_settings`].
 pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Result<WantedSpec> {
     let effective = effective_settings(&inputs.settings, &inputs.plan, config)?;
-    let address = config.address.address(&inputs.address);
+    let address = config.space_address(&inputs.address);
     let (kind_fixed, kind_soft) = kind_env(
         &inputs.plan.environment,
         &inputs.env_path,
@@ -375,7 +375,7 @@ pub struct RunInputs {
 pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Result<RunSpec> {
     let text = |path: &Path| path.to_string_lossy().into_owned();
     let job = &inputs.job;
-    let address = config.address.address(&inputs.address);
+    let address = config.space_address(&inputs.address);
     let space_data_path = layout.space_data(inputs.space_id);
     let work_path = (job.run.workdir == Workdir::Copy).then(|| layout.run_work(inputs.run_id));
     let output_path = job
@@ -582,6 +582,7 @@ mod tests {
             runs: crate::config::RunLimits::default(),
             aliases_per_space: 5,
             domains_per_space: 3,
+            domains_upstream: false,
         }
     }
 

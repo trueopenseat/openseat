@@ -228,6 +228,23 @@ impl Policy<'_> {
                 "`{name}` is under the content domain `{domain}`; use an alias for a name there"
             ));
         }
+        // A page at a parent can set cookies that browsers send to every
+        // name under it: to the Hub, or to every space.
+        let parents_of = [
+            ("the Hub host", Some(self.hub_host)),
+            ("the content domain", self.content_domain),
+            ("the content host", self.content_host),
+        ];
+        for (what, host) in parents_of {
+            if let Some(host) = host
+                && is_under(host, name.as_str())
+            {
+                return invalid(format!(
+                    "`{name}` is a parent of {what} `{host}`; a page there could set cookies \
+                     that browsers also send to `{host}`"
+                ));
+            }
+        }
         if let CustomDomains::Suffixes(suffixes) = self.setting {
             if !suffixes.iter().any(|suffix| name.is_under(suffix)) {
                 return not_allowed(format!(
@@ -499,6 +516,34 @@ mod tests {
         );
         // Below the content host is another host, and allowed.
         assert!(p.check("a.apps.example-apps.com", true).is_ok());
+    }
+
+    #[test]
+    fn a_parent_of_the_hub_host_or_of_content_cannot_be_attached() {
+        let admin = CustomDomains::Admin;
+        let reserved = reserved();
+        let subdomain = Policy {
+            content_domain: Some("apps.example-apps.com"),
+            ..policy(&admin, &reserved)
+        };
+        let host = Policy {
+            content_domain: None,
+            content_host: Some("content.example-apps.org"),
+            ..policy(&admin, &reserved)
+        };
+        for (p, parent) in [
+            (&subdomain, "example.com"),
+            (&subdomain, "example-apps.com"),
+            (&host, "example.com"),
+            (&host, "example-apps.org"),
+        ] {
+            let refused = p.check(parent, true).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::AddressInvalidDomain, "{parent}");
+            assert!(refused.message.contains("is a parent of"), "{parent}");
+        }
+        // A sibling is no parent.
+        assert!(subdomain.check("other.example.com", true).is_ok());
+        assert!(host.check("other.example-apps.org", true).is_ok());
     }
 
     #[test]

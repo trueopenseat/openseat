@@ -166,16 +166,19 @@ const REMEMBERED: usize = 4096;
 struct Open {
     watched: HashMap<AddressId, Arc<Closer>>,
     /// Addresses that were closed, oldest first. An address's id is never
-    /// used again, so a closed address stays closed.
+    /// used again, so a closed address stays closed, unless it is opened
+    /// again with [`OpenAddresses::reopen`].
     closed: std::collections::VecDeque<AddressId>,
     /// The same addresses, to look one up without reading the queue.
     closed_set: std::collections::HashSet<AddressId>,
 }
 
-/// The aliases that have WebSockets open, so that removing an alias can
-/// close them: a connection that was opened through an address does not
-/// outlive it. The hub creates one, gives it to the proxy and calls
-/// [`OpenAddresses::close`] when an alias is removed.
+/// The addresses that have WebSockets open, so that removing an alias or
+/// a domain can close them: a connection that was opened through an
+/// address does not outlive it. The hub creates one, gives it to the proxy
+/// and calls [`OpenAddresses::close`] when an address is removed, and when
+/// a space's addresses on the content host stop serving because its first
+/// custom domain was attached in `host` mode.
 ///
 /// Only WebSockets are closed. An ordinary response that is still being
 /// sent through a removed alias ends by itself, at the latest when the
@@ -217,6 +220,17 @@ impl OpenAddresses {
             });
         }
         Arc::clone(open.watched.entry(address).or_default())
+    }
+
+    /// Lets WebSockets opened through an address from now on stay open:
+    /// for an address that was closed while it was not served, such as the
+    /// content-host addresses of a space with a custom domain in `host`
+    /// mode, and that is served again.
+    pub fn reopen(&self, address: AddressId) {
+        let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if open.closed_set.remove(&address) {
+            open.closed.retain(|closed| *closed != address);
+        }
     }
 
     /// Forgets an address nothing is open through any more.

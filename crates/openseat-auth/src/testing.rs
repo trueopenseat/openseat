@@ -105,6 +105,7 @@ pub fn config() -> AuthConfig {
                 domain: "example-apps.com".into(),
             },
             port: None,
+            domain_port: None,
         },
     );
     // The real cost would make the tests take minutes.

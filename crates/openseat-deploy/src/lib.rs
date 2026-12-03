@@ -373,7 +373,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// The URL of the space's primary address, ending with `/`.
     pub async fn primary_url(&self, space: &Space) -> Result<String> {
         let address = self.primary_address(space).await?;
-        Ok(self.inner.config.address.address(&address).url)
+        Ok(self.inner.config.space_address(&address).url)
     }
 
     /// What the space should run for `version` with the given settings

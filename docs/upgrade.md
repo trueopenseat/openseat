@@ -251,3 +251,12 @@ served from that the restored database does not know.
 A database that a newer release migrated is not migrated back. That is why
 the backup comes first. Going back without restoring is supported only to a
 release with the same schema number.
+
+**Custom domains (stage 2b).** A Hub of stage 2a, and an `openseat` client
+of stage 2a, do not know an address of the kind `domain`. The client fails
+to list the addresses of a space that has one; the Hub fails on such a row.
+Before going back to stage 2a with a database in which custom domains were
+used, in any way other than restoring the backup taken before the upgrade,
+set the primary address of each such space back to its name and remove
+every custom domain. A client of stage 2b or later reads a kind it does not
+know and shows it by its word ([custom-domains.md](./custom-domains.md)).

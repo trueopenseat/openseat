@@ -2,10 +2,13 @@
 //! `openseat-hub` binary with the testing-only `process` backend and the
 //! `openseat` CLI.
 //!
-//! The spaces here are never deployed: a request that reaches a space
+//! Most spaces here are never deployed: a request that reaches a space
 //! that has nothing running is answered `404` with `space.not_deployed`,
 //! and that answer shows that the request was routed to the space. A
 //! refusal before the space is `421`, or `404` with `request.not_found`.
+//! The tests that deploy a fixture need uv, Python at
+//! `/usr/local/bin/python3`, and a network that reaches `pypi.org` and
+//! `files.pythonhosted.org`.
 //!
 //! Certificates are made by the tests. Names are never looked up: the
 //! clients connect to `127.0.0.1` and name the host themselves, in the
@@ -15,8 +18,9 @@ mod common;
 
 use common::{
     ADMIN_PASSWORD, CONTENT_DOMAIN, HUB_HOST, Hub, Jar, PYTHON, Ran, Reply, cli_command, exchange,
-    find_uv, http, python_version, run,
+    find_uv, http, project, python_version, run,
 };
+use futures_util::{SinkExt, StreamExt};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -25,6 +29,8 @@ use std::time::Duration;
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const ALICE_PASSWORD: &str = "alice has a long password";
 const SUFFIX: &str = "apps.example.org";
@@ -249,9 +255,15 @@ fn an_owner_attaches_a_name_under_a_listed_suffix_and_nothing_else() {
         ("Sales.apps.example.org", 400, "address.invalid_domain"),
         ("*.apps.example.org", 400, "address.invalid_domain"),
         ("localhost", 400, "address.invalid_domain"),
+        // Under the Hub host, `localhost` here.
+        ("a.localhost", 400, "address.invalid_domain"),
+        // Under the content domain.
         ("x.apps.test", 400, "address.invalid_domain"),
         ("apps.example.org", 403, "address.domain_not_allowed"),
         ("sales.example.org", 403, "address.domain_not_allowed"),
+        // The suffix, but not at a label boundary.
+        ("badapps.example.org", 403, "address.domain_not_allowed"),
+        ("a.other.com", 403, "address.domain_not_allowed"),
         ("www.apps.example.org", 403, "address.domain_not_allowed"),
         ("hub.apps.example.org", 403, "address.domain_not_allowed"),
         (SALES, 409, "conflict.address_taken"),
@@ -260,6 +272,15 @@ fn an_owner_attaches_a_name_under_a_listed_suffix_and_nothing_else() {
         let reply = add_domain(&hub, SPACE, value, &alice);
         assert_eq!(reply.status, status, "{value}: {}", reply.text());
         assert_eq!(code_of(&reply), code, "{value}");
+    }
+    // Each is refused for its own reason.
+    for (value, reason) in [
+        ("a.localhost", "the Hub's own host"),
+        ("x.apps.test", "under the content domain"),
+        ("badapps.example.org", "not under a suffix"),
+    ] {
+        let reply = add_domain(&hub, SPACE, value, &alice);
+        assert!(reply.text().contains(reason), "{value}: {}", reply.text());
     }
     // Another space cannot take the name either.
     let other = hub.api(
@@ -371,17 +392,20 @@ fn behind_a_tls_proxy_a_domain_is_served_to_trusted_peers_only_with_a_session_of
     assert_eq!(landed.status, 404, "{}", landed.text());
     assert_eq!(code_of(&landed), "space.not_deployed");
 
-    // The session is the domain's: at the space's own name it is not
-    // taken.
-    let elsewhere = http(
-        hub.port,
-        "GET",
-        &hub.space_host(SPACE),
-        "/",
-        &[("Cookie", &jar.header())],
-        None,
+    // The session is the domain's: at the space's own name, presented
+    // over HTTPS as a browser would if it sent it there, it counts as no
+    // session, and the browser is sent to sign in for that address.
+    let elsewhere = via_proxy(&hub, &hub.space_host(SPACE), "/", &jar);
+    assert_eq!(elsewhere.status, 302, "{}", elsewhere.text());
+    assert!(
+        elsewhere
+            .header("location")
+            .unwrap()
+            .starts_with(&format!("{}/auth/authorize?", hub.hub_origin())),
+        "{:?}",
+        elsewhere.header("location")
     );
-    assert_eq!(elsewhere.status, 401, "{}", elsewhere.text());
+    assert!(set_cookie(&elsewhere, "__Host-openseat_state").is_some());
 
     // From another peer the same request is not served.
     let mut stream = connect_from("127.0.0.2", hub.port);
@@ -495,12 +519,168 @@ fn in_host_mode_a_space_with_a_domain_leaves_the_content_host_and_the_domain_bec
     assert_eq!(second.status, 201);
     assert_eq!(second.json()["primary"], false);
 
+    // The content host is no origin of the space any more: a page of
+    // another space there can neither send it a state-changing request nor
+    // open a WebSocket at its domain. A page at its domain can.
+    let content_origin = format!("http://{CONTENT_HOST}");
+    let content_origin_port = format!("http://{content}");
+    let from = |origin: &str, websocket: bool| {
+        let mut headers = vec![
+            ("X-Forwarded-Proto", "https"),
+            ("Origin", origin),
+            ("Authorization", bearer.as_str()),
+        ];
+        let (method, body): (_, Option<&[u8]>) = if websocket {
+            headers.extend([
+                ("Upgrade", "websocket"),
+                ("Connection", "Upgrade"),
+                ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ("Sec-WebSocket-Version", "13"),
+            ]);
+            ("GET", None)
+        } else {
+            ("POST", Some(b"x=1"))
+        };
+        let reply = http(hub.port, method, SALES, "/ws", &headers, body);
+        (reply.status, code_of_or_status(&reply))
+    };
+    let refused = (403, "auth.origin_refused".to_owned());
+    for origin in [&content_origin, &content_origin_port] {
+        assert_eq!(from(origin, false), refused, "{origin}");
+        assert_eq!(from(origin, true), refused, "{origin}");
+    }
+    let own = format!("https://{SALES}");
+    assert_eq!(from(&own, false), before);
+
     // At the domain, the code comes back in a redirect, and the session
     // is the domain's.
     let hub_jar = hub.browser_sign_in("alice", ALICE_PASSWORD);
     let (_, landed) = sign_in_at_domain(&hub, SALES, &hub_jar);
     assert_eq!(landed.status, 404, "{}", landed.text());
     assert_eq!(code_of(&landed), "space.not_deployed");
+}
+
+/// Deploys a fixture as `space` with Alice's CLI.
+fn deploy(hub: &Hub, fixture: &str, space: &str) {
+    let dir = project(hub, fixture, space);
+    hub.cli("alice", Some(&dir), &["init"], None).ok();
+    hub.cli("alice", Some(&dir), &["deploy"], None).ok();
+}
+
+type Socket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+/// Opens the fixture's WebSocket on the content host at `path`, as Alice,
+/// and reads the greeting.
+async fn content_socket(hub: &Hub, path: &str) -> Socket {
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", hub.port))
+        .await
+        .unwrap();
+    let mut request = format!("ws://{CONTENT_HOST}:{}{path}", hub.port)
+        .into_client_request()
+        .unwrap();
+    let token = format!("Bearer {}", hub.token("alice"));
+    request
+        .headers_mut()
+        .insert("Authorization", token.parse().unwrap());
+    let (mut socket, response) = tokio_tungstenite::client_async(request, stream)
+        .await
+        .expect("the WebSocket opens through the proxy");
+    assert_eq!(response.status(), 101);
+    let greeting = tokio::time::timeout(Duration::from_secs(30), socket.next()).await;
+    assert!(matches!(greeting, Ok(Some(Ok(Message::Text(_))))));
+    socket
+}
+
+/// Whether the WebSocket ends within a few seconds.
+async fn ends(socket: &mut Socket) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match tokio::time::timeout_at(deadline, socket.next()).await {
+            Err(_) => return false,
+            Ok(None | Some(Err(_) | Ok(Message::Close(_)))) => return true,
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+}
+
+#[test]
+fn in_host_mode_websockets_on_the_content_host_end_when_the_first_domain_is_attached() {
+    let hub = started(Hub::with_config(|dir, port| {
+        behind_proxy(
+            dir,
+            port,
+            &format!("mode = \"host\"\nhost = \"{CONTENT_HOST}\""),
+        )
+    }));
+    let alice = hub.token("alice");
+    deploy(&hub, "per-user", "kit");
+    let alias = hub.api(
+        "POST",
+        "/api/v1/spaces/kit/addresses",
+        Some(&alice),
+        Some("{\"value\":\"shop\"}"),
+    );
+    assert_eq!(alias.status, 201, "{}", alias.text());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (mut by_name, mut by_alias) = runtime.block_on(async {
+        (
+            content_socket(&hub, "/s/kit/ws").await,
+            content_socket(&hub, "/shop/ws").await,
+        )
+    });
+    // The sockets echo before the domain is attached.
+    runtime.block_on(async {
+        for socket in [&mut by_name, &mut by_alias] {
+            socket.send(Message::text("still")).await.unwrap();
+            let echoed = tokio::time::timeout(Duration::from_secs(30), socket.next()).await;
+            assert!(matches!(echoed, Ok(Some(Ok(Message::Text(t)))) if t.as_str() == "still"));
+        }
+    });
+
+    let added = add_domain(&hub, "kit", SALES, &alice);
+    assert_eq!(added.status, 201, "{}", added.text());
+    runtime.block_on(async {
+        assert!(
+            ends(&mut by_name).await,
+            "the socket at /s/kit/ stayed open"
+        );
+        assert!(
+            ends(&mut by_alias).await,
+            "the socket at /shop/ stayed open"
+        );
+    });
+
+    // The space's name is made primary again and the domain removed: the
+    // content host serves the space again, and what is opened there now
+    // stays open.
+    let back = hub.api(
+        "POST",
+        "/api/v1/spaces/kit/addresses/kit/primary",
+        Some(&alice),
+        None,
+    );
+    assert_eq!(back.status, 202, "{}", back.text());
+    hub.wait_for(
+        "the name to be primary again",
+        Duration::from_secs(120),
+        || {
+            addresses(&hub, "kit", &alice)
+                .iter()
+                .any(|a| a["value"] == "kit" && a["primary"] == true)
+                .then_some(())
+        },
+    );
+    let removed = hub.api(
+        "DELETE",
+        &format!("/api/v1/spaces/kit/addresses/{SALES}"),
+        Some(&alice),
+        None,
+    );
+    assert_eq!(removed.status, 204, "{}", removed.text());
+    runtime.block_on(async {
+        let mut again = content_socket(&hub, "/s/kit/ws").await;
+        assert!(!ends(&mut again).await, "the socket at /s/kit/ was closed");
+    });
 }
 
 // ------------------------------------------------------- TLS and names
@@ -585,11 +765,76 @@ impl TlsHub {
     }
 
     fn cli(&self, profile: &str, args: &[&str], stdin: Option<&str>) -> Ran {
+        self.cli_in(profile, None, args, stdin)
+    }
+
+    fn cli_in(&self, profile: &str, cwd: Option<&Path>, args: &[&str], stdin: Option<&str>) -> Ran {
         let mut command = cli_command(&self.hub.dir.path().join("cli").join(profile), args);
         command
             .env("SSL_CERT_FILE", self.hub_cert())
             .env_remove("SSL_CERT_DIR");
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
         run(command, stdin)
+    }
+
+    /// Starts a Hub that ends TLS itself with `hub.pem` of `certs`, with
+    /// this `[content]` table, and signs the administrator in with the
+    /// CLI.
+    fn start(certs: &Path, content: &str) -> TlsHub {
+        let mut hub = Hub::with_config(|root, port| {
+            let certs = certs.display();
+            let root = root.display();
+            format!(
+                "[server]\nhub_host = \"{HUB_HOST}\"\nlisten = \"127.0.0.1:{port}\"\n\
+                 data_dir = \"{root}/data\"\nkeys_dir = \"{root}/keys\"\n\
+                 tls_cert = \"{certs}/hub.pem\"\ntls_key = \"{certs}/hub.key\"\n\n\
+                 [content]\n{content}\n\n{}",
+                tail()
+            )
+        });
+        let otp = hub.operator(&["init-admin"]).ok().stdout.trim().to_owned();
+        let hub_cert = certs.join("hub.pem");
+        hub.start_until(|hub| {
+            tls(hub.port, HUB_HOST, &hub_cert).is_ok_and(|mut stream| {
+                exchange(&mut stream, "GET", HUB_HOST, "/api/v1/meta", &[], None).status == 200
+            })
+        });
+        let started = TlsHub {
+            hub,
+            certs: certs.to_owned(),
+        };
+        let server = format!("https://{HUB_HOST}:{}", started.hub.port);
+        started
+            .cli(
+                "admin",
+                &[
+                    "login",
+                    "--server",
+                    &server,
+                    "--username",
+                    "admin",
+                    "--password-stdin",
+                    "--admin",
+                ],
+                Some(&format!("{otp}\n{ADMIN_PASSWORD}\n")),
+            )
+            .ok();
+        started
+    }
+
+    /// A request over TLS for `name`, with `name` and the port as `Host`,
+    /// trusting only `trust`.
+    fn at(&self, name: &str, trust: &Path, path: &str, headers: &[(&str, &str)]) -> Reply {
+        tls_request(
+            (self.hub.port, name, trust),
+            &format!("{name}:{}", self.hub.port),
+            "GET",
+            path,
+            headers,
+            None,
+        )
     }
 
     fn api(&self, method: &str, path: &str, token: &str, json: Option<&str>) -> Reply {
@@ -802,6 +1047,179 @@ fn over_tls_the_certificate_is_chosen_by_server_name_and_host_must_match_it() {
         None,
     );
     assert_eq!(meta.status, 200, "{}", meta.text());
+}
+
+#[test]
+fn with_domains_on_one_certificate_for_the_hub_and_its_content_still_serves_spaces() {
+    // The operator's one certificate covers the Hub and every name under
+    // the content domain; there is no `content.tls_cert`.
+    let certs = tempfile::tempdir().unwrap();
+    let dir = certs.path();
+    let wildcard = format!("*.{CONTENT_DOMAIN}");
+    let hub_cert = certificate(dir, "hub", &[HUB_HOST, &wildcard]);
+    let mut hub = Hub::with_config(|root, port| {
+        let certs = dir.display();
+        let root = root.display();
+        format!(
+            "[server]\nhub_host = \"{HUB_HOST}\"\nlisten = \"127.0.0.1:{port}\"\n\
+             data_dir = \"{root}/data\"\nkeys_dir = \"{root}/keys\"\n\
+             tls_cert = \"{certs}/hub.pem\"\ntls_key = \"{certs}/hub.key\"\n\n\
+             [content]\nmode = \"subdomain\"\ndomain = \"{CONTENT_DOMAIN}\"\n\
+             custom_domains = [\"{SUFFIX}\"]\n\n{}",
+            tail()
+        )
+    });
+    hub.operator(&["init-admin"]).ok();
+    hub.start_until(|hub| {
+        tls(hub.port, HUB_HOST, &hub_cert).is_ok_and(|mut stream| {
+            exchange(&mut stream, "GET", HUB_HOST, "/api/v1/meta", &[], None).status == 200
+        })
+    });
+    // A space's name under the content domain completes the handshake
+    // with that certificate and reaches the proxy: no such space.
+    let name = format!("{SPACE}.{CONTENT_DOMAIN}");
+    let reply = tls_request(
+        (hub.port, &name, &hub_cert),
+        &format!("{name}:{}", hub.port),
+        "GET",
+        "/",
+        &[],
+        None,
+    );
+    assert_eq!(reply.status, 404, "{}", reply.text());
+    assert_eq!(code_of(&reply), "request.not_found");
+    // A name that is neither the Hub's, content, nor covered by a listed
+    // certificate still gets none.
+    let none = tls(hub.port, SALES, &hub_cert).err().unwrap();
+    assert!(none.contains("received fatal alert"), "{none}");
+}
+
+#[test]
+fn a_deployed_space_is_served_at_its_domain_with_the_listed_certificate() {
+    let certs = tempfile::tempdir().unwrap();
+    let dir = certs.path();
+    certificate(dir, "hub", &[HUB_HOST]);
+    let listed = certificate(dir, "sales", &[SALES]);
+    let tls_hub = TlsHub::start(
+        dir,
+        &format!(
+            "mode = \"subdomain\"\ndomain = \"{CONTENT_DOMAIN}\"\n\
+             custom_domains = [\"{SUFFIX}\"]\n\
+             certificates = [{{ cert = \"{d}/sales.pem\", key = \"{d}/sales.key\" }}]",
+            d = dir.display()
+        ),
+    );
+    let hub = &tls_hub.hub;
+    let project = project(hub, "fastapi", SPACE);
+    tls_hub
+        .cli_in("admin", Some(&project), &["init"], None)
+        .ok();
+    tls_hub
+        .cli_in("admin", Some(&project), &["deploy"], None)
+        .ok();
+    let token = hub.token("admin");
+    let added = tls_hub.api(
+        "POST",
+        &format!("/api/v1/spaces/{SPACE}/addresses"),
+        &token,
+        Some(&format!("{{\"value\":\"{SALES}\",\"kind\":\"domain\"}}")),
+    );
+    assert_eq!(added.status, 201, "{}", added.text());
+    assert_eq!(added.json()["certificate"], true);
+
+    // The connection for the domain presents the listed certificate, and
+    // the fixture answers at the root.
+    let mut stream = tls(hub.port, SALES, &listed).expect("a TLS connection");
+    let presented = stream.conn.peer_certificates().unwrap()[0].clone();
+    let expected = CertificateDer::pem_file_iter(&listed)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(presented, expected);
+    let bearer = format!("Bearer {token}");
+    let page = exchange(
+        &mut stream,
+        "GET",
+        &format!("{SALES}:{}", hub.port),
+        "/",
+        &[("Authorization", &bearer)],
+        None,
+    );
+    assert_eq!(page.status, 200, "{}", page.text());
+    assert_eq!(page.json()["fixture"], "fastapi");
+}
+
+#[test]
+fn in_host_mode_a_domain_without_a_certificate_still_takes_the_space_off_the_content_host() {
+    let certs = tempfile::tempdir().unwrap();
+    let dir = certs.path();
+    // One certificate for the Hub and the content host; none for the
+    // domain.
+    let hub_cert = certificate(dir, "hub", &[HUB_HOST, CONTENT_HOST]);
+    let tls_hub = TlsHub::start(
+        dir,
+        &format!("mode = \"host\"\nhost = \"{CONTENT_HOST}\"\ncustom_domains = \"admin\""),
+    );
+    let token = tls_hub.hub.token("admin");
+    let made = tls_hub.api(
+        "POST",
+        "/api/v1/spaces",
+        &token,
+        Some(&format!("{{\"name\":\"{SPACE}\",\"type\":\"fastapi\"}}")),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    let alias = tls_hub.api(
+        "POST",
+        &format!("/api/v1/spaces/{SPACE}/addresses"),
+        &token,
+        Some("{\"value\":\"shop\"}"),
+    );
+    assert_eq!(alias.status, 201, "{}", alias.text());
+    let bearer = format!("Bearer {token}");
+    let at = |path: &str| {
+        let reply = tls_hub.at(CONTENT_HOST, &hub_cert, path, &[("Authorization", &bearer)]);
+        (reply.status, code_of_or_status(&reply))
+    };
+    let paths = [
+        format!("/s/{SPACE}/"),
+        format!("/s/{SPACE}/x"),
+        "/shop/".to_owned(),
+        "/shop/x".to_owned(),
+    ];
+    for path in &paths {
+        assert_eq!(at(path), (404, "space.not_deployed".to_owned()), "{path}");
+    }
+
+    // The content host itself cannot be attached.
+    let add = |value: &str| {
+        tls_hub.api(
+            "POST",
+            &format!("/api/v1/spaces/{SPACE}/addresses"),
+            &token,
+            Some(&format!("{{\"value\":\"{value}\",\"kind\":\"domain\"}}")),
+        )
+    };
+    let refused = add(CONTENT_HOST);
+    assert_eq!(refused.status, 400, "{}", refused.text());
+    assert_eq!(code_of(&refused), "address.invalid_domain");
+    assert!(
+        refused.text().contains("content host"),
+        "{}",
+        refused.text()
+    );
+
+    // A domain that no certificate covers is attached, and cannot be
+    // served: the handshake for it fails.
+    let added = add(SALES);
+    assert_eq!(added.status, 201, "{}", added.text());
+    assert_eq!(added.json()["certificate"], false);
+    let none = tls(tls_hub.hub.port, SALES, &hub_cert).err().unwrap();
+    assert!(none.contains("received fatal alert"), "{none}");
+    // All the same, the content host no longer serves the space.
+    for path in &paths {
+        assert_eq!(at(path), (404, "request.not_found".to_owned()), "{path}");
+    }
 }
 
 // --------------------------------------------------------------- check
