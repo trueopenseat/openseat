@@ -968,7 +968,11 @@ pub trait IntegrationRepo: Send + Sync {
     fn grant_by_id(&self, id: GrantId) -> impl Future<Output = StoreResult<Option<Grant>>> + Send;
     fn grants_of_user(&self, user: UserId) -> impl Future<Output = StoreResult<Vec<Grant>>> + Send;
     /// Stores a grant, replacing the user's grant for the same space and
-    /// integration.
+    /// integration, if what it was given for still holds, checked in the
+    /// same transaction: the integration is attached to the space for
+    /// viewers, the space's owner is the grant's, and the user has a
+    /// connection in state `ok` with the grant's account and scopes.
+    /// Otherwise [`StoreError::Conflict`] and nothing is stored.
     fn put_grant(&self, grant: &Grant) -> impl Future<Output = StoreResult<()>> + Send;
     /// Removes a grant. Returns it, if it existed.
     fn delete_grant(&self, id: GrantId) -> impl Future<Output = StoreResult<Option<Grant>>> + Send;

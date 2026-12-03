@@ -16,9 +16,12 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use openseat_auth::Principal;
 use openseat_store::model::Principal as RulePrincipal;
+use openseat_store::model::ServerRole;
 use openseat_store::model::SpaceRole;
 use openseat_store::model::{self, Space};
-use openseat_store::repo::{AccessRepo, AddressRepo, IntegrationRepo, SpaceRepo};
+use openseat_store::repo::{
+    AccessRepo, AddressRepo, GroupRepo, IntegrationRepo, SpaceRepo, StoreError, UserRepo,
+};
 use openseat_types::api::encode_segment;
 use openseat_types::api::hub_socket::{
     AttachedAs, CONNECT_PAGE_PATH, HANDED_OUT_SENTENCE, return_path_problem,
@@ -52,6 +55,13 @@ pub struct Target {
     /// The consent form's choice: `agree` or `decline`.
     #[serde(default)]
     decision: Option<String>,
+    /// What the consent page showed: the connection's account and its
+    /// generation, which changes whenever its tokens or scopes do. The
+    /// form is refused if either changed since.
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    generation: Option<i64>,
 }
 
 /// What the target names, once checked.
@@ -207,19 +217,86 @@ fn to_sign_in(here: &str) -> Response {
     )
 }
 
-/// The people besides the owner who control what the space does: the
-/// users and groups named by rules as collaborators or owners (B11).
-async fn others_who_deploy(app: &App, space: &Space) -> usize {
+/// Who besides the owner controls what the space does (B11): the people
+/// and the groups that rules name as collaborators or owners, and the
+/// Hub's administrators. An error is an error: the page is not shown
+/// with fewer names than there are.
+struct Controllers {
+    people: Vec<String>,
+    groups: Vec<String>,
+    administrators: usize,
+}
+
+async fn controllers(app: &App, space: &Space) -> Result<Controllers, Error> {
     let rules = app
         .store
         .list_access_rules(space.id)
         .await
-        .unwrap_or_default();
-    rules
+        .map_err(Error::from)?;
+    let mut people = Vec::new();
+    let mut groups = Vec::new();
+    for rule in rules
         .iter()
         .filter(|r| matches!(r.role, SpaceRole::Collaborator | SpaceRole::Owner))
-        .filter(|r| r.principal != RulePrincipal::User(space.owner_id))
-        .count()
+    {
+        match rule.principal {
+            RulePrincipal::User(id) if id == space.owner_id => {}
+            RulePrincipal::User(id) => people.push(user_name(app, id).await),
+            RulePrincipal::Group(id) => {
+                let group = app.store.group(id).await.map_err(Error::from)?;
+                groups.push(group.map_or_else(|| id.to_string(), |g| g.name.to_string()));
+            }
+        }
+    }
+    people.sort();
+    groups.sort();
+    let administrators = app
+        .store
+        .list_users()
+        .await
+        .map_err(Error::from)?
+        .iter()
+        .filter(|u| u.role == ServerRole::Admin && !u.disabled)
+        .count();
+    Ok(Controllers {
+        people,
+        groups,
+        administrators,
+    })
+}
+
+/// The sentence of the consent page about who controls the space.
+fn controllers_sentence(owner: &str, c: &Controllers) -> String {
+    let list = |names: &[String]| {
+        names
+            .iter()
+            .map(|n| format!("<strong>{}</strong>", escape(n)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut parts = Vec::new();
+    match c.people.len() {
+        0 => {}
+        1 => parts.push(format!("1 other person: {}", list(&c.people))),
+        n => parts.push(format!("{n} other people: {}", list(&c.people))),
+    }
+    match c.groups.len() {
+        0 => {}
+        1 => parts.push(format!("the members of 1 group: {}", list(&c.groups))),
+        n => parts.push(format!("the members of {n} groups: {}", list(&c.groups))),
+    }
+    let others = if parts.is_empty() {
+        "nobody besides the owner".to_owned()
+    } else {
+        parts.join("; and ")
+    };
+    format!(
+        "<p>What the space does is controlled by its owner, <strong>{}</strong>, and by the \
+         people the owner lets deploy: {others}. The Hub's administrators ({}) can change \
+         it too.</p>",
+        escape(owner),
+        c.administrators
+    )
 }
 
 async fn user_name(app: &App, id: UserId) -> String {
@@ -284,7 +361,10 @@ pub async fn show(
         ));
     };
     let owner = user_name(&app, checked.space.owner_id).await;
-    let others = others_who_deploy(&app, &checked.space).await;
+    let controllers = match controllers(&app, &checked.space).await {
+        Ok(c) => c,
+        Err(e) => return error_page(&app, &ctx, &e),
+    };
     let scopes = if connection.granted_scopes.is_empty() {
         "<dd>none</dd>".to_owned()
     } else {
@@ -306,16 +386,17 @@ pub async fn show(
         )
     };
     let fields = format!(
-        "{}{}{}{}",
+        "{}{}{}{}{}{}",
         hidden("space", &checked.space.id.to_string()),
         hidden("integration", &i.name),
         hidden("address", target.address.as_deref().unwrap_or("")),
         hidden("return", target.return_to.as_deref().unwrap_or("/")),
+        hidden("account", &connection.account_id),
+        hidden("generation", &connection.generation.to_string()),
     );
     let body = format!(
         "<p>Space <strong>{space}</strong> asks to use your account at {service}.</p>\
-         <p>What the space does is controlled by its owner, <strong>{owner}</strong>, and by \
-         the people the owner lets deploy: {others} besides the owner.</p>\
+         {controlled}\
          <dl><dt>Your account at {service}</dt><dd class=\"claimed\">{account}</dd>\
          <dt>Scopes</dt>{scopes}</dl>\
          <p>{scopes_sentence}</p>\
@@ -326,7 +407,7 @@ pub async fn show(
          </button></form>",
         space = escape(checked.space.name.as_str()),
         service = escape(&i.display_name),
-        owner = escape(&owner),
+        controlled = controllers_sentence(&owner, &controllers),
         account = escape(&account),
         scopes_sentence = escape(SCOPES_SENTENCE),
         handed_out = escape(HANDED_OUT_SENTENCE),
@@ -365,6 +446,13 @@ pub async fn decide(
                 }
                 Err(e) => return error_page(&app, &ctx, &e.into()),
             };
+            // The viewer agrees to what the page showed them, not to an
+            // account or scopes that came in since: they are asked again.
+            if target.account.as_deref() != Some(connection.account_id.as_str())
+                || target.generation != Some(connection.generation)
+            {
+                return redirect(StatusCode::SEE_OTHER, &checked.here);
+            }
             let grant = model::Grant {
                 id: GrantId::new(),
                 created_at: now,
@@ -379,8 +467,14 @@ pub async fn decide(
                 granted_at: now,
                 last_used_at: None,
             };
-            if let Err(e) = app.store.put_grant(&grant).await {
-                return error_page(&app, &ctx, &e.into());
+            match app.store.put_grant(&grant).await {
+                Ok(()) => {}
+                // Detached, disconnected or changed meanwhile: nothing is
+                // stored, and the page is shown again as things are now.
+                Err(StoreError::Conflict) => {
+                    return redirect(StatusCode::SEE_OTHER, &checked.here);
+                }
+                Err(e) => return error_page(&app, &ctx, &e.into()),
             }
             app.events.record(
                 Event::new("grant.created", now)

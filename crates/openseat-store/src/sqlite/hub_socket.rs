@@ -6,7 +6,7 @@ use super::{
     SqliteStore, execute, fetch_list, fetch_opt, get, json, map_error, parsed, parsed_opt,
 };
 use crate::model::{Approved, Attachment, Grant, Millis, SpaceHub};
-use crate::repo::StoreResult;
+use crate::repo::{StoreError, StoreResult};
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::id::{GrantId, IntegrationId, SpaceId, UserId};
 use sqlx::sqlite::SqliteRow;
@@ -200,6 +200,29 @@ impl SqliteStore {
 
     pub(super) async fn hub_put_grant(&self, g: &Grant) -> StoreResult<()> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        // What the viewer agreed to must still hold, in the same
+        // transaction: a detach, a disconnect or another account that
+        // came in between leaves no grant behind (B10).
+        let holds: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM space_integrations si
+             JOIN spaces s ON s.id = si.space_id
+             JOIN connections c ON c.integration_id = si.integration_id
+             WHERE si.space_id = ? AND si.integration_id = ? AND si.attached_as = 'viewer'
+               AND s.owner_id = ? AND c.user_id = ? AND c.state = 'ok'
+               AND c.account_id = ? AND c.granted_scopes = ?",
+        )
+        .bind(g.space_id.to_string())
+        .bind(g.integration_id.to_string())
+        .bind(g.owner_id.to_string())
+        .bind(g.user_id.to_string())
+        .bind(&g.account_id)
+        .bind(serde_json::to_string(&g.granted_scopes).expect("texts serialise"))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        if holds.is_none() {
+            return Err(StoreError::Conflict);
+        }
         execute(
             sqlx::query(
                 "DELETE FROM grants WHERE user_id = ? AND space_id = ? AND integration_id = ?",

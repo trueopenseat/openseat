@@ -169,14 +169,22 @@ fn encode(text: &str) -> String {
 
 /// The consent form's fields, with the decision.
 fn decide(w: &World, jar: &Jar, consent: &Reply, decision: &str) -> Reply {
-    let html = consent.text();
+    decide_on(w, jar, &consent.text(), decision)
+}
+
+/// The fields of a consent page's form, with the decision.
+fn decide_on(w: &World, jar: &Jar, html: &str, decision: &str) -> Reply {
+    let html = html.to_owned();
     let field = |name: &str| attribute(&html, &format!("name=\"{name}\""), "value");
     let form = format!(
-        "space={}&integration={}&address={}&return={}&decision={decision}",
+        "space={}&integration={}&address={}&return={}&account={}&generation={}\
+         &decision={decision}",
         field("space"),
         field("integration"),
         field("address"),
         encode(&field("return")),
+        encode(&field("account")),
+        field("generation"),
     );
     page(w, "POST", "/auth/consent", jar, Some(&form))
 }
@@ -216,6 +224,32 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
     deploy_fixture(&w, "hub-socket", "alice", "other-space");
     for space in ["viewer-token", "other-space"] {
         grant_viewer(&w, "alice", space, "bob");
+    }
+    // Who besides the owner controls the space: a person and a group.
+    w.cli(
+        "admin",
+        &["admin", "groups", "create", "analysts", "--member", "bob"],
+        None,
+    )
+    .ok();
+    for (flag, name) in [("--user", "admin"), ("--group", "analysts")] {
+        w.hub
+            .cli(
+                "alice",
+                None,
+                &[
+                    "access",
+                    "grant",
+                    flag,
+                    name,
+                    "--role",
+                    "collaborator",
+                    "--space",
+                    "viewer-token",
+                ],
+                None,
+            )
+            .ok();
     }
 
     // Attaching for viewers: the owner, with a recent sign-in.
@@ -267,10 +301,13 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
     });
     let consent = connect_then_consent(&w, &mut bob_hub, &url);
     let html = consent.text();
+    let first_consent_of_bob = html.clone();
     for wanted in [
         "viewer-token",
         "<strong>alice</strong>",
-        "0 besides the owner",
+        "1 other person: <strong>admin</strong>",
+        "the members of 1 group: <strong>analysts</strong>",
+        "The Hub's administrators (1) can change it too",
         "octo-bob",
         "<dd>repo</dd>",
         "<dd>read:user</dd>",
@@ -602,6 +639,19 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
     assert_eq!(
         page(&w, "POST", "/auth/integrations/gh/confirm", &bob_hub, None).status,
         303
+    );
+    assert_eq!(code_of(&ask()), "integration.consent_needed");
+    // The consent page he saw before showed his other account: agreeing
+    // to it now stores nothing, and he is shown the page again.
+    let stale = decide_on(&w, &bob_hub, &first_consent_of_bob, "agree");
+    assert_eq!(stale.status, 303, "{}", stale.text());
+    assert!(
+        stale
+            .header("location")
+            .unwrap()
+            .starts_with("/auth/connect?"),
+        "{:?}",
+        stale.header("location")
     );
     assert_eq!(code_of(&ask()), "integration.consent_needed");
     agree_again(&w, &mut bob_hub);

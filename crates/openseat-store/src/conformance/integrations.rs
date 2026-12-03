@@ -312,8 +312,45 @@ pub async fn attachments_and_grants<S: Store>(store: &S) {
     store.insert_integration(&github).await.unwrap();
 
     assert_eq!(store.attachments(team.id).await.unwrap(), []);
+    // Nothing to agree to yet: no attachment, no connection.
+    assert_eq!(
+        store.put_grant(&grant_of(&ada, &team, &github)).await,
+        Err(StoreError::Conflict)
+    );
     let viewer = attachment_of(&team, &github, AttachedAs::Viewer, &bob);
     store.put_attachment(&viewer).await.unwrap();
+    assert_eq!(
+        store.put_grant(&grant_of(&ada, &team, &github)).await,
+        Err(StoreError::Conflict)
+    );
+    let mut ada_github = connection(&ada, &github);
+    // A connection with another account, or other scopes, or that must
+    // be made again, is not what the viewer agreed for.
+    for change in [
+        |c: &mut Connection| c.account_id = "43".to_owned(),
+        |c: &mut Connection| c.granted_scopes = vec!["repo".to_owned(), "gist".to_owned()],
+        |c: &mut Connection| c.state = ConnectionState::ReconnectNeeded,
+    ] {
+        let mut other = ada_github.clone();
+        change(&mut other);
+        other.id = ConnectionId::new();
+        store.delete_connection(ada.id, github.id).await.unwrap();
+        store.put_connection(&other).await.unwrap();
+        assert_eq!(
+            store.put_grant(&grant_of(&ada, &team, &github)).await,
+            Err(StoreError::Conflict)
+        );
+    }
+    ada_github.id = ConnectionId::new();
+    store.delete_connection(ada.id, github.id).await.unwrap();
+    store.put_connection(&ada_github).await.unwrap();
+    // For another owner than the space's.
+    let mut stale_owner = grant_of(&ada, &team, &github);
+    stale_owner.owner_id = ada.id;
+    assert_eq!(
+        store.put_grant(&stale_owner).await,
+        Err(StoreError::Conflict)
+    );
     assert_eq!(
         store.attachment(team.id, github.id).await.unwrap(),
         Some(viewer.clone())
@@ -355,8 +392,23 @@ pub async fn attachments_and_grants<S: Store>(store: &S) {
         AttachedAs::Owner
     );
 
-    // Withdrawing returns the grant once.
+    // Attached another way: a consent given meanwhile stores nothing.
     let third = grant_of(&ada, &team, &github);
+    assert_eq!(store.put_grant(&third).await, Err(StoreError::Conflict));
+    // Detached, then attached again: nothing comes back, nothing stays.
+    store.put_attachment(&viewer).await.unwrap();
+    store.put_grant(&third).await.unwrap();
+    assert!(store.delete_attachment(team.id, github.id).await.unwrap());
+    assert_eq!(store.put_grant(&third).await, Err(StoreError::Conflict));
+    store.put_attachment(&viewer).await.unwrap();
+    assert_eq!(store.grant(ada.id, team.id, github.id).await.unwrap(), None);
+    // Disconnected: the same.
+    store.delete_connection(ada.id, github.id).await.unwrap();
+    assert_eq!(store.put_grant(&third).await, Err(StoreError::Conflict));
+    ada_github.id = ConnectionId::new();
+    store.put_connection(&ada_github).await.unwrap();
+
+    // Withdrawing returns the grant once.
     store.put_grant(&third).await.unwrap();
     assert_eq!(
         store.delete_grant(third.id).await.unwrap(),
@@ -384,7 +436,12 @@ pub async fn what_removes_grants_and_attachments<S: Store>(store: &S) {
     for i in [&github, &gitlab] {
         store.insert_integration(i).await.unwrap();
     }
-    for c in [connection(&ada, &github), connection(&eve, &github)] {
+    for c in [
+        connection(&ada, &github),
+        connection(&eve, &github),
+        connection(&ada, &gitlab),
+        connection(&eve, &gitlab),
+    ] {
         store.put_connection(&c).await.unwrap();
     }
 

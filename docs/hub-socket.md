@@ -206,17 +206,25 @@ the socket.
 ## Consent
 
 The first time an application asks for a viewer's token, the viewer is
-sent to the consent page. It shows the space, its owner and how many other
-people or groups may deploy to it (they control what it does too), the
-viewer's account at the service and the scopes of the connection, with the
-sentence "This space will be able to do everything these scopes allow, as
-you." Agreeing stores a grant; declining stores nothing. Either way the
-browser goes back to the space.
+sent to the consent page. It shows the space and its owner; who else
+controls what the space does: the people and the groups (by name) that
+the owner lets deploy, and how many administrators the Hub has; the
+viewer's account at the service and the scopes of the connection, with
+the sentence "This space will be able to do everything these scopes
+allow, as you." If the Hub cannot read who controls the space, it shows
+no consent page. Agreeing stores a grant; declining stores nothing.
+Either way the browser goes back to the space.
 
 The page cannot be framed. It trusts nothing in its address: it checks the
 signed-in user, that the space may be opened by them, that the integration
 is attached for viewers, that the address belongs to the space, and
-`return`; the form it posts is checked again.
+`return`; the form it posts is checked again. The form also carries the
+account and the version of the connection that the page showed: if the
+viewer connected another account, or the connection's scopes or tokens
+changed, since, agreeing stores nothing and the page is shown again. The
+grant is stored in one step with a check that the integration is still
+attached for viewers and the connection is still the one shown, so a
+detach or a disconnect at the same moment never leaves a grant behind.
 
 A grant ends, and the viewer is asked again, when:
 
