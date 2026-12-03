@@ -404,6 +404,47 @@ async fn spaces_take_turns_when_the_server_is_at_its_limit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_counts_as_one_instance_against_the_host_budget_and_waits_for_room() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    // Every place of the host's budget is taken, as instances take them.
+    let mut held = Vec::new();
+    while let Some(reservation) = hub.dispatcher.reserve_run(0) {
+        held.push(reservation);
+        assert!(held.len() < 100_000, "the budget has no end");
+    }
+    let waiting = request(&hub, space.id).await;
+    for _ in 0..20 {
+        tick(&hub).await;
+    }
+    assert_eq!(
+        hub.deployer.run(waiting.id).await.unwrap().state,
+        RunState::Queued
+    );
+    assert!(hub.fake.running_runs().is_empty());
+
+    // One place is freed: the run takes it and starts.
+    drop(held.pop());
+    for _ in 0..20 {
+        if hub.fake.running_runs().contains(&waiting.id) {
+            break;
+        }
+        tick(&hub).await;
+    }
+    until_running(&hub, waiting.id).await;
+    // While it runs, it holds that place.
+    assert!(hub.dispatcher.reserve_run(0).is_none());
+    hub.fake.end_run(waiting.id, RunEnd::Success, Some(0));
+    assert_eq!(ended(&hub, waiting.id).await.state, RunState::Succeeded);
+    // And gives it back when it is over.
+    hub.until("the run's place to be given back", || async {
+        hub.dispatcher.reserve_run(0).is_some()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_run_is_retried_after_a_wait_that_doubles() {
     let hub = Hub::new().await;
     let space = script(&hub, "nightly", "[job]\nretries = 2\n").await;
