@@ -113,7 +113,7 @@ impl Reply {
 
     pub fn json(&self) -> serde_json::Value {
         serde_json::from_slice(&self.body)
-            .unwrap_or_else(|e| panic!("not JSON ({e}): {}", self.text()))
+            .unwrap_or_else(|e| panic!("not JSON ({e}): {} (headers: {:?})", self.text(), self.headers))
     }
 
     /// The cookies this answer sets, as `name=value`.
