@@ -314,8 +314,12 @@ holds at the moment of the request:
     when it starts it. A run of another version, or one made before a
     secret or a setting changed, keeps the owner's token from every run of
     the space until it ends. So does a unit whose state the Hub does not
-    know: an instance, and a run that was already running when the Hub
-    restarted.
+    know: an instance; a run that was already running when the Hub
+    restarted; and the unit of a run the Hub ended or gave up while it
+    could not stop that unit, until a later stop succeeds or the run's
+    start, its time limit, the grace of a stop and a minute have passed,
+    when the unit has surely ended. This is kept in the database, so it
+    holds across a restart of the Hub.
 
 For example: the owner deployed version 1 and attached the integration; a
 collaborator deploys version 2, starts a run of it that keeps running, and

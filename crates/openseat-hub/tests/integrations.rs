@@ -1198,6 +1198,28 @@ async fn the_owners_token_needs_every_unit_of_the_space_made_from_the_approved_s
         f.app.hub_sockets.release(&unit);
         assert_eq!(ask(sockets[1].clone()).await.0, 200);
     }
+    // A unit of a run that is over but could not be stopped (M2 of the
+    // second review): every socket is refused until it is known to be gone
+    // or its time has passed.
+    {
+        use openseat_store::repo::RunRepo;
+        let stray = model::StrayUnit {
+            run_id: openseat_types::id::RunId::new(),
+            space_id: space.id,
+            instance_id: openseat_types::id::InstanceId::new(),
+            until: now() + 600_000,
+        };
+        f.app.store.put_stray_unit(&stray, now()).await.unwrap();
+        assert_eq!(code(ask(sockets[0].clone()).await), needed);
+        f.app.store.delete_stray_unit(stray.run_id).await.unwrap();
+        assert_eq!(ask(sockets[0].clone()).await.0, 200);
+        let past = model::StrayUnit {
+            until: now() - 1,
+            ..stray
+        };
+        f.app.store.put_stray_unit(&past, now() - 10).await.unwrap();
+        assert_eq!(ask(sockets[0].clone()).await.0, 200);
+    }
     // The space gets another owner (nothing in the Hub does this yet):
     // what the previous owner attached and approved does not count.
     let mut moved = f.app.store.space(space.id).await.unwrap().unwrap();

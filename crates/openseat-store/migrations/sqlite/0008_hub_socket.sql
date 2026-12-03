@@ -50,3 +50,17 @@ CREATE TABLE space_hub (
     approved_by TEXT,
     approved_at INTEGER
 ) STRICT;
+
+-- A unit the Hub stopped looking after while it may still be running: a
+-- run given up, or ended, after its unit could not be stopped. Until the
+-- unit is known to be gone or `until` (its start, its time limit, the
+-- stop's grace and a margin) has passed, it counts as a unit of unknown
+-- state of its space, which withholds the owner's token (B13). Not a
+-- reference: the run's row may be pruned first.
+CREATE TABLE stray_units (
+    run_id TEXT PRIMARY KEY NOT NULL,
+    space_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    until INTEGER NOT NULL
+) STRICT;
+CREATE INDEX stray_units_space_id ON stray_units (space_id);

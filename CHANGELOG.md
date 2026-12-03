@@ -787,7 +787,8 @@ the events and every answer the tests recorded).
   last 15 minutes.
 - The metric `openseat.integration.token_requests`.
 - Migration 8 (`0008_hub_socket.sql`): attached integrations, grants, and
-  each space's self-access and approval.
+  each space's self-access and approval, and units that may still run
+  after their run ended.
 - The helper's protocol is version 2. The helper still answers a request
   of version 1 in version 1, which cannot name a Hub socket directory.
 
@@ -838,6 +839,11 @@ the events and every answer the tests recorded).
 - A run cancelled between being recorded as running and its unit
   existing is stopped once the unit exists: the task that looks after the
   run stops it at each look while its record says cancelled.
+- The unit of a run the Hub gave up or ended without being able to stop
+  it still counts for its space, as a unit of unknown state, until a later
+  stop succeeds or its time limit has surely ended it. Such units are kept
+  in the new table `stray_units` of migration 8, so this holds across a
+  restart.
 
 ### Not in this state
 

@@ -4,7 +4,7 @@ use super::{
     SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt,
     repeated_insert, unmatched, word,
 };
-use crate::model::{Millis, Output, Run, Space};
+use crate::model::{Millis, Output, Run, Space, StrayUnit};
 use crate::repo::{RunRepo, StoreError, StoreResult};
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::id::{DeploymentId, OutputId, RunId, SpaceId};
@@ -428,6 +428,61 @@ impl RunRepo for SqliteStore {
         )
         .await?;
         tx.commit().await.map_err(map_error)
+    }
+
+    async fn put_stray_unit(&self, unit: &StrayUnit, now: Millis) -> StoreResult<()> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        execute(
+            sqlx::query("DELETE FROM stray_units WHERE until <= ?").bind(now),
+            &mut *tx,
+        )
+        .await?;
+        execute(
+            sqlx::query(
+                "INSERT INTO stray_units (run_id, space_id, instance_id, until)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT (run_id) DO UPDATE SET
+                    space_id = excluded.space_id,
+                    instance_id = excluded.instance_id,
+                    until = excluded.until",
+            )
+            .bind(unit.run_id.to_string())
+            .bind(unit.space_id.to_string())
+            .bind(unit.instance_id.to_string())
+            .bind(unit.until),
+            &mut *tx,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)
+    }
+
+    async fn stray_units(&self, space: SpaceId, now: Millis) -> StoreResult<Vec<StrayUnit>> {
+        fetch_list(
+            sqlx::query(
+                "SELECT * FROM stray_units WHERE space_id = ? AND until > ? ORDER BY run_id",
+            )
+            .bind(space.to_string())
+            .bind(now),
+            &self.readers,
+            |row| {
+                Ok(StrayUnit {
+                    run_id: parsed(row, "run_id")?,
+                    space_id: parsed(row, "space_id")?,
+                    instance_id: parsed(row, "instance_id")?,
+                    until: get(row, "until")?,
+                })
+            },
+        )
+        .await
+    }
+
+    async fn delete_stray_unit(&self, run: RunId) -> StoreResult<()> {
+        execute(
+            sqlx::query("DELETE FROM stray_units WHERE run_id = ?").bind(run.to_string()),
+            &self.writer,
+        )
+        .await?;
+        Ok(())
     }
 }
 

@@ -449,6 +449,11 @@ impl FakeBackend {
         self.lock().held_starts = hold;
     }
 
+    /// The stop of this run works again, after [`FakeBackend::fail_stops_of`].
+    pub fn allow_stops_of(&self, run: RunId) {
+        self.lock().stuck_stops.remove(&run);
+    }
+
     /// `run_status` answers with this error from now on; `None` ends it.
     pub fn fail_run_status(&self, error: Option<Error>) {
         self.lock().failing_status = error;

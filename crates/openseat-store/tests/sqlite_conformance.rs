@@ -564,6 +564,7 @@ async fn a_device_code_that_waits_through_the_fifth_migration_gets_its_network_a
         .await
         .unwrap();
     for sql in [
+        "DROP TABLE stray_units",
         "DROP TABLE space_hub",
         "DROP TABLE grants",
         "DROP TABLE space_integrations",
@@ -625,6 +626,7 @@ async fn a_database_of_stage_2a_takes_custom_domains_after_the_sixth_migration()
         .await
         .unwrap();
     for sql in [
+        "DROP TABLE stray_units",
         "DROP TABLE space_hub",
         "DROP TABLE grants",
         "DROP TABLE space_integrations",
@@ -731,6 +733,7 @@ async fn a_database_of_milestone_2b2_takes_the_hub_socket_tables_after_the_eight
         .await
         .unwrap();
     for sql in [
+        "DROP TABLE stray_units",
         "DROP TABLE space_hub",
         "DROP TABLE grants",
         "DROP TABLE space_integrations",

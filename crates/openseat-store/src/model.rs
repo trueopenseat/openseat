@@ -681,6 +681,18 @@ pub struct Run {
     pub node_id: String,
 }
 
+/// A run's unit the Hub stopped looking after while it may still be
+/// running: it could not be stopped. It counts for its space until it is
+/// known to be gone or `until` has passed, after which its own time limit
+/// has surely ended it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StrayUnit {
+    pub run_id: RunId,
+    pub space_id: SpaceId,
+    pub instance_id: InstanceId,
+    pub until: Millis,
+}
+
 /// One published output of a job-kind space.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Output {

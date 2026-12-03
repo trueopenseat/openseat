@@ -513,7 +513,8 @@ async fn owner_token(
 
 /// The state each unit of the space was made from (B13): every unit whose
 /// socket is served, and as unknown every run or instance the Hub knows of
-/// that has no socket served. Units of a space share a user and can reach
+/// that has no socket served, and every unit of a run that is over but
+/// may still be running. Units of a space share a user and can reach
 /// each other's sockets, so each of them counts, whichever socket asks.
 async fn space_units(app: &App, space: &Space) -> Result<Vec<Option<String>>, Refusal> {
     let bound = app.hub_sockets.units_of(space.id);
@@ -530,6 +531,14 @@ async fn space_units(app: &App, space: &Space) -> Result<Vec<Option<String>>, Re
     }
     for instance in crate::api::instances::instances_of(app, space.id) {
         if !served(&instance.id) {
+            states.push(None);
+        }
+    }
+    // Units of runs that are over but could not be stopped, until they are
+    // known to be gone or their time limit has surely ended them (M2 of
+    // the second review).
+    for unit in app.store.stray_units(space.id, app.now()).await? {
+        if !served(&unit.instance_id) {
             states.push(None);
         }
     }

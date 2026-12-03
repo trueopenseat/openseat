@@ -18,7 +18,7 @@ use crate::util::internal;
 use crate::{Deployer, locked};
 use openseat_dispatch::RunReservation;
 use openseat_exec::RunRef;
-use openseat_store::model::{Millis, Output, Run, Space, SpaceKind, Version};
+use openseat_store::model::{Millis, Output, Run, Space, SpaceKind, StrayUnit, Version};
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::LogStream;
 use openseat_types::api::runs::{RunState, RunTrigger};
@@ -702,7 +702,19 @@ impl<S: Store + 'static> Deployer<S> {
                         run_id: run.id,
                         instance_id,
                     };
-                    let _ = inner.backend.stop_run(&target, Duration::ZERO).await;
+                    if inner
+                        .backend
+                        .stop_run(&target, Duration::ZERO)
+                        .await
+                        .is_err()
+                    {
+                        let timeout = self
+                            .context(&run)
+                            .await
+                            .ok()
+                            .map(|context| context.settings.run_timeout.as_std());
+                        self.stray(&run, &target, timeout).await;
+                    }
                     let _ = inner.backend.finish_run(&target, false).await;
                     self.remove_run(&target).await;
                 }
@@ -907,7 +919,14 @@ impl<S: Store + 'static> Deployer<S> {
         let context = match self.context(&run).await {
             Ok(context) => context,
             Err(error) => {
-                let _ = inner.backend.stop_run(&target, Duration::ZERO).await;
+                if inner
+                    .backend
+                    .stop_run(&target, Duration::ZERO)
+                    .await
+                    .is_err()
+                {
+                    self.stray(&run, &target, None).await;
+                }
                 let _ = inner.backend.finish_run(&target, false).await;
                 self.remove_run(&target).await;
                 let _ = self
@@ -1097,6 +1116,10 @@ impl<S: Store + 'static> Deployer<S> {
             .backend
             .stop_run(target, inner.config.runs.stop_grace)
             .await;
+        if stopped.is_err() {
+            self.stray(run, target, Some(context.settings.run_timeout.as_std()))
+                .await;
+        }
         let _ = inner.backend.finish_run(target, false).await;
         self.remove_run(target).await;
         let after = match stopped {
@@ -1114,6 +1137,57 @@ impl<S: Store + 'static> Deployer<S> {
             )
         };
         self.conclude(run, context, ending, None).await;
+    }
+
+    /// Records that the unit of a run the Hub stops looking after may
+    /// still be running, because it could not be stopped (M2 of the second
+    /// review). Its space counts it as a unit of unknown state, which
+    /// withholds the owner's token (B13), until a later stop succeeds or
+    /// until its own time limit has surely ended it: its start, its time
+    /// limit (`run_timeout`, or the longest one a space may set when it is
+    /// not known), the grace of a stop and a margin. The record is in the
+    /// database, so it holds across a restart of the Hub.
+    async fn stray(&self, run: &Run, target: &RunRef, run_timeout: Option<Duration>) {
+        let inner = &self.inner;
+        let timeout =
+            run_timeout.unwrap_or_else(|| inner.config.operator_limits.run_timeout.as_std());
+        let until = run
+            .started_at
+            .unwrap_or_else(|| self.now())
+            .saturating_add(millis(timeout))
+            .saturating_add(millis(inner.config.runs.stop_grace))
+            .saturating_add(UNIT_END_MARGIN);
+        let unit = StrayUnit {
+            run_id: run.id,
+            space_id: run.space_id,
+            instance_id: target.instance_id.clone(),
+            until,
+        };
+        if let Err(e) = inner.store.put_stray_unit(&unit, self.now()).await {
+            tracing::warn!(run = %run.id, "a unit that may still run was not recorded: {e}");
+        }
+        // Tried again, each time after twice as long: once the unit is
+        // stopped it no longer counts.
+        let (deployer, target) = (self.clone(), target.clone());
+        tokio::spawn(async move {
+            let inner = &deployer.inner;
+            let mut wait = inner.config.runs.remove_backoff.max(Duration::from_secs(1));
+            loop {
+                inner.clock.sleep(wait).await;
+                if inner.jobs.released.load(Ordering::SeqCst) || deployer.now() >= until {
+                    return;
+                }
+                let stopped = inner
+                    .backend
+                    .stop_run(&target, inner.config.runs.stop_grace)
+                    .await;
+                if stopped.is_ok() {
+                    let _ = inner.store.delete_stray_unit(target.run_id).await;
+                    return;
+                }
+                wait = wait.saturating_mul(2).min(Duration::from_secs(300));
+            }
+        });
     }
 
     async fn launch(&self, run: &Run, target: &RunRef, context: &Context) -> Result<()> {

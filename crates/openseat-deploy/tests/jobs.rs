@@ -1112,6 +1112,35 @@ async fn a_run_given_up_while_its_unit_may_still_run_is_not_retried_and_publishe
     assert!(message.contains("is not tried again"), "{message}");
     assert!(message.contains("could not be stopped either"), "{message}");
     assert!(message.contains("its output is not published"), "{message}");
+    // Its space keeps counting the unit, which may still be running, until
+    // its time limit has surely ended it (M2 of the second review); in the
+    // database, so that a Hub that restarts counts it too.
+    let stray = hub.store.stray_units(space.id, hub.now()).await.unwrap();
+    assert_eq!(
+        stray.iter().map(|u| u.run_id).collect::<Vec<_>>(),
+        [going.id],
+        "{stray:?}"
+    );
+    assert_eq!(Some(&stray[0].instance_id), run.instance_id.as_ref());
+    let bound = run.started_at.unwrap()
+        + i64::try_from(
+            openseat_types::settings::OperatorLimits::default()
+                .run_timeout
+                .as_millis(),
+        )
+        .unwrap();
+    assert!(
+        stray[0].until > run.started_at.unwrap() + 60_000,
+        "{stray:?}"
+    );
+    assert!(stray[0].until <= bound + 3_600_000, "{stray:?}");
+    assert!(
+        hub.store
+            .stray_units(space.id, stray[0].until)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     // Its unit goes on, and the run is not started a second time beside
     // it: `retries` does not apply to a run that may still be running.
     hub.fake.fail_run_status(None);
@@ -1150,6 +1179,24 @@ async fn a_run_given_up_while_its_unit_may_still_run_is_not_retried_and_publishe
         !kept.is_empty() && kept.iter().all(|keep| !keep),
         "{kept:?}"
     );
+    // Once a stop works, the unit is known to be gone and no longer counts.
+    assert!(
+        !hub.store
+            .stray_units(space.id, hub.now())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    hub.fake.allow_stops_of(going.id);
+    hub.until("the stray unit to be forgotten", || async {
+        tick(&hub).await;
+        hub.store
+            .stray_units(space.id, hub.now())
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1691,6 +1738,62 @@ async fn a_restarted_hub_serves_the_output_and_ends_a_render_left_behind() {
     assert_eq!(hub.active_version(space.id).await.id, version.id);
     assert_eq!(page(&hub, space.id, "index.html"), "one");
     assert_eq!(state(&hub, space.id).await, SpaceState::Ready);
+}
+
+/// M2 of the second review: a render left behind whose unit cannot be
+/// stopped keeps counting for its space after its run has ended, also
+/// across a further restart of the Hub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_render_left_behind_that_cannot_be_stopped_still_counts_for_its_space() {
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    hub.begin(space.id, &document_files(&project, "# Two\n"))
+        .await;
+    hub.until("the render to start", || async {
+        hub.fake.running_runs().len() == 1
+    })
+    .await;
+    let render = hub.fake.running_runs()[0];
+    hub.fake.fail_stops_of(render);
+
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    let report = hub.deployer.resume_runs().await.unwrap();
+    assert_eq!(report.abandoned, vec![render]);
+    let run = hub.deployer.run(render).await.unwrap();
+    assert!(run.state.is_terminal(), "{run:?}");
+    assert!(hub.fake.running_runs().contains(&render));
+    let stray = |hub: &Hub| {
+        let store = hub.store.clone();
+        let now = hub.now();
+        async move {
+            store
+                .stray_units(space.id, now)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|u| u.run_id)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(stray(&hub).await, [render]);
+
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    hub.deployer.resume_runs().await.unwrap();
+    assert_eq!(stray(&hub).await, [render]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

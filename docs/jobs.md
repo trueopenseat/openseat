@@ -232,7 +232,11 @@ message says "given up and is not tried again" and either "it was stopped"
 or "it could not be stopped either, so it may still be running until its
 time limit; its output is not published". `systemctl list-units
 'openseat-r-*'` on the host shows such a unit while it runs; it can be
-stopped with `systemctl stop`. Its directory is removed by the hourly pass
+stopped with `systemctl stop`. Until the Hub has stopped it (it keeps
+trying) or its time limit has surely ended it, such a unit counts as a
+unit of its space whose state the Hub does not know, so the space gets no
+owner's token from an integration ([hub-socket.md](./hub-socket.md#the-owners-approval));
+this holds across a restart of the Hub. Its directory is removed by the hourly pass
 once the unit has ended (see below).
 
 ### Directories of runs that are left behind

@@ -18,7 +18,7 @@ use crate::model::{
     DeviceCode, DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit, Environment,
     EnvironmentState, Grant, Group, Identity, IdentityId, Integration, Lease, LoginAttempt,
     LoginReservation, Millis, Output, Principal, ProviderRecord, Run, SealedTokens, Secret,
-    SecretChange, Session, Source, Space, SpaceHub, Token, User, Version,
+    SecretChange, Session, Source, Space, SpaceHub, StrayUnit, Token, User, Version,
 };
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::runs::RunState;
@@ -817,6 +817,25 @@ pub trait RunRepo: Send + Sync {
 
     /// Deletes an output that is not current. `InUse` if it is.
     fn delete_output(&self, id: OutputId) -> impl Future<Output = StoreResult<()>> + Send;
+
+    /// Records a unit that may still be running though its run is over,
+    /// or replaces the record of the same run. Records whose time has
+    /// passed by `now` are deleted at the same time.
+    fn put_stray_unit(
+        &self,
+        unit: &StrayUnit,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+
+    /// The stray units of a space whose time has not passed by `now`.
+    fn stray_units(
+        &self,
+        space: SpaceId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<StrayUnit>>> + Send;
+
+    /// Forgets the stray unit of a run, once it is known to be gone.
+    fn delete_stray_unit(&self, run: RunId) -> impl Future<Output = StoreResult<()>> + Send;
 }
 
 /// Integrations, connections and sources (stage 2b).

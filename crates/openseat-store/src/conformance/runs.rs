@@ -1,7 +1,7 @@
 //! Runs, outputs and the pointer to a space's current output.
 
 use super::{T0, bundle, deployment, space, user, version};
-use crate::model::{Bundle, Output, Run, Space, SpaceKind, User, Version};
+use crate::model::{Bundle, Output, Run, Space, SpaceKind, StrayUnit, User, Version};
 use crate::repo::{Store, StoreError};
 use openseat_types::ErrorCode;
 use openseat_types::api::runs::{RunState, RunTrigger};
@@ -489,4 +489,41 @@ pub async fn pruning_runs<S: Store>(store: &S) {
     );
     assert!(store.run(retry.id).await.unwrap().is_some());
     assert!(store.run(all[0].id).await.unwrap().is_some());
+}
+
+/// Units that may still run after their run is over: kept until they are
+/// known to be gone or their time has passed.
+pub async fn stray_units<S: Store>(store: &S) {
+    let w = world(store).await;
+    let unit = |until| StrayUnit {
+        run_id: RunId::new(),
+        space_id: w.report.id,
+        instance_id: InstanceId::new(),
+        until,
+    };
+    let (early, late) = (unit(T0 + 100), unit(T0 + 1_000));
+    store.put_stray_unit(&early, T0).await.unwrap();
+    store.put_stray_unit(&late, T0).await.unwrap();
+    assert_eq!(
+        store.stray_units(w.report.id, T0).await.unwrap(),
+        vec![early.clone(), late.clone()]
+    );
+    // Past its time a unit no longer counts.
+    assert_eq!(
+        store.stray_units(w.report.id, T0 + 100).await.unwrap(),
+        vec![late.clone()]
+    );
+    // Recorded again for the same run: replaced.
+    let longer = StrayUnit {
+        until: T0 + 5_000,
+        ..late.clone()
+    };
+    store.put_stray_unit(&longer, T0 + 200).await.unwrap();
+    assert_eq!(
+        store.stray_units(w.report.id, T0).await.unwrap(),
+        vec![longer.clone()],
+        "the record past its time was deleted"
+    );
+    store.delete_stray_unit(longer.run_id).await.unwrap();
+    assert!(store.stray_units(w.report.id, T0).await.unwrap().is_empty());
 }
