@@ -216,9 +216,12 @@ impl Policy<'_> {
                 "`{name}` is the Hub's own host, or a name under it; a space cannot be served there"
             ));
         }
-        if self.content_host == Some(name.as_str()) {
+        if let Some(host) = self.content_host
+            && name.is_at_or_under(host)
+        {
             return invalid(format!(
-                "`{name}` is the content host, where spaces are served under a path"
+                "`{name}` is the content host, where spaces are served under a path, or a \
+                 name under it"
             ));
         }
         if let Some(domain) = self.content_domain
@@ -514,8 +517,11 @@ mod tests {
             code(p.check("apps.example-apps.com", true)),
             ErrorCode::AddressInvalidDomain
         );
-        // Below the content host is another host, and allowed.
-        assert!(p.check("a.apps.example-apps.com", true).is_ok());
+        // A page below the content host could set cookies for it.
+        assert_eq!(
+            code(p.check("a.apps.example-apps.com", true)),
+            ErrorCode::AddressInvalidDomain
+        );
     }
 
     #[test]

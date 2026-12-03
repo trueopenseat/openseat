@@ -619,6 +619,11 @@ sessions, against the real programs.
 
 #### Changed after the review
 
+- A name under the content host of `host` mode cannot be attached: a page
+  there could set cookies for the content host. When the last domain of a
+  space is removed, its addresses on the content host are opened before
+  the proxy serves them again, so a WebSocket that arrives at that moment
+  is not dropped.
 - In `host` mode the content host's origin is no longer an own origin of a
   space with a domain: a page of another space there cannot send it
   credentialed requests or open a WebSocket at its domain.

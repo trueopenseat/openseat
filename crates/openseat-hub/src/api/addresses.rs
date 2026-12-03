@@ -173,6 +173,26 @@ pub async fn remove(
         .deployer
         .remove_address(granted.space.id, caller.user_id(), &value)
         .await;
+    // In `host` mode, once the last domain is gone the space is served on
+    // the content host again. Its addresses there are opened before what
+    // is cached is dropped: until then the proxy still refuses them, so
+    // nothing that arrives in between meets a closed address.
+    if removed.is_ok()
+        && let Some(address) = &before
+        && address.kind == AddressKind::Domain
+        && app.config.content.mode == ContentMode::Host
+    {
+        let left = app
+            .deployer
+            .addresses(granted.space.id)
+            .await
+            .unwrap_or_default();
+        if !left.is_empty() && !left.iter().any(|a| a.kind == AddressKind::Domain) {
+            for address in &left {
+                app.open_addresses.reopen(address.id);
+            }
+        }
+    }
     // Whatever the answer, what is cached about the address is dropped:
     // a removed alias or domain stops serving at once.
     app.address_changed(&granted.space, &value);
@@ -181,20 +201,6 @@ pub async fn remove(
     // address is not this space's, and may be another's tomorrow.
     if let Some(address) = before {
         app.open_addresses.close(address.id);
-        // In `host` mode, once the last domain is gone the space is
-        // served on the content host again.
-        if address.kind == AddressKind::Domain && app.config.content.mode == ContentMode::Host {
-            let left = app
-                .deployer
-                .addresses(granted.space.id)
-                .await
-                .unwrap_or_default();
-            if !left.is_empty() && !left.iter().any(|a| a.kind == AddressKind::Domain) {
-                for address in &left {
-                    app.open_addresses.reopen(address.id);
-                }
-            }
-        }
     }
     Ok(no_content())
 }
