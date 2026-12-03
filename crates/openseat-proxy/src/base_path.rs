@@ -18,14 +18,16 @@ pub fn set(headers: &mut HeaderMap, name: &str, prefix: &str) {
     if base_path_header_refused(name).is_some() {
         return;
     }
-    let (Ok(name), Ok(value)) = (
-        HeaderName::from_bytes(name.as_bytes()),
-        HeaderValue::from_str(prefix),
-    ) else {
+    let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else {
         return;
     };
-    // `insert` replaces every value the request had under the name.
-    headers.insert(name, value);
+    // The client's values go first, whatever becomes of the Hub's: a
+    // prefix that cannot be a header value leaves no header, not the
+    // client's.
+    headers.remove(&name);
+    if let Ok(value) = HeaderValue::from_str(prefix) {
+        headers.insert(name, value);
+    }
 }
 
 #[cfg(test)]
@@ -81,5 +83,11 @@ mod tests {
         let mut headers = HeaderMap::new();
         set(&mut headers, "X-Script-Name", "/s/a\r\nHost: evil");
         assert!(headers.is_empty());
+        // And what the client sent under the name does not stay in its
+        // place.
+        headers.append("x-script-name", HeaderValue::from_static("/admin"));
+        headers.append("x-script-name", HeaderValue::from_static("/other"));
+        set(&mut headers, "X-Script-Name", "/s/a\r\nHost: evil");
+        assert!(headers.is_empty(), "{headers:?}");
     }
 }

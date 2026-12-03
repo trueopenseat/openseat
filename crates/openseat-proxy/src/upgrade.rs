@@ -168,6 +168,8 @@ struct Open {
     /// Addresses that were closed, oldest first. An address's id is never
     /// used again, so a closed address stays closed.
     closed: std::collections::VecDeque<AddressId>,
+    /// The same addresses, to look one up without reading the queue.
+    closed_set: std::collections::HashSet<AddressId>,
 }
 
 /// The aliases that have WebSockets open, so that removing an alias can
@@ -189,9 +191,11 @@ impl OpenAddresses {
     pub fn close(&self, address: AddressId) {
         let closer = {
             let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if !open.closed.contains(&address) {
-                if open.closed.len() >= REMEMBERED {
-                    open.closed.pop_front();
+            if open.closed_set.insert(address) {
+                if open.closed.len() >= REMEMBERED
+                    && let Some(oldest) = open.closed.pop_front()
+                {
+                    open.closed_set.remove(&oldest);
                 }
                 open.closed.push_back(address);
             }
@@ -205,7 +209,7 @@ impl OpenAddresses {
 
     pub(crate) fn watch(&self, address: AddressId) -> Arc<Closer> {
         let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if open.closed.contains(&address) {
+        if open.closed_set.contains(&address) {
             // Closed before the WebSocket was open: it ends at once.
             return Arc::new(Closer {
                 closed: AtomicBool::new(true),
@@ -464,5 +468,9 @@ mod open_addresses_tests {
         let inner = open.0.lock().unwrap();
         assert_eq!(inner.closed.len(), REMEMBERED);
         assert!(!inner.closed.contains(&first));
+        // The set holds what the queue holds.
+        assert_eq!(inner.closed_set.len(), REMEMBERED);
+        assert!(!inner.closed_set.contains(&first));
+        assert!(inner.closed.iter().all(|id| inner.closed_set.contains(id)));
     }
 }
