@@ -199,6 +199,7 @@ impl Dispatcher {
                         started: now,
                         launched: true,
                         busy: false,
+                        stop_sent: false,
                         asked: Asked::Status,
                         readiness_passed: false,
                         next_check: now,

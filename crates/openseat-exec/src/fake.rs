@@ -118,6 +118,8 @@ pub enum Call {
     Probe {
         instance: InstanceId,
         path: String,
+        /// The longest the request might take.
+        timeout: Duration,
     },
     Connect {
         instance: InstanceId,
@@ -205,6 +207,8 @@ struct Inner {
     prepare_error: Option<Error>,
     /// Paths whose probes fail whatever the instance does.
     failing_paths: Vec<String>,
+    /// Paths whose probes are not answered until they are let go.
+    held_paths: Vec<String>,
     prepared: Vec<EnvironmentSpec>,
     spaces: Vec<SpaceId>,
     run_behaviour: RunBehaviour,
@@ -249,6 +253,7 @@ impl FakeBackend {
                 handler: http_handler(200, "ok"),
                 prepare_error: None,
                 failing_paths: Vec::new(),
+                held_paths: Vec::new(),
                 prepared: Vec::new(),
                 spaces: Vec::new(),
                 run_behaviour: RunBehaviour::succeeds(&[("index.html", "<p>fake</p>")]),
@@ -274,6 +279,17 @@ impl FakeBackend {
         inner.failing_paths.retain(|p| p != path);
         if fail {
             inner.failing_paths.push(path.to_owned());
+        }
+    }
+
+    /// Leaves every probe of `path` unanswered, as an instance does that
+    /// accepts the request and says nothing, until it is let go with
+    /// `false`. A probe that is held looks again every millisecond.
+    pub fn hold_probes_of(&self, path: &str, hold: bool) {
+        let mut inner = self.lock();
+        inner.held_paths.retain(|p| p != path);
+        if hold {
+            inner.held_paths.push(path.to_owned());
         }
     }
 
@@ -550,11 +566,15 @@ impl Backend for FakeBackend {
     }
 
     async fn probe(&self, instance: &InstanceRef, check: &Check) -> ProbeResult {
-        let mut inner = self.lock();
-        inner.calls.push(Call::Probe {
+        self.lock().calls.push(Call::Probe {
             instance: instance.instance_id.clone(),
             path: check.path.clone(),
+            timeout: check.timeout,
         });
+        while self.lock().held_paths.contains(&check.path) {
+            tokio::task::yield_now().await;
+        }
+        let mut inner = self.lock();
         let failing = inner.failing_paths.contains(&check.path);
         let Some(found) = inner.instances.get_mut(&instance.instance_id) else {
             return ProbeResult::Failed("no such instance".to_owned());

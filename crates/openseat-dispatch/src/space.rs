@@ -90,6 +90,9 @@ pub(crate) struct Shared {
     handled: AtomicU64,
     /// Becomes true when a removed space has no instance left.
     pub gone: watch::Sender<bool>,
+    /// The checks that are under way, by instance: a stop of the
+    /// instance ends its check, whose answer nobody waits for any more.
+    checks: Mutex<std::collections::HashMap<InstanceId, tokio::task::AbortHandle>>,
 }
 
 impl Shared {
@@ -101,6 +104,7 @@ impl Shared {
             pokes: AtomicU64::new(0),
             handled: AtomicU64::new(0),
             gone: watch::channel(false).0,
+            checks: Mutex::default(),
         })
     }
 
@@ -556,7 +560,33 @@ pub(crate) async fn drive(shared: Arc<Shared>, ctx: Arc<Ctx>, registry: Weak<Reg
         };
         for effect in effects {
             ctx.in_flight.fetch_add(1, Ordering::SeqCst);
-            tokio::spawn(run_effect(Arc::clone(&ctx), Arc::clone(&shared), effect));
+            let flying = InFlight {
+                ctx: Arc::clone(&ctx),
+                shared: Arc::clone(&shared),
+            };
+            let checked = match &effect {
+                Effect::Check { instance, .. } => Some(instance.instance_id.clone()),
+                Effect::Stop { instance, .. } => {
+                    let under_way = shared
+                        .checks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&instance.instance_id);
+                    if let Some(check) = under_way {
+                        check.abort();
+                    }
+                    None
+                }
+                Effect::Start { .. } => None,
+            };
+            let task = tokio::spawn(run_effect(flying, effect));
+            if let Some(instance) = checked {
+                shared
+                    .checks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(instance, task.abort_handle());
+            }
         }
         shared.handled.store(seen, Ordering::SeqCst);
         if gone {
@@ -584,8 +614,31 @@ pub(crate) async fn drive(shared: Arc<Shared>, ctx: Arc<Ctx>, registry: Weak<Reg
     }
 }
 
+/// One backend call that is under way. When it ends, by its answer or
+/// because it was given up, the space is poked and the call stops
+/// counting.
+struct InFlight {
+    ctx: Arc<Ctx>,
+    shared: Arc<Shared>,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        // Poke before the call stops counting as in flight, so that the
+        // dispatcher never looks settled in between.
+        self.shared.poke();
+        self.ctx.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Makes one backend call and applies its result.
-async fn run_effect(ctx: Arc<Ctx>, shared: Arc<Shared>, effect: Effect) {
+async fn run_effect(flying: InFlight, effect: Effect) {
+    let ctx = Arc::clone(&flying.ctx);
+    let shared = Arc::clone(&flying.shared);
+    let checked = match &effect {
+        Effect::Check { instance, .. } => Some(instance.instance_id.clone()),
+        _ => None,
+    };
     let outcome = match effect {
         Effect::Start {
             instance,
@@ -631,15 +684,19 @@ async fn run_effect(ctx: Arc<Ctx>, shared: Arc<Shared>, effect: Effect) {
             }
         }
     };
+    if let Some(instance) = checked {
+        shared
+            .checks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&instance);
+    }
     {
         let mut core = shared.lock();
         let now = ctx.clock.now();
         core.apply(outcome, now);
     }
-    // Poke before the call stops counting as in flight, so that the
-    // dispatcher never looks settled in between.
-    shared.poke();
-    ctx.in_flight.fetch_sub(1, Ordering::SeqCst);
+    drop(flying);
 }
 
 async fn last_output(ctx: &Ctx, instance: &InstanceRef) -> Vec<String> {

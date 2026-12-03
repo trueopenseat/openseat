@@ -59,6 +59,9 @@ pub(crate) struct Instance {
     pub launched: bool,
     /// A check or a stop is in flight.
     pub busy: bool,
+    /// A stop was sent and has not been answered. A check that was
+    /// under way when it was sent no longer counts.
+    pub stop_sent: bool,
     /// What the check in flight asks, beyond the status.
     pub asked: Asked,
     /// The readiness check has passed; the warm-up request, if the plan
@@ -184,6 +187,7 @@ impl SpaceCore {
             started: now,
             launched: false,
             busy: false,
+            stop_sent: false,
             asked: Asked::Status,
             readiness_passed: false,
             next_check: now,
@@ -230,13 +234,22 @@ impl SpaceCore {
                     if now.saturating_sub(instance.started) >= limit {
                         Todo::Crash(Some(ErrorCode::InstanceReadinessTimeout), "startup_timeout")
                     } else if instance.launched && due {
+                        // No request outlasts the time the instance has
+                        // left to become ready.
+                        let left = Duration::from_millis(
+                            limit.saturating_sub(now.saturating_sub(instance.started)),
+                        );
+                        let within = |mut check: Check| {
+                            check.timeout = check.timeout.min(left);
+                            check
+                        };
                         match spec.and_then(|s| s.warmup.as_ref()) {
                             Some(warmup) if instance.readiness_passed => {
-                                Todo::Check(Asked::Warmup, Some(Check::from_warmup(warmup)))
+                                Todo::Check(Asked::Warmup, Some(within(Check::from_warmup(warmup))))
                             }
                             _ => Todo::Check(
                                 Asked::Readiness,
-                                spec.map(|s| Check::from_readiness(&s.readiness)),
+                                spec.map(|s| within(Check::from_readiness(&s.readiness))),
                             ),
                         }
                     } else {
@@ -275,7 +288,14 @@ impl SpaceCore {
                         Todo::Nothing
                     }
                 }
-                InstanceState::Stopping | InstanceState::Crashed if instance.launched && due => {
+                // A stop does not wait for a check that is under way: a
+                // warm-up request may take minutes. It waits only for
+                // its own retry.
+                InstanceState::Stopping | InstanceState::Crashed
+                    if instance.launched
+                        && !instance.stop_sent
+                        && (instance.busy || now >= instance.next_check) =>
+                {
                     Todo::SendStop
                 }
                 _ => Todo::Nothing,
@@ -321,6 +341,7 @@ impl SpaceCore {
         };
         if let Some(instance) = self.instances.get_mut(id) {
             instance.busy = true;
+            instance.stop_sent = true;
         }
         self.effects.push(effect);
     }
@@ -376,6 +397,10 @@ impl SpaceCore {
         let Some(instance) = self.instances.get(id) else {
             return;
         };
+        if instance.stop_sent {
+            // The answer of a check that a stop overtook.
+            return;
+        }
         let spec = self.spec_of(instance);
         let allowed = spec.map_or(3, |s| s.settings.health_failures);
         let interval = match instance.state {
@@ -481,6 +506,7 @@ impl SpaceCore {
             return;
         };
         instance.busy = false;
+        instance.stop_sent = false;
         self.rollout_output(id, tail);
         let Some(instance) = self.instances.get_mut(id) else {
             return;

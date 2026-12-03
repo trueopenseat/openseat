@@ -179,3 +179,109 @@ async fn a_draining_instance_is_not_asked_the_health_check() {
     assert!(!asked_of_first);
     drop(lease);
 }
+
+/// Yields until `done` says so; for the moments in which a call to the
+/// backend is under way and the dispatcher cannot settle.
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..100_000 {
+        if done() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("never: {what}");
+}
+
+fn stops(h: &Hub) -> usize {
+    h.fake
+        .calls()
+        .into_iter()
+        .filter(|call| matches!(call, Call::Stop { .. }))
+        .count()
+}
+
+/// A warm-up request may take minutes. An instance that is to be stopped
+/// meanwhile is stopped at once: the stop does not wait for the answer.
+#[tokio::test]
+async fn a_space_removed_while_a_warm_up_request_is_unanswered_has_its_instance_stopped_at_once() {
+    let h = Hub::new();
+    let mut app = App::request().with_warmup("/warm");
+    app.warmup.as_mut().unwrap().timeout =
+        Some(openseat_types::units::Duration::from_millis(600_000));
+    h.fake.hold_probes_of("/warm", true);
+    let _change = h.d.set_spec(app.space, app.spec("h1"), Gate::Deploy);
+    until("the warm-up request is sent", || {
+        probed(&h).contains(&"/warm".to_owned())
+    })
+    .await;
+    assert_eq!(h.in_state(app.space, InstanceState::Starting).len(), 1);
+    assert_eq!(stops(&h), 0);
+    // No time passes: the clock is not moved.
+    h.d.remove_space(app.space).await;
+    h.settle().await;
+    assert_eq!(stops(&h), 1);
+    assert!(h.live(app.space).is_empty());
+    assert_eq!(h.fake.instance_count(), 0);
+    // The request that was given up is not answered into anything.
+    h.fake.hold_probes_of("/warm", false);
+    h.run(secs(5)).await;
+    assert_eq!(stops(&h), 1);
+}
+
+/// The same for a health check that is under way when the instance's
+/// user is dropped or the instance otherwise stops: here, a new spec with
+/// no lease on the old instance.
+#[tokio::test]
+async fn an_instance_that_is_replaced_while_its_health_check_is_unanswered_is_stopped_at_once() {
+    let h = Hub::new();
+    let app = App::request().with_health("/healthz", secs(1));
+    let first = deployed(&h, &app, "h1").await;
+    h.fake.hold_probes_of("/healthz", true);
+    h.clock.advance(secs(1));
+    h.d.poke_all();
+    until("the health check is sent", || {
+        probed(&h).contains(&"/healthz".to_owned())
+    })
+    .await;
+    assert_eq!(stops(&h), 0);
+    h.d.remove_space(app.space).await;
+    h.settle().await;
+    assert_eq!(stops(&h), 1);
+    assert_eq!(h.state_of(app.space, &first), None);
+}
+
+/// A request of a starting instance never has longer than what is left
+/// of `startup_timeout`.
+#[tokio::test]
+async fn a_warm_up_request_has_no_longer_than_what_is_left_of_the_startup_timeout() {
+    let h = Hub::new();
+    let mut app = App::request().with_warmup("/warm").tune(|s| {
+        s.capacity.startup_timeout = Some(openseat_types::units::Duration::from_millis(20_000))
+    });
+    app.warmup.as_mut().unwrap().timeout =
+        Some(openseat_types::units::Duration::from_millis(600_000));
+    h.fake.push_behaviour(Behaviour::ReadyAfterProbes(3));
+    let _change = h.d.set_spec(app.space, app.spec("h1"), Gate::Deploy);
+    h.settle().await;
+    h.run(secs(5)).await;
+    let timeouts: Vec<(String, std::time::Duration)> = h
+        .fake
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::Probe { path, timeout, .. } => Some((path, timeout)),
+            _ => None,
+        })
+        .collect();
+    let (_, warmup) = timeouts
+        .iter()
+        .find(|(path, _)| path == "/warm")
+        .expect("the warm-up request was sent");
+    // Three seconds of readiness checks had passed.
+    assert!(
+        *warmup <= secs(17) && *warmup >= secs(10),
+        "the warm-up had {warmup:?}"
+    );
+    // No readiness check had longer than the whole.
+    assert!(timeouts.iter().all(|(_, t)| *t <= secs(20)), "{timeouts:?}");
+}
