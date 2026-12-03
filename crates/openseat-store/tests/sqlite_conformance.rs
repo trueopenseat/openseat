@@ -333,7 +333,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     stage_1_database(&path).await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 4);
+    assert_eq!(SqliteStore::schema_version(), 5);
 
     // Every row is as it was.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
@@ -486,7 +486,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(applied, [1, 2, 3, 4]);
+    assert_eq!(applied, [1, 2, 3, 4, 5]);
     let broken = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&pool)
         .await
@@ -538,4 +538,40 @@ async fn a_migration_that_would_break_a_reference_changes_nothing() {
         .unwrap();
     assert!(!columns.contains(&"source".to_owned()));
     pool.close().await;
+}
+
+#[tokio::test]
+async fn a_device_code_that_waits_through_the_fifth_migration_gets_its_network_as_its_prefix() {
+    use openseat_store::repo::ProviderRepo;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    SqliteStore::open(&path, NOW).await.unwrap().close().await;
+    // The database as the fourth migration left it, with a code waiting.
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    for sql in [
+        "DROP INDEX device_codes_pending_prefix",
+        "ALTER TABLE device_codes DROP COLUMN client_prefix",
+        "DELETE FROM schema_migrations WHERE number = 5",
+        "INSERT INTO device_codes (id, created_at, updated_at, revision, device_code_hash,
+            user_code_hash, label, client_addr, client_net, scopes, user_id, state,
+            last_polled_at, expires_at)
+         VALUES ('018f0000-0000-7000-8000-0000000000d1', 1, 1, 1, 'device-hash',
+            'user-hash', 'laptop', '2001:db8:1:2::7', '2001:db8:1:2::/64', '[\"read\"]',
+            NULL, 'pending', NULL, 600001)",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    let code = store
+        .device_code_by_user_code("user-hash")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(code.client_net, "2001:db8:1:2::/64");
+    assert_eq!(code.client_prefix, "2001:db8:1:2::/64");
+    assert_eq!(code.revision, 1);
 }

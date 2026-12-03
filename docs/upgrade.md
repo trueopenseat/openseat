@@ -149,6 +149,11 @@ What happens, and what the test checks:
     every space of before has its address and that a content session of
     before is still good there. A browser that was in the middle of opening a space while the Hub was
     upgraded is refused once and must open the space again.
+    The fifth migration, `0005_device_prefix.sql`, adds to each waiting
+    sign-in of `openseat login` the wider network it was asked from. A
+    sign-in that waits while the Hub is upgraded counts on its own network
+    until it expires, ten minutes at most
+    (`a_device_code_that_waits_through_the_fifth_migration_gets_its_network_as_its_prefix`).
 *   **The configuration and the keys are untouched**: content, owner, mode
     and time of change of every file under `/etc/openseat`.
 *   **The new Hub works with the new helper**: a second version of the

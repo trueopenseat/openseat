@@ -37,6 +37,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         4,
         include_str!("../../migrations/sqlite/0004_addresses.sql"),
     ),
+    (
+        5,
+        include_str!("../../migrations/sqlite/0005_device_prefix.sql"),
+    ),
 ];
 
 /// A store over one SQLite file.

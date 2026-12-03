@@ -136,6 +136,7 @@ pub(crate) fn device_code(device_hash: &str, user_hash: &str) -> DeviceCode {
         label: "ada's laptop".to_owned(),
         client_addr: "192.0.2.7".parse().expect("an address"),
         client_net: "192.0.2.7".to_owned(),
+        client_prefix: "192.0.2.0/24".to_owned(),
         scopes: vec!["read".to_owned(), "deploy".to_owned(), "run".to_owned()],
         user_id: None,
         state: DeviceCodeState::Pending,

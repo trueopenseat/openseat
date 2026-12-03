@@ -199,7 +199,9 @@ pub async fn device_codes_started_at_one_moment_stay_within_the_limit<
         since: T0,
         max_from_net: 3,
         max_pending_from_net: 1000,
+        max_pending_from_prefix: 1000,
         max_pending: 1000,
+        may_evict: true,
     };
     let mut starters = Vec::new();
     for n in 0..WRITERS * 4 {
@@ -207,6 +209,7 @@ pub async fn device_codes_started_at_one_moment_stay_within_the_limit<
         starters.push(tokio::spawn(async move {
             let code = DeviceCode {
                 client_net: "2001:db8:1:2::/64".to_owned(),
+                client_prefix: "2001:db8:1::/48".to_owned(),
                 ..device_code(&format!("device-{n}"), &format!("user-{n}"))
             };
             store.start_device_code(&code, T0, limit).await.unwrap()
@@ -220,6 +223,7 @@ pub async fn device_codes_started_at_one_moment_stay_within_the_limit<
                 stored += 1;
             }
             DeviceStart::TooManyFromNet => {}
+            DeviceStart::Busy => panic!("the limit on pending codes was not reached"),
         }
     }
     assert_eq!(stored, 3);

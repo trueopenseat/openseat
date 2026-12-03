@@ -88,8 +88,10 @@ user name.
 
 The same code answers too many wrong codes on the page of `openseat login`,
 too many sign-ins started from one address (through a provider: 300 a
-minute; from the CLI: 10 in 10 minutes, and 10 waiting for approval).
-Wait and try again. Everyone
+minute; from the CLI: 10 in 10 minutes, and 10 waiting for approval, 100
+for a /24 or /48 network), and a server whose places for waiting CLI
+sign-ins are full (see the event `device.pending_full` and
+[sign-in.md](./sign-in.md)). Wait and try again. Everyone
 behind one gateway has the same address for the Hub: if several hundred
 people behind one start provider sign-ins within the same minute, some of
 them see this for the rest of that minute.

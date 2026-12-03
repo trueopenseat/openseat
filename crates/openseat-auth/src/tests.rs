@@ -2572,16 +2572,13 @@ async fn whoever_fills_the_places_of_pending_device_codes_does_not_keep_a_newcom
         label: "laptop".into(),
         scopes: None,
     };
-    // One party with many networks takes every place, ten per network.
+    // One party with many networks takes every place, ten per network,
+    // each network in a /48 of its own.
     let nets = MAX_PENDING / MAX_PENDING_PER_NET;
     let mut oldest = None;
     for net in 0..nets {
         for n in 0..MAX_PENDING_PER_NET {
-            let from = addr(&format!(
-                "2001:db8:{:x}:{:x}::{n:x}",
-                net >> 16,
-                net & 0xffff
-            ));
+            let from = addr(&format!("2001:db8:{net:x}::{n:x}"));
             let started = hub.auth.device_start(&request, from).await.unwrap();
             oldest.get_or_insert(started.device_code);
         }
@@ -2618,6 +2615,113 @@ async fn whoever_fills_the_places_of_pending_device_codes_does_not_keep_a_newcom
             .unwrap()
             .unwrap_err(),
         DevicePollError::AuthorizationPending
+    );
+}
+
+#[tokio::test]
+async fn the_networks_of_one_wider_network_have_one_share_of_waiting_device_codes() {
+    use crate::device::{MAX_PENDING_PER_NET, MAX_PENDING_PER_PREFIX};
+    use openseat_types::api::device::DeviceRequest;
+    let hub = hub().await;
+    let request = DeviceRequest {
+        label: "laptop".into(),
+        scopes: None,
+    };
+    // Many /64 networks of one /48, each within its own share.
+    let nets = MAX_PENDING_PER_PREFIX / MAX_PENDING_PER_NET;
+    for net in 0..nets {
+        for n in 0..MAX_PENDING_PER_NET {
+            hub.auth
+                .device_start(&request, addr(&format!("2001:db8:7:{net:x}::{n:x}")))
+                .await
+                .unwrap();
+        }
+    }
+    // A /64 of that /48 that has started nothing is refused all the same.
+    let err = hub
+        .auth
+        .device_start(&request, addr("2001:db8:7:ffff::1"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthThrottled);
+    // Another /48 is another client.
+    hub.auth
+        .device_start(&request, addr("2001:db8:8::1"))
+        .await
+        .unwrap();
+    // The same holds for the addresses of one /24 of IPv4.
+    for host in 0..nets {
+        for _ in 0..MAX_PENDING_PER_NET {
+            hub.auth
+                .device_start(&request, addr(&format!("203.0.113.{host}")))
+                .await
+                .unwrap();
+        }
+    }
+    let err = hub
+        .auth
+        .device_start(&request, addr("203.0.113.200"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthThrottled);
+    hub.auth
+        .device_start(&request, addr("203.0.114.1"))
+        .await
+        .unwrap();
+    // Nothing was made to expire for any of this.
+    assert_eq!(hub.events.count("device.pending_full"), 0);
+}
+
+#[tokio::test]
+async fn codes_expire_to_make_room_only_so_fast_and_the_operator_is_told_when_they_do() {
+    use crate::device::{EVICTIONS_PER_MINUTE, MAX_PENDING, MAX_PENDING_PER_NET};
+    use openseat_types::api::device::DeviceRequest;
+    use serde_json::json;
+    let hub = hub().await;
+    let request = DeviceRequest {
+        label: "laptop".into(),
+        scopes: None,
+    };
+    for net in 0..MAX_PENDING / MAX_PENDING_PER_NET {
+        for n in 0..MAX_PENDING_PER_NET {
+            hub.auth
+                .device_start(&request, addr(&format!("2001:db8:{net:x}::{n:x}")))
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(hub.events.count("device.pending_full"), 0);
+    // Newcomers, each from a wider network of its own: a waiting code
+    // expires for each, up to the bound of a minute.
+    let newcomer = |n: u64| addr(&format!("198.18.{n}.1"));
+    for n in 0..EVICTIONS_PER_MINUTE {
+        hub.clock.advance(100);
+        hub.auth.device_start(&request, newcomer(n)).await.unwrap();
+    }
+    // The first made the event at once; the others wait for the next.
+    assert_eq!(
+        hub.events.details("device.pending_full"),
+        [json!({ "evicted": 1, "refused": 0, "max_pending": MAX_PENDING })]
+    );
+    // Beyond the bound a start is refused, and no code expires for it.
+    let err = hub
+        .auth
+        .device_start(&request, newcomer(EVICTIONS_PER_MINUTE))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthThrottled);
+    assert_eq!(err.detail.unwrap()["retry_after_seconds"], 60);
+    assert_eq!(hub.events.count("device.pending_full"), 1);
+    // A minute later codes may expire again, and the event tells what
+    // happened since the one before.
+    hub.clock.advance(MINUTE);
+    hub.auth
+        .device_start(&request, newcomer(EVICTIONS_PER_MINUTE + 1))
+        .await
+        .unwrap();
+    assert_eq!(
+        hub.events.details("device.pending_full")[1],
+        json!({ "evicted": EVICTIONS_PER_MINUTE, "refused": 1, "max_pending": MAX_PENDING })
     );
 }
 

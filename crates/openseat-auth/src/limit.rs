@@ -31,6 +31,28 @@ pub fn client_net(addr: IpAddr) -> String {
     }
 }
 
+/// The wider network of an address: its /24 network for IPv4, its /48
+/// network for IPv6. One customer of a provider is commonly given all of
+/// it, so a cap on what a client may hold is counted here too: a cap per
+/// [`client_net`] alone gives a /48 65,536 shares.
+pub fn client_prefix(addr: IpAddr) -> String {
+    match addr {
+        IpAddr::V4(v4) => prefix_v4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => prefix_v4(v4),
+            None => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2])
+            }
+        },
+    }
+}
+
+fn prefix_v4(v4: std::net::Ipv4Addr) -> String {
+    let [a, b, c, _] = v4.octets();
+    format!("{a}.{b}.{c}.0/24")
+}
+
 /// The address that failed attempts of `addr` are counted under: the
 /// address itself for IPv4, the first address of its /64 network for
 /// IPv6. Somebody with one such network has 2^64 addresses, and a count
@@ -132,6 +154,32 @@ mod tests {
         assert_ne!(
             client_net(addr("2001:db8:1:2::1")),
             client_net(addr("2001:db8:1:3::1"))
+        );
+    }
+
+    #[test]
+    fn the_wider_network_is_the_24_bit_network_of_ipv4_and_the_48_bit_network_of_ipv6() {
+        assert_eq!(client_prefix(addr("192.0.2.7")), "192.0.2.0/24");
+        assert_eq!(client_prefix(addr("::ffff:192.0.2.7")), "192.0.2.0/24");
+        assert_eq!(
+            client_prefix(addr("192.0.2.7")),
+            client_prefix(addr("192.0.2.200"))
+        );
+        assert_ne!(
+            client_prefix(addr("192.0.2.7")),
+            client_prefix(addr("192.0.3.7"))
+        );
+        assert_eq!(
+            client_prefix(addr("2001:db8:1:2:3:4:5:6")),
+            "2001:db8:1::/48"
+        );
+        assert_eq!(
+            client_prefix(addr("2001:db8:1::1")),
+            client_prefix(addr("2001:db8:1:ffff::1"))
+        );
+        assert_ne!(
+            client_prefix(addr("2001:db8:1::1")),
+            client_prefix(addr("2001:db8:2::1"))
         );
     }
 
