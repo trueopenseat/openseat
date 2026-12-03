@@ -908,19 +908,20 @@ message says which. The operator checks the Hub's network,
 `server.outbound_proxy`, `integrations.download_hosts`,
 `integrations.allow_private_hosts` and `limits.source_download_time`.
 
-### `source show` says the Hub does not know Git sources
+## Problems without a code
+
+### The CLI says the Hub does not know Git sources
 
 The Hub is older than the CLI and has no route for a space's source.
 Upgrade the Hub, or use the CLI release that matches it.
 
-### A revocation shows as `connection.revoke_failed`
+### An event says a token was not revoked
 
-The Hub asked a service to revoke a token, for the reason in the event's
-`reason`, and the service refused or could not be reached. The token may
+The event `connection.revoke_failed`: the Hub asked a service to revoke a
+token, for the reason in the event's `reason`, and the service refused or
+could not be reached. The token may
 still be good at the service until it ends: revoke it there, in the
 service's settings of authorised applications.
-
-## Problems without a code
 
 ### The Hub does not start
 
