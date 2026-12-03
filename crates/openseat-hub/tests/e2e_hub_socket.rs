@@ -353,6 +353,9 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
     let grants = w.api("GET", "/api/v1/users/me/grants", &w.hub.token("bob"), None);
     assert_eq!(grants.status, 200, "{}", grants.text());
     assert_eq!(grants.json()[0]["space"], "viewer-token");
+    // The account by its name, as §8 shows it; its id for matching.
+    assert_eq!(grants.json()[0]["account"], "octo-bob", "{}", grants.text());
+    assert_eq!(grants.json()[0]["account_id"], "2002", "{}", grants.text());
     assert!(
         grants.json()[0]["last_used_at"].is_string(),
         "{}",
@@ -437,7 +440,12 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
         refused.text()
     );
     // Bad `return` values.
-    for bad in ["%2F%2Fevil.example", "%2F%5Cevil", "%2Fa%0Ab"] {
+    for bad in [
+        "%2F%2Fevil.example",
+        "%2F%5Cevil",
+        "%2Fa%0Ab",
+        "%2Fa%2F..%2F..%2Fother",
+    ] {
         let path = format!("{}&return={bad}", good.split("&return=").next().unwrap());
         let refused = page(&w, "GET", &path, &bob_hub, None);
         assert_eq!(refused.status, 400, "{bad}: {}", refused.text());

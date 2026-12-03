@@ -69,7 +69,8 @@ The body is a JSON object with two optional members:
     integration attached for viewers.
 *   `return`: a path on the space's address to send the viewer back to
     after connecting or agreeing; `/` if absent. It must begin with one `/`
-    that is not followed by `/` or `\`, and hold no control character.
+    that is not followed by `/` or `\`, and hold no control character and
+    no `..` segment (also not percent-encoded).
 
 An answer that succeeded:
 

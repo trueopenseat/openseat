@@ -34,12 +34,21 @@ async fn attachment_out(app: &App, a: &model::Attachment, name: &str) -> Attachm
 pub async fn grant_out(app: &App, g: &model::Grant) -> ApiResult<Grant> {
     let space = app.store.space(g.space_id).await?;
     let integration = app.store.integration(g.integration_id).await?;
+    // The account's name is the connection's, while it is the account the
+    // grant was given for; the id otherwise (§8).
+    let account = app
+        .store
+        .connection(g.user_id, g.integration_id)
+        .await?
+        .filter(|c| c.account_id == g.account_id)
+        .map_or_else(|| g.account_id.clone(), |c| c.account_name);
     Ok(Grant {
         id: g.id.to_string(),
         space: space.map(|s| s.name.to_string()).unwrap_or_default(),
         owner: user_name(app, g.owner_id).await,
         integration: integration.map(|i| i.name).unwrap_or_default(),
-        account: g.account_id.clone(),
+        account,
+        account_id: g.account_id.clone(),
         scopes: g.granted_scopes.clone(),
         granted_at: Timestamp::from_millis(g.granted_at),
         last_used_at: g.last_used_at.map(Timestamp::from_millis),

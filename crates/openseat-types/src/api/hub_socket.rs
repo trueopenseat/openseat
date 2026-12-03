@@ -152,8 +152,12 @@ pub struct Grant {
     pub space: String,
     pub owner: String,
     pub integration: String,
-    /// The external account the grant was given for.
+    /// The name of the external account the grant was given for, as the
+    /// service showed it when the viewer connected.
     pub account: String,
+    /// The service's id of that account, by which the grant is matched.
+    #[serde(default)]
+    pub account_id: String,
     pub scopes: Vec<String>,
     pub granted_at: Timestamp,
     #[serde(default)]
@@ -255,6 +259,18 @@ pub fn return_path_problem(value: &str) -> Option<&'static str> {
     if value.len() > 2048 {
         return Some("it is longer than 2048 bytes");
     }
+    // A `..` segment, also percent-encoded, would leave the path the
+    // space's address names, for instance its prefix in `host` mode.
+    let path = value.split(['?', '#']).next().unwrap_or_default();
+    let climbs = path.split(['/', '\\']).any(|segment| {
+        matches!(
+            segment.to_ascii_lowercase().as_str(),
+            ".." | "%2e%2e" | ".%2e" | "%2e."
+        )
+    });
+    if climbs {
+        return Some("it holds a `..` segment");
+    }
     None
 }
 
@@ -264,8 +280,11 @@ mod tests {
 
     #[test]
     fn a_return_path_is_one_absolute_path_on_the_same_host() {
-        for good in ["/", "/report?x=1", "/a/b#c", "/%2F%2Fevil"] {
+        for good in ["/", "/report?x=1", "/a/b#c", "/%2F%2Fevil", "/a..b/c", "/x?y=/../z"] {
             assert_eq!(return_path_problem(good), None, "{good}");
+        }
+        for climbing in ["/..", "/a/../b", "/a/%2e%2E/b", "/a/.%2e", "/a\\..\\b", "/../?x"] {
+            assert!(return_path_problem(climbing).is_some(), "{climbing}");
         }
         for bad in [
             "",
