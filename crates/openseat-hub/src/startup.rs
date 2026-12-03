@@ -332,7 +332,12 @@ pub async fn build_with(
     let required = config.required_protections(config.default_backend());
     establish_at_start(&backend_handle, required).await;
     // Every unit gets its Hub socket through this wrapper.
-    let hub_sockets = Arc::new(crate::hub_socket::HubSockets::new());
+    let hub_sockets = Arc::new(crate::hub_socket::HubSockets::with_limits(
+        crate::hub_socket::SocketLimits {
+            total: usize::try_from(config.limits.hub_socket_connections).unwrap_or(usize::MAX),
+            ..crate::hub_socket::SocketLimits::default()
+        },
+    ));
     let socket_backend = Arc::new(crate::hub_socket::SocketBackend::new(
         backend_handle.dynamic(),
         Arc::clone(&hub_sockets),

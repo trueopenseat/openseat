@@ -265,6 +265,9 @@ pub struct LimitsConfig {
     /// The longest the download of a source's archive may take, start to
     /// end, so that a service that sends slowly cannot hold a request.
     pub source_download_time: Duration,
+    /// Connections open at once on all the Hub sockets together; one
+    /// beyond it is closed at once. Well under the Hub's `LimitNOFILE`.
+    pub hub_socket_connections: u32,
 }
 
 impl Default for LimitsConfig {
@@ -291,6 +294,7 @@ impl Default for LimitsConfig {
             domains_per_space: 3,
             source_download: ByteSize::from_gib(1),
             source_download_time: Duration::from_mins(10),
+            hub_socket_connections: 4096,
         }
     }
 }
@@ -1396,6 +1400,11 @@ impl HubConfig {
         ensure(
             l.output_files >= 1,
             "limits.output_files",
+            "must be at least 1",
+        )?;
+        ensure(
+            l.hub_socket_connections >= 1,
+            "limits.hub_socket_connections",
             "must be at least 1",
         )?;
 

@@ -853,6 +853,9 @@ the events and every answer the tests recorded).
   identity token `X-OpenSeat-Identity` of each request's viewer, as stage
   2b §5 expects, so that it can ask for that viewer's token; it still gets
   no `X-OpenSeat-User` or `X-OpenSeat-Groups`.
+- `limits.hub_socket_connections` (4096 by default) caps the connections
+  open at once on all the Hub sockets together; one beyond it is closed at
+  once.
 
 ### Not in this state
 

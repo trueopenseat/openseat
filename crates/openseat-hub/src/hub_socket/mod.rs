@@ -64,6 +64,10 @@ pub struct SocketLimits {
     pub per_socket: usize,
     /// Connections open at once on all the sockets of one space.
     pub per_space: usize,
+    /// Connections open at once on all the Hub sockets together
+    /// (`limits.hub_socket_connections`), so that the spaces together
+    /// cannot use up the Hub's file descriptors.
+    pub total: usize,
 }
 
 impl Default for SocketLimits {
@@ -73,6 +77,7 @@ impl Default for SocketLimits {
             connection: Duration::from_secs(CONNECTION_SECONDS),
             per_socket: MAX_CONNECTIONS,
             per_space: MAX_CONNECTIONS * SPACE_RATE_FACTOR as usize,
+            total: 4096,
         }
     }
 }
@@ -142,9 +147,16 @@ pub struct HubSockets {
     app: OnceLock<Weak<App>>,
     units: Mutex<HashMap<InstanceId, Bound>>,
     spaces: Mutex<HashMap<SpaceId, Bucket>>,
-    /// Connections open on all the sockets of a space.
-    open: Mutex<HashMap<SpaceId, usize>>,
+    /// Connections open on all the sockets of a space, and on all of them.
+    open: Mutex<Open>,
     limits: SocketLimits,
+}
+
+/// The connections open, by space and in all.
+#[derive(Default)]
+struct Open {
+    spaces: HashMap<SpaceId, usize>,
+    total: usize,
 }
 
 /// A connection's place in the counts; given back when it closes.
@@ -157,10 +169,11 @@ impl Drop for Slot {
     fn drop(&mut self) {
         let mut open = lock(&self.sockets.open);
         self.context.connections.fetch_sub(1, Ordering::SeqCst);
-        if let Some(n) = open.get_mut(&self.context.space) {
+        open.total = open.total.saturating_sub(1);
+        if let Some(n) = open.spaces.get_mut(&self.context.space) {
             *n = n.saturating_sub(1);
             if *n == 0 {
-                open.remove(&self.context.space);
+                open.spaces.remove(&self.context.space);
             }
         }
     }
@@ -187,20 +200,24 @@ impl HubSockets {
         }
     }
 
-    /// Counts a new connection on the unit's socket, if both the socket
-    /// and its space have room for it.
+    /// Counts a new connection on the unit's socket, if the socket, its
+    /// space and the Hub have room for it.
     fn take_slot(self: &Arc<Self>, context: &Arc<UnitContext>) -> Option<Slot> {
         let mut open = lock(&self.open);
-        let in_space = open.entry(context.space).or_default();
+        if open.total >= self.limits.total {
+            return None;
+        }
+        let in_space = open.spaces.entry(context.space).or_default();
         if *in_space >= self.limits.per_space
             || context.connections.load(Ordering::SeqCst) >= self.limits.per_socket
         {
             if *in_space == 0 {
-                open.remove(&context.space);
+                open.spaces.remove(&context.space);
             }
             return None;
         }
         *in_space += 1;
+        open.total += 1;
         context.connections.fetch_add(1, Ordering::SeqCst);
         Some(Slot {
             sockets: Arc::clone(self),
@@ -373,8 +390,8 @@ async fn accept_loop(sockets: Weak<HubSockets>, listener: UnixListener, context:
             return;
         };
         let Some(slot) = sockets.take_slot(&context) else {
-            // Too many connections at once on this socket or this space:
-            // closed without an answer.
+            // Too many connections at once on this socket, this space or
+            // all the Hub's sockets: closed without an answer.
             drop(stream);
             continue;
         };
@@ -630,6 +647,7 @@ mod tests {
             connection: Duration::from_secs(2),
             per_socket: 2,
             per_space: 3,
+            total: 100,
         }
     }
 
@@ -731,7 +749,7 @@ mod tests {
             let sockets = Arc::clone(&sockets);
             async move {
                 for _ in 0..200 {
-                    if lock(&sockets.open).get(&space).copied().unwrap_or(0) == n {
+                    if lock(&sockets.open).spaces.get(&space).copied().unwrap_or(0) == n {
                         return;
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -765,6 +783,66 @@ mod tests {
         let answer = String::from_utf8(ask(&first).await).unwrap();
         assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
         drop((b, c));
+        wait(0).await;
+    }
+
+    /// L2 of the second review: the connections of all the spaces together
+    /// are capped too, so that the Hub keeps file descriptors for itself.
+    #[tokio::test]
+    async fn connections_beyond_the_cap_of_the_hub_are_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = SocketLimits {
+            request: Duration::from_secs(30),
+            connection: Duration::from_secs(30),
+            total: 2,
+            ..short_limits()
+        };
+        let sockets = Arc::new(HubSockets::with_limits(limits));
+        let mut bound = Vec::new();
+        for name in ["a", "b"] {
+            let unit_dir = dir.path().join(name);
+            std::fs::create_dir(&unit_dir).unwrap();
+            bound.push(
+                sockets
+                    .bind(
+                        &own_place(&unit_dir),
+                        &InstanceId::new(),
+                        SpaceId::new(),
+                        VersionId::new(),
+                        None,
+                    )
+                    .unwrap(),
+            );
+        }
+        let wait = |n: usize| {
+            let sockets = Arc::clone(&sockets);
+            async move {
+                for _ in 0..200 {
+                    if lock(&sockets.open).total == n {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!("not {n} connections open");
+            }
+        };
+        // One idle connection in each of two spaces fills the Hub.
+        let a = tokio::net::UnixStream::connect(&bound[0]).await.unwrap();
+        let b = tokio::net::UnixStream::connect(&bound[1]).await.unwrap();
+        wait(2).await;
+        for socket in &bound {
+            let mut refused = tokio::net::UnixStream::connect(socket).await.unwrap();
+            assert!(
+                read_until_closed(&mut refused, Duration::from_secs(5))
+                    .await
+                    .is_empty()
+            );
+        }
+        drop(a);
+        wait(1).await;
+        let answer = String::from_utf8(ask(&bound[0]).await).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 "), "{answer}");
+        drop(b);
         wait(0).await;
     }
 }
