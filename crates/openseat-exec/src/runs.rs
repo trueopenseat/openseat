@@ -93,19 +93,20 @@ fn copy_tree(from: &Path, to: &Path, depth: usize) -> io::Result<()> {
 
 /// The instance id a run's unit was started under, from the file the
 /// helper leaves in the run's directory. `None` on a backend without a
-/// helper, and for a run that was never started.
+/// helper, for a run that was never started, and for a file that is not
+/// whole or names another run.
 pub fn started_instance(layout: &Layout, run: RunId) -> Option<openseat_types::id::InstanceId> {
+    use openseat_types::paths::{RUN_STARTED_FILE_NAME, RUN_STARTED_MAX_BYTES, parse_run_started};
     use std::io::Read;
-    let path = layout
-        .run_scratch(run)
-        .join(openseat_types::paths::RUN_STARTED_FILE_NAME);
-    let mut text = String::new();
+    let path = layout.run_scratch(run).join(RUN_STARTED_FILE_NAME);
+    let mut content = Vec::new();
     std::fs::File::open(path)
         .ok()?
-        .take(128)
-        .read_to_string(&mut text)
+        .take(RUN_STARTED_MAX_BYTES)
+        .read_to_end(&mut content)
         .ok()?;
-    text.trim().parse().ok()
+    let (of_run, instance) = parse_run_started(&content)?;
+    (of_run == run).then_some(instance)
 }
 
 /// The ids of the runs that have a directory, in no order, and how many
@@ -390,6 +391,30 @@ pub fn check_output(path: &Path, limits: OutputLimits) -> OutputTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_instance_id_of_a_run_is_read_from_a_record_that_is_whole_and_names_the_run() {
+        use openseat_types::id::InstanceId;
+        use openseat_types::paths::{RUN_STARTED_FILE_NAME, run_started_text};
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        let (run, other, instance) = (RunId::new(), RunId::new(), InstanceId::new());
+        assert_eq!(started_instance(&layout, run), None);
+        let record = layout.run_scratch(run).join(RUN_STARTED_FILE_NAME);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, run_started_text(run, &instance)).unwrap();
+        assert_eq!(started_instance(&layout, run), Some(instance.clone()));
+        // Empty, of the form that held the instance id alone, or the
+        // record of another run: no instance id of this run.
+        for says_nothing in [
+            String::new(),
+            instance.to_string(),
+            run_started_text(other, &instance),
+        ] {
+            std::fs::write(&record, &says_nothing).unwrap();
+            assert_eq!(started_instance(&layout, run), None, "{says_nothing:?}");
+        }
+    }
 
     /// A tree outside the one that is removed: a read-only directory
     /// with a read-only directory and a file in it.

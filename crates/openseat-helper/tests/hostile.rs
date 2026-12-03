@@ -2616,6 +2616,17 @@ impl Run {
         run_unit(&self.instance)
     }
 
+    /// The runtime directory as the Hub makes it before a start, again.
+    fn runtime_dir_again(&self) {
+        std::fs::create_dir(&self.run_dir).unwrap();
+        chmod(&self.run_dir, 0o700);
+        std::fs::write(self.run_dir.join("env"), b"HOME=/tmp/home\0").unwrap();
+        chmod(&self.run_dir.join("env"), 0o600);
+        for entry in walk(&self.run_dir) {
+            chown(&entry, HUB);
+        }
+    }
+
     /// What the unit's last program does when the run ends.
     fn end(&self, world: &World, result: &str, code: &str, status: &str) {
         let dir = self.run_dir.join("result");
@@ -2902,10 +2913,13 @@ fn a_run_that_was_going_when_the_host_restarted_is_finished_as_lost_and_removed(
     let user = world.uid_of(&run.data_dir);
     let started = run.scratch.join("started");
     assert_eq!(owner_and_mode(&started), (0, 0o644));
+    // The run's id and the instance id, and a line end: the file is
+    // whole. Nothing is left of the name it was written under.
     assert_eq!(
         std::fs::read_to_string(&started).unwrap(),
-        run.instance.as_str()
+        format!("{} {}\n", run.id, run.instance)
     );
+    assert!(!run.scratch.join("started.tmp").exists());
     std::fs::write(run.scratch.join("output/index.html"), b"<p>half</p>").unwrap();
     chown(
         &run.scratch.join("output/index.html"),
@@ -2987,6 +3001,252 @@ fn a_run_that_was_going_when_the_host_restarted_is_finished_as_lost_and_removed(
         "",
     );
     assert!(run.scratch.join("work").exists());
+    world.victim.assert_untouched();
+}
+
+/// A record of the start as only root can leave it: a file of root's.
+fn root_writes(path: &Path, content: &str) {
+    let _ = std::fs::remove_file(path);
+    std::fs::write(path, content).unwrap();
+    chown(path, Owner { uid: 0, gid: 0 });
+    chmod(path, 0o644);
+}
+
+/// A power failure between the creation of the record and its content
+/// left an empty record, when the record was written in place. Nothing
+/// had been given to the space's user then. Such a run is not refused
+/// for ever: it was not started, and it can be asked about, finished,
+/// removed, and started.
+#[test]
+fn a_record_of_the_start_that_says_nothing_does_not_hold_a_run_that_was_given_nothing() {
+    // Empty; cut off; of the form that held the instance id alone; the
+    // record of another run.
+    let other = RunId::new();
+    let records = |run: &Run| {
+        let whole = format!("{} {}\n", run.id, run.instance);
+        vec![
+            String::new(),
+            whole[..whole.len() - 1].to_owned(),
+            whole[..30].to_owned(),
+            run.instance.to_string(),
+            format!("{}\n", run.instance),
+            format!("{other} {}\n", run.instance),
+        ]
+    };
+    const FORMS: usize = 6;
+    for at in 0..FORMS {
+        // A world each: a world has few users for spaces.
+        let world = run_world();
+        let run = Run::new(&world);
+        assert_eq!(records(&run).len(), FORMS);
+        let record = records(&run).swap_remove(at);
+        // After the restart of the host: nothing in `/run`.
+        std::fs::remove_dir_all(&run.run_dir).unwrap();
+        root_writes(&run.scratch.join("started"), &record);
+        assert_eq!(run.status(&world), RunStatus::Lost, "{record:?}");
+        let (status, output) = run.finish(&world, true);
+        assert_eq!((status, output), (RunStatus::Lost, OutputTree::None));
+        assert_eq!(world.done(run.remove()), Reply::Done, "{record:?}");
+        assert!(!run.scratch.join("started").exists(), "{record:?}");
+        world.victim.assert_untouched();
+    }
+    for at in 0..FORMS {
+        let world = run_world();
+        let run = Run::new(&world);
+        let record = records(&run).swap_remove(at);
+        root_writes(&run.scratch.join("started"), &record);
+        // What an earlier start that was cut off left under the other
+        // name is no obstacle either.
+        root_writes(&run.scratch.join("started.tmp"), "half a rec");
+        assert_eq!(world.done(run.start()), Reply::Done, "{record:?}");
+        assert_eq!(
+            std::fs::read_to_string(run.scratch.join("started")).unwrap(),
+            format!("{} {}\n", run.id, run.instance),
+            "{record:?}"
+        );
+        assert_eq!(owner_and_mode(&run.scratch.join("started")), (0, 0o644));
+        assert!(!run.scratch.join("started.tmp").exists());
+        assert_eq!(run.status(&world), RunStatus::Running);
+    }
+    // A record that is not a file of root's says nothing either.
+    let world = run_world();
+    let run = Run::new(&world);
+    std::fs::create_dir(run.scratch.join("started")).unwrap();
+    std::fs::remove_dir_all(&run.run_dir).unwrap();
+    assert_eq!(run.status(&world), RunStatus::Lost);
+    world.victim.assert_untouched();
+}
+
+/// Where a directory of the run's is in the hands of a space's user, the
+/// run was started, and a record that says nothing leaves nobody able to
+/// say under which instance id: a unit of that id may still write there.
+/// The run is reported as lost, which lets the Hub end it, and its
+/// directories are not touched under an id that cannot be checked.
+#[test]
+fn a_record_that_says_nothing_beside_directories_given_away_reports_the_run_lost_and_touches_nothing()
+ {
+    let other = RunId::new();
+    for form in 0..4 {
+        let world = run_world();
+        let run = Run::new(&world);
+        world.done(run.start());
+        let user = world.uid_of(&run.data_dir);
+        assert_eq!(world.uid_of(&run.scratch.join("work")), user);
+        world.systemd.stop(&run.unit()).unwrap();
+        std::fs::remove_dir_all(&run.run_dir).unwrap();
+        let whole = std::fs::read_to_string(run.scratch.join("started")).unwrap();
+        let record = match form {
+            0 => String::new(),
+            // The form of before: it is not taken for a match.
+            1 => run.instance.to_string(),
+            2 => whole[..whole.len() - 1].to_owned(),
+            _ => format!("{other} {}\n", run.instance),
+        };
+        root_writes(&run.scratch.join("started"), &record);
+
+        assert_eq!(run.status(&world), RunStatus::Lost, "{record:?}");
+        for operation in [
+            Operation::FinishRun {
+                run_id: run.id,
+                instance_id: run.instance.clone(),
+                keep_output: true,
+            },
+            run.remove(),
+        ] {
+            world.refused(
+                operation,
+                HelperErrorCode::Refused,
+                "this run was started under another instance id",
+            );
+        }
+        // Nor is the run started again over what was given away, and
+        // the attempt leaves nothing that would pass for a start.
+        run.runtime_dir_again();
+        world.refused(
+            run.start(),
+            HelperErrorCode::Refused,
+            "this run was started under another instance id",
+        );
+        assert!(!run.run_dir.join("result").exists());
+        world.refused(
+            run.remove(),
+            HelperErrorCode::Refused,
+            "this run was started under another instance id",
+        );
+        assert_eq!(world.uid_of(&run.scratch.join("work")), user);
+        assert!(run.scratch.join("work/doc/report.qmd").exists());
+        assert_eq!(
+            std::fs::read_to_string(run.scratch.join("started")).unwrap(),
+            record
+        );
+
+        // With its record the run is removed as any other.
+        root_writes(&run.scratch.join("started"), &whole);
+        assert_eq!(world.done(run.remove()), Reply::Done);
+        assert_eq!(std::fs::read_dir(&run.scratch).unwrap().count(), 0);
+        world.victim.assert_untouched();
+    }
+}
+
+/// A start of a run that is going, under a second instance id, is
+/// refused before it leaves anything: a result directory with the run's
+/// id in it would make later requests take the second id for the run's.
+#[test]
+fn a_refused_second_start_leaves_nothing_that_binds_the_run_to_its_instance_id() {
+    let world = run_world();
+    let run = Run::new(&world);
+    world.done(run.start());
+    let user = world.uid_of(&run.data_dir);
+    let again = Run {
+        id: run.id,
+        instance: InstanceId::new(),
+        space: run.space,
+        bundle: run.bundle.clone(),
+        env: run.env.clone(),
+        data_dir: run.data_dir.clone(),
+        scratch: run.scratch.clone(),
+        run_dir: PathBuf::new(),
+    };
+    let again = Run {
+        run_dir: world.run.join("r").join(again.instance.as_str()),
+        ..again
+    };
+    again.runtime_dir_again();
+    world.refused(
+        again.start(),
+        HelperErrorCode::Refused,
+        "this run was started under another instance id",
+    );
+    assert!(!again.run_dir.join("result").exists());
+    for operation in [
+        Operation::RunStatus {
+            run_id: again.id,
+            instance_id: again.instance.clone(),
+        },
+        Operation::FinishRun {
+            run_id: again.id,
+            instance_id: again.instance.clone(),
+            keep_output: true,
+        },
+        again.remove(),
+    ] {
+        world.refused(
+            operation,
+            HelperErrorCode::Refused,
+            "this instance id was not started for this run",
+        );
+    }
+    // The run is as it was.
+    assert_eq!(run.status(&world), RunStatus::Running);
+    assert_eq!(world.uid_of(&run.scratch.join("work")), user);
+    world.victim.assert_untouched();
+}
+
+/// The directory around the record belongs to the Hub's user, who can
+/// move the record of one run into the directory of another. The record
+/// names its run, so it binds no other: the second run does not pass for
+/// one that was started under the first one's instance id.
+#[test]
+fn the_record_of_one_runs_start_moved_to_another_run_does_not_bind_that_run() {
+    let world = run_world();
+    let first = Run::new(&world);
+    let second = Run::new(&world);
+    world.done(first.start());
+    world.done(second.start());
+    let user = world.uid_of(&second.data_dir);
+    // The restart of the host, and the move.
+    for run in [&first, &second] {
+        world.systemd.stop(&run.unit()).unwrap();
+        std::fs::remove_dir_all(&run.run_dir).unwrap();
+    }
+    std::fs::rename(
+        first.scratch.join("started"),
+        second.scratch.join("started"),
+    )
+    .unwrap();
+
+    // The second run under the first one's instance id: its directories,
+    // which a unit of another id was given, are not finished or removed
+    // under that name.
+    for operation in [
+        Operation::FinishRun {
+            run_id: second.id,
+            instance_id: first.instance.clone(),
+            keep_output: true,
+        },
+        Operation::RemoveRun {
+            run_id: second.id,
+            instance_id: first.instance.clone(),
+        },
+    ] {
+        world.refused(
+            operation,
+            HelperErrorCode::Refused,
+            "this run was started under another instance id",
+        );
+    }
+    assert_eq!(world.uid_of(&second.scratch.join("work")), user);
+    assert!(second.scratch.join("work/doc/report.qmd").exists());
     world.victim.assert_untouched();
 }
 

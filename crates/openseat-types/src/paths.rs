@@ -176,10 +176,32 @@ impl Layout {
 pub const RUN_WORK_NAME: &str = "work";
 
 /// In a run's directory on the `systemd` backend: a file of root that
-/// holds the instance id the run's unit was started under. It is written
-/// before anything in the directory is given to the space's user, and it
-/// is on the disk, so it is still there after a restart of the host.
+/// holds the run's id and the instance id the run's unit was started
+/// under ([`run_started_text`]). It is written before anything in the
+/// directory is given to the space's user, and it is on the disk, so it
+/// is still there after a restart of the host.
 pub const RUN_STARTED_FILE_NAME: &str = "started";
+
+/// More than the longest content of the file [`RUN_STARTED_FILE_NAME`].
+pub const RUN_STARTED_MAX_BYTES: u64 = 128;
+
+/// The content of the file [`RUN_STARTED_FILE_NAME`]: the run's id, a
+/// space, the instance id and a line end. The run's id is in it because
+/// the directory around the file belongs to the Hub's user, who could
+/// move the file of one run into the directory of another. The line end
+/// shows that the file is whole.
+pub fn run_started_text(run: RunId, instance: &InstanceId) -> String {
+    format!("{run} {instance}\n")
+}
+
+/// What a file [`RUN_STARTED_FILE_NAME`] says, if it is of the form
+/// [`run_started_text`] writes. Anything else says nothing: an empty
+/// file, one that was cut off, one with an instance id alone.
+pub fn parse_run_started(content: &[u8]) -> Option<(RunId, InstanceId)> {
+    let text = std::str::from_utf8(content).ok()?;
+    let (run, instance) = text.strip_suffix('\n')?.split_once(' ')?;
+    Some((run.parse().ok()?, instance.parse().ok()?))
+}
 pub const RUN_OUTPUT_NAME: &str = "output";
 pub const RUN_RESULT_DIR_NAME: &str = "result";
 /// The file a run's unit leaves when it ends.
@@ -207,6 +229,35 @@ fn is_component(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_record_of_a_runs_start_names_the_run_and_its_instance_id() {
+        let (run, instance) = (RunId::new(), InstanceId::new());
+        let text = run_started_text(run, &instance);
+        assert!((text.len() as u64) < RUN_STARTED_MAX_BYTES);
+        assert_eq!(
+            parse_run_started(text.as_bytes()),
+            Some((run, instance.clone()))
+        );
+        // A file that is empty, cut off anywhere, of the form that held
+        // the instance id alone, or with anything added says nothing.
+        for cut in 0..text.len() {
+            assert_eq!(parse_run_started(&text.as_bytes()[..cut]), None, "{cut}");
+        }
+        for other in [
+            instance.to_string(),
+            format!("{instance}\n"),
+            format!("{run}\n"),
+            format!("{run}  {instance}\n"),
+            format!("{run} {instance}\n\n"),
+            format!("{run} {instance} x\n"),
+            format!(" {run} {instance}\n"),
+            format!("{instance} {run}\n"),
+        ] {
+            assert_eq!(parse_run_started(other.as_bytes()), None, "{other:?}");
+        }
+        assert_eq!(parse_run_started(&[0xff, b' ', 0xff, b'\n']), None);
+    }
 
     #[test]
     fn the_default_layout_matches_the_specification() {

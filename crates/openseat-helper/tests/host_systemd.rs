@@ -2092,6 +2092,100 @@ fn a_run_goes_to_its_end_in_a_unit_of_the_spaces_user_and_its_output_is_handed_o
     cut_off.remove(&world);
     assert_eq!(std::fs::read_dir(&cut_off.scratch).unwrap().count(), 0);
 
+    // --- the record of a start that a power failure left empty ---
+    // Nothing in `/run`, and in the run's directory a record that says
+    // nothing. The run was given nothing: it is lost, not refused, and
+    // it can be finished, removed, and started.
+    let empty = HostRun::new(&world, "echo x > \"$OUT/index.html\"\n");
+    let record = empty.scratch.join("started");
+    std::fs::write(&record, "").unwrap();
+    assert_eq!(std::fs::metadata(&record).unwrap().uid(), 0);
+    let env = std::fs::read(empty.run_dir.join(ENV_FILE_NAME)).unwrap();
+    std::fs::remove_dir_all(&empty.run_dir).unwrap();
+    assert_eq!(empty.status(&world), RunStatus::Lost);
+    // The Hub makes the runtime directory again and starts the run.
+    std::fs::create_dir(&empty.run_dir).unwrap();
+    std::fs::set_permissions(&empty.run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(empty.run_dir.join(ENV_FILE_NAME), env).unwrap();
+    std::fs::set_permissions(
+        empty.run_dir.join(ENV_FILE_NAME),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    chown_tree(&empty.run_dir, HUB);
+    empty.start(&world, Duration::from_secs(60));
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        format!("{} {}\n", empty.id, empty.instance)
+    );
+    assert!(!empty.scratch.join("started.tmp").exists());
+    assert_eq!(empty.ended(&world), SUCCESS);
+    // The same after the run's directories were given away: the run is
+    // lost, and its directories are not touched under an instance id
+    // that nothing confirms. With its record it is removed.
+    let _ = std::process::Command::new("systemctl")
+        .args(["reset-failed", &run_unit(&empty.instance)])
+        .status();
+    std::fs::remove_dir_all(&empty.run_dir).unwrap();
+    let whole = std::fs::read_to_string(&record).unwrap();
+    for says_nothing in ["", empty.instance.as_str()] {
+        std::fs::remove_file(&record).unwrap();
+        std::fs::write(&record, says_nothing).unwrap();
+        assert_eq!(empty.status(&world), RunStatus::Lost);
+        for operation in [
+            Operation::FinishRun {
+                run_id: empty.id,
+                instance_id: empty.instance.clone(),
+                keep_output: true,
+            },
+            Operation::RemoveRun {
+                run_id: empty.id,
+                instance_id: empty.instance.clone(),
+            },
+        ] {
+            let (code, message) = world.error(operation);
+            assert_eq!(code, HelperErrorCode::Refused, "{message}");
+            assert!(
+                message.contains("started under another instance id"),
+                "{message}"
+            );
+        }
+        assert!(empty.scratch.join("work/run.sh").exists());
+    }
+    std::fs::remove_file(&record).unwrap();
+    std::fs::write(&record, whole).unwrap();
+    empty.remove(&world);
+    assert_eq!(std::fs::read_dir(&empty.scratch).unwrap().count(), 0);
+
+    // --- the record of another run, moved here by the Hub's user ---
+    let (one, two) = (
+        HostRun::new(&world, "echo one\n"),
+        HostRun::new(&world, "echo two\n"),
+    );
+    one.start(&world, Duration::from_secs(60));
+    two.start(&world, Duration::from_secs(60));
+    assert_eq!(one.ended(&world), SUCCESS);
+    assert_eq!(two.ended(&world), SUCCESS);
+    for run in [&one, &two] {
+        let _ = std::process::Command::new("systemctl")
+            .args(["reset-failed", &run_unit(&run.instance)])
+            .status();
+        std::fs::remove_dir_all(&run.run_dir).unwrap();
+    }
+    let kept = std::fs::read_to_string(two.scratch.join("started")).unwrap();
+    std::fs::rename(one.scratch.join("started"), two.scratch.join("started")).unwrap();
+    let (code, message) = world.error(Operation::RemoveRun {
+        run_id: two.id,
+        instance_id: one.instance.clone(),
+    });
+    assert_eq!(code, HelperErrorCode::Refused, "{message}");
+    assert!(two.scratch.join("work/run.sh").exists());
+    // Each with its own record again, they are removed.
+    std::fs::rename(two.scratch.join("started"), one.scratch.join("started")).unwrap();
+    std::fs::write(two.scratch.join("started"), kept).unwrap();
+    one.remove(&world);
+    two.remove(&world);
+
     // --- a run nobody started ---
     let never = Operation::RunStatus {
         run_id: RunId::new(),

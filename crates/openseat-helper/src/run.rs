@@ -22,7 +22,7 @@ use openseat_types::helper_protocol::{ENV_FILE_NAME, Operation, Reply, UnitState
 use openseat_types::id::{BundleId, InstanceId, RunId};
 use openseat_types::paths::{
     RUN_OUTPUT_NAME, RUN_RESULT_DIR_NAME, RUN_RESULT_FILE_NAME, RUN_STARTED_FILE_NAME,
-    RUN_WORK_NAME, run_unit,
+    RUN_STARTED_MAX_BYTES, RUN_WORK_NAME, parse_run_started, run_started_text, run_unit,
 };
 use openseat_types::settings::Network;
 use openseat_types::spec::{OutputTree, RunEnd, RunFinished, RunStatus};
@@ -43,6 +43,27 @@ const MAX_RESULT: u64 = 4096;
 /// The file in a run's result directory that names the run. The
 /// directory is root's, so only the helper writes it.
 const RUN_ID_FILE_NAME: &str = "run";
+
+/// The name the record of a run's start is written under before it is
+/// renamed into place.
+const STARTED_TEMPORARY: &str = "started.tmp";
+
+/// What the record of a run's start in the run's directory says.
+#[derive(Debug, PartialEq, Eq)]
+enum Started {
+    /// There is no record: the run was never started, or its record was
+    /// removed with the rest.
+    Never,
+    /// There is a file, and it says nothing about this run: it is empty
+    /// or cut off, has another form, is not a plain file of root, or
+    /// names another run. A power failure could leave such a file before
+    /// records were written under another name and renamed; the Hub's
+    /// user, who owns the directory around it, can put one there, also
+    /// the record of another run.
+    Unreadable,
+    /// The instance id this run was started under.
+    As(InstanceId),
+}
 
 /// A run that a request is working on. Dropped when the request is done.
 pub(crate) struct Busy<'a> {
@@ -207,16 +228,31 @@ impl Helper {
     ///
     /// The result directory is in `/run` and is gone after a restart of
     /// the host. Then the file the helper wrote into the run's own
-    /// directory at the start says which instance id the run has.
+    /// directory at the start says which instance id the run has. A file
+    /// that says nothing counts as no file: `false`, and not a refusal,
+    /// which would be the answer for ever and leave the run's directory
+    /// where nothing could remove it. That is safe because of what the
+    /// callers do with `false`: `run_status` then looks for the unit of
+    /// this instance id only, and finds none; `finish_run` and
+    /// `remove_run` touch the directory only when nothing in it is in the
+    /// hands of a space's user ([`Helper::nothing_given`]). Where
+    /// something is, it was given under an instance id nobody can name
+    /// any more, and its unit may still write there: that stays refused.
     fn bound(&self, run: RunId, instance: &InstanceId) -> Done<bool> {
+        let other_run = || {
+            Refusal::refused(
+                "this instance id was not started for this run; a run is named by the ids it \
+                 was started with",
+            )
+        };
         let Some(dir) = self.result_dir(instance)? else {
-            return match self.started_as(run)? {
-                None => Ok(false),
-                Some(started) if started == instance.as_str() => Ok(true),
-                Some(_) => Err(Refusal::refused(
-                    "this instance id was not started for this run; a run is named by the ids \
-                     it was started with",
-                )),
+            let Some(scratch) = self.open_scratch(run)? else {
+                return Ok(false);
+            };
+            return match Self::start_record(&scratch, run)? {
+                Started::Never | Started::Unreadable => Ok(false),
+                Started::As(started) if &started == instance => Ok(true),
+                Started::As(_) => Err(other_run()),
             };
         };
         let name = OsStr::new(RUN_ID_FILE_NAME);
@@ -228,59 +264,81 @@ impl Helper {
             None => String::new(),
         };
         if written != run.to_string() {
-            return Err(Refusal::refused(
-                "this instance id was not started for this run; a run is named by the ids it \
-                 was started with",
-            ));
+            return Err(other_run());
         }
         Ok(true)
     }
 
-    /// The instance id a run was started under, from the file of root in
-    /// the run's directory. `None` when the run has no directory or was
-    /// never started.
-    fn started_as(&self, run: RunId) -> Done<Option<String>> {
-        let Some(scratch) = self.open_scratch(run)? else {
-            return Ok(None);
-        };
+    /// What the record of a start in `scratch`, the directory of `run`,
+    /// says.
+    fn start_record(scratch: &OwnedFd, run: RunId) -> Done<Started> {
         let name = OsStr::new(RUN_STARTED_FILE_NAME);
-        if files::stat_at(&scratch, name)?.is_none() {
-            return Ok(None);
+        if files::stat_at(scratch, name)?.is_none() {
+            return Ok(Started::Never);
         }
-        let (_, content) = files::read_owned_file(&scratch, name, 0, 128)?;
-        Ok(Some(String::from_utf8_lossy(&content).trim().to_owned()))
+        let content = match files::read_owned_file(scratch, name, 0, RUN_STARTED_MAX_BYTES) {
+            Ok((_, content)) => content,
+            // Not a plain file of root's, or too large: not the helper's.
+            Err(FileError::Refused(_)) => return Ok(Started::Unreadable),
+            // Gone since the look above.
+            Err(FileError::NotFound(_)) => return Ok(Started::Never),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(match parse_run_started(&content) {
+            Some((of_run, instance)) if of_run == run => Started::As(instance),
+            _ => Started::Unreadable,
+        })
     }
 
     /// Writes the file that says under which instance id a run was
     /// started. A file that is there must say the same.
-    fn record_start(&self, scratch: &OwnedFd, instance: &InstanceId) -> Done<()> {
-        let name = OsStr::new(RUN_STARTED_FILE_NAME);
-        let failed = |e| Refusal::failed(format!("cannot record the run's instance id: {e}"));
+    ///
+    /// The file appears whole or not at all: it is written under another
+    /// name, synced, renamed, and the directory is synced, so that a
+    /// power failure leaves the old state or the new one. A file that is
+    /// there and says nothing is replaced while nothing in the directory
+    /// is in the hands of a space's user: then no unit was started for
+    /// this run. Where something is, the run was started and nobody can
+    /// say under which id; it is not started again.
+    fn record_start(&self, scratch: &OwnedFd, run: RunId, instance: &InstanceId) -> Done<()> {
+        match Self::start_record(scratch, run)? {
+            Started::As(started) => {
+                return if &started == instance {
+                    Ok(())
+                } else {
+                    Err(Refusal::refused(
+                        "this run was started under another instance id; a run is started once",
+                    ))
+                };
+            }
+            Started::Unreadable => self.nothing_given(scratch)?,
+            Started::Never => {}
+        }
+        let failed = |e: &dyn std::fmt::Display| {
+            Refusal::failed(format!("cannot record the run's instance id: {e}"))
+        };
+        let temporary = OsStr::new(STARTED_TEMPORARY);
+        let none = rustix::fs::AtFlags::empty();
+        match rustix::fs::unlinkat(scratch, temporary, none) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(failed(&e)),
+        }
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        match rustix::fs::openat(scratch, name, flags, Mode::from_bits_truncate(0o644)) {
-            Ok(file) => {
-                // The Hub reads it when it looks for directories that
-                // were left behind; only root writes it.
-                rustix::fs::fchmod(&file, Mode::from_bits_truncate(0o644)).map_err(failed)?;
-                let mut file = std::fs::File::from(file);
-                file.write_all(instance.as_str().as_bytes())
-                    .and_then(|()| file.sync_all())
-                    .map_err(|e| {
-                        Refusal::failed(format!("cannot record the run's instance id: {e}"))
-                    })
-            }
-            Err(Errno::EXIST) => {
-                let (_, content) = files::read_owned_file(scratch, name, 0, 128)?;
-                if String::from_utf8_lossy(&content).trim() != instance.as_str() {
-                    return Err(Refusal::refused(
-                        "this run was started under another instance id; a run is started once",
-                    ));
-                }
-                Ok(())
-            }
-            Err(e) => Err(failed(e)),
-        }
+        let file = rustix::fs::openat(scratch, temporary, flags, Mode::from_bits_truncate(0o644))
+            .map_err(|e| failed(&e))?;
+        // The Hub reads it when it looks for directories that were left
+        // behind; only root writes it.
+        rustix::fs::fchmod(&file, Mode::from_bits_truncate(0o644)).map_err(|e| failed(&e))?;
+        let mut file = std::fs::File::from(file);
+        file.write_all(run_started_text(run, instance).as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| failed(&e))?;
+        drop(file);
+        rustix::fs::renameat(scratch, temporary, scratch, RUN_STARTED_FILE_NAME)
+            .map_err(|e| failed(&e))?;
+        // The new name is on the disk only when the directory is.
+        rustix::fs::fsync(scratch).map_err(|e| failed(&e))
     }
 
     /// Refuses when a directory of the run's is in the hands of a run's
@@ -424,6 +482,14 @@ impl Helper {
         launch::parse_environment(&content).map_err(Refusal::invalid)?;
 
         let _busy = self.busy(*run_id)?;
+        // The record of the start comes first: before the result
+        // directory, which later requests take as proof that this
+        // instance id is the run's, and before anything is given away,
+        // so that what is given can always be traced to the instance id
+        // it was given under.
+        let scratch = files::open_beneath(&data, &Path::new("runs").join(run_id.to_string()))?;
+        self.hub_owned(&scratch, "the run's directory")?;
+        self.record_start(&scratch, *run_id, instance_id)?;
         let guard = self.lock();
         let root = Owner { uid: 0, gid: 0 };
         let result = files::create_dir(&run, OsStr::new(RUN_RESULT_DIR_NAME), root, 0o700)
@@ -448,11 +514,6 @@ impl Helper {
         // Giving a working copy away is a walk of every file in it. It is
         // made without the lock: nothing else touches this run's
         // directories while the run is taken.
-        let scratch = files::open_beneath(&data, &Path::new("runs").join(run_id.to_string()))?;
-        self.hub_owned(&scratch, "the run's directory")?;
-        // Before anything is given away: what is given can then always
-        // be traced to the instance id it was given under.
-        self.record_start(&scratch, instance_id)?;
         let give = |name: &str, wanted: bool| -> Done<Option<OwnedFd>> {
             if !wanted {
                 return Ok(None);
@@ -771,6 +832,8 @@ impl Helper {
                     self.remove_in(&scratch, name, &unit)?;
                 }
             }
+            // What a start that was cut off left.
+            let _ = rustix::fs::unlinkat(&scratch, STARTED_TEMPORARY, rustix::fs::AtFlags::empty());
             // Last: until here a request that is repeated finds the run
             // under its instance id.
             match rustix::fs::unlinkat(
