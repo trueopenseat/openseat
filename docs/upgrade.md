@@ -19,7 +19,8 @@ it twice:
     local administrator signs in again with the password of before, and
     the job runs. Then the way back to stage 1 with the backup.
 
-Where it has run (2026-12-01):
+Where it has run (between two builds of one source on 2026-12-01, and
+again on 2026-12-03 with the checks of the upgrade from stage 1 added):
 
 *   **In a systemd 255 in private namespaces of a virtual machine**, with
     `/usr`, `/etc` and `/var` private to it. `apt-get` was replaced there by
@@ -33,11 +34,14 @@ Where it has run (2026-12-01):
     run after `tests/e2e/install.sh`; until it has passed there, a real
     `apt-get install` of one version over another is not shown.
 
-The upgrade from stage 1 is written from the package's maintainer
-scripts and has run only where CI runs it, on a normally booted Ubuntu
-24.04 with `apt-get`. It was not rehearsed in the namespaces of the
-development machine. Until it has passed in CI, an upgrade from stage 1 is
-not shown.
+The upgrade from stage 1 passed on 2026-12-03 in the same rehearsal as
+above: a systemd in private namespaces, `apt-get` replaced by the stand-in,
+`resource_limits` not required. The upgraded Hub adopted the instance of
+stage 1 without restarting it, applied migrations 2, 3 and 4, and the
+space was not answered for 7.2 seconds while the Hub restarted. It has not
+yet passed in CI, on a normally booted Ubuntu 24.04 with `apt-get`; until
+it has, an upgrade from stage 1 with the real package manager is not
+shown.
 
 ## What the Hub keeps, and where
 
@@ -163,7 +167,13 @@ What happens, and what the test checks:
     before is still good there. A browser that was in the middle of opening a space while the Hub was
     upgraded is refused once and must open the space again.
 *   **The configuration and the keys are untouched**: content, owner, mode
-    and time of change of every file under `/etc/openseat`.
+    and time of change of every file under `/etc/openseat`, and owner and
+    mode of every directory. The package may add a directory there: from
+    stage 1, the upgrade adds `/etc/openseat/content-types` (`root:root`,
+    0755, empty) for the operator's content types. The test allows only
+    directories that the new package's `tmpfiles.d` entry names, with the
+    owner and mode it names. The way back leaves that directory, empty;
+    the old Hub does not read it.
 *   **The new Hub works with the new helper**: a second version of the
     space is deployed after the upgrade and served by a new instance.
 *   **Tokens from before the upgrade keep the scopes they had.** A

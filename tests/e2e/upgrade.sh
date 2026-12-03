@@ -30,8 +30,10 @@
 #   OPENSEAT_RELEASE_VERSION=0.1.1 scripts/build-release.sh --out target/dist-next
 #   OPENSEAT_E2E_OLD_SOURCE=../stage-1 tests/e2e/upgrade.sh ../stage-1/target/dist-stage-1 target/dist-next
 #
-# Where the new Hub has jobs and stage 1 did not, the script also deploys
-# and runs a job after the upgrade, and signs the administrator in again.
+# On the upgraded Hub the script also deploys and runs a job, with the local
+# administrator signed in again. Where the old Hub had no jobs, it first
+# requires that the publisher's token of before is refused a run: such a
+# token has no `run` scope (docs/upgrade.md).
 #
 # Run it as tests/e2e/install.sh is run: on a fresh, normally booted
 # Ubuntu 24.04 machine that may be thrown away, as an ordinary user who
@@ -162,11 +164,17 @@ for row in db.execute(sys.argv[1]).fetchall():
 migrations() {
     query "SELECT number FROM schema_migrations ORDER BY number" | paste -s -d ' ' -
 }
-# The configuration and the keys: content, owner, mode, time of change.
+# The configuration and the keys: of every file its content, owner, mode
+# and time of change; of every directory its owner and mode. (A directory's
+# time of change moves when an entry is added to it.)
 operator_files() {
     sudo find /etc/openseat -type f -exec sha256sum {} + | sort -k 2
-    sudo find /etc/openseat -exec stat -c '%n %U:%G %a %Y' {} + | sort
+    sudo find /etc/openseat -type f -exec stat -c '%n %U:%G %a %Y' {} + | sort
+    sudo find /etc/openseat -type d -exec stat -c '%n %U:%G %a' {} + | sort
 }
+# Only the content of the files, for a comparison across a restore, which
+# copies the keys anew.
+file_contents() { grep -E '^[0-9a-f]{64} ' "$@"; }
 answer=
 ask() {
     answer=$(curl --silent --fail --max-time 10 -H "Host: $space.$content_domain:$port" \
@@ -288,8 +296,23 @@ addresses=$(query "SELECT a.kind, a.is_primary, a.value FROM addresses a JOIN sp
 
 say "the configuration and the keys are untouched"
 operator_files >"$work/operator-files.after"
-diff "$work/operator-files.before" "$work/operator-files.after" ||
-    fail "the upgrade changed the configuration or the keys"
+# What may be added: a directory that the new package's tmpfiles.d entry
+# makes, with the owner and mode it names there, such as
+# /etc/openseat/content-types for the operator's content types of stage 2a.
+made_by_package=$(awk '$1 == "d" && $2 ~ "^/etc/openseat/" { print $2 " " $4 ":" $5 " " $3 }' \
+    /usr/lib/tmpfiles.d/openseat.conf | sed 's/ 0\([0-7]\{3\}\)$/ \1/')
+changed=$(diff "$work/operator-files.before" "$work/operator-files.after" | grep '^[<>]' || true)
+while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$line" in
+    "> "*) if grep -qxF "${line#> }" <<<"$made_by_package"; then
+        say "  added by the new package's tmpfiles.d entry: ${line#> }"
+        continue
+    fi ;;
+    esac
+    echo "$changed"
+    fail "the upgrade changed the configuration or the keys: $line"
+done <<<"$changed"
 
 say "what the client saw"
 # A request that began while the Hub restarted may still be open; the
@@ -352,11 +375,13 @@ if [ -e "$repo/crates/openseat-store/migrations/sqlite/0003_jobs.sql" ]; then
     printf 'echo "upgrade-e2e: the job ran as user $(id -u)"\n' >"$work/$job/main.sh"
     (cd "$work/$job" && openseat init --name "$job" && timeout 300 openseat deploy) ||
         fail "the deployment of a job after the upgrade failed"
-    if refused=$(cd "$work/$job" && openseat run --follow 2>&1); then
-        fail "a token made before the upgrade started a run: $refused"
+    if [ ! -e "$old_source/crates/openseat-store/migrations/sqlite/0003_jobs.sql" ]; then
+        if refused=$(cd "$work/$job" && openseat run --follow 2>&1); then
+            fail "a token made before the upgrade, by a Hub without jobs, started a run: $refused"
+        fi
+        grep -q 'auth.forbidden' <<<"$refused" || fail "the run was refused for another reason: $refused"
+        say "  as docs/upgrade.md says, a token from before jobs cannot start runs: $refused"
     fi
-    grep -q 'auth.forbidden' <<<"$refused" || fail "the run was refused for another reason: $refused"
-    say "  as docs/upgrade.md says, a token from before the upgrade cannot start runs: $refused"
     # The local administrator signs in again with the password of before,
     # into a client directory of its own: the token of before stays for
     # the way back below.
@@ -405,8 +430,8 @@ status=$(openseat status --space "$space")
 echo "$status"
 restored_instance=$(field "$answer" instance)
 grep -q "$restored_instance" <<<"$status" || fail "\`openseat status\` does not list the instance that answers"
-operator_files | grep -v ' [0-9]*$' >"$work/operator-files.restored"
-grep -v ' [0-9]*$' "$work/operator-files.before" | diff - "$work/operator-files.restored" ||
+operator_files | file_contents >"$work/operator-files.restored"
+file_contents "$work/operator-files.before" | diff - "$work/operator-files.restored" ||
     fail "the restored configuration or keys differ from those before the upgrade"
 
 say "what was started after the backup is known to the old Hub and is not served from"

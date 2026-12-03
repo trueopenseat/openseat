@@ -180,9 +180,10 @@ Isolation and the host:
     tested with a throwaway key (`tests/e2e/signing.sh`), but no release
     is signed: the project has no release key yet. An upgrade from one
     package version to the next, and the way back, is tested by
-    `tests/e2e/upgrade.sh` with two builds of one source; it has been
-    rehearsed in a systemd in private namespaces only, not run with
-    `apt-get`.
+    `tests/e2e/upgrade.sh`, with two builds of one source and from the
+    package of stage 1 to this one (migrations 2 to 4 applied with a space
+    in use); both have been rehearsed in a systemd in private namespaces
+    only, not run with `apt-get`. CI runs both.
     See [packaging/README.md](./packaging/README.md).
 *   The client is built and packaged for Linux on x86_64 only. For the
     other platforms the specification names, see

@@ -492,7 +492,9 @@ sessions, against the real programs.
   address in `addresses`, a job is deployed, the local administrator signs
   in again, the job runs, and the way back restores the backup.
   `docs/upgrade.md` says that tokens from before jobs have no `run` scope,
-  so publishers sign in again. This rehearsal has run only in CI.
+  so publishers sign in again. The upgrade from stage 1 passed in a
+  rehearsal in a systemd in private namespaces with a stand-in for
+  `apt-get`; it has not yet run in CI.
 
 ### Not in this state
 
