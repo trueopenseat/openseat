@@ -332,7 +332,10 @@ pub async fn attachments_and_grants<S: Store>(store: &S) {
     let again = grant_of(&ada, &team, &github);
     store.put_grant(&again).await.unwrap();
     assert_eq!(store.grant_by_id(grant.id).await.unwrap(), None);
-    assert_eq!(store.grants_of_user(ada.id).await.unwrap(), [again.clone()]);
+    assert_eq!(
+        store.grants_of_user(ada.id).await.unwrap(),
+        std::slice::from_ref(&again)
+    );
 
     // Attaching again the same way keeps the grants; another way ends them.
     store.put_attachment(&viewer).await.unwrap();

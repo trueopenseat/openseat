@@ -104,7 +104,7 @@ fn page(w: &World, method: &str, path: &str, jar: &Jar, form: Option<&str>) -> R
         &w.hub.hub_host(),
         path,
         &headers,
-        Some(form.unwrap_or("").as_bytes()).filter(|_| method == "POST"),
+        (method == "POST").then(|| form.unwrap_or("").as_bytes()),
     );
     w.seen.keep(&reply);
     reply
