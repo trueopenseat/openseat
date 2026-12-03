@@ -237,13 +237,27 @@ jobs:
     env:
       # The release build keeps its own settings.
       CARGO_INCREMENTAL: "0"
+      # The last commit of stage 1, before the migrations of stage 2a. Its
+      # package is the one the second upgrade rehearsal starts from.
+      STAGE_1_COMMIT: 779cd4f0bb07bd62eff971518a4fe264320250b9
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The whole history, so that the commit of stage 1 is here.
+          fetch-depth: 0
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+      # A second checkout of that commit, beside this one. It is made
+      # before the cache is restored, so that its compiled dependencies
+      # are cached too.
+      - name: Check out stage 1
+        run: git worktree add --detach "$GITHUB_WORKSPACE/../openseat-stage-1" "$STAGE_1_COMMIT"
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release
+          workspaces: |
+            . -> target
+            ../openseat-stage-1 -> target
       - name: Install uv
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -264,3 +278,15 @@ jobs:
       # application serves, then roll back from the backup.
       - name: Upgrade and roll back
         run: tests/e2e/upgrade.sh target/dist target/dist-next
+      - name: Clear what the upgrade left
+        run: sudo rm -rf /var/lib/openseat /etc/openseat /var/backups/openseat
+      # The package of stage 1, built from its own source with its own
+      # script, as it would have been released.
+      - name: Build the package of stage 1
+        run: cd "$GITHUB_WORKSPACE/../openseat-stage-1" && scripts/build-release.sh --out "$GITHUB_WORKSPACE/target/dist-stage-1"
+      # The same journey from the stage 1 package to this one: the new Hub
+      # applies the migrations of stage 2a to a database with a space in
+      # use, the space keeps serving, a job is deployed and run, and the
+      # way back is the backup.
+      - name: Upgrade from stage 1 and roll back
+        run: OPENSEAT_E2E_OLD_SOURCE="$GITHUB_WORKSPACE/../openseat-stage-1" tests/e2e/upgrade.sh target/dist-stage-1 target/dist-next

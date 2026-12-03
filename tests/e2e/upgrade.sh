@@ -13,10 +13,25 @@
 #   scripts/build-release.sh
 #   OPENSEAT_RELEASE_VERSION=0.1.1 scripts/build-release.sh --out target/dist-next
 #
-# Both packages come from the same source, so the database migration of
-# this upgrade is the empty one: the new Hub finds every migration applied.
-# What a release with a new migration does to a database is tested where
-# migrations are written, not here.
+# By default both packages come from this source, so the database migration
+# of the upgrade is the empty one: the new Hub finds every migration applied.
+#
+# OPENSEAT_E2E_OLD_SOURCE names the source tree the OLD package was built
+# from, when that is another one; the NEW package must be built from the
+# source this script is part of. The script reads the database migrations
+# of each tree (crates/openseat-store/migrations/sqlite) and requires that
+# the old Hub applied exactly its own, and the new Hub, when it started,
+# all of its own. CI builds the old package from the last commit of stage 1,
+# which has migration 1 only, so the upgrade applies the migrations of
+# stage 2a (2, 3 and 4) to a database with a space in use:
+#
+#   git worktree add ../stage-1 779cd4f0bb07bd62eff971518a4fe264320250b9
+#   (cd ../stage-1 && scripts/build-release.sh --out "$PWD/target/dist-stage-1")
+#   OPENSEAT_RELEASE_VERSION=0.1.1 scripts/build-release.sh --out target/dist-next
+#   OPENSEAT_E2E_OLD_SOURCE=../stage-1 tests/e2e/upgrade.sh ../stage-1/target/dist-stage-1 target/dist-next
+#
+# Where the new Hub has jobs and stage 1 did not, the script also deploys
+# and runs a job after the upgrade, and signs the administrator in again.
 #
 # Run it as tests/e2e/install.sh is run: on a fresh, normally booted
 # Ubuntu 24.04 machine that may be thrown away, as an ordinary user who
@@ -30,6 +45,7 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 old_dist=${1:-$repo/target/dist}
 new_dist=${2:-$repo/target/dist-next}
+old_source=${OPENSEAT_E2E_OLD_SOURCE:-$repo}
 units=(openseat-hub.service openseat-helper.service openseat-helper.socket)
 backup=/var/backups/openseat/before-upgrade
 
@@ -95,6 +111,23 @@ new_version=$(dpkg-deb --field "$new_package" Version)
 dpkg --compare-versions "$new_version" gt "$old_version" ||
     fail "$new_package has version $new_version, which is not above $old_version"
 say "from $old_version to $new_version"
+
+# migration_numbers SOURCE: the numbers of the database migrations a source
+# tree has, in order, separated by spaces.
+migration_numbers() {
+    local dir=$1/crates/openseat-store/migrations/sqlite
+    [ -d "$dir" ] || fail "$dir does not exist: is $1 a source tree of the Hub?"
+    find "$dir" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]_*.sql' -printf '%f\n' |
+        sed 's/_.*//; s/^0*//' | sort -n | paste -s -d ' ' -
+}
+old_migrations=$(migration_numbers "$old_source")
+new_migrations=$(migration_numbers "$repo")
+[ -n "$old_migrations" ] || fail "$old_source has no migrations"
+say "migrations of the old source ($old_source): $old_migrations; of the new: $new_migrations"
+case " $new_migrations " in
+*" $old_migrations "*) ;;
+*) fail "the new source does not have every migration of the old one" ;;
+esac
 work=$(mktemp -d)
 
 # ---------------------------------------------------------------------------
@@ -102,7 +135,7 @@ step "1. Install $old_version, start it, deploy (tests/e2e/install.sh --keep)"
 
 OPENSEAT_E2E_WORK=$work/install "$repo/tests/e2e/install.sh" --keep "$old_dist"
 # Assigned here, so that every name used below is known to be set.
-port='' hub_url='' content_domain='' space='' project='' instance='' token='' python_path='' client_dir=''
+port='' hub_url='' content_domain='' space='' project='' instance='' token='' python_path='' client_dir='' admin_password=''
 # shellcheck disable=SC1091
 . "$work/install/kept.env"
 export OPENSEAT_CONFIG_DIR=$client_dir
@@ -115,11 +148,19 @@ unit_facts() {
 }
 main_pid() { systemctl show --property=MainPID --value "$1"; }
 # sudo python: the database and the keys are the Hub's, mode 0600.
-migrations() {
+# query SQL: the rows of a read-only query, one line each, the columns
+# separated by spaces.
+query() {
     sudo "$python_path" -c '
 import sqlite3, sys
 db = sqlite3.connect("file:/var/lib/openseat/hub.db?mode=ro", uri=True)
-print(db.execute("SELECT * FROM schema_migrations ORDER BY 1").fetchall())'
+for row in db.execute(sys.argv[1]).fetchall():
+    print(" ".join(str(value) for value in row))' "$1"
+}
+# The numbers of the migrations the database has, as migration_numbers
+# prints them.
+migrations() {
+    query "SELECT number FROM schema_migrations ORDER BY number" | paste -s -d ' ' -
 }
 # The configuration and the keys: content, owner, mode, time of change.
 operator_files() {
@@ -156,6 +197,8 @@ layout_before=$(sudo cat /var/lib/openseat/layout_version)
 operator_files >"$work/operator-files.before"
 say "instance $instance: $instance_before"
 say "migrations applied: $migrations_before; layout_version $layout_before"
+[ "$migrations_before" = "$old_migrations" ] ||
+    fail "the old Hub applied the migrations \"$migrations_before\", not those of its source, \"$old_migrations\""
 
 # ---------------------------------------------------------------------------
 step "2. A client that keeps asking, and the backup the guide prescribes"
@@ -224,9 +267,24 @@ sudo test -d "/proc/$instance_pid" || fail "the instance's process $instance_pid
 [ "$(field "$answer" version)" = 1 ] || fail "after the upgrade another version answers: $answer"
 sudo journalctl --no-pager --boot --unit=openseat-hub.service | grep "instances adopted" | tail -n 1
 
-say "the database: the same migrations, the same layout version, accepted by the new Hub"
-[ "$(migrations)" = "$migrations_before" ] || fail "the migrations changed: before $migrations_before, after $(migrations)"
+say "the database: the new Hub applied its migrations; the layout version is the same"
+migrations_after=$(migrations)
+[ "$migrations_after" = "$new_migrations" ] ||
+    fail "the migrations applied after the upgrade are \"$migrations_after\", not those of the new source, \"$new_migrations\""
+if [ "$migrations_after" = "$migrations_before" ]; then
+    say "  no migration was applied: both sources have $migrations_after"
+else
+    say "  applied by the upgrade: $(comm -13 <(tr ' ' '\n' <<<"$migrations_before" | sort) \
+        <(tr ' ' '\n' <<<"$migrations_after" | sort) | sort -n | paste -s -d ' ' -)"
+    sudo journalctl --no-pager --boot --unit=openseat-hub.service | grep -i "migration" | tail -n 5 || true
+fi
 [ "$(sudo cat /var/lib/openseat/layout_version)" = "$layout_before" ] || fail "layout_version changed"
+# Since migration 4 a space is served at the addresses of the table
+# `addresses`: the space of before has its name there, as its primary,
+# generated address, and was answered through it above.
+addresses=$(query "SELECT a.kind, a.is_primary, a.value FROM addresses a JOIN spaces s ON s.id = a.space_id WHERE s.name = '$space'")
+[ "$addresses" = "generated 1 $space" ] ||
+    fail "the space's addresses after the upgrade are \"$addresses\", not its name as its one primary address"
 
 say "the configuration and the keys are untouched"
 operator_files >"$work/operator-files.after"
@@ -282,6 +340,41 @@ wait_for 60 "version 2 answers" version_is 2
 new_instance=$(field "$answer" instance)
 [ "$new_instance" != "$instance" ] || fail "version 2 is served by the old instance"
 systemctl is-active --quiet "openseat-i-$new_instance.service" || fail "the new instance is not a running unit"
+
+if [ -e "$repo/crates/openseat-store/migrations/sqlite/0003_jobs.sql" ]; then
+    say "a job is deployed and run on the upgraded Hub"
+    # A script of a space that did not exist before. The publisher's token
+    # was made before the upgrade, by the old Hub: it deploys, and a
+    # token from a release without jobs has no \`run\` scope.
+    job=upgrade-e2e-job
+    mkdir "$work/$job"
+    # shellcheck disable=SC2016 # expanded by the run, not here
+    printf 'echo "upgrade-e2e: the job ran as user $(id -u)"\n' >"$work/$job/main.sh"
+    (cd "$work/$job" && openseat init --name "$job" && timeout 300 openseat deploy) ||
+        fail "the deployment of a job after the upgrade failed"
+    if refused=$(cd "$work/$job" && openseat run --follow 2>&1); then
+        fail "a token made before the upgrade started a run: $refused"
+    fi
+    grep -q 'auth.forbidden' <<<"$refused" || fail "the run was refused for another reason: $refused"
+    say "  as docs/upgrade.md says, a token from before the upgrade cannot start runs: $refused"
+    # The local administrator signs in again with the password of before,
+    # into a client directory of its own: the token of before stays for
+    # the way back below.
+    export OPENSEAT_CONFIG_DIR=$work/client-after-upgrade
+    printf '%s\n' "$admin_password" |
+        openseat login --server "$hub_url" --username admin --password-stdin ||
+        fail "the local administrator cannot sign in after the upgrade"
+    ran=$(cd "$work/$job" && timeout 300 openseat run --follow) || fail "the run failed: $ran"
+    echo "$ran"
+    grep -q '^upgrade-e2e: the job ran as user [0-9]' <<<"$ran" || fail "the run did not print what its script prints"
+    runs=$(cd "$work/$job" && openseat runs)
+    echo "$runs"
+    grep -q succeeded <<<"$runs" || fail "\`openseat runs\` lists no succeeded run"
+    (cd "$work/$job" && openseat delete --yes) || fail "the job's space cannot be deleted"
+    export OPENSEAT_CONFIG_DIR=$client_dir
+    left=$(systemctl list-units --all --plain --no-legend 'openseat-r-*' | awk '$3 != "inactive"')
+    [ -z "$left" ] || fail "units of runs are left: $left"
+fi
 
 # ---------------------------------------------------------------------------
 step "4. The way back: $old_version again, and the backup restored"

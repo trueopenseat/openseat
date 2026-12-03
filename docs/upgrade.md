@@ -3,11 +3,21 @@
 ## Status
 
 No release has been made, so no upgrade between two releases has been done.
-What this page says is what `tests/e2e/upgrade.sh` does and checks: it
-builds the package twice from one source, as versions 0.1.0 and 0.1.1,
-installs the first, deploys, takes the backup below, installs the second
-over it, and then goes back: the first package again and the backup
-restored.
+What this page says is what `tests/e2e/upgrade.sh` does and checks. CI runs
+it twice:
+
+*   **Between two builds of one source**, as versions 0.1.0 and 0.1.1: it
+    installs the first, deploys, takes the backup below, installs the
+    second over it, and then goes back: the first package again and the
+    backup restored.
+*   **From the package of stage 1 to this one.** The old package is built
+    from the last commit of stage 1 (`779cd4f`), which has database
+    migration 1 only; the new one from this source, which has migrations 1
+    to 4. The same journey, and on the upgraded Hub: the migrations 2, 3
+    and 4 are applied, the space of before is answered at its address,
+    which is now a row of the table `addresses`, a job is deployed, the
+    local administrator signs in again with the password of before, and
+    the job runs. Then the way back to stage 1 with the backup.
 
 Where it has run (2026-12-01):
 
@@ -23,9 +33,11 @@ Where it has run (2026-12-01):
     run after `tests/e2e/install.sh`; until it has passed there, a real
     `apt-get install` of one version over another is not shown.
 
-Both packages hold the same database migrations, so the migration step of
-this upgrade is the empty one. An upgrade that changes the schema has not
-happened yet, because there is only one schema.
+The upgrade from stage 1 is written from the package's maintainer
+scripts and has run only where CI runs it, on a normally booted Ubuntu
+24.04 with `apt-get`. It was not rehearsed in the namespaces of the
+development machine. Until it has passed in CI, an upgrade from stage 1 is
+not shown.
 
 ## What the Hub keeps, and where
 
@@ -134,15 +146,16 @@ What happens, and what the test checks:
     as at every start. In the rehearsal a client that asked every 200 ms
     got no answer for 7 seconds, and the same instance answered after that.
 *   **The database.** The new Hub applies the migrations it has and the
-    database lacks; here there were none, and the list of applied
-    migrations and `layout_version` are the same before and after.
-    A Hub with sign-in through a provider has a second migration, which
-    rebuilds the tables of users, groups and identities. It is applied to a
-    stage 1 database when the Hub starts; a test of the store does this
-    with a database of the first layout
-    (`a_stage_1_database_is_upgraded_in_place`). It was not rehearsed with
-    two packages. The old Hub does not start on the migrated database, so
-    the way back is the backup.
+    database lacks, when it starts. Between two builds of one source there
+    are none. From stage 1 there are three: `0002_stage_2a.sql` rebuilds
+    the tables of users, groups and identities for sign-in through a
+    provider, `0003_jobs.sql` adds runs and outputs, and
+    `0004_addresses.sql` (below). The test requires that the database has
+    exactly the migrations of the new source after the upgrade, and the
+    same `layout_version` as before. A test of the store also applies them
+    to a database of the first layout
+    (`a_stage_1_database_is_upgraded_in_place`). The old Hub does not
+    start on the migrated database, so the way back is the backup.
     The fourth migration, `0004_addresses.sql`, gives every space a row for
     the address made from its name and ties sign-in codes to an address. It
     is applied in place in the same way, and the same test checks that
@@ -153,6 +166,15 @@ What happens, and what the test checks:
     and time of change of every file under `/etc/openseat`.
 *   **The new Hub works with the new helper**: a second version of the
     space is deployed after the upgrade and served by a new instance.
+*   **Tokens from before the upgrade keep the scopes they had.** A
+    release before jobs had no `run` scope, so a publisher's stored token
+    deploys but cannot start a run: `openseat run` is refused with
+    `auth.forbidden`. Tell publishers to sign in again with
+    `openseat login`; the new token has `read`, `deploy` and `run`. A
+    token made for a scheduler needs the scope `run:<space>`, which only
+    a token of the new release can have. The test sees the refusal, signs
+    the local administrator in again with the password of before, and runs
+    a job.
 
 *   **Content types of the operator.** The files of
     `/etc/openseat/content-types` are not touched and are loaded again when
