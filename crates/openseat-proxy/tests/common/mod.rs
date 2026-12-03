@@ -571,6 +571,9 @@ pub struct Access {
     /// Every code that was presented, with the state it came with: a
     /// real decider uses a code up when it is presented.
     pub presented: Mutex<Vec<(String, String)>>,
+    /// Custom domains: in `host` mode a flow at one of them ends at the
+    /// domain's own callback.
+    pub domains: Mutex<Vec<Place>>,
     counter: AtomicUsize,
 }
 
@@ -709,7 +712,8 @@ impl AccessDecider for Access {
                 .unwrap()
                 .push((code.expose().to_owned(), state.expose().to_owned()));
             // On the content host a session comes from the posted form only.
-            if self.host_wide.load(Ordering::SeqCst) {
+            if self.host_wide.load(Ordering::SeqCst) && !self.domains.lock().unwrap().contains(&at)
+            {
                 return Err(refused());
             }
             let flow = self.flows.lock().unwrap().remove(state.expose());
@@ -825,6 +829,23 @@ impl Resolver {
         at
     }
 
+    /// Attaches a custom domain to a space. Returns the address.
+    pub fn domain(&self, of: &str, domain: &str) -> Place {
+        let mut routes = self.routes.lock().unwrap();
+        let mut route = routes.get(of).unwrap().clone();
+        route.address_id = AddressId::new();
+        route.domain = true;
+        route.has_domain = true;
+        let at = route.place();
+        for (_, other) in routes.iter_mut() {
+            if other.space_id == route.space_id {
+                other.has_domain = true;
+            }
+        }
+        routes.insert(domain.to_owned(), route);
+        at
+    }
+
     pub fn change(&self, name: &str, change: impl FnOnce(&mut SpaceRoute)) {
         change(self.routes.lock().unwrap().get_mut(name).unwrap());
     }
@@ -836,6 +857,9 @@ pub fn route(name: &str) -> SpaceRoute {
         space_id,
         address_id: generated(space_id).address_id,
         alias: false,
+        domain: false,
+        has_domain: false,
+        own_origins: Vec::new(),
         strip_prefix: true,
         base_path_header: None,
         name: name.parse::<SpaceName>().unwrap(),
@@ -847,12 +871,12 @@ pub fn route(name: &str) -> SpaceRoute {
 }
 
 impl SpaceResolver for Resolver {
-    fn resolve<'a>(&'a self, name: &'a SpaceName) -> PortFuture<'a, Resolved> {
+    fn resolve<'a>(&'a self, name: &'a str) -> PortFuture<'a, Resolved> {
         Box::pin(async move {
             if self.down.load(Ordering::SeqCst) {
                 return Resolved::Unavailable;
             }
-            match self.routes.lock().unwrap().get(name.as_str()) {
+            match self.routes.lock().unwrap().get(name) {
                 Some(route) => Resolved::Found(route.clone()),
                 None => Resolved::NotFound,
             }

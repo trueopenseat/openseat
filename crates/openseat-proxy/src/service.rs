@@ -30,8 +30,8 @@ use openseat_types::api::meta::ContentMode;
 use openseat_types::config::HubConfig;
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::ports::{
-    AccessDecider, AccessDecision, ContentSessionValue, OutputLocator, Signer, StaticContent,
-    TokenValue, Viewer, Visitor,
+    AccessDecider, AccessDecision, ContentSessionValue, Credential, OutputLocator, SessionScope,
+    Signer, StaticContent, TokenValue, Viewer, Visitor,
 };
 use openseat_types::settings::Identity;
 use std::net::{IpAddr, SocketAddr};
@@ -50,6 +50,8 @@ pub struct ConnInfo {
     /// The watch of the connection's [`framing::Guarded`] wrapper. Without
     /// it only the framing checks on parsed headers are made.
     pub framing: Option<FramingWatch>,
+    /// The server name the client sent in the TLS handshake.
+    pub server_name: Option<String>,
 }
 
 impl ConnInfo {
@@ -58,7 +60,15 @@ impl ConnInfo {
             peer,
             tls,
             framing: None,
+            server_name: None,
         }
+    }
+
+    /// States the server name of the TLS handshake.
+    #[must_use]
+    pub fn server_name(mut self, name: Option<String>) -> Self {
+        self.server_name = name;
+        self
     }
 
     #[must_use]
@@ -89,6 +99,10 @@ pub struct ProxyConfig {
     pub trusted_proxies: Vec<IpAddr>,
     /// `server.allow_insecure_cookies`.
     pub allow_insecure_cookies: bool,
+    /// Whether custom domains are on: a host that is not a content host
+    /// is then looked up as a domain. The listener has already decided
+    /// that such a request may be served.
+    pub custom_domains: bool,
     pub websocket: WebSocketOptions,
     /// The `Retry-After` of a `503` that is not the dispatcher's.
     pub retry_after: Duration,
@@ -103,6 +117,7 @@ impl ProxyConfig {
             hub_origin: None,
             trusted_proxies: Vec::new(),
             allow_insecure_cookies: false,
+            custom_domains: false,
             websocket: WebSocketOptions::default(),
             retry_after: Duration::from_secs(10),
         }
@@ -144,6 +159,7 @@ impl ProxyConfig {
         Self {
             trusted_proxies: config.server.trusted_proxies.clone(),
             allow_insecure_cookies: config.server.allow_insecure_cookies,
+            custom_domains: !config.content.custom_domains.is_off(),
             ..base
         }
     }
@@ -276,6 +292,16 @@ impl ProxyService {
                 resolve::space_of_host(host, &self.inner.config.content_domain),
                 Err(HostError::NotContentHost)
             )
+    }
+
+    /// The host as a custom domain may be named, when custom domains are
+    /// on: lower case, without the port. `None` for a host that cannot be
+    /// one.
+    fn domain_of(&self, host: &str) -> Option<String> {
+        if !self.inner.config.custom_domains {
+            return None;
+        }
+        resolve::normalize_host(host).filter(|name| name.contains('.') && !name.starts_with('['))
     }
 
     /// Whether, in `same-origin` mode, a path of the Hub's host is a
@@ -452,6 +478,9 @@ impl ProxyService {
         // `alias_path` says, in `host` mode, which of the two forms the
         // path has; the address found must be of that kind.
         let mut alias_path = None;
+        // Whether the host is a custom domain: a host of its own, which
+        // the listener let through.
+        let mut at_domain = false;
         let shared_host = inner
             .config
             .content_host
@@ -459,37 +488,54 @@ impl ProxyService {
             .or(inner.config.same_origin_host.as_ref());
         let (label, base, path) = match shared_host {
             None => match resolve::space_of_host(&forwarded.host, &inner.config.content_domain) {
-                Ok(label) => (label, String::new(), request.uri().path().to_owned()),
-                Err(HostError::NotContentHost) => return misdirected(rq).into(),
+                Ok(label) => (
+                    label.as_str().to_owned(),
+                    String::new(),
+                    request.uri().path().to_owned(),
+                ),
+                Err(HostError::NotContentHost) => match self.domain_of(&forwarded.host) {
+                    Some(domain) => {
+                        at_domain = true;
+                        (domain, String::new(), request.uri().path().to_owned())
+                    }
+                    None => return misdirected(rq).into(),
+                },
                 Err(HostError::NoSuchSpace) => return self.no_space(rq).into(),
             },
             Some(content_host) if inner.config.content_host.is_some() => {
                 let asked = resolve::normalize_host(&forwarded.host);
                 if asked.is_none() || asked != resolve::normalize_host(content_host) {
-                    return misdirected(rq).into();
-                }
-                // The root's reserved path is the Hub's: the end of the
-                // content-session flow. It is no space's and is never
-                // forwarded.
-                if content_session::is_reserved(request.uri().path()) {
-                    return self.host_reserved(request, rq, https).await.into();
-                }
-                match resolve::address_of_content_path(request.uri().path()) {
-                    Ok(found) => {
-                        alias_path = Some(found.alias);
-                        (found.address, found.base, found.rest)
+                    match self.domain_of(&forwarded.host) {
+                        Some(domain) => {
+                            at_domain = true;
+                            (domain, String::new(), request.uri().path().to_owned())
+                        }
+                        None => return misdirected(rq).into(),
                     }
-                    Err(ContentPathError::NotNormal) => {
-                        return self
-                            .fail_code(
-                                rq,
-                                Page::Error,
-                                ErrorCode::RequestInvalid,
-                                "The request's path is not valid: it has an encoded separator or a dot segment.",
-                            )
-                            .into();
+                } else {
+                    // The root's reserved path is the Hub's: the end of the
+                    // content-session flow. It is no space's and is never
+                    // forwarded.
+                    if content_session::is_reserved(request.uri().path()) {
+                        return self.host_reserved(request, rq, https).await.into();
                     }
-                    Err(ContentPathError::NoSuchSpace) => return self.no_space(rq).into(),
+                    match resolve::address_of_content_path(request.uri().path()) {
+                        Ok(found) => {
+                            alias_path = Some(found.alias);
+                            (found.address.as_str().to_owned(), found.base, found.rest)
+                        }
+                        Err(ContentPathError::NotNormal) => {
+                            return self
+                                .fail_code(
+                                    rq,
+                                    Page::Error,
+                                    ErrorCode::RequestInvalid,
+                                    "The request's path is not valid: it has an encoded separator or a dot segment.",
+                                )
+                                .into();
+                        }
+                        Err(ContentPathError::NoSuchSpace) => return self.no_space(rq).into(),
+                    }
                 }
             }
             Some(hub_host) => {
@@ -498,7 +544,7 @@ impl ProxyService {
                     return misdirected(rq).into();
                 }
                 match resolve::space_of_path(request.uri().path()) {
-                    Ok(found) => (found.name, found.base, found.rest),
+                    Ok(found) => (found.name.as_str().to_owned(), found.base, found.rest),
                     Err(PathError::NotSpacePath | PathError::NoSuchSpace) => {
                         return self.no_space(rq).into();
                     }
@@ -507,6 +553,9 @@ impl ProxyService {
         };
         let route = match inner.resolver.resolve(&label).await {
             Resolved::Found(route) => route,
+            // A domain that is no space's is a host this server does not
+            // serve: one that was removed reaches no space.
+            Resolved::NotFound if at_domain => return misdirected(rq).into(),
             Resolved::NotFound => return self.no_space(rq).into(),
             Resolved::Unavailable => {
                 return self
@@ -519,9 +568,18 @@ impl ProxyService {
                     .into();
             }
         };
+        if at_domain != route.domain {
+            return self.no_space(rq).into();
+        }
         // On the content host the address made from a name is under
         // `/s/`, and an alias is not: each address has one path.
         if alias_path.is_some_and(|alias| alias != route.alias) {
+            return self.no_space(rq).into();
+        }
+        // In `host` mode a space with a custom domain is served there
+        // only, never on the content host it shares with every other
+        // space; also while its domain cannot be served.
+        if alias_path.is_some() && route.has_domain {
             return self.no_space(rq).into();
         }
         rq.space = Some(route.name.as_str().to_owned());
@@ -551,7 +609,7 @@ impl ProxyService {
             }
             .into();
         }
-        let cookies = if inner.config.content_host.is_some() {
+        let cookies = if inner.config.content_host.is_some() && !route.domain {
             inner.cookies.on_content_host(&base, route.space_id)
         } else {
             inner.cookies.under(&base)
@@ -570,7 +628,15 @@ impl ProxyService {
         let websocket = upgrade::is_websocket(request.method(), request.headers());
         if origin::is_checked(request.method(), websocket) {
             let own = origin::own(https, &forwarded.host);
-            if !origin::is_allowed(request.headers(), own.as_deref(), &route.allowed_origins) {
+            // The space's own origins are those of its addresses that can
+            // be served, beside the one the request came to.
+            let accepted: Vec<String> = route
+                .own_origins
+                .iter()
+                .chain(&route.allowed_origins)
+                .cloned()
+                .collect();
+            if !origin::is_allowed(request.headers(), own.as_deref(), &accepted) {
                 return self
                     .fail_code(
                         rq,
@@ -583,7 +649,7 @@ impl ProxyService {
         }
 
         // 6. Who is asking.
-        let viewer = self.viewer(&request, cookies, https).await;
+        let viewer = self.viewer(&request, cookies, https, &route).await;
 
         // 7. Whether they may.
         let visitor = viewer.as_ref().map_or(Visitor::Anonymous, Visitor::Viewer);
@@ -824,7 +890,7 @@ impl ProxyService {
         let watched = inner
             .open
             .get()
-            .filter(|_| route.alias)
+            .filter(|_| route.alias || route.domain)
             .map(|open| (Arc::clone(open), open.watch(route.address_id)));
         let address_id = route.address_id;
         tokio::spawn(
@@ -1014,12 +1080,24 @@ impl ProxyService {
         request: &Request<B>,
         cookies: Cookies<'_>,
         https: bool,
+        route: &SpaceRoute,
     ) -> Option<Viewer> {
         let inner = &*self.inner;
         if let Some(value) = cookies.read(request.headers(), CookieKind::Content, https) {
             let value = ContentSessionValue::new(value);
             if let Some(viewer) = inner.access.session(&value).await {
-                return Some(viewer);
+                // The session of the content host is not good at a custom
+                // domain, which has sessions of its own.
+                let host_wide = matches!(
+                    viewer.credential,
+                    Credential::ContentSession {
+                        scope: SessionScope::Host,
+                        ..
+                    }
+                );
+                if !(route.domain && host_wide) {
+                    return Some(viewer);
+                }
             }
         }
         let mut tokens = request.headers().get_all(AUTHORIZATION).iter();
@@ -1062,8 +1140,10 @@ impl ProxyService {
     ) -> Response<ProxyBody> {
         let inner = &*self.inner;
         // On the content host the flow ends at the root, not here: an
-        // address's own path is within reach of its space's pages.
-        if inner.config.content_host.is_some() || request.method() != Method::GET {
+        // address's own path is within reach of its space's pages. A
+        // custom domain is a host of its own and ends it here.
+        let on_content_host = inner.config.content_host.is_some() && !route.domain;
+        if on_content_host || request.method() != Method::GET {
             return self.nothing_here(rq);
         }
         match path {

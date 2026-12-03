@@ -16,6 +16,16 @@ pub struct SpaceRoute {
     /// space's name. In `host` mode the two are served under different
     /// paths.
     pub alias: bool,
+    /// Whether that address is a custom domain: a host of its own, served
+    /// at its root, in every content mode.
+    pub domain: bool,
+    /// Whether the space has a custom domain attached, whether or not it
+    /// can be served. In `host` mode such a space is not served on the
+    /// content host at all.
+    pub has_domain: bool,
+    /// The origins of the space's addresses that can be served. A request
+    /// from a page of one of them is from the space itself.
+    pub own_origins: Vec<String>,
     /// The space's own name, for the `openseat.space` attribute and the
     /// pages. A request may have arrived under another name of the space.
     pub name: SpaceName,
@@ -46,11 +56,12 @@ pub enum Resolved {
     Unavailable,
 }
 
-/// Finds a space by one of its addresses: the label of a host name, or the
-/// segment of a path. The hub implements it over the store, with a cache
-/// so that proxying survives a database outage.
+/// Finds a space by one of its addresses: the label of a host name, the
+/// segment of a path, or the whole host name of a custom domain. The hub
+/// implements it over the store, with a cache so that proxying survives a
+/// database outage.
 pub trait SpaceResolver: Send + Sync {
-    fn resolve<'a>(&'a self, address: &'a SpaceName) -> PortFuture<'a, Resolved>;
+    fn resolve<'a>(&'a self, address: &'a str) -> PortFuture<'a, Resolved>;
 }
 
 impl SpaceRoute {
