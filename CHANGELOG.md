@@ -859,6 +859,9 @@ the events and every answer the tests recorded).
 - `PATCH /api/v1/spaces/{name}` stores the settings first, with the
   revision the caller read, and the title and self-access only once the
   settings were accepted: a refused request changes nothing.
+- The test of overlapping runs checks exact statuses, that the
+  unapproved run's own socket is refused, and that the unapproved run is
+  refused when it asks on the approved run's socket.
 
 ### Not in this state
 

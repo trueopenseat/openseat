@@ -1418,6 +1418,25 @@ fn held_socket(w: &World, token: &str, id: &str) -> PathBuf {
         })
 }
 
+/// The data directory of the space, which the held run of the
+/// `hub-socket-job` fixture printed after its socket.
+fn held_data_dir(w: &World, token: &str, id: &str) -> PathBuf {
+    let log = w.api("GET", &format!("/api/v1/runs/{id}/log"), token, None);
+    let line = log
+        .text()
+        .lines()
+        .find_map(|l| l.split("HOLDING ").nth(1).map(str::to_owned))
+        .unwrap_or_else(|| panic!("the run did not hold: {}", log.text()));
+    let data = line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| panic!("no data directory in {line}"));
+    let end = data
+        .find(|c: char| c == '"' || c == '\\')
+        .unwrap_or(data.len());
+    PathBuf::from(&data[..end])
+}
+
 /// Waits until the run is in `state`.
 fn wait_for_run(w: &World, token: &str, id: &str, state: &str) {
     for _ in 0..600 {
@@ -1479,11 +1498,7 @@ fn a_run_of_an_unapproved_version_keeps_the_owners_token_from_every_run() {
     assert_eq!(deployed.code, 0, "{}", deployed.all());
     let bob = w.hub.token("bob");
     let started = w.api("POST", "/api/v1/spaces/overlap/runs", &bob, Some("{}"));
-    assert!(
-        started.status == 201 || started.status == 202,
-        "{}",
-        started.text()
-    );
+    assert_eq!(started.status, 202, "{}", started.text());
     let held = started.json()["id"].as_str().unwrap().to_owned();
     wait_for_run(&w, &bob, &held, "running");
 
@@ -1514,7 +1529,7 @@ fn a_run_of_an_unapproved_version_keeps_the_owners_token_from_every_run() {
         &bob,
         None,
     );
-    assert!(cancelled.status < 300, "{}", cancelled.text());
+    assert_eq!(cancelled.status, 202, "{}", cancelled.text());
     wait_for_run(&w, &bob, &by_itself, "cancelled");
     // Bob rolls back to version 1: the space's current state is the one
     // the owner approved again.
@@ -1525,13 +1540,55 @@ fn a_run_of_an_unapproved_version_keeps_the_owners_token_from_every_run() {
     assert_eq!(space["owner_approval"]["approved"], true, "{space}");
     // A run of version 1 is refused while the run of version 2 lasts: the
     // latter could ask on the former's socket.
+    let needed = "OWNER-TOKEN refused 409 integration.owner_approval_needed";
+    assert_eq!(owner_run(&w, "alice", "overlap"), needed);
+    // The unapproved run's own socket is refused too.
+    let (status, body) = on_socket(&socket, "POST", "/v1/integrations/gh/token", b"{}");
     assert_eq!(
-        owner_run(&w, "alice", "overlap"),
-        "OWNER-TOKEN refused 409 integration.owner_approval_needed"
+        (status, body["code"].as_str()),
+        (409, Some("integration.owner_approval_needed")),
+        "{body}"
     );
-    let cancelled = w.api("POST", &format!("/api/v1/runs/{held}/cancel"), &bob, None);
-    assert!(cancelled.status < 300, "{}", cancelled.text());
-    wait_for_run(&w, &bob, &held, "cancelled");
+    // A run of version 1 that holds, and the run of version 2 asking on its
+    // socket: the `process` backend runs both as the Hub's user, so the one
+    // reaches the other's socket, as units of one space can on `systemd`.
+    // Refused, because the decision is the space's.
+    let data = held_data_dir(&w, &bob, &held);
+    std::fs::write(data.join("hold"), "").unwrap();
+    let approved = w.api("POST", "/api/v1/spaces/overlap/runs", &alice, Some("{}"));
+    assert_eq!(approved.status, 202, "{}", approved.text());
+    let approved = approved.json()["id"].as_str().unwrap().to_owned();
+    let approved_socket = held_socket(&w, &alice, &approved);
+    let unit = socket
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    std::fs::write(
+        data.join(format!("ask-{unit}")),
+        approved_socket.to_str().unwrap(),
+    )
+    .unwrap();
+    let asked = w
+        .hub
+        .wait_for("the run to ask", Duration::from_secs(60), || {
+            let log = w.api("GET", &format!("/api/v1/runs/{held}/log"), &bob, None);
+            log.text()
+                .lines()
+                .find_map(|l| l.split("ASKED ").nth(1).map(str::to_owned))
+        });
+    assert!(
+        asked.starts_with("refused 409 integration.owner_approval_needed"),
+        "{asked}"
+    );
+    std::fs::remove_file(data.join("hold")).unwrap();
+    for (id, token) in [(&approved, &alice), (&held, &bob)] {
+        let cancelled = w.api("POST", &format!("/api/v1/runs/{id}/cancel"), token, None);
+        assert_eq!(cancelled.status, 202, "{}", cancelled.text());
+        wait_for_run(&w, token, id, "cancelled");
+    }
     assert!(owner_run(&w, "alice", "overlap").starts_with("OWNER-TOKEN ok "));
 }
 
