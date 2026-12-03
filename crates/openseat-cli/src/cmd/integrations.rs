@@ -117,11 +117,19 @@ enum IntegrationsCommand {
     /// integration's own token; administrators only) or `owner` (a job
     /// gets its owner's token). Needs a sign-in with `openseat login`
     /// within the last 15 minutes.
+    ///
+    /// For `owner`, shows the space's current state, what differs from what
+    /// you approved and who changed it, and asks first. The Hub refuses if
+    /// the state changed meanwhile. Attaching approves that state only if
+    /// nothing was ever approved for the space; otherwise use `approve`.
     Attach {
         space: String,
         integration: String,
         #[arg(long = "as", value_name = "viewer|service|owner", value_parser = parse_attached_as)]
         attached_as: AttachedAs,
+        /// For `owner`: attach without asking.
+        #[arg(long)]
+        yes: bool,
     },
     /// Detach an integration from a space; viewers' grants for it lapse.
     Detach { space: String, integration: String },
@@ -447,11 +455,29 @@ pub fn run(ctx: &Ctx, args: IntegrationsArgs) -> Result<()> {
             space,
             integration,
             attached_as,
+            yes,
         } => {
+            let state = if attached_as == AttachedAs::Owner {
+                let seen = owner_state(&client, &space)?;
+                if !ctx.out.json {
+                    show_state(&space, &seen);
+                }
+                if !yes
+                    && !output::confirm(&format!(
+                        "Attach {integration} to `{space}` as yours, so that its runs get your \
+                         token while this state is approved?"
+                    ))
+                {
+                    return Err(Failure::usage("not confirmed; nothing was attached"));
+                }
+                Some(seen.current_state)
+            } else {
+                None
+            };
             let attached: Attachment = client.call(
                 Method::Put,
                 &hub::attach_path(&space, &integration),
-                &Attach { attached_as },
+                &Attach { attached_as, state },
                 None,
             )?;
             ctx.out.emit(&attached, || {
@@ -472,27 +498,9 @@ pub fn run(ctx: &Ctx, args: IntegrationsArgs) -> Result<()> {
             );
         }
         IntegrationsCommand::Approve { space, yes } => {
-            let name = space_name(Some(&space))?;
-            let shown: openseat_types::api::spaces::Space =
-                client.get(&openseat_types::api::spaces::space_path(&name))?;
-            let Some(seen) = shown.owner_approval else {
-                return Err(Failure::usage(format!(
-                    "only the owner of space `{space}` can approve its state"
-                )));
-            };
+            let seen = owner_state(&client, &space)?;
             if !ctx.out.json {
-                if seen.changed.is_empty() {
-                    eprintln!("The state of space `{space}` is the one you approved.");
-                } else {
-                    eprintln!("The state of space `{space}` differs from what you approved:");
-                    for c in &seen.changed {
-                        let by =
-                            c.by.as_deref()
-                                .map_or_else(|| "someone".to_owned(), output::clean);
-                        let at = c.at.map(|t| format!(" at {t}")).unwrap_or_default();
-                        eprintln!("  {}: changed by {by}{at}", c.part);
-                    }
-                }
+                show_state(&space, &seen);
             }
             if !yes
                 && !seen.changed.is_empty()
@@ -535,6 +543,40 @@ pub fn run(ctx: &Ctx, args: IntegrationsArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The owner's approval of a space, as `GET /spaces/{name}` shows it to
+/// its owner.
+fn owner_state(client: &Client, space: &str) -> Result<OwnerApproval> {
+    let name = space_name(Some(space))?;
+    let shown: openseat_types::api::spaces::Space =
+        client.get(&openseat_types::api::spaces::space_path(&name))?;
+    shown.owner_approval.ok_or_else(|| {
+        Failure::usage(format!(
+            "only the owner of space `{space}` can approve its state or attach their token to it"
+        ))
+    })
+}
+
+/// Shows the space's state and what differs from what the owner approved,
+/// with who changed it, on standard error.
+fn show_state(space: &str, seen: &OwnerApproval) {
+    eprintln!(
+        "The state of space `{space}` (its version, settings and secrets) is {}.",
+        seen.current_state
+    );
+    if seen.changed.is_empty() {
+        eprintln!("It is the one you approved.");
+        return;
+    }
+    eprintln!("It differs from what you approved:");
+    for c in &seen.changed {
+        let by =
+            c.by.as_deref()
+                .map_or_else(|| "someone".to_owned(), output::clean);
+        let at = c.at.map(|t| format!(" at {t}")).unwrap_or_default();
+        eprintln!("  {}: changed by {by}{at}", c.part);
+    }
 }
 
 /// A Hub older than this CLI has no route for a space's source: say so,

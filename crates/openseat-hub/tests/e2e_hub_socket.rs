@@ -999,12 +999,19 @@ fn g6_g7_service_and_owner_tokens_and_the_spaces_own_state() {
         (refused.status, code(&refused).as_str()),
         (403, "auth.recent_signin_required")
     );
-    w.cli(
-        "alice",
-        &["integrations", "attach", "owner-job", "gh", "--as", "owner"],
-        None,
-    )
-    .ok();
+    // The CLI shows the state and asks first, also on the first attach.
+    let attached = w
+        .cli(
+            "alice",
+            &["integrations", "attach", "owner-job", "gh", "--as", "owner"],
+            Some("y\n"),
+        )
+        .ok();
+    assert!(
+        attached.stderr.contains("The state of space `owner-job`"),
+        "{}",
+        attached.all()
+    );
     let first = owner_run(&w, "alice", "owner-job");
     assert!(first.starts_with("OWNER-TOKEN ok "), "{first}");
     assert!(first.ends_with(" octo-alice"), "{first}");
@@ -1058,13 +1065,66 @@ fn g6_g7_service_and_owner_tokens_and_the_spaces_own_state() {
     )
     .ok();
     assert_eq!(owner_run(&w, "alice", "owner-job"), needs);
-    // Attaching it again as the owner's approves nothing.
+    // Attaching it again as the owner's approves nothing; nor does
+    // detaching it and attaching it again (M1 of the second review), nor
+    // attaching another integration: the approval is the space's.
     w.cli(
         "alice",
-        &["integrations", "attach", "owner-job", "gh", "--as", "owner"],
+        &[
+            "integrations",
+            "attach",
+            "owner-job",
+            "gh",
+            "--as",
+            "owner",
+            "--yes",
+        ],
         None,
     )
     .ok();
+    assert_eq!(owner_run(&w, "alice", "owner-job"), needs);
+    w.cli(
+        "alice",
+        &["integrations", "detach", "owner-job", "gh"],
+        None,
+    )
+    .ok();
+    w.cli(
+        "alice",
+        &[
+            "integrations",
+            "attach",
+            "owner-job",
+            "gh",
+            "--as",
+            "owner",
+            "--yes",
+        ],
+        None,
+    )
+    .ok();
+    assert_eq!(owner_run(&w, "alice", "owner-job"), needs);
+    // Attaching as the owner's carries the state the owner saw.
+    let fresh = w.hub.token("alice");
+    let without = attach(&fresh, "owner-job", "gh", "owner");
+    assert_eq!(
+        (without.status, code(&without).as_str()),
+        (400, "request.invalid"),
+        "{}",
+        without.text()
+    );
+    let other_state = w.api(
+        "PUT",
+        "/api/v1/spaces/owner-job/integrations/gh",
+        &fresh,
+        Some(r#"{"as":"owner","state":"0000"}"#),
+    );
+    assert_eq!(
+        (other_state.status, code(&other_state).as_str()),
+        (409, "conflict.revision"),
+        "{}",
+        other_state.text()
+    );
     assert_eq!(owner_run(&w, "alice", "owner-job"), needs);
     // Not answering the question approves nothing.
     let declined = w.cli(
@@ -1376,7 +1436,15 @@ fn a_run_of_an_unapproved_version_keeps_the_owners_token_from_every_run() {
     connect_alice(&w);
     w.cli(
         "alice",
-        &["integrations", "attach", "overlap", "gh", "--as", "owner"],
+        &[
+            "integrations",
+            "attach",
+            "overlap",
+            "gh",
+            "--as",
+            "owner",
+            "--yes",
+        ],
         None,
     )
     .ok();

@@ -191,6 +191,28 @@ pub async fn attach(
         }
         AttachedAs::Service => {}
     }
+    // The owner attaches their token to the state they saw, as they
+    // approve one (M1 of the second review). Attaching approves that state
+    // only while nothing was ever approved for the space: once something
+    // was, the space's approval is changed only by the owner's own changes
+    // and by `approve`, whichever integration is attached, detached or
+    // attached again.
+    let mut approves = false;
+    if body.attached_as == AttachedAs::Owner {
+        let Some(state) = body.state.as_deref() else {
+            return Err(Error::new(
+                ErrorCode::RequestInvalid,
+                "Attaching an integration as the owner's carries `state`: the `current_state`                  of `owner_approval` in `GET /api/v1/spaces/{name}`, the state you saw.",
+            )
+            .into());
+        };
+        let hub = app.store.space_hub(space.id).await?;
+        let seen = approval_out(&app, &hub.approved, &space).await?;
+        if state != seen.current_state {
+            return Err(stale_state(&space, &seen));
+        }
+        approves = hub.approved == model::Approved::default();
+    }
     let attachment = model::Attachment {
         space_id: space.id,
         integration_id: integration.id,
@@ -198,14 +220,16 @@ pub async fn attach(
         attached_by: caller.user_id(),
         attached_at: now,
     };
-    let before = app.store.attachment(space.id, integration.id).await?;
     app.store.put_attachment(&attachment).await?;
-    let already_owner = before.is_some_and(|b| b.attached_as == AttachedAs::Owner);
-    if body.attached_as == AttachedAs::Owner && !already_owner {
-        // The owner attaching their own token puts the state as it is in
-        // place.
+    if approves {
         let everything = approval::everything(&space, caller.user_id(), now);
         app.store.set_approved(space.id, &everything, now).await?;
+        app.events.record(
+            Event::new("space.owner_approved", now)
+                .space(space.id)
+                .actor(caller.user_id(), Some(caller.ctx.client))
+                .detail(json!({ "state": approval::view(&everything, &space).current_state })),
+        );
     }
     app.events.record(
         Event::new("integration.attached", now)
@@ -311,6 +335,33 @@ pub async fn approval_out(
     Ok(view)
 }
 
+/// The refusal of a state the owner saw that is no longer the space's.
+fn stale_state(space: &Space, seen: &OwnerApproval) -> super::ApiError {
+    let changed: Vec<String> = seen
+        .changed
+        .iter()
+        .map(|c| match &c.by {
+            Some(by) => format!("{} (by {by})", c.part),
+            None => c.part.clone(),
+        })
+        .collect();
+    Error::new(
+        ErrorCode::ConflictRevision,
+        format!(
+            "The state of space `{}` is no longer the one you saw; it is {}, and differs from \
+             what you approved in: {}. Look at it again.",
+            space.name,
+            seen.current_state,
+            if changed.is_empty() {
+                "nothing".to_owned()
+            } else {
+                changed.join(", ")
+            }
+        ),
+    )
+    .into()
+}
+
 pub async fn approve(
     State(app): State<Arc<App>>,
     caller: Caller,
@@ -328,29 +379,7 @@ pub async fn approve(
     let hub = app.store.space_hub(space.id).await?;
     let seen = approval_out(&app, &hub.approved, &space).await?;
     if body.state != seen.current_state {
-        let changed: Vec<String> = seen
-            .changed
-            .iter()
-            .map(|c| match &c.by {
-                Some(by) => format!("{} (by {by})", c.part),
-                None => c.part.clone(),
-            })
-            .collect();
-        return Err(Error::new(
-            ErrorCode::ConflictRevision,
-            format!(
-                "The state of space `{}` is no longer the one you saw; it is {}, and differs \
-                 from what you approved in: {}. Look at it again and approve that.",
-                space.name,
-                seen.current_state,
-                if changed.is_empty() {
-                    "nothing".to_owned()
-                } else {
-                    changed.join(", ")
-                }
-            ),
-        )
-        .into());
+        return Err(stale_state(&space, &seen));
     }
     let everything = approval::everything(&space, caller.user_id(), now);
     app.store.set_approved(space.id, &everything, now).await?;

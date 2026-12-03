@@ -221,9 +221,11 @@ may see.
 HTTP 409. Fault: caller.
 
 Someone else changed the same thing since you read it. Read it again and
-repeat the change. `POST /api/v1/spaces/{name}/owner-approval` answers this when the
-space's state is no longer the one whose `state` the request carried:
-`openseat integrations approve` shows what changed and asks again.
+repeat the change. `POST /api/v1/spaces/{name}/owner-approval`, and
+attaching an integration as the owner's, answer this when the space's
+state is no longer the one whose `state` the request carried: `openseat
+integrations approve` and `openseat integrations attach --as owner` show
+what changed and ask again.
 
 ### `conflict.name_taken`
 

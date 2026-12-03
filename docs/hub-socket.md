@@ -202,7 +202,7 @@ nothing beyond what the space's environment has.
 | --- | --- | --- |
 | `viewer` | The space's owner | The integration is of kind `user`. In `host` mode the space must have a custom domain, because any other space on the content host could otherwise act as the viewer towards this one. This is checked again at every token request and on the connect and consent pages: once the space's last domain is removed, its viewers' tokens are refused with `integration.not_attached` until it has one again, and `openseat addresses remove` says so. |
 | `service` | An administrator | The integration is of kind `service`. |
-| `owner` | The space's owner | The integration is of kind `user`; the space is a script or a document; the owner has a working connection. Attaching approves the space's state as it is. |
+| `owner` | The space's owner | The integration is of kind `user`; the space is a script or a document; the owner has a working connection. The request carries the state the owner saw (see [the owner's approval](#the-owners-approval)). |
 
 ```bash
 openseat integrations attach team-repos github --as viewer
@@ -276,9 +276,21 @@ changed each last, and asks before it approves. It approves the state it
 showed: `POST /api/v1/spaces/{name}/owner-approval` carries that state as
 `{"state": "<current_state>"}`, the digest from `owner_approval` in `GET
 /api/v1/spaces/{name}`, and is refused with `409` `conflict.revision` if
-the state changed in between. Attaching the integration as the owner's
-approves the state as it is only when it was not attached that way
-already; attaching it again approves nothing.
+the state changed in between.
+
+Attaching an integration as the owner's takes the same `state`: `PUT
+/api/v1/spaces/{name}/integrations/{integration}` with `{"as": "owner",
+"state": "<current_state>"}`, refused with `409` `conflict.revision` if
+the state is no longer that one and with `400` `request.invalid` without
+it. `openseat integrations attach <space> <integration> --as owner` shows
+the state, what differs from what was approved and who changed it, and
+asks first, also the first time (`--yes` skips the question). Attaching
+approves that state only while nothing was ever approved for the space,
+which is the case only for a space its owner never deployed to or
+changed. Once something was approved, attaching, detaching and attaching
+again, or attaching another integration as the owner's approves nothing:
+the approval is the space's, not the integration's, and only the owner's
+own changes and `approve` change it.
 
 A deployment from a Git source counts as the owner's only if the owner
 also set the source. The owner sees `owner_approval` in `GET

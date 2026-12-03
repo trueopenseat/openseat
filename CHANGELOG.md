@@ -809,8 +809,7 @@ the events and every answer the tests recorded).
   was shown and answers 409 `conflict.revision` when it changed. The
   space shows which parts changed, by whom and when, and `openseat
   integrations approve` prints them and asks before approving (`--yes`
-  skips the question). Attaching as `owner` approves only when the
-  integration was not already attached as `owner`.
+  skips the question).
 - A grant is stored only if, inside the same transaction, the
   integration is still attached for viewers, the space has the same
   owner and the viewer's account and scopes are the ones consented to.
@@ -826,6 +825,12 @@ the events and every answer the tests recorded).
   can detach a `service` one. A space's update checks the title and the
   self-access permission before it stores anything. Removing the last
   custom domain says that viewer tokens stop.
+- Attaching as `owner` carries the `state` the owner was shown, like an
+  approval (409 `conflict.revision` when it changed, 400 without it), and
+  approves it only while nothing was ever approved for the space: neither
+  attaching another integration nor detaching and attaching again approves
+  a collaborator's change. `openseat integrations attach --as owner` shows
+  the state and what changed, by whom, and asks first (`--yes`).
 
 ### Not in this state
 

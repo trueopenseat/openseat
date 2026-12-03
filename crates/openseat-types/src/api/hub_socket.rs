@@ -132,6 +132,13 @@ impl fmt::Display for AttachedAs {
 pub struct Attach {
     #[serde(rename = "as")]
     pub attached_as: AttachedAs,
+    /// For `owner`, required: the state the owner saw, the
+    /// `current_state` of [`OwnerApproval`], as [`Approve`] carries it.
+    /// The Hub refuses with `409` `conflict.revision` when the state is no
+    /// longer that one. Attaching approves that state only while nothing
+    /// was ever approved for the space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 /// An integration attached to a space.
