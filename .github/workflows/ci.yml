@@ -264,3 +264,7 @@ jobs:
       # application serves, then roll back from the backup.
       - name: Upgrade and roll back
         run: tests/e2e/upgrade.sh target/dist target/dist-next
+      # The `openseat` client of stage 1, built from its last commit, against
+      # this Hub: sign in, deploy, status, logs, delete.
+      - name: The client of stage 1 against this Hub
+        run: tests/e2e/stage1-client.sh

@@ -180,6 +180,15 @@ they do.
 If a deployment was in progress when the Hub stopped, it is marked failed
 with `deploy.interrupted`. Deploy again.
 
+People may keep the `openseat` client of stage 1 after the Hub is upgraded.
+It works without the new commands: it signs in with a password, deploys,
+and shows the status and the logs of a space, and deletes it.
+`tests/e2e/stage1-client.sh` builds that client from the last commit of
+stage 1 and runs those commands against the Hub of the checkout, with the
+`process` backend in `subdomain` mode. The `package` job of CI runs it, and
+only that run shows it for a given commit. A client of stage 1 cannot read
+a Hub in `host` mode (see [host-mode.md](./host-mode.md)).
+
 ## If the upgrade fails
 
 The Hub refuses to start on a data directory written by a newer release: the
