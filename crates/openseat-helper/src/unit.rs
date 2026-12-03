@@ -1664,7 +1664,12 @@ pub fn probe(host: &Host, p: &ProbeParams<'_>) -> Unit {
                 flags: vec!["no-env-expand".to_owned()],
             }]),
         ),
-        prop("StandardInputFileDescriptor", Value::Fd(Handle::Null)),
+        // The tokens of the run arrive on standard input, so that no
+        // other user of the host can read them in a unit property.
+        prop(
+            "StandardInputFileDescriptor",
+            Value::Fd(Handle::Environment),
+        ),
         // A probe that hangs is ended.
         prop("RuntimeMaxUSec", Value::U64(60_000_000)),
     ];
@@ -2746,6 +2751,12 @@ mod tests {
                 ],
                 flags: vec!["no-env-expand".into()],
             }]))
+        );
+        // The run's tokens are not on that command line: they arrive on
+        // standard input.
+        assert_eq!(
+            probe.get("StandardInputFileDescriptor"),
+            Some(&Value::Fd(Handle::Environment))
         );
         assert_eq!(
             binds(&probe, "BindPaths"),

@@ -698,6 +698,14 @@ What `check` most often names on the `systemd` backend:
     deployments, says so in its log, and probes again after 10 seconds,
     then at growing intervals up to 5 minutes, until a probe decides. It
     needs no restart.
+*   A network check whose detail says a connection "was accepted, and it is
+    not known whether by" the probe's listener, or "was accepted and not
+    answered": something took the connection and sent nothing, twice, the
+    second time after six seconds. That may be another program holding the
+    same port number, or the probe's own listener on a machine too busy to
+    answer. It is never counted as refused, so `check` calls the host not
+    fit. Run `check` again when the machine is quieter; if it stays, look
+    for a program that listens on many ports of the loopback address.
 *   A check that "could not be judged" because the helper could not open a
     TCP listener on the loopback address: the helper's unit must allow
     `AF_INET` and `IPAddressAllow=localhost`, as the packaged

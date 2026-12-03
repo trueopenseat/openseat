@@ -730,7 +730,23 @@ impl Helper {
             ),
         };
         let mut all = vec![role.name().to_owned()];
+        // The tokens go on the unit's standard input, through a pipe that
+        // holds them until the unit reads them; the rest is its command.
+        let (tokens, arguments): (Vec<String>, Vec<String>) = arguments
+            .into_iter()
+            .partition(|a| probe::is_token_argument(a));
         all.extend(arguments);
+        let (tokens_in, mut tokens_out) =
+            std::io::pipe().map_err(|e| format!("cannot make a pipe for the tokens: {e}"))?;
+        {
+            use std::io::Write;
+            let mut text = tokens.join("\n");
+            text.push('\n');
+            tokens_out
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("cannot write the tokens: {e}"))?;
+        }
+        drop(tokens_out);
         let unit = unit::probe(
             &self.policy.host,
             &ProbeParams {
@@ -752,12 +768,13 @@ impl Helper {
             .start(
                 &unit,
                 Handles {
-                    environment: None,
+                    environment: Some(tokens_in.as_fd()),
                     log: log.as_fd(),
                     null: null.as_fd(),
                 },
             )
             .map_err(|e| e.to_string())?;
+        drop(tokens_in);
         let deadline = Instant::now() + ROLE_WAIT;
         loop {
             let printed = files::read_owned_file(&context.dir, OsStr::new(&log_name), 0, 1 << 20)

@@ -379,6 +379,29 @@ pub(crate) fn reach_once(address: SocketAddr, token: &str, wait: Duration) -> Re
     }
 }
 
+/// Whether an argument of a probe unit is a token of the run. Tokens are
+/// not on the unit's command line, which every user of the host can read
+/// (`systemctl show`, `/proc/<pid>/cmdline`): the helper writes them to
+/// the unit's standard input, one `KEY=VALUE` per line.
+pub fn is_token_argument(argument: &str) -> bool {
+    argument
+        .split_once('=')
+        .is_some_and(|(key, _)| key.ends_with("token"))
+}
+
+/// The tokens a probe unit reads from its standard input: the lines of
+/// the form `KEY=VALUE` whose key names a token. Nothing else is taken
+/// from there.
+pub fn token_arguments(input: impl Read) -> Vec<String> {
+    let mut text = String::new();
+    // A few tokens of 32 characters; more is not the helper's.
+    let _ = input.take(4096).read_to_string(&mut text);
+    text.lines()
+        .filter(|line| is_token_argument(line))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Answers every connection to `listener` with `token` and closes it,
 /// until `stop` is set. The listener stays open in the caller's hands.
 pub(crate) fn serve_token(
@@ -1333,6 +1356,31 @@ mod tests {
             connect_host_addresses(Some(&"not-an-address".to_owned())),
             Attempt::Unknown(_)
         ));
+    }
+
+    #[test]
+    fn the_tokens_of_a_run_travel_on_standard_input_and_nothing_else_does() {
+        let arguments = [
+            "data=/var/lib/openseat/probes/abc/first",
+            "token=0123",
+            "host_port=4000",
+            "host_token=4567",
+            "peer_token=89ab",
+        ];
+        let (tokens, open): (Vec<&str>, Vec<&str>) =
+            arguments.iter().partition(|a| is_token_argument(a));
+        assert_eq!(tokens, ["token=0123", "host_token=4567", "peer_token=89ab"]);
+        assert_eq!(
+            open,
+            ["data=/var/lib/openseat/probes/abc/first", "host_port=4000"]
+        );
+        // What the unit reads back: only tokens, whatever else is there.
+        let input = "token=0123\nhost_token=4567\ndata=/etc\nnot an argument\n";
+        assert_eq!(
+            token_arguments(input.as_bytes()),
+            ["token=0123", "host_token=4567"]
+        );
+        assert!(token_arguments(&b""[..]).is_empty());
     }
 
     #[test]
