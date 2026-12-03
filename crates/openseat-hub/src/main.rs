@@ -1,7 +1,7 @@
 //! The Hub server binary: `serve`, and the operator's commands.
 
 use clap::{Parser, Subcommand};
-use openseat_hub::{backup, check, config, interpreters, startup};
+use openseat_hub::{backup, check, config, interpreters, rotate_keys, startup};
 use openseat_types::api::Timestamp;
 use openseat_types::paths::DEFAULT_CONFIG_FILE;
 use std::path::PathBuf;
@@ -47,6 +47,9 @@ enum Command {
         /// An empty or absent directory.
         dir: PathBuf,
     },
+    /// Add a secret-encryption key and seal every stored secret value
+    /// again under it. Run while the Hub is stopped.
+    RotateKeys(ConfigArg),
     /// Evaluate one content type definition from standard input. The Hub
     /// runs this itself, as a child process, for a check.
     #[command(name = openseat_hub::eval_child::COMMAND, hide = true)]
@@ -96,6 +99,10 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         Command::Backup { config, dir } => {
             let config = config::load(&config.config)?;
             print!("{}", backup::run(&config, &dir).await?);
+        }
+        Command::RotateKeys(config) => {
+            let config = config::load(&config.config)?;
+            print!("{}", rotate_keys::run(&config).await?);
         }
         // Handled in `main`, before any thread is started.
         Command::EvalDefinition { probe } => return Ok(openseat_hub::eval_child::run(probe)),

@@ -2312,6 +2312,7 @@ dependencies = [
  "openseat-deploy",
  "openseat-dispatch",
  "openseat-exec",
+ "openseat-integrations",
  "openseat-proxy",
  "openseat-secrets",
  "openseat-store",

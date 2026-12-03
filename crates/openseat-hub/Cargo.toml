@@ -19,6 +19,7 @@ openseat-dispatch.workspace = true
 openseat-auth.workspace = true
 openseat-proxy.workspace = true
 openseat-deploy.workspace = true
+openseat-integrations.workspace = true
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true

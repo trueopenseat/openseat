@@ -15,6 +15,7 @@ pub mod follow;
 pub mod groups;
 pub mod identities;
 pub mod instances;
+pub mod integrations;
 pub mod logs;
 pub mod meta;
 pub mod operator_types;
@@ -519,9 +520,9 @@ pub fn router(app: Arc<App>) -> Router {
         access as t_access, addresses as t_addresses, admin as t_admin, auth as t_auth,
         bundles as t_bundles, changes as t_changes, content_types as t_types,
         deployments as t_deployments, device as t_device, groups as t_groups,
-        identities as t_identities, instances as t_instances, logs as t_logs, meta as t_meta,
-        runs as t_runs, secrets as t_secrets, spaces as t_spaces, tokens as t_tokens,
-        users as t_users, versions as t_versions,
+        identities as t_identities, instances as t_instances, integrations as t_integrations,
+        logs as t_logs, meta as t_meta, runs as t_runs, secrets as t_secrets, sources as t_sources,
+        spaces as t_spaces, tokens as t_tokens, users as t_users, versions as t_versions,
     };
     let detect_limit = t_types::MAX_DETECT_CONTENT_BYTES * 2 + t_types::MAX_DETECT_FILES * 512;
     let api = Router::new()
@@ -561,6 +562,9 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_addresses::ADD, addresses::add)
         .mount(&t_addresses::REMOVE, addresses::remove)
         .mount(&t_addresses::SET_PRIMARY, addresses::set_primary)
+        .mount(&t_sources::GET, sources::get)
+        .mount(&t_sources::PUT, sources::put)
+        .mount(&t_sources::DELETE, sources::delete)
         .mount(&t_secrets::LIST, secrets::list)
         .mount(&t_secrets::PUT, secrets::put)
         .mount(&t_secrets::DELETE, secrets::delete)
@@ -586,6 +590,23 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_tokens::LIST, tokens::list)
         .mount(&t_tokens::CREATE, tokens::create)
         .mount(&t_tokens::DELETE, tokens::delete)
+        .mount(&t_integrations::LIST, integrations::list)
+        .mount(&t_integrations::CREATE, integrations::create)
+        .mount(&t_integrations::GET, integrations::get)
+        .mount(&t_integrations::UPDATE, integrations::update)
+        .mount(&t_integrations::DELETE, integrations::delete)
+        .mount(
+            &t_integrations::MY_CONNECTIONS,
+            integrations::my_connections,
+        )
+        .mount(
+            &t_integrations::DISCONNECT_MINE,
+            integrations::disconnect_mine,
+        )
+        .mount(
+            &t_integrations::DISCONNECT_USER,
+            integrations::disconnect_user,
+        )
         .mount(&t_admin::STATUS, admin::status)
         .mount(&t_types::RELOAD, operator_types::reload)
         .route(
