@@ -1997,11 +1997,19 @@ pub async fn versions<S: Store>(store: &S) {
     wanted.number = 77;
     wanted.environment_id = Some(env.id);
     wanted.settings.capacity.max_instances = Some(3);
+    wanted.params = serde_json::from_value(serde_json::json!({
+        "region": {"type": "string", "default": "north", "choices": ["north", "south"]},
+        "day": {"type": "date", "default": "2026-01-31"},
+    }))
+    .unwrap();
     let one = store.insert_version(&wanted).await.unwrap();
     assert_eq!(one.number, 1);
     assert_eq!(store.version(one.id).await.unwrap(), Some(one.clone()));
     assert_eq!(one.plan.service(), Some(&super::plan()));
     assert_eq!(one.settings.capacity.max_instances, Some(3));
+    // The declarations of parameters are kept as given (stage 3d).
+    assert_eq!(one.params, wanted.params);
+    assert_eq!(one.params.len(), 2);
     // A repeat stores nothing and returns the first number.
     assert_eq!(store.insert_version(&wanted).await.unwrap(), one);
     let two = store.insert_version(&version(&files)).await.unwrap();

@@ -268,10 +268,18 @@ impl StepPlaces<'_> {
             r: None,
             output: None,
             tools: Tools::default(),
+            params: None,
         };
         let bad = |message: String| Error::new(ErrorCode::PlanScriptError, message);
         let plain = text.replace("{{", "");
-        for other in ["{base_path}", "{space_data}", "{socket}", "{output}", "{r}"] {
+        for other in [
+            "{base_path}",
+            "{space_data}",
+            "{socket}",
+            "{output}",
+            "{r}",
+            "{params}",
+        ] {
             if plain.contains(other) {
                 return Err(bad(format!(
                     "`{text}` uses `{other}`; a build step knows `{{env}}` and `{{bundle}}` only"
@@ -601,6 +609,18 @@ pub enum JobMark {
     Job,
 }
 
+/// How a job's runs get the values of its parameters (stage 3d).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamDelivery {
+    /// One variable per parameter, `OPENSEAT_PARAM_<name>`:
+    /// `params_env()`.
+    Env,
+    /// A JSON file at the top of the run's working copy, whose path
+    /// replaces `{params}`: `params_file()`. Needs `workdir = "copy"`.
+    File,
+}
+
 /// The plan of a job.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -623,6 +643,11 @@ pub struct JobPlan {
     /// interface.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build: Vec<PlanStep>,
+    /// How runs get the values of the space's parameters. `None`: the
+    /// type takes no parameters. Left out when absent, so that the plan
+    /// of a space without parameters is what it was before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<ParamDelivery>,
 }
 
 /// Whether `path` is a relative path of plain parts: no `..`, no `.`, no
@@ -673,10 +698,21 @@ impl JobPlan {
                 "`run_on_deploy` is set, but the plan declares no outputs".to_owned(),
             ));
         }
+        if self.params == Some(ParamDelivery::File) && self.run.workdir != Workdir::Copy {
+            return Err(bad(
+                "the plan delivers parameters with params_file(), which needs a working copy: \
+                 set `workdir = \"copy\"` in run(...)"
+                    .to_owned(),
+            ));
+        }
         let mut probe = Placeholders::probe_job();
         // `{r}` has a value only where the environment is R.
         if !matches!(self.environment, Some(EnvironmentPlan::RRenv { .. })) {
             probe.r = None;
+        }
+        // `{params}` has a value only where the file is written.
+        if self.params != Some(ParamDelivery::File) {
+            probe.params = None;
         }
         for text in self.run.command.iter().chain(self.run.env.values()) {
             if self.environment.is_none() && text.replace("{{", "").contains("{env}") {
@@ -822,6 +858,10 @@ pub struct Placeholders {
     pub output: Option<String>,
     /// `{tool:<name>}`: the directory of each tool the operator lists.
     pub tools: Tools,
+    /// `{params}`: the file that holds the values of a run's parameters.
+    /// `None` for an instance and for a run whose plan does not deliver
+    /// parameters by file.
+    pub params: Option<String>,
 }
 
 /// The tools a text may name with `{tool:<name>}`.
@@ -861,6 +901,7 @@ impl Placeholders {
             r: Some(String::new()),
             output: None,
             tools: Tools::Any,
+            params: None,
         }
     }
 
@@ -869,6 +910,7 @@ impl Placeholders {
         Self {
             socket: None,
             output: Some(String::new()),
+            params: Some(String::new()),
             ..Self::probe()
         }
     }
@@ -906,6 +948,12 @@ impl Placeholders {
                     "output" => self.output.as_ref().ok_or_else(|| {
                         bad(format!(
                             "`{text}` uses `{{output}}`, which only a run of a job has"
+                        ))
+                    })?,
+                    "params" => self.params.as_ref().ok_or_else(|| {
+                        bad(format!(
+                            "`{text}` uses `{{params}}`, which only a job whose plan has \
+                             `params = params_file()` has"
                         ))
                     })?,
                     tool if tool.starts_with("tool:") => {
@@ -1003,6 +1051,7 @@ mod tests {
             r: None,
             output: None,
             tools: Tools::default(),
+            params: None,
         }
     }
 
@@ -1129,6 +1178,7 @@ mod tests {
             outputs: Some(OutputsPlan { index: None }),
             run_on_deploy: true,
             defaults: SpaceSettings::default(),
+            params: None,
         }
     }
 
@@ -1355,5 +1405,68 @@ mod tests {
             Some(std::path::Path::new(&bundle)),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_job_plan_without_parameters_is_stored_as_before() {
+        // As a job plan was stored before parameters existed.
+        let stored = serde_json::to_string(&quarto_plan()).unwrap();
+        assert!(!stored.contains("params"), "{stored}");
+        let read: JobPlan = serde_json::from_str(&stored).unwrap();
+        assert_eq!(read.params, None);
+        assert_eq!(serde_json::to_string(&read).unwrap(), stored);
+        let mut with = quarto_plan();
+        with.params = Some(ParamDelivery::File);
+        with.run
+            .command
+            .extend(["--execute-params".into(), "{params}".into()]);
+        let json = serde_json::to_value(&with).unwrap();
+        assert_eq!(json["params"], "file");
+        assert_eq!(serde_json::from_value::<JobPlan>(json).unwrap(), with);
+        with.validate().unwrap();
+    }
+
+    #[test]
+    fn the_params_placeholder_needs_the_file_and_the_file_a_copy() {
+        // `{params}` without `params_file()`.
+        let mut plan = quarto_plan();
+        plan.run.command.push("{params}".into());
+        assert_eq!(
+            plan.validate().unwrap_err().code,
+            ErrorCode::PlanScriptError
+        );
+        plan.params = Some(ParamDelivery::Env);
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .message
+                .contains("params_file()")
+        );
+        plan.params = Some(ParamDelivery::File);
+        plan.validate().unwrap();
+        // `params_file()` without a working copy.
+        plan.run.workdir = Workdir::Bundle;
+        assert!(plan.validate().unwrap_err().message.contains("copy"));
+        // Variables need nothing of the kind.
+        let mut env = quarto_plan();
+        env.run.workdir = Workdir::Bundle;
+        env.params = Some(ParamDelivery::Env);
+        env.validate().unwrap();
+        // Neither a service nor a build step knows `{params}`.
+        let mut service = fastapi_plan();
+        service.launch.command.push("{params}".into());
+        assert!(service.validate().is_err());
+        let step = PlanStep {
+            command: vec!["{env}/bin/tool".into(), "{params}".into()],
+            env: BTreeMap::new(),
+        };
+        assert!(validate_steps(&[step]).is_err());
+        // A run gets the path.
+        let mut v = values();
+        v.params = Some("/w/.openseat-params.json".into());
+        assert_eq!(
+            v.substitute("{params}").unwrap(),
+            "/w/.openseat-params.json"
+        );
     }
 }

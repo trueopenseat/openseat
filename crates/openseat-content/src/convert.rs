@@ -5,8 +5,9 @@
 use crate::builtins::{CAPACITY_SETTINGS, KIND, SESSION_SETTINGS};
 use crate::engine::Listing;
 use openseat_types::plan::{
-    EnvironmentPlan, JobMark, JobPlan, LaunchPlan, Listen, OutputsPlan, PLAN_VERSION, Plan,
-    PlanStep, Readiness, Routing, RunPlan, SlotUnit, VersionPlan, Warmup, Workdir,
+    EnvironmentPlan, JobMark, JobPlan, LaunchPlan, Listen, OutputsPlan, PLAN_VERSION,
+    ParamDelivery, Plan, PlanStep, Readiness, Routing, RunPlan, SlotUnit, VersionPlan, Warmup,
+    Workdir,
 };
 use openseat_types::project::RuntimeTable;
 use openseat_types::settings::{CapacitySettings, SessionSettings, SpaceSettings};
@@ -609,6 +610,35 @@ fn job_plan_from(value: &Json, listing: &Listing) -> Result<JobPlan, Error> {
         }
     };
     let defaults = defaults(object.get("defaults")).map_err(script)?;
+    let params = match object.get("params") {
+        None | Some(Json::Null) => None,
+        some => {
+            let made = made_by(some, &["params_env", "params_file"], "params").map_err(in_plan)?;
+            match made.get(KIND).and_then(Json::as_str) {
+                Some("params_file") => Some(ParamDelivery::File),
+                _ => Some(ParamDelivery::Env),
+            }
+        }
+    };
+    // The Hub writes the file new; a bundle that brings one of that name
+    // would put it in the way.
+    let file = openseat_types::params::FILE_NAME;
+    let in_the_way = listing.files.iter().any(|entry| {
+        entry.path == file
+            || entry
+                .path
+                .strip_prefix(file)
+                .is_some_and(|rest| rest.starts_with('/'))
+    });
+    if params == Some(ParamDelivery::File) && in_the_way {
+        return Err(Error::new(
+            ErrorCode::ParamsInvalid,
+            format!(
+                "the bundle has an entry `{file}` at its top; the Hub writes the values of the \
+                 parameters there. Rename or remove it"
+            ),
+        ));
+    }
     let plan = JobPlan {
         kind: JobMark::Job,
         plan_version: PLAN_VERSION,
@@ -618,6 +648,7 @@ fn job_plan_from(value: &Json, listing: &Listing) -> Result<JobPlan, Error> {
         run_on_deploy,
         defaults,
         build: steps(object, "job_plan").map_err(script)?,
+        params,
     };
     plan.validate()?;
     Ok(plan)

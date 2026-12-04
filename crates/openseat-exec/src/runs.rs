@@ -37,7 +37,15 @@ pub fn prepare_scratch(layout: &Layout, spec: &RunSpec) -> io::Result<()> {
     std::fs::DirBuilder::new().mode(0o700).create(&scratch)?;
     let made = (|| {
         if spec.work_path.is_some() {
-            copy_tree(&spec.bundle_path, &layout.run_work(spec.run_id), 0)?;
+            let work = layout.run_work(spec.run_id);
+            copy_tree(&spec.bundle_path, &work, 0)?;
+            if let Some(values) = &spec.params_file {
+                write_params(&work, values)?;
+            }
+        } else if spec.params_file.is_some() {
+            return Err(io::Error::other(
+                "the run has values for a file of parameters but no working copy to put it in",
+            ));
         }
         if spec.output_path.is_some() {
             std::fs::DirBuilder::new()
@@ -50,6 +58,24 @@ pub fn prepare_scratch(layout: &Layout, spec: &RunSpec) -> io::Result<()> {
         let _ = remove_scratch(layout, spec.run_id);
     }
     made
+}
+
+/// Writes the values of a run's parameters into its working copy, right
+/// after the copy and before any backend starts the run or hands the copy
+/// to the run's user. The file is new: an entry of that name, a link
+/// included, is an error and is not followed.
+fn write_params(work: &Path, values: &str) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Write;
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rustix::fs::open(
+        work.join(openseat_types::params::FILE_NAME),
+        flags,
+        Mode::from_raw_mode(0o600),
+    )?;
+    let mut file = std::fs::File::from(fd);
+    file.write_all(values.as_bytes())?;
+    file.sync_all()
 }
 
 /// [`prepare_scratch`] on a thread that may block: the copy of a large
@@ -523,6 +549,27 @@ mod tests {
         assert_untouched(&victim);
         let _ = remove_tree(&aside);
         let _ = remove_tree(&top);
+    }
+
+    #[test]
+    fn the_file_of_parameters_is_made_new_and_never_through_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        write_params(&work, "{\"a\":1}\n").unwrap();
+        let file = work.join(openseat_types::params::FILE_NAME);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"a\":1}\n");
+        assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+        // Made once: a second write, or an entry the bundle brought, is an
+        // error.
+        assert!(write_params(&work, "{}").is_err());
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, "kept").unwrap();
+        std::os::unix::fs::symlink(&victim, other.join(openseat_types::params::FILE_NAME)).unwrap();
+        assert!(write_params(&other, "{}").is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "kept");
     }
 
     #[test]

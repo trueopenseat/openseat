@@ -72,6 +72,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         13,
         include_str!("../../migrations/sqlite/0013_connect_tokens.sql"),
     ),
+    (15, include_str!("../../migrations/sqlite/0015_params.sql")),
 ];
 
 /// A store over one SQLite file.

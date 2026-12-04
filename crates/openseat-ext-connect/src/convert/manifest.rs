@@ -162,8 +162,10 @@ impl Manifest {
 
         if metadata.get("has_parameters") == Some(&Value::Bool(true)) {
             m.ignored.push(
-                "manifest.json says the document has parameters; the Hub renders it with \
-                 their defaults and offers no way to change them"
+                "manifest.json says the document has parameters; the Hub does not read \
+                 them from the document. Parameters and variants are declared in the project \
+                 file, with the Hub's CLI; a publish from here keeps the declarations of the \
+                 active version"
                     .to_owned(),
             );
         }

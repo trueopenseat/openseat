@@ -64,11 +64,19 @@ pub(crate) fn ctx_value<'v>(heap: Heap<'v>, bundle: Value<'v>, input: &PlanInput
         ("r_versions", versions(&input.platform.r_versions)),
         ("tools", versions(&input.platform.tools)),
     ]));
+    // Name to type, such as {"region": "string"}; empty without
+    // declarations.
+    let params: serde_json::Map<String, serde_json::Value> = input
+        .params
+        .iter()
+        .map(|(name, kind)| (name.clone(), serde_json::Value::from(kind.as_str())))
+        .collect();
     heap.alloc(AllocStruct([
         ("bundle", bundle),
         ("settings", heap.alloc(&input.settings)),
         ("space", space),
         ("platform", platform),
+        ("params", heap.alloc(&params)),
     ]))
 }
 

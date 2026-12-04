@@ -1,0 +1,22 @@
+---
+title: "A Quarto document with Python and parameters"
+format: html
+jupyter: python3
+---
+
+OPENSEAT_FIXTURE quarto-python-params
+
+```{python}
+#| tags: [parameters]
+region = "from the document"
+year = 1
+rate = 0.5
+draft = True
+day = "2000-01-01"
+```
+
+```{python}
+for name in ["region", "year", "rate", "draft", "day"]:
+    value = globals()[name]
+    print(f"param {name}={value} ({type(value).__name__})")
+```

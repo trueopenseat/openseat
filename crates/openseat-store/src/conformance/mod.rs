@@ -360,6 +360,7 @@ pub(crate) fn version(of: &Bundle) -> Version {
         interpreter_version: Some("3.13.1".to_owned()),
         interpreter_path: Some("/opt/python/3.13.1/bin/python3".to_owned()),
         settings: SpaceSettings::default(),
+        params: Default::default(),
     }
 }
 

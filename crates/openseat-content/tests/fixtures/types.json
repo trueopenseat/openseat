@@ -53,7 +53,7 @@
   },
   {
     "api_version": 1,
-    "definition_version": "1.0.0",
+    "definition_version": "1.1.0",
     "file": "quarto.star",
     "kind": "job",
     "load_error": null,
@@ -87,7 +87,7 @@
   },
   {
     "api_version": 1,
-    "definition_version": "1.0.0",
+    "definition_version": "1.1.0",
     "file": "rmarkdown.star",
     "kind": "job",
     "load_error": null,
@@ -113,7 +113,7 @@
   },
   {
     "api_version": 1,
-    "definition_version": "1.0.0",
+    "definition_version": "1.1.0",
     "file": "script-bash.star",
     "kind": "job",
     "load_error": null,
@@ -133,7 +133,7 @@
   },
   {
     "api_version": 1,
-    "definition_version": "1.0.0",
+    "definition_version": "1.1.0",
     "file": "script-python.star",
     "kind": "job",
     "load_error": null,
@@ -159,7 +159,7 @@
   },
   {
     "api_version": 1,
-    "definition_version": "1.0.0",
+    "definition_version": "1.1.0",
     "file": "script-r.star",
     "kind": "job",
     "load_error": null,

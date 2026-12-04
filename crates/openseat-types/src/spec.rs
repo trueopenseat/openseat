@@ -95,6 +95,12 @@ pub struct RunSpec {
     /// token (B13). Backends ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// The JSON text of the file with the values of the run's parameters
+    /// (stage 3d), for a plan that delivers them by file. The Hub writes
+    /// it at the top of the working copy, as `.openseat-params.json`,
+    /// before the run starts. `None`: no file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params_file: Option<String>,
 }
 
 /// How a run's process ended.

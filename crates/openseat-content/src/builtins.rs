@@ -499,6 +499,13 @@ fn interface(builder: &mut GlobalsBuilder) {
         want(
             "job_plan",
             &kwargs,
+            "params",
+            "params_env(), params_file() or None",
+            |v| v.is_none() || matches!(kind_of(v).as_deref(), Some("params_env" | "params_file")),
+        )?;
+        want(
+            "job_plan",
+            &kwargs,
             "build",
             "a list of step(...)",
             is_steps,
@@ -509,8 +516,20 @@ fn interface(builder: &mut GlobalsBuilder) {
             "job_plan",
             &kwargs,
             &["environment", "run"],
-            &["outputs", "run_on_deploy", "defaults", "build"],
+            &["outputs", "run_on_deploy", "defaults", "build", "params"],
         )
+    }
+
+    /// Runs get one variable per declared parameter,
+    /// `OPENSEAT_PARAM_<name>`.
+    fn params_env<'v>(heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+        construct(heap, "params_env", &SmallMap::new(), &[], &[])
+    }
+
+    /// Runs get the values in a JSON file at the top of their working
+    /// copy, whose path replaces `{params}`. Needs `workdir = "copy"`.
+    fn params_file<'v>(heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+        construct(heap, "params_file", &SmallMap::new(), &[], &[])
     }
 
     /// A job that needs no restored environment.
@@ -658,6 +677,8 @@ mod tests {
             "no_environment",
             "ord",
             "outputs",
+            "params_env",
+            "params_file",
             "python_uv",
             "r_renv",
             "range",

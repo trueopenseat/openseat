@@ -4,7 +4,7 @@
 # 1.11.9: R chunks on R 4.3.3 (knitr), Python chunks on Python 3.13
 # (Jupyter). The operator installs Quarto and lists it as a tool.
 content_type(
-    name = "quarto", api_version = 1, definition_version = "1.0.0",
+    name = "quarto", api_version = 1, definition_version = "1.1.0",
     kind = "job",
     settings = {
         "input": setting(type = "path", default = None,
@@ -19,6 +19,14 @@ def _python_lock(bundle):
         if bundle.has(name):
             return name
     return None
+
+def _caches(bundle):
+    # With parameters, a frozen or cached result would show old values.
+    # Caches are written beside the document, which need not be at the
+    # top; the bundle lists files only.
+    found = (bundle.glob("_freeze/**") + bundle.glob("**/*_cache/**") +
+             bundle.glob("**/.jupyter_cache/**"))
+    return sorted(found)
 
 def detect(bundle):
     if bundle.has("_quarto.yml"):
@@ -48,6 +56,9 @@ def plan(ctx):
         if "ipykernel" not in names:
             fail("plan.missing_package",
                  "add jupyter (or ipykernel, nbformat and nbclient) to the project's dependencies for Quarto to run Python")
+        if ctx.params and "papermill" not in names:
+            fail("plan.missing_package",
+                 "add papermill to the project's dependencies for Quarto to pass parameters to Python")
         environment = python_uv(lockfile = lock, python = ctx.settings["python"])
         env["QUARTO_PYTHON"] = "{env}/bin/python"
     else:
@@ -67,6 +78,13 @@ def plan(ctx):
             fail("plan.invalid_project_file",
                  "the bundle has %d .qmd files at its top and no _quarto.yml; set `[runtime] input` to the document to render" % len(documents))
         command.append("./" + documents[0])
+    if ctx.params:
+        cached = _caches(bundle)
+        if cached:
+            fail("params.invalid",
+                 "the bundle carries `%s`, a frozen or cached result that would show old values of the parameters; leave `_freeze` and cache directories out of the bundle" % cached[0])
+        # After the input, or after `render` for a whole project.
+        command.extend(["--execute-params", "{params}"])
     command.extend(["--output-dir", "{output}"])
     return job_plan(
         environment = environment,
@@ -80,4 +98,7 @@ def plan(ctx):
         ),
         outputs = outputs(),
         run_on_deploy = True,
+        # The values in a JSON file the Hub writes into the working copy,
+        # only with parameters declared.
+        params = params_file() if ctx.params else None,
     )

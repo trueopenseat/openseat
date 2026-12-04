@@ -51,6 +51,7 @@ impl Harness {
             loopback: false,
             timeout: openseat_types::units::Duration::from_secs(120),
             state: None,
+            params_file: None,
         }
     }
 }
@@ -86,6 +87,7 @@ pub async fn run_all<B: Backend>(backend: &B, harness: &Harness) {
     refuses_an_output_with_a_link(backend, harness).await;
     drops_an_output_that_is_not_kept(backend, harness).await;
     knows_nothing_of_a_run_it_never_had(backend).await;
+    finds_its_parameters_in_its_working_copy(backend, harness).await;
 }
 
 pub async fn succeeds_and_hands_over_its_output<B: Backend>(backend: &B, harness: &Harness) {
@@ -173,6 +175,39 @@ pub async fn succeeds_and_hands_over_its_output<B: Backend>(backend: &B, harness
         run_log(harness.layout(), run.run_id).exists(),
         "the log outlives the run"
     );
+}
+
+/// The file of a run's parameters is at the top of its working copy when
+/// the run starts, readable by the run, and not in the bundle.
+pub async fn finds_its_parameters_in_its_working_copy<B: Backend>(backend: &B, harness: &Harness) {
+    let values = "{\"s\":\"$(touch x) --output-dir=/etc\",\"n\":7}\n";
+    let mut spec = harness.run_spec(
+        "set -e\n\
+         test -f ./.openseat-params.json\n\
+         echo \"params: $(cat ./.openseat-params.json)\"\n\
+         echo '<p>ok</p>' > \"$OUT/index.html\"\n",
+    );
+    spec.params_file = Some(values.to_owned());
+    let run = backend.start_run(spec).await.expect("the run starts");
+    let status = wait_ended(backend, &run, LIMIT).await;
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            exit_code: Some(0)
+        },
+        "log: {}",
+        log_of(harness, &run)
+    );
+    assert!(
+        log_of(harness, &run).contains(&format!("params: {}", values.trim_end())),
+        "{}",
+        log_of(harness, &run)
+    );
+    assert!(!harness.bundle().join(".openseat-params.json").exists());
+    assert!(!harness.bundle().join("x").exists());
+    backend.finish_run(&run, false).await.unwrap();
+    backend.remove_run(&run).await.unwrap();
 }
 
 pub async fn reports_the_exit_code_of_a_failure<B: Backend>(backend: &B, harness: &Harness) {

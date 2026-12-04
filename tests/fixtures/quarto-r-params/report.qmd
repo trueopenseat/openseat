@@ -1,0 +1,20 @@
+---
+title: "A Quarto document with R and parameters"
+format: html
+params:
+  region: "from the document"
+  year: 1
+  rate: 0.5
+  draft: true
+  day: "2000-01-01"
+---
+
+OPENSEAT_FIXTURE quarto-r-params
+
+```{r}
+for (name in names(params)) {
+  value <- params[[name]]
+  shown <- if (is.logical(value)) tolower(format(value)) else format(value)
+  cat(paste0("param ", name, "=", shown, " (", class(value)[[1]], ")\n"))
+}
+```

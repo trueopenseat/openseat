@@ -24,7 +24,7 @@
 //!         "fastapi",
 //!         &bundle,
 //!         &Default::default(),
-//!         &SpaceInfo { name: "api".into(), base_path: String::new() },
+//!         &SpaceInfo { name: "api".into(), ..Default::default() },
 //!         &Platform::default(),
 //!     )
 //!     .unwrap()

@@ -2,7 +2,7 @@
 # A shell script that runs to completion. It has no environment of its own:
 # it sees the base system the sandbox shows, /usr and little else.
 content_type(
-    name = "script-bash", api_version = 1, definition_version = "1.0.0",
+    name = "script-bash", api_version = 1, definition_version = "1.1.0",
     kind = "job",
     settings = {
         "entrypoint": setting(type = "path", default = "main.sh",
@@ -24,4 +24,7 @@ def plan(ctx):
     return job_plan(
         environment = no_environment(),
         run = run(command = ["/bin/bash", "./" + entrypoint]),
+        # Each declared parameter is a variable, OPENSEAT_PARAM_<name>. Only
+        # with parameters declared, so that a plan without them is as it was.
+        params = params_env() if ctx.params else None,
     )

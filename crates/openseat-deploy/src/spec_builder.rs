@@ -8,8 +8,11 @@ use openseat_content::{ENV_SCRIPT_DIR, RUNTIME_SCRIPTS};
 use openseat_dispatch::{SpecTemplate, WantedSpec};
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{InstanceId, RunId, SpaceId, VersionId};
+use openseat_types::params::{self, ParamValues};
 use openseat_types::paths::Layout;
-use openseat_types::plan::{EnvironmentPlan, JobPlan, Placeholders, Plan, Tools, Workdir};
+use openseat_types::plan::{
+    EnvironmentPlan, JobPlan, ParamDelivery, Placeholders, Plan, Tools, Workdir,
+};
 use openseat_types::settings::{EffectiveSettings, SpaceSettings, resolve};
 use openseat_types::spec::{
     InstanceMetadata, InstanceSpec, Limits, RunSpec, SpecHashInput, spec_hash,
@@ -363,6 +366,9 @@ pub struct RunInputs {
     pub interpreter_path: Option<PathBuf>,
     /// The secrets, opened.
     pub secrets: Env,
+    /// The values of the version's parameters, complete (stage 3d). Empty
+    /// for a version that declares none.
+    pub params: ParamValues,
 }
 
 /// The spec of one run: the plan's command with its placeholders
@@ -419,6 +425,21 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         (Some(EnvironmentPlan::RRenv { .. }), Some(interpreter)) => r_bin(interpreter),
         _ => None,
     };
+    // The values reach the run as the plan states (stage 3d): as
+    // variables, or as a file at the top of the working copy, whose path
+    // replaces `{params}`. The plan's checks make sure a file has a copy.
+    let params_file = match (job.params, &work_path) {
+        (Some(ParamDelivery::File), Some(work)) => Some((
+            text(&work.join(params::FILE_NAME)),
+            String::from_utf8(inputs.params.to_json()).expect("JSON is UTF-8"),
+        )),
+        (Some(ParamDelivery::File), None) => {
+            return Err(internal(
+                "a plan that delivers a file of parameters has no copy",
+            ));
+        }
+        _ => None,
+    };
     let values = Placeholders {
         socket: None,
         base_path: address.base_path.clone(),
@@ -428,6 +449,7 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         r,
         output: output_path.as_deref().map(text),
         tools: Tools::Listed(tools),
+        params: params_file.as_ref().map(|(path, _)| path.clone()),
     };
     let command = job
         .run
@@ -450,6 +472,9 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         provided.insert("OPENSEAT_OUTPUT_DIR".into(), text(output));
     }
     provided.insert("HOME".into(), RUN_HOME.to_owned());
+    if job.params == Some(ParamDelivery::Env) {
+        provided.extend(inputs.params.to_env());
+    }
     provided.extend(kind_fixed);
     let mut server_defaults = kind_soft;
     server_defaults.extend(config.default_env.clone());
@@ -488,6 +513,7 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         loopback: job.run.loopback,
         timeout: inputs.settings.run_timeout,
         state: None,
+        params_file: params_file.map(|(_, json)| json),
     })
 }
 
@@ -608,6 +634,7 @@ mod tests {
                 &SpaceInfo {
                     name: "api".into(),
                     base_path: String::new(),
+                    ..Default::default()
                 },
                 &Platform::default(),
             )

@@ -1,14 +1,25 @@
-# render-rmd.R <input> <output directory>
+# render-rmd.R <input> <output directory> [<parameters file>]
 # Renders one R Markdown document beside its source, in the run's working
 # copy, and copies the result to the output directory: the HTML file, its
 # "_files" directory when the page is not self-contained, and the files of
 # the bundle the page refers to. Rendering with `output_dir` set would
 # write absolute paths of the working copy into the page.
+#
+# With a third argument, the document is rendered with the values of its
+# parameters, read from that JSON file with jsonlite. jsonlite has no
+# tags, so no value is evaluated.
 args <- commandArgs(trailingOnly = TRUE)
-if (length(args) != 2) stop("openseat: usage: render-rmd.R <input> <output directory>")
+if (length(args) != 2 && length(args) != 3) {
+  stop("openseat: usage: render-rmd.R <input> <output directory> [<parameters file>]")
+}
 input <- args[[1]]
 out <- args[[2]]
-html <- rmarkdown::render(input, envir = new.env())
+if (length(args) == 3) {
+  values <- jsonlite::fromJSON(args[[3]], simplifyVector = FALSE)
+  html <- rmarkdown::render(input, params = values, envir = new.env())
+} else {
+  html <- rmarkdown::render(input, envir = new.env())
+}
 dir <- dirname(html)
 wanted <- basename(html)
 files <- paste0(tools::file_path_sans_ext(basename(html)), "_files")

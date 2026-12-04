@@ -196,6 +196,45 @@ next deployment, which takes it from this table.
 A job does not use `[capacity]` or `[session]`. `[launch] command` is
 refused for a job. `[launch] env` and `[resources]` apply to its runs.
 
+## `[params]`
+
+Parameters of a job: values a run gets, each with a type and a default.
+Each parameter is a table of its own under `[params]`:
+
+```toml
+[params.region]
+type = "string"
+default = "north"
+choices = ["north", "south"]
+
+[params.day]
+type = "date"
+default = 2026-11-28
+```
+
+| Key | Meaning |
+| --- | --- |
+| `type` | Required. `string`, `integer` (from -2147483647 to 2147483647), `number` (finite), `boolean` or `date`. |
+| `default` | Required. Of the declared type. A `date` is a TOML local date or a string `YYYY-MM-DD`. A `number` may be written as a TOML integer. |
+| `choices` | Optional, for `string` and `integer` only: the only values allowed, from 1 to 100, with no value twice. The default must be one of them. |
+
+*   A name is a letter, then letters, digits and `_`, at most 40
+    characters. It is not a keyword of Python or a reserved word of R.
+    Two names must differ in more than letter case.
+*   At most 32 parameters. A string is at most 1024 bytes and holds no
+    control character.
+*   Every run gets the defaults. How the values reach it depends on the
+    type; see [jobs.md](./jobs.md#parameters).
+*   A service, or a job type that takes no parameters (`static`), with
+    `[params]` fails in the `plan` phase with `params.invalid`. So does a
+    table that breaks a rule above. The message names the parameter and
+    never repeats the value. An unknown key in a parameter's table fails
+    with `plan.invalid_project_file`.
+*   The declarations belong to the version. A deployment whose project
+    file has no `[params]` clears them. A bundle published through
+    Connect's clients keeps those of the active version; see
+    [jobs.md](./jobs.md#parameters).
+
 ## `[compat]`
 
 For content moved from another program (stage 3b), stored with the
