@@ -1063,7 +1063,8 @@ Changed after the review:
 
 ### Not in this state
 
-- Anything after the third milestone of stage 2b: schedules.
+- Anything after the first milestone of stage 3a (the scheduler): mail
+  about runs, following a branch, and the stages after 3a.
 - A sign-in test against a real identity provider other than dex.
 - HTTP/2.
 - A published or signed release: the project has no release key.
