@@ -752,6 +752,14 @@ pub struct Run {
     /// Information only: the schedule's mark keeps a firing from starting
     /// twice.
     pub scheduled_for: Option<Millis>,
+    /// The complete values of the version's parameters the run uses, given
+    /// and defaulted, as JSON (stage 3d). `None` for a version that
+    /// declares none, and for runs made before parameters existed.
+    pub params: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Whether the request that made the run gave values. Such a run gets
+    /// no owner's token unless its requester is the space's current owner
+    /// (C27). A retry keeps it.
+    pub params_given: bool,
 }
 
 /// What a space's schedule holds beside its settings.

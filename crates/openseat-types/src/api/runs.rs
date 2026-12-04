@@ -4,10 +4,13 @@ use super::deployments::LineEvent;
 use super::{Method, Route, SseFrame, Timestamp, path};
 use crate::error::ErrorCode;
 use crate::id::{OutputId, RunId, SpaceName};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value as Json};
 
-/// `POST /spaces/{name}/runs`. `collaborator`, scope `run`. No body;
-/// answers `202` with [`Run`], `409` `run.already_active` or `429`
+/// `POST /spaces/{name}/runs`. `collaborator`, scope `run`. An optional
+/// body [`CreateRun`]; no body starts a run with the defaults. Answers
+/// `202` with [`Run`], `400` `params.invalid`, `403` `params.owner_only`,
+/// `409` `run.already_active` or `params.use_variant`, or `429`
 /// `run.queue_full`.
 pub const CREATE: Route = Route::new(Method::Post, "/api/v1/spaces/{name}/runs");
 
@@ -140,6 +143,36 @@ impl RunTrigger {
     }
 }
 
+/// The body of [`CREATE`] (stage 3d).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRun {
+    /// Values for the space's parameters, by name. A value is of its
+    /// parameter's JSON type or text in the type's form (`"7"` for an
+    /// integer). Parameters left out take their defaults. Absent or empty:
+    /// the defaults alone.
+    #[serde(
+        default,
+        deserialize_with = "values",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub params: Option<Map<String, Json>>,
+}
+
+/// Reads `params` as an object. The message of a refusal never repeats
+/// what was sent, which may be a value.
+fn values<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Map<String, Json>>, D::Error> {
+    match Option::<Json>::deserialize(deserializer)? {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Object(map)) => Ok(Some(map)),
+        Some(_) => Err(serde::de::Error::custom(
+            "`params` must be an object from names of parameters to values",
+        )),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {
     pub id: RunId,
@@ -171,6 +204,15 @@ pub struct Run {
     /// mark.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_for: Option<Timestamp>,
+    /// The complete values of the space's parameters the run uses, given
+    /// and defaulted (stage 3d). `None` for a version that declares none,
+    /// and for runs made before parameters existed.
+    #[serde(default)]
+    pub params: Option<Map<String, Json>>,
+    /// The variant the run renders; `None` for the default rendering.
+    /// Always `None` until variants exist.
+    #[serde(default)]
+    pub variant: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,6 +303,13 @@ mod tests {
             started_at: Some(Timestamp::from_millis(0)),
             finished_at: None,
             scheduled_for: None,
+            params: Some(
+                json!({ "region": "north", "year": 2026 })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+            variant: None,
         };
         let value = serde_json::to_value(&run).unwrap();
         assert_eq!(
@@ -271,13 +320,46 @@ mod tests {
                 "requested_by": "alice", "state": "running",
                 "exit_code": null, "reason": null, "output_id": null,
                 "created_at": "1970-01-01T00:00:00.000Z",
-                "started_at": "1970-01-01T00:00:00.000Z", "finished_at": null
+                "started_at": "1970-01-01T00:00:00.000Z", "finished_at": null,
+                "params": { "region": "north", "year": 2026 }, "variant": null
             })
         );
         assert_eq!(serde_json::from_value::<Run>(value).unwrap(), run);
         for state in RunState::ALL {
             assert_eq!(serde_json::to_value(state).unwrap(), state.as_str());
         }
+    }
+
+    #[test]
+    fn a_request_for_a_run_takes_values_or_nothing() {
+        use crate::api::testing::refuses_unknown;
+        let empty: CreateRun = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(empty, CreateRun::default());
+        let null: CreateRun = serde_json::from_value(json!({ "params": null })).unwrap();
+        assert_eq!(null.params, None);
+        let given: CreateRun =
+            serde_json::from_value(json!({ "params": { "day": "2026-11-28", "year": 7 } }))
+                .unwrap();
+        let params = given.params.unwrap();
+        assert_eq!(params["day"], "2026-11-28");
+        assert_eq!(params["year"], 7);
+        refuses_unknown::<CreateRun>(json!({ "params": {} }));
+        // What is not an object is refused without being repeated.
+        let error = serde_json::from_value::<CreateRun>(json!({ "params": "hidden-value" }))
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("hidden-value"), "{error}");
+        // An earlier record, without the fields of stage 3d, still reads.
+        let old: Run = serde_json::from_value(json!({
+            "id": RunId::new().to_string(), "space": "weekly-report", "version": 7,
+            "trigger": "api", "retry_of": null, "attempt": 1,
+            "requested_by": null, "state": "queued",
+            "exit_code": null, "reason": null, "output_id": null,
+            "created_at": "1970-01-01T00:00:00.000Z",
+            "started_at": null, "finished_at": null
+        }))
+        .unwrap();
+        assert_eq!((old.params, old.variant), (None, None));
     }
 
     #[test]

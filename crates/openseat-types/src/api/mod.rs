@@ -24,6 +24,7 @@ pub mod interpreters;
 pub mod logs;
 pub mod mail;
 pub mod meta;
+pub mod params;
 pub mod runs;
 pub mod schedules;
 pub mod secrets;
@@ -829,6 +830,8 @@ pub const ROUTES: &[Route] = &[
     secrets::BATCH,
     foreign_bundles::UPLOAD,
     interpreters::LIST,
+    // Stage 3d.1.
+    params::GET,
 ];
 
 #[cfg(test)]
@@ -874,7 +877,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 83);
+        assert_eq!(ROUTES.len(), 84);
     }
 
     #[test]

@@ -166,6 +166,17 @@ openseat run --follow
 | `[SPACE]` | The space. Default: the one of `openseat.toml` in the current directory. |
 | `-f`, `--follow` | Print what the run writes until it ends. |
 | `--wait` | Wait until the run ends, without its log. |
+| `--param NAME=VALUE` | A value for one of the space's parameters; repeat it for more. The first `=` separates the name from the value. Parameters left out take their defaults. Scripts only. |
+
+Values are stored with the run and visible to the space's collaborators.
+Never pass a secret. A value is sent as text and checked by the Hub
+against the declarations (`openseat params`). A value that does not fit
+is refused with `params.invalid`, which names the parameter, never the
+value. On a document, `--param` is refused with `params.use_variant`. On
+a space with an integration attached as `owner`, only the owner may give
+values (`params.owner_only`). A run with values given by anyone else
+than the space's current owner never gets the owner's token, nor do its
+retries.
 
 Without an option the command returns as soon as the run is accepted and
 prints its id. With `--follow` or `--wait` it exits with 0 when the run
@@ -176,6 +187,24 @@ where it stopped. Ctrl-C stops the following, not the run.
 A request is refused with `run.already_active` or `run.queue_full`
 according to the space's `[job] concurrency`.
 
+### `openseat params`
+
+Show the parameters a script or a document declares in `[params]` of the
+active version: name, type, default and choices.
+
+```text
+$ openseat params sales-report
+NAME     TYPE     DEFAULT  CHOICES
+region   string   EMEA     EMEA, APAC, AMER
+year     integer  2026
+```
+
+| Argument or option | Meaning |
+| --- | --- |
+| `[SPACE]` | The space. Default: the one of `openseat.toml` in the current directory. |
+
+Needs the `collaborator` role.
+
 ### `openseat runs`
 
 List the runs of a space, newest first, or act on one run.
@@ -183,7 +212,7 @@ List the runs of a space, newest first, or act on one run.
 | Command | Meaning |
 | --- | --- |
 | `openseat runs [SPACE]` | List runs. `-n`, `--limit <N>` sets how many. |
-| `openseat runs show <ID>` | One run: state, version, trigger, attempt, exit code, reason, times, and the firing time of a run its schedule started. |
+| `openseat runs show <ID>` | One run: state, version, trigger, attempt, its parameters' values, exit code, reason, times, and the firing time of a run its schedule started. |
 | `openseat runs log <ID>` | What the run wrote. With `-f`, `--follow`: until it ends, and exit as `run --follow` does. |
 | `openseat runs cancel <ID>` | End a queued or running run. A run that has ended stays as it is. The run of a deployment or a rollback needs the `deploy` scope. |
 | `openseat runs outputs [SPACE]` | The outputs a document space keeps, and which one is served. |

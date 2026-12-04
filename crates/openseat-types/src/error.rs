@@ -182,6 +182,8 @@ codes! {
     ConnectDisabled => "connect.disabled", Some(409), Operator;
     // Stage 3d, parameters of a job.
     ParamsInvalid => "params.invalid", Some(400), Caller;
+    ParamsOwnerOnly => "params.owner_only", Some(403), Caller;
+    ParamsUseVariant => "params.use_variant", Some(409), Caller;
 }
 
 /// A text that is not one of the known codes.
@@ -264,7 +266,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 111);
+        assert_eq!(seen.len(), 113);
     }
 
     #[test]

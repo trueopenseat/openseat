@@ -227,6 +227,16 @@ What happens, and what the test checks:
     (`a_database_of_milestone_3a2_follows_nothing_after_the_eleventh_migration`).
     The way back is the backup taken before the upgrade: a Hub of an
     earlier release refuses a schema with the eleventh migration.
+    The fifteenth migration, `0015_params.sql`, adds the parameters of
+    jobs: `versions.params` (the declarations, `{}` for every version made
+    before it), `runs.params` (the values of a run, empty for every run
+    made before it) and `runs.params_given`. It adds columns only, and
+    changes nothing a version or a run did before: a space without
+    `[params]` keeps its plan and its spec hash. The store's tests apply
+    it to a database at the migration before it
+    (`a_database_before_the_fifteenth_migration_keeps_its_versions_and_runs`).
+    The way back is the backup taken before the upgrade: a Hub of an
+    earlier release refuses a schema with the fifteenth migration.
 *   **The helper's protocol.** The Hub of stage 2b, milestone 3, speaks
     version 2 of the helper's protocol, which names each unit's Hub socket
     directory. The new helper answers a request of version 1 in version 1,

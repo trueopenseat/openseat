@@ -2838,3 +2838,119 @@ fn an_address_of_a_kind_this_client_does_not_know_is_listed_by_its_word() {
     let listed: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
     assert_eq!(listed[1]["kind"], "tunnel");
 }
+
+// ---- values for one run (stage 3d) ----
+
+fn queued_run() -> serde_json::Value {
+    serde_json::json!({
+        "id": openseat_types::id::RunId::new().to_string(), "space": "nightly",
+        "version": 3, "trigger": "api", "retry_of": null, "attempt": 1,
+        "requested_by": "ada", "state": "queued", "exit_code": null,
+        "reason": null, "output_id": null,
+        "created_at": "2026-11-30T10:00:00.000Z", "started_at": null,
+        "finished_at": null,
+        "params": { "day": "2026-11-28", "year": 2026 }, "variant": null
+    })
+}
+
+#[test]
+fn run_sends_each_param_as_text_and_without_params_no_body() {
+    let mock = Mock::start(|r| {
+        r.is("POST", "/api/v1/spaces/nightly/runs")
+            .then(|| Some(Reply::Json(202, queued_run())))
+            .flatten()
+    });
+    let home = Home::new();
+    run(
+        home.signed_in(&mock).args([
+            "run",
+            "nightly",
+            "--param",
+            "day=2026-11-28",
+            "--param",
+            "note=a=b --output-dir=/etc",
+        ]),
+        "",
+    )
+    .expect(0);
+    run(home.signed_in(&mock).args(["run", "nightly"]), "").expect(0);
+    let calls = mock.calls("POST", "/api/v1/spaces/nightly/runs");
+    assert_eq!(calls.len(), 2);
+    let sent: openseat_types::api::runs::CreateRun = calls[0].json();
+    let params = sent.params.unwrap();
+    // The first `=` separates the name; the value is text, as typed.
+    assert_eq!(params["day"], "2026-11-28");
+    assert_eq!(params["note"], "a=b --output-dir=/etc");
+    assert_eq!(params.len(), 2);
+    assert!(calls[1].body.is_empty(), "{:?}", calls[1]);
+}
+
+#[test]
+fn a_malformed_param_costs_no_request_and_is_not_repeated() {
+    let mock = Mock::start(|_| None);
+    let home = Home::new();
+    for args in [
+        ["run", "nightly", "--param", "hidden-value"],
+        ["run", "nightly", "--param", "=hidden-value"],
+    ] {
+        let ran = run(home.signed_in(&mock).args(args), "").expect(2);
+        assert!(!ran.all().contains("hidden-value"), "{ran:#?}");
+    }
+    let ran = run(
+        home.signed_in(&mock).args([
+            "run",
+            "nightly",
+            "--param",
+            "day=one-hidden-value",
+            "--param",
+            "day=two",
+        ]),
+        "",
+    )
+    .expect(2);
+    assert!(ran.stderr.contains("twice"), "{ran:#?}");
+    assert!(!ran.all().contains("hidden-value"), "{ran:#?}");
+    assert!(mock.requests().is_empty());
+}
+
+#[test]
+fn params_lists_the_declarations_and_runs_show_their_values() {
+    let mock = Mock::start(|r| {
+        if r.is("GET", "/api/v1/spaces/sales/params") {
+            return Some(Reply::Json(
+                200,
+                serde_json::json!({
+                    "region": { "type": "string", "default": "EMEA",
+                                "choices": ["EMEA", "APAC", "AMER"] },
+                    "year": { "type": "integer", "default": 2026 },
+                }),
+            ));
+        }
+        if r.is("GET", "/api/v1/spaces/empty/params") {
+            return Some(Reply::Json(200, serde_json::json!({})));
+        }
+        if r.method == "GET" && r.path.starts_with("/api/v1/runs/") {
+            return Some(Reply::Json(200, queued_run()));
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).args(["params", "sales"]), "").expect(0);
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    assert!(lines[0].starts_with("NAME"), "{ran:#?}");
+    assert!(
+        lines[1].contains("region") && lines[1].contains("EMEA, APAC, AMER"),
+        "{ran:#?}"
+    );
+    assert!(
+        lines[2].contains("year") && lines[2].contains("integer"),
+        "{ran:#?}"
+    );
+    assert!(ran.stdout.contains("never pass a secret"), "{ran:#?}");
+    let ran = run(home.signed_in(&mock).args(["params", "empty"]), "").expect(0);
+    assert!(ran.stdout.contains("declares no parameters"), "{ran:#?}");
+    let id = openseat_types::id::RunId::new().to_string();
+    let ran = run(home.signed_in(&mock).args(["runs", "show", &id]), "").expect(0);
+    assert!(ran.stdout.contains("param:     day=2026-11-28"), "{ran:#?}");
+    assert!(ran.stdout.contains("param:     year=2026"), "{ran:#?}");
+}

@@ -51,7 +51,7 @@ pub use follower::{FollowParts, FollowReport, HEAD_DEADLINE, MAX_FETCHES, MAX_TR
 pub use outbox::{Compose, ComposeFollow, FOLLOW_FAILURES_PER_HOUR, MailParts, OutboxReport};
 pub use output::OutputIndex;
 pub use retention::RetentionReport;
-pub use runner::{JobStatus, ResumeReport, SweepReport};
+pub use runner::{JobStatus, ResumeReport, RunRequest, SweepReport, Values};
 pub use scheduler::TickReport;
 
 use openseat_content::Registry;

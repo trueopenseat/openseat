@@ -60,6 +60,7 @@ where
     crud::foreign_bundles(&open().await).await;
     crud::secrets_changed_together(&open().await).await;
     runs::runs(&open().await).await;
+    runs::a_runs_values_are_kept(&open().await).await;
     runs::outputs_and_the_pointer(&open().await).await;
     runs::an_old_run_never_replaces_newer_output(&open().await).await;
     runs::a_job_plan_is_stored_as_it_is(&open().await).await;

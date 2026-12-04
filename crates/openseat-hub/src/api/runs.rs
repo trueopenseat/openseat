@@ -3,8 +3,8 @@
 
 use super::sse::{self, Sender};
 use super::{
-    ApiResult, Caller, Query, Role, accepted, invalid, not_found, ok, space_by_id_for, space_for,
-    user_name,
+    ApiResult, Caller, Json, Query, Role, accepted, invalid, not_found, ok, space_by_id_for,
+    space_for, user_name,
 };
 use crate::state::App;
 use axum::extract::{Path, State};
@@ -14,7 +14,7 @@ use openseat_exec::runs::run_log;
 use openseat_store::model;
 use openseat_store::repo::{DeploymentRepo, RunRepo};
 use openseat_types::api::deployments::{DeploymentLogQuery, LineEvent};
-use openseat_types::api::runs::{Output, Run, RunLogEvent, RunResultEvent, RunTrigger};
+use openseat_types::api::runs::{CreateRun, Output, Run, RunLogEvent, RunResultEvent, RunTrigger};
 use openseat_types::api::tokens::Needed;
 use openseat_types::api::{LogStream, Page, PageQuery, Timestamp, page_limit};
 use openseat_types::id::{OutputId, RunId, SpaceName};
@@ -68,6 +68,8 @@ pub async fn run_out(app: &App, run: model::Run, space: &SpaceName) -> ApiResult
         started_at: run.started_at.map(Timestamp::from_millis),
         finished_at: run.finished_at.map(Timestamp::from_millis),
         scheduled_for: run.scheduled_for.map(Timestamp::from_millis),
+        params: run.params,
+        variant: None,
     })
 }
 
@@ -75,6 +77,7 @@ pub async fn create(
     State(app): State<Arc<App>>,
     caller: Caller,
     Path(name): Path<String>,
+    Json(body): Json<CreateRun>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Run).await?;
     // Nothing of a bundle is started on a backend that lacks a protection
@@ -93,9 +96,17 @@ pub async fn create(
         .with_detail(serde_json::json!({ "missing": names }))
         .into());
     }
+    let request = openseat_deploy::RunRequest {
+        params: body.params.unwrap_or_default(),
+    };
     let run = app
         .deployer
-        .request_run(granted.space.id, Some(caller.user_id()))
+        .request_run_with(
+            granted.space.id,
+            Some(caller.user_id()),
+            &request,
+            RunTrigger::Api,
+        )
         .await?;
     Ok(accepted(&run_out(&app, run, &granted.space.name).await?))
 }

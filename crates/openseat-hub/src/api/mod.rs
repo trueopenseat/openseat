@@ -596,9 +596,9 @@ pub fn router(app: Arc<App>) -> Router {
         deployments as t_deployments, device as t_device, foreign_bundles as t_foreign,
         groups as t_groups, hub_socket as t_hub, identities as t_identities,
         instances as t_instances, integrations as t_integrations, interpreters as t_interpreters,
-        logs as t_logs, mail as t_mail, meta as t_meta, runs as t_runs, schedules as t_schedules,
-        secrets as t_secrets, sources as t_sources, spaces as t_spaces, tokens as t_tokens,
-        users as t_users, versions as t_versions,
+        logs as t_logs, mail as t_mail, meta as t_meta, params as t_params, runs as t_runs,
+        schedules as t_schedules, secrets as t_secrets, sources as t_sources, spaces as t_spaces,
+        tokens as t_tokens, users as t_users, versions as t_versions,
     };
     let detect_limit = t_types::MAX_DETECT_CONTENT_BYTES * 2 + t_types::MAX_DETECT_FILES * 512;
     let api = Router::new()
@@ -613,6 +613,7 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_spaces::GET, spaces::get)
         .mount(&t_spaces::UPDATE, spaces::update)
         .mount(&t_spaces::DELETE, spaces::delete)
+        .mount(&t_params::GET, spaces::params)
         .mount(&t_bundles::UPLOAD, bundles::upload)
         .mount(&t_deployments::CREATE, deployments::create)
         .mount(&t_deployments::LIST, deployments::list)

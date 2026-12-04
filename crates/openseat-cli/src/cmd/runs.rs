@@ -6,11 +6,12 @@ use crate::client::Client;
 use crate::output::{self, Failure, Result, opt, table, word};
 use openseat_types::api::deployments::DeploymentLogQuery;
 use openseat_types::api::runs::{
-    Output, Run, RunLogEvent, RunResultEvent, RunState, cancel_path, cli_exit_code, log_path,
-    outputs_path, run_path, runs_path,
+    CreateRun, Output, Run, RunLogEvent, RunResultEvent, RunState, cancel_path, cli_exit_code,
+    log_path, outputs_path, run_path, runs_path,
 };
 use openseat_types::api::{Method, Page, PageQuery};
 use openseat_types::id::{RunId, SpaceName};
+use serde_json::{Map, Value as Json};
 use std::time::Duration;
 
 /// Reconnections in a row that may fail before following is given up.
@@ -30,6 +31,41 @@ pub struct RunArgs {
     /// Wait quietly until the run has ended, and exit with its exit code.
     #[arg(long, conflicts_with = "follow")]
     wait: bool,
+    /// A value for one of the space's parameters, as NAME=VALUE; repeat for
+    /// more. The others take their defaults. Values are stored with the run
+    /// and visible to the space's collaborators. Never pass a secret.
+    #[arg(long = "param", value_name = "NAME=VALUE")]
+    params: Vec<String>,
+}
+
+/// The values of `--param`: the first `=` separates the name from the
+/// value, which is sent as text for the Hub to convert. A message never
+/// repeats a value.
+pub fn given_values(args: &[String]) -> Result<Option<Map<String, Json>>> {
+    if args.is_empty() {
+        return Ok(None);
+    }
+    let mut values = Map::new();
+    for arg in args {
+        let Some((name, value)) = arg.split_once('=') else {
+            return Err(Failure::usage(
+                "`--param` takes NAME=VALUE, with `=` between the name and the value",
+            ));
+        };
+        if name.is_empty() {
+            return Err(Failure::usage("`--param` needs a name before `=`"));
+        }
+        if values
+            .insert(name.to_owned(), Json::String(value.to_owned()))
+            .is_some()
+        {
+            return Err(Failure::usage(format!(
+                "`--param {}` is given twice",
+                output::clean(name)
+            )));
+        }
+    }
+    Ok(Some(values))
 }
 
 #[derive(clap::Args)]
@@ -193,8 +229,21 @@ fn keep_running_on_interrupt(id: RunId) {
 
 pub fn run(ctx: &Ctx, args: RunArgs) -> Result<()> {
     let name = space_name(args.space.as_deref())?;
+    let params = given_values(&args.params)?;
     let client = ctx.client()?;
-    let run: Run = client.call_empty(Method::Post, &runs_path(&name))?;
+    // Without values the request has no body, as before parameters, so an
+    // earlier Hub still takes it.
+    let run: Run = match params {
+        None => client.call_empty(Method::Post, &runs_path(&name))?,
+        Some(params) => client.call(
+            Method::Post,
+            &runs_path(&name),
+            &CreateRun {
+                params: Some(params),
+            },
+            None,
+        )?,
+    };
     if !args.follow && !args.wait {
         ctx.out.emit(&run, || {
             println!(
@@ -274,6 +323,19 @@ fn print_run(run: &Run) {
     }
     if let Some(user) = &run.requested_by {
         println!("asked by:  {}", output::clean(user));
+    }
+    if let Some(values) = &run.params {
+        for (name, value) in values {
+            let shown = match value {
+                Json::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            println!(
+                "param:     {}={}",
+                output::clean(name),
+                output::clean(&shown)
+            );
+        }
     }
     println!("exit code: {}", opt(run.exit_code.as_ref()));
     if let Some(reason) = run.reason {
