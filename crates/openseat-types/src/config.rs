@@ -304,7 +304,7 @@ impl Default for LimitsConfig {
             bundle_files: 50_000,
             uploads_per_user: 2,
             concurrent_uploads: 32,
-            upload_time: Duration::from_mins(30),
+            upload_time: Duration::from_mins(120),
             upload_min_per_minute: ByteSize::from_bytes(64 * 1024),
             concurrent_runs: 4,
             runs_per_space: 2,
@@ -321,6 +321,26 @@ impl Default for LimitsConfig {
             mail_per_space_per_hour: 200,
             mail_per_hour: 2000,
         }
+    }
+}
+
+/// The pace above which an upload of a whole bundle in its time is
+/// warned about: bytes a second.
+pub const UPLOAD_PACE_WARNING: u64 = 1024 * 1024;
+
+impl LimitsConfig {
+    /// A warning when an upload of a bundle of `bundle_size` must go
+    /// faster than [`UPLOAD_PACE_WARNING`] to end within `upload_time`:
+    /// a slow link then fails. The setting is not refused.
+    pub fn upload_pace_warning(&self) -> Option<String> {
+        let secs = (self.upload_time.as_millis() / 1000).max(1);
+        let pace = self.bundle_size.as_bytes() / secs;
+        (pace > UPLOAD_PACE_WARNING).then(|| {
+            format!(
+                "limits.bundle_size (\"{}\") divided by limits.upload_time (\"{}\") is more than 1 MiB a second: an upload of a bundle of the largest size must be faster than that, and a slower link fails with request.timeout. Raise limits.upload_time or lower limits.bundle_size.",
+                self.bundle_size, self.upload_time
+            )
+        })
     }
 }
 
@@ -2225,6 +2245,9 @@ impl HubConfig {
                 }
             }
         }
+        if let Some(warning) = self.limits.upload_pace_warning() {
+            warnings.push(warning);
+        }
         for provider in &self.auth.providers {
             let urls = [
                 provider.issuer.as_deref(),
@@ -2891,6 +2914,28 @@ path = "/usr/bin/python3.12"
                  upload_min_per_minute = \"1B\""
             ))
             .is_ok()
+        );
+        // A bundle that must go faster than 1 MiB a second to arrive in
+        // time is warned about, naming both settings, and not refused.
+        let pace = |text: &str| {
+            HubConfig::parse(&with("limits", text))
+                .unwrap()
+                .warnings()
+                .into_iter()
+                .filter(|w| w.contains("limits.upload_time"))
+                .collect::<Vec<_>>()
+        };
+        assert!(pace("bundle_size = \"1GiB\"").is_empty(), "the defaults");
+        assert!(pace("upload_time = \"30m\"").is_empty(), "about 0.6 MiB/s");
+        let warned = pace("upload_time = \"10m\"");
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(
+            warned[0].contains("limits.bundle_size (\"1GiB\")"),
+            "{warned:?}"
+        );
+        assert!(
+            warned[0].contains("limits.upload_time (\"10m\")"),
+            "{warned:?}"
         );
         // Several times what one space may hold (40 connections).
         refused(

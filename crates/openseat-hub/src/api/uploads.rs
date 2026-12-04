@@ -10,7 +10,9 @@
 //! ended, not only until the answer. An upload takes at most
 //! `upload_time`, sends some bytes in its first minute and at least
 //! `upload_min_per_minute` in every minute after; a slower one is ended
-//! with `408 request.timeout`, and what arrived is removed.
+//! with `408 request.timeout`, and what arrived is removed. The time the
+//! Hub itself takes with the bytes (waiting on the thread that unpacks
+//! them) is not counted against the pace.
 //!
 //! A refusal does not read the rest of the body: the listener closes the
 //! connection politely (it stops sending, then reads and drops what the
@@ -175,7 +177,8 @@ impl Stopped {
                 ErrorCode::RequestTimeout,
                 format!(
                     "The upload was too slow: under {} bytes in a minute, or longer than {} \
-                     minutes in all. Send it again.",
+                     minutes in all. Send it again. The operator sets these limits as \
+                     limits.upload_min_per_minute and limits.upload_time.",
                     limits.min_per_window,
                     limits.time.as_secs().div_ceil(60)
                 ),
@@ -212,6 +215,18 @@ impl Pace {
             need: 1,
             got: 0,
         }
+    }
+
+    /// Runs `work`, the Hub's own handling of bytes already received (as
+    /// writing them to the thread that unpacks the archive), with the
+    /// clock of the window stopped: the window's end moves forward by the
+    /// time it took, so that only the time spent waiting on the body
+    /// counts against the client. The upload's whole time still runs.
+    pub async fn paused<F: std::future::Future>(&mut self, work: F) -> F::Output {
+        let started = Instant::now();
+        let output = work.await;
+        self.window_end += started.elapsed();
+        output
     }
 
     /// The next bytes of the body, or `None` at its end.
@@ -262,7 +277,7 @@ mod tests {
     fn the_defaults_are_the_operator_s() {
         let l = UploadLimits::default();
         assert_eq!((l.per_user, l.total), (2, 32));
-        assert_eq!(l.time, Duration::from_secs(30 * 60));
+        assert_eq!(l.time, Duration::from_secs(2 * 60 * 60));
         assert_eq!(l.min_per_window, 64 * 1024);
         assert_eq!(l.window, WINDOW);
     }
@@ -357,6 +372,45 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(read_all(&mut pace, &mut body).await, Err(Stopped::Slow));
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn time_spent_writing_does_not_count_against_a_fast_client() {
+        // A client that sends 400 bytes every 10 ms is fast; a writer that
+        // takes 150 ms a chunk is slow. With the writing counted, a window
+        // of 200 ms would see little more than one chunk, under the least
+        // of 1000 bytes.
+        let slow_write = || tokio::time::sleep(Duration::from_millis(150));
+        let mut pace = paced(200, 60_000, 1000);
+        let mut body = trickle(400, Duration::from_millis(10), 10);
+        let mut read = 0;
+        loop {
+            match pace.next(&mut body).await {
+                Ok(Some(data)) => {
+                    read += data.len();
+                    pace.paused(slow_write()).await;
+                }
+                Ok(None) => break,
+                Err(e) => panic!("ended after {read} bytes: {e:?}"),
+            }
+        }
+        assert_eq!(read, 4000);
+        // The same writer without the clock stopped ends the upload: the
+        // test above would fail without `paused`.
+        let mut pace = paced(200, 60_000, 1000);
+        let mut body = trickle(400, Duration::from_millis(10), 10);
+        let mut ended = None;
+        loop {
+            match pace.next(&mut body).await {
+                Ok(Some(_)) => slow_write().await,
+                Ok(None) => break,
+                Err(e) => {
+                    ended = Some(e);
+                    break;
+                }
+            }
+        }
+        assert_eq!(ended, Some(Stopped::Slow));
     }
 
     #[tokio::test]

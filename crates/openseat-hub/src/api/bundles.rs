@@ -61,7 +61,9 @@ pub async fn upload(
         if received > limit {
             return Err(too_large(limit));
         }
-        upload.write(&chunk).await?;
+        // Waiting on the unpacking thread is the Hub's time, not the
+        // client's: the pace's clock stops for it.
+        pace.paused(upload.write(&chunk)).await?;
     }
     let stored = upload.finish(app.now()).await?;
     let bundle = Bundle {

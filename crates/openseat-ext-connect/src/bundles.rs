@@ -10,10 +10,12 @@
 //! reaches the Hub (a stalled or endless upload is `408`
 //! `request.timeout`) and the number of uploads of one user and of all.
 //! The first bytes are awaited here within [`MAX_IDLE`], and one user
-//! sends at most [`MAX_UPLOADS_PER_USER`] through the extension at once.
+//! sends at most as many uploads through the extension at once as the
+//! Hub's `limits.uploads_per_user` allows ([`crate::ServerInfo`]).
 //! An upload that ends early, or is refused, leaves nothing held: the Hub
-//! discards what arrived. A refusal reads on a little of what the client
-//! still sends ([`DRAIN_BYTES`], [`DRAIN_TIME`]), so that a client which
+//! discards what arrived. A refusal does not read the rest of the body:
+//! the Hub's listener closes the connection politely, reading and dropping
+//! what the client still sends for a bounded time, so that a client which
 //! sends its whole body before it reads sees the answer, not a reset.
 
 use crate::content::{self, invalid};
@@ -28,7 +30,6 @@ use openseat_types::api::foreign_bundles::{ForeignBundle, foreign_bundles_path};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
 
 /// The format of the Hub's converter for Connect bundles.
 pub const FORMAT: &str = "connect";
@@ -36,15 +37,6 @@ pub const FORMAT: &str = "connect";
 /// The longest wait for the first bytes of an upload. After them the
 /// Hub's limits on time apply.
 pub const MAX_IDLE: Duration = Duration::from_secs(60);
-
-/// The most uploads one user sends at once. Every client sends one.
-pub const MAX_UPLOADS_PER_USER: usize = 2;
-
-/// What a refusal reads of the rest of the body, at most, before it
-/// answers.
-pub const DRAIN_BYTES: usize = 1024 * 1024;
-/// The longest a refusal reads the rest of the body.
-pub const DRAIN_TIME: Duration = Duration::from_secs(2);
 
 /// The text of the refusal of a `multipart/form-data` upload (C15).
 pub const MULTIPART_TEXT: &str = "connect.upload_unsupported: This server takes the bundle as a \
@@ -78,50 +70,28 @@ fn broken() -> ConnectError {
     invalid("The upload ended before the whole archive arrived; send it again.")
 }
 
-fn throttled() -> ConnectError {
+fn throttled(most: usize) -> ConnectError {
     ConnectError::new(
         StatusCode::TOO_MANY_REQUESTS,
         CODE_OTHER,
         format!(
-            "auth.throttled: You are uploading {MAX_UPLOADS_PER_USER} bundles already, which is \
-             the most one user may at once. Wait for them to end."
+            "auth.throttled: You are uploading {most} bundles already, which is the most one \
+             user may at once. Wait for them to end."
         ),
     )
 }
 
-/// The body of an upload. It is shared, so that what is left of it can
-/// still be read after the Hub dropped the part it was given.
-type Chunks = Arc<Mutex<futures_util::stream::Fuse<axum::body::BodyDataStream>>>;
-
-/// Reads and drops what is left of the body, at most [`DRAIN_BYTES`] and
-/// for at most [`DRAIN_TIME`].
-async fn drain(data: &Chunks) {
-    let deadline = tokio::time::Instant::now() + DRAIN_TIME;
-    let Ok(mut data) = tokio::time::timeout_at(deadline, data.lock()).await else {
-        return;
-    };
-    let mut read = 0usize;
-    while read < DRAIN_BYTES {
-        match tokio::time::timeout_at(deadline, data.next()).await {
-            Ok(Some(Ok(chunk))) => read += chunk.len(),
-            _ => return,
-        }
-    }
-}
-
 /// Reads the first bytes of the body, enough to see whether it is gzip,
 /// and gives back a body of all of it that the Hub reads as it arrives.
-async fn gzip_body(data: &Chunks) -> Result<Body, ConnectError> {
+async fn gzip_body(body: Body) -> Result<Body, ConnectError> {
+    let mut stream = body.into_data_stream().fuse();
     let mut head = Vec::new();
-    {
-        let mut stream = data.lock().await;
-        while head.len() < 2 {
-            match tokio::time::timeout(MAX_IDLE, stream.next()).await {
-                Ok(Some(Ok(chunk))) => head.extend_from_slice(&chunk),
-                Ok(Some(Err(_))) => return Err(broken()),
-                Ok(None) => break,
-                Err(_) => return Err(timed_out()),
-            }
+    while head.len() < 2 {
+        match tokio::time::timeout(MAX_IDLE, stream.next()).await {
+            Ok(Some(Ok(chunk))) => head.extend_from_slice(&chunk),
+            Ok(Some(Err(_))) => return Err(broken()),
+            Ok(None) => break,
+            Err(_) => return Err(timed_out()),
         }
     }
     if !head.starts_with(&[0x1f, 0x8b]) {
@@ -134,19 +104,18 @@ async fn gzip_body(data: &Chunks) -> Result<Body, ConnectError> {
     // The rest, chunk by chunk, as the Hub asks for it; the Hub bounds its
     // time. After an error nothing more is read.
     let rest = futures_util::stream::unfold(
-        (Arc::clone(data), Some(Bytes::from(head)), false),
-        move |(data, head, done)| async move {
+        (stream, Some(Bytes::from(head)), false),
+        move |(mut stream, head, done)| async move {
             if done {
                 return None;
             }
             if let Some(head) = head {
-                return Some((Ok(head), (data, None, false)));
+                return Some((Ok(head), (stream, None, false)));
             }
-            let next = data.lock().await.next().await;
-            match next {
-                Some(Ok(chunk)) => Some((Ok(chunk), (data, None, false))),
+            match stream.next().await {
+                Some(Ok(chunk)) => Some((Ok(chunk), (stream, None, false))),
                 None => None,
-                Some(Err(e)) => Some((Err(std::io::Error::other(e)), (data, None, true))),
+                Some(Err(e)) => Some((Err(std::io::Error::other(e)), (stream, None, true))),
             }
         },
     );
@@ -162,21 +131,6 @@ pub async fn upload(
     headers: &HeaderMap,
     body: Body,
 ) -> Result<Value, ConnectError> {
-    let data: Chunks = Arc::new(Mutex::new(body.into_data_stream().fuse()));
-    let result = send(caller, uploads, guid, headers, &data).await;
-    if result.is_err() {
-        drain(&data).await;
-    }
-    result
-}
-
-async fn send(
-    caller: &Caller<'_>,
-    uploads: &Arc<PerUser>,
-    guid: &str,
-    headers: &HeaderMap,
-    data: &Chunks,
-) -> Result<Value, ConnectError> {
     let space = content::find(caller, guid).await?;
     if is_multipart(headers) {
         return Err(ConnectError::new(
@@ -186,8 +140,10 @@ async fn send(
         ));
     }
     let user = crate::users::id(caller).await?;
-    let _slot = uploads.open(&user).ok_or_else(throttled)?;
-    let body = gzip_body(data).await?;
+    let _slot = uploads
+        .open(&user)
+        .ok_or_else(|| throttled(uploads.max()))?;
+    let body = gzip_body(body).await?;
     let mut sent = vec![(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/gzip"),
@@ -244,31 +200,24 @@ mod tests {
 
     #[tokio::test]
     async fn only_gzip_passes_and_every_byte_is_passed_on() {
-        let chunks =
-            |body: Body| -> Chunks { Arc::new(Mutex::new(body.into_data_stream().fuse())) };
-        let err = gzip_body(&chunks(Body::from("PK\x03\x04")))
-            .await
-            .unwrap_err();
+        let err = gzip_body(Body::from("PK\x03\x04")).await.unwrap_err();
         assert_eq!(err.error, NOT_GZIP_TEXT);
-        assert!(gzip_body(&chunks(Body::empty())).await.is_err());
+        assert!(gzip_body(Body::empty()).await.is_err());
         let bytes = [0x1f, 0x8b, 8, 0, 1, 2, 3];
-        let body = gzip_body(&chunks(Body::from(bytes.to_vec())))
+        let body = gzip_body(Body::from(bytes.to_vec())).await.unwrap();
+        let all = axum::body::to_bytes(body, 100).await.unwrap();
+        assert_eq!(all.as_ref(), bytes);
+        // In pieces of one byte, too.
+        let pieces = bytes.map(|b| Ok::<_, std::io::Error>(vec![b]));
+        let body = gzip_body(Body::from_stream(futures_util::stream::iter(pieces)))
             .await
             .unwrap();
         let all = axum::body::to_bytes(body, 100).await.unwrap();
         assert_eq!(all.as_ref(), bytes);
     }
 
-    #[tokio::test]
-    async fn a_refusal_reads_a_bounded_part_of_what_is_left() {
-        let pieces = (0..4).map(|_| Ok::<_, std::io::Error>(vec![0u8; DRAIN_BYTES / 2]));
-        let data: Chunks = Arc::new(Mutex::new(
-            Body::from_stream(futures_util::stream::iter(pieces))
-                .into_data_stream()
-                .fuse(),
-        ));
-        drain(&data).await;
-        let left = data.lock().await.next().await;
-        assert!(left.is_some(), "the rest is not read");
+    #[test]
+    fn the_refusal_names_the_operator_s_number() {
+        assert!(throttled(3).error.contains("uploading 3 bundles"));
     }
 }

@@ -260,6 +260,7 @@ fn mount_connect(app: &App, api: Router) -> Router {
         hub_version: env!("CARGO_PKG_VERSION").to_owned(),
         public_spaces: true,
         hub_origin: crate::config::hub_origin(&app.config),
+        uploads_per_user: usize::try_from(app.config.limits.uploads_per_user).unwrap_or(usize::MAX),
     };
     let metrics = app.metrics.clone();
     let connect = openseat_ext_connect::routes(client, info).layer(axum::middleware::from_fn(

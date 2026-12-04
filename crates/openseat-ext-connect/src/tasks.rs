@@ -22,10 +22,11 @@
 //! stream ends with nothing new (a deployment that ended moments ago
 //! without its `result`), the poll sleeps out its `wait`, so that a client
 //! that asks again at once does not spin. One user polls at most
-//! [`MAX_POLLS_PER_USER`] tasks at once; one more poll waits a little for
-//! a place ([`MAX_SLOT_WAIT`], and never more than its `wait`) and, when
-//! none is given back, answers that nothing is new, since Connect's
-//! clients take any error of a poll as the end of the deployment.
+//! [`MAX_POLLS_PER_USER`] tasks at once; one more poll waits for a place
+//! for [`MAX_SLOT_WAIT`], whatever its `wait`, and, when none is given
+//! back, answers that nothing is new, since Connect's clients take any
+//! error of a poll as the end of the deployment. It waits even with
+//! `wait=0`, so that a client that asks again at once does not spin.
 
 use crate::content::{self, invalid};
 use crate::error::{CODE_OTHER, ConnectError};
@@ -408,7 +409,9 @@ fn end_start(read: &Read, first: u64, from: u64, gone: bool) -> u64 {
 }
 
 /// Whether the log has no event at all: it is gone, or was never written.
-/// Only the start of the Hub's answer is read.
+/// Only the start of the Hub's answer is read. An answer that breaks off
+/// before its end is an error, as a failed read of the Hub is, and not an
+/// empty log.
 async fn log_is_empty(caller: &Caller<'_>, id: DeploymentId) -> Result<bool, ConnectError> {
     let response = caller
         .raw(Method::GET, &log_path(id), Vec::new(), Body::empty())
@@ -419,9 +422,16 @@ async fn log_is_empty(caller: &Caller<'_>, id: DeploymentId) -> Result<bool, Con
             .err()
             .unwrap_or_else(unreadable));
     }
+    has_no_event(response.into_body()).await
+}
+
+/// Whether a log's answer holds no event, read to its end or to its first
+/// event.
+async fn has_no_event(body: Body) -> Result<bool, ConnectError> {
     let mut decoder = SseDecoder::new();
-    let mut data = response.into_body().into_data_stream();
-    while let Some(Ok(chunk)) = data.next().await {
+    let mut data = body.into_data_stream();
+    while let Some(chunk) = data.next().await {
+        let chunk = chunk.map_err(|_| unreadable())?;
         let Ok(frames) = decoder.push(&chunk) else {
             return Ok(false);
         };
@@ -430,6 +440,18 @@ async fn log_is_empty(caller: &Caller<'_>, id: DeploymentId) -> Result<bool, Con
         }
     }
     Ok(true)
+}
+
+/// A place among the user's polls, waiting [`MAX_SLOT_WAIT`] for one from
+/// `asked` on. The wait does not depend on the poll's own `wait`: a poll
+/// with `wait=0` that finds no place still waits, so that a client that
+/// asks again at once does not spin.
+async fn poll_slot(
+    polls: &Arc<PerUser>,
+    user: &str,
+    asked: tokio::time::Instant,
+) -> Option<crate::slots::Slot> {
+    polls.open_by(user, asked + MAX_SLOT_WAIT).await
 }
 
 /// The answer of a poll that has nothing new: the task goes on from
@@ -461,7 +483,7 @@ pub async fn get(
     let space = space_of(caller, &deployment).await?;
     let user = crate::users::id(caller).await?;
     let asked = tokio::time::Instant::now();
-    let Some(_slot) = polls.open_by(&user, asked + wait.min(MAX_SLOT_WAIT)).await else {
+    let Some(_slot) = poll_slot(polls, &user, asked).await else {
         return Ok(nothing_new(id, first));
     };
     let wait = wait.saturating_sub(asked.elapsed());
@@ -630,6 +652,33 @@ mod tests {
             (empty["last"].as_u64(), empty["finished"].as_bool()),
             (Some(5), Some(false))
         );
+    }
+
+    #[tokio::test]
+    async fn a_broken_answer_is_not_an_empty_log() {
+        let empty = Body::from(": a comment\n\n");
+        assert!(has_no_event(empty).await.unwrap());
+        let one = Body::from("id: 1\nevent: line\ndata: {}\n\n");
+        assert!(!has_no_event(one).await.unwrap());
+        let pieces = [
+            Ok(axum::body::Bytes::from_static(b": a comment\n\n")),
+            Err(std::io::Error::other("cut")),
+        ];
+        let broken = Body::from_stream(futures_util::stream::iter(pieces));
+        assert!(has_no_event(broken).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_poll_without_a_place_waits_even_with_no_wait() {
+        let polls = Arc::new(PerUser::new(1));
+        let _held = polls.open("u").unwrap();
+        let asked = tokio::time::Instant::now();
+        assert!(poll_slot(&polls, "u", asked).await.is_none());
+        assert!(asked.elapsed() >= MAX_SLOT_WAIT, "{:?}", asked.elapsed());
+        // A place that is free is taken at once.
+        let asked = tokio::time::Instant::now();
+        assert!(poll_slot(&polls, "v", asked).await.is_some());
+        assert!(asked.elapsed() < Duration::from_secs(1));
     }
 
     fn deployment(state: DeploymentState, phase: Option<Phase>, foreign: bool) -> Deployment {

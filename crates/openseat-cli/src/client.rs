@@ -126,6 +126,27 @@ fn agent(wait: Wait) -> ureq::Agent {
     builder.build().into()
 }
 
+/// What a failed upload adds when its connection was reset or closed.
+pub const UPLOAD_CUT_HINT: &str = "The Hub may have refused the upload as too slow or too long. \
+     Its operator sets these limits as limits.upload_time and limits.upload_min_per_minute in \
+     [limits] of the Hub's configuration; see request.timeout in docs/troubleshooting.md.";
+
+/// Whether an error is a connection that was reset or closed under the
+/// request.
+fn is_cut(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        e,
+        ureq::Error::Io(io) if matches!(
+            io.kind(),
+            ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+        )
+    )
+}
+
 fn is_loopback(server: &str) -> bool {
     let host = server.split("://").nth(1).unwrap_or(server);
     host.starts_with("localhost")
@@ -251,6 +272,17 @@ impl Client {
         Failure::unreachable(format!("cannot reach the server at {}: {why}", self.server))
     }
 
+    /// The failure of an upload whose connection was reset or closed while
+    /// it was sent. The Hub ends an upload that is too slow or too long
+    /// with `408`; a client still sending may then see only the closed
+    /// connection, so the failure says what may have happened.
+    fn upload_cut(&self, e: &ureq::Error) -> Failure {
+        let Failure::Unreachable(message) = self.transport(e) else {
+            return self.transport(e);
+        };
+        Failure::unreachable(format!("{message}. {UPLOAD_CUT_HINT}"))
+    }
+
     fn open(
         &self,
         long: Wait,
@@ -346,6 +378,7 @@ impl Client {
             Wait::Fetch => &self.fetch_agent,
         };
         let bad = |e: http::Error| Failure::usage(format!("the request could not be built: {e}"));
+        let uploading = matches!(payload, Payload::Bundle(_));
         let response = match payload {
             Payload::Empty => agent.run(request.body(()).map_err(bad)?),
             Payload::Json(bytes) => agent.run(
@@ -361,7 +394,13 @@ impl Client {
                     .map_err(bad)?,
             ),
         }
-        .map_err(|e| self.transport(&e))?;
+        .map_err(|e| {
+            if uploading && is_cut(&e) {
+                self.upload_cut(&e)
+            } else {
+                self.transport(&e)
+            }
+        })?;
         Ok(response)
     }
 
@@ -582,6 +621,39 @@ mod tests {
     fn a_deployment_from_a_source_is_waited_for_longer_than_the_hub_may_fetch() {
         let most = openseat_types::config::SOURCE_DOWNLOAD_TIME_RANGE.1;
         assert!(FETCH_WAIT > Duration::from_secs(most + 10 * 60));
+    }
+
+    #[test]
+    fn an_upload_cut_by_the_server_says_it_may_have_been_too_slow() {
+        // A server that reads the start of the request, then closes the
+        // connection while the body is still being sent: the system
+        // answers what arrives after with a reset.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = [0u8; 1024];
+            let _ = stream.read(&mut head);
+        });
+        let client = Client::offline(&format!("http://127.0.0.1:{port}"), "0");
+        let bundle = vec![0u8; 64 << 20];
+        let Err(failure) = client.send(
+            Method::Post,
+            "/api/v1/spaces/s/bundles",
+            Payload::Bundle(&bundle),
+            None,
+            Auth::None,
+        ) else {
+            panic!("the upload was cut");
+        };
+        server.join().unwrap();
+        let Failure::Unreachable(message) = failure else {
+            panic!("{failure:?}");
+        };
+        assert!(message.contains(UPLOAD_CUT_HINT), "{message}");
+        // Other requests are not told so.
+        let refused = ureq::Error::ConnectionFailed;
+        assert!(!is_cut(&refused));
     }
 
     #[test]

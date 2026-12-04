@@ -156,7 +156,7 @@ The most a space may ask for, and the budget of the host.
 | `bundle_files` | integer | `50000` | The most files in a bundle. |
 | `uploads_per_user` | integer | `2` | Uploads of bundles one user sends at once, counted apart for each kind: bundles of this Hub (`openseat deploy`) and archives in another program's format (foreign bundles, the Connect extension). One more is refused with `auth.throttled` (429). At least 1. |
 | `concurrent_uploads` | integer | `32` | Uploads the Hub takes at once of each kind, of everyone. One more is refused with `auth.throttled`. Each upload in progress holds a thread that unpacks or checks the archive as it arrives. At least `uploads_per_user`. See [Uploads](#uploads). |
-| `upload_time` | duration | `"30m"` | The longest an upload may take, start to end. Beyond it: `request.timeout` (408), and what arrived is removed. From 1 minute to 24 hours. |
+| `upload_time` | duration | `"2h"` | The longest an upload may take, start to end. Beyond it: `request.timeout` (408), and what arrived is removed. From 1 minute to 24 hours. It applies to `openseat deploy` too. The Hub warns at start, and does not refuse, when `bundle_size` divided by `upload_time` is above 1 MiB a second: a bundle of the largest size then needs a faster link than that. |
 | `upload_min_per_minute` | size | `"64KiB"` | The least an upload must send in each minute after its first; in the first minute some bytes must come. A slower upload is ended with `request.timeout`, and what arrived is removed. At least 1 byte, at most `bundle_size`. |
 | `concurrent_runs` | integer | `4` | Runs of jobs across the server at once. Further runs wait; spaces take turns. |
 | `runs_per_space` | integer | `2` | Runs of one space at once, for a space with `concurrency = "allow"`. |
@@ -186,7 +186,9 @@ only until the answer is sent. The pace rule replaces a bare idle limit:
 a client that sends one byte a minute cannot hold a place for
 `upload_time`; it must send `upload_min_per_minute` in every minute after
 the first. The default, 64 KiB a minute, is about 1 KiB a second, far
-below any working link.
+below any working link. A client that keeps to exactly that pace still
+holds its place until `upload_time` ends (two hours by default); this is
+accepted. Raise `upload_min_per_minute` to free places sooner.
 
 ## `[defaults.resources]`
 

@@ -145,6 +145,7 @@ mod tests {
             hub_version: "1.2.3".into(),
             public_spaces: false,
             hub_origin: "https://hub.example.org".into(),
+            uploads_per_user: 2,
         };
         let s = server_settings(&info);
         assert_eq!(s["version"], "2025.05.0");

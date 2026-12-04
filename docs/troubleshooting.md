@@ -1063,9 +1063,16 @@ HTTP 408. Fault: caller.
 
 An upload was too slow: no bytes in its first minute, less than
 `limits.upload_min_per_minute` (64 KiB) in a minute after that, or longer
-than `limits.upload_time` (30 minutes) in all. Nothing of it was kept.
+than `limits.upload_time` (2 hours) in all. Nothing of it was kept.
 Send it again, from a faster or steadier connection, or ask the operator
-to change those limits.
+to change those limits in `[limits]` of the Hub's configuration.
+
+This applies to `openseat deploy` as well: a bundle that takes longer
+than `limits.upload_time` to send is ended. The CLI shows this answer
+when it can read it. When the Hub ends the upload while the CLI is still
+sending, the CLI may see only a connection that was reset or closed; it
+then says that the Hub may have refused the upload as too slow or too
+long.
 
 ## Schedules
 

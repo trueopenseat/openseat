@@ -1409,7 +1409,7 @@ fn a_task_ends_without_its_log_after_a_while_and_a_long_log_comes_in_pieces() {
 
     // A log longer than one poll answers: polled as Publisher polls, with
     // `first` and no `wait`, it comes in pieces and ends with its result.
-    let log = logs.open(id).unwrap();
+    let log = w.runtime.block_on(logs.open(id)).unwrap();
     for n in 0..2500 {
         log.hub(&format!("line {n}"));
     }
