@@ -178,7 +178,10 @@ pub(crate) fn generate(m: &Manifest) -> Result<Generated, Refusal> {
         if !package_version(version) {
             return Err(invalid(
                 &format!("{field}.description.Version"),
-                format_args!("is `{}`, not a package version such as `1.2.3`", shown(version)),
+                format_args!(
+                    "is `{}`, not a package version such as `1.2.3`",
+                    shown(version)
+                ),
             ));
         }
         let source = source.as_deref().unwrap_or_default();
@@ -207,7 +210,10 @@ pub(crate) fn generate(m: &Manifest) -> Result<Generated, Refusal> {
             continue;
         } else if let (true, Some(url)) = (!source.is_empty(), repository) {
             if !plain_text(source, MAX_REPOSITORY_NAME) {
-                return Err(invalid(&format!("{field}.Source"), "is not a repository name"));
+                return Err(invalid(
+                    &format!("{field}.Source"),
+                    "is not a repository name",
+                ));
             }
             if !address(url) {
                 return Err(invalid(

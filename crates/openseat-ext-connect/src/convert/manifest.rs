@@ -76,7 +76,10 @@ pub(crate) fn invalid(field: &str, why: impl std::fmt::Display) -> Refusal {
     )
 }
 
-fn object<'a>(value: Option<&'a Value>, field: &str) -> Result<Option<&'a Map<String, Value>>, Refusal> {
+fn object<'a>(
+    value: Option<&'a Value>,
+    field: &str,
+) -> Result<Option<&'a Map<String, Value>>, Refusal> {
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Object(map)) => Ok(Some(map)),
@@ -87,9 +90,10 @@ fn object<'a>(value: Option<&'a Value>, field: &str) -> Result<Option<&'a Map<St
 fn text(value: Option<&Value>, field: &str) -> Result<Option<String>, Refusal> {
     match value {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) if s.len() > MAX_TEXT => {
-            Err(invalid(field, format_args!("is longer than {MAX_TEXT} bytes")))
-        }
+        Some(Value::String(s)) if s.len() > MAX_TEXT => Err(invalid(
+            field,
+            format_args!("is longer than {MAX_TEXT} bytes"),
+        )),
         Some(Value::String(s)) => Ok(Some(s.clone())),
         Some(_) => Err(invalid(field, "must be a text")),
     }
@@ -145,8 +149,10 @@ impl Manifest {
         m.entrypoint = text(metadata.get("entrypoint"), "metadata.entrypoint")?;
         m.primary_rmd = text(metadata.get("primary_rmd"), "metadata.primary_rmd")?;
         m.primary_html = text(metadata.get("primary_html"), "metadata.primary_html")?;
-        if let Some(category) = text(metadata.get("content_category"), "metadata.content_category")?
-            && !category.is_empty()
+        if let Some(category) = text(
+            metadata.get("content_category"),
+            "metadata.content_category",
+        )? && !category.is_empty()
         {
             m.ignored.push(format!(
                 "manifest.json gives the content category `{}`; the Hub does not use it",
@@ -163,8 +169,10 @@ impl Manifest {
             };
             if let Some(pm) = object(python.get("package_manager"), "python.package_manager")? {
                 p.package_manager = text(pm.get("name"), "python.package_manager.name")?;
-                p.package_file =
-                    text(pm.get("package_file"), "python.package_manager.package_file")?;
+                p.package_file = text(
+                    pm.get("package_file"),
+                    "python.package_manager.package_file",
+                )?;
                 if asks(pm.get("allow_uv")) {
                     m.ignored.push(
                         "manifest.json's `allow_uv` is not used: the Hub always builds Python \
@@ -220,8 +228,10 @@ impl Manifest {
                     remotes: Vec::new(),
                 };
                 for name in REMOTE_FIELDS {
-                    let value =
-                        text(description.get(*name), &format!("{description_field}.{name}"))?;
+                    let value = text(
+                        description.get(*name),
+                        &format!("{description_field}.{name}"),
+                    )?;
                     if let Some(value) = value {
                         package.remotes.push((name, value));
                     }
@@ -230,8 +240,8 @@ impl Manifest {
             }
         }
 
-        let files = object(top.get("files"), "files")?
-            .ok_or_else(|| invalid("files", "is missing"))?;
+        let files =
+            object(top.get("files"), "files")?.ok_or_else(|| invalid("files", "is missing"))?;
         m.files = files.keys().cloned().collect();
 
         if let Some(environment) = object(top.get("environment"), "environment")? {
@@ -251,10 +261,7 @@ impl Manifest {
                         "manifest.json's `environment.{key}` requirements are not used; the \
                          version is the one the manifest names, matched against the server's"
                     ),
-                    _ => format!(
-                        "manifest.json's `environment.{}` is not used",
-                        shown(key)
-                    ),
+                    _ => format!("manifest.json's `environment.{}` is not used", shown(key)),
                 });
             }
         }
@@ -298,15 +305,27 @@ mod tests {
     fn a_used_field_of_the_wrong_type_is_named() {
         let cases = [
             (r#"[]"#, None),
-            (r#"{"metadata": {"appmode": 3}, "files": {}}"#, Some("metadata.appmode")),
+            (
+                r#"{"metadata": {"appmode": 3}, "files": {}}"#,
+                Some("metadata.appmode"),
+            ),
             (r#"{"metadata": {"appmode": "shiny"}}"#, Some("files")),
-            (r#"{"metadata": {"appmode": "shiny"}, "files": []}"#, Some("files")),
-            (r#"{"version": 2, "metadata": {"appmode": "shiny"}, "files": {}}"#, Some("version")),
+            (
+                r#"{"metadata": {"appmode": "shiny"}, "files": []}"#,
+                Some("files"),
+            ),
+            (
+                r#"{"version": 2, "metadata": {"appmode": "shiny"}, "files": {}}"#,
+                Some("version"),
+            ),
             (
                 r#"{"metadata": {"appmode": "shiny", "entrypoint": ["a"]}, "files": {}}"#,
                 Some("metadata.entrypoint"),
             ),
-            (r#"{"metadata": {"appmode": "shiny"}, "platform": 4.3, "files": {}}"#, Some("platform")),
+            (
+                r#"{"metadata": {"appmode": "shiny"}, "platform": 4.3, "files": {}}"#,
+                Some("platform"),
+            ),
             (
                 r#"{"metadata": {"appmode": "shiny"}, "files": {}, "packages": {"a": {"Source": "CRAN"}}}"#,
                 Some("packages.a.description"),
@@ -330,7 +349,9 @@ mod tests {
     #[test]
     fn a_huge_field_is_refused() {
         let long = "a".repeat(MAX_TEXT + 1);
-        let text = format!(r#"{{"metadata": {{"appmode": "shiny", "entrypoint": "{long}"}}, "files": {{}}}}"#);
+        let text = format!(
+            r#"{{"metadata": {{"appmode": "shiny", "entrypoint": "{long}"}}, "files": {{}}}}"#
+        );
         let (_, detail) = code_and_detail(&text);
         assert_eq!(detail.as_deref(), Some("metadata.entrypoint"));
     }

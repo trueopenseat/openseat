@@ -57,7 +57,11 @@ impl Target {
 }
 
 fn unsupported(mode: &str, static_type: bool) -> Refusal {
-    let mut modes: Vec<&str> = APPLICATION_MODES.iter().chain(DOCUMENT_MODES).copied().collect();
+    let mut modes: Vec<&str> = APPLICATION_MODES
+        .iter()
+        .chain(DOCUMENT_MODES)
+        .copied()
+        .collect();
     if static_type {
         modes.push(STATIC_MODE);
     }
@@ -75,7 +79,11 @@ fn unsupported(mode: &str, static_type: bool) -> Refusal {
 
 /// Chooses the content type and its settings. `static_type`: whether the
 /// Hub has the `static` type.
-pub(crate) fn target(m: &Manifest, archive: &Archive<'_>, static_type: bool) -> Result<Target, Refusal> {
+pub(crate) fn target(
+    m: &Manifest,
+    archive: &Archive<'_>,
+    static_type: bool,
+) -> Result<Target, Refusal> {
     match m.appmode.as_str() {
         "shiny" => {
             let mut t = Target::new("shiny-r", Language::R);
@@ -95,7 +103,9 @@ pub(crate) fn target(m: &Manifest, archive: &Archive<'_>, static_type: bool) -> 
         }
         "api" => {
             let mut t = Target::new("plumber", Language::R);
-            let Some(file) = ["plumber.R", "entrypoint.R"].into_iter().find(|f| archive.has(f))
+            let Some(file) = ["plumber.R", "entrypoint.R"]
+                .into_iter()
+                .find(|f| archive.has(f))
             else {
                 return Err(refusal(
                     codes::MANIFEST_INVALID,
@@ -192,12 +202,17 @@ fn dotted_name(text: &str) -> bool {
 /// The `module:object` of an ASGI application. A bare module `m` becomes
 /// `m:app`, Connect's default. Also returns the module's file, where it is
 /// in the archive.
-fn python_entrypoint(m: &Manifest, archive: &Archive<'_>) -> Result<(String, Option<String>), Refusal> {
+fn python_entrypoint(
+    m: &Manifest,
+    archive: &Archive<'_>,
+) -> Result<(String, Option<String>), Refusal> {
     const FIELD: &str = "metadata.entrypoint";
-    let raw = m
-        .entrypoint
-        .as_deref()
-        .ok_or_else(|| invalid(FIELD, "is missing: name the module, such as `app` or `app:app`"))?;
+    let raw = m.entrypoint.as_deref().ok_or_else(|| {
+        invalid(
+            FIELD,
+            "is missing: name the module, such as `app` or `app:app`",
+        )
+    })?;
     let bad = || {
         field_refusal(
             FIELD,
@@ -227,10 +242,12 @@ fn python_entrypoint(m: &Manifest, archive: &Archive<'_>) -> Result<(String, Opt
 /// bare module `m` as `m.py`.
 fn streamlit_entrypoint(m: &Manifest, archive: &Archive<'_>) -> Result<String, Refusal> {
     const FIELD: &str = "metadata.entrypoint";
-    let raw = m
-        .entrypoint
-        .as_deref()
-        .ok_or_else(|| invalid(FIELD, "is missing: name the application's file, such as `app.py`"))?;
+    let raw = m.entrypoint.as_deref().ok_or_else(|| {
+        invalid(
+            FIELD,
+            "is missing: name the application's file, such as `app.py`",
+        )
+    })?;
     let path = normalise(raw);
     if archive.has(path) {
         return named_file(archive, FIELD, raw);

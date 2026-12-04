@@ -74,18 +74,16 @@ pub(crate) fn package_file(
             Some(FIELD.to_owned()),
         ));
     }
-    let bytes = archive
-        .read(read, &path, MAX_PACKAGE_FILE)
-        .ok_or_else(|| {
-            unsupported(
-                format!(
-                    "`{}` is larger than {} KiB or cannot be read",
-                    shown(&path),
-                    MAX_PACKAGE_FILE / 1024
-                ),
-                Some(path.clone()),
-            )
-        })?;
+    let bytes = archive.read(read, &path, MAX_PACKAGE_FILE).ok_or_else(|| {
+        unsupported(
+            format!(
+                "`{}` is larger than {} KiB or cannot be read",
+                shown(&path),
+                MAX_PACKAGE_FILE / 1024
+            ),
+            Some(path.clone()),
+        )
+    })?;
     let text = std::str::from_utf8(&bytes).map_err(|_| {
         unsupported(
             format!("`{}` is not UTF-8 text", shown(&path)),
@@ -183,7 +181,9 @@ fn requirement(line: &str) -> bool {
             return false;
         };
         let names_ok = extras.split(',').map(str::trim).all(|e| {
-            !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+            !e.is_empty()
+                && e.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
         });
         if !names_ok {
             return false;
@@ -245,7 +245,10 @@ mod tests {
     fn everything_else_is_refused_with_its_line() {
         for (line, why) in [
             ("-r other.txt", "is an option line"),
-            ("--index-url https://example.org/simple", "is an option line"),
+            (
+                "--index-url https://example.org/simple",
+                "is an option line",
+            ),
             ("-e .", "is an option line"),
             ("--extra-index-url=https://example.org", "is an option line"),
             ("file:///etc/passwd", "is an address"),
@@ -261,7 +264,10 @@ mod tests {
             ("[project]", "is not a requirement such as `name==1.2`"),
             ("version = 1", "is not a requirement such as `name==1.2`"),
             ("pkg=1", "is not a requirement such as `name==1.2`"),
-            ("pkg; os_name == 'posix' or `id`", "is not a requirement such as `name==1.2`"),
+            (
+                "pkg; os_name == 'posix' or `id`",
+                "is not a requirement such as `name==1.2`",
+            ),
         ] {
             let text = format!("fastapi\n{line}\n");
             assert_eq!(
@@ -270,7 +276,13 @@ mod tests {
                 "{line}"
             );
         }
-        assert_eq!(check_requirements(&"a".repeat(2000)).unwrap_err().2, "is longer than 1024 bytes");
-        assert_eq!(check_requirements("pkg\u{7}").unwrap_err().2, "holds a control character");
+        assert_eq!(
+            check_requirements(&"a".repeat(2000)).unwrap_err().2,
+            "is longer than 1024 bytes"
+        );
+        assert_eq!(
+            check_requirements("pkg\u{7}").unwrap_err().2,
+            "holds a control character"
+        );
     }
 }

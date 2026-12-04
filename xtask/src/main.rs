@@ -81,7 +81,11 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ),
     (
         "openseat-cli",
-        &["openseat-types", "openseat-telemetry", "openseat-ext-connect"],
+        &[
+            "openseat-types",
+            "openseat-telemetry",
+            "openseat-ext-connect",
+        ],
     ),
     ("openseat-e2e", &["openseat-types"]),
     ("xtask", &[]),
@@ -208,7 +212,10 @@ mod tests {
         let g = graph(&[
             ("openseat-types", &[]),
             ("openseat-store", &["openseat-types"]),
-            ("openseat-ext-connect", &["openseat-types", "openseat-store", "serde"]),
+            (
+                "openseat-ext-connect",
+                &["openseat-types", "openseat-store", "serde"],
+            ),
         ]);
         assert_eq!(
             violations(&g),

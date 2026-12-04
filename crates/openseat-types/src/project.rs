@@ -3,8 +3,8 @@
 use crate::error::{Error, ErrorCode, Result};
 use crate::id::SpaceName;
 use crate::settings::{
-    CapacitySettings, CompatSettings, JobSettings, LaunchSettings, ResourceSettings, RetentionSettings,
-    SessionSettings, SpaceSettings,
+    CapacitySettings, CompatSettings, JobSettings, LaunchSettings, ResourceSettings,
+    RetentionSettings, SessionSettings, SpaceSettings,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -257,8 +257,10 @@ visibility = "all_users"
         let on = ProjectFile::parse(&format!("{head}[compat]\nconnect_identity = true\n")).unwrap();
         assert_eq!(on.settings().compat.connect_identity, Some(true));
         assert_eq!(ProjectFile::parse(&on.to_toml()).unwrap(), on);
-        assert!(refused(&format!("{head}[compat]\nconnect_identity = \"yes\"\n"))
-            .contains("connect_identity"));
+        assert!(
+            refused(&format!("{head}[compat]\nconnect_identity = \"yes\"\n"))
+                .contains("connect_identity")
+        );
         assert!(refused(&format!("{head}[compat]\nidentity = true\n")).contains("identity"));
     }
 

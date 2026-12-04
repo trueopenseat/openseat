@@ -62,7 +62,12 @@ pub(crate) fn refusal(code: &str, message: impl Into<String>, detail: Option<Str
 /// A text from the publisher as it may appear in a message or a log line:
 /// at most 100 characters, everything but printable ASCII escaped.
 pub(crate) fn shown(text: &str) -> String {
-    let mut out: String = text.chars().take(100).collect::<String>().escape_default().collect();
+    let mut out: String = text
+        .chars()
+        .take(100)
+        .collect::<String>()
+        .escape_default()
+        .collect();
     if text.chars().count() > 100 {
         out.push('…');
     }
@@ -136,7 +141,10 @@ impl ConnectConverter {
                     if !renv::interpreter_version(platform) {
                         return Err(manifest::invalid(
                             "platform",
-                            format_args!("is `{}`, not an R version such as `4.3.3`", shown(platform)),
+                            format_args!(
+                                "is `{}`, not an R version such as `4.3.3`",
+                                shown(platform)
+                            ),
                         ));
                     }
                     interpreter = Some(("r".to_owned(), platform.clone()));
@@ -168,7 +176,10 @@ impl ConnectConverter {
                 if !renv::interpreter_version(&version) {
                     return Err(manifest::invalid(
                         "python.version",
-                        format_args!("is `{}`, not a Python version such as `3.13.1`", shown(&version)),
+                        format_args!(
+                            "is `{}`, not a Python version such as `3.13.1`",
+                            shown(&version)
+                        ),
                     ));
                 }
                 let package_file = python::package_file(&manifest, &archive, read)?;

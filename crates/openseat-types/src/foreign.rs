@@ -52,7 +52,10 @@ pub enum Lock {
     /// A Python lockfile, taken from the space's active version when its
     /// package file and Python version are the same, else resolved by the
     /// Hub from the package file.
-    ReusePythonOrResolve { package_file: String, python: String },
+    ReusePythonOrResolve {
+        package_file: String,
+        python: String,
+    },
     /// None is needed.
     None,
 }
