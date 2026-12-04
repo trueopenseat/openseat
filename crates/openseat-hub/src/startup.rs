@@ -500,6 +500,7 @@ pub async fn build_with_clocks(
         signer,
         open_addresses: Arc::default(),
         follows: Arc::default(),
+        held_uploads: Arc::default(),
         detects: Arc::default(),
         checker,
     });

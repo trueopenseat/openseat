@@ -151,17 +151,31 @@ impl DeployLogs {
         read_file(&self.path(deployment), after)
     }
 
+    /// As [`DeployLogs::read`], up to the event at which the events read
+    /// reach `max_bytes` as the file stores them. A reader that wants the
+    /// rest asks again after the last id it got; an empty answer is the
+    /// end of what exists now.
+    pub fn read_bounded(
+        &self,
+        deployment: DeploymentId,
+        after: u64,
+        max_bytes: usize,
+    ) -> Vec<LogRecord> {
+        read_file_bounded(&self.path(deployment), after, max_bytes)
+    }
+
     /// At most the last `n` events, read from the end of the file, so that
     /// a long log is not read whole.
     pub fn tail(&self, deployment: DeploymentId, n: usize) -> Vec<LogRecord> {
         read_tail(&self.path(deployment), n)
     }
 
-    /// The error of a deployment that has ended, as its log records it.
+    /// The error of a deployment that has ended, as its log records it:
+    /// its last event, since nothing is written after the result. Only the
+    /// end of the file is read.
     pub fn result(&self, deployment: DeploymentId) -> Option<ResultEvent> {
-        self.read(deployment, 0)
+        self.tail(deployment, 1)
             .into_iter()
-            .rev()
             .find_map(|record| match record.event {
                 DeploymentLogEvent::Result(result) => Some(result),
                 _ => None,
@@ -196,15 +210,28 @@ impl DeployLogs {
 }
 
 fn read_file(path: &Path, after: u64) -> Vec<LogRecord> {
+    read_file_bounded(path, after, usize::MAX)
+}
+
+fn read_file_bounded(path: &Path, after: u64, max_bytes: usize) -> Vec<LogRecord> {
     let Ok(file) = File::open(path) else {
         return Vec::new();
     };
-    BufReader::new(file)
-        .lines()
-        .map_while(|line| line.ok())
-        .filter_map(|line| decode(&line))
-        .filter(|record| record.id > after)
-        .collect()
+    let mut read = 0usize;
+    let mut records = Vec::new();
+    for line in BufReader::new(file).lines().map_while(|line| line.ok()) {
+        if read >= max_bytes {
+            break;
+        }
+        let Some(record) = decode(&line) else {
+            continue;
+        };
+        if record.id > after {
+            read = read.saturating_add(line.len() + 1);
+            records.push(record);
+        }
+    }
+    records
 }
 
 /// The last `n` records of the file: it is read backwards a block at a
@@ -579,6 +606,29 @@ mod tests {
             let tail = logs.tail(id, n);
             assert_eq!(tail, all[all.len().saturating_sub(n)..], "{n}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_bounded_read_stops_near_its_bound_and_goes_on_after_its_last_id() {
+        let (_dir, logs) = logs();
+        let id = DeploymentId::new();
+        let log = logs.open(id).unwrap();
+        for n in 0..1000 {
+            log.hub(&format!("line {n} {}", "x".repeat(100)));
+        }
+        log.result(DeploymentState::Succeeded, None);
+        let all = logs.read(id, 0);
+        let mut got = Vec::new();
+        let mut after = 0;
+        loop {
+            let page = logs.read_bounded(id, after, 10_000);
+            let Some(last) = page.last() else { break };
+            assert!(page.len() < 100, "{}", page.len());
+            after = last.id;
+            got.extend(page);
+        }
+        assert_eq!(got, all);
+        assert!(logs.read_bounded(DeploymentId::new(), 0, 10).is_empty());
     }
 
     #[tokio::test]

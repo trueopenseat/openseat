@@ -939,9 +939,9 @@ fn x_openseat_auth_is_read_as_one_bearer_token_or_a_bare_one() {
 fn connect_s_credentials_name_the_viewer_only_when_the_space_asks() {
     let forwarded = forwarded();
     let renee = viewer("renée", &["data-science", "finance"]);
-    let outgoing = |viewer, connect_identity| Outgoing {
+    let outgoing = |viewer, connect_identity, identity_headers| Outgoing {
         viewer,
-        identity_headers: true,
+        identity_headers,
         identity_token: false,
         space_id: SpaceId::new(),
         signer: &TestSigner,
@@ -959,6 +959,8 @@ fn connect_s_credentials_name_the_viewer_only_when_the_space_asks() {
             "rstudio-connect-credentials",
             "rstudio_connect_credentials",
             "RSTUDIO-CONNECT-CREDENTIALS",
+            "shiny-server-credentials",
+            "shiny_server_credentials",
         ] {
             map.append(
                 HeaderName::from_bytes(name.as_bytes()).unwrap(),
@@ -969,7 +971,7 @@ fn connect_s_credentials_name_the_viewer_only_when_the_space_asks() {
     };
 
     let mut map = forged();
-    request_headers(&mut map, &outgoing(Some(&renee), true));
+    request_headers(&mut map, &outgoing(Some(&renee), true, true));
     let sent: Vec<_> = map.get_all("rstudio-connect-credentials").iter().collect();
     assert_eq!(sent.len(), 1);
     let value = sent[0].to_str().unwrap();
@@ -979,13 +981,30 @@ fn connect_s_credentials_name_the_viewer_only_when_the_space_asks() {
         parsed,
         serde_json::json!({"user": "renée", "groups": ["data-science", "finance"]})
     );
+    // Shiny for R's `session$user` reads the same value from its own
+    // header; a forged one is replaced.
+    let shiny: Vec<_> = map.get_all("shiny-server-credentials").iter().collect();
+    assert_eq!(shiny, sent);
     assert!(!map.contains_key("rstudio_connect_credentials"));
+    assert!(!map.contains_key("shiny_server_credentials"));
 
-    // Off, or for an anonymous visitor: none at all, and none forged.
-    for (viewer, on) in [(Some(&renee), false), (None, true), (None, false)] {
+    // Off, for an anonymous visitor, or where the space's identity is not
+    // in headers (`identity = "token"`): none at all, and none forged.
+    for (viewer, on, headers) in [
+        (Some(&renee), false, true),
+        (None, true, true),
+        (None, false, true),
+        (Some(&renee), true, false),
+    ] {
         let mut map = forged();
-        request_headers(&mut map, &outgoing(viewer, on));
-        assert!(!map.contains_key("rstudio-connect-credentials"), "{on}");
-        assert!(!map.contains_key("rstudio_connect_credentials"), "{on}");
+        request_headers(&mut map, &outgoing(viewer, on, headers));
+        for name in [
+            "rstudio-connect-credentials",
+            "rstudio_connect_credentials",
+            "shiny-server-credentials",
+            "shiny_server_credentials",
+        ] {
+            assert!(!map.contains_key(name), "{name} {on} {headers}");
+        }
     }
 }

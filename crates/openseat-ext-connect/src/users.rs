@@ -42,6 +42,19 @@ pub async fn current(caller: &Caller<'_>, with_id: bool) -> Result<Value, Connec
     Ok(out)
 }
 
+/// The id of the caller's user, which bounds what one user does at once.
+/// An answer without one is refused: nothing is counted under an empty
+/// name, which every such caller would share.
+pub async fn id(caller: &Caller<'_>) -> Result<String, ConnectError> {
+    let body = caller.get(ME.path).await?;
+    let user: User = serde_json::from_value(body).map_err(|_| unreadable())?;
+    let id = user.id.to_string();
+    if id.is_empty() {
+        return Err(unreadable());
+    }
+    Ok(id)
+}
+
 fn unreadable() -> ConnectError {
     ConnectError::new(
         axum::http::StatusCode::INTERNAL_SERVER_ERROR,

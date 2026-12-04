@@ -40,6 +40,8 @@ pub mod router;
 #[cfg(feature = "server")]
 pub mod settings;
 #[cfg(feature = "server")]
+pub mod slots;
+#[cfg(feature = "server")]
 pub mod tasks;
 #[cfg(feature = "server")]
 pub mod users;

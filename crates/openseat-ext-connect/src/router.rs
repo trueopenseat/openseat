@@ -7,7 +7,7 @@
 //! (C25).
 
 use crate::auth;
-use crate::bundles::{self, Uploads};
+use crate::bundles;
 use crate::check;
 use crate::content;
 use crate::deploy;
@@ -16,6 +16,7 @@ use crate::error::{CODE_OTHER, ConnectError, json};
 use crate::inner::{Caller, InnerApi};
 use crate::legacy;
 use crate::settings::{self, Runtime};
+use crate::slots::PerUser;
 use crate::tasks;
 use crate::users;
 use axum::Router;
@@ -206,7 +207,8 @@ pub fn route_label(method: &Method, path: &str) -> &'static str {
 struct Shared {
     api: Arc<dyn InnerApi>,
     info: Arc<ServerInfo>,
-    uploads: Arc<Uploads>,
+    uploads: Arc<PerUser>,
+    polls: Arc<PerUser>,
 }
 
 /// The routes of the extension, to be mounted on the Hub host. Every
@@ -215,7 +217,8 @@ pub fn routes(api: Arc<dyn InnerApi>, info: ServerInfo) -> Router {
     let shared = Shared {
         api,
         info: Arc::new(info),
-        uploads: Arc::default(),
+        uploads: Arc::new(PerUser::new(bundles::MAX_UPLOADS_PER_USER)),
+        polls: Arc::new(PerUser::new(tasks::MAX_POLLS_PER_USER)),
     };
     Router::new()
         .route(PREFIX, any(handle))
@@ -378,9 +381,14 @@ async fn answer(
         }
         Known::Task => {
             let id = segment(request, 2);
-            Ok(ok(
-                &tasks::get(&caller, info, &id, request.uri.query()).await?
-            ))
+            Ok(ok(&tasks::get(
+                &caller,
+                &shared.polls,
+                info,
+                &id,
+                request.uri.query(),
+            )
+            .await?))
         }
         Known::ApplicationsList => Ok(ok(&legacy::list(&caller, request.uri.query()).await?)),
         Known::ApplicationsGet => Ok(ok(&legacy::get(&caller, &segment(request, 1)).await?)),

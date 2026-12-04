@@ -257,6 +257,9 @@ pub struct SpaceListQuery {
     /// Only spaces whose name or title contains this text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q: Option<String>,
+    /// Only the space with exactly this name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// `collaborator`: only spaces the caller may deploy to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<RoleFilter>,
@@ -300,6 +303,7 @@ impl SpaceListQuery {
             .opt("type", self.content_type.as_ref())
             .opt("owner", self.owner.as_ref())
             .opt("q", self.q.as_ref())
+            .opt("name", self.name.as_ref())
             .opt("role", self.role.as_ref())
             .opt("external", self.external.as_ref())
             .opt("external_name", self.external_name.as_ref())
@@ -801,12 +805,13 @@ mod tests {
             external_name: Some("a b".into()),
             external_id: Some(7),
             id: Some("0193a5b0-0000-7000-8000-000000000010".parse().unwrap()),
+            name: Some("sales".into()),
             ..SpaceListQuery::default()
         };
         assert_eq!(
             q.to_query(),
-            "?owner=me&role=collaborator&external=true&external_name=a%20b&external_id=7\
-             &id=0193a5b0-0000-7000-8000-000000000010"
+            "?owner=me&name=sales&role=collaborator&external=true&external_name=a%20b\
+             &external_id=7&id=0193a5b0-0000-7000-8000-000000000010"
         );
     }
 
