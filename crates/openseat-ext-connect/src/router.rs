@@ -12,7 +12,6 @@ use crate::inner::{Caller, InnerApi};
 use crate::settings::{self, Runtime};
 use crate::users;
 use axum::Router;
-use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::Response;
@@ -162,8 +161,11 @@ pub fn routes(api: Arc<dyn InnerApi>, info: ServerInfo) -> Router {
 }
 
 async fn handle(State(shared): State<Shared>, request: Request) -> Response {
-    let known = classify(request.method(), request.uri().path());
-    match answer(&shared, known, &request).await {
+    // The body is not read by any request of this piece; the parts are
+    // what the answer needs, and they may be held across the inner calls.
+    let (parts, _body) = request.into_parts();
+    let known = classify(&parts.method, parts.uri.path());
+    match answer(&shared, known, &parts).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
@@ -173,8 +175,12 @@ fn ok(value: &serde_json::Value) -> Response {
     json(StatusCode::OK, value)
 }
 
-async fn answer(shared: &Shared, known: Known, request: &Request) -> Result<Response, ConnectError> {
-    let headers = request.headers();
+async fn answer(
+    shared: &Shared,
+    known: Known,
+    request: &axum::http::request::Parts,
+) -> Result<Response, ConnectError> {
+    let headers = &request.headers;
     match known {
         // No key needed; a key, a wrong key or `X-Auth-Token` is ignored.
         Known::ServerSettings => return Ok(ok(&settings::server_settings(&shared.info))),
@@ -189,8 +195,8 @@ async fn answer(shared: &Shared, known: Known, request: &Request) -> Result<Resp
             return Err(ConnectError::not_implemented(format!(
                 "This True Open Seat Hub does not serve {} {} of Posit Connect's API. Use the \
                  Hub's own CLI, `openseat`, for it.",
-                request.method(),
-                shown_path(request.uri().path()),
+                request.method,
+                shown_path(request.uri.path()),
             )));
         }
         _ => {}
@@ -198,7 +204,7 @@ async fn answer(shared: &Shared, known: Known, request: &Request) -> Result<Resp
     let key = auth::key(headers)?;
     let caller = Caller {
         api: shared.api.as_ref(),
-        outer: request.extensions(),
+        outer: &request.extensions,
         key: &key,
     };
     match known {
