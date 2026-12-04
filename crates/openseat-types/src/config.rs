@@ -252,8 +252,9 @@ pub struct LimitsConfig {
     pub run_queue: u32,
     /// The longest `[job] run_timeout` a space may set.
     pub run_timeout: Duration,
-    /// The most firings a schedule may have on one local day. Checked when
-    /// a schedule is set; a lower value does not refuse one already set.
+    /// The most firings a schedule may have on a day without a clock
+    /// change. Checked when a schedule is set; a lower value does not
+    /// refuse one already set.
     pub schedule_firings_per_day: u32,
     /// The largest output of a run that is accepted.
     pub output_size: ByteSize,

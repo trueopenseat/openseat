@@ -95,8 +95,9 @@ runs_per_space = 2
 run_queue = 10
 # The longest run a space may ask for.
 run_timeout = "6h"
-# The most firings a schedule may have on one local day (288: one every
-# five minutes). Checked when a schedule is set, not again when lowered.
+# The most firings a schedule may have on a day without a clock change:
+# its minutes times its hours (288: one every five minutes). Checked when
+# a schedule is set, not again when lowered.
 schedule_firings_per_day = 288
 # Largest output of a run that is published.
 output_size = "1GiB"

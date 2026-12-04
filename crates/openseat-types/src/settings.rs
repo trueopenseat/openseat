@@ -203,24 +203,19 @@ impl JobSettings {
 
 /// Checks the schedule of settings that are being set: by a deployment's
 /// plan phase or through the API. The grammar, the zone, that it fires at
-/// all, and the daily limit at `now`. A schedule already stored is not
+/// all, and the daily limit. A schedule already stored is not
 /// checked again when the operator lowers the limit, so this is not part
 /// of [`resolve_for`], which every run calls.
 ///
 /// Errors: `schedule.not_job` for a service, `schedule.invalid`,
 /// `schedule.too_frequent`.
-pub fn check_schedule(
-    kind: SettingsFor,
-    job: &JobSettings,
-    limits: &OperatorLimits,
-    now: i64,
-) -> Result<()> {
+pub fn check_schedule(kind: SettingsFor, job: &JobSettings, limits: &OperatorLimits) -> Result<()> {
     let has_any = job.schedule.is_some() || job.timezone.is_some() || job.missed.is_some();
     if kind == SettingsFor::Service && has_any {
         return Err(not_job());
     }
     if let Some(schedule) = job.parsed_schedule()? {
-        schedule.check(now, limits.schedule_firings_per_day)?;
+        schedule.check(limits.schedule_firings_per_day)?;
     }
     Ok(())
 }
@@ -955,8 +950,7 @@ mod tests {
     #[test]
     fn a_schedule_is_checked_when_it_is_set() {
         let limits = OperatorLimits::default();
-        let now = 1_780_000_000_000;
-        let check = |kind, job: &JobSettings| check_schedule(kind, job, &limits, now);
+        let check = |kind, job: &JobSettings| check_schedule(kind, job, &limits);
         check(SettingsFor::Job, &JobSettings::default()).unwrap();
         check(
             SettingsFor::Job,
@@ -1013,14 +1007,9 @@ mod tests {
             ..OperatorLimits::default()
         };
         assert_eq!(
-            check_schedule(
-                SettingsFor::Job,
-                &job(Some("0 * * * *"), None, None),
-                &low,
-                now
-            )
-            .unwrap_err()
-            .code,
+            check_schedule(SettingsFor::Job, &job(Some("0 * * * *"), None, None), &low,)
+                .unwrap_err()
+                .code,
             ErrorCode::ScheduleTooFrequent
         );
     }

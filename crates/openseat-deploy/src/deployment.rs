@@ -824,12 +824,7 @@ impl<S: Store + 'static> Deployer<S> {
             } else {
                 SettingsFor::Service
             };
-            check_schedule(
-                kind,
-                &project.settings().job,
-                &inner.config.operator_limits,
-                self.now(),
-            )?;
+            check_schedule(kind, &project.settings().job, &inner.config.operator_limits)?;
             Ok(settings)
         });
         let settings = decided.map_err(|mut e| {

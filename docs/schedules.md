@@ -50,12 +50,22 @@ This space runs at 07:00 Warsaw time from Monday to Friday.
 
 ## How often
 
-A schedule may fire at most `limits.schedule_firings_per_day` times on any
-local day of the coming year: 288 by default, one every five minutes. `* * *
-* *` is refused with `schedule.too_frequent`; `*/5 * * * *` and `*/7 * * *
-*` are accepted. The operator sets the limit in
+A schedule may fire at most `limits.schedule_firings_per_day` times on a
+day: 288 by default, one every five minutes. The count is the number of
+minutes its minute field matches times the number of hours its hour field
+matches, which is how often it fires on a day without a clock change. `*
+* * * *` (1440) and `*/4 * * * *` (360) are refused with
+`schedule.too_frequent`; `*/5 * * * *` (288) and `*/7 * * * *` (216) are
+accepted, in every zone. The operator sets the limit in
 [`hub.toml`](./configuration.md#limits). A schedule already set is not
 checked again when the operator lowers it.
+
+The day the clocks go back has an hour more. A schedule whose minute or
+hour field holds `*` or a step fires in that hour too, so `*/5 * * * *` in
+`Europe/Warsaw` fires 300 times on that day. The limit does not count it:
+the specification counts every local day of the coming year, which would
+refuse `*/5 * * * *` in every zone with clock changes and walk a year of
+firings for each check.
 
 ## Clocks that change
 

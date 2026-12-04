@@ -1,6 +1,11 @@
 //! Schedules of job-kind spaces: the grammar of the five fields, the time
 //! zone, the firing times and the daily limit.
 //!
+//! The daily limit counts the firings of a day without a clock change:
+//! the matching minutes times the matching hours. It is worked out from
+//! the fields, not by walking the firings, so `*/5 * * * *` is 288 in
+//! every zone.
+//!
 //! The text is checked against the Hub's own grammar first; only a text
 //! that passes is given to `croner`, which computes the firing times on
 //! the local clock of the zone. Zone data is built into the binary
@@ -30,9 +35,6 @@ pub const DEFAULT_ZONE: &str = "UTC";
 /// The default of `limits.schedule_firings_per_day`: one every five
 /// minutes.
 pub const DEFAULT_FIRINGS_PER_DAY: u32 = 288;
-
-/// How many local days ahead the daily limit is checked.
-pub const LIMIT_DAYS: u32 = 366;
 
 /// How many next firings a schedule shows.
 pub const SHOWN_FIRINGS: usize = 5;
@@ -83,6 +85,7 @@ pub struct Schedule {
     /// The zone's canonical name.
     zone_name: String,
     cron: Cron,
+    shape: Shape,
 }
 
 impl fmt::Debug for Schedule {
@@ -166,9 +169,11 @@ fn value_of(index: usize, value: &str, whole: &str) -> Result<u32> {
 
 /// Checks one field against the grammar: `*`, a value, a range `a-b`, a
 /// list of those separated by commas, any of these with a step `/n`, the
-/// step only on `*` or a range.
-fn check_field(index: usize, field: &str) -> Result<()> {
-    let (name, _, _) = FIELDS[index];
+/// step only on `*` or a range. Returns the values it matches, one bit
+/// each; in the day-of-week field 7 is Sunday's bit 0.
+fn check_field(index: usize, field: &str) -> Result<u64> {
+    let (name, low, high) = FIELDS[index];
+    let mut set = 0u64;
     for item in field.split(',') {
         if item.is_empty() {
             return Err(invalid(format!(
@@ -180,7 +185,9 @@ fn check_field(index: usize, field: &str) -> Result<()> {
             None => (item, None),
         };
         let is_range = base.contains('-');
+        let (from_value, to_value);
         if base == "*" {
+            (from_value, to_value) = (low, high);
         } else if let Some((from, to)) = base.split_once('-') {
             if to.contains('-') {
                 return Err(invalid(format!(
@@ -199,9 +206,12 @@ fn check_field(index: usize, field: &str) -> Result<()> {
                     "the {name} field `{field}` has the range `{base}`, which runs backwards"
                 )));
             }
+            (from_value, to_value) = (a, b);
         } else {
-            value_of(index, base, field)?;
+            let value = value_of(index, base, field)?;
+            (from_value, to_value) = (value, value);
         }
+        let mut every = 1;
         if let Some(step) = step {
             if base != "*" && !is_range {
                 return Err(invalid(format!(
@@ -220,14 +230,57 @@ fn check_field(index: usize, field: &str) -> Result<()> {
                      number from 1"
                 )));
             }
+            every = step.parse::<u32>().unwrap_or(1);
+        }
+        let mut value = from_value;
+        while value <= to_value {
+            set |= 1 << value;
+            value += every;
         }
     }
-    Ok(())
+    if index == 4 && set & (1 << 7) != 0 {
+        set = (set & !(1 << 7)) | 1;
+    }
+    Ok(set)
+}
+
+/// What the fields allow, worked out from the values they match without
+/// asking the library: how often a schedule fires on a day it fires, and
+/// whether any day matches at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shape {
+    /// Matching minutes times matching hours: the firings on a day the
+    /// day fields match and the clock does not change.
+    per_day: u32,
+    /// Whether some date matches the day and month fields.
+    fires: bool,
+}
+
+/// The longest each month can be, February in a leap year.
+const MONTH_DAYS: [u32; 12] = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+fn shape(fields: &[&str], sets: [u64; 5]) -> Shape {
+    let per_day = sets[0].count_ones() * sets[1].count_ones();
+    // A day field is restricted unless it is exactly `*`; when the day of
+    // the week is, a firing happens on a matching weekday, and every week
+    // has each, so the schedule fires. Otherwise some day of a matching
+    // month must exist.
+    let fires = fields[4] != "*"
+        || (1..=12u32).any(|month| {
+            sets[3] & (1 << month) != 0
+                && (1..=MONTH_DAYS[(month - 1) as usize]).any(|day| sets[2] & (1 << day) != 0)
+        });
+    Shape { per_day, fires }
 }
 
 /// The five fields of a text that passes the grammar, separated by one
 /// space each.
 fn check_grammar(text: &str) -> Result<String> {
+    checked(text).map(|(fields, _)| fields)
+}
+
+/// [`check_grammar`], with what the fields allow.
+fn checked(text: &str) -> Result<(String, Shape)> {
     let fields: Vec<&str> = text.split([' ', '\t']).filter(|f| !f.is_empty()).collect();
     if text.contains(['\n', '\r']) {
         return Err(invalid("a schedule is one line"));
@@ -240,6 +293,7 @@ fn check_grammar(text: &str) -> Result<String> {
             fields.len()
         )));
     }
+    let mut sets = [0u64; 5];
     for (index, field) in fields.iter().enumerate() {
         let allowed = |c: char| {
             c.is_ascii_digit()
@@ -260,9 +314,9 @@ fn check_grammar(text: &str) -> Result<String> {
                 }
             )));
         }
-        check_field(index, field)?;
+        sets[index] = check_field(index, field)?;
     }
-    Ok(fields.join(" "))
+    Ok((fields.join(" "), shape(&fields, sets)))
 }
 
 /// The canonical name of a zone, or `schedule.invalid`.
@@ -310,7 +364,7 @@ impl Schedule {
     ///
     /// Errors: `schedule.invalid`.
     pub fn parse(text: &str, zone_name: Option<&str>) -> Result<Schedule> {
-        let fields = check_grammar(text)?;
+        let (fields, shape) = checked(text)?;
         let (zone, zone_name) = zone(zone_name.unwrap_or(DEFAULT_ZONE))?;
         let cron = parser()
             .parse(&fields)
@@ -320,6 +374,7 @@ impl Schedule {
             zone,
             zone_name,
             cron,
+            shape,
         })
     }
 
@@ -411,80 +466,36 @@ impl Schedule {
         due
     }
 
-    /// The most firings on one local day, over the `days` local days that
-    /// begin with the day of `from`.
-    pub fn max_per_day(&self, from: i64, days: u32) -> u32 {
-        self.day_counts(from, days, u32::MAX).0
+    /// The firings on a day the day fields match and the clock does not
+    /// change: matching minutes times matching hours. A day on which the
+    /// clocks go back can have more for a schedule that follows real
+    /// time, and one on which they go forward fewer.
+    pub fn per_day(&self) -> u32 {
+        self.shape.per_day
     }
 
-    /// The highest count of firings on one local day, and that day; the
-    /// count stops at the first day with more than `stop_above`.
-    fn day_counts(&self, from: i64, days: u32, stop_above: u32) -> (u32, Option<String>) {
-        let Some(start) = zoned(from, &self.zone) else {
-            return (0, None);
-        };
-        let Ok(first_day) = start.start_of_day() else {
-            return (0, None);
-        };
-        let Ok(end) = first_day
-            .date()
-            .checked_add(jiff::Span::new().days(i64::from(days)))
-        else {
-            return (0, None);
-        };
-        let Ok(next) = self.cron.find_next_occurrence(&first_day, true) else {
-            return (0, None);
-        };
-        let mut current = next;
-        let mut day = current.date();
-        let mut count = 0u32;
-        let mut best = (0u32, None);
-        loop {
-            if current.date() != day {
-                day = current.date();
-                count = 0;
-            }
-            if day >= end {
-                break;
-            }
-            count += 1;
-            if count > best.0 {
-                best = (count, Some(day.to_string()));
-                if count > stop_above {
-                    break;
-                }
-            }
-            match self.cron.find_next_occurrence(&current, false) {
-                Ok(next) => current = next,
-                Err(_) => break,
-            }
-        }
-        best
-    }
-
-    /// Checks what a schedule must satisfy when it is set: that it fires
-    /// at all, and at most `limit` times on every local day of the coming
-    /// [`LIMIT_DAYS`].
+    /// Checks what a schedule must satisfy when it is set: that some date
+    /// matches its day and month fields, and that it fires at most
+    /// `limit` times on a day without a clock change. Worked out from the
+    /// fields alone, in constant time.
     ///
     /// Errors: `schedule.invalid` for a schedule that never fires,
     /// `schedule.too_frequent` above the limit.
-    pub fn check(&self, now: i64, limit: u32) -> Result<()> {
-        if self.next_after(now).is_none() {
+    pub fn check(&self, limit: u32) -> Result<()> {
+        if !self.shape.fires {
             return Err(invalid(format!(
                 "`{}` never fires: no date matches its day and month fields",
                 self.fields
             )));
         }
-        let (most, day) = self.day_counts(now, LIMIT_DAYS, limit);
-        if most > limit {
+        let per_day = self.shape.per_day;
+        if per_day > limit {
             return Err(Error::new(
                 ErrorCode::ScheduleTooFrequent,
                 format!(
-                    "`{}` fires more than {limit} times on {} in {}; this server allows at most \
-                     {limit} firings a day (`limits.schedule_firings_per_day`)",
+                    "`{}` fires {per_day} times a day; this server allows at most {limit} \
+                     firings a day (`limits.schedule_firings_per_day`)",
                     self.fields,
-                    day.unwrap_or_default(),
-                    self.zone_name,
                 ),
             )
             .with_detail(serde_json::json!({ "limit": limit })));

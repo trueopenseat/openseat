@@ -421,7 +421,6 @@ impl<S: Store + 'static> Deployer<S> {
             SettingsFor::Job,
             &settings.job,
             &self.inner.config.operator_limits,
-            self.now(),
         )?;
         settings.job = settings.job.with_canonical_schedule();
         self.change_settings(space_id, user, settings.clone(), None, false)

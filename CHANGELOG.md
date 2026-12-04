@@ -997,7 +997,7 @@ the events and every answer the tests recorded).
   `schedule.not_job` (`409`) and `schedule.not_set` (`404`), from the plan
   phase of a deployment and from the API alike.
 - `limits.schedule_firings_per_day` in `hub.toml` (default 288, from 1 to
-  1440): the most firings on any local day of the coming year.
+  1440): the most firings on a day without a clock change.
 - Migration 9 (`0009_scheduler.sql`): the `schedules` table with each
   schedule's mark and pause, and `runs.scheduled_for`. A firing moves the
   mark and creates its run in one transaction, on the condition that the
@@ -1020,6 +1020,16 @@ the events and every answer the tests recorded).
   line when it changes the schedule. A deployment that changes or removes
   a schedule writes a notice in its log; deployments, rollbacks and the
   API record `schedule.changed`.
+
+Changed after the review:
+
+- Departure from the specification: the daily limit counts the firings
+  of a day without a clock change, the matching minutes times the
+  matching hours, worked out from the fields. The specification counts
+  every local day of the coming year, which refused `*/5 * * * *` in any
+  zone with clock changes (300 firings on the long day) and walked a
+  year of firings in the request and the plan phase. A schedule that
+  never fires is found from its day and month fields.
 
 ### Not in this state
 

@@ -1043,8 +1043,9 @@ deployment's error, `[job]` of the project file holds it; `timezone` or
 
 HTTP 400. Fault: caller.
 
-The schedule fires more often on some local day of the coming year than
-`limits.schedule_firings_per_day` allows (288 unless the operator changed
+The schedule fires more often on a day than
+`limits.schedule_firings_per_day` allows, counted as its matching minutes
+times its matching hours (288 unless the operator changed
 it: one every five minutes). Fire less often, or ask the operator.
 
 ### `schedule.not_job`

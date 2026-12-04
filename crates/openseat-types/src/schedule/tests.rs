@@ -785,66 +785,95 @@ fn the_zone_data_is_the_bundled_one() {
 #[test]
 fn a_schedule_that_never_fires_is_invalid() {
     let now = ms("2026-12-04T00:00:00Z");
-    for fields in ["0 0 30 2 *", "0 0 31 2 *", "0 0 31 4 *"] {
+    for fields in [
+        "0 0 30 2 *",
+        "0 0 31 2 *",
+        "0 0 31 4 *",
+        "0 0 31 2,4,6,9,11 *",
+    ] {
         let s = schedule(fields, "UTC");
         assert_eq!(s.next_after(now), None, "{fields}");
-        let e = s.check(now, DEFAULT_FIRINGS_PER_DAY).unwrap_err();
+        let e = s.check(DEFAULT_FIRINGS_PER_DAY).unwrap_err();
         assert_eq!(e.code, ErrorCode::ScheduleInvalid, "{fields}");
+        assert!(e.message.contains("never fires"), "{fields}: {e}");
     }
-    // 29 February comes round.
-    let s = schedule("0 0 29 2 *", "UTC");
+    // 29 February comes round; a restricted day of the week matches
+    // whatever the day of the month.
+    for fields in ["0 0 29 2 *", "0 0 30 2 1", "0 0 31 1-4 *", "0 0 */30 2 *"] {
+        let s = schedule(fields, "UTC");
+        assert!(s.next_after(now).is_some(), "{fields}");
+        s.check(DEFAULT_FIRINGS_PER_DAY)
+            .unwrap_or_else(|e| panic!("{fields}: {e}"));
+    }
     assert_eq!(
-        short(s.next_after(now).unwrap(), "UTC"),
+        short(
+            schedule("0 0 29 2 *", "UTC").next_after(now).unwrap(),
+            "UTC"
+        ),
         "2028-02-29 00:00+0000"
     );
-    s.check(now, DEFAULT_FIRINGS_PER_DAY).unwrap();
 }
 
 #[test]
-fn the_daily_limit_counts_firings_on_each_local_day() {
-    let now = ms("2026-12-04T10:00:00Z");
-    let every_minute = schedule("* * * * *", "UTC");
-    assert_eq!(every_minute.max_per_day(now, 2), 1440);
-    let e = every_minute
-        .check(now, DEFAULT_FIRINGS_PER_DAY)
+fn the_daily_limit_counts_minutes_times_hours() {
+    for (fields, per_day) in [
+        ("* * * * *", 1440),
+        ("*/5 * * * *", 288),
+        ("*/7 * * * *", 216),
+        ("*/4 * * * *", 360),
+        ("0 * * * *", 24),
+        ("0 */2 * * *", 12),
+        ("0,30 9-17 * * 1-5", 18),
+        ("1-10/3 0-23/2 * * *", 48),
+        ("0 7 * * *", 1),
+        ("* * 25 12 *", 1440),
+    ] {
+        assert_eq!(schedule(fields, "UTC").per_day(), per_day, "{fields}");
+    }
+    let e = schedule("* * * * *", "UTC")
+        .check(DEFAULT_FIRINGS_PER_DAY)
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::ScheduleTooFrequent);
     assert_eq!(e.code.http_status(), Some(400));
-    // Every five minutes is the default limit exactly; every seven is
-    // under it.
-    schedule("*/5 * * * *", "UTC")
-        .check(now, DEFAULT_FIRINGS_PER_DAY)
-        .unwrap();
-    schedule("*/7 * * * *", "UTC")
-        .check(now, DEFAULT_FIRINGS_PER_DAY)
-        .unwrap();
-    assert_eq!(schedule("*/5 * * * *", "UTC").max_per_day(now, 3), 288);
-    assert_eq!(schedule("*/7 * * * *", "UTC").max_per_day(now, 3), 216);
-    let e = schedule("*/4 * * * *", "UTC")
-        .check(now, DEFAULT_FIRINGS_PER_DAY)
-        .unwrap_err();
-    assert_eq!(e.code, ErrorCode::ScheduleTooFrequent);
+    // Every five minutes is the default limit exactly, in every zone,
+    // also those whose clocks change, by an hour or by half an hour; every
+    // seven is under it, every four over it.
+    for zone in [
+        "UTC",
+        "Europe/Warsaw",
+        "Australia/Lord_Howe",
+        "America/Havana",
+    ] {
+        let every_five = schedule("*/5 * * * *", zone);
+        assert_eq!(every_five.per_day(), 288, "{zone}");
+        every_five
+            .check(DEFAULT_FIRINGS_PER_DAY)
+            .unwrap_or_else(|e| panic!("{zone}: {e}"));
+        schedule("*/7 * * * *", zone)
+            .check(DEFAULT_FIRINGS_PER_DAY)
+            .unwrap();
+        let e = schedule("*/4 * * * *", zone)
+            .check(DEFAULT_FIRINGS_PER_DAY)
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::ScheduleTooFrequent, "{zone}");
+    }
     // A lower limit of the operator.
-    let e = schedule("0 * * * *", "UTC").check(now, 12).unwrap_err();
+    let e = schedule("0 * * * *", "UTC").check(12).unwrap_err();
     assert_eq!(e.code, ErrorCode::ScheduleTooFrequent);
-    schedule("0 */2 * * *", "UTC").check(now, 12).unwrap();
-    // A day that clocks go back on has 25 hourly firings.
+    schedule("0 */2 * * *", "UTC").check(12).unwrap();
+    // The day clocks go back on has 25 hourly firings in fact; the limit
+    // counts a day without a change.
     let hourly = schedule("0 * * * *", "Europe/Warsaw");
-    assert_eq!(hourly.max_per_day(ms("2026-10-20T00:00:00Z"), 10), 25);
-    hourly.check(ms("2026-10-20T00:00:00Z"), 25).unwrap();
     assert_eq!(
-        hourly
-            .check(ms("2026-10-20T00:00:00Z"), 24)
-            .unwrap_err()
-            .code,
-        ErrorCode::ScheduleTooFrequent
+        on_day(&hourly, "2026-10-25").len(),
+        25,
+        "the long day is as it was"
     );
+    hourly.check(24).unwrap();
     // Only one day in the year that fires often is enough to refuse.
-    let one_day = schedule("* * 25 12 *", "UTC");
-    assert_eq!(one_day.max_per_day(now, LIMIT_DAYS), 1440);
     assert_eq!(
-        one_day
-            .check(now, DEFAULT_FIRINGS_PER_DAY)
+        schedule("* * 25 12 *", "UTC")
+            .check(DEFAULT_FIRINGS_PER_DAY)
             .unwrap_err()
             .code,
         ErrorCode::ScheduleTooFrequent
