@@ -421,6 +421,113 @@ plain HTTP on this machine). These are covered against the test provider
 only. Plain OAuth 2.0 (`type = "oauth2"`) was not tried against any real
 service.
 
+## Host accounts
+
+A provider of type `pam` lets the accounts of the Hub's own host sign in
+with their host password. The Hub does not check the password itself: it
+asks `openseat-pam`, a small root program that systemd starts for each
+sign-in. Setting it up is in [install.md](./install.md#host-accounts), its
+keys in [configuration.md](./configuration.md#a-provider-of-type-pam).
+
+**What was tested.** In process, against a stand-in for the program on a
+Unix socket: the form, the password exchange of the CLI, the device page's
+`admin` scope, every answer of the program, the throttles, the identity
+rule and the queue (`crates/openseat-auth/src/pam/tests.rs`,
+`crates/openseat-hub/tests/sign_in_pam.rs`). Against the real program and
+the host's real PAM, as the Hub's user on a test host:
+`crates/openseat-hub/tests/e2e_pam.rs`, run by `scripts/host-tests.sh`.
+
+### The page and the CLI
+
+When the provider is usable, the sign-in page shows a second form under the
+local one, titled with the provider's `name`. It posts to
+`/auth/signin/<id>`. A success sets the session and goes to the return
+address. Every refusal says the same thing: "The user name or password is
+wrong." The program's journal says why. `429` means wait; `503` means the
+Hub got no answer from the program.
+
+From the CLI, `openseat login` uses the device flow, whose page offers the
+form. `openseat login --password --provider <id>` exchanges the host
+password for a token directly; the password is read from the terminal, or
+from standard input with `--password-stdin`, never from the command line.
+`--admin` there is granted to an account with the `admin` role, since the
+password was just typed. An account whose only way to sign in is a host
+account grants the `admin` scope of a device request by typing its host
+password again on the device page.
+
+### Warnings
+
+*   **No second factor.** The shipped service file asks for the password
+    only. Where SSH or the console require a second factor, the Hub does
+    not: the password alone signs the person in to the Hub. A site that
+    needs a second factor uses SAML or OIDC instead.
+*   **A stack that lets people in without the password.** A `sufficient`
+    line, or a one-time-code module with `nullok`
+    (`pam_google_authenticator`, `pam_oath`), can let a person in without
+    the password or without the code. `openseat-hub check` warns.
+*   **Rules on the remote host.** The program gives PAM the address the
+    Hub reports as `PAM_RHOST`. `pam_access`, `pam_rhosts` and other rules
+    on the remote host trust the Hub: a Hub that has been taken over can
+    claim any address. Do not rely on such rules for this service.
+*   **`pam_faillock`.** The shipped file has no lock-out module, so
+    failures through the Hub never lock the host account for SSH, the
+    console or `sudo`. A stack with `pam_faillock` breaks that.
+*   **Administrators' accounts.** The program refuses accounts in the
+    groups `sudo`, `wheel`, `adm`, `admin` and `root` unless
+    `allow_admin_accounts = true` in `/etc/openseat/pam.toml`.
+*   **Host passwords pass through the Hub's memory.** The Hub reads the
+    password from the form or the JSON body, passes it to the program, and
+    wipes its own copy when the request ends. The buffers the request
+    arrived in are not wiped. It is never logged, stored, or part of an
+    error or an event. The Hub refuses the provider unless it serves
+    HTTPS or listens on a loopback name, and refuses a host password that
+    arrived over plain HTTP from another machine with `400` before it is
+    checked.
+
+### The account
+
+The identity of a host account is its numeric id and its name together,
+`<uid>:<name>`, as the program reports them: never the id alone, since two
+names can share an id, and never what was typed, since the host decides
+the name's case. When the id is linked under another name, or the name
+under another id, the sign-in is refused with `auth.account_mismatch` and
+an administrator decides. A name deleted and created again on the host
+often gets the same id, and the Hub cannot tell: **removing a host account
+means disabling its Hub account too.**
+
+`create_accounts` and `group_map` work as for other providers, with the
+host's Unix groups. The program's `report_groups` limits which groups reach
+the Hub. A group name with a control character is dropped. The recorded
+issuer is `pam:<machine id>`: a database restored on another host finds
+the provider unusable, because uid 1001 there is someone else.
+
+### Throttling
+
+Nothing here ever locks a host account. What a stranger can do is delay a
+person's sign-in to the Hub, within these bounds. Before the program is
+asked, the Hub counts the attempt:
+
+| Counter | Free failures | Then |
+| --- | --- | --- |
+| A name from one address (IPv6 by /64) | 5 | 1 s, doubling, at most 5 minutes |
+| A name from any address | 10 | the same; not for a browser known to the account |
+| An address with any name | 20 | the same |
+| The provider, in the current hour | `failure_budget` (200) | one attempt every 10 seconds from browsers not known to the account, until the hour ends; the event `sign_in.failure_budget_exceeded` once, and the metric `openseat.sign_in.budget_exceeded` |
+
+A browser that signed in to an account before holds the cookie
+`openseat_known` (`__Host-` over HTTPS, 90 days, up to eight accounts). It
+passes the name's counter and the budget, and may use four places at the
+program kept for it. A success clears the name's counters; the address's
+counter and the budget stay, so that one valid account cannot reset them.
+An attempt the program never answered is not counted. The counters are in
+the database and survive a restart. Recommended: `allowed_groups`, so that
+only the Hub's people can be tried at all, and a password policy on the
+host, since throttling slows guessing and cannot stop a weak password.
+
+The program serves at most 16 sign-ins at once. Further ones wait in the
+Hub up to 10 seconds and then get `429`; an answer may take up to 25
+seconds. The metric `openseat.pam.wait.duration` shows the wait.
+
 ## Errors
 
 | Code | Meaning |
@@ -431,5 +538,6 @@ service.
 | `auth.no_account` | The person has no account and none is created for them. |
 | `auth.username_taken` | An account would be created, but its name belongs to another account. |
 | `auth.account_disabled` | The account is disabled. |
+| `auth.account_mismatch` | A host account's id or name is linked under another pairing; an administrator decides. |
 
 Each has an entry in [troubleshooting.md](./troubleshooting.md).

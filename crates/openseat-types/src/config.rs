@@ -636,6 +636,9 @@ pub enum ProviderKind {
     Oidc,
     /// Plain OAuth 2.0, for a service without OIDC.
     Oauth2,
+    /// The accounts of the Hub's own host, checked by `openseat-pam`
+    /// (stage 3c).
+    Pam,
 }
 
 impl ProviderKind {
@@ -643,6 +646,7 @@ impl ProviderKind {
         match self {
             ProviderKind::Oidc => "oidc",
             ProviderKind::Oauth2 => "oauth2",
+            ProviderKind::Pam => "pam",
         }
     }
 }
@@ -737,8 +741,12 @@ pub struct ProviderConfig {
     pub token_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub userinfo_url: Option<String>,
+    /// `oidc` and `oauth2`: required. `pam`: not used.
+    #[serde(default)]
     pub client_id: String,
     /// The file that holds the client secret. Only the Hub may read it.
+    /// `oidc` and `oauth2`: required. `pam`: not used.
+    #[serde(default)]
     pub client_secret_file: PathBuf,
     #[serde(default = "default_provider_scopes")]
     pub scopes: Vec<String>,
@@ -760,6 +768,17 @@ pub struct ProviderConfig {
     /// ignored.
     #[serde(default)]
     pub group_map: BTreeMap<String, String>,
+    /// `pam`: the socket of `openseat-pam`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<PathBuf>,
+    /// `pam`: failed sign-ins an hour, from browsers not known to the
+    /// account, before attempts are slowed for the whole provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_budget: Option<u32>,
+    /// `pam`: the host's machine id, which the Hub reads at start. Not a
+    /// key of the file.
+    #[serde(skip)]
+    pub machine_id: Option<String>,
 }
 
 impl ProviderConfig {
@@ -782,9 +801,27 @@ impl ProviderConfig {
                 self.token_url.as_deref().unwrap_or_default(),
                 self.userinfo_url.as_deref().unwrap_or_default()
             ),
+            // A database moved to another host must not map its uids to
+            // that host's people (S3C-20).
+            ProviderKind::Pam => format!("pam:{}", self.machine_id.as_deref().unwrap_or_default()),
         }
     }
+
+    /// `pam`: the socket of `openseat-pam`.
+    pub fn pam_socket(&self) -> &Path {
+        self.socket
+            .as_deref()
+            .unwrap_or(Path::new(crate::pam_protocol::PAM_SOCKET))
+    }
+
+    /// `pam`: the failures an hour before the provider slows down.
+    pub fn failure_budget(&self) -> u32 {
+        self.failure_budget.unwrap_or(DEFAULT_FAILURE_BUDGET)
+    }
 }
+
+/// The default `failure_budget` of a `pam` provider (S3C-21).
+pub const DEFAULT_FAILURE_BUDGET: u32 = 200;
 
 /// The `[auth]` table.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -868,6 +905,50 @@ pub fn is_loopback_http_url(url: &str) -> bool {
             .map_or(authority, |(host, _)| host),
     };
     host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The rules of `create_accounts` and `group_map`, which every type of
+/// provider shares. `mapped` holds the Hub groups already mapped, and by
+/// which provider.
+fn check_accounts_and_groups<'a>(
+    provider: &'a ProviderConfig,
+    mapped: &mut BTreeMap<&'a str, &'a str>,
+) -> Check {
+    let id = provider.id.as_str();
+    let key = |name: &str| format!("auth.providers[{id}].{name}");
+    if let CreateAccounts::Groups(groups) = &provider.create_accounts {
+        ensure(
+            !groups.is_empty() && groups.iter().all(|g| !g.is_empty()),
+            &key("create_accounts"),
+            "the list of groups is empty or has an empty name; use \"never\" to create no accounts",
+        )?;
+    }
+    for (theirs, ours) in &provider.group_map {
+        ensure(
+            !theirs.is_empty(),
+            &key("group_map"),
+            "a provider group has an empty name",
+        )?;
+        ensure(
+            is_group_name(ours),
+            &key("group_map"),
+            &format!(
+                "`{ours}` cannot be a Hub group name; use 1 to 64 letters, digits, `.`, `_`, `-` or `@`, starting with a letter or digit"
+            ),
+        )?;
+        // A Hub group has one source.
+        if let Some(other) = mapped.insert(ours.as_str(), id)
+            && other != id
+        {
+            return Err(fail(
+                &key("group_map"),
+                format!(
+                    "the Hub group `{ours}` is also mapped by provider `{other}`; a Hub group belongs to one provider"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether `name` can be the name of a Hub group: the rule of the API.
@@ -1978,10 +2059,25 @@ impl HubConfig {
                 &key("name"),
                 "must be 1 to 100 characters: it is shown on the sign-in page",
             )?;
+            if provider.kind == ProviderKind::Pam {
+                self.validate_pam_provider(provider)?;
+                check_accounts_and_groups(provider, &mut mapped)?;
+                continue;
+            }
+            ensure(
+                provider.socket.is_none() && provider.failure_budget.is_none(),
+                &key("type"),
+                "only a provider of type \"pam\" takes `socket` and `failure_budget`",
+            )?;
             ensure(
                 !provider.client_id.is_empty() && !provider.client_id.chars().any(char::is_control),
                 &key("client_id"),
                 "is required: the client id registered at the provider",
+            )?;
+            ensure(
+                !provider.client_secret_file.as_os_str().is_empty(),
+                &key("client_secret_file"),
+                "is required: the file that holds the client secret",
             )?;
             absolute(&key("client_secret_file"), &provider.client_secret_file)?;
             let url = |name: &str, value: Option<&String>, wanted: bool| -> Check {
@@ -2074,40 +2170,73 @@ impl HubConfig {
                     "must be the name of a claim",
                 )?;
             }
-            if let CreateAccounts::Groups(groups) = &provider.create_accounts {
-                ensure(
-                    !groups.is_empty() && groups.iter().all(|g| !g.is_empty()),
-                    &key("create_accounts"),
-                    "the list of groups is empty or has an empty name; use \"never\" to create no accounts",
-                )?;
-            }
-            for (theirs, ours) in &provider.group_map {
-                ensure(
-                    !theirs.is_empty(),
-                    &key("group_map"),
-                    "a provider group has an empty name",
-                )?;
-                ensure(
-                    is_group_name(ours),
-                    &key("group_map"),
-                    &format!(
-                        "`{ours}` cannot be a Hub group name; use 1 to 64 letters, digits, `.`, `_`, `-` or `@`, starting with a letter or digit"
-                    ),
-                )?;
-                // A Hub group has one source.
-                if let Some(other) = mapped.insert(ours.as_str(), id)
-                    && other != id
-                {
-                    return Err(fail(
-                        &key("group_map"),
-                        format!(
-                            "the Hub group `{ours}` is also mapped by provider `{other}`; a Hub group belongs to one provider"
-                        ),
-                    ));
-                }
-            }
+            check_accounts_and_groups(provider, &mut mapped)?;
         }
         Ok(())
+    }
+
+    /// A provider of type `pam` (stage 3c): the program's socket, the
+    /// failure budget, at most one such provider, and an HTTPS address.
+    /// Who may sign in is not configured here but in the program's own
+    /// file (S3C-6).
+    fn validate_pam_provider(&self, provider: &ProviderConfig) -> Check {
+        let id = provider.id.as_str();
+        let key = |name: &str| format!("auth.providers[{id}].{name}");
+        let unused = |name: &str, given: bool| -> Check {
+            ensure(
+                !given,
+                &key(name),
+                "is not used by a provider of type \"pam\"; remove it",
+            )
+        };
+        unused("client_id", !provider.client_id.is_empty())?;
+        unused(
+            "client_secret_file",
+            !provider.client_secret_file.as_os_str().is_empty(),
+        )?;
+        unused("issuer", provider.issuer.is_some())?;
+        unused("authorize_url", provider.authorize_url.is_some())?;
+        unused("token_url", provider.token_url.is_some())?;
+        unused("userinfo_url", provider.userinfo_url.is_some())?;
+        unused("scopes", provider.scopes != default_provider_scopes())?;
+        unused("subject_claim", provider.subject_claim.is_some())?;
+        unused(
+            "username_claim",
+            provider.username_claim != default_username_claim(),
+        )?;
+        unused("email_claim", provider.email_claim != default_email_claim())?;
+        unused(
+            "groups_claim",
+            provider.groups_claim != default_groups_claim(),
+        )?;
+        let pams = self
+            .auth
+            .providers
+            .iter()
+            .filter(|p| p.kind == ProviderKind::Pam)
+            .count();
+        ensure(
+            pams == 1,
+            "auth.providers",
+            "only one provider may be of type \"pam\": the host has one set of accounts",
+        )?;
+        if let Some(socket) = &provider.socket {
+            absolute(&key("socket"), socket)?;
+        }
+        if let Some(budget) = provider.failure_budget {
+            ensure(
+                (1..=100_000).contains(&budget),
+                &key("failure_budget"),
+                "must be between 1 and 100000 failed sign-ins an hour",
+            )?;
+        }
+        // Host passwords never cross the network in clear (S3C-22).
+        let https = self.server.tls_cert.is_some() || !self.server.allow_insecure_cookies;
+        ensure(
+            https || is_loopback_host(&self.server.hub_host),
+            &key("type"),
+            "a provider of type \"pam\" needs a Hub reached over HTTPS, since host passwords are typed into it; serve the Hub over HTTPS (remove server.allow_insecure_cookies), or use it on this machine only (server.hub_host = \"localhost\")",
+        )
     }
 
     fn validate_backends(&self) -> Check {
@@ -2399,9 +2528,11 @@ path = "/usr/bin/python3.12"
         let config = HubConfig::parse(&example_with_providers()).unwrap();
         assert_eq!(config.auth.local, LocalSignIn::All);
         assert_eq!(config.auth.session_max, Duration::from_secs(7 * 24 * 3600));
-        let [corp, code] = &config.auth.providers[..] else {
-            panic!("two providers: {:?}", config.auth.providers);
+        let [corp, code, host] = &config.auth.providers[..] else {
+            panic!("three providers: {:?}", config.auth.providers);
         };
+        assert_eq!(host.kind, ProviderKind::Pam);
+        assert_eq!(host.failure_budget(), DEFAULT_FAILURE_BUDGET);
         assert_eq!(corp.id, "corp");
         assert_eq!(corp.kind, ProviderKind::Oidc);
         assert_eq!(corp.subject_claim(), "sub");
@@ -3893,5 +4024,112 @@ path = "/usr/bin/python3.12"
         config.backends.clear();
         assert!(config.validate().unwrap_err().message.contains("backends"));
         assert_eq!(config.default_backend().kind, BackendKind::Systemd);
+    }
+}
+
+#[cfg(test)]
+mod pam_provider_tests {
+    use super::*;
+
+    const PAM: &str = "id = \"host\"\nname = \"This server's accounts\"\ntype = \"pam\"\n";
+
+    fn hub(server: &str, providers: &[&str]) -> String {
+        let mut text = format!(
+            "[server]\nhub_host = \"hub.example.com\"\n{server}[content]\nmode = \"subdomain\"\n\
+             domain = \"example-apps.com\"\n[[interpreters.python]]\nversion = \"3.12\"\n\
+             path = \"/usr/bin/python3.12\"\n"
+        );
+        for provider in providers {
+            text.push_str("[[auth.providers]]\n");
+            text.push_str(provider);
+        }
+        text
+    }
+
+    fn refused(text: &str) -> String {
+        HubConfig::parse(text).expect_err("refused").message
+    }
+
+    #[test]
+    fn a_pam_provider_needs_no_client_and_has_the_defaults_of_the_design() {
+        let config = HubConfig::parse(&hub("", &[PAM])).unwrap();
+        let [host] = &config.auth.providers[..] else {
+            panic!("one provider");
+        };
+        assert_eq!(host.kind, ProviderKind::Pam);
+        assert_eq!(host.kind.as_str(), "pam");
+        assert_eq!(
+            host.pam_socket(),
+            Path::new(crate::pam_protocol::PAM_SOCKET)
+        );
+        assert_eq!(host.failure_budget(), 200);
+        let mut moved = host.clone();
+        moved.machine_id = Some("0123abcd".to_owned());
+        assert_eq!(moved.recorded_issuer(), "pam:0123abcd");
+        // The machine id is not a key of the file.
+        let text = hub("", &[&format!("{PAM}machine_id = \"x\"\n")]);
+        assert!(HubConfig::parse(&text).is_err());
+        let set = hub(
+            "",
+            &[&format!(
+                "{PAM}socket = \"/run/openseat-pam/test.sock\"\nfailure_budget = 50\n\
+                 create_accounts = [\"analysts\"]\n\
+                 [auth.providers.group_map]\nanalysts = \"analysts\"\n"
+            )],
+        );
+        let config = HubConfig::parse(&set).unwrap();
+        let host = &config.auth.providers[0];
+        assert_eq!(host.pam_socket(), Path::new("/run/openseat-pam/test.sock"));
+        assert_eq!(host.failure_budget(), 50);
+    }
+
+    #[test]
+    fn a_pam_provider_refuses_the_keys_of_other_types_and_bad_values() {
+        for (extra, key) in [
+            ("client_id = \"x\"\n", "client_id"),
+            ("client_secret_file = \"/etc/x\"\n", "client_secret_file"),
+            ("issuer = \"https://login.example.com\"\n", "issuer"),
+            ("scopes = [\"openid\"]\n", "scopes"),
+            ("subject_claim = \"id\"\n", "subject_claim"),
+            ("username_claim = \"login\"\n", "username_claim"),
+            ("socket = \"relative.sock\"\n", "socket"),
+            ("failure_budget = 0\n", "failure_budget"),
+        ] {
+            let message = refused(&hub("", &[&format!("{PAM}{extra}")]));
+            assert!(message.contains(key), "{key}: {message}");
+        }
+        // Only a `pam` provider takes its keys.
+        let oidc = "id = \"corp\"\nname = \"Corp\"\ntype = \"oidc\"\n\
+            issuer = \"https://login.example.com\"\nclient_id = \"openseat\"\n\
+            client_secret_file = \"/etc/openseat/corp.secret\"\n";
+        assert!(refused(&hub("", &[&format!("{oidc}failure_budget = 5\n")])).contains("pam"));
+        // An `oidc` provider still needs its client.
+        let without = oidc.replace("client_secret_file = \"/etc/openseat/corp.secret\"\n", "");
+        assert!(refused(&hub("", &[&without])).contains("client_secret_file"));
+        HubConfig::parse(&hub("", &[oidc, PAM])).unwrap();
+    }
+
+    #[test]
+    fn at_most_one_pam_provider() {
+        let second = PAM.replace("\"host\"", "\"other\"");
+        assert!(refused(&hub("", &[PAM, &second])).contains("only one provider"));
+    }
+
+    #[test]
+    fn a_pam_provider_needs_https_unless_the_hub_is_on_this_machine() {
+        let plain = "allow_insecure_cookies = true\n";
+        assert!(refused(&hub(plain, &[PAM])).contains("HTTPS"));
+        // TLS on the listener, or a proxy in front (the default), is HTTPS.
+        HubConfig::parse(&hub("", &[PAM])).unwrap();
+        HubConfig::parse(&hub(
+            &format!("{plain}tls_cert = \"/etc/c.pem\"\ntls_key = \"/etc/k.pem\"\n"),
+            &[PAM],
+        ))
+        .unwrap();
+        // A loopback Hub may serve plain HTTP.
+        for host in ["localhost", "127.0.0.1"] {
+            let text = hub(plain, &[PAM]).replace("hub.example.com", host);
+            HubConfig::parse(&text).unwrap_or_else(|e| panic!("{host}: {e}"));
+        }
     }
 }

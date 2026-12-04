@@ -66,6 +66,9 @@ pub enum CookieKind {
     /// The reference to a connection waiting for its confirmation, on the
     /// Hub host (stage 2b).
     Pending,
+    /// The identities of host accounts that signed in from this browser,
+    /// on the Hub host (stage 3c).
+    Known,
 }
 
 impl CookieKind {
@@ -78,6 +81,7 @@ impl CookieKind {
             CookieKind::Flow => "openseat_flow",
             CookieKind::Connect => "openseat_connect",
             CookieKind::Pending => "openseat_pending",
+            CookieKind::Known => "openseat_known",
         }
     }
 }
@@ -142,6 +146,10 @@ impl Cookies {
                     STATE_LIFE / SECOND
                 )
             }
+            CookieKind::Known => format!(
+                "{name}={value}; {attributes}; Max-Age={}",
+                crate::pam::known::KNOWN_LIFE / SECOND
+            ),
             _ => format!("{name}={value}; {attributes}"),
         })
     }

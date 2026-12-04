@@ -203,7 +203,7 @@ fn group_from(row: &SqliteRow) -> StoreResult<Group> {
     })
 }
 
-fn identity_from(row: &SqliteRow) -> StoreResult<Identity> {
+pub(super) fn identity_from(row: &SqliteRow) -> StoreResult<Identity> {
     Ok(Identity {
         id: parsed(row, "id")?,
         created_at: get(row, "created_at")?,
@@ -529,7 +529,7 @@ fn token_from(row: &SqliteRow) -> StoreResult<Token> {
     })
 }
 
-fn login_attempt_from(row: &SqliteRow) -> StoreResult<LoginAttempt> {
+pub(super) fn login_attempt_from(row: &SqliteRow) -> StoreResult<LoginAttempt> {
     Ok(LoginAttempt {
         created_at: get(row, "created_at")?,
         updated_at: get(row, "updated_at")?,

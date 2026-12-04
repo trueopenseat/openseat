@@ -88,13 +88,15 @@ fn change_form(username: &str, change_token: &str, return_to: &str) -> String {
 use super::status_of;
 
 /// The sign-in page's form, and under it the providers that can be used.
-fn signin_body(app: &App, username: &str, return_to: &str) -> String {
+pub(super) fn signin_body(app: &App, username: &str, return_to: &str) -> String {
     let mut body = signin_form(username, return_to);
+    // Host accounts sign in with a form of their own (stage 3c).
+    body.push_str(&super::host::forms(app, username, return_to));
     let providers: Vec<_> = app
         .auth
         .providers()
         .into_iter()
-        .filter(|p| p.problem.is_none())
+        .filter(|p| p.problem.is_none() && !super::host::is_host(p))
         .collect();
     if providers.is_empty() {
         return body;

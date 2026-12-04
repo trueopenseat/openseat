@@ -16,6 +16,14 @@ binding of each unit's socket directory, the token checks and the consent
 pages; see [hub-socket.md](./hub-socket.md)). It was written after them and
 is covered only by its own tests.
 
+**Not read by either reading:** sign-in with host accounts (stage 3c,
+piece 3c.2): the root program `openseat-pam`, a second program that runs
+as root besides the helper, and the Hub's side of it. Host passwords pass
+through the Hub's memory: read from the form or the JSON body, passed to
+the program over its socket, and wiped from the Hub's own copy when the
+request ends; the buffers the request arrived in are not wiped. A reading
+of both by a person is advised before a release.
+
 ## Reading 1: the running code (2026-12-01)
 
 Read and exercised: the API, sign-in, the proxy, bundles and the CLI.

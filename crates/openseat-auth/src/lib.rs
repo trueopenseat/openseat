@@ -15,6 +15,7 @@ pub mod limit;
 pub mod local;
 pub mod oauth2;
 pub mod oidc;
+pub mod pam;
 pub mod provider;
 pub mod recipients;
 pub mod saml;
@@ -357,6 +358,8 @@ pub(crate) struct Inner<S> {
     pub(crate) starts: limit::StartLimiter,
     /// What the cap on waiting device codes did.
     pub(crate) evictions: device::Evictions,
+    /// The provider of host accounts, if one is configured.
+    pub(crate) pam: Option<pam::Host>,
 }
 
 /// Everything about sign-in and access, over one store.
@@ -393,6 +396,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         )
         .with_session_max(config.session_max)
         .with_host_wide_sessions(config.space_origins.host_wide_sessions());
+        let pam = pam::Host::build(config.providers.iter().map(|s| &s.config));
         let providers = External::build(std::mem::take(&mut config.providers));
         Ok(Self {
             inner: Arc::new(Inner {
@@ -408,6 +412,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 providers,
                 starts: limit::StartLimiter::default(),
                 evictions: device::Evictions::default(),
+                pam,
                 config,
             }),
         })

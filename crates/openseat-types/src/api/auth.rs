@@ -35,6 +35,10 @@ pub struct TokenRequest {
     /// unless the user has the `admin` role.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub admin: bool,
+    /// The id of a provider of type `pam` (stage 3c): the user name and
+    /// password are those of a host account. Absent for a local account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 // A password must not reach a log through `{:?}`.
@@ -44,6 +48,7 @@ impl std::fmt::Debug for TokenRequest {
             .field("username", &self.username)
             .field("label", &self.label)
             .field("admin", &self.admin)
+            .field("provider", &self.provider)
             .finish_non_exhaustive()
     }
 }
@@ -110,6 +115,7 @@ mod tests {
             password: "correct horse battery".into(),
             label: "laptop".into(),
             admin: false,
+            provider: None,
         };
         let body = json!({
             "username": "alice", "password": "correct horse battery", "label": "laptop"
@@ -188,7 +194,8 @@ mod tests {
                 username: "alice".into(),
                 password: secret.into(),
                 label: "l".into(),
-                admin: false
+                admin: false,
+                provider: None,
             },
             TokenResponse {
                 id: None,

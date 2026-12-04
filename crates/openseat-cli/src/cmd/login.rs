@@ -34,9 +34,16 @@ pub struct LoginArgs {
     #[arg(long, requires = "username")]
     password_stdin: bool,
     /// Sign in with a user name and password even where the server offers
-    /// sign-in through the browser. For local accounts.
+    /// sign-in through the browser. For local accounts, or with
+    /// `--provider` for accounts of the Hub's host.
     #[arg(long)]
     password: bool,
+    /// With a user name and password: the id of the Hub's provider of type
+    /// `pam`, whose accounts are those of the Hub's host. The password is
+    /// read from the terminal, or from standard input with
+    /// `--password-stdin`.
+    #[arg(long, value_name = "ID")]
+    provider: Option<String>,
     /// Ask for the admin scope as well; for users with the admin role.
     #[arg(long)]
     admin: bool,
@@ -137,7 +144,10 @@ pub fn login(ctx: &Ctx, args: LoginArgs) -> Result<()> {
         token: None,
     })?;
     let label = args.label.clone().unwrap_or_else(default_label);
-    let by_password = args.password || args.password_stdin || client.meta.providers.is_empty();
+    let by_password = args.password
+        || args.password_stdin
+        || args.provider.is_some()
+        || client.meta.providers.is_empty();
     let signed_in = if by_password {
         if server.starts_with("http://") {
             eprintln!(
@@ -220,6 +230,7 @@ fn with_password(client: &Client, args: &LoginArgs, label: String) -> Result<Sig
         password: input.password()?,
         label,
         admin: args.admin,
+        provider: args.provider.clone(),
     };
     let response = match exchange(client, &request) {
         Err(Failure::Api(body)) if body.code == ErrorCode::AuthPasswordChangeRequired => {

@@ -601,6 +601,91 @@ sudo -u openseat openseat-hub backup /var/backups/openseat/2026-12-01
 This works while the Hub runs. See [upgrade.md](./upgrade.md) for what is
 in it and how to restore.
 
+### Host accounts
+
+The Hub can let the accounts of its own host sign in, with their host
+password (a provider of type `pam`; the guide is
+[sign-in.md](./sign-in.md#host-accounts)). The Hub never reads
+`/etc/shadow` and never runs as root for it: it asks a small root program,
+`openseat-pam`, which the package installs as
+`/usr/lib/openseat/openseat-pam` and does not enable.
+
+1.  Say who may sign in, in `/etc/openseat/pam.toml` (root:root, mode 0644;
+    the package installs the commented example if the file is absent). The
+    program reads it at every request; a change needs no restart.
+
+    ```toml
+    allowed_groups = ["analysts"]   # only the Hub's people can be tried
+    report_groups = ["analysts"]    # only these reach the Hub's group_map
+    ```
+
+    Other keys: `service` (the PAM service, default `openseat`),
+    `hub_user` (default `openseat`), `min_uid` (1000) and `max_uid`
+    (60000), `allow_homed`, `allow_nologin_shell`, and
+    `allow_admin_accounts`. **An administrator's host account is refused
+    by default**: an account in one of the groups `sudo`, `wheel`, `adm`,
+    `admin` or `root` does not sign in unless `allow_admin_accounts =
+    true`. A password typed into a web page should not be one that gives
+    `sudo`. `root` and the Hub's own users never sign in.
+
+2.  Check the PAM service file, `/etc/pam.d/openseat`. As shipped it asks
+    `pam_unix` for the password and the account's state, and nothing else:
+
+    ```text
+    auth     required   pam_unix.so
+    account  required   pam_unix.so
+    ```
+
+    It works on Ubuntu, Debian and Rocky for accounts in `/etc/passwd` and
+    `/etc/shadow`. It does not see accounts from a directory. A host whose
+    accounts come from a directory (SSSD) replaces it with the include
+    variant: on Debian and Ubuntu `@include common-auth` and `@include
+    common-account`; on Rocky `auth include system-auth` and `account
+    include system-auth`. The variant brings the host's `nullok` (the
+    program still refuses an empty password) and the host's
+    `pam_faillock`, where configured: failures through the Hub then count
+    there and can lock the account for SSH too. It needs the drop-in
+    `/usr/share/openseat/openseat-pam-include.conf`, whose comment says how
+    to install it. SELinux on Rocky was not tried.
+
+3.  Enable the socket:
+
+    ```sh
+    sudo systemctl enable --now openseat-pam.socket
+    ```
+
+    systemd starts one program per sign-in, as root, with no network, and
+    at most 16 at once. The program checks one password of an account at
+    a time: a second check of the same account while the first runs is
+    refused. A refusal takes a fixed few seconds.
+
+4.  Add the provider to the Hub's configuration and restart the Hub:
+
+    ```toml
+    [[auth.providers]]
+    id = "host"
+    name = "This server's accounts"
+    type = "pam"
+    create_accounts = ["analysts"]
+
+    [auth.providers.group_map]
+    analysts = "analysts"
+    ```
+
+    The Hub must serve HTTPS (directly, or behind a proxy), or listen on
+    a loopback name only: it refuses the provider otherwise, and refuses a
+    host password that came over plain HTTP from another machine.
+
+5.  Run `openseat-hub check`. It asks the program for its version, says
+    when the two programs' versions differ, and warns about the PAM stack:
+    always that the service asks for the password only (no second factor);
+    and when the stack has a `sufficient` line, a one-time-code module with
+    `nullok`, a rule on the remote host (`pam_access`), or `pam_faillock`.
+
+The program's journal (`journalctl -u 'openseat-pam@*'`) says why each
+refusal happened, with no password. The Hub says only that the name or
+password is wrong.
+
 ### Removing the package
 
 ```bash

@@ -24,10 +24,18 @@ impl<S: Sync> FromRequestParts<S> for Ctx {
 pub async fn token(
     State(app): State<Arc<App>>,
     ctx: Ctx,
-    Json(request): Json<TokenRequest>,
+    Json(mut request): Json<TokenRequest>,
 ) -> ApiResult<Response> {
-    let issued = app.auth.exchange_password(&request, ctx.client).await?;
-    Ok(ok(&issued))
+    let issued = if request.provider.is_some() {
+        // A host account (stage 3c): the password goes to `openseat-pam`.
+        app.auth
+            .exchange_host_password(&request, ctx.client, ctx.https)
+            .await
+    } else {
+        app.auth.exchange_password(&request, ctx.client).await
+    };
+    zeroize::Zeroize::zeroize(&mut request.password);
+    Ok(ok(&issued?))
 }
 
 pub async fn password(

@@ -7,6 +7,7 @@ mod deploys;
 mod environments;
 mod events;
 mod foreign;
+mod host_accounts;
 mod hub_socket;
 mod integrations;
 mod leases;

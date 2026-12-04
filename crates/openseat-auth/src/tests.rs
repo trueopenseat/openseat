@@ -224,6 +224,7 @@ async fn an_account_with_a_one_time_password_can_do_nothing_but_change_it() {
         password: otp.clone(),
         label: "laptop".into(),
         admin: false,
+        provider: None,
     };
     let err = hub
         .auth
@@ -334,6 +335,7 @@ async fn the_login_exchange_gives_a_token_and_a_scope_limited_to_one_space_is_fo
         password: PASSWORD.into(),
         label: "laptop".into(),
         admin: false,
+        provider: None,
     };
     let response = hub.auth.exchange_password(&request, addr(A)).await.unwrap();
     assert!(response.token.starts_with("ost_"));
@@ -1439,6 +1441,7 @@ async fn disabling_an_account_ends_its_sessions_and_refuses_its_credentials() {
         password: PASSWORD.into(),
         label: "laptop".into(),
         admin: false,
+        provider: None,
     };
     let token = hub
         .auth
@@ -2300,6 +2303,7 @@ async fn guesses_made_at_once_are_bounded_on_the_token_exchange_and_the_password
                 password: format!("wrong guess {n}"),
                 label: String::new(),
                 admin: false,
+                provider: None,
             };
             auth.exchange_password(&request, addr(A)).await.map(|_| ())
         }));
@@ -2366,6 +2370,7 @@ async fn login_token(hub: &Hub, name: &str, password: &str) -> String {
         password: password.to_owned(),
         label: "laptop".to_owned(),
         admin: false,
+        provider: None,
     };
     hub.auth
         .exchange_password(&request, addr(B))
@@ -2575,6 +2580,7 @@ async fn with_local_passwords_for_administrators_only_a_right_password_is_refuse
         password: PASSWORD.into(),
         label: "x".into(),
         admin: false,
+        provider: None,
     };
     let err = hub
         .auth
@@ -3669,6 +3675,7 @@ async fn logged_in(hub: &Hub, name: &str) -> crate::Principal {
         password: PASSWORD.to_owned(),
         label: "laptop".to_owned(),
         admin: false,
+        provider: None,
     };
     let token = hub
         .auth

@@ -245,6 +245,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     .await?
             }
             ProviderKind::Oauth2 => provider.oauth2_authorize_url(&flow, &redirect_uri),
+            // Host accounts sign in on the Hub's own page, with a form.
+            ProviderKind::Pam => return Err(not_a_redirect()),
         };
         Ok(ProviderStart {
             redirect,
@@ -410,6 +412,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     .await?
             }
             ProviderKind::Oauth2 => provider.oauth2_identity(code, &flow, &redirect_uri).await?,
+            ProviderKind::Pam => return Err(not_a_redirect()),
         };
         self.check_issuer(provider).await?;
         match &flow.reauth {
@@ -442,7 +445,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// Records the provider's issuer at its first use, and refuses the
     /// provider if another one is recorded under its id.
-    async fn check_issuer(&self, provider: &External) -> Result<()> {
+    pub(crate) async fn check_issuer(&self, provider: &External) -> Result<()> {
         let configured = provider.config.recorded_issuer();
         let record = self
             .inner
@@ -460,7 +463,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// The account an identity signs in as, created if the provider's
     /// configuration allows, with the provider's groups set.
-    async fn account_of(
+    pub(crate) async fn account_of(
         &self,
         provider: &External,
         identity: &ExternalIdentity,
@@ -811,6 +814,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
         );
         Ok(())
     }
+}
+
+/// A provider of host accounts has no page of its own to send a browser to.
+fn not_a_redirect() -> Error {
+    Error::new(
+        ErrorCode::RequestNotFound,
+        "Host accounts sign in with the form on the Hub's sign-in page.",
+    )
 }
 
 fn group_of_another_source(group: &Group) -> String {

@@ -12,6 +12,7 @@ publish.workspace = true
 openseat-types.workspace = true
 openseat-store.workspace = true
 openseat-secrets.workspace = true
+openseat-telemetry.workspace = true
 argon2.workspace = true
 base64.workspace = true
 getrandom.workspace = true
@@ -22,7 +23,8 @@ saml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "io-util"] }
+zeroize.workspace = true
 
 [features]
 # Lets a test fix the id of the next SAML request, so that the stored

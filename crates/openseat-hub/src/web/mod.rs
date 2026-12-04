@@ -7,6 +7,7 @@ pub mod authorize;
 pub mod connect_tokens;
 pub mod consent;
 pub mod device;
+pub mod host;
 pub mod provider;
 pub mod signin;
 pub mod space;
@@ -44,7 +45,10 @@ pub fn routes() -> Router<Arc<App>> {
         .route(CHANGE_PATH, post(signin::change))
         .route(SIGNOUT_PATH, post(signin::sign_out))
         .route(AUTHORIZE_PATH, get(authorize::authorize))
-        .route(PROVIDER_SIGNIN_ROUTE, get(provider::begin))
+        .route(
+            PROVIDER_SIGNIN_ROUTE,
+            get(provider::begin).post(host::submit),
+        )
         .route(PROVIDER_CALLBACK_ROUTE, get(provider::callback))
         .route(DEVICE_PATH, get(device::show).post(device::submit))
         .route(STYLE_PATH, get(style))

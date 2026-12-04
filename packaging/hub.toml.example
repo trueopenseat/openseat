@@ -307,6 +307,19 @@ token_max_lifetime = "365d"
 #   scopes = ["read:user"]
 #   subject_claim = "id"
 #   username_claim = "login"
+#
+# The accounts of this host, checked by openseat-pam: at most one such
+# provider, on a Hub served over HTTPS. Enable openseat-pam.socket first,
+# and say who may sign in in /etc/openseat/pam.toml. See docs/install.md.
+#   [[auth.providers]]
+#   id = "host"
+#   name = "This server's accounts"
+#   type = "pam"
+#   socket = "/run/openseat-pam/pam.sock"
+#   failure_budget = 200             # failed sign-ins an hour before slowing down
+#   create_accounts = ["analysts"]   # Unix groups whose members get an account
+#   [auth.providers.group_map]
+#   "analysts" = "analysts"
 
 [extensions.connect]
 # Lets Posit Connect's publishing clients (RStudio, Positron, rsconnect,

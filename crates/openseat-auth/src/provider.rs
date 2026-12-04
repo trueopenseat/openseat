@@ -201,6 +201,7 @@ pub struct ProviderStatus {
 /// provider publishes nothing to ask for.
 pub async fn probe(setup: ProviderSetup, now: Millis) -> std::result::Result<String, Error> {
     let kind = setup.config.kind;
+    let socket = setup.config.pam_socket().to_path_buf();
     let provider = External::build(vec![setup])
         .pop()
         .ok_or_else(|| crate::internal("no provider was built"))?;
@@ -213,6 +214,9 @@ pub async fn probe(setup: ProviderSetup, now: Millis) -> std::result::Result<Str
             ))
         }
         ProviderKind::Oauth2 => Ok("its addresses are given; it was not contacted".to_owned()),
+        ProviderKind::Pam => crate::pam::probe(&socket)
+            .await
+            .map_err(|why| provider.unavailable(why)),
     }
 }
 

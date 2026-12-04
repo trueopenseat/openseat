@@ -68,6 +68,7 @@ async fn token_for(app: &App, otp: &str, admin: bool) -> String {
         password: otp.to_owned(),
         label: "test".to_owned(),
         admin,
+        provider: None,
     };
     let refused = app
         .auth
@@ -396,6 +397,7 @@ async fn plain_token(fixture: &Fixture) -> String {
                 password: PASSWORD.to_owned(),
                 label: "plain".to_owned(),
                 admin: false,
+                provider: None,
             },
             [127, 0, 0, 1].into(),
         )

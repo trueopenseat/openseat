@@ -227,12 +227,16 @@ async fn check_sign_in(out: &mut String, config: &HubConfig, problems: &mut u32)
             provider.kind.as_str(),
             provider.name
         );
-        let _ = writeln!(
-            out,
-            "    register this redirect address at the provider: {}/auth/callback/{}",
-            config::hub_origin(config),
-            provider.id
-        );
+        if provider.kind == openseat_types::config::ProviderKind::Pam {
+            out.push_str(&crate::host_accounts::check_lines(&provider));
+        } else {
+            let _ = writeln!(
+                out,
+                "    register this redirect address at the provider: {}/auth/callback/{}",
+                config::hub_origin(config),
+                provider.id
+            );
+        }
         let recorded = records
             .iter()
             .find(|r| r.provider_id == provider.id)

@@ -8,7 +8,7 @@ use openseat_exec::Interpreter;
 use openseat_exec::env::BuildSettings;
 use openseat_telemetry::TelemetryConfig;
 use openseat_types::api::meta::{Addressing, ContentMode};
-use openseat_types::config::{BackendKind, HubConfig};
+use openseat_types::config::{BackendKind, HubConfig, ProviderKind};
 use openseat_types::paths::{DEFAULT_RUN_DIR, Layout};
 use std::path::Path;
 
@@ -159,9 +159,12 @@ pub fn auth_config(config: &HubConfig) -> AuthConfig {
         .auth
         .providers
         .iter()
-        .map(|provider| ProviderSetup {
-            config: provider.clone(),
-            client_secret: read_client_secret(&provider.client_secret_file),
+        .map(|provider| match provider.kind {
+            ProviderKind::Pam => crate::host_accounts::setup(provider),
+            _ => ProviderSetup {
+                config: provider.clone(),
+                client_secret: read_client_secret(&provider.client_secret_file),
+            },
         })
         .collect();
     auth

@@ -9,7 +9,7 @@
 #                                      booted TEST host (see below)
 #   scripts/host-tests.sh ... NAME     only the test programs whose name
 #                                      contains NAME (host_systemd, conformance, g3,
-#                                      e2e, host_pam)
+#                                      e2e, host_pam, e2e_pam)
 #   scripts/host-tests.sh ... NAME TEST  and of those only the tests whose
 #                                      name contains TEST
 #
@@ -399,8 +399,9 @@ programs root -p openseat-helper --test host_systemd \
   && programs root -p openseat-pam --test host_pam \
   && programs openseat -p openseat-exec --test systemd_conformance --test g3_isolation \
   && programs openseat -p openseat-hub --test e2e_systemd \
+  && programs openseat -p openseat-hub --test e2e_pam \
   || { cat "$state/build.err" >&2; die "a test program did not build"; }
-[ "$(wc -l < "$list")" = 5 ] || die "expected five test programs, built: $(cat "$list")"
+[ "$(wc -l < "$list")" = 6 ] || die "expected six test programs, built: $(cat "$list")"
 
 if [ "$mode" = host ]; then
   [ -d /run/systemd/system ] || die "--on-host needs systemd as this machine's service manager"

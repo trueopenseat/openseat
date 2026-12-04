@@ -62,13 +62,14 @@ and approve. The command waits until you approve or deny, or until the code
 expires after 10 minutes. It does not open a browser itself. If you deny,
 it fails and names `access_denied`.
 
-When the server has no provider, or with `--password`, `--password-stdin`,
-the command asks for a user name and password instead.
+When the server has no provider, or with `--password`, `--password-stdin`
+or `--provider`, the command asks for a user name and password instead.
 
 | Option | Meaning |
 | --- | --- |
 | `-u`, `--username <USERNAME>` | The user name, for sign-in with a password. Asked for when absent. |
-| `--password` | Sign in with a user name and password even where the server offers sign-in through the browser. For local accounts. |
+| `--password` | Sign in with a user name and password even where the server offers sign-in through the browser. For local accounts, or with `--provider` for host accounts. |
+| `--provider <ID>` | The id of the server's provider of type `pam`: the user name and password are those of an account of the Hub's host ([sign-in.md](./sign-in.md#host-accounts)). The password is read from the terminal without echo, or with `--password-stdin` from standard input; never from the command line or the environment. |
 | `--password-stdin` | Read the password from the first line of standard input instead of asking. If the account has a one-time password, the second line is the new password. Needs `--username`. |
 | `--admin` | Ask for the admin scope as well. For users with the admin role. Needed for `openseat admin`. Through the browser, the page asks you to type your password again or to sign in again at the provider. |
 | `--label <LABEL>` | What the token is for, shown in the list of tokens and on the approval page. |

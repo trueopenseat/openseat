@@ -203,6 +203,54 @@ page. If it happens every time, the operator reads the Hub's log: each
 refused sign-in through a provider is a line there that names the check
 that failed. The event `sign_in.provider_refused` holds the same reason.
 
+### `auth.account_mismatch`
+
+HTTP 403. Fault: operator.
+
+A sign-in with a host account (a provider of type `pam`) was refused: the
+host account's numeric id is linked to a Hub account under another name, or
+its name is linked under another numeric id. The host account was renamed,
+or a name or id was given to someone else. The Hub cannot tell which, so it
+signs no one in, and records the event `sign_in.account_mismatch` with both
+identities. An administrator decides: unlink the old identity with
+`openseat admin users unlink` if it is the same person, or disable the Hub
+account if it is not. Removing a host account means disabling its Hub
+account too.
+
+### Sign-in with a host account
+
+Every refusal of a host password reads the same: "The user name or password
+is wrong." The program `openseat-pam` never says why; its journal does
+(`journalctl -u 'openseat-pam@*'`), with the result PAM gave and never the
+password. What it refuses besides a wrong password:
+
+*   **An administrator's host account is refused by default.** An account in
+    one of the groups `sudo`, `wheel`, `adm`, `admin` or `root` does not
+    sign in to the Hub unless `allow_admin_accounts = true` is set in
+    `/etc/openseat/pam.toml`. Give the Hub to such a person through an
+    ordinary host account, or through another provider.
+*   An account outside `allowed_groups`, a locked or expired account, an
+    account whose password must be changed, a system account, and `root`.
+*   **One check at a time per account.** While one password of an account
+    is being checked, the program refuses a second check of the same
+    account. Wait for the first answer and try again.
+*   Every refusal takes a fixed few seconds, so that a guesser learns
+    nothing from the time.
+
+`auth.provider_unavailable` (503) from a host-account provider means the
+Hub got no answer from the program: its socket is not enabled (`systemctl
+enable --now openseat-pam.socket`), the Hub's user cannot reach
+`/run/openseat-pam`, the program closed the connection (its journal says
+why), or it did not answer within 25 seconds. When the message says the two
+programs' versions differ, install the same release of the Hub and of
+`openseat-pam`. `openseat-hub check` asks the program for its version.
+
+`auth.throttled` (429) comes after too many failures: for one name from
+one address, for one name from any address, for one address with any name,
+or for the whole provider within the hour. The message says how long to
+wait. A browser that signed in to the account before is not held back by
+the name's counter or the provider's budget: sign in from it.
+
 ## Requests
 
 ### `request.invalid`
