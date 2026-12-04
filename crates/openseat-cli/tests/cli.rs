@@ -50,6 +50,7 @@ fn user() -> User {
         created_at: ts(),
         updated_at: ts(),
         one_time_password: None,
+        number: Some(1),
     }
 }
 
@@ -1690,6 +1691,7 @@ fn logout_revokes_the_stored_token_and_forgets_it() {
         last_used_at: None,
         created_at: ts(),
         value: None,
+        form: Default::default(),
     };
     let mock = Mock::start(move |r| {
         if r.is("POST", "/api/v1/auth/token") {
@@ -2000,6 +2002,7 @@ fn admin_commands_send_the_request_types() {
                     last_used_at: None,
                     created_at: ts(),
                     value: Some("ost_new_value".into()),
+                    form: body.form,
                 },
             );
         }
@@ -2064,6 +2067,97 @@ fn admin_commands_send_the_request_types() {
     )
     .expect(2);
     assert!(mock.calls("DELETE", "/api/v1/users/bob").is_empty());
+}
+
+#[test]
+fn a_token_for_connect_s_clients_is_asked_for_with_its_form() {
+    use openseat_types::api::Page;
+    use openseat_types::api::tokens::{CreateToken, Token, TokenForm, TokenScope};
+    use openseat_types::id::TokenId;
+    let made = |body: &CreateToken| Token {
+        id: TokenId::new(),
+        user: "alice".into(),
+        label: body.label.clone(),
+        scopes: body.scopes.clone(),
+        expires_at: body.expires_at.unwrap_or_else(ts),
+        last_used_at: None,
+        created_at: ts(),
+        value: Some("aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09".into()),
+        form: body.form,
+    };
+    let mock = Mock::start(move |r| {
+        if r.is("POST", "/api/v1/tokens") {
+            let body: CreateToken = r.json();
+            assert_eq!(body.form, TokenForm::Connect);
+            assert!(body.user.is_none());
+            return json(201, &made(&body));
+        }
+        if r.is("GET", "/api/v1/tokens") {
+            let body = CreateToken {
+                label: "rstudio".into(),
+                scopes: vec![TokenScope::DEPLOY],
+                expires_at: None,
+                user: None,
+                form: TokenForm::Connect,
+            };
+            let mut token = made(&body);
+            token.value = None;
+            return json(
+                200,
+                &Page {
+                    items: vec![token],
+                    next: None,
+                },
+            );
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock).args([
+            "tokens", "create", "--connect", "--label", "rstudio", "--space", "demo", "--expires",
+            "90d", "--json",
+        ]),
+        "",
+    )
+    .expect(0);
+    let token = ran.parse::<Token>();
+    assert_eq!(
+        token.scopes,
+        [
+            TokenScope::Read,
+            TokenScope::Deploy {
+                space: Some("demo".parse().unwrap())
+            }
+        ]
+    );
+    // `90d` is a time 90 days from now.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let days = (token.expires_at.as_millis() - now) / 86_400_000;
+    assert!((88..=90).contains(&days), "{days}");
+    // Without a scope, the Hub gives the default.
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["tokens", "create", "--connect", "--label", "rstudio"]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("API key"), "{ran:#?}");
+    // A space only goes with --connect; a token of the Hub's form needs a
+    // scope.
+    for args in [
+        &["tokens", "create", "--label", "x", "--space", "demo"][..],
+        &["tokens", "create", "--label", "x"][..],
+        &["tokens", "create", "--connect", "--label", "x", "--expires", "soon"][..],
+    ] {
+        run(home.signed_in(&mock).args(args), "").expect(2);
+    }
+    let ran = run(home.signed_in(&mock).args(["tokens", "list"]), "").expect(0);
+    assert!(ran.stdout.contains("FORM"), "{ran:#?}");
+    assert!(ran.stdout.contains("connect"), "{ran:#?}");
 }
 
 // ----- sign-in through the browser, and identities -----

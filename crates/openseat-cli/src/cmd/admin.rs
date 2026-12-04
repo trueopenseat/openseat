@@ -8,7 +8,7 @@ use openseat_types::api::admin::{self, AdminStatus};
 use openseat_types::api::groups::{self, Group, GroupBody, group_path};
 use openseat_types::api::identities::{Identity, LinkIdentity, identities_path, identity_path};
 use openseat_types::api::tokens::{
-    self, CreateToken, Token, TokenListQuery, TokenScope, token_path,
+    self, CreateToken, Token, TokenForm, TokenListQuery, TokenScope, token_path,
 };
 use openseat_types::api::users::{self, CreateUser, UpdateUser, User, UserListQuery, user_path};
 use openseat_types::api::{Method, Page, PageQuery, ServerRole, Timestamp};
@@ -175,9 +175,10 @@ enum TokensCommand {
         /// read, deploy, deploy:<space> or admin; may be repeated.
         #[arg(long = "scope", required = true, value_name = "SCOPE")]
         scopes: Vec<TokenScope>,
-        /// When it expires, like 2027-01-31T00:00:00Z; by default in 30 days.
+        /// When it expires: a time like 2027-01-31T00:00:00Z, or a duration
+        /// from now like 90d; by default in 30 days.
         #[arg(long, value_name = "TIME")]
-        expires: Option<Timestamp>,
+        expires: Option<Expiry>,
         /// Create it for another user.
         #[arg(long, value_name = "NAME")]
         user: Option<String>,
@@ -203,11 +204,25 @@ enum OwnTokensCommand {
         #[arg(long)]
         label: String,
         /// read, deploy or deploy:<space>; may be repeated.
-        #[arg(long = "scope", required = true, value_name = "SCOPE")]
+        #[arg(
+            long = "scope",
+            required_unless_present = "connect",
+            value_name = "SCOPE"
+        )]
         scopes: Vec<TokenScope>,
-        /// When it expires, like 2027-01-31T00:00:00Z; by default in 30 days.
+        /// When it expires: a time like 2027-01-31T00:00:00Z, or a duration
+        /// from now like 90d; by default in 30 days, or 90 with --connect.
         #[arg(long, value_name = "TIME")]
-        expires: Option<Timestamp>,
+        expires: Option<Expiry>,
+        /// A token for Posit Connect's clients (RStudio, Positron,
+        /// rsconnect-python), which only publishes through them. Needs a
+        /// sign-in within the last 15 minutes.
+        #[arg(long)]
+        connect: bool,
+        /// With --connect: only for this space (the scopes read and
+        /// deploy:<space>).
+        #[arg(long, value_name = "NAME", requires = "connect", conflicts_with = "scopes")]
+        space: Option<String>,
     },
     /// Revoke a token by its id.
     Revoke { id: TokenId },
@@ -500,6 +515,41 @@ fn groups(ctx: &Ctx, command: GroupsCommand) -> Result<()> {
     Ok(())
 }
 
+/// `--expires`: a time, or a duration from now.
+#[derive(Clone, Copy, Debug)]
+pub enum Expiry {
+    At(Timestamp),
+    In(openseat_types::units::Duration),
+}
+
+impl std::str::FromStr for Expiry {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        if let Ok(at) = s.parse::<Timestamp>() {
+            return Ok(Expiry::At(at));
+        }
+        s.parse()
+            .map(Expiry::In)
+            .map_err(|_| format!("`{s}` is neither a time like 2027-01-31T00:00:00Z nor a duration like 90d"))
+    }
+}
+
+impl Expiry {
+    fn at(self) -> Timestamp {
+        match self {
+            Expiry::At(at) => at,
+            Expiry::In(d) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis());
+                let at = now.saturating_add(u128::from(d.as_millis()));
+                Timestamp::from_millis(i64::try_from(at).unwrap_or(i64::MAX))
+            }
+        }
+    }
+}
+
 fn list_tokens(ctx: &Ctx, client: &Client, user: Option<String>) -> Result<()> {
     let page: Page<Token> = client.list_all(|after| {
         format!(
@@ -522,6 +572,7 @@ fn list_tokens(ctx: &Ctx, client: &Client, user: Option<String>) -> Result<()> {
                     t.id.to_string(),
                     t.user.clone(),
                     t.label.clone(),
+                    t.form.to_string(),
                     t.scopes
                         .iter()
                         .map(ToString::to_string)
@@ -533,7 +584,7 @@ fn list_tokens(ctx: &Ctx, client: &Client, user: Option<String>) -> Result<()> {
             })
             .collect();
         table(
-            &["ID", "USER", "LABEL", "SCOPES", "EXPIRES", "LAST USED"],
+            &["ID", "USER", "LABEL", "FORM", "SCOPES", "EXPIRES", "LAST USED"],
             &rows,
         );
     });
@@ -551,6 +602,11 @@ fn create_token(ctx: &Ctx, client: &Client, body: &CreateToken) -> Result<()> {
             Some(value) => {
                 println!("token:   {}", output::clean(value));
                 println!("Keep it now; it is not shown again.");
+                if token.form == TokenForm::Connect {
+                    println!(
+                        "Register it as the API key of this server in RStudio                          (rsconnect::connectApiUser), Posit Publisher or rsconnect-python                          (rsconnect add --api-key)."
+                    );
+                }
             }
             None => println!("The server did not return the token's value."),
         }
@@ -580,16 +636,34 @@ pub fn own_tokens(ctx: &Ctx, args: OwnTokensArgs) -> Result<()> {
             label,
             scopes,
             expires,
-        } => create_token(
-            ctx,
-            &client,
-            &CreateToken {
-                label,
-                scopes,
-                expires_at: expires,
-                user: None,
-            },
-        ),
+            connect,
+            space,
+        } => {
+            let scopes = match space {
+                Some(space) => vec![
+                    TokenScope::Read,
+                    format!("deploy:{space}").parse().map_err(|e| {
+                        Failure::Usage(format!("--space: {e}"))
+                    })?,
+                ],
+                None => scopes,
+            };
+            create_token(
+                ctx,
+                &client,
+                &CreateToken {
+                    label,
+                    scopes,
+                    expires_at: expires.map(Expiry::at),
+                    user: None,
+                    form: if connect {
+                        TokenForm::Connect
+                    } else {
+                        TokenForm::Hub
+                    },
+                },
+            )
+        }
         OwnTokensCommand::Revoke { id } => revoke_token(ctx, &client, id),
     }
 }
@@ -680,8 +754,9 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
                     &CreateToken {
                         label,
                         scopes,
-                        expires_at: expires,
+                        expires_at: expires.map(Expiry::at),
                         user,
+                        form: TokenForm::Hub,
                     },
                 ),
                 TokensCommand::Revoke { id } => revoke_token(ctx, &client, id),
