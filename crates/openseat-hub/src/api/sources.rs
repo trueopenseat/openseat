@@ -167,6 +167,15 @@ pub async fn put(
         tried_given_up: false,
         stopped_reason: None,
     };
+    if body.follow
+        && let Some(at) = caller.p.signed_in_at
+    {
+        // The sign-in in person this request was just checked for is the
+        // owner's last one, also when it came before the Hub recorded such
+        // sign-ins: otherwise following would stop with `owner_inactive`
+        // at its first poll.
+        app.store.record_sign_in(caller.user_id(), at).await?;
+    }
     let stored = match app.store.put_source(&source).await {
         Ok(stored) => stored,
         // An integration was attached as the owner's meanwhile.
