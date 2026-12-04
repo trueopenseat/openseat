@@ -186,8 +186,10 @@ them; a failure is `connect.resolve_failed` with uv's message. When the
 package file and the Python version are those the space's active
 version's `pylock.toml` was chosen for by the Hub, that lockfile is used
 again; change the package file, by a comment if nothing else, to have
-versions chosen anew. A lockfile written by hand into an ordinary bundle
-is never used this way. A `uv.lock` or `pylock.toml` inside the bundle
+versions chosen anew. The Hub knows its own lockfile by a first line it
+writes into it; a lockfile written by hand into an ordinary bundle is used
+this way only if it carries that line, which only someone who may deploy
+to the space can arrange. A `uv.lock` or `pylock.toml` inside the bundle
 is not kept.
 
 ### A token for Connect's clients

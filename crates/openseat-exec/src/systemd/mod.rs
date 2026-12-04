@@ -142,19 +142,31 @@ impl SystemdBackend {
     /// Succeeds when there is nothing.
     pub async fn discard_resolution(&self, id: openseat_types::id::BuildId) -> Result<()> {
         let unit = build_unit(id);
-        let _ = self.client.stop(&unit, Duration::ZERO).await;
-        let removed = self
-            .client
-            .perform(Operation::RemoveBuild {
-                build_id: id,
-                environment_key: crate::env::resolve_key(id),
-            })
-            .await;
-        let removed = match removed {
-            Ok(()) => Ok(()),
-            Err(e) if e.is_not_found() => Ok(()),
-            Err(e) => Err(Error::from(e)),
-        };
+        // A stop can arrive before the helper has started the unit, which
+        // then runs and makes the removal refuse: stop and remove again, a
+        // few times, before giving up until the next start of the Hub.
+        let mut removed = Ok(());
+        for attempt in 0..4 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let _ = self.client.stop(&unit, Duration::ZERO).await;
+            removed = match self
+                .client
+                .perform(Operation::RemoveBuild {
+                    build_id: id,
+                    environment_key: crate::env::resolve_key(id),
+                })
+                .await
+            {
+                Ok(()) => Ok(()),
+                Err(e) if e.is_not_found() => Ok(()),
+                Err(e) => Err(Error::from(e)),
+            };
+            if removed.is_ok() {
+                break;
+            }
+        }
         let owned = self.builder.discard_resolution(id);
         removed.and(owned)
     }

@@ -82,6 +82,11 @@ fn line_problem(raw: &str, next: Option<&str>) -> Option<&'static str> {
         return Some("holds a control character");
     }
     let line = trim(without_comment(raw));
+    // The two separators are line ends to Python's installers, in a
+    // comment too.
+    if line.is_ascii() && raw.contains(['\u{2028}', '\u{2029}']) {
+        return Some("holds a line separator in a comment");
+    }
     if line.is_empty() {
         return None;
     }
@@ -127,11 +132,28 @@ fn line_problem(raw: &str, next: Option<&str>) -> Option<&'static str> {
 }
 
 /// The endings of file names of archives and packages, which no
-/// requirement's name has. A compressed tar file ends in the
-/// compression's own suffix, so the bare suffixes cover `.tar.*`.
+/// requirement's name has. A compression's own suffix counts only after
+/// `.tar`: `backports.lzma` is a package.
 const ARCHIVE_SUFFIXES: &[&str] = &[
-    ".whl", ".egg", ".zip", ".tar", ".tgz", ".gz", ".bz2", ".tbz", ".tbz2", ".xz", ".txz", ".zst",
-    ".tzst", ".lz", ".tlz", ".lzma", ".z", ".7z", ".rar",
+    ".whl",
+    ".egg",
+    ".zip",
+    ".tar",
+    ".tgz",
+    ".tbz",
+    ".tbz2",
+    ".txz",
+    ".tzst",
+    ".tlz",
+    ".7z",
+    ".rar",
+    ".tar.gz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".tar.zst",
+    ".tar.lz",
+    ".tar.lzma",
+    ".tar.z",
 ];
 
 /// Whether a line is `name[extras] specifiers ; markers`.
@@ -326,6 +348,14 @@ mod tests {
             "evil-1.0.tar.xz",
         ] {
             assert!(check_requirements(line).is_err(), "{line}");
+        }
+        // A compression's suffix alone is a package's name.
+        for line in ["backports.lzma==0.0.14", "some.gz", "a.xz==1"] {
+            assert!(check_requirements(line).is_ok(), "{line}");
+        }
+        // Python's line ends that are no control characters.
+        for line in ["fastapi # a\u{2028}--index-url x", "fastapi # a\u{2029}b"] {
+            assert!(check_requirements(line).is_err(), "{line:?}");
         }
     }
 
