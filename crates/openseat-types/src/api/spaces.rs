@@ -219,6 +219,10 @@ pub struct UpdateSpace {
     pub self_access: Option<bool>,
 }
 
+/// The settings of a schedule, which an update of the settings does not
+/// change.
+const SCHEDULE_KEYS: [&str; 3] = ["job.schedule", "job.timezone", "job.missed"];
+
 fn invalid(message: String) -> Error {
     Error::new(ErrorCode::SettingsInvalid, message)
 }
@@ -227,7 +231,27 @@ impl UpdateSpace {
     /// The settings a space has after this update, from those it has now.
     /// `unset` is applied after `settings`. The result is not yet checked
     /// against the rules of [`crate::settings`].
+    ///
+    /// A schedule is not set here: `job.schedule`, `job.timezone` and
+    /// `job.missed` are refused, set or unset, and kept as they are. A
+    /// schedule is set by a deployment or by `PUT .../schedule`, which
+    /// check it and record who changed it.
     pub fn apply(&self, current: &SpaceSettings) -> Result<SpaceSettings, Error> {
+        let named = self.settings.as_ref().is_some_and(|patch| {
+            let job = &patch.job;
+            job.schedule.is_some() || job.timezone.is_some() || job.missed.is_some()
+        }) || self
+            .unset
+            .iter()
+            .any(|key| SCHEDULE_KEYS.contains(&key.as_str()));
+        if named {
+            return Err(invalid(
+                "`job.schedule`, `job.timezone` and `job.missed` are not changed here; set the \
+                 schedule with `PUT /api/v1/spaces/{name}/schedule` (`openseat schedule`), \
+                 remove it with `DELETE` there, or put it in `[job]` of the project file"
+                    .to_owned(),
+            ));
+        }
         let mut merged = match &self.settings {
             Some(patch) => {
                 let mut merged = patch.clone().or(current);
@@ -511,6 +535,44 @@ mod tests {
         );
         // Nothing named: nothing changes.
         assert_eq!(UpdateSpace::default().apply(&current).unwrap(), current);
+    }
+
+    #[test]
+    fn an_update_keeps_the_schedule_and_refuses_to_change_it() {
+        let mut current = SpaceSettings::default();
+        current.job.schedule = Some("0 7 * * 1-5".into());
+        current.job.timezone = Some("Europe/Warsaw".into());
+        current.job.missed = Some(crate::schedule::Missed::RunOnce);
+        let mut patch = SpaceSettings::default();
+        patch.job.retries = Some(2);
+        let update = UpdateSpace {
+            settings: Some(patch),
+            ..UpdateSpace::default()
+        };
+        let after = update.apply(&current).unwrap();
+        assert_eq!(after.job.retries, Some(2));
+        assert_eq!(after.job.schedule, current.job.schedule);
+        assert_eq!(after.job.timezone, current.job.timezone);
+        assert_eq!(after.job.missed, current.job.missed);
+        let mut refused = Vec::new();
+        for key in ["schedule", "timezone", "missed"] {
+            let value = if key == "missed" { "skip" } else { "UTC" };
+            let patch: SpaceSettings =
+                serde_json::from_value(json!({ "job": { key: value } })).unwrap();
+            refused.push(UpdateSpace {
+                settings: Some(patch),
+                ..UpdateSpace::default()
+            });
+            refused.push(UpdateSpace {
+                unset: vec![format!("job.{key}")],
+                ..UpdateSpace::default()
+            });
+        }
+        for update in refused {
+            let e = update.apply(&current).unwrap_err();
+            assert_eq!(e.code, ErrorCode::SettingsInvalid, "{update:?}");
+            assert!(e.message.contains("/schedule"), "{e}");
+        }
     }
 
     #[test]

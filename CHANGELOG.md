@@ -1047,6 +1047,13 @@ Changed after the review:
 - A change of a schedule's fields or zone never moves its mark back. After
   a clock set back, changing a schedule and changing it back started a
   firing already dealt with.
+- `PATCH /api/v1/spaces/{name}` (`openseat settings set` and `unset`)
+  refuses `job.schedule`, `job.timezone` and `job.missed` with
+  `settings.invalid`, naming `PUT .../schedule`, and any other change of
+  the settings keeps them. A change of other settings deleted the
+  schedule with its mark and pause, and a schedule set there skipped the
+  checks and the event `schedule.changed`. A schedule is now set only by
+  a deployment and by `PUT .../schedule`.
 
 ### Not in this state
 

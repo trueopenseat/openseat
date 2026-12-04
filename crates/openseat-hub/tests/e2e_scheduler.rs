@@ -455,4 +455,28 @@ fn a_settings_patch_keeps_the_schedule_its_mark_and_its_pause() {
     assert_eq!(after.mark, before.mark);
     assert_eq!(after.key, before.key);
     assert!(after.paused);
+
+    // The schedule is not set or removed through the settings: there it
+    // would skip the checks of `PUT .../schedule` and its event.
+    for body in [
+        r#"{"settings": {"job": {"schedule": "* * * * *"}}}"#,
+        r#"{"settings": {"job": {"schedule": "0 0 30 2 *"}}}"#,
+        r#"{"settings": {"job": {"timezone": "UTC"}}}"#,
+        r#"{"settings": {"job": {"missed": "run_once"}}}"#,
+        r#"{"unset": ["job.schedule"]}"#,
+        r#"{"unset": ["job.timezone"]}"#,
+        r#"{"unset": ["job.missed"]}"#,
+    ] {
+        let reply = w.patch_space(SPACE, body);
+        assert_eq!(reply.status, 400, "{body}: {}", reply.text());
+        assert_eq!(code(&reply), "settings.invalid", "{body}");
+        assert!(
+            reply.text().contains("/schedule"),
+            "{body}: {}",
+            reply.text()
+        );
+    }
+    assert_eq!(w.schedule_row(SPACE).unwrap(), after);
+    let shown = w.api("GET", &path, None).json();
+    assert_eq!(shown["schedule"], "0 7 * * 1-5");
 }

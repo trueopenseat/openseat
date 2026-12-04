@@ -209,8 +209,12 @@ at the first deployment was not tried.
 ## Changing settings without deploying
 
 `openseat settings set` and `openseat settings unset` change the settings of
-`[capacity]`, `[session]`, `[launch]`, `[resources]` and `[retention]`, and
-the title, on a deployed space. The key is written `<table>.<key>`:
+`[capacity]`, `[session]`, `[launch]`, `[resources]`, `[retention]` and
+`[job]`, and the title, on a deployed space. The key is written
+`<table>.<key>`. `job.schedule`, `job.timezone` and `job.missed` are not
+among them: they are refused with `settings.invalid`, and kept as they are
+by any other change. Set a schedule with `openseat schedule` (see
+[schedules.md](./schedules.md)).
 
 ```bash
 openseat settings set capacity.max_instances=5 resources.memory=2GiB

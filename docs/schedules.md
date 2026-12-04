@@ -160,6 +160,13 @@ a scheduled run.
 | `POST /api/v1/spaces/{name}/schedule/pause` | `deploy` | `200` with the schedule, or `404` `schedule.not_set` |
 | `POST /api/v1/spaces/{name}/schedule/resume` | `deploy` | as `pause` |
 
+`PATCH /api/v1/spaces/{name}` (`openseat settings set`) does not change a
+schedule: `job.schedule`, `job.timezone` and `job.missed` are refused there,
+set or unset, with `settings.invalid`, and any other change of the settings
+keeps them, with the mark and the pause. The `PUT` above and a deployment
+are the only ways a schedule is set; both check it and record
+`schedule.changed` with who changed it.
+
 Each needs the `collaborator` role on the space. The body of `PUT` is
 `{"schedule": "0 7 * * 1-5", "timezone": "Europe/Warsaw", "missed":
 "skip"}`; `timezone` and `missed` may be left out.
