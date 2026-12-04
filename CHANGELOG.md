@@ -930,10 +930,11 @@ the events and every answer the tests recorded).
   requests the socket admitted in the last second and the refusals since
   the last such line. No token or identity is in it.
 - The Hub socket test shows the Hub's log with every unexpected answer on
-  a socket, and no longer pauses its polling or waits for the socket's
-  allowance to refill before exact answers: those pauses hid a `429`
-  `request.rate_limited` seen twice on a host without systemd that the
-  test's own requests cannot explain.
+  a socket. That log explained a `429` `request.rate_limited` seen three
+  times on a fast host without systemd: after the Hub's restart the test
+  made 22 requests on one socket in 0.3 seconds, more than the allowance
+  of 20. The test now makes its requests no faster than the allowance
+  refills, except where it tests the limit. The Hub was right.
 - `docs/hub-socket.md` says that `limits.hub_socket_connections` at its
   least, 160, lets four spaces fill it.
 - Migration 8 (`0008_hub_socket.sql`) was changed during this milestone,

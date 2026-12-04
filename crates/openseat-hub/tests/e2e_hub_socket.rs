@@ -22,8 +22,24 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use world::*;
 
-/// One request on a Hub socket, as an application makes it.
+/// One request on a Hub socket, as an application makes it, no faster
+/// than the socket's allowance refills (10 a second). On a fast machine
+/// the requests of a test, one straight after another, otherwise use up
+/// the allowance of 20 within a second of a Hub's start and the next is
+/// refused with 429: the Hub's log of such a refusal showed 22 requests
+/// admitted in the 0.3 seconds after the restart.
 fn on_socket(socket: &Path, method: &str, path: &str, body: &[u8]) -> (u16, serde_json::Value) {
+    std::thread::sleep(Duration::from_millis(110));
+    on_socket_at_once(socket, method, path, body)
+}
+
+/// One request on a Hub socket with no pause before it.
+fn on_socket_at_once(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> (u16, serde_json::Value) {
     let mut stream = UnixStream::connect(socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
@@ -623,7 +639,7 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
     expect(&w, &answer, 413, Some("request.too_large"));
     std::thread::sleep(Duration::from_secs(3));
     let statuses: Vec<u16> = (0..40)
-        .map(|_| on_socket(&socket, "GET", "/v1/space", b"").0)
+        .map(|_| on_socket_at_once(&socket, "GET", "/v1/space", b"").0)
         .collect();
     assert!(
         statuses.contains(&429),
