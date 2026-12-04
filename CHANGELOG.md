@@ -1600,6 +1600,41 @@ Departures from the design, where it was silent or simpler was safer:
   `crates/openseat-store/src/conformance/schedules.rs` and `mail.rs`,
   `crates/openseat-deploy/tests/scheduler.rs` and `tests/mail.rs`.
 
+### Stage 3d, piece 3d.2-A2: the refresh, retention and the seven days
+
+- Each activation of a document's version, by a deployment, a rollback
+  or following, queues one run of each variant with the trigger
+  `refresh`, in the update that makes the version active. A refresh run
+  has no requester and sends no mail. A full queue and `concurrency` do
+  not refuse or hold it; it waits for `limits.runs_per_space` and the
+  server's slots. It is never tried again. The same update cancels the
+  queued refresh runs of other versions, which could never publish.
+- A variant keeps the output it serves and the one before; the default
+  keeps `outputs_kept`. The disk a space can use is
+  `(outputs_kept + 2 × variants) × limits.output_size`.
+- A variant that leaves the settings is not served. Its complete values
+  are recorded, and its output and mail settings are kept for seven
+  days. If it comes back within them with the same complete values, both
+  are its own again; with other values, both are deleted. After seven
+  days the hourly clean-up deletes them. The event `variants.purged`
+  names the variant and why, never a value. A variant that a Hub of
+  piece 3d.2-A1 removed without a record counts as removed at the first
+  clean-up after the upgrade.
+- Changed after the review of piece 3d.2-A1: a run of a variant whose
+  stored values are no longer the variant's in the present settings runs
+  without the owner's token, at its start and at every token request;
+  with both `variant` and values, the owner's rule is checked first; a
+  store error after an activation no longer fails the deployment; the
+  values a variant has now are read by their structure, so that a rule
+  added later does not drop every variant's output.
+- What can still refuse a run of a variant with `run.queue_full`: runs
+  that already wait, such as retries, runs of `concurrency = "queue"`,
+  and refresh runs.
+- Tests: `crates/openseat-store/src/conformance/runs.rs`,
+  `crates/openseat-store/src/sqlite/variants.rs`,
+  `crates/openseat-deploy/tests/variants.rs`,
+  `crates/openseat-deploy/tests/params.rs`.
+
 ### Stage 3c, piece 3c.2-A: `openseat-pam`, the host-account check
 
 - `openseat-pam`, a new root program, not yet used by the Hub: started by

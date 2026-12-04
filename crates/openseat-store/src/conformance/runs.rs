@@ -790,3 +790,257 @@ pub async fn a_variant_publishes_only_with_its_present_values<S: Store>(store: &
         None
     );
 }
+
+/// An activation's update (stage 3d, piece 3d.2-A2): the refresh runs
+/// stored, other versions' queued refresh runs cancelled, a variant that
+/// leaves recorded with its values, and one that comes back given what was
+/// kept of it only with those values (C18, C30, C31). Seven days later
+/// what is kept of a variant still gone is deleted.
+pub async fn an_activation_refreshes_and_keeps_a_removed_variant<S: Store>(store: &S) {
+    use crate::model::VARIANT_KEPT_MS;
+    use openseat_types::params::{ParamDecls, VariantName};
+    use openseat_types::settings::VariantSettings;
+    let w = world(store).await;
+    let decls: ParamDecls = serde_json::from_value(serde_json::json!({
+        "region": { "type": "string", "default": "EMEA" }
+    }))
+    .unwrap();
+    let new_version = |n: &str| {
+        let mut v = version(&w.files);
+        v.plan = job_plan();
+        v.params = decls.clone();
+        v.number = n.parse().unwrap();
+        v
+    };
+    let one = store.insert_version(&new_version("2")).await.unwrap();
+    let two = store.insert_version(&new_version("3")).await.unwrap();
+    let apac = VariantName::parse("apac").unwrap();
+    let with_region = |region: &str| VariantSettings {
+        params: [("region".to_owned(), serde_json::json!(region))].into(),
+        ..VariantSettings::default()
+    };
+    let values = |region: &str| serde_json::json!({ "region": region }).as_object().cloned();
+    let refresh_of = |of: &Version, region: &str| {
+        let mut row = run(of, &w.ada);
+        row.trigger = RunTrigger::Refresh;
+        row.requested_by = None;
+        row.variant = "apac".to_owned();
+        row.params = values(region);
+        row
+    };
+
+    // Version one with `apac`: its refresh is stored.
+    let mut next = w.report.clone();
+    next.active_version_id = Some(one.id);
+    next.settings
+        .variants
+        .insert(apac.clone(), with_region("APAC"));
+    next.updated_at = T0 + 1;
+    let first = refresh_of(&one, "APAC");
+    let done = store
+        .activate_job_version_with(&next, None, std::slice::from_ref(&first))
+        .await
+        .unwrap();
+    assert_eq!(done.refresh, vec![first.clone()]);
+    assert!(done.cancelled.is_empty() && done.gone.is_empty());
+    assert_eq!(store.run(first.id).await.unwrap(), Some(first.clone()));
+    // The same activation again: a queued run of the variant, version and
+    // values is there, so none is added.
+    let again = refresh_of(&one, "APAC");
+    let done = store
+        .activate_job_version_with(&done.space, None, std::slice::from_ref(&again))
+        .await
+        .unwrap();
+    assert!(done.refresh.is_empty());
+    assert_eq!(store.run(again.id).await.unwrap(), None);
+
+    // Version two: the refresh of version one, still queued, is
+    // cancelled; one that goes is not.
+    let mut going = refresh_of(&one, "APAC");
+    store.insert_run(&going).await.unwrap();
+    going.state = RunState::Running;
+    let going = store.update_run(&going, RunState::Queued).await.unwrap();
+    let mut next = done.space.clone();
+    next.active_version_id = Some(two.id);
+    next.updated_at = T0 + 2;
+    let second = refresh_of(&two, "APAC");
+    let done = store
+        .activate_job_version_with(&next, None, std::slice::from_ref(&second))
+        .await
+        .unwrap();
+    assert_eq!(done.cancelled, vec![first.id]);
+    let cancelled = store.run(first.id).await.unwrap().unwrap();
+    assert_eq!(cancelled.state, RunState::Cancelled);
+    assert_eq!(cancelled.reason, Some(ErrorCode::RunCancelled));
+    assert_eq!(cancelled.finished_at, Some(T0 + 2));
+    assert_eq!(cancelled.revision, first.revision + 1);
+    assert_eq!(
+        store.run(going.id).await.unwrap().unwrap().state,
+        RunState::Running
+    );
+    assert_eq!(done.refresh, vec![second.clone()]);
+
+    // `second` publishes.
+    let mut ended = second.clone();
+    ended.state = RunState::Succeeded;
+    ended.finished_at = Some(T0 + 3);
+    let ended = store.update_run(&ended, RunState::Queued).await.unwrap();
+    let kept = output(&ended);
+    store.insert_output(&kept).await.unwrap();
+    assert!(store.publish_output(kept.id, T0 + 3).await.unwrap());
+
+    // `apac` leaves: recorded with its complete values, its output kept.
+    let mut without = store.space(w.report.id).await.unwrap().unwrap();
+    without.settings.variants.clear();
+    without.updated_at = T0 + 4;
+    let done = store
+        .activate_job_version_with(&without, None, &[])
+        .await
+        .unwrap();
+    assert_eq!(done.gone, vec!["apac".to_owned()]);
+    let gone = store.gone_variants(w.report.id).await.unwrap();
+    assert_eq!(gone.len(), 1);
+    assert_eq!(gone[0].variant, "apac");
+    assert_eq!(gone[0].params, serde_json::json!({ "region": "APAC" }));
+    assert_eq!(gone[0].gone_at, T0 + 4);
+    assert_eq!(
+        store.current_output(w.report.id, "apac").await.unwrap(),
+        Some(kept.clone())
+    );
+    // Not due before seven days.
+    assert!(
+        store
+            .purge_gone_variants(T0 + 4 + VARIANT_KEPT_MS - 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // It comes back with the same values: its output is its own again.
+    let mut back = done.space.clone();
+    back.settings
+        .variants
+        .insert(apac.clone(), with_region("APAC"));
+    back.updated_at = T0 + 5;
+    let done = store
+        .activate_job_version_with(&back, None, &[])
+        .await
+        .unwrap();
+    assert_eq!(done.returned, vec!["apac".to_owned()]);
+    assert!(done.purged.is_empty());
+    assert!(store.gone_variants(w.report.id).await.unwrap().is_empty());
+    assert_eq!(
+        store
+            .current_output(w.report.id, "apac")
+            .await
+            .unwrap()
+            .map(|o| o.id),
+        Some(kept.id)
+    );
+
+    // It leaves again and comes back with other values: what was kept is
+    // deleted.
+    let mut without = done.space.clone();
+    without.settings.variants.clear();
+    without.updated_at = T0 + 6;
+    let done = store
+        .activate_job_version_with(&without, None, &[])
+        .await
+        .unwrap();
+    let mut other = done.space.clone();
+    other
+        .settings
+        .variants
+        .insert(apac.clone(), with_region("AMER"));
+    other.updated_at = T0 + 7;
+    let done = store
+        .activate_job_version_with(&other, None, &[])
+        .await
+        .unwrap();
+    assert!(done.returned.is_empty());
+    assert_eq!(done.purged.len(), 1);
+    assert_eq!(done.purged[0].variant, "apac");
+    assert_eq!(done.purged[0].outputs, vec![kept.id]);
+    assert_eq!(
+        store.current_output(w.report.id, "apac").await.unwrap(),
+        None
+    );
+    assert_eq!(store.output(kept.id).await.unwrap(), None);
+    assert!(store.gone_variants(w.report.id).await.unwrap().is_empty());
+
+    // An output of the new values, then it leaves for good: seven days
+    // later the clean-up deletes what is kept.
+    let mut amer = refresh_of(&two, "AMER");
+    store.insert_run(&amer).await.unwrap();
+    amer.state = RunState::Succeeded;
+    let amer = store.update_run(&amer, RunState::Queued).await.unwrap();
+    let of_amer = output(&amer);
+    store.insert_output(&of_amer).await.unwrap();
+    assert!(store.publish_output(of_amer.id, T0 + 8).await.unwrap());
+    let mut without = store.space(w.report.id).await.unwrap().unwrap();
+    without.settings.variants.clear();
+    without.updated_at = T0 + 9;
+    store
+        .activate_job_version_with(&without, None, &[])
+        .await
+        .unwrap();
+    let purged = store
+        .purge_gone_variants(T0 + 9 + VARIANT_KEPT_MS)
+        .await
+        .unwrap();
+    assert_eq!(purged.len(), 1);
+    assert_eq!(purged[0].space_id, w.report.id);
+    assert_eq!(purged[0].outputs, vec![of_amer.id]);
+    assert_eq!(store.output(of_amer.id).await.unwrap(), None);
+    assert_eq!(
+        store.current_output(w.report.id, "apac").await.unwrap(),
+        None
+    );
+    assert!(store.gone_variants(w.report.id).await.unwrap().is_empty());
+    assert!(
+        store
+            .purge_gone_variants(T0 + 9 + 2 * VARIANT_KEPT_MS)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // A variant whose output a Hub before the seven days left without a
+    // record (removed by a plain write of the settings): recorded at the
+    // next clean-up, with the values of its output, and deleted seven
+    // days later.
+    let mut emea = store.space(w.report.id).await.unwrap().unwrap();
+    emea.settings.variants.insert(
+        VariantName::parse("emea").unwrap(),
+        VariantSettings::default(),
+    );
+    emea.updated_at = T0 + 10;
+    let emea = store.update_space(&emea).await.unwrap();
+    let mut rendered = run(&two, &w.ada);
+    rendered.variant = "emea".to_owned();
+    rendered.params = values("EMEA");
+    store.insert_run(&rendered).await.unwrap();
+    rendered.state = RunState::Succeeded;
+    let rendered = store.update_run(&rendered, RunState::Queued).await.unwrap();
+    let of_emea = output(&rendered);
+    store.insert_output(&of_emea).await.unwrap();
+    assert!(store.publish_output(of_emea.id, T0 + 11).await.unwrap());
+    let mut plain = emea.clone();
+    plain.settings.variants.clear();
+    plain.updated_at = T0 + 12;
+    store.update_space(&plain).await.unwrap();
+    assert!(store.gone_variants(w.report.id).await.unwrap().is_empty());
+    assert!(store.purge_gone_variants(T0 + 13).await.unwrap().is_empty());
+    let gone = store.gone_variants(w.report.id).await.unwrap();
+    assert_eq!(gone.len(), 1);
+    assert_eq!(gone[0].variant, "emea");
+    assert_eq!(gone[0].params, serde_json::json!({ "region": "EMEA" }));
+    assert_eq!(gone[0].gone_at, T0 + 13);
+    let purged = store
+        .purge_gone_variants(T0 + 13 + VARIANT_KEPT_MS)
+        .await
+        .unwrap();
+    assert_eq!(purged.len(), 1);
+    assert_eq!(purged[0].variant, "emea");
+    assert_eq!(store.output(of_emea.id).await.unwrap(), None);
+}

@@ -113,16 +113,20 @@ pub enum RunTrigger {
     SelfAccess,
     /// A firing of the space's schedule (stage 3a).
     Schedule,
+    /// The render of a variant that a version's activation queues (stage
+    /// 3d, C18). Never tried again (C34).
+    Refresh,
 }
 
 impl RunTrigger {
-    pub const ALL: [RunTrigger; 6] = [
+    pub const ALL: [RunTrigger; 7] = [
         RunTrigger::Api,
         RunTrigger::Deploy,
         RunTrigger::Rollback,
         RunTrigger::Retry,
         RunTrigger::SelfAccess,
         RunTrigger::Schedule,
+        RunTrigger::Refresh,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -133,6 +137,7 @@ impl RunTrigger {
             RunTrigger::Retry => "retry",
             RunTrigger::SelfAccess => "self",
             RunTrigger::Schedule => "schedule",
+            RunTrigger::Refresh => "refresh",
         }
     }
 

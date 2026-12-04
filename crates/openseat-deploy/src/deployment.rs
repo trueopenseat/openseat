@@ -1790,6 +1790,7 @@ impl<S: Store + 'static> Deployer<S> {
 
         let mut switched = false;
         let mut before = self.space(space_id).await?;
+        let mut activated = None;
         for _ in 0..CAS_ATTEMPTS {
             let mut space = self.space(space_id).await?;
             before = space.clone();
@@ -1811,12 +1812,15 @@ impl<S: Store + 'static> Deployer<S> {
             }
             space.updated_at = self.now();
             // For a job the version becomes active and its output current
-            // in one update.
+            // in one update, with the refresh of its variants (C18).
             let stored = if planned.plan.is_job() {
-                inner
-                    .store
-                    .activate_job_version(&space, started.output)
+                self.activate_job(&space, started.output, &version)
                     .await
+                    .map(|done| {
+                        let stored = done.space.clone();
+                        activated = Some(done);
+                        stored
+                    })
             } else {
                 inner.store.update_space(&space).await
             };
@@ -1840,11 +1844,15 @@ impl<S: Store + 'static> Deployer<S> {
             "deployment",
             Some(&run.log),
         );
+        // The version is active already: a store error here must not fail
+        // the deployment, and costs only the event's precision.
         let before_params = match before.active_version_id {
             Some(id) => inner
                 .store
                 .version(id)
-                .await?
+                .await
+                .ok()
+                .flatten()
                 .map(|v| v.params)
                 .unwrap_or_default(),
             None => ParamDecls::default(),
@@ -1857,6 +1865,14 @@ impl<S: Store + 'static> Deployer<S> {
             json!({ "deployment": run.row.id.to_string() }),
             Some(&run.log),
         );
+        if let Some(activated) = &activated {
+            self.after_activation(
+                activated,
+                Some(run.row.user_id),
+                &json!({ "deployment": run.row.id.to_string() }),
+            )
+            .await;
+        }
         if let Some(environment) = restored.environment_id {
             inner
                 .store
