@@ -169,6 +169,14 @@ openseat tokens create --connect --label rstudio-laptop
 | Revoked | `openseat tokens revoke <id>`, or the Revoke button on the account page. |
 | Shown | Once, when it is made. |
 
+A token never reaches a space's application. The Hub removes every
+`Authorization` header of a request to a space when any piece of one of
+them, split at spaces, tabs and commas, begins with `ost_` or `osc_` or is
+32 letters and digits, whatever the scheme (`Key`, `Bearer`, `Basic` or
+none). An application whose own credentials are 32 letters and digits, sent
+as `Bearer` or `Basic`, loses them too: a Connect-form key reaching
+application code would be worse. Credentials of any other shape pass on.
+
 A scanner of leaked secrets that looks for `ost_` does not find a token of
 this form. It can do little: through the extension it reads your account
 and deploys, nothing else; it cannot make tokens, change access, start

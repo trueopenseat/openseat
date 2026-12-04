@@ -106,25 +106,25 @@ pub fn strip_hub_cookies<'a>(values: impl Iterator<Item = &'a [u8]>) -> Option<V
     (!kept.is_empty()).then_some(kept)
 }
 
-/// Whether an `Authorization` value holds, or looks like, a Hub token:
-/// a credential that begins with `ost_` or `osc_` under any scheme or none
-/// (C31), or a `Key` credential of the shape of a token of Posit Connect's
-/// form, 32 letters and digits (§6). The credential is the value after the
-/// scheme, or the whole value when there is no scheme. A value that is not
-/// text is not the Hub's: the Hub never issues one.
+/// Whether an `Authorization` value holds, or looks like, a Hub token.
+/// The value is split on ASCII whitespace and commas, so that neither a
+/// tab after the scheme nor a list of credentials hides one; it is the
+/// Hub's when any piece begins with `ost_` or `osc_` (C31) or has the
+/// shape of a token of Posit Connect's form, 32 letters and digits (§6),
+/// under any scheme or none. A 32-letter-and-digit credential of the
+/// application's own under `Basic` or `Bearer` is therefore removed too;
+/// a Connect key reaching application code would be worse. A value that
+/// is not text is not the Hub's: the Hub never issues one.
 fn is_hub_token(value: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(value) else {
         return false;
     };
-    let text = text.trim();
-    let (scheme, credential) = match text.split_once(' ') {
-        Some((scheme, rest)) => (Some(scheme), rest.trim()),
-        None => (None, text),
-    };
-    credential.starts_with(TOKEN_PREFIX)
-        || credential.starts_with(CHANGE_TOKEN_PREFIX)
-        || scheme.is_some_and(|s| s.eq_ignore_ascii_case("key"))
-            && is_connect_token_shape(credential)
+    text.split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .any(|piece| {
+            piece.starts_with(TOKEN_PREFIX)
+                || piece.starts_with(CHANGE_TOKEN_PREFIX)
+                || is_connect_token_shape(piece)
+        })
 }
 
 /// The token of an `Authorization: Bearer` value.

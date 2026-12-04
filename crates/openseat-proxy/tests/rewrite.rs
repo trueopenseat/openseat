@@ -225,6 +225,17 @@ fn only_a_hub_token_is_taken_from_the_authorization_header() {
         // A token of Posit Connect's form, the way its clients send it.
         "Key aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
         "key  aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09 ",
+        // ... and under any other scheme, or none.
+        "Bearer aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
+        "aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
+        "Basic aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
+        // A tab is a separator too.
+        "Key\taZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
+        "Key\tost_x",
+        "Bearer\t\tosc_change",
+        // So is a comma, between credentials in one value.
+        "Basic dXNlcjpwYXNz,Bearer ost_x",
+        "Basic dXNlcjpwYXNz, Key aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
     ] {
         let out = rewritten(&[("authorization", hub)], None, true, false);
         assert!(!out.contains_key("authorization"), "{hub}");
@@ -237,9 +248,11 @@ fn only_a_hub_token_is_taken_from_the_authorization_header() {
         "Key abc",
         "Key aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ0",
         "Key aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09-",
-        // 32 letters and digits under another scheme is not Connect's.
-        "Bearer aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
-        "aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
+        "Bearer\teyJhbGciOi.app.token",
+        "Basic dXNlcjpwYXNz, Bearer app",
+        // 31 or 33 letters and digits is not a Connect key's shape.
+        "Bearer aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ0",
+        "Basic aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09a",
     ] {
         let out = rewritten(&[("authorization", own)], None, true, false);
         assert_eq!(get(&out, "authorization"), Some(own));
@@ -255,6 +268,28 @@ fn only_a_hub_token_is_taken_from_the_authorization_header() {
         false,
     );
     assert!(!out.contains_key("authorization"));
+    // So does a Connect-shaped one, under any scheme.
+    let out = rewritten(
+        &[
+            ("authorization", "Bearer eyJhbGciOi.app.token"),
+            ("authorization", "Bearer aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09"),
+        ],
+        None,
+        true,
+        false,
+    );
+    assert!(!out.contains_key("authorization"));
+    // Several values of the application's own pass on, all of them.
+    let out = rewritten(
+        &[
+            ("authorization", "Basic abc"),
+            ("authorization", "Bearer app"),
+        ],
+        None,
+        true,
+        false,
+    );
+    assert_eq!(out.get_all("authorization").iter().count(), 2);
     assert_eq!(bearer(b"Bearer  abc "), Some("abc"));
     assert_eq!(bearer(b"Bearer"), None);
     assert_eq!(bearer(b"Basic abc"), None);
