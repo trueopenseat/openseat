@@ -904,6 +904,11 @@ the events and every answer the tests recorded).
   a failed start whose unit cannot be stopped, and the exact bound of
   such a unit. The Hub socket test no longer polls fast enough to empty
   the socket's allowance before an exact status.
+- The approval keeps the time each part was last approved (columns
+  `approved_version_at`, `approved_settings_at` and `approved_secrets_at`
+  of `space_hub`, in place of `approved_at`), and the owner is shown every
+  change to an unapproved part since that part's own approval: a later
+  approval of another part no longer hides who changed it and what.
 
 ### Not in this state
 

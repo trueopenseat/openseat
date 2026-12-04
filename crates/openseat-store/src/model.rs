@@ -833,7 +833,12 @@ pub struct Approved {
     pub settings: Option<String>,
     pub secrets_revision: Option<i64>,
     pub by: Option<UserId>,
-    pub at: Option<Millis>,
+    /// When each part was last approved, so that the owner is shown every
+    /// change made to a part since then, also one made before a later
+    /// approval of another part.
+    pub version_at: Option<Millis>,
+    pub settings_at: Option<Millis>,
+    pub secrets_at: Option<Millis>,
 }
 
 /// What a space's own row does not hold about its Hub socket.

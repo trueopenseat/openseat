@@ -244,13 +244,20 @@ pub fn after_change(
     match part {
         Part::Version => {
             next.version_id = space.active_version_id;
+            next.version_at = Some(now);
             next.settings = Some(settings);
+            next.settings_at = Some(now);
         }
-        Part::Settings => next.settings = Some(settings),
-        Part::Secrets => next.secrets_revision = Some(space.secrets_revision),
+        Part::Settings => {
+            next.settings = Some(settings);
+            next.settings_at = Some(now);
+        }
+        Part::Secrets => {
+            next.secrets_revision = Some(space.secrets_revision);
+            next.secrets_at = Some(now);
+        }
     }
     next.by = Some(actor);
-    next.at = Some(now);
     Some(next)
 }
 
@@ -261,7 +268,22 @@ pub fn everything(space: &Space, by: UserId, now: Millis) -> Approved {
         settings: Some(settings_digest(&space.settings)),
         secrets_revision: Some(space.secrets_revision),
         by: Some(by),
-        at: Some(now),
+        version_at: Some(now),
+        settings_at: Some(now),
+        secrets_at: Some(now),
+    }
+}
+
+/// When the owner last approved `part`; `None` while this owner never
+/// approved it, so that every change to it is shown.
+pub fn approved_at(approved: &Approved, space: &Space, part: Part) -> Option<Millis> {
+    if approved.by != Some(space.owner_id) {
+        return None;
+    }
+    match part {
+        Part::Version => approved.version_at,
+        Part::Settings => approved.settings_at,
+        Part::Secrets => approved.secrets_at,
     }
 }
 

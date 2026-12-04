@@ -542,7 +542,9 @@ pub async fn self_access_and_approval<S: Store>(store: &S) {
         settings: Some("digest".to_owned()),
         secrets_revision: Some(3),
         by: Some(bob.id),
-        at: Some(T0),
+        version_at: Some(T0),
+        settings_at: Some(T0 + 1),
+        secrets_at: Some(T0 + 2),
     };
     store.set_approved(team.id, &approved, T0).await.unwrap();
     let hub = store.space_hub(team.id).await.unwrap();

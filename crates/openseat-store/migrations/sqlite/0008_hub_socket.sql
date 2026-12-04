@@ -43,12 +43,15 @@ CREATE TABLE space_hub (
     revision INTEGER NOT NULL,
     self_access INTEGER NOT NULL DEFAULT 0,
     -- The parts of the state the owner put in place or approved (B13):
-    -- the active version, a digest of the settings, the secrets' revision.
+    -- the active version, a digest of the settings, the secrets' revision,
+    -- and when each part was last approved.
     approved_version_id TEXT,
     approved_settings TEXT,
     approved_secrets_revision INTEGER,
     approved_by TEXT,
-    approved_at INTEGER
+    approved_version_at INTEGER,
+    approved_settings_at INTEGER,
+    approved_secrets_at INTEGER
 ) STRICT;
 
 -- A unit the Hub stopped looking after while it may still be running: a

@@ -1308,3 +1308,47 @@ async fn in_host_mode_a_viewers_token_needs_a_custom_domain_at_every_request() {
         "{body}"
     );
 }
+
+/// A part the owner approved earlier and a collaborator changed since is
+/// shown with who changed it and what, also after the owner approved
+/// another part later (M1 of the fourth review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unapproved_part_shows_who_changed_it_after_a_later_approval_of_another() {
+    use openseat_deploy::approval;
+    use openseat_store::repo::EventRepo;
+    let f = fixture().await;
+    let (space, _, _) = owner_job(&f, 0).await;
+    let approved = f.app.store.space_hub(space.id).await.unwrap().approved;
+    let t0 = approved.secrets_at.unwrap();
+    // A collaborator sets a secret.
+    let mut changed = space.clone();
+    changed.secrets_revision += 1;
+    f.app
+        .store
+        .insert_events(
+            &[openseat_types::event::Event::new("change.started", t0 + 10)
+                .space(space.id)
+                .actor(f.other, None)
+                .detail(serde_json::json!({"kind": "secrets", "names": ["API_KEY"]}))],
+        )
+        .await
+        .unwrap();
+    // Then the owner changes a setting, which approves the settings only.
+    changed.settings.capacity.max_instances = Some(2);
+    let after = approval::after_change(
+        &approved,
+        &changed,
+        f.admin,
+        approval::Part::Settings,
+        t0 + 20,
+    )
+    .unwrap();
+    let shown = openseat_hub::api::attachments::approval_out(&f.app, &after, &changed)
+        .await
+        .unwrap();
+    assert!(!shown.approved);
+    assert_eq!(shown.changed.len(), 1, "{shown:?}");
+    assert_eq!(shown.changed[0].part, "secrets");
+    assert_eq!(shown.changed[0].by.as_deref(), Some("other"));
+    assert_eq!(shown.changed[0].names, ["API_KEY"]);
+}

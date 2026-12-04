@@ -318,9 +318,11 @@ pub async fn approval_out(
     if differing.is_empty() {
         return Ok(view);
     }
-    let since = approved.at.unwrap_or(0);
     let events = app.store.list_events(Some(space.id), None, 500).await?;
     for part in differing {
+        // Since this part's own approval: a later approval of another part
+        // does not hide who changed this one (M1 of the fourth review).
+        let since = approval::approved_at(approved, space, part).unwrap_or(0);
         let changes: Vec<&Event> = events
             .iter()
             .filter(|e| e.created_at > since && part_changed_by(e) == Some(part))
