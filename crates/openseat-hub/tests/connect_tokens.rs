@@ -690,3 +690,113 @@ fn the_account_page_makes_a_token_after_a_recent_sign_in_and_revokes_it() {
     assert_eq!(revoked.status, 303, "{}", revoked.text());
     assert_eq!(w.connect("GET", "/__api__/v1/user", Some(&value)).status, 401);
 }
+
+/// The registering requests of Connect's clients, as recorded against
+/// Posit Connect (rsconnect-python 1.34.1 `rsconnect add`, R's rsconnect
+/// 1.12.0 `addServer()` and `connectApiUser()`): method, path, the
+/// `Authorization` or `X-Auth-Token` sent, and the status Connect gave.
+/// `KEY` stands for a valid key and `wrongkey` was sent as it is.
+const RECORDED: [(&str, &str, &str, &str, &str, u16); 8] = [
+    ("py-add", "GET", "/__api__/server_settings", "Key KEY", "", 200),
+    ("py-add", "GET", "/__api__/v1/user", "Key KEY", "", 200),
+    ("py-badkey", "GET", "/__api__/server_settings", "Key wrongkey", "", 200),
+    ("py-badkey", "GET", "/__api__/v1/user", "Key wrongkey", "", 401),
+    ("r-addserver", "GET", "/__api__/server_settings", "", "anonymous-access", 200),
+    ("r-connectapiuser", "GET", "/__api__/users/current", "Key KEY", "", 200),
+    ("r-badkey", "GET", "/__api__/users/current", "Key wrongkey", "", 401),
+    ("min-r-add", "GET", "/__api__/users/current", "Key KEY", "", 200),
+];
+
+#[test]
+fn the_recorded_registrations_of_connect_s_clients_get_connect_s_statuses() {
+    let w = World::start(true);
+    let key = w
+        .api(
+            "POST",
+            "/api/v1/tokens",
+            &w.pat,
+            r#"{"label":"replay","form":"connect"}"#,
+        )
+        .json()["value"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (journey, method, path, authorization, x_auth_token, status) in RECORDED {
+        let authorization = authorization.replace("KEY", &key);
+        let mut headers = vec![("User-Agent", "replay")];
+        if !authorization.is_empty() {
+            headers.push(("Authorization", &authorization));
+        }
+        if !x_auth_token.is_empty() {
+            headers.push(("X-Auth-Token", x_auth_token));
+        }
+        let reply = w.request(method, path, &headers, "");
+        assert_eq!(reply.status, status, "{journey} {path}: {}", reply.text());
+        let body = reply.json();
+        // What the clients read of each answer.
+        match (path, status) {
+            ("/__api__/server_settings", _) => assert!(body["version"].is_string()),
+            ("/__api__/v1/user", 200) => {
+                assert_eq!(body["username"], "pat");
+                assert!(body["guid"].is_string());
+            }
+            ("/__api__/users/current", 200) => {
+                assert!(body["id"].is_i64(), "{body}");
+                assert_eq!(body["username"], "pat");
+            }
+            _ => assert!(body["error"].is_string(), "{body}"),
+        }
+    }
+}
+
+/// `rsconnect add` of rsconnect-python, run for real where it is
+/// installed: `OPENSEAT_RSCONNECT`, or the evaluation's environment.
+/// Skipped where it is not.
+#[test]
+fn rsconnect_add_registers_the_hub_where_rsconnect_python_is_installed() {
+    let program = std::env::var_os("OPENSEAT_RSCONNECT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/home/user/.openseat-work/q22/venv/bin/rsconnect".into());
+    if !program.is_file() {
+        eprintln!("skipped: no rsconnect at {}", program.display());
+        return;
+    }
+    let w = World::start(true);
+    let key = w
+        .api(
+            "POST",
+            "/api/v1/tokens",
+            &w.pat,
+            r#"{"label":"rsconnect","form":"connect"}"#,
+        )
+        .json()["value"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let home = tempfile::tempdir().unwrap();
+    let run = |key: &str| {
+        std::process::Command::new(&program)
+            .args(["add", "--server"])
+            .arg(format!("http://localhost:{}", w.port))
+            .args(["--name", "hub", "--api-key", key])
+            .env("HOME", home.path())
+            .env("NO_PROXY", "localhost,127.0.0.1")
+            .env("no_proxy", "localhost,127.0.0.1")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .output()
+            .unwrap()
+    };
+    let added = run(&key);
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&added.stdout),
+        String::from_utf8_lossy(&added.stderr)
+    );
+    assert!(added.status.success(), "{said}");
+    assert!(!said.contains(&key), "{said}");
+    let refused = run("aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09");
+    assert!(!refused.status.success());
+}
