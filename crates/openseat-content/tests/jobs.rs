@@ -1,4 +1,4 @@
-//! The five built-in job types: what each detects and the plan it makes.
+//! The six built-in job types: what each detects and the plan it makes.
 
 mod common;
 
@@ -222,6 +222,104 @@ fn a_quarto_document_with_python_gets_a_loopback_interface() {
     )
     .unwrap_err();
     assert_eq!(e.code, ErrorCode::PlanMissingPackage);
+}
+
+#[test]
+fn finished_pages_are_copied_into_the_output_and_served_from_there() {
+    let site = MemoryBundle::new()
+        .with_file("index.html", "<p>hello</p>\n")
+        .with_file("img/a.svg", "<svg/>")
+        .with_file("openseat.toml", "");
+    assert_eq!(detected(&site), ["static"]);
+    let plan = job("static", &site, &[]);
+    assert_eq!(
+        command(&plan),
+        ["/bin/cp", "-R", "-P", "--", "./.", "/runs/r1/output"]
+    );
+    assert_eq!(plan.environment, None);
+    // The bundle is read where it is; the deployment copies, and its
+    // output is what the space serves, with the page named as the index.
+    assert_eq!(plan.run.workdir, Workdir::Bundle);
+    assert!(plan.run_on_deploy && !plan.run.loopback);
+    assert_eq!(
+        plan.outputs.as_ref().and_then(|o| o.index.as_deref()),
+        Some("index.html")
+    );
+    assert!(plan.build.is_empty());
+
+    // A directory of the bundle, and another page as the index.
+    let below = MemoryBundle::new()
+        .with_file("site/report.html", "")
+        .with_file("site/img/a.svg", "")
+        .with_file("notes.txt", "");
+    assert!(detected(&below).is_empty());
+    let plan = job(
+        "static",
+        &below,
+        &[("directory", "site"), ("index", "report.html")],
+    );
+    assert_eq!(command(&plan)[4], "site/.");
+    assert_eq!(
+        plan.outputs.as_ref().and_then(|o| o.index.as_deref()),
+        Some("report.html")
+    );
+
+    // The page must be there, as a regular file of the bundle.
+    for (settings, missing) in [
+        (&[][..], "index.html"),
+        (&[("directory", "site")][..], "site/index.html"),
+        (&[("directory", "img")][..], "img/report.html"),
+    ] {
+        let mut settings = settings.to_vec();
+        if missing.ends_with("report.html") {
+            settings.push(("index", "report.html"));
+        }
+        let e = plan_any(&all_types(), "static", &below, &settings).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile, "{settings:?}");
+        assert!(e.message.contains(missing), "{}", e.message);
+    }
+    // The index is a name in the directory, not a path.
+    let e = plan_any(
+        &all_types(),
+        "static",
+        &below,
+        &[("index", "site/report.html")],
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
+    assert!(e.message.contains("without `/`"), "{}", e.message);
+    // Paths that leave the bundle, or could be options or placeholders,
+    // are not settings.
+    for (name, value) in [
+        ("directory", "../etc"),
+        ("directory", "/etc"),
+        ("directory", "site/../.."),
+        ("directory", "{output}"),
+        ("index", "../index.html"),
+        ("index", "a b.html"),
+        ("index", ".."),
+    ] {
+        let e = plan_any(&all_types(), "static", &site, &[(name, value)]).unwrap_err();
+        assert_ne!(
+            e.code,
+            ErrorCode::PlanScriptError,
+            "{name} = {value}: {e:?}"
+        );
+    }
+}
+
+#[test]
+fn a_page_beside_code_or_a_lockfile_is_that_project_not_a_static_site() {
+    let page = MemoryBundle::new().with_file("index.html", "");
+    for lock in ["uv.lock", "pylock.toml", "renv.lock"] {
+        let locked = page.clone().with_file(lock, "");
+        assert!(!detected(&locked).contains(&"static".to_owned()), "{lock}");
+    }
+    // Every other type that fits comes first.
+    let script = page.clone().with_file("main.sh", "");
+    assert_eq!(detected(&script), ["script-bash", "static"]);
+    let quarto = page.with_file("_quarto.yml", "");
+    assert_eq!(detected(&quarto), ["quarto", "static"]);
 }
 
 #[test]
@@ -462,6 +560,7 @@ fn the_job_types_are_listed_as_jobs_without_a_slot_unit() {
         "script-bash",
         "script-python",
         "script-r",
+        "static",
     ] {
         let info = registry.get(name).unwrap();
         assert_eq!(info.kind, "job", "{name}");

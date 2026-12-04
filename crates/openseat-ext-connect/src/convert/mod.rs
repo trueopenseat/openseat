@@ -238,6 +238,10 @@ impl ConnectConverter {
             Language::Neither => Lock::None,
         };
 
+        if target.content_type == modes::STATIC_TYPE {
+            notes.extend(static_notes(&manifest, &target.settings, &keep));
+        }
+
         // A generated file wins; the Hub notes the replacement in the log.
         keep.remove(PROJECT_FILE);
         let project = project::write(
@@ -283,6 +287,43 @@ impl ForeignConverter for ConnectConverter {
             .expect("the placeholder is a valid space name");
         self.convert(files, read, &space)
     }
+}
+
+/// What a publisher of finished pages should know: what is served beyond
+/// the pages, and what is not.
+fn static_notes(
+    manifest: &Manifest,
+    settings: &std::collections::BTreeMap<String, String>,
+    keep: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    let directory = settings.get("directory").map_or(".", String::as_str);
+    if directory == "." {
+        notes.push(format!(
+            "every file of the bundle is served at the space's address, {MANIFEST} and the \
+             generated {PROJECT_FILE} included"
+        ));
+    } else {
+        let prefix = format!("{directory}/");
+        let outside = keep
+            .iter()
+            .filter(|p| !p.starts_with(&prefix) && p.as_str() != MANIFEST)
+            .count();
+        if outside > 0 {
+            notes.push(format!(
+                "only the files below `{directory}` are served; {outside} listed files \
+                 outside it are kept in the bundle and not served"
+            ));
+        }
+    }
+    if manifest.platform.is_some() || manifest.python.is_some() || !manifest.packages.is_empty() {
+        notes.push(
+            "the manifest's R or Python version and packages are not used: finished pages \
+             are served as they are, without an interpreter"
+                .to_owned(),
+        );
+    }
+    notes
 }
 
 fn read_manifest(archive: &Archive<'_>, read: ReadFile<'_>) -> Result<Manifest, Refusal> {

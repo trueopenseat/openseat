@@ -881,6 +881,7 @@ async fn roles_scopes_revisions_and_limits_are_enforced() {
             "script-r",
             "shiny-python",
             "shiny-r",
+            "static",
             "streamlit"
         ]
     );

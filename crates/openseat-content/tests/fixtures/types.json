@@ -237,6 +237,32 @@
   },
   {
     "api_version": 1,
+    "definition_version": "1.0.0",
+    "file": "static.star",
+    "kind": "job",
+    "load_error": null,
+    "name": "static",
+    "origin": "builtin",
+    "settings": [
+      {
+        "default": ".",
+        "doc": "the directory whose files are served; `.` is the whole bundle, the project file included",
+        "name": "directory",
+        "type": "path"
+      },
+      {
+        "default": "index.html",
+        "doc": "the file a directory's address serves: a name in `directory`, without `/`",
+        "name": "index",
+        "type": "path"
+      }
+    ],
+    "slot_unit": null,
+    "unstable": [],
+    "verified": true
+  },
+  {
+    "api_version": 1,
     "definition_version": "0.1.0",
     "file": "streamlit.star",
     "kind": "service",

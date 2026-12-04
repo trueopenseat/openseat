@@ -162,6 +162,9 @@ fn connect_type(appmode: &str) -> Option<&'static str> {
         "python-shiny" => "shiny-python",
         "python-fastapi" => "fastapi",
         "python-streamlit" => "streamlit",
+        "quarto-static" => "quarto",
+        "rmd-static" => "rmarkdown",
+        "static" => "static",
         _ => return None,
     })
 }

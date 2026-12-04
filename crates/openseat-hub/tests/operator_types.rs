@@ -190,7 +190,7 @@ async fn a_definition_in_the_directory_is_loaded_and_listed() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(names(&list).contains(&"flask".to_owned()), "{list}");
-    assert_eq!(names(&list).len(), 11);
+    assert_eq!(names(&list).len(), 12);
     assert!(list.get("skipped").is_none(), "{list}");
     let info = fixture.app.registry.get("flask").unwrap();
     assert_eq!(info.file, "flask.star");
@@ -238,7 +238,7 @@ async fn a_reload_replaces_the_set_and_answers_with_every_file() {
         ]})
     );
     assert!(fixture.app.registry.get("flask").is_none());
-    assert_eq!(fixture.app.registry.list().len(), 10);
+    assert_eq!(fixture.app.registry.list().len(), 11);
 }
 
 #[tokio::test(flavor = "multi_thread")]

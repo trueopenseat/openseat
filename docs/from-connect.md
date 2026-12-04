@@ -101,6 +101,9 @@ App modes that are recognised:
 | `python-streamlit` | `streamlit` |
 | `shiny` | `shiny-r` |
 | `api` | `plumber` |
+| `quarto-static` | `quarto` |
+| `rmd-static` | `rmarkdown` |
+| `static` | `static` |
 
 Any other app mode is noted and gives no type.
 
@@ -154,9 +157,45 @@ key; creating, finding and retitling content items, and setting their
 environment variables; uploading a bundle, deploying it, and following
 the deployment's log in the client until it ends, for the application
 modes `python-fastapi`, `python-shiny`, `python-streamlit`, `shiny` and
-`api`. Documents (`quarto-static`, `rmd-static`, `static`) and every other
-mode fail at once with `connect.mode_unsupported`, which lists the modes
-that work; the empty space the client created is removed a day later.
+`api`, and the document modes `quarto-static`, `rmd-static` and `static`.
+Every other mode (among them `jupyter-static`, `jupyter-voila`,
+`rmd-shiny`, `quarto-shiny`, `python-dash`, `python-bokeh`,
+`python-gradio` and `tensorflow-saved-model`) fails at once with
+`connect.mode_unsupported`, which lists the modes that work; the empty
+space the client created is removed a day later.
+
+**Documents.** The three document modes become the Hub's job types:
+
+| App mode | Content type | Type settings |
+| --- | --- | --- |
+| `quarto-static` | `quarto` | `input`: `metadata.primary_rmd` (R's client sends it); else `metadata.entrypoint` when it names a `.qmd`, `.Rmd` or `.ipynb` file (Publisher); else the only `.qmd` or `.Rmd` file the manifest lists (`rsconnect-python` names none); else, with a `_quarto.yml`, the whole project |
+| `rmd-static` | `rmarkdown` | `input`: `metadata.primary_rmd`, else `metadata.entrypoint` |
+| `static` | `static` | `directory`: the directory of `metadata.primary_html` (else of `metadata.entrypoint`); `index`: that file's name |
+
+*   A document is rendered by its deployment, as one deployed with
+    `openseat deploy` is ([jobs.md](./jobs.md)): the operator must list
+    Quarto or pandoc as a tool, and the space serves the rendered files.
+    An R document gets the `renv.lock` of the bundle, or one written from
+    the manifest's packages, as an R application does; a Python Quarto
+    document gets a `pylock.toml` chosen from its `requirements.txt`. The
+    `quarto` type needs `knitr` and `rmarkdown` for R, and `ipykernel`
+    (which `jupyter` brings) for Python; a document that lacks them fails
+    in the `plan` phase and says which.
+*   Every path the manifest names is checked as an application's is: a
+    relative path inside the bundle, without `..`, not beginning with `-`,
+    naming a file the bundle holds, of letters, digits and `._-/` only.
+    Anything else is `connect.manifest_invalid` with the field's name. A
+    manifest that names no document (or, for `static`, no page) is refused
+    the same way.
+*   Finished HTML needs no interpreter: the R or Python version and the
+    packages of its manifest are not used, and the log says so. When the
+    page is at the top of the bundle, everything in the bundle is served,
+    `manifest.json` and the generated `openseat.toml` included; neither
+    holds a secret. When it is in a directory, only that directory is
+    served, and the log counts the files outside it.
+*   What the manifest asks for and the Hub does not do (a Quarto version
+    other than the operator's, parameters, a content category) is logged
+    and otherwise ignored.
 
 The extension is an optional part of the Hub, off by default; a Hub
 built without it (the Cargo feature `connect`) refuses to start with it

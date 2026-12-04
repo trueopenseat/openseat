@@ -970,13 +970,14 @@ impl openseat_types::ports::MailSender for Unusable {
 }
 
 /// Gives the deployer the converters of the extensions that are on: a
-/// foreign bundle of another format is `foreign.format_unknown`. The
-/// Connect converter has no `static` type to convert to before 3b.2.
+/// foreign bundle of another format is `foreign.format_unknown`. The Hub
+/// has the built-in `static` type, so Connect's finished HTML is converted
+/// to it.
 fn register_converters(config: &HubConfig, deployer: &Deployer<SqliteStore>) {
     #[cfg(feature = "connect")]
     if config.extensions.connect.enabled {
         deployer.add_converter(Arc::new(
-            openseat_ext_connect::convert::ConnectConverter::new().with_static_type(false),
+            openseat_ext_connect::convert::ConnectConverter::new().with_static_type(true),
         ));
     }
     #[cfg(not(feature = "connect"))]

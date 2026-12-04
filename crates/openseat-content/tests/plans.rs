@@ -350,6 +350,7 @@ fn the_default_registry_holds_every_built_in_type_and_each_is_confirmed() {
             "script-r",
             "shiny-python",
             "shiny-r",
+            "static",
             "streamlit"
         ]
     );
@@ -531,7 +532,7 @@ fn an_unknown_type_is_refused_with_the_known_ones_listed() {
         assert_eq!(e.code, ErrorCode::PlanUnknownType, "{name:?}");
         assert!(e.message.contains(
             "`fastapi`, `plumber`, `quarto`, `rmarkdown`, `script-bash`, `script-python`, \
-                 `script-r`, `shiny-python`, `shiny-r`, `streamlit`"
+                 `script-r`, `shiny-python`, `shiny-r`, `static`, `streamlit`"
         ));
         assert!(!e.message.contains('\n'));
     }

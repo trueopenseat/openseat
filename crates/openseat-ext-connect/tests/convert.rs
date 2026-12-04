@@ -580,12 +580,203 @@ fn the_manifest_itself_is_checked() {
     }
 }
 
+fn static_site(
+    metadata: serde_json::Value,
+    others: &[(&str, &str)],
+) -> Result<Conversion, Refusal> {
+    let manifest = serde_json::json!({
+        "version": 1,
+        "metadata": metadata,
+        "files": files_of(others),
+    });
+    run(
+        ConnectConverter::new().with_static_type(true),
+        &bundle(&manifest, others),
+    )
+}
+
+#[test]
+fn finished_html_is_served_from_the_directory_of_its_page() {
+    // The recorded bundles: the whole bundle is served, and the log says
+    // that the manifest and the project file are served with it.
+    for name in ["py-static", "r-static"] {
+        let c = run(
+            ConnectConverter::new().with_static_type(true),
+            &fixture(name),
+        )
+        .unwrap();
+        let p = project(&c);
+        assert_eq!(p.space.content_type, "static", "{name}");
+        assert_eq!(p.runtime["directory"], ".", "{name}");
+        assert_eq!(p.runtime["index"], "index.html", "{name}");
+        assert!(
+            c.notes
+                .iter()
+                .any(|n| n.contains("manifest.json and the generated openseat.toml")),
+            "{name}: {:?}",
+            c.notes
+        );
+        assert!(c.add_files.iter().all(|(path, _)| path == "openseat.toml"));
+    }
+    // R's manifest carries the R version; finished pages do not use it.
+    let c = run(
+        ConnectConverter::new().with_static_type(true),
+        &fixture("r-static"),
+    )
+    .unwrap();
+    assert!(
+        c.notes.iter().any(|n| n.contains("without an interpreter")),
+        "{:?}",
+        c.notes
+    );
+
+    // A page below the top: its directory is served, with the page as
+    // the index; what lies outside it is kept and the log says it is not
+    // served.
+    let files = [
+        ("site/report.html", "<p>r</p>"),
+        ("site/img/a.svg", "<svg/>"),
+        ("notes.txt", "n"),
+    ];
+    let c = static_site(
+        serde_json::json!({"appmode": "static", "primary_html": "./site/report.html"}),
+        &files,
+    )
+    .unwrap();
+    assert_eq!(c.type_settings["directory"], "site");
+    assert_eq!(c.type_settings["index"], "report.html");
+    assert_eq!(
+        c.keep_files,
+        [
+            "manifest.json",
+            "notes.txt",
+            "site/img/a.svg",
+            "site/report.html"
+        ]
+    );
+    assert!(
+        c.notes
+            .iter()
+            .any(|n| n.contains("only the files below `site` are served; 1 listed files")),
+        "{:?}",
+        c.notes
+    );
+    assert!(!c.notes.iter().any(|n| n.contains("without an interpreter")));
+    // Publisher names the page in `entrypoint` alone.
+    let c = static_site(
+        serde_json::json!({"appmode": "static", "entrypoint": "site/report.html"}),
+        &files,
+    )
+    .unwrap();
+    assert_eq!(c.type_settings["directory"], "site");
+}
+
+#[test]
+fn the_page_of_finished_html_is_checked_as_every_path_of_a_manifest() {
+    let files = [("index.html", ""), ("a b.html", ""), ("-x.html", "")];
+    for (page, field) in [
+        ("../index.html", "metadata.primary_html"),
+        ("/etc/passwd", "metadata.primary_html"),
+        ("site/../../index.html", "metadata.primary_html"),
+        ("-x.html", "metadata.primary_html"),
+        ("a b.html", "metadata.primary_html"),
+        ("missing.html", "metadata.primary_html"),
+        (".openseat/x.html", "metadata.primary_html"),
+    ] {
+        let r = refused(
+            static_site(
+                serde_json::json!({"appmode": "static", "primary_html": page}),
+                &files,
+            ),
+            codes::MANIFEST_INVALID,
+        );
+        assert_eq!(r.detail.as_deref(), Some(field), "{page}");
+    }
+    // An entry point is checked the same way.
+    let r = refused(
+        static_site(
+            serde_json::json!({"appmode": "static", "entrypoint": "../x.html"}),
+            &files,
+        ),
+        codes::MANIFEST_INVALID,
+    );
+    assert_eq!(r.detail.as_deref(), Some("metadata.entrypoint"));
+    // A manifest that names no page.
+    let r = refused(
+        static_site(serde_json::json!({"appmode": "static"}), &files),
+        codes::MANIFEST_INVALID,
+    );
+    assert!(r.message.contains("names no page"), "{}", r.message);
+}
+
+#[test]
+fn r_markdown_renders_the_document_the_manifest_names() {
+    let renv = (
+        "renv.lock",
+        r#"{"R": {"Version": "4.3.3"}, "Packages": {}}"#,
+    );
+    let rmd = |metadata: serde_json::Value, others: &[(&str, &str)]| {
+        let manifest = serde_json::json!({
+            "version": 1, "platform": "4.3.3",
+            "metadata": metadata,
+            "files": files_of(others),
+        });
+        run(ConnectConverter::new(), &bundle(&manifest, others))
+    };
+    let files = [("a.Rmd", ""), ("b.Rmd", ""), renv];
+    let c = rmd(
+        serde_json::json!({"appmode": "rmd-static", "primary_rmd": "b.Rmd"}),
+        &files,
+    )
+    .unwrap();
+    assert_eq!(c.content_type, "rmarkdown");
+    assert_eq!(c.type_settings["input"], "b.Rmd");
+    assert_eq!(c.interpreter, Some(("r".to_owned(), "4.3.3".to_owned())));
+    assert_eq!(c.lock, Lock::InBundle("renv.lock".to_owned()));
+    // Without `primary_rmd`, the entry point.
+    let c = rmd(
+        serde_json::json!({"appmode": "rmd-static", "entrypoint": "a.Rmd"}),
+        &files,
+    )
+    .unwrap();
+    assert_eq!(c.type_settings["input"], "a.Rmd");
+    // Parameters are not offered: the log says the defaults are used.
+    let c = rmd(
+        serde_json::json!({"appmode": "rmd-static", "primary_rmd": "a.Rmd", "has_parameters": true}),
+        &files,
+    )
+    .unwrap();
+    assert!(
+        c.notes
+            .iter()
+            .any(|n| n.contains("renders it with their defaults")),
+        "{:?}",
+        c.notes
+    );
+    // Neither: no document is named.
+    let r = refused(
+        rmd(serde_json::json!({"appmode": "rmd-static"}), &files),
+        codes::MANIFEST_INVALID,
+    );
+    assert_eq!(r.detail.as_deref(), Some("metadata.primary_rmd"));
+    // An R document without renv.lock and packages has nothing to restore.
+    refused(
+        rmd(
+            serde_json::json!({"appmode": "rmd-static", "primary_rmd": "a.Rmd"}),
+            &[("a.Rmd", "")],
+        ),
+        codes::LOCKFILE_MISSING,
+    );
+}
+
 #[test]
 fn unknown_modes_are_refused_with_the_modes_that_work() {
     for mode in [
         "python-dash",
         "jupyter-static",
         "shiny-rmd",
+        "quarto-shiny",
+        "jupyter-voila",
         "tensorflow-saved-model",
         "mode\"\n[x]",
     ] {
@@ -597,6 +788,16 @@ fn unknown_modes_are_refused_with_the_modes_that_work() {
         assert!(r.message.contains("python-fastapi"), "{}", r.message);
         assert!(r.message.contains("rmd-static"), "{}", r.message);
         assert!(!r.message.contains('\n'), "{}", r.message);
+        // The Hub's converter has the `static` type, and lists its mode.
+        let r = refused(
+            run(
+                ConnectConverter::new().with_static_type(true),
+                &bundle(&manifest, &[]),
+            ),
+            codes::MODE_UNSUPPORTED,
+        );
+        assert!(r.message.ends_with(", static"), "{}", r.message);
+        assert!(r.message.contains("quarto-static"), "{}", r.message);
     }
 }
 
