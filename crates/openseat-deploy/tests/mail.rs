@@ -728,7 +728,16 @@ async fn a_full_outbox_takes_no_more_rows_and_says_so_once_an_hour() {
     let full = run_once(hub, space.id, RunBehaviour::succeeds(&[])).await;
     assert_eq!(full.state, RunState::Succeeded);
     assert!(outbox(hub, full.id).await.is_empty());
-    let event = hub.events.last("mail.rate_limited").unwrap();
+    // The event is written after the run is over: give it a moment.
+    let mut event = hub.events.last("mail.rate_limited");
+    for _ in 0..200 {
+        if event.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        event = hub.events.last("mail.rate_limited");
+    }
+    let event = event.expect("the full outbox is reported");
     assert_eq!(event.space_id, Some(space.id));
     assert_eq!(event.detail["run"], full.id.to_string());
     assert_eq!(event.detail["dropped"], list.len());
