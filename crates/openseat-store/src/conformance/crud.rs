@@ -2974,7 +2974,10 @@ pub async fn foreign_bundles<S: Store>(store: &S) {
         store.held_foreign_bundle(sales.id).await.unwrap(),
         Some(two.clone())
     );
-    assert_eq!(store.list_foreign_bundles().await.unwrap(), [two.clone()]);
+    assert_eq!(
+        store.list_foreign_bundles().await.unwrap(),
+        std::slice::from_ref(&two)
+    );
     let mut nowhere = held(3);
     nowhere.space_id = SpaceId::new();
     assert_eq!(
