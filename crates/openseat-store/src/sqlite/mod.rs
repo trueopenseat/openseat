@@ -11,6 +11,7 @@ mod integrations;
 mod leases;
 mod providers;
 mod runs;
+mod schedules;
 mod sessions;
 mod spaces;
 
@@ -54,6 +55,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         8,
         include_str!("../../migrations/sqlite/0008_hub_socket.sql"),
+    ),
+    (
+        9,
+        include_str!("../../migrations/sqlite/0009_scheduler.sql"),
     ),
 ];
 
