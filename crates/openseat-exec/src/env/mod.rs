@@ -387,6 +387,31 @@ pub trait BuildRunner: Send + Sync {
     }
 }
 
+/// A task that ends when its owner is dropped: the follower of a build's
+/// log must not outlive a build whose caller gave up.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn spawn(work: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self(Some(tokio::spawn(work)))
+    }
+
+    async fn stop(mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
 /// The key of a resolution's output directory: never the key of an
 /// environment, and the same for one id at every attempt, so that what a
 /// crash left can be found again.
@@ -923,7 +948,9 @@ impl EnvBuilder {
         logs::append_line(
             log_path,
             &format!(
-                "choosing package versions with uv for {} {}",
+                "choosing package versions with uv for Python {}, with the server's \
+                 interpreter {} ({})",
+                request.python,
                 interpreter.path.display(),
                 interpreter.version
             ),
@@ -964,7 +991,7 @@ impl EnvBuilder {
             let mut stream = logs::read(log_path, 0, true);
             let sink = sink.clone();
             let forwarded = Arc::clone(&forwarded);
-            tokio::spawn(async move {
+            AbortOnDrop::spawn(async move {
                 while let Some(line) = stream.next().await {
                     sink.line(&line.text);
                     forwarded.store(line.next_offset, Ordering::SeqCst);
@@ -973,8 +1000,7 @@ impl EnvBuilder {
         };
         let outcome = runner.resolve(&job, &interpreter.version).await;
         let report = proxy.stop().await;
-        follower.abort();
-        let _ = follower.await;
+        follower.stop().await;
         let mut rest = logs::read(log_path, forwarded.load(Ordering::SeqCst), false);
         while let Some(line) = rest.next().await {
             sink.line(&line.text);
@@ -1000,9 +1026,8 @@ impl EnvBuilder {
                     let last: Vec<&str> = tail.lines().rev().take(12).collect();
                     let last: Vec<&str> = last.into_iter().rev().collect();
                     error.message = format!(
-                        "uv could not choose versions for the package file. A package \
-                         that has no wheel and needs a build to be resolved is not \
-                         accepted. uv's message:\n{}",
+                        "uv could not choose versions for the package file. uv's \
+                         message:\n{}",
                         last.join("\n")
                     );
                 }
@@ -1092,7 +1117,7 @@ impl EnvBuilder {
             let mut stream = logs::read(log_path, 0, true);
             let sink = sink.clone();
             let forwarded = Arc::clone(&forwarded);
-            tokio::spawn(async move {
+            AbortOnDrop::spawn(async move {
                 while let Some(line) = stream.next().await {
                     sink.line(&line.text);
                     forwarded.store(line.next_offset, Ordering::SeqCst);
@@ -1101,8 +1126,7 @@ impl EnvBuilder {
         };
         let outcome = runner.run(&job).await;
         let report = proxy.stop().await;
-        follower.abort();
-        let _ = follower.await;
+        follower.stop().await;
         let mut rest = logs::read(log_path, forwarded.load(Ordering::SeqCst), false);
         while let Some(line) = rest.next().await {
             sink.line(&line.text);
@@ -2311,7 +2335,13 @@ mod tests {
         let lines = lines.lock().unwrap().join("\n");
         assert!(lines.contains("choosing package versions"), "{lines}");
         assert!(
-            lines.contains("pip compile requirements.txt --format pylock.toml --python /usr/bin/python3 --python-version 3.13 --no-build"),
+            lines.contains("pip compile requirements.txt --format pylock.toml --python /usr/bin/python3 --python-version 3.13 --no-header -o"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains(
+                "for Python 3.13.1, with the server's interpreter /usr/bin/python3 (3.13)"
+            ),
             "{lines}"
         );
         assert!(!layout.build(request.id).exists());
@@ -2344,6 +2374,30 @@ mod tests {
         assert_eq!(err.code, ErrorCode::RestoreTimeout, "{err:?}");
         assert!(began.elapsed() < Duration::from_secs(20));
         assert!(!layout.environment(&resolve_key(request.id)).exists());
+    }
+
+    /// A caller that gives up drops the resolution: its command is
+    /// killed, and `discard_resolution` removes what it left.
+    #[tokio::test]
+    async fn a_resolution_given_up_is_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (builder, layout) = resolver(dir.path(), "slow");
+        let request = resolve_request();
+        let given_up = tokio::time::timeout(
+            Duration::from_millis(300),
+            builder.resolve(&request, LogSink::discard(), &LocalRunner),
+        )
+        .await;
+        assert!(given_up.is_err(), "the stand-in waits");
+        assert!(
+            layout.build(request.id).exists(),
+            "left by the dropped call"
+        );
+        builder.discard_resolution(request.id).unwrap();
+        assert!(!layout.build(request.id).exists());
+        assert!(!layout.environment(&resolve_key(request.id)).exists());
+        // Again, with nothing left: it is idempotent.
+        builder.discard_resolution(request.id).unwrap();
     }
 
     #[tokio::test]

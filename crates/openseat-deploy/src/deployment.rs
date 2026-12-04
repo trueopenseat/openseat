@@ -866,8 +866,10 @@ impl<S: Store + 'static> Deployer<S> {
                         ErrorCode::ForeignConvertTimeout,
                         format!(
                             "converting the archive took longer than {} seconds and was given \
-                             up; the archive is still held. Leave out files the content does \
-                             not need and publish again; if a small archive takes this long, \
+                             up; the archive is still held. Most of that time goes to choosing \
+                             package versions for a bundle without a lockfile: pin the \
+                             versions in the package file (such as `fastapi==0.115.0`), or \
+                             send a lockfile, and publish again; if it happens every time, \
                              tell the operator",
                             limit.as_secs()
                         ),
@@ -1777,6 +1779,46 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(true)
     }
 
+    /// Removes what the resolution of a foreign deployment left, if it
+    /// left anything. Idempotent.
+    async fn discard_resolution_of(&self, id: DeploymentId) {
+        let resolution = crate::foreign::resolution_id(id);
+        if let Err(e) = self.inner.environments.discard_resolution(resolution).await {
+            tracing::warn!(
+                deployment = %id,
+                "what an interrupted resolution left was not removed: {e}"
+            );
+        }
+    }
+
+    /// Deployments of foreign bundles that are over, not running here,
+    /// and whose resolution's scratch directory is still there.
+    async fn leftover_resolutions(&self) -> Vec<DeploymentId> {
+        let inner = &self.inner;
+        let builds = inner.layout.data_dir().join("builds");
+        let names = tokio::task::spawn_blocking(move || {
+            read_dir(&builds)
+                .into_iter()
+                .filter_map(|path| path.file_name()?.to_str()?.parse::<DeploymentId>().ok())
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        let mut found = Vec::new();
+        for id in names {
+            if locked(&inner.running).contains_key(&id) {
+                continue;
+            }
+            if let Ok(Some(row)) = inner.store.deployment(id).await
+                && row.foreign_bundle_id.is_some()
+                && row.state.is_terminal()
+            {
+                found.push(id);
+            }
+        }
+        found
+    }
+
     /// Puts right what a Hub that stopped half-way left behind. Call it
     /// once at start, before anything is deployed: every deployment and
     /// change that was not over is marked `failed` with
@@ -1793,19 +1835,20 @@ impl<S: Store + 'static> Deployer<S> {
             let id = row.id;
             // A conversion that was cut off may have left a resolution:
             // its unit, its scratch and its output directories.
-            let converting = row.state == DeploymentState::Converting;
+            let foreign = row.foreign_bundle_id.is_some();
             if self.mark_interrupted(row).await? {
                 report.deployments.push(id);
-                if converting {
-                    let resolution = crate::foreign::resolution_id(id);
-                    if let Err(e) = inner.environments.discard_resolution(resolution).await {
-                        tracing::warn!(
-                            deployment = %id,
-                            "what an interrupted resolution left was not removed: {e}"
-                        );
-                    }
+                if foreign {
+                    self.discard_resolution_of(id).await;
                 }
             }
+        }
+        // A foreign deployment that ended (failed or cancelled) while its
+        // resolution ran removes what it left in a task of its own, which
+        // a stop of the Hub may have cut off. Its scratch directory, named
+        // by the deployment, is still there then.
+        for id in self.leftover_resolutions().await {
+            self.discard_resolution_of(id).await;
         }
         for change in inner.store.list_unfinished_changes().await? {
             if locked(&inner.changes).contains_key(&change.id) {

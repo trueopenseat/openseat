@@ -87,7 +87,6 @@ fn with_port(host: &str, port: Option<u16>) -> String {
     }
 }
 
-/// The Hub's own origin, for example `https://hub.example.com`.
 /// Whether this build has the Posit Connect extension (the Cargo feature
 /// `connect`).
 pub const HAS_CONNECT: bool = cfg!(feature = "connect");
@@ -104,6 +103,7 @@ pub fn extension_problem(config: &HubConfig) -> Option<String> {
     })
 }
 
+/// The Hub's own origin, for example `https://hub.example.com`.
 pub fn hub_origin(config: &HubConfig) -> String {
     format!(
         "{}://{}",

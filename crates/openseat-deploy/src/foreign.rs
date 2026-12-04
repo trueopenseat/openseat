@@ -189,6 +189,87 @@ pub(crate) fn resolution_id(deployment: DeploymentId) -> BuildId {
     BuildId::from_uuid(deployment.as_uuid())
 }
 
+/// The first line of a `pylock.toml` the Hub resolved: the hash of what
+/// it was resolved from (the package file's bytes and any requirements
+/// the converter added) and the Python version asked for. Only a lockfile
+/// that carries the line of the same input is used again; a hand-written
+/// lockfile of an ordinary bundle never is.
+pub fn resolution_mark(input: &str, python: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(input.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "# openseat: resolved from requirements sha256:{hex} for Python {}",
+        python.escape_default()
+    )
+}
+
+/// What a resolution reads: the package file, then the requirements the
+/// converter added, under a comment that says why.
+pub fn resolution_input(package_file: &str, add: &[String]) -> String {
+    let mut input = package_file.to_owned();
+    if add.is_empty() {
+        return input;
+    }
+    if !input.is_empty() && !input.ends_with('\n') {
+        input.push('\n');
+    }
+    input.push_str("# added by the Hub: the content type needs these and the bundle's format leaves them out\n");
+    for line in add {
+        input.push_str(line);
+        input.push('\n');
+    }
+    input
+}
+
+/// Removes what a deployment's resolution left when the work that runs
+/// it is dropped: the deployment was cancelled, its conversion timed out
+/// or failed. The removal runs as a task of its own, since a drop cannot
+/// wait; [`Deployer::recover`] removes what a stop of the Hub cut off.
+struct DiscardOnDrop {
+    environments: Option<Arc<dyn crate::Environments>>,
+    id: BuildId,
+}
+
+impl DiscardOnDrop {
+    fn new(environments: Arc<dyn crate::Environments>, id: BuildId) -> Self {
+        Self {
+            environments: Some(environments),
+            id,
+        }
+    }
+
+    /// Removes it now and waits for that.
+    async fn discard_now(mut self) {
+        if let Some(environments) = self.environments.take() {
+            discard(environments, self.id).await;
+        }
+    }
+
+    /// Nothing is left to remove.
+    fn disarm(mut self) {
+        self.environments = None;
+    }
+}
+
+impl Drop for DiscardOnDrop {
+    fn drop(&mut self) {
+        let Some(environments) = self.environments.take() else {
+            return;
+        };
+        let id = self.id;
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(discard(environments, id));
+        }
+    }
+}
+
+async fn discard(environments: Arc<dyn crate::Environments>, id: BuildId) {
+    if let Err(e) = environments.discard_resolution(id).await {
+        tracing::warn!(resolution = %id, "what a resolution left was not removed: {e}");
+    }
+}
+
 /// A failed resolution as the publisher is told: `connect.resolve_failed`
 /// with uv's message. Faults of the server keep their codes.
 fn resolve_failed(error: Error) -> Error {
@@ -622,10 +703,19 @@ impl<S: Store + 'static> Deployer<S> {
         if let Lock::ReusePythonOrResolve {
             package_file,
             python,
+            add_requirements,
         } = described.conversion.lock.clone()
         {
             let lockfile = self
-                .python_lock(space, &described, &package_file, &python, deployment, log)
+                .python_lock(
+                    space,
+                    &described,
+                    &package_file,
+                    &python,
+                    &add_requirements,
+                    deployment,
+                    log,
+                )
                 .await?;
             described
                 .conversion
@@ -658,13 +748,16 @@ impl<S: Store + 'static> Deployer<S> {
     /// version's when the package file's bytes and the Python version are
     /// those it was made from, else one resolved now. The package file is
     /// checked here before anything reads it: requirement lines and
-    /// comments only.
+    /// comments only. `add` are requirements the converter adds, which
+    /// are resolved with the package file and must pass the same check.
+    #[allow(clippy::too_many_arguments)]
     async fn python_lock(
         &self,
         space: &Space,
         described: &Described,
         package_file: &str,
         python: &str,
+        add: &[String],
         deployment: DeploymentId,
         log: &DeployLog,
     ) -> Result<String> {
@@ -693,14 +786,25 @@ impl<S: Store + 'static> Deployer<S> {
             .with_detail(serde_json::json!({ "line": number })));
         }
 
+        for line in add {
+            if line.contains('\n') || requirements::check(line).is_err() || line.trim().is_empty() {
+                return Err(internal(format!(
+                    "the converter adds `{}`, which is not a requirement line",
+                    line.escape_default()
+                )));
+            }
+        }
+        let input = resolution_input(&text, add);
+        let mark = resolution_mark(&input, python);
+
         if let Some(lockfile) = self
-            .active_python_lock(space, &package_file, text.as_bytes(), python)
+            .active_python_lock(space, &package_file, text.as_bytes(), python, &mark)
             .await
         {
             log.hub(&format!(
                 "the bundle carries no lockfile; {package_file} and Python {python} are those \
-                 of the active version, so its {PYLOCK} is used again. Change {package_file}, by \
-                 a comment if nothing else, to have versions chosen anew"
+                 the active version's {PYLOCK} was chosen for, so it is used again. Change \
+                 {package_file}, by a comment if nothing else, to have versions chosen anew"
             ));
             return Ok(lockfile);
         }
@@ -711,48 +815,69 @@ impl<S: Store + 'static> Deployer<S> {
              today ({}) for Python {python}, in the sandbox of a build",
             today.get(..10).unwrap_or(&today)
         ));
+        if !add.is_empty() {
+            log.hub(&format!(
+                "{} added, unpinned, to the packages of {package_file} for this choice; the \
+                 bundle's {package_file} is kept as it is",
+                add.join(", ")
+            ));
+        }
         let sink = {
             let log = log.clone();
             LogSink::new(move |line| log.line(LogStream::Stdout, line))
         };
+        let id = resolution_id(deployment);
         let request = ResolveRequest {
-            id: resolution_id(deployment),
-            requirements: text,
+            id,
+            requirements: input,
             python: python.to_owned(),
         };
-        let resolved = self
-            .inner
-            .environments
-            .resolve(request, sink)
-            .await
-            .map_err(resolve_failed)?;
+        // Whatever ends this work, nothing of the resolution stays: a
+        // cancelled or timed-out deployment drops it mid-way.
+        let guard = DiscardOnDrop::new(self.inner.environments.clone(), id);
+        let resolved = self.inner.environments.resolve(request, sink).await;
+        let resolved = match resolved {
+            Ok(resolved) => {
+                guard.disarm();
+                resolved
+            }
+            Err(e) => {
+                guard.discard_now().await;
+                return Err(resolve_failed(e));
+            }
+        };
         log.hub(&format!(
-            "versions chosen for {} {}:",
+            "versions chosen for Python {python}, with the server's interpreter {} ({}):",
             resolved.interpreter.path.display(),
             resolved.interpreter.version
         ));
         for line in chosen(&resolved.lockfile) {
             log.hub(&line);
         }
-        Ok(resolved.lockfile)
+        Ok(format!("{mark}\n{}", resolved.lockfile))
     }
 
     /// The active version's `pylock.toml`, if the version was made from a
-    /// package file of these bytes for this Python version.
+    /// package file of these bytes for this Python version: the bundle
+    /// holds the same package file, and its lockfile is one the Hub
+    /// resolved from the same input, which its first line, `mark`, says
+    /// ([`resolution_mark`]).
     async fn active_python_lock(
         &self,
         space: &Space,
         package_file: &str,
         package_bytes: &[u8],
         python: &str,
+        mark: &str,
     ) -> Option<String> {
         let version_id = space.active_version_id?;
         let version = self.inner.store.version(version_id).await.ok()??;
         let dir = self.inner.layout.bundle(space.id, version.bundle_id);
-        let (package_file, package_bytes, python) = (
+        let (package_file, package_bytes, python, mark) = (
             package_file.to_owned(),
             package_bytes.to_vec(),
             python.to_owned(),
+            mark.to_owned(),
         );
         tokio::task::spawn_blocking(move || {
             let bundle = UnpackedBundle::open(&dir).ok()?;
@@ -764,8 +889,8 @@ impl<S: Store + 'static> Deployer<S> {
             if project.runtime.get("python").map(String::as_str) != Some(python.as_str()) {
                 return None;
             }
-            let lockfile = bundle.read(PYLOCK, MAX_PYLOCK_BYTES)?;
-            String::from_utf8(lockfile).ok()
+            let lockfile = String::from_utf8(bundle.read(PYLOCK, MAX_PYLOCK_BYTES)?).ok()?;
+            (lockfile.lines().next() == Some(mark.as_str())).then_some(lockfile)
         })
         .await
         .ok()?
@@ -1296,6 +1421,7 @@ mod tests {
         assert!(refused(absent).message.contains("nowhere.txt"));
         let mut resolve = conversion();
         resolve.lock = Lock::ReusePythonOrResolve {
+            add_requirements: Vec::new(),
             package_file: "requirements.txt".into(),
             python: "3.12".into(),
         };

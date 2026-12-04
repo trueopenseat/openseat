@@ -85,10 +85,13 @@ struct Expect {
     keep: &'static [&'static str],
 }
 
-fn python_lock() -> Lock {
+/// The lock of a recorded Python bundle; `add` are the packages the Hub
+/// adds because Connect supplies them.
+fn python_lock(add: &[&str]) -> Lock {
     Lock::ReusePythonOrResolve {
         package_file: "requirements.txt".to_owned(),
         python: "3.13.18".to_owned(),
+        add_requirements: add.iter().map(|a| (*a).to_owned()).collect(),
     }
 }
 
@@ -100,7 +103,7 @@ fn the_recorded_bundles_of_both_clients_convert() {
             content_type: "fastapi",
             settings: &[("entrypoint", "app:app")],
             interpreter: Some(("python", "3.13.18")),
-            lock: python_lock(),
+            lock: python_lock(&["uvicorn"]),
             keep: &["app.py", "manifest.json", "requirements.txt"],
         },
         Expect {
@@ -108,7 +111,7 @@ fn the_recorded_bundles_of_both_clients_convert() {
             content_type: "shiny-python",
             settings: &[("entrypoint", "app:app")],
             interpreter: Some(("python", "3.13.18")),
-            lock: python_lock(),
+            lock: python_lock(&["uvicorn"]),
             keep: &["app.py", "manifest.json", "requirements.txt"],
         },
         Expect {
@@ -116,7 +119,7 @@ fn the_recorded_bundles_of_both_clients_convert() {
             content_type: "quarto",
             settings: &[("input", "report.qmd")],
             interpreter: Some(("python", "3.13.18")),
-            lock: python_lock(),
+            lock: python_lock(&[]),
             keep: &["manifest.json", "report.qmd", "requirements.txt"],
         },
         Expect {
@@ -796,8 +799,44 @@ fn the_python_package_file_is_checked() {
         c.lock,
         Lock::ReusePythonOrResolve {
             package_file: "deps/prod.txt".to_owned(),
-            python: "3.12.4".to_owned()
+            python: "3.12.4".to_owned(),
+            add_requirements: vec!["uvicorn".to_owned()],
         }
+    );
+    assert!(
+        c.notes.iter().any(|n| n.contains(
+            "deps/prod.txt does not list uvicorn, which Connect supplies itself and the \
+             content type `fastapi` needs"
+        )),
+        "{:?}",
+        c.notes
+    );
+    // A package file that lists the server, in any spelling, gets nothing.
+    let listed = [
+        APP,
+        ("requirements.txt", "fastapi\nUvicorn[standard]>=0.30\n"),
+    ];
+    let listing = python_manifest("python-fastapi", "app", &listed);
+    let c = run(ConnectConverter::new(), &bundle(&listing, &listed)).unwrap();
+    let Lock::ReusePythonOrResolve {
+        add_requirements, ..
+    } = &c.lock
+    else {
+        panic!("{:?}", c.lock);
+    };
+    assert!(add_requirements.is_empty());
+    assert!(!c.notes.iter().any(|n| n.contains("Connect supplies")));
+    // Streamlit needs no package of Connect's.
+    let streamlit = [
+        ("app.py", "import streamlit"),
+        ("requirements.txt", "streamlit\n"),
+    ];
+    let of_streamlit = python_manifest("python-streamlit", "app.py", &streamlit);
+    let c = run(ConnectConverter::new(), &bundle(&of_streamlit, &streamlit)).unwrap();
+    assert!(
+        matches!(&c.lock, Lock::ReusePythonOrResolve { add_requirements, .. } if add_requirements.is_empty()),
+        "{:?}",
+        c.lock
     );
     manifest["python"]["package_manager"]["package_file"] = "--output=/x".into();
     refused(

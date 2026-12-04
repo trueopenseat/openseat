@@ -13,7 +13,9 @@
 //! *   the suite's attempts on the filesystem view, the users, the socket
 //!     of a peer, the denied network and the restart all end refused;
 //! *   `fs_isolation`, `distinct_identity` and `survives_hub_restart` are
-//!     declared present.
+//!     declared present;
+//! *   a resolution (stage 3b) runs as a build unit and hands over its
+//!     `pylock.toml`, and one given up is removed with its unit.
 //!
 //! What depends on the host, and is reported loudly when it does not hold:
 //!
@@ -134,6 +136,82 @@ async fn the_systemd_backend_passes_the_conformance_suite() {
             );
         }
     }
+}
+
+/// A resolution (stage 3b) in the real build sandbox: `start_resolve`
+/// runs `uv pip compile` as a build unit through the build proxy, and
+/// `finish_build` hands the `pylock.toml` to the Hub; nothing of it is
+/// left. A resolution whose caller gives up is stopped and removed by
+/// `discard_resolution`. Reaches pypi.org, as the other host tests do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resolution_runs_in_the_build_sandbox_and_is_removed_when_given_up() {
+    use openseat_exec::backend::LogSink;
+    use openseat_exec::env::{ResolveRequest, resolve_key};
+    use openseat_types::id::BuildId;
+    use std::time::Duration;
+    if !should_run() {
+        return;
+    }
+    let host = Host::read();
+    let backend = host.backend();
+    let python = host.config.interpreters.python[0].version.clone();
+    let request = ResolveRequest {
+        id: BuildId::new(),
+        requirements: "# a comment\nidna==3.10\n".into(),
+        python: python.clone(),
+    };
+    let (sink, lines) = LogSink::collect();
+    let resolved = backend
+        .resolve(&request, sink)
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}\n{}", lines.lock().unwrap().join("\n")));
+    assert!(
+        resolved.lockfile.contains("name = \"idna\""),
+        "{}",
+        resolved.lockfile
+    );
+    assert!(
+        resolved.lockfile.contains("sha256"),
+        "{}",
+        resolved.lockfile
+    );
+    assert!(
+        !host.layout.build(request.id).exists(),
+        "the scratch directory"
+    );
+    assert!(
+        !host.layout.environment(&resolve_key(request.id)).exists(),
+        "the output directory"
+    );
+
+    // Given up while uv works: a package file that takes uv a while.
+    let slow = ResolveRequest {
+        id: BuildId::new(),
+        requirements: "fastapi\nuvicorn[standard]\npandas\nscipy\n".into(),
+        python,
+    };
+    let given_up = tokio::time::timeout(
+        Duration::from_millis(1500),
+        backend.resolve(&slow, LogSink::discard()),
+    )
+    .await;
+    backend
+        .discard_resolution(slow.id)
+        .await
+        .expect("what the resolution left is removed");
+    if given_up.is_ok() {
+        eprintln!("NOTE: the resolution ended before it was given up; only its removal was tried");
+    }
+    assert!(
+        !host.layout.build(slow.id).exists(),
+        "the scratch directory"
+    );
+    assert!(
+        !host.layout.environment(&resolve_key(slow.id)).exists(),
+        "the output directory"
+    );
+    // The unit is gone: discarding again finds nothing and succeeds.
+    backend.discard_resolution(slow.id).await.unwrap();
 }
 
 #[test]

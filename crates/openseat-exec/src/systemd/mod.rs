@@ -134,8 +134,12 @@ impl SystemdBackend {
         self.builder.resolve(request, log, &runner).await
     }
 
-    /// Removes what a resolution of this id left after a restart: its
-    /// unit is stopped and the helper removes its directories.
+    /// Removes what a resolution of this id left, after a restart or a
+    /// resolution that was given up: its unit is stopped, the helper
+    /// removes the directories that are still the unit's, and the Hub
+    /// those it owns already (an output directory handed over by
+    /// `finish_build`, scratch directories made before `prepare_build`).
+    /// Succeeds when there is nothing.
     pub async fn discard_resolution(&self, id: openseat_types::id::BuildId) -> Result<()> {
         let unit = build_unit(id);
         let _ = self.client.stop(&unit, Duration::ZERO).await;
@@ -146,11 +150,13 @@ impl SystemdBackend {
                 environment_key: crate::env::resolve_key(id),
             })
             .await;
-        match removed {
+        let removed = match removed {
             Ok(()) => Ok(()),
             Err(e) if e.is_not_found() => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+            Err(e) => Err(Error::from(e)),
+        };
+        let owned = self.builder.discard_resolution(id);
+        removed.and(owned)
     }
 
     fn status_of(&self, instance: &InstanceId, info: &UnitInfo) -> Status {
@@ -660,12 +666,14 @@ impl BuildRunner for HelperRunner {
         if let Err(e) = started {
             cleanup().await;
             return Err(if e.is_older_helper() {
+                // The server's fault, not the publisher's: the code is the
+                // operator's.
                 Error::new(
-                    ErrorCode::RestorePackageBuildFailed,
+                    ErrorCode::PlanToolUnavailable,
                     format!(
-                        "this server's openseat-helper is of an earlier release and cannot \
-                         choose package versions ({e}). The operator installs the helper of \
-                         the Hub's release"
+                        "this server cannot choose package versions for the bundle: its \
+                         openseat-helper is of an earlier release ({e}). The operator \
+                         upgrades the helper to the Hub's release"
                     ),
                 )
             } else {
@@ -699,13 +707,18 @@ impl BuildRunner for HelperRunner {
         };
         let _ = self.client.stop(&unit, Duration::ZERO).await;
         if outcome == BuildOutcome::Succeeded {
-            self.client
+            let finished = self
+                .client
                 .perform(Operation::FinishBuild {
                     build_id: job.build_id,
                     environment_key: key.clone(),
                 })
-                .await
-                .map_err(Error::from)?;
+                .await;
+            if let Err(e) = finished {
+                // What the helper did not hand over is still the unit's.
+                cleanup().await;
+                return Err(e.into());
+            }
         } else {
             cleanup().await;
         }
@@ -1886,6 +1899,90 @@ mod tests {
             .unwrap_err();
         assert!(began.elapsed() < Duration::from_secs(10));
         assert!(err.message.contains("earlier release"), "{}", err.message);
+        assert!(
+            err.message.contains("upgrades the helper"),
+            "{}",
+            err.message
+        );
+        // The server's fault: not the publisher's `connect.resolve_failed`.
+        assert_eq!(err.code, ErrorCode::PlanToolUnavailable, "{err:?}");
+    }
+
+    /// A resolution whose caller gave up (a cancelled or timed-out
+    /// deployment) leaves its unit running; `discard_resolution` stops it
+    /// and has the helper remove its directories.
+    #[tokio::test]
+    async fn a_resolution_given_up_is_stopped_and_removed_by_discarding_it() {
+        let f = fixture(UnitState::Active);
+        let backend = resolving_backend(&f, &f.helper.socket);
+        let request = crate::env::ResolveRequest {
+            id: BuildId::new(),
+            requirements: "idna==3.10\n".into(),
+            python: "3.13".into(),
+        };
+        let given_up = tokio::time::timeout(
+            Duration::from_millis(600),
+            backend.resolve(&request, LogSink::discard()),
+        )
+        .await;
+        assert!(given_up.is_err(), "the unit is still running");
+        assert_eq!(f.units.lock().unwrap().len(), 1, "left running");
+        backend.discard_resolution(request.id).await.unwrap();
+        assert!(f.units.lock().unwrap().is_empty(), "the unit was stopped");
+        let operations = f.helper.operations();
+        assert_eq!(operations[operations.len() - 2..], ["stop", "remove_build"]);
+        // Again: nothing is left, and that is no error.
+        backend.discard_resolution(request.id).await.unwrap();
+    }
+
+    /// An output directory `finish_build` already handed to the Hub is
+    /// the Hub's to remove: the helper does not touch it.
+    #[tokio::test]
+    async fn discarding_a_resolution_removes_an_output_directory_the_hub_owns() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture(UnitState::Exited);
+        let id = BuildId::new();
+        let out = f.layout.environment(&crate::env::resolve_key(id));
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("pylock.toml"), "lock-version = \"1.0\"\n").unwrap();
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o555)).unwrap();
+        f.backend.discard_resolution(id).await.unwrap();
+        assert!(!out.exists());
+    }
+
+    /// A hand-over that fails leaves the unit's directories: they are
+    /// removed at once.
+    #[tokio::test]
+    async fn a_resolution_whose_hand_over_fails_is_removed() {
+        let f = fixture(UnitState::Exited);
+        let refusing = FakeHelper::start(Arc::new(|request: &Request| match &request.operation {
+            Operation::UnitStatus { unit: name } => Outcome::Ok {
+                reply: Reply::Unit {
+                    unit: unit(name, UnitState::Exited),
+                },
+            },
+            Operation::FinishBuild { .. } => Outcome::Error {
+                code: HelperErrorCode::Refused,
+                message: "a file of the output is a link".into(),
+            },
+            _ => Outcome::Ok { reply: Reply::Done },
+        }));
+        let backend = resolving_backend(&f, &refusing.socket);
+        let request = crate::env::ResolveRequest {
+            id: BuildId::new(),
+            requirements: "idna==3.10\n".into(),
+            python: "3.13".into(),
+        };
+        let err = backend
+            .resolve(&request, LogSink::discard())
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("is a link"), "{}", err.message);
+        let operations = refusing.operations();
+        assert_eq!(
+            operations[operations.len() - 2..],
+            ["finish_build", "remove_build"]
+        );
     }
 
     #[tokio::test]

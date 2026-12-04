@@ -10,6 +10,7 @@
 mod common;
 
 use common::*;
+use openseat_deploy::DeployConfig;
 use openseat_deploy::deployment::DeployFrom;
 use openseat_exec::env::{BuildSettings, resolve_key};
 use openseat_store::model::{Deployment, DeploymentState, Space};
@@ -32,6 +33,8 @@ const PYLOCK: &str = include_str!("../../openseat-exec/tests/fixtures/pylock/pyl
 /// from `requirements.txt`.
 struct PythonConverter {
     python: String,
+    /// Requirements the converter adds, as Connect's adds `uvicorn`.
+    add: Vec<String>,
 }
 
 impl ForeignConverter for PythonConverter {
@@ -49,6 +52,7 @@ impl ForeignConverter for PythonConverter {
             lock: Lock::ReusePythonOrResolve {
                 package_file: "requirements.txt".into(),
                 python: self.python.clone(),
+                add_requirements: self.add.clone(),
             },
             notes: Vec::new(),
         })
@@ -70,6 +74,7 @@ fn fake_uv(dir: &Path) -> PathBuf {
          [ \"$1 $2\" = \"pip compile\" ] || {{ echo \"not in this test: $*\" >&2; exit 3; }}\n\
          [ \"$UV_NO_CONFIG\" = 1 ] || exit 7\n\
          touch {dir}/called\n\
+         cp requirements.txt {dir}/read\n\
          case $(cat {dir}/mode) in\n\
          fail) echo 'error: No solution found when resolving dependencies: nosuchpkg' >&2; exit 1;;\n\
          wait) i=0; while [ ! -f {dir}/go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done;;\n\
@@ -90,6 +95,10 @@ struct World {
 
 impl World {
     async fn new(timeout: Duration) -> Self {
+        Self::with(timeout, config(), Vec::new()).await
+    }
+
+    async fn with(timeout: Duration, config: DeployConfig, add: Vec<String>) -> Self {
         let first = Hub::new().await;
         let uv_dir = tempfile::tempdir().unwrap();
         let settings = BuildSettings {
@@ -97,11 +106,20 @@ impl World {
             timeout,
             ..build_settings()
         };
-        let hub = Hub::on_with_settings(first.host.clone(), config(), settings);
+        let hub = Hub::on_with_settings(first.host.clone(), config, settings);
         hub.deployer.add_converter(Arc::new(PythonConverter {
             python: python_version(),
+            add,
         }));
         Self { hub, uv_dir }
+    }
+
+    fn uncalled(&self) {
+        let _ = std::fs::remove_file(self.uv_dir.path().join("called"));
+    }
+
+    fn package_file_read(&self) -> String {
+        std::fs::read_to_string(self.uv_dir.path().join("read")).unwrap_or_default()
     }
 
     fn mode(&self, mode: &str) {
@@ -151,6 +169,16 @@ fn nothing_left(hub: &Hub, deployment: &Deployment) {
     );
 }
 
+/// Waits until what the deployment's resolution left is gone: a dropped
+/// resolution is removed by a task of its own.
+async fn until_nothing_left(hub: &Hub, deployment: &Deployment) {
+    let id = BuildId::from_uuid(deployment.id.as_uuid());
+    hub.until("the resolution to be removed", || async {
+        !hub.layout.build(id).exists() && !hub.layout.environment(&resolve_key(id)).exists()
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resolution_writes_the_lockfile_into_the_converted_bundle_and_the_log() {
     let world = World::new(Duration::from_secs(60)).await;
@@ -167,9 +195,11 @@ async fn a_resolution_writes_the_lockfile_into_the_converted_bundle_and_the_log(
     );
     let bundle = ended.bundle_id.expect("a converted bundle");
     let stored = hub.layout.bundle(space.id, bundle);
+    // uv's lockfile, under the line that says what it was resolved from.
+    let mark = openseat_deploy::foreign::resolution_mark("idna==3.10\n", &python_version());
     assert_eq!(
         std::fs::read_to_string(stored.join("pylock.toml")).unwrap(),
-        PYLOCK
+        format!("{mark}\n{PYLOCK}")
     );
     let lines = hub.log_lines(ended.id).join("\n");
     assert!(
@@ -273,13 +303,10 @@ async fn a_restart_during_a_resolution_interrupts_it_and_removes_what_it_left() 
     std::fs::write(world.uv_dir.path().join("go"), "").unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_active_versions_lockfile_is_used_again_for_the_same_package_file() {
-    let world = World::new(Duration::from_secs(60)).await;
-    let hub = &world.hub;
-    let space = hub.space("sales").await;
-    // An active version made from this package file, for this Python,
-    // with a lockfile of its own.
+/// Makes the space's active version an ordinary bundle with this
+/// `pylock.toml` beside `requirements.txt` "fastapi"; it runs from its
+/// `uv.lock`.
+async fn activate_with_pylock(hub: &Hub, space: &Space, pylock: &str) -> Space {
     let python = python_version();
     let project = format!(
         "schema_version = 1\n[space]\nname = \"sales\"\ntype = \"fastapi\"\n\
@@ -293,7 +320,7 @@ async fn the_active_versions_lockfile_is_used_again_for_the_same_package_file() 
                 ("main.py", MAIN_PY),
                 ("uv.lock", UV_LOCK),
                 ("requirements.txt", "fastapi\n"),
-                ("pylock.toml", PYLOCK),
+                ("pylock.toml", pylock),
             ],
         )
         .await;
@@ -309,17 +336,43 @@ async fn the_active_versions_lockfile_is_used_again_for_the_same_package_file() 
         "{:?}",
         hub.deployer.deployment_error(&first)
     );
+    hub.reload(space.id).await
+}
 
-    let space = hub.reload(space.id).await;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_active_versions_lockfile_is_used_again_only_when_the_hub_resolved_it() {
+    let world = World::new(Duration::from_secs(60)).await;
+    let hub = &world.hub;
+    let space = hub.space("sales").await;
+
+    // A resolution marks its lockfile with what it was resolved from.
+    let converted = world.deploy(&space, "fastapi\n").await;
+    let stored = hub.layout.bundle(space.id, converted.bundle_id.unwrap());
+    let marked = std::fs::read_to_string(stored.join("pylock.toml")).unwrap();
+    let mark = openseat_deploy::foreign::resolution_mark("fastapi\n", &python_version());
+    assert_eq!(marked, format!("{mark}\n{PYLOCK}"));
+
+    // A hand-written lockfile of an ordinary bundle, beside the same
+    // package file, is never used again.
+    let space = activate_with_pylock(hub, &space, PYLOCK).await;
     world.mode("fail");
+    world.uncalled();
+    let ended = world.deploy(&space, "fastapi\n").await;
+    let error = hub.deployer.deployment_error(&ended).unwrap();
+    assert_eq!(error.code, ErrorCode::ConnectResolveFailed, "{error:?}");
+    assert!(world.called(), "uv was not run");
+
+    // One the Hub resolved from the same package file and Python is.
+    let space = activate_with_pylock(hub, &space, &marked).await;
+    world.uncalled();
     let ended = world.deploy(&space, "fastapi\n").await;
     let lines = hub.log_lines(ended.id).join("\n");
-    assert!(lines.contains("its pylock.toml is used again"), "{lines}");
+    assert!(lines.contains("so it is used again"), "{lines}");
     assert!(!world.called(), "uv was run");
     let stored = hub.layout.bundle(space.id, ended.bundle_id.unwrap());
     assert_eq!(
         std::fs::read_to_string(stored.join("pylock.toml")).unwrap(),
-        PYLOCK
+        marked
     );
 
     // Another package file is resolved anew (and here fails).
@@ -327,4 +380,114 @@ async fn the_active_versions_lockfile_is_used_again_for_the_same_package_file() 
     let error = hub.deployer.deployment_error(&ended).unwrap();
     assert_eq!(error.code, ErrorCode::ConnectResolveFailed);
     assert!(world.called());
+}
+
+/// The requirements a converter adds are resolved with the package file,
+/// which the bundle keeps as it came; the log says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requirements_the_converter_adds_are_resolved_and_logged() {
+    let world = World::with(Duration::from_secs(60), config(), vec!["uvicorn".into()]).await;
+    let hub = &world.hub;
+    let space = hub.space("sales").await;
+    let ended = world.deploy(&space, "fastapi").await;
+    assert!(
+        ended.bundle_id.is_some(),
+        "{:?}",
+        hub.deployer.deployment_error(&ended)
+    );
+    let read = world.package_file_read();
+    assert!(read.starts_with("fastapi\n# added by the Hub"), "{read}");
+    assert!(read.ends_with("\nuvicorn\n"), "{read}");
+    let lines = hub.log_lines(ended.id).join("\n");
+    assert!(
+        lines.contains("uvicorn added, unpinned, to the packages of requirements.txt"),
+        "{lines}"
+    );
+    let stored = hub.layout.bundle(space.id, ended.bundle_id.unwrap());
+    assert_eq!(
+        std::fs::read_to_string(stored.join("requirements.txt")).unwrap(),
+        "fastapi"
+    );
+    let pylock = std::fs::read_to_string(stored.join("pylock.toml")).unwrap();
+    let mark = openseat_deploy::foreign::resolution_mark(&read, &python_version());
+    assert!(pylock.starts_with(&format!("{mark}\n")), "{pylock}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_resolution_is_stopped_and_removed() {
+    let world = World::new(Duration::from_secs(120)).await;
+    let hub = &world.hub;
+    let space = hub.space("sales").await;
+    world.mode("wait");
+    let begun = world.begin(&space, "idna\n").await;
+    hub.until("uv to be called", || async { world.called() })
+        .await;
+    let id = BuildId::from_uuid(begun.id.as_uuid());
+    assert!(hub.layout.build(id).exists());
+    hub.deployer.cancel_deployment(begun.id).await.unwrap();
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Cancelled);
+    until_nothing_left(hub, &ended).await;
+    // The archive stays for another try.
+    let held = ended.foreign_bundle_id.unwrap();
+    assert!(hub.store.foreign_bundle(held).await.unwrap().is_some());
+    std::fs::write(world.uv_dir.path().join("go"), "").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conversion_past_its_time_limit_removes_its_resolution() {
+    let mut short = config();
+    short.timeouts.plan = Duration::from_secs(5);
+    short.timeouts.restore = Duration::from_secs(5);
+    let world = World::with(Duration::from_secs(120), short, Vec::new()).await;
+    let hub = &world.hub;
+    let space = hub.space("sales").await;
+    world.mode("wait");
+    let begun = world.begin(&space, "idna\n").await;
+    hub.until("uv to be called", || async { world.called() })
+        .await;
+    let ended = hub.finish_as_time_passes(begun.id).await;
+    let error = hub.deployer.deployment_error(&ended).unwrap();
+    assert_eq!(error.code, ErrorCode::ForeignConvertTimeout, "{error:?}");
+    assert!(
+        error.message.contains("choosing package versions"),
+        "{}",
+        error.message
+    );
+    until_nothing_left(hub, &ended).await;
+    std::fs::write(world.uv_dir.path().join("go"), "").unwrap();
+}
+
+/// What a cancelled deployment's resolution left when the Hub stopped
+/// before removing it is removed at the next start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_removes_what_a_cancelled_resolution_left() {
+    let world = World::new(Duration::from_secs(120)).await;
+    let hub = &world.hub;
+    let space = hub.space("sales").await;
+    world.mode("wait");
+    let begun = world.begin(&space, "idna\n").await;
+    hub.until("uv to be called", || async { world.called() })
+        .await;
+    hub.deployer.cancel_deployment(begun.id).await.unwrap();
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Cancelled);
+    until_nothing_left(hub, &ended).await;
+    std::fs::write(world.uv_dir.path().join("go"), "").unwrap();
+
+    // As if the Hub had stopped before its removal ran.
+    let id = BuildId::from_uuid(begun.id.as_uuid());
+    std::fs::create_dir_all(hub.layout.build(id).join("project")).unwrap();
+    let out = hub.layout.environment(&resolve_key(id));
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("pylock.toml"), PYLOCK).unwrap();
+
+    let next = Hub::on(hub.host.clone(), config());
+    let report = next.deployer.recover().await.unwrap();
+    assert!(report.deployments.is_empty(), "it was over already");
+    nothing_left(&next, &ended);
+    assert_eq!(
+        next.deployment(begun.id).await.state,
+        DeploymentState::Cancelled
+    );
 }

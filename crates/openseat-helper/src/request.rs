@@ -883,7 +883,8 @@ impl Helper {
     /// Starts the unit of a resolution: the sandbox of a build, with the
     /// build's directory and the output directory `prepare_build` made,
     /// and one command, `uv pip compile`, which the helper holds. The
-    /// package file is read and checked first: only requirement lines
+    /// package file is read and checked first, and the checked bytes are
+    /// written back as a file of root's, mode 0444: only requirement lines
     /// and comments reach uv.
     fn start_resolve(&self, operation: &Operation) -> Done<Reply> {
         let Operation::StartResolve {
@@ -936,6 +937,9 @@ impl Helper {
                 "line {number} of the package file {why}; only requirement lines are resolved"
             )));
         }
+        // uv reads exactly what was checked: the helper's own copy, which
+        // the build's user cannot change, in place of that user's file.
+        files::replace_with_own_file(&project, name, &content)?;
 
         let run_root = files::open_root(&policy.run_dir)?;
         let proxy_relative = Path::new("b").join(resolve_id.to_string());

@@ -3956,7 +3956,17 @@ fn a_resolution_reads_only_requirement_lines_and_runs_in_a_build_sandbox() {
     assert_eq!(argv[5..8], ["--", "relay", "3128"]);
     let compile = argv.iter().position(|a| a == "compile").unwrap();
     assert_eq!(argv[compile + 1], "requirements.txt");
-    assert!(argv.contains(&"--no-build".to_owned()));
+    assert!(!argv.contains(&"--no-build".to_owned()));
+    // What uv reads is the helper's copy of the checked bytes: root's,
+    // read-only, not the build user's file any more.
+    let meta = std::fs::symlink_metadata(&package_file).unwrap();
+    assert_eq!(meta.uid(), rustix::process::geteuid().as_raw());
+    assert_eq!(meta.mode() & 0o7777, 0o444);
+    assert_eq!(meta.nlink(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&package_file).unwrap(),
+        "fastapi==0.115.0\n"
+    );
     assert!(argv.contains(&out.join("pylock.toml").to_string_lossy().into_owned()));
 
     // A request of version 2 cannot name it.

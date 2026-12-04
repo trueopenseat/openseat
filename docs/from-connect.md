@@ -158,18 +158,28 @@ turned on ([configuration.md](./configuration.md#extensionsconnect)).
 Hub chooses the package versions in its `convert` phase: `uv pip compile`
 runs in the sandbox of a build, with its network rule, limits and time
 limit, and the operator's package index, and writes `pylock.toml` into the
-converted bundle. Nothing of the bundle is built or run, and a package
-that needs a build to be resolved is refused. The package file may hold
-only requirement lines such as `fastapi==0.115.0` and comments: an option
-line (`-r`, `-e`, `--index-url` and the rest), an option on a line such
-as `--hash`, a path, an address or a version-control reference is
-refused with `connect.requirements_unsupported` and the line. The
+converted bundle. Nothing of the bundle's own code runs; a package that
+has only a source archive is built in that sandbox to read its metadata,
+as the build that installs it would. The package file may hold
+only requirement lines such as `fastapi==0.115.0` and comments, in ASCII
+outside the comments: an option line (`-r`, `-e`, `--index-url` and the
+rest), an option on a line, a path, an address or a version-control
+reference is refused with `connect.requirements_unsupported` and the
+line. Hashes (`--hash`, as `pip-compile --generate-hashes` writes them)
+are refused too: the Hub pins every package's hash itself in the
+lockfile it makes. Connect supplies the server of FastAPI and Shiny for
+Python applications itself, so their package files often lack
+`uvicorn`, which the Hub's `fastapi` and `shiny-python` types need: the
+Hub then adds `uvicorn`, unpinned, to the packages it chooses versions
+for, says so in the log, and keeps the package file as it came. The
 deployment's log says that the versions were chosen that day and lists
 them; a failure is `connect.resolve_failed` with uv's message. When the
-package file and the Python version are those of the space's active
-version, its `pylock.toml` is used again; change the package file, by a
-comment if nothing else, to have versions chosen anew. A `uv.lock` or
-`pylock.toml` inside the bundle is not kept.
+package file and the Python version are those the space's active
+version's `pylock.toml` was chosen for by the Hub, that lockfile is used
+again; change the package file, by a comment if nothing else, to have
+versions chosen anew. A lockfile written by hand into an ordinary bundle
+is never used this way. A `uv.lock` or `pylock.toml` inside the bundle
+is not kept.
 
 ### A token for Connect's clients
 

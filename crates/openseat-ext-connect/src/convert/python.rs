@@ -22,13 +22,56 @@ fn unsupported(message: String, detail: Option<String>) -> Refusal {
     refusal(codes::REQUIREMENTS_UNSUPPORTED, message, detail)
 }
 
+/// Packages a Hub type checks for in the lockfile when it plans, which a
+/// Connect bundle does not list because Connect supplies them itself: the
+/// ASGI server of `python-fastapi` and `python-shiny`. (`streamlit` checks
+/// for no package; a Quarto document's Jupyter kernel is the publisher's
+/// on Connect too.)
+pub(crate) fn supplied_by_connect(content_type: &str) -> &'static [&'static str] {
+    match content_type {
+        "fastapi" | "shiny-python" => &["uvicorn"],
+        _ => &[],
+    }
+}
+
+/// A package name as the index compares it (PEP 503): lower case, each
+/// run of `-`, `_` and `.` one `-`.
+fn normalised(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if "-_.".contains(c) {
+            if !out.ends_with('-') {
+                out.push('-');
+            }
+        } else {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// The names of the packages a checked package file lists, normalised.
+fn listed(text: &str) -> std::collections::BTreeSet<String> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim_start_matches(['\u{feff}', ' ', '\t']);
+            let end = line
+                .find(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c)))
+                .unwrap_or(line.len());
+            (end > 0 && !line.starts_with('#')).then(|| normalised(&line[..end]))
+        })
+        .collect()
+}
+
 /// The package file's path, checked: named by the manifest or the default,
 /// in requirements form, present, and holding only requirement lines.
+/// Returned with the packages of `wanted` it does not list.
 pub(crate) fn package_file(
     m: &Manifest,
     archive: &Archive<'_>,
     read: openseat_types::foreign::ReadFile<'_>,
-) -> Result<String, Refusal> {
+    wanted: &[&str],
+) -> Result<(String, Vec<String>), Refusal> {
     const FIELD: &str = "python.package_manager.package_file";
     let python = m.python.clone().unwrap_or_default();
     match python.package_manager.as_deref() {
@@ -99,5 +142,26 @@ pub(crate) fn package_file(
             Some(shown(&line)),
         ));
     }
-    Ok(path)
+    let present = listed(text);
+    let missing = wanted
+        .iter()
+        .filter(|name| !present.contains(&normalised(name)))
+        .map(|name| (*name).to_owned())
+        .collect();
+    Ok((path, missing))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listed_names_are_normalised() {
+        let names =
+            listed("\u{feff}# uvicorn\nUvicorn[standard]>=0.30\nzope.interface\n  Foo_Bar==1\n");
+        assert!(names.contains("uvicorn"));
+        assert!(names.contains("zope-interface"));
+        assert!(names.contains("foo-bar"));
+        assert_eq!(names.len(), 3);
+    }
 }

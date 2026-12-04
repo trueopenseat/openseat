@@ -9,7 +9,12 @@
 //! The first test runs a stand-in for uv. The second runs the real uv
 //! against the package index, as the `e2e_*` tests do: it needs uv on the
 //! `PATH`, Python at `/usr/local/bin/python3`, and a network that reaches
-//! `pypi.org` and `files.pythonhosted.org`.
+//! `pypi.org` and `files.pythonhosted.org`. Where one of them is missing
+//! it says which and passes without running (it is no host test).
+//!
+//! The recorded bundle's `requirements.txt` lists `fastapi` alone:
+//! Connect supplies the server. The conversion adds `uvicorn`, which the
+//! `fastapi` type needs, to the packages it chooses versions for.
 
 mod common;
 
@@ -50,6 +55,7 @@ fn fake_uv(dir: &Path) -> PathBuf {
              if [ \"$1\" = --version ]; then echo 'uv 0.0.0-test'; exit 0; fi\n\
              [ \"$1 $2\" = \"pip compile\" ] || {{ echo \"not in this test: $1 $2\" >&2; exit 3; }}\n\
              grep -qx fastapi requirements.txt || exit 4\n\
+             grep -qx uvicorn requirements.txt || exit 5\n\
              for a in \"$@\"; do if [ \"$prev\" = -o ]; then cp {} \"$a\"; fi; prev=$a; done\n",
             lock.display()
         ),
@@ -262,19 +268,117 @@ fn a_python_connect_bundle_converts_with_a_lockfile_chosen_in_the_convert_phase(
         "{log}"
     );
     assert!(log.contains("  idna 3.10"), "{log}");
-    assert_eq!(w.pylock("fastapi-app", &ended), PYLOCK);
+    assert!(
+        log.contains("requirements.txt does not list uvicorn, which Connect supplies itself"),
+        "{log}"
+    );
+    assert!(
+        log.contains("uvicorn added, unpinned, to the packages of requirements.txt"),
+        "{log}"
+    );
+    let pylock = w.pylock("fastapi-app", &ended);
+    assert!(pylock.starts_with("# openseat: resolved from requirements sha256:"));
+    assert!(pylock.ends_with(PYLOCK), "{pylock}");
     // The plan read the generated project file: a `fastapi` bundle.
     assert!(log.contains("\"name\":\"plan\""), "{log}");
 }
 
-/// Needs uv and the package index; see the top of the file.
+/// Why the test against the package index cannot run here, if it
+/// cannot: uv, the Python or the network is missing.
+fn real_uv_missing() -> Option<String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let Some(uv) = std::env::split_paths(&path)
+        .map(|dir| dir.join("uv"))
+        .find(|candidate| candidate.is_file())
+    else {
+        return Some("uv is not on the PATH".to_owned());
+    };
+    if !Path::new(PYTHON).is_file() {
+        return Some(format!("there is no Python at {PYTHON}"));
+    }
+    // The network: uv chooses a version of one small package.
+    let probe = Command::new(&uv)
+        .args(["pip", "compile", "-", "--no-header", "--python", PYTHON])
+        .env("UV_NO_CONFIG", "1")
+        .env("UV_PYTHON_DOWNLOADS", "never")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut probe = match probe {
+        Ok(probe) => probe,
+        Err(e) => return Some(format!("uv does not run: {e}")),
+    };
+    if let Some(mut stdin) = probe.stdin.take() {
+        let _ = stdin.write_all(b"idna\n");
+    }
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        match probe.try_wait() {
+            Ok(Some(status)) if status.success() => return None,
+            Ok(Some(_)) => {
+                let mut message = String::new();
+                if let Some(mut stderr) = probe.stderr.take() {
+                    use std::io::Read;
+                    let _ = stderr.read_to_string(&mut message);
+                }
+                return Some(format!(
+                    "the package index cannot be reached: {}",
+                    message.trim()
+                ));
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            _ => {
+                let _ = probe.kill();
+                let _ = probe.wait();
+                return Some("the package index did not answer within 90 seconds".to_owned());
+            }
+        }
+    }
+}
+
+/// Needs uv and the package index; see the top of the file. The bundle
+/// is converted, planned and built, and started where today's releases
+/// of its packages start.
 #[test]
 fn a_python_connect_bundle_is_resolved_by_uv_from_the_package_index() {
+    if let Some(missing) = real_uv_missing() {
+        eprintln!("SKIPPED: {missing}; this test needs uv, {PYTHON} and the package index");
+        return;
+    }
     let w = World::start(Some(find_uv()));
     let (ended, log) = w.publish("fastapi-real");
-    assert_ne!(ended["error"]["phase"], "convert", "{ended}\n{log}");
     let pylock = w.pylock("fastapi-real", &ended);
     assert!(pylock.contains("name = \"fastapi\""), "{pylock}");
+    assert!(pylock.contains("name = \"uvicorn\""), "{pylock}");
     assert!(pylock.contains("sha256"), "{pylock}");
     assert!(log.contains("  fastapi "), "{log}");
+    assert!(log.contains("  uvicorn "), "{log}");
+    // Past the plan, which needs uvicorn in the lockfile, and on to a
+    // running application.
+    assert!(
+        !matches!(ended["error"]["phase"].as_str(), Some("convert" | "plan")),
+        "{ended}\n{log}"
+    );
+    // The environment was built from the chosen versions.
+    assert!(
+        ended["state"] == "succeeded" || ended["error"]["phase"] == "start",
+        "{ended}\n{log}"
+    );
+    if ended["state"] != "succeeded" {
+        // The versions are chosen today, unpinned: a release on the index
+        // whose application does not start (seen: a FastAPI release that
+        // fails at its first request) is the bundle's fault, not the
+        // conversion's.
+        assert_eq!(ended["error"]["fault"], "bundle", "{ended}\n{log}");
+        eprintln!(
+            "NOTE: converted, planned and built; the application of today's releases did not \
+             start: {}",
+            ended["error"]["message"]
+        );
+    }
 }

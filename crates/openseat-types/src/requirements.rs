@@ -32,13 +32,22 @@ pub fn check(text: &str) -> Result<(), (usize, String, &'static str)> {
 /// line, by number, with why it is refused.
 pub fn check_requirements(text: &str) -> Result<(), (usize, String, &'static str)> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    for (index, raw) in text.split('\n').enumerate() {
-        let raw = raw.strip_suffix('\r').unwrap_or(raw);
-        if let Some(why) = line_problem(raw) {
-            return Err((index + 1, raw.to_owned(), why));
+    let lines: Vec<&str> = text
+        .split('\n')
+        .map(|raw| raw.strip_suffix('\r').unwrap_or(raw))
+        .collect();
+    for (index, raw) in lines.iter().enumerate() {
+        if let Some(why) = line_problem(raw, lines.get(index + 1).copied()) {
+            return Err((index + 1, (*raw).to_owned(), why));
         }
     }
     Ok(())
+}
+
+/// Only ASCII white space separates words: pip's reading of other space
+/// characters is not relied on.
+fn trim(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_ascii_whitespace())
 }
 
 /// A comment begins with `#` at the start or after white space, as pip
@@ -46,7 +55,7 @@ pub fn check_requirements(text: &str) -> Result<(), (usize, String, &'static str
 fn without_comment(line: &str) -> &str {
     let mut previous = ' ';
     for (at, c) in line.char_indices() {
-        if c == '#' && previous.is_whitespace() {
+        if c == '#' && previous.is_ascii_whitespace() {
             return &line[..at];
         }
         previous = c;
@@ -54,18 +63,38 @@ fn without_comment(line: &str) -> &str {
     line
 }
 
-fn line_problem(raw: &str) -> Option<&'static str> {
+/// Why a line carries a hash: pip-compile's `--generate-hashes` writes
+/// `--hash=...` after the requirement, often on continuation lines.
+const HASHES: &str = "carries `--hash`: hashes are not accepted, because the Hub pins every \
+                      package's hash itself in the lockfile it makes. Leave the hashes out \
+                      (pip-compile without `--generate-hashes`)";
+
+fn is_hash(text: &str) -> bool {
+    trim(text).starts_with("--hash")
+}
+
+/// Why the line `raw` is refused, if it is; `next` is the line after it.
+fn line_problem(raw: &str, next: Option<&str>) -> Option<&'static str> {
     if raw.len() > MAX_LINE {
         return Some("is longer than 1024 bytes");
     }
     if raw.chars().any(|c| c.is_control() && c != '\t') {
         return Some("holds a control character");
     }
-    let line = without_comment(raw).trim();
+    let line = trim(without_comment(raw));
     if line.is_empty() {
         return None;
     }
-    if line.ends_with('\\') {
+    if !line.is_ascii() {
+        return Some("holds a character other than ASCII outside a comment");
+    }
+    if line.contains("--hash") || is_hash(line) {
+        return Some(HASHES);
+    }
+    if let Some(before) = line.strip_suffix('\\') {
+        if next.is_some_and(is_hash) || before.contains("--hash") {
+            return Some(HASHES);
+        }
         return Some("continues on the next line");
     }
     if line.starts_with('-') {
@@ -84,7 +113,9 @@ fn line_problem(raw: &str) -> Option<&'static str> {
     // with `-` is one, as in `pkg; os_name == "posix" -e .`.
     if line.contains("--")
         || line.contains('$')
-        || line.split_whitespace().any(|word| word.starts_with('-'))
+        || line
+            .split_ascii_whitespace()
+            .any(|word| word.starts_with('-'))
     {
         return Some("holds an option");
     }
@@ -94,6 +125,14 @@ fn line_problem(raw: &str) -> Option<&'static str> {
         Some("is not a requirement such as `name==1.2`")
     }
 }
+
+/// The endings of file names of archives and packages, which no
+/// requirement's name has. A compressed tar file ends in the
+/// compression's own suffix, so the bare suffixes cover `.tar.*`.
+const ARCHIVE_SUFFIXES: &[&str] = &[
+    ".whl", ".egg", ".zip", ".tar", ".tgz", ".gz", ".bz2", ".tbz", ".tbz2", ".xz", ".txz", ".zst",
+    ".tzst", ".lz", ".tlz", ".lzma", ".z", ".7z", ".rar",
+];
 
 /// Whether a line is `name[extras] specifiers ; markers`.
 fn requirement(line: &str) -> bool {
@@ -107,13 +146,10 @@ fn requirement(line: &str) -> bool {
     // A file name of an archive is a path to the installers, which would
     // build it: `evil-1.0.tar.gz`, `x-1.0-py3-none-any.whl`.
     let lower = name.to_ascii_lowercase();
-    if [".whl", ".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".egg"]
-        .iter()
-        .any(|end| lower.ends_with(end))
-    {
+    if ARCHIVE_SUFFIXES.iter().any(|end| lower.ends_with(end)) {
         return false;
     }
-    let mut rest = line[name_end..].trim_start();
+    let mut rest = line[name_end..].trim_start_matches(|c: char| c.is_ascii_whitespace());
     if let Some(after) = rest.strip_prefix('[') {
         let Some((extras, after)) = after.split_once(']') else {
             return false;
@@ -126,7 +162,7 @@ fn requirement(line: &str) -> bool {
         if !names_ok {
             return false;
         }
-        rest = after.trim_start();
+        rest = after.trim_start_matches(|c: char| c.is_ascii_whitespace());
     }
     let (specifiers, markers) = match rest.split_once(';') {
         Some((s, m)) => (s, Some(m)),
@@ -210,7 +246,7 @@ mod tests {
             ("pkg@ file.whl", "is a direct reference"),
             ("./local/pkg", "is a path"),
             ("pkg.whl/", "is a path"),
-            ("pkg==1 --hash=sha256:abc", "holds an option"),
+            ("pkg==1 --hash=sha256:abc", HASHES),
             ("pkg==1 \\", "continues on the next line"),
             ("pkg==${VERSION}", "holds an option"),
             ("[project]", "is not a requirement such as `name==1.2`"),
@@ -236,6 +272,61 @@ mod tests {
             check_requirements("pkg\u{7}").unwrap_err().2,
             "holds a control character"
         );
+    }
+
+    #[test]
+    fn pip_compiles_hashes_are_refused_as_hashes() {
+        let text = "fastapi==0.115.0 \\\n    --hash=sha256:abc \\\n    --hash=sha256:def\n";
+        assert_eq!(
+            check_requirements(text),
+            Err((1, "fastapi==0.115.0 \\".to_owned(), HASHES))
+        );
+        assert_eq!(
+            check_requirements("--hash=sha256:abc\n").unwrap_err().2,
+            HASHES
+        );
+        // Another continuation is still named as one.
+        assert_eq!(
+            check_requirements("fastapi \\\n  ==0.115.0\n")
+                .unwrap_err()
+                .2,
+            "continues on the next line"
+        );
+    }
+
+    #[test]
+    fn only_ascii_outside_comments() {
+        assert_eq!(check_requirements("fastapi  # für die API\n"), Ok(()));
+        for line in [
+            "fаstapi",
+            "fastapi==1.0\u{2009}",
+            "pkg\u{a0}==1",
+            "pkg==1\u{2028}",
+        ] {
+            assert_eq!(
+                check_requirements(line).unwrap_err().2,
+                "holds a character other than ASCII outside a comment",
+                "{line:?}"
+            );
+        }
+        // A comment needs ASCII white space before it.
+        assert!(check_requirements("fastapi\u{a0}# note\n").is_err());
+    }
+
+    #[test]
+    fn every_archive_suffix_is_no_requirement() {
+        for line in [
+            "evil-1.0.tar.zst",
+            "evil-1.0.tbz",
+            "evil-1.0.txz",
+            "evil-1.0.tlz",
+            "evil-1.0.tar.lz",
+            "evil-1.0.tar.lzma",
+            "evil-1.0.tar.bz2",
+            "evil-1.0.tar.xz",
+        ] {
+            assert!(check_requirements(line).is_err(), "{line}");
+        }
     }
 
     /// Lines written to make the resolution read another index, a file of

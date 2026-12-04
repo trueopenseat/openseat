@@ -1393,9 +1393,9 @@ fn build_commands(p: &BuildParams<'_>) -> Result<Vec<Exec>, String> {
     };
     let words = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
     if let Some(python_version) = p.resolve {
-        // The same command as `env::resolve_steps` of `openseat-exec`.
-        // Nothing is built: a package that has only a source archive
-        // whose metadata needs a build is refused, so no `setup.py` runs.
+        // The same command as `env::resolve_steps` of `openseat-exec`. A
+        // package that has only a source archive is built to read its
+        // metadata, in this sandbox, as the build that installs it would.
         let out = path_text(&p.environment.path.join("pylock.toml"));
         return Ok(vec![exec(
             p.uv,
@@ -1409,7 +1409,6 @@ fn build_commands(p: &BuildParams<'_>) -> Result<Vec<Exec>, String> {
                 &interpreter,
                 "--python-version",
                 python_version,
-                "--no-build",
                 "--no-header",
                 "-o",
                 &out,
@@ -2715,7 +2714,6 @@ mod tests {
                 "/opt/python/3.12.4/bin/python3",
                 "--python-version",
                 "3.12.4",
-                "--no-build",
                 "--no-header",
                 "-o",
                 "/data/envs/k/pylock.toml",

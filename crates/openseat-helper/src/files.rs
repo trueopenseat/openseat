@@ -646,6 +646,32 @@ pub fn read_owned_file(
     Ok((file, content))
 }
 
+/// Puts a new file `name` inside `dir` in place of whatever had the name,
+/// holding `content`, owned by the helper (root) and readable by all,
+/// writable by none (0444). What reads it later reads exactly these bytes:
+/// the user that owns `dir` cannot change a file it does not own.
+pub fn replace_with_own_file(dir: impl AsFd, name: &OsStr, content: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if !is_single_name(name) {
+        return Err(refused(name, "is not a single name"));
+    }
+    let dir = dir.as_fd();
+    match rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => {}
+        Err(e) => return Err(failed("remove", name, e)),
+    }
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rustix::fs::openat(dir, name, flags, Mode::from_bits_truncate(0o400))
+        .map_err(|e| failed("create", name, e))?;
+    let mut file = std::fs::File::from(fd);
+    file.write_all(content)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| {
+            FileError::Failed(format!("cannot write `{}`: {e}", name.to_string_lossy()))
+        })?;
+    set_mode(&file, name, 0o444)
+}
+
 /// Opens the log file `name` inside `dir` for appending, creating it when
 /// there is none, and gives it to `owner` with mode 0600. Refuses a link
 /// and a file with more than one hard link: output written by a unit must

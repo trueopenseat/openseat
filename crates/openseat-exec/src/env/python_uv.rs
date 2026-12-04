@@ -119,10 +119,10 @@ pub fn steps(inputs: &BuildInputs<'_>) -> Vec<BuildStep> {
 
 /// The command of a resolution (stage 3b): the package file
 /// `requirements.txt` in the working directory becomes `out`, a
-/// `pylock.toml`, for the interpreter's version. Nothing is built: a
-/// package that has only a source archive whose metadata needs a build is
-/// refused, so no `setup.py` runs. The helper holds the same command for
-/// its resolution unit.
+/// `pylock.toml`, for the interpreter's version. A package that has only
+/// a source archive is built to read its metadata, in the same sandbox,
+/// with the same limits and network, as the build that installs it later
+/// would. The helper holds the same command for its resolution unit.
 pub fn resolve_steps(
     uv: &std::path::Path,
     interpreter: &std::path::Path,
@@ -139,7 +139,6 @@ pub fn resolve_steps(
         &interpreter.to_string_lossy(),
         "--python-version",
         python_version,
-        "--no-build",
         "--no-header",
         "-o",
         &out.to_string_lossy(),
