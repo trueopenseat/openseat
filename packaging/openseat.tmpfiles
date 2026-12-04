@@ -30,6 +30,8 @@ d     /var/lib/openseat/outputs          0700 openseat openseat -
 d     /run/openseat-helper               0750 root     openseat -
 # The directory of the socket of openseat-pam, likewise (stage 3c).
 d     /run/openseat-pam                  0750 root     openseat -
+# Its per-account locks: root's alone, so that the Hub cannot hold one.
+d     /run/openseat-pam/u                0700 root     root     -
 # Runtime directories of instances. Entered by instance users on the way
 # to their own directory, read by nobody but the Hub.
 d     /run/openseat                      0711 openseat openseat -

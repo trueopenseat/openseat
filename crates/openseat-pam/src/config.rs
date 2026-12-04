@@ -47,6 +47,9 @@ pub struct Config {
     pub report_groups: Vec<String>,
     /// Whether an account whose shell is `nologin` or `false` may sign in.
     pub allow_nologin_shell: bool,
+    /// Whether a member of `sudo`, `wheel`, `adm`, `admin` or `root` (or
+    /// of any group with id 0) may sign in.
+    pub allow_admin_accounts: bool,
 }
 
 impl Default for Config {
@@ -60,6 +63,7 @@ impl Default for Config {
             allowed_groups: Vec::new(),
             report_groups: Vec::new(),
             allow_nologin_shell: false,
+            allow_admin_accounts: false,
         }
     }
 }
@@ -183,7 +187,7 @@ impl Config {
 }
 
 /// Owned by `owner`, and writable by neither its group nor others.
-fn owned_safely(uid: u32, mode: u32, owner: u32) -> Result<(), String> {
+pub(crate) fn owned_safely(uid: u32, mode: u32, owner: u32) -> Result<(), String> {
     if uid != owner {
         return Err(format!(
             "belongs to user id {uid}; it must belong to user id {owner}"
@@ -211,6 +215,7 @@ mod tests {
         assert_eq!(config.service, "openseat");
         assert_eq!(config.hub_user, "openseat");
         assert!(!config.allow_nologin_shell && !config.allow_homed);
+        assert!(!config.allow_admin_accounts);
     }
 
     #[test]
@@ -225,6 +230,7 @@ mod tests {
             allowed_groups = ["analysts", "domain users@corp.example"]
             report_groups = ["analysts"]
             allow_nologin_shell = true
+            allow_admin_accounts = true
             "#,
         )
         .unwrap();
@@ -232,6 +238,7 @@ mod tests {
         assert_eq!(config.max_uid, MAX_UID_CEILING);
         assert_eq!(config.allowed_groups.len(), 2);
         assert!(config.allow_homed && config.allow_nologin_shell);
+        assert!(config.allow_admin_accounts);
     }
 
     #[test]
@@ -253,6 +260,7 @@ mod tests {
             "unknown = 1",
             "min_uid = -1",
             "service = 1",
+            "allow_admin_accounts = 1",
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }

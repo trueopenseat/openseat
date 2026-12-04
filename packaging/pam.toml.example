@@ -38,3 +38,10 @@
 
 # Whether an account whose shell is nologin or false may sign in.
 #allow_nologin_shell = false
+
+# Whether a member, primary or supplementary, of sudo, wheel, adm, admin
+# or root (or of any group with id 0) may sign in. Off by default: such an
+# account's password opens the whole host, and a Hub that has been taken
+# over could try it, one guess at a time. Sign in to the Hub with another
+# account, or through SAML or OIDC.
+#allow_admin_accounts = false

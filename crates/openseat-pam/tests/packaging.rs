@@ -5,6 +5,7 @@
 
 use openseat_pam::answer::Timing;
 use openseat_pam::config::{Config, DEFAULT_CONFIG};
+use openseat_pam::lock::LOCK_DIR;
 use openseat_types::pam_protocol::{PAM_SOCKET, limits};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -59,6 +60,14 @@ fn the_socket_is_where_the_hub_looks_one_process_per_connection_at_most_sixteen(
         .find(|parts| parts.get(1) == Some(&directory))
         .unwrap_or_else(|| panic!("{directory} is not in openseat.tmpfiles"));
     assert_eq!(line[2..5], ["0750", "root", "openseat"]);
+    // The per-account locks, root's alone.
+    let locks: Vec<&str> = tmpfiles
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .find(|parts| parts.get(1) == Some(&LOCK_DIR))
+        .unwrap_or_else(|| panic!("{LOCK_DIR} is not in openseat.tmpfiles"));
+    assert_eq!(locks[0], "d");
+    assert_eq!(locks[2..5], ["0700", "root", "root"]);
 }
 
 #[test]
@@ -92,11 +101,32 @@ fn the_service_runs_the_installed_program_with_its_restrictions() {
         ("ProtectProc", "invisible"),
         ("MemoryDenyWriteExecute", "yes"),
         ("SystemCallFilter", "@system-service"),
+        ("TemporaryFileSystem", "/run:ro"),
+        ("ProcSubset", "pid"),
+        ("TasksMax", "16"),
+        ("MemoryMax", "256M"),
+        ("MemorySwapMax", "0"),
     ] {
         assert_eq!(value(&service, key), expected, "{key}");
     }
-    // Nothing is writable but in the include variant's drop-in.
+    // Nothing is writable but the directory of locks, and what the
+    // include variant's drop-in binds.
     assert!(values(&service, "ReadWritePaths").is_empty());
+    assert_eq!(values(&service, "BindPaths"), [LOCK_DIR]);
+    // Of /run, only the journal, systemd's account look-up if it exists,
+    // and the locks; not the socket's directory, nor anything else.
+    let shown: Vec<&str> = values(&service, "BindReadOnlyPaths")
+        .iter()
+        .flat_map(|v| v.split_whitespace())
+        .collect();
+    assert_eq!(shown, ["/run/systemd/journal", "-/run/systemd/userdb"]);
+    let hidden: Vec<&str> = values(&service, "InaccessiblePaths")
+        .iter()
+        .flat_map(|v| v.split_whitespace())
+        .collect();
+    for path in ["-/etc/openseat/keys", "-/var/lib/openseat", "-/root"] {
+        assert!(hidden.contains(&path), "{path} is not hidden: {hidden:?}");
+    }
     // No environment is given to the program.
     assert!(values(&service, "Environment").is_empty());
     assert!(values(&service, "EnvironmentFile").is_empty());
@@ -114,7 +144,11 @@ fn the_include_drop_in_is_inert_as_shipped() {
     for line in drop_in.lines().filter(|l| !l.trim().is_empty()) {
         assert!(line.starts_with('#'), "an active line: {line}");
     }
-    assert!(drop_in.contains("#ReadWritePaths=-/run/faillock"));
+    // /run is a read-only tmpfs: paths there must be bound in.
+    assert!(drop_in.contains("#BindPaths=-/run/faillock"));
+    assert!(!drop_in.contains("ReadWritePaths=-/run"));
+    assert!(drop_in.contains("#BindReadOnlyPaths=-/var/lib/sss/pipes -/var/lib/sss/mc"));
+    assert!(drop_in.contains("Not tried."));
 }
 
 #[test]
@@ -150,6 +184,8 @@ fn the_example_configuration_is_the_default_and_every_key_in_it_is_valid() {
     let config = Config::parse(&active).unwrap();
     assert_eq!(config.allowed_groups, ["analysts"]);
     assert_eq!(config.min_uid, 1000);
+    assert!(!config.allow_admin_accounts);
+    assert!(example.contains("#allow_admin_accounts = false"));
 }
 
 #[test]

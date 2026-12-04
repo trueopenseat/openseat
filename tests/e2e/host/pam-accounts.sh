@@ -3,12 +3,20 @@
 # of crates/openseat-pam). scripts/host-tests.sh runs it, as root, on a
 # TEST host only:
 #
-#   tests/e2e/host/pam-accounts.sh create
-#   tests/e2e/host/pam-accounts.sh remove
+#   OPENSEAT_PAM_TEST_ACCOUNTS=create-and-remove \
+#   OPENSEAT_PAM_TEST_PASSWORD=... tests/e2e/host/pam-accounts.sh create
+#   OPENSEAT_PAM_TEST_ACCOUNTS=create-and-remove tests/e2e/host/pam-accounts.sh remove
 #
-# Every account has the password Ostest-Pass-1, except ostest-empty, which
-# has none. Every account but ostest-outsider is in the group
-# ostest-analysts, so that each is refused for its own reason only:
+# It refuses to run without OPENSEAT_PAM_TEST_ACCOUNTS=create-and-remove:
+# it adds and deletes host accounts.
+#
+# Every account has the password in OPENSEAT_PAM_TEST_PASSWORD, which
+# scripts/host-tests.sh makes at random for each run; it is never printed
+# or written to a file. ostest-empty has none. Every account but
+# ostest-expired expires by itself after tomorrow (chage -E), so that one
+# an interrupted run leaves cannot be used for long. Every account but
+# ostest-outsider is in the group ostest-analysts, so that each is refused
+# for its own reason only:
 #
 #   ostest-member          admitted
 #   ostest-outsider        not in ostest-analysts
@@ -23,10 +31,10 @@
 #   ostest-directory       id 200000 (or the next free one), above the default max_uid
 #
 # `create` removes what an earlier run left first. No home directory is
-# made.
+# made. `remove` deletes every account and group whose name begins
+# `ostest-`, and fails if one remains.
 set -eu
 
-PASSWORD=Ostest-Pass-1
 GROUP=ostest-analysts
 USERS="ostest-member ostest-outsider ostest-locked ostest-usermod-locked ostest-expired
 ostest-must-change ostest-empty ostest-nologin ostest-system ostest-high ostest-directory"
@@ -35,14 +43,27 @@ die() {
     echo "pam-accounts: $*" >&2
     exit 1
 }
+[ "${OPENSEAT_PAM_TEST_ACCOUNTS:-}" = create-and-remove ] ||
+    die "this script adds and deletes host accounts; set OPENSEAT_PAM_TEST_ACCOUNTS=create-and-remove on a TEST host to run it"
 [ "$(id -u)" = 0 ] || die "this script needs root"
 
+# The names of the accounts, or groups, whose names begin ostest-.
+leftover() {
+    getent "$1" | cut -d: -f1 | grep '^ostest-' || true
+}
+
 remove() {
-    for user in $USERS; do
+    for user in $USERS $(leftover passwd); do
         if id "$user" >/dev/null 2>&1; then userdel "$user" >/dev/null 2>&1 || true; fi
-        if getent group "$user" >/dev/null 2>&1; then groupdel "$user" >/dev/null 2>&1 || true; fi
     done
-    if getent group "$GROUP" >/dev/null 2>&1; then groupdel "$GROUP"; fi
+    for group in $USERS $GROUP $(leftover group); do
+        if getent group "$group" >/dev/null 2>&1; then groupdel "$group" >/dev/null 2>&1 || true; fi
+    done
+    users=$(leftover passwd)
+    groups=$(leftover group)
+    if [ -n "$users$groups" ]; then
+        die "FAILED to remove test accounts or groups; remove them by hand:" $users $groups
+    fi
 }
 
 # free_id FROM [up]: the first id from FROM downwards (or upwards) that
@@ -68,12 +89,19 @@ make() {
     else
         useradd -M -d /nonexistent -s "$shell" -U "$name"
     fi
-    echo "$name:$PASSWORD" | chpasswd
+    # printf is the shell's own: the password is on no command line.
+    printf '%s:%s\n' "$name" "$OPENSEAT_PAM_TEST_PASSWORD" | chpasswd
+    # Expires after tomorrow: chage -E takes the first day, counted from
+    # 1970-01-01 (UTC), on which the account is expired. A run that
+    # crosses midnight still has a day.
+    chage -E "$(($(date +%s) / 86400 + 2))" "$name"
     if [ "$name" != ostest-outsider ]; then usermod -a -G "$GROUP" "$name"; fi
 }
 
 case "${1:-}" in
 create)
+    password=${OPENSEAT_PAM_TEST_PASSWORD:-}
+    [ "${#password}" -ge 16 ] || die "OPENSEAT_PAM_TEST_PASSWORD must hold the run's password, 16 characters or more"
     remove
     groupadd "$GROUP"
     nologin=$(command -v nologin || echo /usr/sbin/nologin)

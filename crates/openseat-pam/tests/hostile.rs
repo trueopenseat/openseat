@@ -4,14 +4,15 @@
 //! (`pam::Pam`, `checks::Directory`). The real PAM and the real units are
 //! tested on a host by `tests/host_pam.rs`.
 //!
-//! Times are the real ones: every refusal is written 3 seconds after the
-//! request was read, so these tests take a few seconds each and run their
-//! cases side by side.
+//! Times are the real ones: every refusal is written `REFUSAL_AFTER` (4
+//! seconds) after the request was read, so these tests take a few seconds
+//! each and run their cases side by side.
 #![cfg(target_os = "linux")]
 
-use openseat_pam::answer::Timing;
+use openseat_pam::answer::{REFUSAL_AFTER, Timing};
 use openseat_pam::checks::{Directory, Entry};
 use openseat_pam::config::Config;
+use openseat_pam::lock::Locks;
 use openseat_pam::log::{Event, Log, Record};
 use openseat_pam::pam::{Pam, PamResult};
 use openseat_pam::{Setup, serve, serve_as};
@@ -32,6 +33,8 @@ const PASSWORD: &str = "Correct-Horse-1";
 #[derive(Default)]
 struct Accounts {
     users: HashMap<String, Entry>,
+    /// The first name of each id, as `getpwuid` gives it.
+    by_uid: HashMap<u32, String>,
     groups: HashMap<String, Vec<u32>>,
     names: HashMap<u32, String>,
 }
@@ -47,6 +50,7 @@ impl Accounts {
                 shell: PathBuf::from(shell),
             },
         );
+        self.by_uid.entry(uid).or_insert_with(|| name.to_owned());
         self.names.insert(uid, name.to_owned());
         let mut ids = vec![uid];
         for (gid, group) in groups {
@@ -64,7 +68,7 @@ impl Accounts {
             "member",
             1001,
             "/bin/bash",
-            &[(3000, "analysts"), (3001, "sudo")],
+            &[(3000, "analysts"), (3001, "docker")],
         );
         a.add("outsider", 1002, "/bin/bash", &[]);
         a.add("nologin", 1003, "/usr/sbin/nologin", &[(3000, "analysts")]);
@@ -81,6 +85,31 @@ impl Accounts {
         a.names.insert(5000, "analysts".to_owned());
         a.add("nameless", 1006, "/bin/bash", &[(3000, "analysts")]);
         a.groups.get_mut("nameless").unwrap().push(7777);
+        // Members of the administrators' groups, all in analysts.
+        for (name, uid, gid, group) in [
+            ("sudoer", 1020, 27, "sudo"),
+            ("wheeler", 1021, 10, "wheel"),
+            ("logreader", 1022, 4, "adm"),
+            ("admin1", 1023, 120, "admin"),
+            ("rootgroup", 1024, 0, "root"),
+        ] {
+            a.add(name, uid, "/bin/bash", &[(3000, "analysts"), (gid, group)]);
+        }
+        // An administrators' group as the primary group.
+        a.add("primarywheel", 1025, "/bin/bash", &[(3000, "analysts")]);
+        a.users.get_mut("primarywheel").unwrap().gid = 10;
+        a.groups.get_mut("primarywheel").unwrap()[0] = 10;
+        // Groups whose names cannot be sent.
+        a.add(
+            "oddgroups",
+            1026,
+            "/bin/bash",
+            &[
+                (3000, "analysts"),
+                (3100, "bad\nname"),
+                (3101, "esc\u{1b}[31m"),
+            ],
+        );
         a
     }
 }
@@ -91,6 +120,14 @@ impl Directory for Accounts {
             return Err(std::io::Error::other("the directory is down"));
         }
         Ok(self.users.get(name).cloned())
+    }
+
+    fn user_by_uid(&self, uid: u32) -> std::io::Result<Option<Entry>> {
+        Ok(self
+            .by_uid
+            .get(&uid)
+            .and_then(|name| self.users.get(name))
+            .cloned())
     }
 
     fn group_ids(&self, name: &str, _gid: u32) -> std::io::Result<Vec<u32>> {
@@ -117,9 +154,18 @@ struct Call {
 struct FakePam {
     calls: Mutex<Vec<Call>>,
     delay: Duration,
+    /// Why the service's file is refused, if it is.
+    unready: Option<String>,
 }
 
 impl Pam for FakePam {
+    fn ready(&self, _service: &str) -> Result<(), String> {
+        match &self.unready {
+            Some(why) => Err(why.clone()),
+            None => Ok(()),
+        }
+    }
+
     fn check(&self, service: &str, user: &str, password: &[u8], rhost: &str) -> PamResult {
         std::thread::sleep(self.delay);
         let right = password == PASSWORD.as_bytes();
@@ -165,6 +211,8 @@ struct World {
     log: Log,
     records: std::sync::Arc<Mutex<Vec<Record>>>,
     timing: Timing,
+    locks: Locks,
+    _lock_dir: tempfile::TempDir,
 }
 
 impl World {
@@ -182,6 +230,8 @@ impl World {
         }
         // Another name of the id of `aliased`.
         accounts.add("alias", 1014, "/bin/bash", &[(3000, "analysts")]);
+        let lock_dir = tempfile::tempdir().unwrap();
+        let locks = Locks::open(lock_dir.path(), rustix::process::getuid().as_raw()).unwrap();
         Self {
             config,
             accounts,
@@ -192,6 +242,8 @@ impl World {
                 watchdog: None,
                 ..Timing::default()
             },
+            locks,
+            _lock_dir: lock_dir,
         }
     }
 
@@ -207,6 +259,7 @@ impl World {
             config: &self.config,
             pam: &self.pam,
             directory: &self.accounts,
+            locks: &self.locks,
             timing: self.timing,
             log: &self.log,
         }
@@ -247,6 +300,16 @@ impl World {
         (answer, took)
     }
 
+    fn records_of(&self, event: Event) -> Vec<Record> {
+        self.records
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.event == event)
+            .cloned()
+            .collect()
+    }
+
     fn log_text(&self) -> String {
         self.records
             .lock()
@@ -272,11 +335,12 @@ fn authenticate(user: &str, password: &str) -> Vec<u8> {
     bytes
 }
 
-fn assert_refused_at_three_seconds(case: &str, answer: Option<Answer>, took: Duration) {
+fn assert_refused_at_the_fixed_time(case: &str, answer: Option<Answer>, took: Duration) {
     assert_eq!(answer, Some(Answer::Refused), "{case}");
+    let margin = Duration::from_millis(200);
     assert!(
-        took >= Duration::from_millis(2800) && took <= Duration::from_millis(3200),
-        "{case}: refused after {took:?}, not at 3 s ± 0.2 s"
+        took >= REFUSAL_AFTER - margin && took <= REFUSAL_AFTER + margin,
+        "{case}: refused after {took:?}, not at {REFUSAL_AFTER:?} ± {margin:?}"
     );
 }
 
@@ -301,7 +365,7 @@ fn a_member_with_the_right_password_is_accepted_after_half_a_second() {
                 },
                 Group {
                     gid: 3001,
-                    name: "sudo".to_owned()
+                    name: "docker".to_owned()
                 },
             ],
         }))
@@ -326,7 +390,7 @@ fn a_member_with_the_right_password_is_accepted_after_half_a_second() {
 }
 
 #[test]
-fn every_refusal_comes_three_seconds_after_the_request() {
+fn every_refusal_comes_at_the_fixed_time_after_the_request() {
     let world = World::standard();
     let cases: &[(&str, &str, &str)] = &[
         ("wrong password", "member", "wrong-password"),
@@ -358,6 +422,13 @@ fn every_refusal_comes_three_seconds_after_the_request() {
             PASSWORD,
         ),
         ("the directory fails", "broken", PASSWORD),
+        ("another name of an id", "alias", PASSWORD),
+        ("in sudo", "sudoer", PASSWORD),
+        ("in wheel", "wheeler", PASSWORD),
+        ("in adm", "logreader", PASSWORD),
+        ("in admin", "admin1", PASSWORD),
+        ("in root's group", "rootgroup", PASSWORD),
+        ("wheel as the primary group", "primarywheel", PASSWORD),
     ];
     let results: Vec<_> = std::thread::scope(|scope| {
         let handles: Vec<_> = cases
@@ -370,7 +441,7 @@ fn every_refusal_comes_three_seconds_after_the_request() {
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
     for (case, (answer, took)) in results {
-        assert_refused_at_three_seconds(case, answer, took);
+        assert_refused_at_the_fixed_time(case, answer, took);
     }
     // PAM was asked only where the checks before it passed.
     let mut asked: Vec<String> = world
@@ -401,17 +472,147 @@ fn every_refusal_comes_three_seconds_after_the_request() {
     assert!(log.contains("192.0.2.7"), "{log}");
     // A name that is no account is not kept.
     assert!(!log.contains("nosuchuser"), "{log}");
+    // The reasons of the new refusals are logged.
+    assert!(log.contains("belongs to another name too"), "{log}");
+    assert!(log.contains("group of administrators"), "{log}");
+    for admin in [
+        "sudoer",
+        "wheeler",
+        "logreader",
+        "admin1",
+        "rootgroup",
+        "primarywheel",
+    ] {
+        assert!(
+            log.contains(&format!("\"user\":\"{admin}\"")),
+            "{admin}: {log}"
+        );
+    }
+}
+
+#[test]
+fn allow_admin_accounts_admits_the_administrators() {
+    let world = World::new(Config {
+        allow_admin_accounts: true,
+        ..Config::default()
+    });
+    let cases = [
+        "sudoer",
+        "wheeler",
+        "logreader",
+        "admin1",
+        "rootgroup",
+        "primarywheel",
+    ];
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = cases
+            .iter()
+            .map(|user| {
+                let world = &world;
+                scope.spawn(move || (*user, world.ask(user, PASSWORD).0))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (user, answer) in results {
+        assert!(
+            matches!(answer, Some(Answer::Accepted(_))),
+            "{user}: {answer:?}"
+        );
+    }
+}
+
+#[test]
+fn one_check_at_a_time_for_each_account() {
+    let mut world = World::standard();
+    world.pam.delay = Duration::from_secs(1);
+    let world = &world;
+    let (first, second, other) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| world.ask("member", "wrong-1"));
+        // Within the first's PAM call, and after it, while its answer
+        // waits for the fixed time: the lock is held until it is written.
+        std::thread::sleep(Duration::from_millis(300));
+        let second = scope.spawn(|| world.ask("member", PASSWORD));
+        std::thread::sleep(Duration::from_millis(1200));
+        let third = scope.spawn(|| world.ask("member", PASSWORD));
+        // Another account is not held back.
+        let other = scope.spawn(|| world.ask("expired", PASSWORD));
+        let (second, third) = (second.join().unwrap(), third.join().unwrap());
+        assert_refused_at_the_fixed_time("the third", third.0, third.1);
+        (first.join().unwrap(), second, other.join().unwrap())
+    });
+    assert_refused_at_the_fixed_time("the first", first.0, first.1);
+    // The right password, refused: the account was being checked.
+    assert_refused_at_the_fixed_time("the second", second.0, second.1);
+    assert_refused_at_the_fixed_time("another account", other.0, other.1);
+    let calls = world.pam.calls.lock().unwrap().clone();
+    let member_calls = calls.iter().filter(|c| c.user == "member").count();
+    assert_eq!(member_calls, 1, "{calls:?}");
+    assert!(calls.iter().any(|c| c.user == "expired"), "{calls:?}");
+    let log = world.log_text();
+    assert!(
+        log.contains("another check of the account is going on"),
+        "{log}"
+    );
+    // Once the answer is written, the lock is free.
+    let (answer, _) = world.ask("member", PASSWORD);
+    assert!(matches!(answer, Some(Answer::Accepted(_))), "{answer:?}");
 }
 
 #[test]
 fn a_slow_pam_is_answered_when_it_ends() {
     let mut world = World::standard();
-    world.pam.delay = Duration::from_millis(3500);
+    let delay = REFUSAL_AFTER + Duration::from_millis(500);
+    world.pam.delay = delay;
     let (answer, took) = world.ask("member", "wrong");
     assert_eq!(answer, Some(Answer::Refused));
     assert!(
-        took >= Duration::from_millis(3500) && took < Duration::from_millis(4200),
+        took >= delay && took < delay + Duration::from_millis(700),
         "{took:?}"
+    );
+    // The delay is logged, with the account, which PAM was asked about.
+    let late = world.records_of(Event::Late);
+    assert_eq!(late.len(), 1, "{late:?}");
+    assert_eq!(late[0].user.as_deref(), Some("member"));
+    let millis: u64 = late[0]
+        .message
+        .split_whitespace()
+        .nth(4)
+        .and_then(|m| m.parse().ok())
+        .unwrap_or_else(|| panic!("{}", late[0].message));
+    assert!((450..1200).contains(&millis), "{}", late[0].message);
+    // A refusal on time is not reported late.
+    let world = World::standard();
+    let (answer, _) = world.ask("nosuchuser", PASSWORD);
+    assert_eq!(answer, Some(Answer::Refused));
+    assert!(world.records_of(Event::Late).is_empty());
+}
+
+#[test]
+fn a_missing_or_unsafe_pam_service_file_closes_the_connection_without_an_answer() {
+    let mut world = World::standard();
+    world.pam.unready = Some("the PAM service's file is missing".to_owned());
+    let (answer, took) = world.exchange(HUB_UID, &authenticate("member", PASSWORD), false);
+    assert!(answer.is_empty(), "{answer:?}");
+    assert!(took < Duration::from_millis(500), "{took:?}");
+    assert!(world.pam.calls.lock().unwrap().is_empty());
+    let startup = world.records_of(Event::Startup);
+    assert_eq!(startup.len(), 1, "{startup:?}");
+    assert!(startup[0].message.contains("service's file"), "{startup:?}");
+}
+
+#[test]
+fn groups_whose_names_have_control_characters_are_left_out_and_counted() {
+    let world = World::standard();
+    let Some(Answer::Accepted(account)) = world.ask("oddgroups", PASSWORD).0 else {
+        panic!("not accepted");
+    };
+    let names: Vec<&str> = account.groups.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(names, ["oddgroups", "analysts"]);
+    let accepted = world.records_of(Event::Accepted);
+    assert!(
+        accepted[0].message.contains("2 of its groups left out"),
+        "{accepted:?}"
     );
 }
 

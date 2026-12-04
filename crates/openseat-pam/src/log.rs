@@ -24,6 +24,8 @@ pub enum Event {
     Refused,
     /// The attempt was accepted.
     Accepted,
+    /// A refusal was written later than its fixed time.
+    Late,
 }
 
 /// One line of the log.

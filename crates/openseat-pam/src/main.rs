@@ -7,8 +7,9 @@
 //!
 //! systemd starts it once per connection (`openseat-pam@.service`), with
 //! the connection as standard input and output and standard error in the
-//! journal. The order: core dumps off; the configuration; the caller's
-//! user id; the request; the checks; PAM; the wait; the answer. Anything
+//! journal. The order: core dumps off; the configuration; the directory
+//! of locks; the caller's user id; PAM's service file; the request; the
+//! checks; the account's lock; PAM; the wait; the answer. Anything
 //! wrong before the request is read closes the connection without an
 //! answer, which the Hub reports as `auth.provider_unavailable`; the
 //! reason is in the journal.
@@ -32,6 +33,7 @@ mod linux {
     use openseat_pam::answer::Timing;
     use openseat_pam::checks::Nss;
     use openseat_pam::config::{Config, DEFAULT_CONFIG};
+    use openseat_pam::lock::{LOCK_DIR, Locks};
     use openseat_pam::log::{Event, Log, Record};
     use openseat_pam::pam::LinuxPam;
     use openseat_pam::{Setup, serve};
@@ -95,6 +97,10 @@ mod linux {
             Ok(config) => config,
             Err(why) => return fail(why),
         };
+        let locks = match Locks::open(std::path::Path::new(LOCK_DIR), 0) {
+            Ok(locks) => locks,
+            Err(why) => return fail(why),
+        };
         let stream = match connection() {
             Ok(stream) => stream,
             Err(why) => return fail(why),
@@ -103,6 +109,7 @@ mod linux {
             config: &config,
             pam: &LinuxPam,
             directory: &Nss,
+            locks: &locks,
             timing: Timing::default(),
             log: &log,
         };

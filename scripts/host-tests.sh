@@ -54,7 +54,10 @@
 # refuses to run while they are active. The helper runs from the build
 # directory. For openseat-pam it adds host accounts named ostest-*, the
 # group ostest-analysts and two files under /etc/pam.d, and removes them at
-# the end.
+# the end; the run fails if an ostest- account remains. The accounts'
+# password is made at random for each run and given to the tests in
+# OPENSEAT_PAM_TEST_PASSWORD; it is never printed or written to a file.
+# Each account expires by itself after tomorrow.
 #
 # Environment:
 #   OPENSEAT_HOST_WORK   where state is kept (default: target/host-tests).
@@ -99,7 +102,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --on-host) mode=host ;;
     --inner) inner=$2; shift ;;
-    -h|--help) sed -n '2,66p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,88p' "$0"; exit 0 ;;
     *) if [ -z "$filter" ]; then filter=$1; else test_filter=$1; fi ;;
   esac
   shift
@@ -266,8 +269,17 @@ TOML
     systemctl daemon-reload 2>/dev/null || true
     rm -rf "$pam_conf" "$pam_bin"
     rm -f /etc/pam.d/openseat-test /etc/pam.d/openseat-test-hang
-    "$repo/tests/e2e/host/pam-accounts.sh" remove || true
+    if ! "$repo/tests/e2e/host/pam-accounts.sh" remove; then
+      say "ERROR: test accounts ostest-* remain on this machine"
+      pam_left=1
+    fi
   }
+  pam_left=0
+  # pam-accounts.sh adds and deletes host accounts only when asked so.
+  export OPENSEAT_PAM_TEST_ACCOUNTS=create-and-remove
+  # The test accounts' password, new for each run. Never printed.
+  OPENSEAT_PAM_TEST_PASSWORD="Os-$(head -c 24 /dev/urandom | base64 | tr -d '/+=\n')-1"
+  export OPENSEAT_PAM_TEST_PASSWORD
   # The mode of /etc/shadow, which one test changes for one attempt.
   shadow_mode=$(stat -c %a /etc/shadow)
   # Both are put back on any exit, also when a step below fails.
@@ -324,6 +336,7 @@ TOML
     > "$pam_conf/pam.toml"
   chown root:root "$pam_conf/pam.toml"; chmod 0644 "$pam_conf/pam.toml"
   install -d -o root -g openseat -m 0750 /run/openseat-pam
+  install -d -o root -g root -m 0700 /run/openseat-pam/u
   sed -e 's|^ListenStream=/run/openseat-pam/pam.sock$|ListenStream=/run/openseat-pam/test.sock|' \
     "$repo/packaging/openseat-pam.socket" > /run/systemd/system/openseat-test-pam.socket
   sed -e "s|^ExecStart=/usr/lib/openseat/openseat-pam --config /etc/openseat/pam.toml\$|ExecStart=$pam_bin/openseat-pam --config $pam_conf/pam.toml|" \
@@ -370,6 +383,7 @@ TOML
   done < "$list"
   stop_all
   say "$ran test programs run, $failed failed; state and logs are in $state"
+  [ "$pam_left" = 0 ] || die "the test accounts ostest-* could not all be removed; remove them by hand"
   [ "$failed" = 0 ] && [ "$ran" -gt 0 ]
   exit
 fi

@@ -6,7 +6,9 @@
 //! fixed list, for the journal; the Hub is never told which.
 
 use crate::config::Config;
-use openseat_types::pam_protocol::{Account, Group, limits, reserved_user_name, valid_user_name};
+use openseat_types::pam_protocol::{
+    Account, Group, limits, reserved_user_name, valid_group_name, valid_user_name,
+};
 use std::path::PathBuf;
 
 /// An account as the host's account database gives it.
@@ -23,6 +25,9 @@ pub struct Entry {
 pub trait Directory {
     /// The account of a name (`getpwnam_r`).
     fn user(&self, name: &str) -> std::io::Result<Option<Entry>>;
+    /// The account of a numeric id (`getpwuid_r`): the first name the
+    /// database gives for it.
+    fn user_by_uid(&self, uid: u32) -> std::io::Result<Option<Entry>>;
     /// The account's groups, its primary group among them
     /// (`getgrouplist`).
     fn group_ids(&self, name: &str, gid: u32) -> std::io::Result<Vec<u32>>;
@@ -34,15 +39,25 @@ pub trait Directory {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Nss;
 
+fn entry(user: nix::unistd::User) -> Entry {
+    Entry {
+        name: user.name,
+        uid: user.uid.as_raw(),
+        gid: user.gid.as_raw(),
+        shell: user.shell,
+    }
+}
+
 impl Directory for Nss {
     fn user(&self, name: &str) -> std::io::Result<Option<Entry>> {
         let user = nix::unistd::User::from_name(name).map_err(std::io::Error::from)?;
-        Ok(user.map(|u| Entry {
-            name: u.name,
-            uid: u.uid.as_raw(),
-            gid: u.gid.as_raw(),
-            shell: u.shell,
-        }))
+        Ok(user.map(entry))
+    }
+
+    fn user_by_uid(&self, uid: u32) -> std::io::Result<Option<Entry>> {
+        let user = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+            .map_err(std::io::Error::from)?;
+        Ok(user.map(entry))
     }
 
     fn group_ids(&self, name: &str, gid: u32) -> std::io::Result<Vec<u32>> {
@@ -68,6 +83,8 @@ pub struct Refusal {
     pub user: Option<String>,
     /// The name of PAM's result, when PAM refused.
     pub pam: Option<String>,
+    /// What went wrong, where the reason is an error of the system.
+    pub detail: Option<String>,
 }
 
 impl Refusal {
@@ -76,10 +93,12 @@ impl Refusal {
             reason,
             user: None,
             pam: None,
+            detail: None,
         }
     }
 
-    fn of(reason: &'static str, entry: &Entry) -> Self {
+    /// A refusal of a known account.
+    pub fn of(reason: &'static str, entry: &Entry) -> Self {
         Self {
             user: Some(entry.name.clone()),
             ..Self::new(reason)
@@ -160,6 +179,24 @@ fn account(name: &str, config: &Config, directory: &dyn Directory) -> Result<Ent
     if let Some(reason) = uid_refusal(entry.uid, config) {
         return Err(Refusal::of(reason, &entry));
     }
+    // One id, one name: an id that another name shares is refused, so
+    // that the uid the Hub is given always means the same name. The
+    // database gives the first name of an id; any other is refused here.
+    match directory.user_by_uid(entry.uid) {
+        Ok(Some(by_uid)) if by_uid.name == entry.name => {}
+        Ok(_) => {
+            return Err(Refusal::of(
+                "the account's id belongs to another name too",
+                &entry,
+            ));
+        }
+        Err(_) => {
+            return Err(Refusal::of(
+                "the account's id could not be looked up",
+                &entry,
+            ));
+        }
+    }
     if !config.allow_nologin_shell && nologin_shell(&entry.shell) {
         return Err(Refusal::of(
             "the account's shell is nologin or false",
@@ -170,14 +207,30 @@ fn account(name: &str, config: &Config, directory: &dyn Directory) -> Result<Ent
     Ok(entry)
 }
 
-/// The account's groups, checked against `allowed_groups`; then only
-/// those of `report_groups`, if it lists any. A group without a name, or
-/// with a name the answer cannot carry, is left out.
-fn groups(
-    entry: &Entry,
-    config: &Config,
-    directory: &dyn Directory,
-) -> Result<Vec<Group>, Refusal> {
+/// The groups whose members are refused unless `allow_admin_accounts`:
+/// they may run commands as root (`sudo`, `wheel`, `admin`), read the
+/// host's logs (`adm`), or are root's (`root`, and any group with id 0).
+pub const ADMIN_GROUPS: [&str; 5] = ["sudo", "wheel", "adm", "admin", "root"];
+
+/// Whether a group makes its members administrators of the host.
+pub fn admin_group(gid: u32, name: Option<&str>) -> bool {
+    gid == 0 || name.is_some_and(|n| ADMIN_GROUPS.contains(&n))
+}
+
+/// The groups of an account, as the answer carries them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Groups {
+    pub groups: Vec<Group>,
+    /// How many were left out because the answer cannot carry their
+    /// names: control characters, more than 256 bytes, not UTF-8.
+    pub left_out: usize,
+}
+
+/// The account's groups, checked against the administrators' groups and
+/// `allowed_groups`; then only those of `report_groups`, if it lists any.
+/// A group without a name, or with a name the answer cannot carry, is
+/// left out.
+fn groups(entry: &Entry, config: &Config, directory: &dyn Directory) -> Result<Groups, Refusal> {
     let ids = directory
         .group_ids(&entry.name, entry.gid)
         .map_err(|_| Refusal::of("the account's groups could not be read", entry))?;
@@ -188,18 +241,28 @@ fn groups(
         ));
     }
     let mut named = Vec::with_capacity(ids.len());
+    let mut seen = Vec::with_capacity(ids.len());
+    let mut left_out = 0;
     for gid in ids {
-        if named.iter().any(|g: &Group| g.gid == gid) {
+        if seen.contains(&gid) {
             continue;
         }
+        seen.push(gid);
         let name = directory
             .group_name(gid)
             .map_err(|_| Refusal::of("a group's name could not be read", entry))?;
+        if !config.allow_admin_accounts && admin_group(gid, name.as_deref()) {
+            return Err(Refusal::of(
+                "the account is in a group of administrators (sudo, wheel, adm, admin, root)",
+                entry,
+            ));
+        }
+        let Some(name) = name else { continue };
         // A name the C library could not give as UTF-8 comes with U+FFFD.
-        if let Some(name) = name.filter(|n| {
-            !n.is_empty() && n.len() <= limits::MAX_GROUP_NAME && !n.contains('\u{FFFD}')
-        }) {
+        if valid_group_name(&name) && !name.contains('\u{FFFD}') {
             named.push(Group { gid, name });
+        } else {
+            left_out += 1;
         }
     }
     if !config.allowed_groups.is_empty()
@@ -215,7 +278,18 @@ fn groups(
     if !config.report_groups.is_empty() {
         named.retain(|g| config.report_groups.contains(&g.name));
     }
-    Ok(named)
+    Ok(Groups {
+        groups: named,
+        left_out,
+    })
+}
+
+/// An account PAM and every rule admitted, as it is answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Admitted {
+    pub account: Account,
+    /// Groups left out of the answer for their names; logged as a count.
+    pub left_out_groups: usize,
 }
 
 /// After PAM said yes: the name PAM holds now is looked up again, and must
@@ -226,7 +300,7 @@ pub fn after_pam(
     pam_user: Option<&str>,
     config: &Config,
     directory: &dyn Directory,
-) -> Result<Account, Refusal> {
+) -> Result<Admitted, Refusal> {
     let before = &candidate.entry;
     let Some(pam_user) = pam_user else {
         return Err(Refusal::of("PAM holds no user name", before));
@@ -248,11 +322,14 @@ pub fn after_pam(
         ));
     }
     let groups = groups(&after, config, directory)?;
-    Ok(Account {
-        uid: after.uid,
-        gid: after.gid,
-        name: after.name,
-        groups,
+    Ok(Admitted {
+        account: Account {
+            uid: after.uid,
+            gid: after.gid,
+            name: after.name,
+            groups: groups.groups,
+        },
+        left_out_groups: groups.left_out,
     })
 }
 
@@ -329,5 +406,24 @@ mod tests {
         assert!(groups.contains(&root.gid));
         assert!(Nss.group_name(root.gid).unwrap().is_some());
         assert_eq!(Nss.user("openseat-no-such-account-x").unwrap(), None);
+        assert_eq!(Nss.user_by_uid(0).unwrap(), Some(root));
+    }
+
+    #[test]
+    fn administrators_groups() {
+        for (gid, name) in [
+            (27, Some("sudo")),
+            (10, Some("wheel")),
+            (4, Some("adm")),
+            (120, Some("admin")),
+            (0, Some("root")),
+            (0, None),
+            (0, Some("other")),
+        ] {
+            assert!(admin_group(gid, name), "{gid} {name:?}");
+        }
+        for (gid, name) in [(1000, Some("analysts")), (27, None), (5, Some("Sudo"))] {
+            assert!(!admin_group(gid, name), "{gid} {name:?}");
+        }
     }
 }

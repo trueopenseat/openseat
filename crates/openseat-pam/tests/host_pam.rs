@@ -14,6 +14,7 @@
 //! client mode (`client_mode` below).
 #![cfg(target_os = "linux")]
 
+use openseat_pam::answer::REFUSAL_AFTER;
 use openseat_pam::checks::{Directory, Nss};
 use openseat_types::pam_protocol::{Answer, Request, decode_answer, encode_request};
 use std::io::{BufRead, Read, Write};
@@ -37,8 +38,10 @@ const CLIENT_VARIABLE: &str = "OPENSEAT_PAM_TEST_CLIENT";
 /// closes.
 const HOLD_VARIABLE: &str = "OPENSEAT_PAM_TEST_HOLD";
 
-/// The password of every test account (pam-accounts.sh).
-const PASSWORD: &str = "Ostest-Pass-1";
+/// The password of every test account, made at random for each run by
+/// `scripts/host-tests.sh` and given to `pam-accounts.sh` and to these
+/// tests in this variable. Never printed, never written to a file.
+const PASSWORD_VARIABLE: &str = "OPENSEAT_PAM_TEST_PASSWORD";
 const ANSWER_MARK: &str = "OPENSEAT-PAM-ANSWER";
 const HELD_MARK: &str = "OPENSEAT-PAM-HELD";
 
@@ -48,6 +51,7 @@ struct Host {
     unit: String,
     hub_uid: u32,
     hub_gid: u32,
+    password: String,
 }
 
 fn host() -> Option<Host> {
@@ -85,6 +89,12 @@ fn host() -> Option<Host> {
         unit: std::env::var(UNIT_VARIABLE).expect("the name of the units"),
         hub_uid: hub.uid,
         hub_gid: hub.gid,
+        password: std::env::var(PASSWORD_VARIABLE)
+            .ok()
+            .filter(|p| p.len() >= 16)
+            .unwrap_or_else(|| {
+                panic!("{PASSWORD_VARIABLE} does not hold the test accounts' password")
+            }),
     })
 }
 
@@ -121,6 +131,7 @@ fn child(uid: u32, gid: u32) -> Command {
     command
         .args(["client_mode", "--exact", "--nocapture", "--test-threads=1"])
         .env_remove(SOCKET_VARIABLE)
+        .env_remove(PASSWORD_VARIABLE)
         .uid(uid)
         .gid(gid)
         .stdin(Stdio::piped())
@@ -200,9 +211,10 @@ impl Drop for ConfigGuard {
 
 fn assert_refused(case: &str, answer: Option<Answer>, took: Duration) {
     assert_eq!(answer, Some(Answer::Refused), "{case}");
+    let margin = Duration::from_millis(300);
     assert!(
-        took >= Duration::from_millis(2700) && took <= Duration::from_millis(3300),
-        "{case}: refused after {took:?}, not at 3 s ± 0.3 s"
+        took >= REFUSAL_AFTER - margin && took <= REFUSAL_AFTER + margin,
+        "{case}: refused after {took:?}, not at {REFUSAL_AFTER:?} ± {margin:?}"
     );
 }
 
@@ -210,7 +222,7 @@ fn assert_refused(case: &str, answer: Option<Answer>, took: Duration) {
 fn a_member_with_the_right_password_is_accepted_with_its_groups() {
     let Some(host) = host() else { return };
     let entry = Nss.user("ostest-member").unwrap().expect("ostest-member");
-    let (answer, took) = ask(&host, "ostest-member", PASSWORD);
+    let (answer, took) = ask(&host, "ostest-member", host.password.as_str());
     let Some(Answer::Accepted(account)) = answer else {
         panic!("ostest-member was not accepted: {answer:?}");
     };
@@ -229,23 +241,24 @@ fn a_member_with_the_right_password_is_accepted_with_its_groups() {
 }
 
 #[test]
-fn every_refusal_comes_three_seconds_after_the_request() {
+fn every_refusal_comes_at_the_fixed_time_after_the_request() {
     let Some(host) = host() else { return };
+    let password = host.password.as_str();
     let cases: &[(&str, &str)] = &[
         ("ostest-member", "a-wrong-password"),
-        ("ostest-no-such-account", PASSWORD),
-        ("ostest-outsider", PASSWORD),
-        ("ostest-locked", PASSWORD),
-        ("ostest-usermod-locked", PASSWORD),
-        ("ostest-expired", PASSWORD),
-        ("ostest-must-change", PASSWORD),
+        ("ostest-no-such-account", password),
+        ("ostest-outsider", password),
+        ("ostest-locked", password),
+        ("ostest-usermod-locked", password),
+        ("ostest-expired", password),
+        ("ostest-must-change", password),
         ("ostest-empty", ""),
-        ("ostest-empty", PASSWORD),
-        ("ostest-nologin", PASSWORD),
-        ("ostest-system", PASSWORD),
-        ("ostest-high", PASSWORD),
-        ("ostest-directory", PASSWORD),
-        ("root", PASSWORD),
+        ("ostest-empty", password),
+        ("ostest-nologin", password),
+        ("ostest-system", password),
+        ("ostest-high", password),
+        ("ostest-directory", password),
+        ("root", password),
     ];
     // Side by side: 14 connections, within the 16 of the socket.
     let results: Vec<_> = std::thread::scope(|scope| {
@@ -268,12 +281,12 @@ fn a_wide_max_uid_admits_directory_ids_and_still_refuses_homed() {
     let Some(host) = host() else { return };
     let original = std::fs::read_to_string(&host.config).unwrap();
     let _guard = ConfigGuard::new(&host, &format!("{original}\nmax_uid = 2147483647\n"));
-    let (answer, _) = ask(&host, "ostest-directory", PASSWORD);
+    let (answer, _) = ask(&host, "ostest-directory", host.password.as_str());
     assert!(
         matches!(answer, Some(Answer::Accepted(_))),
         "ostest-directory: {answer:?}"
     );
-    let (answer, took) = ask(&host, "ostest-high", PASSWORD);
+    let (answer, took) = ask(&host, "ostest-high", host.password.as_str());
     assert_refused("ostest-high", answer, took);
 }
 
@@ -283,7 +296,7 @@ fn root_and_other_users_are_closed_without_an_answer() {
     // Root, from this process.
     let mut stream = UnixStream::connect(&host.socket).unwrap();
     let started = Instant::now();
-    let _ = stream.write_all(&request("ostest-member", PASSWORD));
+    let _ = stream.write_all(&request("ostest-member", host.password.as_str()));
     let mut answer = Vec::new();
     let _ = stream.read_to_end(&mut answer);
     assert!(answer.is_empty(), "root was answered: {answer:?}");
@@ -294,7 +307,7 @@ fn root_and_other_users_are_closed_without_an_answer() {
         &host,
         nobody.uid,
         nobody.gid,
-        &request("ostest-member", PASSWORD),
+        &request("ostest-member", host.password.as_str()),
     );
     assert!(answer.is_empty(), "nobody was answered: {answer:?}");
     assert!(took < Duration::from_secs(2), "{took:?}");
@@ -330,7 +343,7 @@ fn a_hanging_module_is_ended_with_its_children() {
         "the configuration names no service openseat-test"
     );
     let _guard = ConfigGuard::new(&host, &text);
-    let (answer, took) = ask(&host, "ostest-member", PASSWORD);
+    let (answer, took) = ask(&host, "ostest-member", host.password.as_str());
     assert!(answer.is_none(), "answered: {answer:?}");
     assert!(
         took >= Duration::from_secs(15) && took <= Duration::from_secs(26),
@@ -444,6 +457,14 @@ fn a_running_instance_has_the_restrictions_of_its_unit() {
             "RuntimeMaxUSec",
             "-p",
             "KillMode",
+            "-p",
+            "TasksMax",
+            "-p",
+            "MemoryMax",
+            "-p",
+            "MemorySwapMax",
+            "-p",
+            "ProcSubset",
         ])
         .output()
         .unwrap();
@@ -466,6 +487,10 @@ fn a_running_instance_has_the_restrictions_of_its_unit() {
     assert_eq!(value("ProtectSystem"), "strict", "{shown}");
     assert_eq!(value("KillMode"), "control-group", "{shown}");
     assert_eq!(value("RuntimeMaxUSec"), "25s", "{shown}");
+    assert_eq!(value("TasksMax"), "16", "{shown}");
+    assert_eq!(value("MemoryMax"), (256u64 << 20).to_string(), "{shown}");
+    assert_eq!(value("MemorySwapMax"), "0", "{shown}");
+    assert_eq!(value("ProcSubset"), "pid", "{shown}");
     // What the kernel holds for the process itself.
     let pid = value("MainPID");
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
@@ -491,8 +516,46 @@ fn a_running_instance_has_the_restrictions_of_its_unit() {
         .unwrap()
         .to_owned();
     assert_eq!(core, "0", "{limits}");
+    // Its /run, as the process sees it: only what the unit binds there.
+    let run = PathBuf::from(format!("/proc/{pid}/root/run"));
+    let mut entries: Vec<String> = std::fs::read_dir(&run)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, ["openseat-pam", "systemd"], "{run:?}");
+    let mut pam_entries: Vec<String> = std::fs::read_dir(run.join("openseat-pam"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    pam_entries.sort();
+    assert_eq!(pam_entries, ["u"], "the socket's directory is visible");
+    for hidden in ["systemd/private", "dbus", "openseat-helper"] {
+        assert!(
+            std::fs::symlink_metadata(run.join(hidden)).is_err(),
+            "/run/{hidden} is visible to the program"
+        );
+    }
     drop(holder.stdin.take());
     let _ = holder.wait();
+}
+
+#[test]
+fn one_check_at_a_time_for_an_account() {
+    let Some(host) = host() else { return };
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| ask(&host, "ostest-member", "a-wrong-password"));
+        // Within the first check, which holds the account's lock until its
+        // answer is written.
+        std::thread::sleep(Duration::from_millis(1000));
+        let second = scope.spawn(|| ask(&host, "ostest-member", host.password.as_str()));
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert_refused("the first", first.0, first.1);
+    assert_refused("the right password during the first", second.0, second.1);
+    // Afterwards the lock is free.
+    let (answer, _) = ask(&host, "ostest-member", host.password.as_str());
+    assert!(matches!(answer, Some(Answer::Accepted(_))), "{answer:?}");
 }
 
 #[test]
@@ -520,7 +583,7 @@ fn with_shadow_unreadable_by_mode_the_capability_still_reads_it() {
         & 0o7777;
     let _restore = Restore(mode);
     std::fs::set_permissions("/etc/shadow", std::fs::Permissions::from_mode(0o000)).unwrap();
-    let (answer, _) = ask(&host, "ostest-member", PASSWORD);
+    let (answer, _) = ask(&host, "ostest-member", host.password.as_str());
     assert!(
         matches!(answer, Some(Answer::Accepted(_))),
         "with /etc/shadow at 0000: {answer:?}"
@@ -533,7 +596,7 @@ fn the_journal_holds_pams_result_names_and_no_password() {
     let probe = format!("Journal-Probe-{}", std::process::id());
     let (answer, _) = ask(&host, "ostest-member", &probe);
     assert_eq!(answer, Some(Answer::Refused));
-    let (answer, _) = ask(&host, "ostest-member", PASSWORD);
+    let (answer, _) = ask(&host, "ostest-member", host.password.as_str());
     assert!(matches!(answer, Some(Answer::Accepted(_))));
     let pattern = format!("{}@*", host.unit);
     let mut journal = String::new();
@@ -552,5 +615,8 @@ fn the_journal_holds_pams_result_names_and_no_password() {
     assert!(journal.contains("AuthenticationError"), "{journal}");
     assert!(journal.contains("192.0.2.44"), "{journal}");
     assert!(!journal.contains(&probe), "the journal holds a password");
-    assert!(!journal.contains(PASSWORD), "the journal holds a password");
+    assert!(
+        !journal.contains(host.password.as_str()),
+        "the journal holds a password"
+    );
 }

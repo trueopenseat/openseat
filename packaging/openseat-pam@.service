@@ -1,7 +1,8 @@
 # openseat-pam, once per connection of openseat-pam.socket: checks one
 # host-account password through PAM for the Hub, answers, and exits. It
-# runs as root to read /etc/shadow, with two capabilities, no network and
-# a read-only view of the system.
+# runs as root to read /etc/shadow, with two capabilities, no network, a
+# read-only view of the system and an empty /run: no Unix socket of the
+# host can be reached but the journal's and systemd's account look-up.
 #
 # What each option is for, and how far it was verified, is in §2.7 of the
 # design of stage 3c and in packaging/README.md. The host tests run this
@@ -10,7 +11,8 @@
 #
 # A host whose accounts come from a directory (SSSD), or whose PAM stack
 # has pam_faillock, needs the drop-in
-# /usr/share/openseat/openseat-pam-include.conf.
+# /usr/share/openseat/openseat-pam-include.conf: with /run empty, a module
+# that needs a path there gets it only through the drop-in.
 
 [Unit]
 Description=True Open Seat host-account check (root)
@@ -57,3 +59,22 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+
+# /run is empty and read-only: a root process could otherwise connect to
+# every root-owned socket there (systemd's private socket, D-Bus, the
+# helper's socket, a container engine's). The connection to the Hub and
+# the journal's stream for standard error are inherited, not opened. Only
+# these are shown: the journal's sockets, for PAM's syslog messages;
+# systemd's account look-up (nss-systemd), where it exists; and the
+# program's directory of per-account locks, the one writable path, made
+# by tmpfiles as root:root 0700.
+TemporaryFileSystem=/run:ro
+BindReadOnlyPaths=/run/systemd/journal -/run/systemd/userdb
+BindPaths=/run/openseat-pam/u
+# Files the program never needs: the Hub's keys and data, root's home.
+InaccessiblePaths=-/etc/openseat/keys -/var/lib/openseat -/root
+ProcSubset=pid
+# The program has two threads; a module may start a child or two.
+TasksMax=16
+MemoryMax=256M
+MemorySwapMax=0

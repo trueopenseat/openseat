@@ -5,8 +5,11 @@
 //! `Accept=yes`, at most 16 at once), with the connection as its standard
 //! input and output. It reads its own root-owned configuration, takes one
 //! request from the Hub's user only, applies every limit on who may sign
-//! in, asks PAM, answers at a fixed time, and exits. It keeps no state:
+//! in, asks PAM, answers at a fixed time, and exits. It keeps no counter:
 //! a counter here would let one stranger lock everyone out by guessing.
+//! Its only shared state is a lock per account (`lock`), held while that
+//! account is being checked, so that each account has one check at a
+//! time.
 //! It runs no program, reads no environment variable and takes nothing
 //! from the caller but the request.
 //!
@@ -22,12 +25,14 @@
 pub mod answer;
 pub mod checks;
 pub mod config;
+pub mod lock;
 pub mod log;
 pub mod pam;
 
-use answer::{Timing, respond, start_watchdog};
-use checks::{Directory, Refusal, after_pam, before_pam};
+use answer::{LATE_TOLERANCE, Timing, respond, start_watchdog};
+use checks::{Admitted, Directory, Refusal, after_pam, before_pam};
 use config::Config;
+use lock::{Held, Locks};
 use log::{Event, Log, Record};
 use openseat_types::pam_protocol::{
     Answer, OLDEST_VERSION, ProtocolError, Request, VERSION, decode_request, limits,
@@ -43,6 +48,7 @@ pub struct Setup<'a> {
     pub config: &'a Config,
     pub pam: &'a dyn Pam,
     pub directory: &'a dyn Directory,
+    pub locks: &'a Locks,
     pub timing: Timing,
     pub log: &'a Log,
 }
@@ -150,6 +156,14 @@ pub fn serve_as(mut stream: UnixStream, caller: u32, setup: &Setup<'_>) {
             "the caller has user id {caller}; only the Hub's user, id {hub}, may call"
         ));
     }
+    // PAM's service file, before anything is read: an error here is the
+    // same for every request, so closing reveals nothing of an account.
+    if let Err(why) = setup.pam.ready(&setup.config.service) {
+        return log.write(&Record {
+            peer_uid: Some(caller),
+            ..Record::new(Event::Startup, format!("not served: {why}"))
+        });
+    }
 
     let deadline = Instant::now() + setup.timing.read;
     let mut buffer = Zeroizing::new(vec![0u8; limits::MAX_REQUEST]);
@@ -177,7 +191,9 @@ pub fn serve_as(mut stream: UnixStream, caller: u32, setup: &Setup<'_>) {
     if let Some(after) = setup.timing.watchdog {
         start_watchdog(read_at + after);
     }
-    let verdict = decide(user, password, client_addr, setup);
+    // The lock of the account, if one was taken, is held until the
+    // answer is written.
+    let (verdict, _held) = decide(user, password, client_addr, setup);
     let record = |event, message: &str, refusal: Option<&Refusal>| Record {
         peer_uid: Some(caller),
         client: Some(client_addr.to_owned()),
@@ -185,9 +201,19 @@ pub fn serve_as(mut stream: UnixStream, caller: u32, setup: &Setup<'_>) {
         pam: refusal.and_then(|r| r.pam.clone()),
         ..Record::new(event, message)
     };
+    let refused = verdict.is_err();
     let (answer, not_before, written) = match verdict {
-        Ok(account) => {
-            let message = format!("accepted user id {}", account.uid);
+        Ok(Admitted {
+            account,
+            left_out_groups,
+        }) => {
+            let mut message = format!("accepted user id {}", account.uid);
+            if left_out_groups > 0 {
+                message.push_str(&format!(
+                    "; {left_out_groups} of its groups left out of the answer: their names \
+                     have control characters, are longer than 256 bytes or are not UTF-8"
+                ));
+            }
             let mut written = record(Event::Accepted, &message, None);
             written.user = Some(account.name.clone());
             (
@@ -196,15 +222,36 @@ pub fn serve_as(mut stream: UnixStream, caller: u32, setup: &Setup<'_>) {
                 written,
             )
         }
-        Err(refusal) => (
-            Answer::Refused,
-            read_at + setup.timing.refusal,
-            record(Event::Refused, refusal.reason, Some(&refusal)),
-        ),
+        Err(refusal) => {
+            let message = match &refusal.detail {
+                Some(detail) => format!("{}: {detail}", refusal.reason),
+                None => refusal.reason.to_owned(),
+            };
+            (
+                Answer::Refused,
+                read_at + setup.timing.refusal,
+                record(Event::Refused, &message, Some(&refusal)),
+            )
+        }
     };
     log.write(&written);
-    if let Err(why) = respond(&mut stream, &answer, not_before, &setup.timing) {
-        closed(why);
+    match respond(&mut stream, &answer, not_before, &setup.timing) {
+        Ok(late) if refused && late > LATE_TOLERANCE => log.write(&Record {
+            // The account's name only where the refusal knew it was one.
+            user: written.user.clone(),
+            ..record(
+                Event::Late,
+                &format!(
+                    "the refusal was written {} ms after its fixed time of {} ms: its time \
+                     may tell an account from a name that is none",
+                    late.as_millis(),
+                    setup.timing.refusal.as_millis()
+                ),
+                None,
+            )
+        }),
+        Ok(_) => {}
+        Err(why) => closed(why),
     }
 }
 
@@ -233,17 +280,43 @@ fn versions(stream: &mut UnixStream, caller: u32, asked: Option<u8>, setup: &Set
     }
 }
 
-/// The checks before PAM, PAM, and the look-up after it.
+/// The checks before PAM, the account's lock, PAM, and the look-up after
+/// it. The lock, when it was taken, is returned to be held until the
+/// answer is written.
 fn decide(
     user: &str,
     password: &[u8],
     client_addr: &str,
     setup: &Setup<'_>,
-) -> Result<openseat_types::pam_protocol::Account, Refusal> {
-    let candidate = before_pam(user, password, setup.config, setup.directory)?;
+) -> (Result<Admitted, Refusal>, Option<Held>) {
+    let candidate = match before_pam(user, password, setup.config, setup.directory) {
+        Ok(candidate) => candidate,
+        Err(refusal) => return (Err(refusal), None),
+    };
+    let held = match setup.locks.try_lock(candidate.entry.uid) {
+        Ok(Some(held)) => held,
+        Ok(None) => {
+            return (
+                Err(Refusal::of(
+                    "another check of the account is going on",
+                    &candidate.entry,
+                )),
+                None,
+            );
+        }
+        Err(why) => {
+            return (
+                Err(Refusal {
+                    detail: Some(why),
+                    ..Refusal::of("the account's lock could not be taken", &candidate.entry)
+                }),
+                None,
+            );
+        }
+    };
     // PAM is given the name the database gave, which is the one checked.
     let name = candidate.entry.name.clone();
-    match setup
+    let verdict = match setup
         .pam
         .check(&setup.config.service, &name, password, client_addr)
     {
@@ -251,11 +324,11 @@ fn decide(
             after_pam(&candidate, user.as_deref(), setup.config, setup.directory)
         }
         PamResult::Failure { step, code } => Err(Refusal {
-            reason: step_refusal(step),
-            user: Some(name),
             pam: Some(code),
+            ..Refusal::of(step_refusal(step), &candidate.entry)
         }),
-    }
+    };
+    (verdict, Some(held))
 }
 
 fn step_refusal(step: &'static str) -> &'static str {

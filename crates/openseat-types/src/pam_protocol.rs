@@ -346,8 +346,10 @@ pub fn decode_request(bytes: &[u8]) -> Result<Request<'_>, ProtocolError> {
     Ok(request)
 }
 
-fn valid_group_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= limits::MAX_GROUP_NAME
+/// Whether a group name may be sent: 1 to 256 bytes, without control
+/// characters, which a log or a page could show as something else.
+pub fn valid_group_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= limits::MAX_GROUP_NAME && !name.chars().any(char::is_control)
 }
 
 fn check_account(account: &Account) -> Result<(), ProtocolError> {
@@ -360,7 +362,9 @@ fn check_account(account: &Account) -> Result<(), ProtocolError> {
         return Err(ProtocolError::Invalid("more than 1024 groups"));
     }
     if !account.groups.iter().all(|g| valid_group_name(&g.name)) {
-        return Err(ProtocolError::Invalid("a group name is not 1 to 256 bytes"));
+        return Err(ProtocolError::Invalid(
+            "a group name is not 1 to 256 bytes without control characters",
+        ));
     }
     Ok(())
 }
@@ -740,12 +744,34 @@ mod tests {
             decode_answer(&bytes),
             Err(ProtocolError::Invalid(_))
         ));
-        // A group name of 0 and of 257 bytes.
-        for name in [String::new(), "g".repeat(257)] {
+        // A group name of 0 and of 257 bytes, and names with control
+        // characters.
+        for name in [
+            String::new(),
+            "g".repeat(257),
+            "a\nb".to_owned(),
+            "a\u{1b}[31m".to_owned(),
+            "\u{85}".to_owned(),
+        ] {
+            assert!(!valid_group_name(&name), "{name:?}");
             let mut bad = account(0);
             bad.groups.push(Group { gid: 1, name });
             assert!(encode_answer(&Answer::Accepted(bad)).is_err());
         }
+        assert!(valid_group_name("domain users@corp.example"));
+        // Decoding refuses them too.
+        let mut good = account(0);
+        good.groups.push(Group {
+            gid: 1,
+            name: "a_b".to_owned(),
+        });
+        let mut bytes = encode_answer(&Answer::Accepted(good)).unwrap();
+        let at = bytes.len() - 2;
+        bytes[at] = b'\n';
+        assert!(matches!(
+            decode_answer(&bytes),
+            Err(ProtocolError::Invalid(_))
+        ));
         // An account name that breaks the rule.
         for name in ["", "-x", "a b", &"a".repeat(65)] {
             let mut bad = account(0);

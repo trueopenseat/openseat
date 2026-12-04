@@ -1369,6 +1369,39 @@ Departures from the design, where it was silent or simpler was safer:
 - The host tests run the program under its real units against real
   accounts (`tests/host_pam.rs`, `tests/e2e/host/pam-accounts.sh`).
 
+### Stage 3c, piece 3c.2-A: changed after its review
+
+- `openseat-pam` allows one check at a time per account: a lock on
+  `/run/openseat-pam/u/<uid>` (root's, made by tmpfiles), taken before PAM
+  and held until the answer is written. A second attempt meanwhile is
+  refused at the usual time. A Hub that has been taken over can no longer
+  use all 16 places on one account.
+- Members of `sudo`, `wheel`, `adm`, `admin` and `root` (or of any group
+  with id 0) are refused unless the new key `allow_admin_accounts = true`
+  of `pam.toml`. The journal names the reason; the Hub sees a refusal.
+- An account whose id also belongs to another name is refused.
+- The program checks that `/etc/pam.d/<service>` is a regular file of
+  root's that nobody else may write, before it reads a request; otherwise
+  it closes the connection, which the Hub reports as unavailable. Linux-PAM
+  would use `/etc/pam.d/other` for a missing file.
+- A refusal is now written 4 seconds after the request, not 3, one
+  constant shared with the tests. A refusal written late is logged with
+  the delay.
+- A PAM conversation batch with more than one hidden prompt is failed
+  whole, before any answer is filled.
+- Group names with control characters are left out of the answer, and
+  counted in the log; the protocol refuses them.
+- The unit gives the program an empty, read-only `/run` with only the
+  journal, `/run/systemd/userdb` and the locks bound in; it hides the Hub's
+  keys and data and `/root`, and sets `ProcSubset=pid`, `TasksMax=16`,
+  `MemoryMax=256M` and `MemorySwapMax=0`. The include drop-in now binds
+  `/run/faillock` with `BindPaths=` and lists SSSD's paths (not tried).
+  Only the host tests in CI can show that the unit still works.
+- The host tests' accounts get a new random password each run, expire by
+  themselves after tomorrow, and `pam-accounts.sh` runs only with
+  `OPENSEAT_PAM_TEST_ACCOUNTS=create-and-remove`; a run fails if an
+  `ostest-` account remains.
+
 ### Stage 3c, piece 3c.1-A: the SAML core
 
 - `openseat_auth::saml`, not yet wired into the Hub: reads an identity
