@@ -1,6 +1,6 @@
 [package]
 name = "openseat-ext-connect"
-description = "The Posit Connect extension of True Open Seat Hub: its routes, behind the feature `server`."
+description = "The Posit Connect extension of True Open Seat Hub: the converter of Connect bundles, and the routes Connect's publishing clients call."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,19 +9,18 @@ authors.workspace = true
 publish.workspace = true
 
 [features]
-default = ["server"]
-# The routes. Without it the crate holds only what needs no server.
+default = []
+# The routes Connect's clients call. The converter is always built; the CLI
+# uses it without this feature, so that it does not link a server.
 server = ["dep:axum", "dep:http"]
 
 [dependencies]
 openseat-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 axum = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
-
-[dev-dependencies]
-tokio.workspace = true
 
 [lints]
 workspace = true

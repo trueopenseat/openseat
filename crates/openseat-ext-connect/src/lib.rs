@@ -1,10 +1,19 @@
-//! The Posit Connect extension (stage 3b): Posit Connect's publishing
-//! clients talk to the Hub as if it were a Connect server.
+//! The Posit Connect extension of True Open Seat Hub.
 //!
-//! The routes, behind the feature `server`, act only through the Hub's own
-//! API, inside the process, with the caller's token ([`inner::InnerApi`]).
-//! The crate depends on `openseat-types` and an HTTP library, and on
-//! nothing of the Hub's store, proxy or deployment (C2).
+//! [`convert`] turns a bundle made by Connect's publishing clients into the
+//! description of a Hub bundle. It is a pure function of the archive's
+//! file list and the files it reads, and is always built: the Hub runs it
+//! in a deployment's `convert` phase, and `openseat init` runs it on a
+//! directory that holds a `manifest.json`.
+//!
+//! The routes Connect's clients call are built with the `server` feature.
+//! They act only through the Hub's own API, inside the process, with the
+//! caller's token ([`inner::InnerApi`]), and on nothing of the Hub's store,
+//! proxy or deployment (C2).
+
+pub mod convert;
+
+pub use convert::ConnectConverter;
 
 #[cfg(feature = "server")]
 pub mod auth;

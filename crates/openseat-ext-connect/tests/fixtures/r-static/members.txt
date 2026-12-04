@@ -1,0 +1,4 @@
+./img/
+./img/a.svg
+./index.html
+./manifest.json

@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "locale": "C.UTF-8",
+  "metadata": {
+    "appmode": "python-fastapi",
+    "entrypoint": "app"
+  },
+  "python": {
+    "version": "3.13.18",
+    "package_manager": {
+      "name": "pip",
+      "version": "26.3",
+      "package_file": "requirements.txt"
+    }
+  },
+  "files": {
+    "requirements.txt": {
+      "checksum": "f201888e2eefa5a2871c8449d8e5c9ea"
+    },
+    "app.py": {
+      "checksum": "5647db9edcda680633b047e580198291"
+    }
+  }
+}

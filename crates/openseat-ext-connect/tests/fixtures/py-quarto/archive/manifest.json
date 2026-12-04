@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "locale": "C.UTF-8",
+  "metadata": {
+    "appmode": "quarto-static"
+  },
+  "quarto": {
+    "version": "1.8.25",
+    "engines": [
+      "jupyter"
+    ]
+  },
+  "python": {
+    "version": "3.13.18",
+    "package_manager": {
+      "name": "pip",
+      "version": "26.3",
+      "package_file": "requirements.txt"
+    }
+  },
+  "files": {
+    "requirements.txt": {
+      "checksum": "bdb28b96b0d3af578d5a44303b70b16d"
+    },
+    "report.qmd": {
+      "checksum": "939f6b6640383b953139976c1a45f382"
+    }
+  }
+}

@@ -1,0 +1,6 @@
+---
+title: "Q report"
+---
+```{r}
+summary(cars)
+```
