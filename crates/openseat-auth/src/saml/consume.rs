@@ -178,9 +178,9 @@ pub struct Assertion {
     pub identity: ExternalIdentity,
     /// The provider's entity id.
     pub issuer: String,
-    /// `AuthnInstant`, in milliseconds since the Unix epoch, if the
-    /// assertion has an authentication statement.
-    pub authn_instant: Option<Millis>,
+    /// `AuthnInstant`, in milliseconds since the Unix epoch. An assertion
+    /// without an authentication statement is refused.
+    pub authn_instant: Millis,
     /// `SessionNotOnOrAfter`, if given: the Hub's session ends then at the
     /// latest. Never already passed.
     pub session_not_on_or_after: Option<Millis>,
@@ -295,27 +295,36 @@ impl Setup {
             "the sign-in is unknown or too old",
         ))?;
         let identity = catch_unwind(AssertUnwindSafe(|| {
-            self.sp.consume_response(ConsumeResponse {
-                idp: &self.idp,
-                peer_crypto_policy: None,
-                saml_response: &xml,
-                binding: SsoResponseBinding::HttpPost,
-                relay_state: None,
-                tracker: Some(&login),
-                expected_destination: &self.acs,
-                now: at,
-                clock_skew: CLOCK_SKEW,
-                // The Hub keeps its own record (check 11).
-                replay_cache: None,
-                replay_mode: ReplayMode::All,
-                holder_of_key_cert: None,
+            super::panics::in_library(|| {
+                self.sp.consume_response(ConsumeResponse {
+                    idp: &self.idp,
+                    peer_crypto_policy: None,
+                    saml_response: &xml,
+                    binding: SsoResponseBinding::HttpPost,
+                    relay_state: None,
+                    tracker: Some(&login),
+                    expected_destination: &self.acs,
+                    now: at,
+                    clock_skew: CLOCK_SKEW,
+                    // The Hub keeps its own record (check 11).
+                    replay_cache: None,
+                    replay_mode: ReplayMode::All,
+                    holder_of_key_cert: None,
+                })
             })
         }))
         .map_err(|_| Refusal::new(Reason::LibraryPanic, "the SAML library panicked"))?
         .map_err(|e| refusal_of(&e))?;
 
+        // A sign-in without its time cannot be judged recent or not, and
+        // no provider the Hub serves omits it.
+        let Some(authn_instant) = authn_instant(&identity) else {
+            return Err(Refusal::new(
+                Reason::Structure,
+                "the assertion has no authentication statement",
+            ));
+        };
         let mapped = map_identity(&self.provider, &self.mapping, &identity)?;
-        let authn_instant = authn_instant(&identity);
         if let Some(end) = identity.session_not_on_or_after()
             && end <= at
         {
@@ -337,7 +346,7 @@ impl Setup {
         Ok(Assertion {
             identity: mapped,
             issuer: self.idp.entity_id.clone(),
-            authn_instant: authn_instant.map(to_millis),
+            authn_instant: to_millis(authn_instant),
             session_not_on_or_after: identity.session_not_on_or_after().map(to_millis),
             assertion_id: identity.assertion_id().to_owned(),
             in_response_to: login.request_id().to_owned(),

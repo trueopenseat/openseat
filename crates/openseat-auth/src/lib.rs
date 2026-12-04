@@ -23,7 +23,7 @@ pub mod token;
 
 // The `testing` feature fixes SAML request ids (`saml::Tracker::for_request_id`).
 // It must never reach a release: a build without debug assertions refuses
-// it, and the hook compiles in a marker that `scripts/verify-release.sh`
+// it, and the hook compiles in a marker that `scripts/build-release.sh`
 // looks for in the released binaries.
 #[cfg(all(feature = "testing", not(debug_assertions)))]
 compile_error!(

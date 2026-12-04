@@ -117,6 +117,8 @@ fn main() -> ExitCode {
     if let Command::EvalDefinition { probe } = cli.command {
         return openseat_hub::eval_child::run(probe);
     }
+    // A panic of the SAML library prints a fixed line, not the response.
+    openseat_auth::saml::install_panic_hook();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -21,6 +21,19 @@
 
 mod consume;
 mod metadata;
+mod panics;
+
+// A panic of the library is caught and is a refusal (§1.6). Under
+// `panic = "abort"` it would end the Hub instead.
+#[cfg(panic = "abort")]
+compile_error!(
+    "openseat-auth catches a panic of the SAML library as a refusal; it must be built with \
+     `panic = \"unwind\"`"
+);
+
+#[cfg(any(test, feature = "testing"))]
+pub use panics::inside_library;
+pub use panics::{PANIC_LINE, install_panic_hook, panic_hook};
 
 pub use consume::{
     Assertion, MAX_ENCODED_RESPONSE_BYTES, MAX_GROUP_BYTES, MAX_GROUPS, Reason, Refusal,
@@ -165,7 +178,7 @@ const MAX_TRACKER_BYTES: usize = 4096;
 const MAX_REQUEST_ID_BYTES: usize = 64;
 
 /// Compiled in with the `testing` feature, so that a release check can
-/// find it in a binary (`scripts/verify-release.sh`).
+/// find it in a binary (`scripts/build-release.sh`).
 #[cfg(any(test, feature = "testing"))]
 static TESTING_MARKER: [u8; 30] = *b"OPENSEAT-TESTING-HOOKS-PRESENT";
 
