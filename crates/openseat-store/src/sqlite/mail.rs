@@ -46,6 +46,14 @@ fn outbox_from(row: &SqliteRow) -> StoreResult<OutboxRow> {
     })
 }
 
+fn count_from((sent, dropped, exempt): (i64, i64, i64)) -> MailCount {
+    MailCount {
+        sent,
+        dropped,
+        exempt,
+    }
+}
+
 fn list_text(list: &[String]) -> String {
     serde_json::to_string(list).unwrap_or_else(|_| "[]".to_owned())
 }
@@ -244,6 +252,18 @@ impl MailRepo for SqliteStore {
         .await
     }
 
+    async fn mark_mail_done(&self, run: RunId, done: &[String], given_up: i64) -> StoreResult<()> {
+        execute(
+            sqlx::query("UPDATE mail_outbox SET done = ?, given_up = ? WHERE run_id = ?")
+                .bind(list_text(done))
+                .bind(given_up)
+                .bind(run.to_string()),
+            &self.writer,
+        )
+        .await
+        .map(|_| ())
+    }
+
     async fn delete_mail(&self, ids: &[MailId]) -> StoreResult<()> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         for id in ids {
@@ -286,36 +306,30 @@ impl MailRepo for SqliteStore {
     }
 
     async fn mail_count(&self, space: Option<SpaceId>, hour: Millis) -> StoreResult<MailCount> {
-        let row: Option<(i64, i64)> = sqlx::query_as(
-            "SELECT sent, dropped FROM mail_counts WHERE space_id IS ? AND hour = ?",
+        let row: Option<(i64, i64, i64)> = sqlx::query_as(
+            "SELECT sent, dropped, exempt FROM mail_counts WHERE space_id IS ? AND hour = ?",
         )
         .bind(space.map(|s| s.to_string()))
         .bind(hour)
         .fetch_optional(&self.readers)
         .await
         .map_err(map_error)?;
-        Ok(
-            row.map_or_else(MailCount::default, |(sent, dropped)| MailCount {
-                sent,
-                dropped,
-            }),
-        )
+        Ok(row.map_or_else(MailCount::default, count_from))
     }
 
     async fn add_mail_count(
         &self,
         space: Option<SpaceId>,
         hour: Millis,
-        sent: i64,
-        dropped: i64,
+        add: MailCount,
     ) -> StoreResult<MailCount> {
         let space = space.map(|s| s.to_string());
         // A transaction on the one writer: the read and the write cannot
         // be split by another. NULL is never equal to NULL in a unique
         // key, so the Hub's row is found by `IS`, not by the key.
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        let before: Option<(i64, i64)> = sqlx::query_as(
-            "SELECT sent, dropped FROM mail_counts WHERE space_id IS ? AND hour = ?",
+        let before: Option<(i64, i64, i64)> = sqlx::query_as(
+            "SELECT sent, dropped, exempt FROM mail_counts WHERE space_id IS ? AND hour = ?",
         )
         .bind(&space)
         .bind(hour)
@@ -326,11 +340,13 @@ impl MailRepo for SqliteStore {
             Some(_) => {
                 execute(
                     sqlx::query(
-                        "UPDATE mail_counts SET sent = sent + ?, dropped = dropped + ?
+                        "UPDATE mail_counts SET sent = sent + ?, dropped = dropped + ?,
+                            exempt = exempt + ?
                          WHERE space_id IS ? AND hour = ?",
                     )
-                    .bind(sent)
-                    .bind(dropped)
+                    .bind(add.sent)
+                    .bind(add.dropped)
+                    .bind(add.exempt)
                     .bind(&space)
                     .bind(hour),
                     &mut *tx,
@@ -340,25 +356,21 @@ impl MailRepo for SqliteStore {
             None => {
                 execute(
                     sqlx::query(
-                        "INSERT INTO mail_counts (space_id, hour, sent, dropped)
-                         VALUES (?, ?, ?, ?)",
+                        "INSERT INTO mail_counts (space_id, hour, sent, dropped, exempt)
+                         VALUES (?, ?, ?, ?, ?)",
                     )
                     .bind(&space)
                     .bind(hour)
-                    .bind(sent)
-                    .bind(dropped),
+                    .bind(add.sent)
+                    .bind(add.dropped)
+                    .bind(add.exempt),
                     &mut *tx,
                 )
                 .await?;
             }
         }
         tx.commit().await.map_err(map_error)?;
-        Ok(
-            before.map_or_else(MailCount::default, |(sent, dropped)| MailCount {
-                sent,
-                dropped,
-            }),
-        )
+        Ok(before.map_or_else(MailCount::default, count_from))
     }
 
     async fn delete_mail_counts_before(&self, hour: Millis) -> StoreResult<u64> {

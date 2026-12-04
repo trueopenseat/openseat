@@ -150,15 +150,24 @@ nothing.
 
 ## Limits
 
-Each mail counts against the space's clock hour and the Hub's. Within a run
-the recipients are served in this order: the owner, collaborators, listed
-addresses, viewers. When a limit is reached, the rest of that hour's mails
-are dropped, and one event per space and hour, `mail.rate_limited`, says
-how many the look that reached it dropped.
+Each mail counts against the space's clock hour and the Hub's, the hour
+in which it is sent. Within a run the recipients are served in this order:
+the owner, collaborators, listed addresses, viewers. When a limit is
+reached, the rest of that hour's mails are dropped, and one event per
+space and hour, `mail.rate_limited`, says how many the look that reached
+it dropped, and which hour.
 
 A mail to the owner about a failure is exempt from the space's limit, and
 does not count against it, so a group of viewers that grows can never
-silence it. The Hub's limit applies to it all the same.
+silence it. It is bounded on its own: at most 12 per space and clock hour.
+Beyond that they are dropped, with `mail.rate_limited`: the owner has
+heard of twelve failures that hour already.
+
+Nor is it dropped for the Hub's limit, which one busy space could
+otherwise use up for every other: when the Hub's hour is full, it waits
+for the next hour. That wait is not a failed try, and the mail is still
+given up 24 hours after its run ended. It counts against the Hub's hour
+when it is sent.
 
 ## Sending
 
@@ -173,8 +182,16 @@ silence it. The Hub's limit applies to it all the same.
 *   A row older than 24 hours is given up.
 *   When mails of a run were given up, one event `mail.send_failed` names
     the space, the run and how many. It names no address.
-*   Rows are deleted when sent or given up. A person mailed before a
-    failure is not mailed again when the rest is tried.
+*   Rows are deleted when sent or given up. Each mail sent is recorded
+    at once, before the next is sent, so a person mailed before a failure,
+    or before the Hub stopped, is not mailed again when the rest is tried.
+    Only the one mail being sent at the moment the Hub stops can go twice.
+*   A row whose recipients cannot be worked out (the database cannot be
+    read, for example) is tried again like a mail refused for now, and is
+    given up after 24 hours as one mail.
+*   A look at the outbox sends for at most 10 seconds, and never once the
+    lease may have lapsed. It stops between two mails, even within one
+    run; what is left is sent by the next look.
 
 The task runs under the lease `scheduler`, beside the scheduler, and looks
 every five seconds.

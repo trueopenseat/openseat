@@ -25,6 +25,14 @@ fn settings(space: SpaceId, by: UserId, success: &[&str], failure: &[&str]) -> S
 }
 
 /// A run that went and ends as `state` at `at`.
+fn counted(sent: i64, dropped: i64, exempt: i64) -> MailCount {
+    MailCount {
+        sent,
+        dropped,
+        exempt,
+    }
+}
+
 fn mailing(kind: MailKind) -> EndWrites {
     EndWrites {
         mail: Some(kind),
@@ -145,6 +153,18 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
     assert_eq!(later[0].attempts, 1);
     assert_eq!(later[0].done, ["a@example.com"]);
     assert_eq!(later[1].given_up, 2);
+    // What the run has dealt with goes on every row of the run.
+    store
+        .mark_mail_done(queued.id, &["b@example.com".to_owned()], 3)
+        .await
+        .unwrap();
+    for row in store.mail_of_run(queued.id).await.unwrap() {
+        assert_eq!(
+            (row.done.as_slice(), row.given_up),
+            (&["b@example.com".to_owned()][..], 3)
+        );
+        assert_eq!(row.attempts, 1);
+    }
     store.delete_mail(&ids[..1]).await.unwrap();
     assert_eq!(store.mail_of_run(queued.id).await.unwrap().len(), 1);
 
@@ -202,7 +222,7 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
     // Deleting the space takes its settings, outbox and counts.
     store.put_mail_settings(&first, 0).await.unwrap();
     store
-        .add_mail_count(Some(report.id), T0, 1, 0)
+        .add_mail_count(Some(report.id), T0, counted(1, 0, 0))
         .await
         .unwrap();
     let current = store.space(report.id).await.unwrap().unwrap();
@@ -269,41 +289,45 @@ pub async fn hourly_counts_and_the_switch_of_a_user<S: Store>(store: &S) {
         MailCount::default()
     );
     let before = store
-        .add_mail_count(Some(report.id), hour, 2, 0)
+        .add_mail_count(Some(report.id), hour, counted(2, 0, 0))
         .await
         .unwrap();
     assert_eq!(before, MailCount::default());
     let before = store
-        .add_mail_count(Some(report.id), hour, 1, 3)
+        .add_mail_count(Some(report.id), hour, counted(1, 3, 0))
         .await
         .unwrap();
-    assert_eq!(
-        before,
-        MailCount {
-            sent: 2,
-            dropped: 0
-        }
-    );
+    assert_eq!(before, counted(2, 0, 0));
     // The Hub's count is apart from the space's, and so is the next hour.
-    store.add_mail_count(None, hour, 5, 0).await.unwrap();
-    store.add_mail_count(None, hour, 1, 0).await.unwrap();
     store
-        .add_mail_count(Some(report.id), hour + HOUR, 1, 0)
+        .add_mail_count(None, hour, counted(5, 0, 0))
+        .await
+        .unwrap();
+    store
+        .add_mail_count(None, hour, counted(1, 0, 0))
+        .await
+        .unwrap();
+    store
+        .add_mail_count(Some(report.id), hour + HOUR, counted(1, 0, 0))
         .await
         .unwrap();
     assert_eq!(
         store.mail_count(Some(report.id), hour).await.unwrap(),
-        MailCount {
-            sent: 3,
-            dropped: 3
-        }
+        counted(3, 3, 0)
     );
     assert_eq!(
         store.mail_count(None, hour).await.unwrap(),
-        MailCount {
-            sent: 6,
-            dropped: 0
-        }
+        counted(6, 0, 0)
+    );
+    // The owner's failure mails are counted apart.
+    let before = store
+        .add_mail_count(Some(report.id), hour, counted(0, 0, 2))
+        .await
+        .unwrap();
+    assert_eq!(before, counted(3, 3, 0));
+    assert_eq!(
+        store.mail_count(Some(report.id), hour).await.unwrap(),
+        counted(3, 3, 2)
     );
     assert_eq!(
         store.delete_mail_counts_before(hour + HOUR).await.unwrap(),
@@ -318,10 +342,7 @@ pub async fn hourly_counts_and_the_switch_of_a_user<S: Store>(store: &S) {
             .mail_count(Some(report.id), hour + HOUR)
             .await
             .unwrap(),
-        MailCount {
-            sent: 1,
-            dropped: 0
-        }
+        counted(1, 0, 0)
     );
 
     // A user's switch.

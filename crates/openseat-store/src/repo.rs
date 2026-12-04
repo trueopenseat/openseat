@@ -1172,6 +1172,15 @@ pub trait MailRepo: Send + Sync {
     /// The outbox rows of a run, oldest first.
     fn mail_of_run(&self, run: RunId) -> impl Future<Output = StoreResult<Vec<OutboxRow>>> + Send;
 
+    /// Writes the run's `done` and `given_up` on every outbox row of the
+    /// run that is left.
+    fn mark_mail_done(
+        &self,
+        run: RunId,
+        done: &[String],
+        given_up: i64,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+
     /// Deletes outbox rows: sent, or given up.
     fn delete_mail(&self, ids: &[MailId]) -> impl Future<Output = StoreResult<()>> + Send;
 
@@ -1195,14 +1204,13 @@ pub trait MailRepo: Send + Sync {
         hour: Millis,
     ) -> impl Future<Output = StoreResult<MailCount>> + Send;
 
-    /// Adds to the counts of a space, or of the Hub, for an hour, and
-    /// returns them as they were before.
+    /// Adds `add` to the counts of a space, or of the Hub, for an hour,
+    /// and returns them as they were before.
     fn add_mail_count(
         &self,
         space: Option<SpaceId>,
         hour: Millis,
-        sent: i64,
-        dropped: i64,
+        add: MailCount,
     ) -> impl Future<Output = StoreResult<MailCount>> + Send;
 
     /// Deletes the counts of hours that start before `hour`. Returns how

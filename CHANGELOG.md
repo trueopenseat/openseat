@@ -1058,6 +1058,20 @@ Departures from the specification:
   they fail as with a server that cannot be reached and are given up
   after 24 hours with `mail.send_failed`. Without `email.host` no row is
   written.
+- The Hub's limit no longer drops the owner's failure mail: it waits for
+  the next hour, without counting as a failed try, and is still given up
+  after 24 hours. These mails are bounded on their own instead: at most
+  12 per space and hour (`mail_counts.exempt`), the rest dropped with
+  `mail.rate_limited`.
+- The addresses already mailed for a run are written after each mail, on
+  every row of the run, and a look at the outbox stops between two mails
+  once its 10 seconds or the lease run out: a stop mails nobody twice but
+  the mail being sent, and one large run no longer holds other runs' mail.
+- A row whose recipients cannot be worked out is tried again and given
+  up after 24 hours with `mail.send_failed`.
+- `mail.rate_limited` names the hour in which the mails were dropped, the
+  one they were counted in.
+- Migration 10 gains an index on `mail_outbox.run_id`.
 
 ### Stage 3a, milestone 1: the scheduler
 

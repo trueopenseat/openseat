@@ -28,9 +28,11 @@ CREATE TABLE space_mail (
 -- what the mail tells of the run is kept here (`version_number` to
 -- `finished_at`). `deployment_id` is for a later milestone and unset.
 -- `done` is a JSON list of the addresses already dealt with for the run,
--- kept on every row of the run that is left, so that a mail tried again
--- never goes twice to one person; `given_up` counts the mails of the run
--- that were given up. Rows are deleted when sent or given up.
+-- written on every row of the run that is left after each mail sent, so
+-- that a mail tried again, or one left when the Hub stopped, goes to one
+-- person at most once more: only the mail being sent at the moment the
+-- Hub stopped can go twice. `given_up` counts the mails of the run that
+-- were given up. Rows are deleted when sent or given up.
 CREATE TABLE mail_outbox (
     id TEXT PRIMARY KEY NOT NULL,
     created_at INTEGER NOT NULL,
@@ -51,15 +53,19 @@ CREATE TABLE mail_outbox (
 ) STRICT;
 CREATE INDEX mail_outbox_next_attempt_at ON mail_outbox (next_attempt_at);
 CREATE INDEX mail_outbox_space_id ON mail_outbox (space_id);
+CREATE INDEX mail_outbox_run_id ON mail_outbox (run_id);
 
 -- Mails sent and dropped per clock hour: per space, and for the whole Hub
 -- with `space_id` NULL. `hour` is the hour's start, in milliseconds.
--- `space_id` is not a reference; a space's rows go with the space.
+-- `space_id` is not a reference; a space's rows go with the space. For a
+-- space, `sent` leaves out the owner's failure mails, which are exempt
+-- from its limit; `exempt` counts those, bounded on their own.
 CREATE TABLE mail_counts (
     space_id TEXT,
     hour INTEGER NOT NULL,
     sent INTEGER NOT NULL,
     dropped INTEGER NOT NULL,
+    exempt INTEGER NOT NULL,
     UNIQUE (space_id, hour)
 ) STRICT;
 CREATE INDEX mail_counts_hour ON mail_counts (hour);

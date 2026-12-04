@@ -809,8 +809,13 @@ pub struct OutboxRow {
 /// What became of the mails of one space, or of the Hub, in one hour.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MailCount {
+    /// Mails sent that count against the limit: for a space, all but the
+    /// owner's failure mails.
     pub sent: i64,
     pub dropped: i64,
+    /// For a space: the owner's failure mails sent, which are exempt from
+    /// the space's limit and bounded on their own.
+    pub exempt: i64,
 }
 
 /// A run's unit the Hub stopped looking after while it may still be

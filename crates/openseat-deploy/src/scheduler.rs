@@ -52,7 +52,7 @@ pub const LOOK_EVERY: Duration = Duration::from_secs(5);
 pub const LEASE: &str = "scheduler";
 
 /// How long the lease is held without being renewed.
-const LEASE_TTL: Millis = 30_000;
+pub(crate) const LEASE_TTL: Millis = 30_000;
 
 /// How long after taking or renewing the lease the holder renews it: a
 /// third of its time, so that two looks can fail before it lapses.
