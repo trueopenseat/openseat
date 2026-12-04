@@ -41,7 +41,24 @@ async fn source_out(app: &App, source: &model::Source) -> ApiResult<Source> {
         path: source.path.clone(),
         set_by: user_name(app, source.set_by).await,
         set_at: Timestamp::from_millis(source.set_at),
+        follow: source.follow,
+        tried_commit: source.tried_commit.clone(),
+        tries: u32::try_from(source.tries).unwrap_or(u32::MAX),
+        tried_given_up: source.tried_given_up,
+        stopped_reason: source.stopped_reason,
     })
+}
+
+pub(crate) fn follow_owner_integration(space: &impl std::fmt::Display) -> super::ApiError {
+    Error::new(
+        ErrorCode::SourceFollowOwnerIntegration,
+        format!(
+            "Space `{space}` has an integration attached as its owner's, and follows its Git \
+             source: whoever pushes would run with the owner's token. Turn following off with \
+             `openseat source unfollow`, or detach the integration, first."
+        ),
+    )
+    .into()
 }
 
 fn not_set(space: &Space) -> super::ApiError {
@@ -114,6 +131,25 @@ pub async fn put(
     if !connected {
         return Err(connection_missing(&app, &integration.name));
     }
+    if body.follow {
+        if !app.config.sources.follow {
+            return Err(Error::new(
+                ErrorCode::SourceFollowDisabled,
+                "Following is off on this Hub: the operator has set `sources.follow = false`. \
+                 Deploy with `openseat deploy --from-source`.",
+            )
+            .into());
+        }
+        let owner_attached = app
+            .store
+            .attachments(granted.space.id)
+            .await?
+            .iter()
+            .any(|a| a.attached_as == openseat_types::api::hub_socket::AttachedAs::Owner);
+        if owner_attached {
+            return Err(follow_owner_integration(&granted.space.name));
+        }
+    }
     let source = model::Source {
         space_id: granted.space.id,
         created_at: now,
@@ -125,8 +161,20 @@ pub async fn put(
         path: body.path.clone(),
         set_by: caller.user_id(),
         set_at: now,
+        follow: body.follow,
+        tried_commit: None,
+        tries: 0,
+        tried_given_up: false,
+        stopped_reason: None,
     };
-    let stored = app.store.put_source(&source).await?;
+    let stored = match app.store.put_source(&source).await {
+        Ok(stored) => stored,
+        // An integration was attached as the owner's meanwhile.
+        Err(openseat_store::repo::StoreError::Conflict) if body.follow => {
+            return Err(follow_owner_integration(&granted.space.name));
+        }
+        Err(e) => return Err(e.into()),
+    };
     app.events.record(
         Event::new("source.set", now)
             .space(granted.space.id)
@@ -136,9 +184,31 @@ pub async fn put(
                 "repository": stored.repository,
                 "ref": stored.git_ref,
                 "path": stored.path,
+                "follow": stored.follow,
             })),
     );
     Ok(ok(&source_out(&app, &stored).await?))
+}
+
+/// `openseat source unfollow`: any collaborator may turn following off.
+pub async fn unfollow(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(name): Path<String>,
+) -> ApiResult<Response> {
+    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    if app.store.source(granted.space.id).await?.is_none() {
+        return Err(not_set(&granted.space));
+    }
+    app.deployer
+        .unfollow(granted.space.id, caller.user_id())
+        .await?;
+    let source = app
+        .store
+        .source(granted.space.id)
+        .await?
+        .ok_or_else(|| not_set(&granted.space))?;
+    Ok(ok(&source_out(&app, &source).await?))
 }
 
 pub async fn delete(
@@ -250,7 +320,7 @@ pub async fn fetch_for_deployment(
             )
         })?;
     let (bundle, commit) =
-        fetch_into_bundle(app, space, &integration, &access, &source, &work).await?;
+        fetch_into_bundle(app, space, &integration, &access, &source, None, &work).await?;
     drop(work);
     app.events.record(
         Event::new("source.fetched", now)
@@ -272,26 +342,44 @@ pub async fn fetch_for_deployment(
     ))
 }
 
-async fn fetch_into_bundle(
+/// Fetches the source's ref, or the commit `commit` of its repository,
+/// and stores it as a bundle of the space.
+pub(crate) async fn fetch_into_bundle(
     app: &App,
     space: &Space,
     integration: &model::Integration,
     access: &openseat_types::api::integrations::Sensitive,
     source: &model::Source,
+    commit: Option<&str>,
     work: &openseat_integrations::WorkDir,
 ) -> ApiResult<(StoredBundle, String)> {
     use tokio::io::AsyncReadExt;
-    let fetched = app
-        .integrations
-        .fetch(
-            integration,
-            access,
-            &source.repository,
-            &source.git_ref,
-            &source.path,
-            work,
-        )
-        .await?;
+    let fetched = match commit {
+        None => {
+            app.integrations
+                .fetch(
+                    integration,
+                    access,
+                    &source.repository,
+                    &source.git_ref,
+                    &source.path,
+                    work,
+                )
+                .await?
+        }
+        Some(commit) => {
+            app.integrations
+                .fetch_commit(
+                    integration,
+                    access,
+                    &source.repository,
+                    commit,
+                    &source.path,
+                    work,
+                )
+                .await?
+        }
+    };
     let rejected = |e: Error| -> super::ApiError {
         if e.code == ErrorCode::DeployBundleRejected {
             Error::new(

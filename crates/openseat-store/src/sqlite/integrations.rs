@@ -729,6 +729,23 @@ impl IntegrationRepo for SqliteStore {
         Ok(found.flatten())
     }
 
+    async fn version_trigger(
+        &self,
+        version: VersionId,
+    ) -> StoreResult<openseat_types::api::deployments::DeploymentTrigger> {
+        use openseat_types::api::deployments::DeploymentTrigger;
+        let found = fetch_opt(
+            sqlx::query(
+                "SELECT trigger FROM deployments WHERE version_id = ? ORDER BY created_at LIMIT 1",
+            )
+            .bind(version.to_string()),
+            &self.readers,
+            |row| super::word(row, "trigger", DeploymentTrigger::parse),
+        )
+        .await?;
+        Ok(found.unwrap_or_default())
+    }
+
     async fn version_source(&self, version: VersionId) -> StoreResult<Option<DeploymentSource>> {
         let found = fetch_opt(
             sqlx::query(

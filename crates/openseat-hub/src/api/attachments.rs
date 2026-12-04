@@ -223,7 +223,23 @@ pub async fn attach(
         attached_by: caller.user_id(),
         attached_at: now,
     };
-    app.store.put_attachment(&attachment).await?;
+    if body.attached_as == AttachedAs::Owner
+        && app
+            .store
+            .source(space.id)
+            .await?
+            .is_some_and(|source| source.follow)
+    {
+        return Err(super::sources::follow_owner_integration(&space.name));
+    }
+    match app.store.put_attachment(&attachment).await {
+        Ok(()) => {}
+        // Following was turned on meanwhile.
+        Err(openseat_store::repo::StoreError::Conflict) => {
+            return Err(super::sources::follow_owner_integration(&space.name));
+        }
+        Err(e) => return Err(e.into()),
+    }
     if approves {
         let everything = approval::everything(&space, caller.user_id(), now);
         app.store.set_approved(space.id, &everything, now).await?;

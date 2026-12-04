@@ -574,6 +574,7 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_sources::GET, sources::get)
         .mount(&t_sources::PUT, sources::put)
         .mount(&t_sources::DELETE, sources::delete)
+        .mount(&t_sources::UNFOLLOW, sources::unfollow)
         .mount(&t_secrets::LIST, secrets::list)
         .mount(&t_secrets::PUT, secrets::put)
         .mount(&t_secrets::DELETE, secrets::delete)

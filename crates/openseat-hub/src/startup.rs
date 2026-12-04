@@ -456,6 +456,7 @@ pub async fn build_with_clocks(
                 store.clone(),
             ))),
             compose: Arc::new(openseat_mail::compose),
+            compose_follow: Arc::new(openseat_mail::compose_follow_failed),
             hub_host: config.server.hub_host.clone(),
             allowed_domains: config.email.allowed_domains.clone(),
             per_space_per_hour: config.limits.mail_per_space_per_hour,
@@ -489,6 +490,7 @@ pub async fn build_with_clocks(
         checker,
     });
     app.hub_sockets.attach(&app);
+    crate::follow::set_up(&app);
     // `detect` and `plan` of the operator's definitions run in a process
     // of their own, at every call.
     app.registry
@@ -582,6 +584,7 @@ pub async fn recover(app: &App) -> Result<(), String> {
     app.deployer.start_runner();
     app.deployer.start_scheduler();
     app.deployer.start_outbox();
+    app.deployer.start_follower();
     let specs = app
         .deployer
         .wanted_specs()

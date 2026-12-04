@@ -1002,6 +1002,12 @@ pub trait IntegrationRepo: Send + Sync {
         &self,
         deployment: DeploymentId,
     ) -> impl Future<Output = StoreResult<Option<DeploymentSource>>> + Send;
+    /// What started the deployment that made the version (stage 3a).
+    /// `request` for a version no deployment row names any more.
+    fn version_trigger(
+        &self,
+        version: VersionId,
+    ) -> impl Future<Output = StoreResult<openseat_types::api::deployments::DeploymentTrigger>> + Send;
     /// The source of the deployment that made the version.
     fn version_source(
         &self,

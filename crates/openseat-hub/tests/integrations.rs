@@ -1250,6 +1250,7 @@ async fn the_owners_token_needs_every_unit_of_the_space_made_from_the_approved_s
             node_id: f.app.deployer.config().node_id.clone(),
             run_id: None,
             source: None,
+            trigger: Default::default(),
         };
         f.app.store.lock_space(&going).await.unwrap();
         assert_eq!(code(ask(sockets[0].clone()).await), needed);

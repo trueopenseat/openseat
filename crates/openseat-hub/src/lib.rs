@@ -14,6 +14,7 @@ pub mod check;
 pub mod config;
 pub mod content_dir;
 pub mod eval_child;
+pub mod follow;
 pub mod hub_socket;
 pub mod interpreters;
 pub mod listener;

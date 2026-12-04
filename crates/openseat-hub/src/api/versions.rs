@@ -73,6 +73,7 @@ pub async fn versions_of(
             active: Some(v.id) == active,
             interpreter_version: v.interpreter_version,
             source,
+            trigger: app.store.version_trigger(v.id).await?,
             created_at: Timestamp::from_millis(v.created_at),
         });
     }
