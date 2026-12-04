@@ -41,11 +41,13 @@ pub struct TokenRequest {
     pub provider: Option<String>,
 }
 
-// A password must not reach a log through `{:?}`.
+// A password must not reach a log through `{:?}`, nor a user name: what
+// was typed into the name field may be a password.
 impl std::fmt::Debug for TokenRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TokenRequest")
-            .field("username", &self.username)
+            .field("username", &"<redacted>")
+            .field("password", &"<redacted>")
             .field("label", &self.label)
             .field("admin", &self.admin)
             .field("provider", &self.provider)
@@ -136,6 +138,21 @@ mod tests {
     }
 
     #[test]
+    fn a_token_request_shows_neither_the_name_nor_the_password() {
+        let request = TokenRequest {
+            username: "typed name 1".into(),
+            password: "typed password 2".into(),
+            label: "laptop".into(),
+            admin: false,
+            provider: Some("host".into()),
+        };
+        let shown = format!("{request:?}");
+        assert!(!shown.contains("typed name 1"), "{shown}");
+        assert!(!shown.contains("typed password 2"), "{shown}");
+        assert!(shown.contains("laptop"), "{shown}");
+    }
+
+    #[test]
     fn a_token_response_round_trips() {
         let id: TokenId = "0193a5b0-7c1e-7000-8000-000000000001".parse().unwrap();
         round_trip(
@@ -211,6 +228,7 @@ mod tests {
             },
         );
         assert!(!shown.contains(secret), "{shown}");
-        assert!(shown.contains("alice"));
+        // Nor the user name: what was typed there may be a password.
+        assert!(!shown.contains("alice"), "{shown}");
     }
 }

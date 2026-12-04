@@ -16,9 +16,11 @@ use openseat_types::api::auth::{
 use openseat_types::api::device::{
     self, DevicePollError, DeviceRequest, DeviceResponse, DeviceTokenRequest,
 };
+use openseat_types::api::meta::Meta;
 use openseat_types::api::tokens::{self, Token, TokenListQuery, TokenScope};
 use openseat_types::api::users::{self, User};
 use openseat_types::api::{Method, Page};
+use openseat_types::config::{ProviderKind, is_loopback_http_url};
 use openseat_types::error::ErrorCode;
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -115,16 +117,53 @@ fn default_label() -> String {
     }
 }
 
+/// The exchange of a password for a token. For a host account the CLI
+/// sends its stored token of this Hub along, if it has one: a valid token
+/// of the same account counts as a browser known to it, which the Hub's
+/// counter of failures for the name does not hold back.
 fn exchange(client: &Client, request: &TokenRequest) -> Result<TokenResponse> {
+    let auth = if request.provider.is_some() && client.has_token() {
+        Auth::Token
+    } else {
+        Auth::None
+    };
     client
         .send(
             Method::Post,
             auth::TOKEN.path,
             Payload::json(request)?,
             None,
-            Auth::None,
+            auth,
         )?
         .parse()
+}
+
+/// Refuses, before anything is sent, a host password for a server that
+/// would carry it in clear, or for a provider that is not of host
+/// accounts.
+fn check_host_provider(server: &str, id: &str, meta: Option<&Meta>) -> Result<()> {
+    if server.starts_with("http://") && !is_loopback_http_url(server) {
+        return Err(Failure::usage(format!(
+            "{server} is not an https address: a host password is sent only over HTTPS, or to a \
+             Hub on this machine. Use the Hub's https address"
+        )));
+    }
+    let Some(meta) = meta else {
+        return Ok(());
+    };
+    match meta.providers.iter().find(|p| p.id == id) {
+        Some(p) if p.kind == Some(ProviderKind::Pam) => Ok(()),
+        Some(_) => Err(Failure::usage(format!(
+            "the provider `{}` of {server} is not one of host accounts (type `pam`); sign in \
+             through it with `openseat login` without `--provider`",
+            output::clean(id)
+        ))),
+        None => Err(Failure::usage(format!(
+            "{server} has no provider `{}`; `openseat login` without `--provider` shows the \
+             ways to sign in",
+            output::clean(id)
+        ))),
+    }
 }
 
 pub fn login(ctx: &Ctx, args: LoginArgs) -> Result<()> {
@@ -138,11 +177,24 @@ pub fn login(ctx: &Ctx, args: LoginArgs) -> Result<()> {
             Failure::usage("name the server: `openseat login --server https://hub.example.com`")
         })?;
     let server = normalize_server(&server)?;
+    if let Some(id) = &args.provider {
+        check_host_provider(&server, id, None)?;
+    }
+    // With `--provider`, the stored token of this Hub goes along.
+    let stored = args
+        .provider
+        .as_ref()
+        .and_then(|_| file.profiles.get(&name))
+        .filter(|p| normalize_server(&p.server).is_ok_and(|s| s == server))
+        .and_then(|p| p.token.clone());
     let client = Client::connect(&Target {
         profile: name.clone(),
         server: server.clone(),
-        token: None,
+        token: stored,
     })?;
+    if let Some(id) = &args.provider {
+        check_host_provider(&server, id, Some(&client.meta))?;
+    }
     let label = args.label.clone().unwrap_or_else(default_label);
     let by_password = args.password
         || args.password_stdin

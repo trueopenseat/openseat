@@ -2479,6 +2479,111 @@ mod browser_sign_in {
         assert_eq!(mock.calls("POST", "/api/v1/auth/token").len(), 2);
     }
 
+    fn with_host_accounts() -> Meta {
+        Meta {
+            providers: vec![
+                ProviderInfo {
+                    id: "host".into(),
+                    name: "This server".into(),
+                    kind: Some(openseat_types::config::ProviderKind::Pam),
+                },
+                ProviderInfo {
+                    id: "corp".into(),
+                    name: "Example Corp".into(),
+                    kind: Some(openseat_types::config::ProviderKind::Oidc),
+                },
+            ],
+            ..meta()
+        }
+    }
+
+    #[test]
+    fn login_with_a_host_account_sends_the_stored_token_along() {
+        let mock = Mock::start_with_meta(with_host_accounts(), |r| {
+            if r.is("POST", "/api/v1/auth/token") {
+                let request: TokenRequest = r.json();
+                assert_eq!(request.provider.as_deref(), Some("host"));
+                return json(
+                    200,
+                    &TokenResponse {
+                        id: None,
+                        token: TOKEN.into(),
+                        expires_at: ts(),
+                    },
+                );
+            }
+            None
+        });
+        let home = Home::new();
+        for _ in 0..2 {
+            run(
+                home.command().args([
+                    "login",
+                    "--server",
+                    &mock.url,
+                    "-u",
+                    "alice",
+                    "--provider",
+                    "host",
+                    "--password-stdin",
+                ]),
+                &format!("{PASSWORD}\n"),
+            )
+            .expect(0);
+        }
+        let sent = mock.calls("POST", "/api/v1/auth/token");
+        assert_eq!(sent.len(), 2);
+        // The first had no token to send; the second sent the one stored.
+        assert_eq!(sent[0].header("authorization"), None);
+        assert_eq!(
+            sent[1].header("authorization"),
+            Some(format!("Bearer {TOKEN}").as_str())
+        );
+    }
+
+    #[test]
+    fn login_refuses_a_host_password_for_plain_http_or_another_kind_of_provider() {
+        let mock = Mock::start_with_meta(with_host_accounts(), |_| None);
+        let home = Home::new();
+        // Not of host accounts, or not there at all: refused before the
+        // password is read or sent.
+        for id in ["corp", "nowhere"] {
+            let ran = run(
+                home.command().args([
+                    "login",
+                    "--server",
+                    &mock.url,
+                    "-u",
+                    "alice",
+                    "--provider",
+                    id,
+                    "--password-stdin",
+                ]),
+                &format!("{PASSWORD}\n"),
+            );
+            assert_ne!(ran.code, 0, "{ran:#?}");
+            assert!(ran.stderr.contains(id), "{ran:#?}");
+        }
+        assert!(mock.calls("POST", "/api/v1/auth/token").is_empty());
+        // A server on another machine over plain HTTP is refused before it
+        // is reached at all.
+        let ran = run(
+            home.command().args([
+                "login",
+                "--server",
+                "http://hub.example.com",
+                "-u",
+                "alice",
+                "--provider",
+                "host",
+                "--password-stdin",
+            ]),
+            &format!("{PASSWORD}\n"),
+        );
+        assert_ne!(ran.code, 0, "{ran:#?}");
+        assert!(ran.stderr.contains("not an https address"), "{ran:#?}");
+    }
+
     #[test]
     fn admin_users_link_unlink_and_identities_speak_the_identities_api() {
         let identity = || Identity {

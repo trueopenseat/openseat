@@ -443,8 +443,11 @@ When the provider is usable, the sign-in page shows a second form under the
 local one, titled with the provider's `name`. It posts to
 `/auth/signin/<id>`. A success sets the session and goes to the return
 address. Every refusal says the same thing: "The user name or password is
-wrong." The program's journal says why. `429` means wait; `503` means the
-Hub got no answer from the program.
+wrong." The program's journal says why. `429` means wait. `503` with
+`auth.busy` means the Hub is checking another sign-in of the same name, or
+four from the same address: try again in a few seconds. `503` with
+`auth.provider_unavailable` means the Hub got no answer from the program;
+the page says only that, and the Hub's log says why.
 
 From the CLI, `openseat login` uses the device flow, whose page offers the
 form. `openseat login --password --provider <id>` exchanges the host
@@ -454,6 +457,13 @@ from standard input with `--password-stdin`, never from the command line.
 password was just typed. An account whose only way to sign in is a host
 account grants the `admin` scope of a device request by typing its host
 password again on the device page.
+
+`openseat login --provider` sends a password only over HTTPS, or over plain
+HTTP to a Hub on this machine (`localhost` or a loopback address). It first
+reads the Hub's `/api/v1/meta` and refuses a provider that is not of type
+`pam`. If the profile holds a token of that Hub, the CLI sends it along: a
+valid token of the account counts as a browser known to it (see
+[Throttling](#throttling)).
 
 ### Warnings
 
@@ -480,9 +490,14 @@ password again on the device page.
     wipes its own copy when the request ends. The buffers the request
     arrived in are not wiped. It is never logged, stored, or part of an
     error or an event. The Hub refuses the provider unless it serves
-    HTTPS or listens on a loopback name, and refuses a host password that
-    arrived over plain HTTP from another machine with `400` before it is
-    checked.
+    HTTPS, or its `hub_host` is a loopback name and `listen` a loopback
+    address. It refuses with `400`, before the password is checked, a host
+    password that arrived over plain HTTP, unless the connection came from
+    a loopback address with no forwarding header (`X-Forwarded-For`,
+    `Forwarded`, `X-Forwarded-Proto`, `X-Real-IP`) to a Hub whose
+    `hub_host` is a loopback name. A proxy on the same machine therefore
+    needs HTTPS, or `X-Forwarded-Proto: https` from an address in
+    `trusted_proxies`.
 
 ### The account
 
@@ -492,14 +507,30 @@ names can share an id, and never what was typed, since the host decides
 the name's case. When the id is linked under another name, or the name
 under another id, the sign-in is refused with `auth.account_mismatch` and
 an administrator decides. A name deleted and created again on the host
-often gets the same id, and the Hub cannot tell: **removing a host account
-means disabling its Hub account too.**
+often gets the same id, and the Hub cannot tell. A host account that is
+deleted and created again for another person, with the same name and the
+same uid, signs in to the old person's Hub account, with its spaces and
+tokens. **Removing a host account means disabling or deleting its Hub
+account too** (`openseat admin users update <NAME> --disable`).
 
 `create_accounts` and `group_map` work as for other providers, with the
 host's Unix groups. The program's `report_groups` limits which groups reach
 the Hub. A group name with a control character is dropped. The recorded
 issuer is `pam:<machine id>`: a database restored on another host finds
-the provider unusable, because uid 1001 there is someone else.
+the provider unusable, because uid 1001 there is someone else. The machine
+id is that of `/etc/machine-id`: machines started from one image that
+share it share the issuer, and a database moved between them is not
+refused. Give each machine its own id (`systemd-machine-id-setup` on a
+fresh copy).
+
+**Aliases.** PAM may accept a name for an account of another name, by
+case or through a module that maps names. The Hub counts the attempt
+under the typed name before it asks, and, when the program accepts it,
+also checks the counters of the account name it answers with: a name
+held back is not signed in through its alias. A failure names no
+account, so failures through an alias are counted under the alias only:
+the name's counters do not hold back guessing through aliases. Where PAM
+maps names, use `allowed_groups` and a host password policy.
 
 ### Throttling
 
@@ -510,23 +541,48 @@ asked, the Hub counts the attempt:
 | Counter | Free failures | Then |
 | --- | --- | --- |
 | A name from one address (IPv6 by /64) | 5 | 1 s, doubling, at most 5 minutes |
-| A name from any address | 10 | the same; not for a browser known to the account |
+| A name from any address | 10 | the same; not for a known browser, until its name has 30 failures in the hour |
 | An address with any name | 20 | the same |
-| The provider, in the current hour | `failure_budget` (200) | one attempt every 10 seconds from browsers not known to the account, until the hour ends; the event `sign_in.failure_budget_exceeded` once, and the metric `openseat.sign_in.budget_exceeded` |
+| The provider, in the current hour | `failure_budget` (200) | attempts from browsers not known to the account pass a bucket for the whole provider: 5 at once, then one more every 10 seconds, until the hour ends; the event `sign_in.failure_budget_exceeded` once, and the metric `openseat.sign_in.budget_exceeded` |
+
+The failure that uses up a counter's free failures starts its delay, and is
+answered with `429` and the wait. A success gives back its own count on
+the address and the budget, and clears the name's counters: the address
+and the budget count failures, and an office behind one address is not
+held back by its people signing in. Beyond the budget the answer says that
+sign-in with host accounts is being slowed down because of many failed
+attempts, and how long to wait.
 
 A browser that signed in to an account before holds the cookie
 `openseat_known` (`__Host-` over HTTPS, 90 days, up to eight accounts). It
 passes the name's counter and the budget, and may use four places at the
-program kept for it. A success clears the name's counters; the address's
-counter and the budget stay, so that one valid account cannot reset them.
-An attempt the program never answered is not counted. The counters are in
-the database and survive a restart. Recommended: `allowed_groups`, so that
-only the Hub's people can be tried at all, and a password policy on the
-host, since throttling slows guessing and cannot stop a weak password.
+program kept for it. Signing out takes the account out of the cookie, and
+removes the cookie if it named no other. For the CLI, a password exchange
+that carries a valid token of the same account (`Authorization: Bearer`)
+counts as such a browser. So does typing the host password again for the
+`admin` scope. These known attempts are counted too, per name: after 30
+failures in an hour, the name's counter applies to them as well until the
+hour ends. Five wrong host passwords typed again for the `admin` scope end
+the sign-in session they were typed in.
 
-The program serves at most 16 sign-ins at once. Further ones wait in the
-Hub up to 10 seconds and then get `429`; an answer may take up to 25
-seconds. The metric `openseat.pam.wait.duration` shows the wait.
+An attempt the program never answered is not counted. The counters are in
+the database and survive a restart; the bucket and the known browsers'
+places are in memory. Recommended: `allowed_groups`, so that only the
+Hub's people can be tried at all, and a password policy on the host, since
+throttling slows guessing and cannot stop a weak password.
+
+The Hub checks one sign-in of a name at a time, and at most four from one
+address (IPv6 by /64). Another is answered at once with `503`
+`auth.busy` and `Retry-After: 5`, and is not counted: a double click is
+not a wrong password. The program serves at most 16 sign-ins at once.
+Further ones wait in the Hub up to 10 seconds and then get `503`
+`auth.busy`; an answer may take up to 25 seconds. The metric
+`openseat.pam.wait.duration` shows the wait.
+
+Refusals the Hub answers without the program (a name it would refuse, an
+attempt held back) are recorded as events at most 10 a minute for the
+provider. The others are counted in one event,
+`sign_in.refused_suppressed`, with the provider and the count.
 
 ## Errors
 
@@ -539,5 +595,6 @@ seconds. The metric `openseat.pam.wait.duration` shows the wait.
 | `auth.username_taken` | An account would be created, but its name belongs to another account. |
 | `auth.account_disabled` | The account is disabled. |
 | `auth.account_mismatch` | A host account's id or name is linked under another pairing; an administrator decides. |
+| `auth.busy` | A sign-in with a host account was not checked: another of the same name, or too many from the same address, are being checked. Try again in a few seconds. |
 
 Each has an entry in [troubleshooting.md](./troubleshooting.md).

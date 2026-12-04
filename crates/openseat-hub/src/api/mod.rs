@@ -66,6 +66,41 @@ pub struct Ctx {
     pub https: bool,
 }
 
+/// Set by the listener on every request of the Hub host: whether it came
+/// over plain HTTP straight from this machine to a Hub that serves this
+/// machine alone (`listener::straight_from_here`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StraightFromHere(pub bool);
+
+/// How a request that may carry a host password reached the Hub.
+pub struct HostTransport(pub openseat_auth::pam::Transport);
+
+impl<S: Sync> FromRequestParts<S> for HostTransport {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(transport_of(parts)))
+    }
+}
+
+/// How the request reached the Hub, for the rule that a host password
+/// never crosses the network in clear.
+pub fn transport_of(parts: &Parts) -> openseat_auth::pam::Transport {
+    use openseat_auth::pam::Transport;
+    let here = parts
+        .extensions
+        .get::<StraightFromHere>()
+        .copied()
+        .unwrap_or_default();
+    if ctx_of(parts).https {
+        Transport::Https
+    } else if here.0 {
+        Transport::Local
+    } else {
+        Transport::Plain
+    }
+}
+
 /// An error of the API. It becomes the flat error body with the status of
 /// its code; the listener adds the request id.
 #[derive(Debug)]
@@ -112,10 +147,15 @@ pub fn error_response(body: ErrorBody, status: Option<StatusCode>) -> Response {
         .or_else(|| StatusCode::from_u16(body.http_status()).ok())
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut response = json_response(status, &body);
+    // Sign-in names the wait `retry_after_seconds`; other answers
+    // `retry_after_s`.
     if let Some(seconds) = body
         .detail
         .as_ref()
-        .and_then(|d| d.get("retry_after_s"))
+        .and_then(|d| {
+            d.get("retry_after_seconds")
+                .or_else(|| d.get("retry_after_s"))
+        })
         .and_then(serde_json::Value::as_u64)
         && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
     {

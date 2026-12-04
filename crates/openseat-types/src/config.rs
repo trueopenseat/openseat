@@ -2475,12 +2475,16 @@ impl HubConfig {
                 "must be between 1 and 100000 failed sign-ins an hour",
             )?;
         }
-        // Host passwords never cross the network in clear (S3C-22).
+        // Host passwords never cross the network in clear (S3C-22). A Hub
+        // on plain HTTP is for this machine only: its name is a loopback
+        // name and it listens on a loopback address.
         let https = self.server.tls_cert.is_some() || !self.server.allow_insecure_cookies;
+        let local =
+            is_loopback_host(&self.server.hub_host) && self.server.listen.ip().is_loopback();
         ensure(
-            https || is_loopback_host(&self.server.hub_host),
+            https || local,
             &key("type"),
-            "a provider of type \"pam\" needs a Hub reached over HTTPS, since host passwords are typed into it; serve the Hub over HTTPS (remove server.allow_insecure_cookies), or use it on this machine only (server.hub_host = \"localhost\")",
+            "a provider of type \"pam\" needs a Hub reached over HTTPS, since host passwords are typed into it; serve the Hub over HTTPS (remove server.allow_insecure_cookies), or use it on this machine only (server.hub_host = \"localhost\" and a loopback address in server.listen)",
         )
     }
 
@@ -4582,10 +4586,15 @@ mod pam_provider_tests {
             &[PAM],
         ))
         .unwrap();
-        // A loopback Hub may serve plain HTTP.
+        // A loopback Hub may serve plain HTTP, if it listens on a loopback
+        // address too.
+        let on_loopback = format!("{plain}listen = \"127.0.0.1:8080\"\n");
         for host in ["localhost", "127.0.0.1"] {
-            let text = hub(plain, &[PAM]).replace("hub.example.com", host);
+            let text = hub(&on_loopback, &[PAM]).replace("hub.example.com", host);
             HubConfig::parse(&text).unwrap_or_else(|e| panic!("{host}: {e}"));
+            // A loopback name on every address is reached from elsewhere.
+            let text = hub(plain, &[PAM]).replace("hub.example.com", host);
+            assert!(refused(&text).contains("loopback address"), "{host}");
         }
     }
 }

@@ -1,8 +1,10 @@
 //! The cookie of a browser known to an account (§2.11): after a sign-in
 //! through a `pam` provider the browser holds, sealed with the Hub's key,
 //! which identities signed in there and when. A sign-in for one of them
-//! from that browser skips the per-name counter and the budget's slowdown.
-//! A stranger cannot get the cookie without the password.
+//! from that browser skips the per-name counter, until the name has
+//! [`super::KNOWN_FREE_FAILURES`] failures by known askers in the hour,
+//! and the budget's slowdown. A stranger cannot get the cookie without
+//! the password; signing out takes the account out of it.
 
 use crate::{DAY, internal};
 use openseat_secrets::Sealer;
@@ -78,12 +80,25 @@ pub fn renewed(
     });
     entries.sort_by_key(|e| std::cmp::Reverse(e.at));
     entries.truncate(MAX_ENTRIES);
+    sealed(sealer, &entries)
+}
+
+/// The cookie's value for these entries.
+pub fn sealed(sealer: &Sealer, entries: &[Entry]) -> Result<String> {
     let plain: String = entries
         .iter()
         .map(|e| format!("{}\t{}\t{}\n", e.provider, e.subject_hash, e.at))
         .collect();
     openseat_secrets::seal_cookie(sealer, BINDING, plain.as_bytes())
         .ok_or_else(|| internal("the cookie of a known browser could not be sealed"))
+}
+
+/// The entries without those of `subjects` at `provider`: what is left
+/// after the account of those identities signs out.
+pub fn without(mut entries: Vec<Entry>, provider: &str, subjects: &[&str]) -> Vec<Entry> {
+    let hashes: Vec<String> = subjects.iter().map(|s| subject_hash(s)).collect();
+    entries.retain(|e| !(e.provider == provider && hashes.contains(&e.subject_hash)));
+    entries
 }
 
 /// Whether the entries name `subject` at `provider`.
@@ -136,5 +151,22 @@ mod tests {
         let (_other_dir, other) = self::sealer();
         assert!(open(&other, &value, 2000).is_empty());
         assert!(open(&sealer, "junk", 2000).is_empty());
+    }
+
+    #[test]
+    fn a_sign_out_takes_the_account_out_of_the_cookie() {
+        let (_dir, sealer) = sealer();
+        let value = renewed(&sealer, Vec::new(), "host", "1:one", 1000).unwrap();
+        let value = renewed(&sealer, open(&sealer, &value, 1001), "host", "2:two", 1001).unwrap();
+        let entries = open(&sealer, &value, 1002);
+        let left = without(entries.clone(), "host", &["1:one"]);
+        assert_eq!(left.len(), 1);
+        assert!(knows(&left, "host", "2:two"));
+        assert!(!knows(&left, "host", "1:one"));
+        // Another provider's entry of the same subject stays.
+        assert_eq!(without(entries.clone(), "other", &["1:one"]).len(), 2);
+        assert!(without(entries, "host", &["1:one", "2:two"]).is_empty());
+        let resealed = sealed(&sealer, &left).unwrap();
+        assert!(knows(&open(&sealer, &resealed, 1003), "host", "2:two"));
     }
 }

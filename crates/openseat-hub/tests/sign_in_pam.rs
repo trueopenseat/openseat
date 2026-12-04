@@ -509,7 +509,96 @@ fn a_host_password_over_plain_http_from_another_machine_is_refused_unread() {
         false,
     );
     assert_eq!(token.status, 400, "{}", token.text());
+    // A proxy on this machine that is not listed as trusted: the peer is
+    // loopback, but a forwarding header says the request came from
+    // elsewhere. The derived client address alone looks local.
+    for header in ["X-Real-IP", "Forwarded", "X-Forwarded-Proto"] {
+        let value = if header == "X-Forwarded-Proto" {
+            "http"
+        } else {
+            "203.0.113.5"
+        };
+        let body = form_encode(&[
+            ("username", "alice"),
+            ("password", HOST_PASSWORD),
+            ("return", "/"),
+        ]);
+        let origin = world.origin();
+        let reply = http(
+            world.port,
+            "POST",
+            &world.host(),
+            "/auth/signin/host",
+            &[
+                ("Origin", &origin),
+                ("Content-Type", "application/x-www-form-urlencoded"),
+                (header, value),
+            ],
+            Some(body.as_bytes()),
+        );
+        assert_eq!(reply.status, 400, "{header}: {}", reply.text());
+    }
     assert_eq!(world.fake.asked(), 0);
+}
+
+#[test]
+fn a_throttled_exchange_says_when_and_a_token_of_the_account_passes_it() {
+    let world = World::start(true);
+    let body = format!(
+        "{{\"username\":\"alice\",\"password\":\"{HOST_PASSWORD}\",\"label\":\"laptop\",\
+         \"provider\":\"host\"}}"
+    );
+    let reply = world.token(&body, None, false);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let token = reply.json()["token"].as_str().unwrap().to_owned();
+    // The name is held back after failures from many addresses.
+    let wrong = body.replace(HOST_PASSWORD, "a guess");
+    for n in 1..=11 {
+        let _ = world.token(&wrong, Some(&format!("203.0.113.{n}")), true);
+    }
+    let reply = world.token(&body, Some("192.0.2.9"), true);
+    assert_eq!(reply.status, 429, "{}", reply.text());
+    // The wait is in the body and in `Retry-After`.
+    let seconds = reply.json()["detail"]["retry_after_seconds"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        reply.header("retry-after"),
+        Some(seconds.to_string().as_str())
+    );
+    assert!(
+        reply.text().contains("through the browser still works"),
+        "{}",
+        reply.text()
+    );
+    // The CLI's stored token of the account stands for a known browser.
+    let bearer = format!("Bearer {token}");
+    let reply = http(
+        world.port,
+        "POST",
+        &world.host(),
+        "/api/v1/auth/token",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Forwarded-For", "192.0.2.9"),
+            ("X-Forwarded-Proto", "https"),
+            ("Authorization", &bearer),
+        ],
+        Some(body.as_bytes()),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+}
+
+#[test]
+fn signing_out_forgets_the_browser_for_the_account() {
+    let world = World::start(true);
+    let mut browser = world.browser(None);
+    assert_eq!(browser.host_sign_in("alice", HOST_PASSWORD).status, 303);
+    assert!(browser.has_cookie("openseat_known"));
+    let reply = browser.post("/auth/signout", &[]);
+    assert_eq!(reply.status, 303, "{}", reply.text());
+    assert!(!browser.has_cookie("openseat_session"));
+    assert!(!browser.has_cookie("openseat_known"));
 }
 
 #[test]
@@ -546,10 +635,12 @@ fn the_counters_of_a_name_and_of_an_address_hold_back_guessing() {
     // A browser that signed in before.
     let mut known = world.browser(Some("198.51.100.200"));
     assert_eq!(known.host_sign_in("alice", HOST_PASSWORD).status, 303);
-    // Ten failures for one name from ten addresses.
-    for from in &addresses[..10] {
+    // Ten failures for one name from ten addresses. The tenth, the last
+    // free one, starts the name's delay and says so.
+    for (n, from) in addresses[..10].iter().enumerate() {
         let reply = world.browser(Some(from)).host_sign_in("alice", "guess");
-        assert_eq!(reply.status, 401, "{}", reply.text());
+        let expected = if n == 9 { 429 } else { 401 };
+        assert_eq!(reply.status, expected, "{n}: {}", reply.text());
     }
     // The eleventh is held back, even with the right password.
     let reply = world
@@ -604,11 +695,19 @@ fn without_the_program_sign_in_is_unavailable_and_the_local_administrator_signs_
     std::fs::remove_file(&world.fake.socket).unwrap();
     let reply = world.browser(None).host_sign_in("alice", HOST_PASSWORD);
     assert_eq!(reply.status, 503, "{}", reply.text());
-    assert!(
-        reply.text().contains("cannot be reached"),
-        "{}",
-        reply.text()
+    // One sentence for the visitor; the socket and the reason are for the
+    // Hub's log.
+    let text = reply.text();
+    assert!(text.contains("not available at the moment"), "{text}");
+    assert!(!text.contains("pam.sock"), "{text}");
+    assert!(!text.contains("cannot be reached"), "{text}");
+    let body = format!(
+        "{{\"username\":\"alice\",\"password\":\"{HOST_PASSWORD}\",\"label\":\"x\",\
+         \"provider\":\"host\"}}"
     );
+    let token = world.token(&body, None, false);
+    assert_eq!(token.status, 503, "{}", token.text());
+    assert!(!token.text().contains("pam.sock"), "{}", token.text());
     let mut admin = world.browser(None);
     let reply = admin.post(
         "/auth/signin",

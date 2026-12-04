@@ -1386,6 +1386,41 @@ Departures from the design, where it was silent or simpler was safer:
   and the recorded finished HTML of both of Connect's clients through
   the extension).
 
+### Stage 3c, piece 3c.2-B: fixes from the security review of sign-in with host accounts
+
+- A success gives back its own count on the address counter and on the
+  provider's budget: an office behind one address no longer locks itself
+  out after 20 sign-ins, and the budget counts failures only.
+- Beyond the budget, attempts from unknown browsers pass a bucket (5 at
+  once, one more every 10 seconds); the answer says sign-in with host
+  accounts is being slowed down because of many failed attempts.
+- The password exchange counts as a known browser when it carries a valid
+  token of the same account; `openseat login --provider` sends the stored
+  token of the Hub. The API's `429` names the browser as the way that
+  still works, and the API's error answers now carry `Retry-After` from
+  `retry_after_seconds`.
+- One check of a name at a time and four of an address: another gets the
+  new code `auth.busy` (`503`, `Retry-After: 5`) and is not counted. A full
+  queue answers `auth.busy` too.
+- Known browsers, the token of the exchange and the host password typed
+  again have 30 failures a name an hour; then the name's counter applies
+  to them. Five wrong passwords typed again for the `admin` scope end the
+  session. Signing out takes the account out of `openseat_known`.
+- Plain HTTP carries a host password only from a loopback peer with no
+  forwarding header to a Hub whose `hub_host` is a loopback name; the
+  device page passes how the request came. A `pam` provider on a plain
+  HTTP Hub also needs a loopback `listen`.
+- `openseat login --provider` refuses plain HTTP to another machine, and a
+  provider the Hub's meta does not list as `pam`.
+- The counters of a name also apply to the account name the program
+  answers with. The failure that uses up a counter's free failures is
+  answered as throttled, as its delay starts.
+- The visitor no longer sees the socket or the reason when the program
+  cannot be used; the Hub's log has them. Refusal events answered without
+  the program are capped at 10 a minute for the provider, the rest counted
+  in `sign_in.refused_suppressed`. A refusal makes the same look-ups for
+  every name. `TokenRequest`'s `Debug` shows neither name nor password.
+
 ### Stage 3c, piece 3c.2-B: sign-in with host accounts
 
 - A provider of `type = "pam"` in `[[auth.providers]]`: the accounts of the

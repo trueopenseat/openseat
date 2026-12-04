@@ -107,6 +107,17 @@ And it answers an upload of a bundle when the same user sends
 this Hub and archives of other programs (the Connect extension) are
 counted apart. Wait for an upload to end, then send it again.
 
+### `auth.busy`
+
+HTTP 503. Fault: caller.
+
+A sign-in with a host account (a provider of type `pam`) was not checked,
+because the Hub is checking another one like it at the moment: a second
+password for the same host user name while the first is being checked (a
+double click, say), more than four at once from one address, or more than
+the program's places allow while the Hub's queue is full. Nothing was
+counted. The response has `Retry-After`; try again in a few seconds.
+
 ### `auth.password_change_required`
 
 HTTP 403. Fault: caller.
@@ -238,10 +249,11 @@ password. What it refuses besides a wrong password:
     nothing from the time.
 
 `auth.provider_unavailable` (503) from a host-account provider means the
-Hub got no answer from the program: its socket is not enabled (`systemctl
-enable --now openseat-pam.socket`), the Hub's user cannot reach
+Hub got no answer from the program. The page and the API say only that;
+the Hub's log has a warning with the reason: its socket is not enabled
+(`systemctl enable --now openseat-pam.socket`), the Hub's user cannot reach
 `/run/openseat-pam`, the program closed the connection (its journal says
-why), or it did not answer within 25 seconds. When the message says the two
+why), or it did not answer within 25 seconds. When the log says the two
 programs' versions differ, install the same release of the Hub and of
 `openseat-pam`. `openseat-hub check` asks the program for its version.
 
@@ -249,7 +261,12 @@ programs' versions differ, install the same release of the Hub and of
 one address, for one name from any address, for one address with any name,
 or for the whole provider within the hour. The message says how long to
 wait. A browser that signed in to the account before is not held back by
-the name's counter or the provider's budget: sign in from it.
+the name's counter or the provider's budget: sign in from it. From the
+CLI, `openseat login` without `--password` signs in through such a
+browser.
+
+`auth.busy` (503) means another sign-in of the same name, or four from
+the same address, are being checked. Try again in a few seconds.
 
 ## Requests
 

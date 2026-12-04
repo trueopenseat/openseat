@@ -203,6 +203,11 @@ impl Client {
         Ok(client)
     }
 
+    /// Whether the client holds a token to send.
+    pub fn has_token(&self) -> bool {
+        self.token.is_some()
+    }
+
     /// A client that has not asked the server anything, for tests.
     #[cfg(test)]
     pub(crate) fn offline(server: &str, server_version: &str) -> Client {

@@ -5,12 +5,13 @@
 //! refuses every `POST` whose `Origin` is not the Hub's own, and the
 //! session cookie is `SameSite=Lax`.
 
-use super::{CHANGE_PATH, Note, SIGNIN_PATH, SIGNOUT_PATH, escape, redirect};
-use crate::api::{Ctx, session_cookie};
+use super::{CHANGE_PATH, Note, SIGNIN_PATH, SIGNOUT_PATH, add_cookie, escape, redirect};
+use crate::api::{Ctx, cookie_value, session_cookie};
 use crate::state::App;
 use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
+use openseat_auth::pam::KnownCookie;
 use openseat_auth::session::CookieKind;
 use openseat_types::ErrorCode;
 use openseat_types::api::auth::{MIN_PASSWORD_LEN, PasswordChangeRequired};
@@ -282,11 +283,20 @@ pub async fn change(
 }
 
 pub async fn sign_out(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap) -> Response {
+    let mut known = None;
     if let Some(value) = session_cookie(&app, &headers, ctx.https)
         && let Ok(principal) = app.auth.authenticate_session(value, Some(ctx.client)).await
         && let Some(session) = principal.session
     {
         let _ = app.auth.sign_out(session).await;
+        // This browser no longer counts as known to the account.
+        if let Some(value) = cookie_value(&app, &headers, CookieKind::Known, ctx.https) {
+            known = app
+                .auth
+                .known_after_sign_out(principal.user.id, value)
+                .await
+                .ok();
+        }
     }
     let mut response = redirect(StatusCode::SEE_OTHER, SIGNIN_PATH);
     if let Some(cookie) = app
@@ -296,6 +306,19 @@ pub async fn sign_out(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap)
         .and_then(|c| HeaderValue::from_str(&c).ok())
     {
         response.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    let cookies = app.auth.cookies();
+    match known {
+        Some(KnownCookie::Clear) => {
+            add_cookie(&mut response, cookies.clear(CookieKind::Known, ctx.https));
+        }
+        Some(KnownCookie::Set(value)) => {
+            add_cookie(
+                &mut response,
+                cookies.set(CookieKind::Known, &value, ctx.https),
+            );
+        }
+        Some(KnownCookie::Keep) | None => {}
     }
     response
 }

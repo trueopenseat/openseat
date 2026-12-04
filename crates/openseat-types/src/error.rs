@@ -63,6 +63,7 @@ codes! {
     AuthInvalidCredentials => "auth.invalid_credentials", Some(401), Caller;
     AuthTokenExpired => "auth.token_expired", Some(401), Caller;
     AuthThrottled => "auth.throttled", Some(429), Caller;
+    AuthBusy => "auth.busy", Some(503), Caller;
     AuthPasswordChangeRequired => "auth.password_change_required", Some(403), Caller;
     AuthForbidden => "auth.forbidden", Some(403), Caller;
     AuthOriginRefused => "auth.origin_refused", Some(403), Caller;
@@ -266,7 +267,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 112);
+        assert_eq!(seen.len(), 113);
     }
 
     #[test]
@@ -284,6 +285,8 @@ mod tests {
     fn status_and_fault_follow_the_table() {
         use ErrorCode::*;
         assert_eq!(AuthThrottled.http_status(), Some(429));
+        assert_eq!(AuthBusy.http_status(), Some(503));
+        assert_eq!(AuthBusy.fault(), Fault::Caller);
         assert_eq!(DeployBundleRejected.http_status(), Some(400));
         assert_eq!(DeployBundleRejected.fault(), Fault::Bundle);
         assert_eq!(DeployInterrupted.http_status(), None);

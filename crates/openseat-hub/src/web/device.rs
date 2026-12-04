@@ -9,7 +9,7 @@
 //! from any other origin.
 
 use super::{DEVICE_PATH, Note, SIGNIN_PATH, add_cookie, escape, page, redirect, status_of};
-use crate::api::{Ctx, session_cookie};
+use crate::api::{Ctx, HostTransport, session_cookie};
 use crate::state::App;
 use axum::extract::{Form, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -181,6 +181,7 @@ pub async fn show(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap) -> 
 pub async fn submit(
     State(app): State<Arc<App>>,
     ctx: Ctx,
+    HostTransport(transport): HostTransport,
     headers: HeaderMap,
     Form(form): Form<DeviceForm>,
 ) -> Response {
@@ -222,7 +223,14 @@ pub async fn submit(
     let password = (!form.password.is_empty()).then_some(form.password.as_str());
     let decision = app
         .auth
-        .device_decide(&principal, &form.user_code, approve, password, ctx.client)
+        .device_decide_over(
+            &principal,
+            &form.user_code,
+            approve,
+            password,
+            ctx.client,
+            transport,
+        )
         .await;
     match decision {
         Ok(DeviceDecision::Approved(done)) => approved(&app, &ctx, &done),

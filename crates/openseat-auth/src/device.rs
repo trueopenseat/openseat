@@ -10,6 +10,7 @@ use crate::accounts::ProviderStart;
 use crate::flow::Reauthentication;
 use crate::limit::{client_net, client_prefix, counted_addr};
 use crate::local::{FREE_FAILURES, POLICY, delay_after, throttled};
+use crate::pam::Transport;
 use crate::provider::{External, ExternalIdentity};
 use crate::token::{DEFAULT_TOKEN_LIFE, token_detail};
 use crate::{Auth, MINUTE, Principal, SECOND, db, random_value};
@@ -432,6 +433,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// names. Only `approve` grants anything. For a request with the
     /// `admin` scope, `password` is the account's local password, typed
     /// again; an account without one is sent to its provider.
+    ///
+    /// A host password typed again is taken only on a request that may
+    /// carry one ([`Transport`]); this form, which does not say how the
+    /// request came, refuses it. The page calls
+    /// [`Auth::device_decide_over`].
     pub async fn device_decide(
         &self,
         actor: &Principal,
@@ -439,6 +445,28 @@ impl<S: Store + Clone + 'static> Auth<S> {
         approve: bool,
         password: Option<&str>,
         client_addr: IpAddr,
+    ) -> Result<DeviceDecision> {
+        self.device_decide_over(
+            actor,
+            typed,
+            approve,
+            password,
+            client_addr,
+            Transport::Plain,
+        )
+        .await
+    }
+
+    /// [`Auth::device_decide`] for a request that reached the Hub as
+    /// `transport` says.
+    pub async fn device_decide_over(
+        &self,
+        actor: &Principal,
+        typed: &str,
+        approve: bool,
+        password: Option<&str>,
+        client_addr: IpAddr,
+        transport: Transport,
     ) -> Result<DeviceDecision> {
         let (user_code, row) = self.pending_device_code(actor, typed, client_addr).await?;
         let store = &self.inner.store;
@@ -490,8 +518,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
                         "Type the password of your host account again to grant the `admin` scope.",
                     ));
                 };
-                self.check_host_password_again(&actor.user, password, client_addr)
-                    .await?;
+                self.check_host_password_again(
+                    &actor.user,
+                    password,
+                    client_addr,
+                    transport,
+                    actor.session,
+                )
+                .await?;
             }
             AdminGrant::Provider(_) => {
                 let back = format!("{VERIFICATION_PATH}?user_code={user_code}");

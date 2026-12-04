@@ -7,7 +7,7 @@
 
 use super::signin::{safe_return, signin_body};
 use super::{Note, SIGNIN_PATH, add_cookie, escape, page, redirect, status_of};
-use crate::api::{Ctx, cookie_value};
+use crate::api::{Ctx, HostTransport, cookie_value};
 use crate::state::App;
 use axum::extract::{Form, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -76,6 +76,7 @@ fn form(provider: &ProviderStatus, username: &str, return_to: &str) -> String {
 pub async fn submit(
     State(app): State<Arc<App>>,
     ctx: Ctx,
+    HostTransport(transport): HostTransport,
     headers: HeaderMap,
     Path(id): Path<String>,
     Form(form): Form<HostForm>,
@@ -89,7 +90,7 @@ pub async fn submit(
             &form.username,
             &form.password,
             ctx.client,
-            ctx.https,
+            transport,
             known,
         )
         .await;
@@ -128,8 +129,8 @@ pub async fn submit(
     };
     let code = error.code.as_str();
     if error.code.fault() == Fault::Operator {
-        // The message names no password; it says what the operator must
-        // look at: the socket, the program's version, a mismatch.
+        // The message names no password. The reason the program could
+        // not be used is in the log line the auth crate wrote.
         tracing::warn!(code, client = %ctx.client, "a sign-in with a host account failed: {}", error.message);
     }
     // The name typed is shown again only if it could be a host name, so
