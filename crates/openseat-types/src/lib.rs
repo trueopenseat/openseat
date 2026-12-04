@@ -17,6 +17,7 @@ pub mod paths;
 pub mod plan;
 pub mod ports;
 pub mod project;
+pub mod requirements;
 pub mod schedule;
 pub mod settings;
 pub mod spec;

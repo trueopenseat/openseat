@@ -88,6 +88,22 @@ fn with_port(host: &str, port: Option<u16>) -> String {
 }
 
 /// The Hub's own origin, for example `https://hub.example.com`.
+/// Whether this build has the Posit Connect extension (the Cargo feature
+/// `connect`).
+pub const HAS_CONNECT: bool = cfg!(feature = "connect");
+
+/// What is wrong with the configuration's extensions for this build: one
+/// that is turned on and was compiled out. Start-up refuses it, and
+/// `openseat-hub check` counts it as a problem.
+pub fn extension_problem(config: &HubConfig) -> Option<String> {
+    (config.extensions.connect.enabled && !HAS_CONNECT).then(|| {
+        "`[extensions.connect] enabled = true`, but this build of the Hub has no Posit Connect \
+         extension: it was compiled without the `connect` feature. Remove the setting, or \
+         install a build with the extension"
+            .to_owned()
+    })
+}
+
 pub fn hub_origin(config: &HubConfig) -> String {
     format!(
         "{}://{}",
@@ -608,5 +624,28 @@ mod tests {
         assert!(read_client_secret(dir.path()).is_err());
         let missing = read_client_secret(&dir.path().join("none")).unwrap_err();
         assert!(missing.contains("cannot be read"), "{missing}");
+    }
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+
+    #[test]
+    fn an_extension_turned_on_must_be_in_the_build() {
+        let text = "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+                    data_dir = \"/tmp/d\"\nkeys_dir = \"/tmp/k\"\n\
+                    [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+                    [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n";
+        let off = HubConfig::parse(text).unwrap();
+        assert_eq!(extension_problem(&off), None);
+        let on =
+            HubConfig::parse(&format!("{text}[extensions.connect]\nenabled = true\n")).unwrap();
+        let problem = extension_problem(&on);
+        if HAS_CONNECT {
+            assert_eq!(problem, None);
+        } else {
+            assert!(problem.unwrap().contains("no Posit Connect extension"));
+        }
     }
 }

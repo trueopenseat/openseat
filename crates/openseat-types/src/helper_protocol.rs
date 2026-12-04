@@ -30,8 +30,15 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 /// The version of this format. Version 2 added the directory of a unit's
-/// Hub socket to `start_instance` and `start_run` (stage 2b).
-pub const PROTOCOL_VERSION: u32 = 2;
+/// Hub socket to `start_instance` and `start_run` (stage 2b). Version 3
+/// added `start_resolve`, the resolution of a Python package file (stage
+/// 3b).
+pub const PROTOCOL_VERSION: u32 = 3;
+
+/// The version the Hub names in a request of every operation that version
+/// 2 has, so that a helper of the earlier release still answers them; only
+/// `start_resolve` is sent as version 3 ([`Operation::version`]).
+pub const PREVIOUS_PROTOCOL_VERSION: u32 = 2;
 
 /// The oldest version the helper still answers. A request of version 1
 /// names no Hub socket directory; it is answered as before, in version 1,
@@ -123,6 +130,27 @@ pub enum Operation {
         /// the data directory. Present exactly when there are steps.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bundle_path: Option<PathBuf>,
+    },
+    /// Start the unit of a Python resolution (version 3): in the sandbox
+    /// of a build, `uv pip compile` turns the package file into a
+    /// `pylock.toml` without building or running anything. The helper
+    /// holds the command; the Hub names the inputs. The build's directory
+    /// and output directory are made by `prepare_build` with
+    /// `environment_key`, the file is written to `pylock.toml` in that
+    /// directory, and `finish_build` hands it to the Hub, as for a build.
+    StartResolve {
+        resolve_id: BuildId,
+        environment_key: String,
+        /// The package file: exactly `project/requirements.txt` in the
+        /// build's directory. The helper reads it and refuses anything
+        /// but requirement lines (`crate::requirements`).
+        package_file: PathBuf,
+        /// The Python version the versions are chosen for, such as
+        /// `3.12.4`: digits and dots only.
+        python_version: String,
+        interpreter_path: PathBuf,
+        /// As for `start_build`.
+        proxy_port: u16,
     },
     /// Stop a unit: ask, then end it by force after the grace period.
     Stop { unit: String, grace_ms: u64 },
@@ -451,6 +479,17 @@ fn is_environment_key(text: &str) -> bool {
 
 /// Whether a path is absolute and has no `.` or `..` part, so that
 /// comparing it by its parts means what it says.
+/// A Python version as a resolution is given it: one to three numbers
+/// joined by dots, such as `3`, `3.12` or `3.12.4`.
+pub fn is_python_version(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    text.len() <= 16
+        && (1..=3).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 4 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn is_plain(path: &Path) -> bool {
     path.is_absolute()
         && path
@@ -653,6 +692,7 @@ impl Operation {
         match self {
             Operation::StartInstance { .. } => "start_instance",
             Operation::StartBuild { .. } => "start_build",
+            Operation::StartResolve { .. } => "start_resolve",
             Operation::Stop { .. } => "stop",
             Operation::List => "list",
             Operation::UnitStatus { .. } => "unit_status",
@@ -666,6 +706,23 @@ impl Operation {
             Operation::RunStatus { .. } => "run_status",
             Operation::FinishRun { .. } => "finish_run",
             Operation::RemoveRun { .. } => "remove_run",
+        }
+    }
+
+    /// The protocol version a request of this operation names: the
+    /// oldest that has it, from version 2 on.
+    pub fn version(&self) -> u32 {
+        match self {
+            Operation::StartResolve { .. } => PROTOCOL_VERSION,
+            _ => PREVIOUS_PROTOCOL_VERSION,
+        }
+    }
+
+    /// The oldest protocol version that has this operation.
+    pub fn introduced_in(&self) -> u32 {
+        match self {
+            Operation::StartResolve { .. } => 3,
+            _ => OLDEST_PROTOCOL_VERSION,
         }
     }
 
@@ -755,6 +812,34 @@ impl Operation {
                 )?;
                 if !is_within(lockfile, &layout.build(*build_id).join("project")) {
                     return Err("the lockfile is not in the build's project directory".to_owned());
+                }
+                if *proxy_port < 1024 {
+                    return Err("the proxy port is not an unprivileged port".to_owned());
+                }
+                Ok(())
+            }
+            Operation::StartResolve {
+                resolve_id,
+                environment_key,
+                package_file,
+                python_version,
+                interpreter_path,
+                proxy_port,
+            } => {
+                key(environment_key)?;
+                interpreter(interpreter_path)?;
+                let expected = layout
+                    .build(*resolve_id)
+                    .join("project")
+                    .join(crate::requirements::FILE_NAME);
+                if *package_file != expected {
+                    return Err(format!(
+                        "the package file is not `project/{}` in the build's directory",
+                        crate::requirements::FILE_NAME
+                    ));
+                }
+                if !is_python_version(python_version) {
+                    return Err("the Python version is not a version such as `3.12.4`".to_owned());
                 }
                 if *proxy_port < 1024 {
                     return Err("the proxy port is not an unprivileged port".to_owned());
@@ -1418,6 +1503,100 @@ mod tests {
             environment_key: "Z".repeat(64),
         };
         assert!(finish.validate(&ctx()).is_err());
+    }
+
+    #[test]
+    fn a_resolution_is_checked_and_sent_as_version_three() {
+        let resolve_id = BuildId::new();
+        let make = |change: &dyn Fn(&mut Operation)| {
+            let mut op = Operation::StartResolve {
+                resolve_id,
+                environment_key: "c".repeat(64),
+                package_file: format!(
+                    "/var/lib/openseat/builds/{resolve_id}/project/requirements.txt"
+                )
+                .into(),
+                python_version: "3.12.4".into(),
+                interpreter_path: "/opt/python/3.13.1/bin/python3".into(),
+                proxy_port: 40123,
+            };
+            change(&mut op);
+            op
+        };
+        let good = make(&|_| {});
+        good.validate(&ctx()).unwrap();
+        assert_eq!(good.version(), 3);
+        assert_eq!(good.introduced_in(), 3);
+        assert_eq!(good.name(), "start_resolve");
+        let text = serde_json::to_string(&good).unwrap();
+        assert_eq!(serde_json::from_str::<Operation>(&text).unwrap(), good);
+        // Every other operation is sent as version 2, which a helper of
+        // the earlier release answers.
+        assert_eq!(Operation::List.version(), 2);
+        let set = |f: fn(&mut Operation)| make(&f).validate(&ctx());
+        assert!(
+            set(
+                |op| if let Operation::StartResolve { package_file, .. } = op {
+                    *package_file = "/var/lib/openseat/hub.db".into();
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            set(
+                |op| if let Operation::StartResolve { package_file, .. } = op {
+                    let other = BuildId::new();
+                    *package_file =
+                        format!("/var/lib/openseat/builds/{other}/project/requirements.txt").into();
+                }
+            )
+            .is_err()
+        );
+        for version in [
+            "",
+            "3.12; rm -rf /",
+            "--index-url",
+            "3.x",
+            "3.12.4.1",
+            "3..12",
+        ] {
+            let op = make(&|op| {
+                if let Operation::StartResolve { python_version, .. } = op {
+                    *python_version = version.to_owned();
+                }
+            });
+            assert!(op.validate(&ctx()).is_err(), "{version}");
+        }
+        assert!(
+            set(|op| {
+                if let Operation::StartResolve {
+                    interpreter_path, ..
+                } = op
+                {
+                    *interpreter_path = "/usr/bin/env".into();
+                }
+            })
+            .is_err()
+        );
+        assert!(
+            set(|op| {
+                if let Operation::StartResolve {
+                    environment_key, ..
+                } = op
+                {
+                    *environment_key = "../envs".into();
+                }
+            })
+            .is_err()
+        );
+        assert!(
+            set(
+                |op| if let Operation::StartResolve { proxy_port, .. } = op {
+                    *proxy_port = 80;
+                }
+            )
+            .is_err()
+        );
     }
 
     type RunChange = Box<dyn Fn(&mut Operation)>;

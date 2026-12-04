@@ -854,10 +854,13 @@ impl<S: Store + 'static> Deployer<S> {
                 return Err(internal("the deployment has no bundle"));
             };
             self.enter(run, DeploymentState::Converting).await?;
+            // A conversion may choose Python package versions, which is a
+            // build's work: it has the time of a plan and of a restore.
+            let limit = timeouts.plan + timeouts.restore;
             let (bundle, held) = step(
                 clock,
                 &run.cancel,
-                timeouts.plan,
+                limit,
                 || {
                     Error::new(
                         ErrorCode::ForeignConvertTimeout,
@@ -866,11 +869,11 @@ impl<S: Store + 'static> Deployer<S> {
                              up; the archive is still held. Leave out files the content does \
                              not need and publish again; if a small archive takes this long, \
                              tell the operator",
-                            timeouts.plan.as_secs()
+                            limit.as_secs()
                         ),
                     )
                 },
-                self.convert(&space, held, &run.log),
+                self.convert(&space, held, run.row.id, &run.log),
             )
             .await?;
             // The bundle is recorded before the archive goes: a restart
@@ -1788,8 +1791,20 @@ impl<S: Store + 'static> Deployer<S> {
                 continue;
             }
             let id = row.id;
+            // A conversion that was cut off may have left a resolution:
+            // its unit, its scratch and its output directories.
+            let converting = row.state == DeploymentState::Converting;
             if self.mark_interrupted(row).await? {
                 report.deployments.push(id);
+                if converting {
+                    let resolution = crate::foreign::resolution_id(id);
+                    if let Err(e) = inner.environments.discard_resolution(resolution).await {
+                        tracing::warn!(
+                            deployment = %id,
+                            "what an interrupted resolution left was not removed: {e}"
+                        );
+                    }
+                }
             }
         }
         for change in inner.store.list_unfinished_changes().await? {

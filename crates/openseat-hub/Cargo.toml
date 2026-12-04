@@ -8,6 +8,13 @@ repository.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[features]
+default = ["connect"]
+# The Posit Connect extension (stage 3b): its routes, and the converter of
+# its bundles. Without it the Hub builds and runs as before, and refuses
+# `[extensions.connect] enabled = true` at start.
+connect = ["dep:openseat-ext-connect"]
+
 [dependencies]
 openseat-types.workspace = true
 openseat-telemetry.workspace = true
@@ -21,7 +28,7 @@ openseat-proxy.workspace = true
 openseat-deploy.workspace = true
 openseat-integrations.workspace = true
 openseat-mail.workspace = true
-openseat-ext-connect = { workspace = true, features = ["server"] }
+openseat-ext-connect = { workspace = true, features = ["server"], optional = true }
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true

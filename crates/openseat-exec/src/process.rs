@@ -122,6 +122,22 @@ impl ProcessBackend {
         &self.builder
     }
 
+    /// Chooses package versions for a package file as a build would run:
+    /// as a child process of the Hub (stage 3b).
+    pub async fn resolve(
+        &self,
+        request: &crate::env::ResolveRequest,
+        log: LogSink,
+    ) -> Result<crate::env::Resolved> {
+        log.line(TESTING_ONLY_WARNING);
+        self.builder.resolve(request, log, &LocalRunner).await
+    }
+
+    /// Removes what a resolution of this id left.
+    pub async fn discard_resolution(&self, id: openseat_types::id::BuildId) -> Result<()> {
+        self.builder.discard_resolution(id)
+    }
+
     pub fn layout(&self) -> &Layout {
         &self.layout
     }

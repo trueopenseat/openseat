@@ -402,6 +402,12 @@ impl Hub {
     /// A Hub process on a host: the first one, or one started after
     /// another stopped.
     pub fn on(host: Host, config: DeployConfig) -> Self {
+        Self::on_with_settings(host, config, build_settings())
+    }
+
+    /// [`Hub::on`] with the build settings given, such as a stand-in
+    /// for uv.
+    pub fn on_with_settings(host: Host, config: DeployConfig, settings: BuildSettings) -> Self {
         let events = Arc::new(EventLog::default());
         let dispatcher = Dispatcher::new(
             Arc::new(host.backend.clone()),
@@ -413,7 +419,7 @@ impl Hub {
         );
         let envs = Arc::new(EnvBuilder::with_platform(
             host.layout.clone(),
-            build_settings(),
+            settings,
             platform(),
         ));
         let registry = host.registry.clone();

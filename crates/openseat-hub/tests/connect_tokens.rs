@@ -1,3 +1,4 @@
+#![cfg(feature = "connect")]
 //! Tokens of Posit Connect's form, the Connect extension's registering
 //! requests and the Hub's list of inner routes (stage 3b, piece A of
 //! 3b.1; gate G-3's token lines).

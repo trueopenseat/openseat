@@ -22,6 +22,9 @@ pub enum HelperError {
     /// The helper answered with something that is not a valid response to
     /// this request.
     Protocol(String),
+    /// The helper speaks an earlier protocol version than the request
+    /// needs: it is of an earlier release.
+    OlderHelper(String),
     /// The helper answered and refused.
     Refused {
         code: HelperErrorCode,
@@ -30,6 +33,12 @@ pub enum HelperError {
 }
 
 impl HelperError {
+    /// Whether the helper is of an earlier release that does not know the
+    /// request's protocol version or operation.
+    pub fn is_older_helper(&self) -> bool {
+        matches!(self, HelperError::OlderHelper(_))
+    }
+
     pub fn is_not_found(&self) -> bool {
         matches!(
             self,
@@ -54,6 +63,11 @@ impl std::fmt::Display for HelperError {
                 "openseat-helper gave an answer the Hub cannot use: {why}. Check that the \
                  Hub and the helper are of the same release"
             ),
+            HelperError::OlderHelper(why) => write!(
+                f,
+                "openseat-helper is of an earlier release: {why}. Install the helper of the \
+                 Hub's release"
+            ),
             HelperError::Refused { code, message } => {
                 write!(f, "openseat-helper refused ({code:?}): {message}")
             }
@@ -68,7 +82,9 @@ impl From<HelperError> for Error {
         let code = match &err {
             // Without the helper nothing can be started in a sandbox.
             HelperError::Unavailable(_) => ErrorCode::IsolationProtectionMissing,
-            HelperError::Protocol(_) | HelperError::Refused { .. } => ErrorCode::InstanceLost,
+            HelperError::Protocol(_)
+            | HelperError::OlderHelper(_)
+            | HelperError::Refused { .. } => ErrorCode::InstanceLost,
         };
         Error::new(code, err.to_string())
     }
@@ -120,8 +136,12 @@ impl HelperClient {
     ) -> std::result::Result<Reply, HelperError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let name = operation.name();
+        // Each operation is sent in the oldest version that has it, so
+        // that a helper of the earlier release still answers all but the
+        // new ones.
+        let version = operation.version();
         let request = Request {
-            version: PROTOCOL_VERSION,
+            version,
             id,
             operation,
         };
@@ -144,7 +164,16 @@ impl HelperClient {
         let response = tokio::time::timeout(limit, exchange).await.map_err(|_| {
             HelperError::Unavailable(format!("no answer to `{name}` within {limit:?}"))
         })??;
-        if response.version != PROTOCOL_VERSION {
+        if response.version != version {
+            // A helper that does not know the request's version, or its
+            // operation, answers in its own version.
+            if response.version < version {
+                return Err(HelperError::OlderHelper(format!(
+                    "`{name}` needs protocol version {version}, and the helper answered in \
+                     version {}",
+                    response.version
+                )));
+            }
             return Err(HelperError::Protocol(format!(
                 "it speaks protocol version {}, the Hub speaks {PROTOCOL_VERSION}",
                 response.version
@@ -170,12 +199,14 @@ impl HelperClient {
         }
     }
 
-    /// Starts a unit: `StartInstance` or `StartBuild`.
+    /// Starts a unit: `StartInstance`, `StartBuild`, `StartResolve` or
+    /// `StartRun`.
     pub async fn start(&self, operation: Operation) -> std::result::Result<(), HelperError> {
         debug_assert!(matches!(
             operation,
             Operation::StartInstance { .. }
                 | Operation::StartBuild { .. }
+                | Operation::StartResolve { .. }
                 | Operation::StartRun { .. }
         ));
         self.done(operation).await
@@ -311,6 +342,13 @@ pub(crate) mod fake_helper {
 
     impl FakeHelper {
         pub fn start(answer: Answer) -> Self {
+            Self::speaking(answer, u32::MAX)
+        }
+
+        /// A helper of the release that speaks protocol versions up to
+        /// `newest`: a request of a later version is answered in
+        /// `newest`, as a helper does that cannot read it.
+        pub fn speaking(answer: Answer, newest: u32) -> Self {
             let dir = tempfile::Builder::new()
                 .prefix("osh")
                 .tempdir_in("/tmp")
@@ -335,7 +373,7 @@ pub(crate) mod fake_helper {
                         let request: Request = decode_body(&body).unwrap();
                         let outcome = answer(&request);
                         let response = Response {
-                            version: request.version,
+                            version: request.version.min(newest),
                             id: request.id,
                             outcome,
                         };
@@ -404,7 +442,7 @@ mod tests {
         client.stop(UNIT, Duration::from_secs(3)).await.unwrap();
         let requests = helper.requests.lock().unwrap().clone();
         assert_eq!(requests.len(), 3);
-        assert!(requests.iter().all(|r| r.version == PROTOCOL_VERSION));
+        assert!(requests.iter().all(|r| r.version == r.operation.version()));
         let ids: Vec<u64> = requests.iter().map(|r| r.id).collect();
         assert_eq!(ids, [1, 2, 3], "every request has its own id");
         assert_eq!(
