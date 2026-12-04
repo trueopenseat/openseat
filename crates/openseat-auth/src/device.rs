@@ -79,6 +79,9 @@ pub enum AdminGrant {
     Password,
     /// By signing in again at the provider of this name.
     Provider(String),
+    /// With the password of the host account of this name, typed again
+    /// (stage 3c): the account's only way to sign in again.
+    HostPassword(String),
 }
 
 /// What the approval page shows about a request.
@@ -398,8 +401,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if user.password_hash.is_some() && !user.must_change_password {
             return Ok(AdminGrant::Password);
         }
-        Ok(match self.reauthentication_provider(user).await? {
-            Some(provider) => AdminGrant::Provider(provider.config.name.clone()),
+        if let Some(provider) = self.reauthentication_provider(user).await? {
+            return Ok(AdminGrant::Provider(provider.config.name.clone()));
+        }
+        Ok(match self.host_identity_of(user).await? {
+            Some((_, name)) => AdminGrant::HostPassword(name),
             None => AdminGrant::NotAllowed,
         })
     }
@@ -475,6 +481,16 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     ));
                 };
                 self.check_password(&actor.user.name, password, client_addr)
+                    .await?;
+            }
+            AdminGrant::HostPassword(_) => {
+                let Some(password) = password.filter(|p| !p.is_empty()) else {
+                    return Err(Error::new(
+                        ErrorCode::AuthInvalidCredentials,
+                        "Type the password of your host account again to grant the `admin` scope.",
+                    ));
+                };
+                self.check_host_password_again(&actor.user, password, client_addr)
                     .await?;
             }
             AdminGrant::Provider(_) => {

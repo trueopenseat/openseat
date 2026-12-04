@@ -74,6 +74,7 @@ async fn token_for(app: &App, user: &str, otp: &str, admin: bool) -> String {
         password: otp.to_owned(),
         label: "test".to_owned(),
         admin,
+        provider: None,
     };
     let refused = app
         .auth

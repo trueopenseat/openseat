@@ -112,6 +112,13 @@ fn approval_body(view: &DeviceRequestView, user: &str) -> String {
              <input id=\"password\" name=\"password\" type=\"password\" \
              autocomplete=\"current-password\" required>",
         )),
+        AdminGrant::HostPassword(name) => body.push_str(&approve(&format!(
+            "<label for=\"password\">The <code>admin</code> scope needs the password of your \
+             host account <code>{}</code> again</label>\
+             <input id=\"password\" name=\"password\" type=\"password\" \
+             autocomplete=\"current-password\" required>",
+            escape(name)
+        ))),
         AdminGrant::Provider(name) => {
             body.push_str(&format!(
                 "<p>The <code>admin</code> scope needs you to sign in again at {}. Approve \

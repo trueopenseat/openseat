@@ -176,7 +176,8 @@ impl<S: Store + Clone + 'static> Provider for LocalProvider<S> {
 pub struct ProviderSetup {
     pub config: ProviderConfig,
     /// The content of `client_secret_file`, or why it could not be read.
-    /// Empty for a `saml` provider, which has none.
+    /// Empty for a `saml` provider, which has none; for a `pam` provider
+    /// empty once the host's machine id was read, or why it could not be.
     pub client_secret: std::result::Result<String, String>,
     /// The content of a `saml` provider's `idp_metadata_file`, or why it
     /// could not be read. `None` for any other kind.
@@ -205,13 +206,15 @@ pub struct ProviderStatus {
 /// Asks an `oidc` provider for its published configuration, as a sign-in
 /// would, and says what was found. For `openseat-hub check`. An `oauth2`
 /// provider publishes nothing to ask for; a `saml` provider's metadata is
-/// read and checked as at the Hub's start.
+/// read and checked as at the Hub's start; `openseat-pam` is asked for its
+/// versions for a `pam` provider.
 pub async fn probe(
     setup: ProviderSetup,
     hub_origin: &str,
     now: Millis,
 ) -> std::result::Result<String, Error> {
     let kind = setup.config.kind;
+    let socket = setup.config.pam_socket().to_path_buf();
     let provider = External::build(vec![setup], hub_origin, now)
         .pop()
         .ok_or_else(|| crate::internal("no provider was built"))?;
@@ -239,6 +242,9 @@ pub async fn probe(
             ))
         }
         ProviderKind::Oauth2 => Ok("its addresses are given; it was not contacted".to_owned()),
+        ProviderKind::Pam => crate::pam::probe(&socket)
+            .await
+            .map_err(|why| provider.unavailable(why)),
     }
 }
 
@@ -307,7 +313,7 @@ pub fn configured_issuer(
         .map(|setup| setup.idp_entity_id().to_owned())
 }
 
-/// A configured `oidc`, `oauth2` or `saml` provider.
+/// A configured provider: `oidc`, `oauth2`, `saml` or `pam`.
 pub(crate) struct External {
     pub(crate) config: ProviderConfig,
     secret: std::result::Result<String, String>,

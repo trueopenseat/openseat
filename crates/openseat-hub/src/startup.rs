@@ -385,6 +385,9 @@ pub async fn build_with_clocks(
         config::auth_config(&config),
     )
     .map_err(|e| format!("sign-in cannot be set up: {}", e.message))?;
+    if let Some(metrics) = &metrics {
+        auth.set_host_metrics(metrics.clone());
+    }
     // A provider that does not fit what the database holds is left out,
     // and the Hub starts: the local administrator must be able to sign in.
     let providers = auth

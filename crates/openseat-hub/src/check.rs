@@ -228,20 +228,24 @@ async fn check_sign_in(out: &mut String, config: &HubConfig, problems: &mut u32)
             provider.name
         );
         let origin = config::hub_origin(config);
-        if provider.kind == ProviderKind::Saml {
-            let _ = writeln!(
-                out,
-                "    register the Hub at the provider with its metadata: \
-                 {origin}/auth/saml/{0}/metadata (entity id; assertion consumer address \
-                 {origin}/auth/saml/{0}/acs)",
-                provider.id
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "    register this redirect address at the provider: {origin}/auth/callback/{}",
-                provider.id
-            );
+        match provider.kind {
+            ProviderKind::Saml => {
+                let _ = writeln!(
+                    out,
+                    "    register the Hub at the provider with its metadata: \
+                     {origin}/auth/saml/{0}/metadata (entity id; assertion consumer address \
+                     {origin}/auth/saml/{0}/acs)",
+                    provider.id
+                );
+            }
+            ProviderKind::Pam => out.push_str(&crate::host_accounts::check_lines(&provider)),
+            ProviderKind::Oidc | ProviderKind::Oauth2 => {
+                let _ = writeln!(
+                    out,
+                    "    register this redirect address at the provider: {origin}/auth/callback/{}",
+                    provider.id
+                );
+            }
         }
         let recorded = records
             .iter()

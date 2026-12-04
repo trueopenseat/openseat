@@ -2600,6 +2600,7 @@ dependencies = [
  "openseat-auth",
  "openseat-secrets",
  "openseat-store",
+ "openseat-telemetry",
  "openseat-types",
  "rcgen",
  "reqwest",
@@ -2610,6 +2611,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2769,6 +2771,7 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

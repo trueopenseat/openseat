@@ -352,11 +352,11 @@ accounts only.
 | --- | --- | --- | --- |
 | `id` | text | required | The provider's fixed name at the Hub: 1 to 32 lower-case letters, digits and `-`, starting with a letter; not `local`. It is part of the redirect address `https://<hub_host>/auth/callback/<id>` and is recorded with every identity. Never reuse it for another provider. |
 | `name` | text | required | Shown on the sign-in page. 1 to 100 characters. |
-| `type` | text | required | `"oidc"` or `"oauth2"`. |
+| `type` | text | required | `"oidc"`, `"oauth2"`, or `"pam"` for the accounts of the Hub's own host (see below). |
 | `issuer` | URL | required for `oidc` | The issuer. The Hub reads `<issuer>/.well-known/openid-configuration`; the issuer named there must be this value exactly. Not used by `oauth2`. |
 | `authorize_url`, `token_url`, `userinfo_url` | URL | required for `oauth2` | The three addresses of a service without OIDC. Not used by `oidc`. |
-| `client_id` | text | required | The client id registered at the provider. |
-| `client_secret_file` | path | required | A file with the client secret. Absolute. It must belong to the Hub's user or to root, must not be readable by its group or by others, and holds at most 4096 bytes. |
+| `client_id` | text | required for `oidc` and `oauth2`; not for `saml` or `pam` | The client id registered at the provider. |
+| `client_secret_file` | path | required for `oidc` and `oauth2`; not for `saml` or `pam` | A file with the client secret. Absolute. It must belong to the Hub's user or to root, must not be readable by its group or by others, and holds at most 4096 bytes. |
 | `scopes` | list of text | `["openid", "profile", "email"]` | The scopes asked for. Must include `openid` for `oidc`. |
 | `subject_claim` | text | `"sub"`; required for `oauth2` | The claim that identifies a user for good. Names of values that can change (`email`, `login`, `name`, `preferred_username` and the like) are refused. |
 | `username_claim` | text | `"preferred_username"` | The claim a created account's user name is made from. |
@@ -376,6 +376,32 @@ recorded for its id (for `oauth2`: whose `token_url` or `userinfo_url`
 differs), or whose `group_map` names a Hub group of another
 source is not used: the Hub starts without it and logs a warning.
 `openseat-hub check` reports each provider.
+
+#### A provider of type `pam`
+
+The accounts of the Hub's host, checked by the separate root program
+`openseat-pam` (see [sign-in.md](./sign-in.md#host-accounts) and
+[install.md](./install.md#host-accounts)). It takes `id`, `name`,
+`create_accounts`, `default_role` and `group_map` as above, and two keys of
+its own; every other key is refused.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `socket` | path | `"/run/openseat-pam/pam.sock"` | The program's socket. Absolute. |
+| `failure_budget` | number | `200` | Failed sign-ins in an hour, for all names together, before attempts from browsers not known to the account are admitted one every 10 seconds. 1 to 100000. |
+
+At most one provider of type `pam` is allowed. Host passwords are never
+sent in clear: the Hub refuses the provider unless it serves HTTPS (`tls_cert`,
+or a proxy in front with `allow_insecure_cookies = false`), or its
+`hub_host` is a loopback name. Its groups are the host's Unix groups. The
+recorded issuer is `pam:<machine id>`, from `/etc/machine-id`: a database
+moved to another host finds the provider unusable.
+
+The program has its own configuration, `/etc/openseat/pam.toml` (root,
+mode 0644). Its keys are listed in [install.md](./install.md#host-accounts):
+among them `allowed_groups`, the PAM `service`, and `allow_admin_accounts`
+(default false), without which accounts in the groups `sudo`, `wheel`,
+`adm`, `admin` and `root` are refused.
 
 ## `[dispatch]`
 

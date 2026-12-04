@@ -17,9 +17,10 @@ use crate::model::{
     Change, ChangeState, Connection, ContentSession, Deployment, DeploymentSource, DeploymentState,
     DeviceCode, DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit, EndWrites, EndedRun,
     Environment, EnvironmentState, Firing, ForeignBundle, Grant, Group, Identity, IdentityId,
-    Integration, Lease, LoginAttempt, LoginReservation, MailCount, Millis, OutboxRow, Output,
-    Principal, ProviderRecord, Run, SamlFinish, SamlRequest, ScheduleRow, SealedTokens, Secret,
-    SecretChange, Session, Source, Space, SpaceHub, SpaceMail, StrayUnit, Token, User, Version,
+    Integration, Lease, LoginAttempt, LoginReservation, LoginReservations, MailCount, Millis,
+    OutboxRow, Output, Principal, ProviderRecord, Run, SamlFinish, SamlRequest, ScheduleRow,
+    SealedTokens, Secret, SecretChange, Session, Source, Space, SpaceHub, SpaceMail, StrayUnit,
+    Token, User, Version,
 };
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::runs::RunState;
@@ -1427,6 +1428,31 @@ pub trait SamlRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<u64>> + Send;
 }
 
+/// What sign-in with host accounts needs (stage 3c, S3C-20 and S3C-21).
+pub trait HostAccountRepo: Send + Sync {
+    /// Counts one sign-in attempt under each of `keys` (a name, an address
+    /// and the policy of that count), in one step: either every count is
+    /// taken or none is. None is taken while any row has used its free
+    /// failures and `now` is before its `next_allowed_at`; the answer then
+    /// names the row whose delay ends last. Otherwise each row is counted
+    /// as [`TokenRepo::reserve_login_attempt`] counts one.
+    fn reserve_login_attempts(
+        &self,
+        keys: &[(String, IpAddr, AttemptPolicy)],
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<LoginReservations>> + Send;
+    /// The identities of `provider` whose subject begins with `prefix` or
+    /// ends with `suffix`, compared exactly; oldest first. A host identity's
+    /// subject is `<uid>:<name>`, so this finds the same uid under another
+    /// name and the same name under another uid.
+    fn identities_conflicting(
+        &self,
+        provider: &str,
+        prefix: &str,
+        suffix: &str,
+    ) -> impl Future<Output = StoreResult<Vec<Identity>>> + Send;
+}
+
 /// Everything a database implementation provides.
 pub trait Store:
     UserRepo
@@ -1447,6 +1473,7 @@ pub trait Store:
     + ScheduleRepo
     + MailRepo
     + SamlRepo
+    + HostAccountRepo
 {
 }
 
@@ -1469,5 +1496,6 @@ impl<T> Store for T where
         + ScheduleRepo
         + MailRepo
         + SamlRepo
+        + HostAccountRepo
 {
 }

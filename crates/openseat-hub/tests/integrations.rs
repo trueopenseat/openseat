@@ -53,6 +53,7 @@ async fn admin_principal(app: &App, otp: &str) -> Principal {
         password: otp.to_owned(),
         label: "test".to_owned(),
         admin: true,
+        provider: None,
     };
     let refused = app
         .auth

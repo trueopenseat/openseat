@@ -308,6 +308,7 @@ async fn token_for(app: &App, user: &str, otp: &str, admin: bool) -> String {
         password: otp.to_owned(),
         label: "test".to_owned(),
         admin,
+        provider: None,
     };
     let refused = app
         .auth
@@ -2101,6 +2102,7 @@ fn each_action_of_b14_refuses_a_sign_in_older_than_15_minutes() {
             password: PASSWORD.to_owned(),
             label: "old".to_owned(),
             admin: true,
+            provider: None,
         };
         world
             .app

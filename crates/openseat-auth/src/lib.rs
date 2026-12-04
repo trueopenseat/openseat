@@ -15,6 +15,7 @@ pub mod limit;
 pub mod local;
 pub mod oauth2;
 pub mod oidc;
+pub mod pam;
 pub mod provider;
 pub mod recipients;
 pub mod saml;
@@ -362,6 +363,8 @@ pub(crate) struct Inner<S> {
     pub(crate) refusal_events: limit::EventCap,
     /// What the cap on waiting device codes did.
     pub(crate) evictions: device::Evictions,
+    /// The provider of host accounts, if one is configured.
+    pub(crate) pam: Option<pam::Host>,
 }
 
 /// Everything about sign-in and access, over one store.
@@ -398,6 +401,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         )
         .with_session_max(config.session_max)
         .with_host_wide_sessions(config.space_origins.host_wide_sessions());
+        let pam = pam::Host::build(config.providers.iter().map(|s| &s.config));
         let providers = External::build(
             std::mem::take(&mut config.providers),
             &config.hub_origin,
@@ -419,6 +423,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 acs_posts: limit::StartLimiter::default(),
                 refusal_events: limit::EventCap::default(),
                 evictions: device::Evictions::default(),
+                pam,
                 config,
             }),
         })
@@ -616,6 +621,19 @@ pub(crate) fn db(e: StoreError) -> Error {
 /// A failure inside the Hub that the caller can only retry. The error
 /// codes have none for it, so it is reported as a service that is
 /// unavailable for the moment.
+/// The outcome of a sign-in as the metric `openseat.sign_in.attempts`
+/// reports it: `succeeded`, `throttled`, `unavailable` or `refused`.
+pub fn sign_in_outcome(result: std::result::Result<(), ErrorCode>) -> &'static str {
+    match result {
+        Ok(()) => "succeeded",
+        Err(ErrorCode::AuthThrottled) => "throttled",
+        Err(ErrorCode::AuthProviderUnavailable | ErrorCode::StorageDatabaseUnavailable) => {
+            "unavailable"
+        }
+        Err(_) => "refused",
+    }
+}
+
 pub(crate) fn internal(what: impl std::fmt::Display) -> Error {
     Error::new(
         ErrorCode::StorageDatabaseUnavailable,

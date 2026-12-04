@@ -26,6 +26,8 @@ pub mod names {
     pub const CONNECT_REQUESTS: &str = "openseat.connect.requests";
     pub const SIGN_IN_ATTEMPTS: &str = "openseat.sign_in.attempts";
     pub const SAML_REFUSALS: &str = "openseat.saml.refusals";
+    pub const PAM_WAIT_DURATION: &str = "openseat.pam.wait.duration";
+    pub const SIGN_IN_BUDGET_EXCEEDED: &str = "openseat.sign_in.budget_exceeded";
 
     /// Every metric name.
     pub const ALL: &[&str] = &[
@@ -45,6 +47,8 @@ pub mod names {
         CONNECT_REQUESTS,
         SIGN_IN_ATTEMPTS,
         SAML_REFUSALS,
+        PAM_WAIT_DURATION,
+        SIGN_IN_BUDGET_EXCEEDED,
     ];
 }
 
@@ -147,6 +151,8 @@ pub struct Metrics {
     pub connect_requests: Counter<u64>,
     pub sign_in_attempts: Counter<u64>,
     pub saml_refusals: Counter<u64>,
+    pub pam_wait_duration: Histogram<f64>,
+    pub sign_in_budget_exceeded: Counter<u64>,
     /// `openseat.telemetry.dropped` is observed from these counts.
     pub telemetry_dropped: Arc<DropCounts>,
 }
@@ -250,6 +256,15 @@ impl Metrics {
             saml_refusals: counter(
                 names::SAML_REFUSALS,
                 "SAML responses refused, by provider and reason.",
+            ),
+            pam_wait_duration: seconds(
+                names::PAM_WAIT_DURATION,
+                "Time a host-account sign-in waited for a place at openseat-pam.",
+                REQUEST_SECONDS,
+            ),
+            sign_in_budget_exceeded: counter(
+                names::SIGN_IN_BUDGET_EXCEEDED,
+                "Hours in which a provider's failed sign-ins passed its failure budget.",
             ),
             telemetry_dropped: dropped,
         }
@@ -398,6 +413,18 @@ impl Metrics {
         );
     }
 
+    /// How long a host-account sign-in waited for a place at
+    /// `openseat-pam` (stage 3c).
+    pub fn pam_wait(&self, waited: Duration) {
+        self.pam_wait_duration.record(waited.as_secs_f64(), &[]);
+    }
+
+    /// The failed sign-ins of an hour passed a provider's failure budget.
+    pub fn budget_exceeded(&self, provider: &str) {
+        self.sign_in_budget_exceeded
+            .add(1, &[KeyValue::new(attr::PROVIDER, provider.to_owned())]);
+    }
+
     /// Telemetry was dropped.
     pub fn dropped(&self, signal: Signal, n: u64) {
         self.telemetry_dropped.add(signal, n);
@@ -530,6 +557,14 @@ mod tests {
             "",
             &["openseat.provider", "reason"],
         ),
+        // Stage 3c, host accounts.
+        ("openseat.pam.wait.duration", "histogram", "s", &[]),
+        (
+            "openseat.sign_in.budget_exceeded",
+            "counter",
+            "",
+            &["openseat.provider"],
+        ),
     ];
 
     struct Seen {
@@ -554,6 +589,8 @@ mod tests {
         m.connect_request("server_settings", 200);
         m.sign_in_attempt("corp", "succeeded");
         m.saml_refusal("corp", "signature");
+        m.pam_wait(Duration::from_millis(3));
+        m.budget_exceeded("host");
     }
 
     fn collect(exporter: &InMemoryMetricExporter) -> BTreeMap<String, Seen> {

@@ -486,6 +486,17 @@ pub enum LoginReservation {
     Refused(LoginAttempt),
 }
 
+/// The answer to an attempt counted under several names at once (stage
+/// 3c): every count, or none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoginReservations {
+    /// Every count was taken; the rows as stored, in the order asked.
+    Allowed(Vec<LoginAttempt>),
+    /// A delay runs on at least one row: this one, the one whose delay
+    /// ends last. Nothing was counted.
+    Refused(LoginAttempt),
+}
+
 /// A sign-in session on the Hub host. Only the hash of its value is stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {

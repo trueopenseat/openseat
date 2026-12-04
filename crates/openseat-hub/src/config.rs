@@ -172,6 +172,9 @@ pub fn provider_setup(provider: &ProviderConfig) -> ProviderSetup {
                 )),
             )
         }
+        // The host's machine id stands in for the secret: without it the
+        // provider is unusable (S3C-20).
+        ProviderKind::Pam => return crate::host_accounts::setup(provider),
         ProviderKind::Oidc | ProviderKind::Oauth2 => (
             provider.client_secret_file.as_deref().map_or_else(
                 || Err("it has no `client_secret_file`".to_owned()),

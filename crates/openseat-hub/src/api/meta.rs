@@ -29,8 +29,10 @@ pub fn meta_of(app: &App) -> Meta {
             bundle_bytes: app.config.limits.bundle_size.as_bytes(),
             bundle_files: u64::from(app.config.limits.bundle_files),
         }),
-        // Those that can be used: a client that sees one signs in through
-        // the browser.
+        // Those that can be used, each with its kind (`pam` too): a client
+        // that sees one signs in through the browser, where a `pam`
+        // provider has a form of its own, or names a `pam` provider in the
+        // password exchange.
         providers: app
             .auth
             .providers()

@@ -246,11 +246,16 @@ impl<S: Store + Clone + 'static> Auth<S> {
         fresh: bool,
         client_addr: IpAddr,
     ) -> Result<ProviderStart> {
-        provider.usable()?;
-        if provider.config.kind == ProviderKind::Saml {
-            return self
-                .start_saml(provider, return_to, reauth, fresh, client_addr)
-                .await;
+        match provider.config.kind {
+            // Host accounts sign in on the Hub's own page, with a form.
+            ProviderKind::Pam => return Err(not_a_redirect()),
+            ProviderKind::Saml => {
+                provider.usable()?;
+                return self
+                    .start_saml(provider, return_to, reauth, fresh, client_addr)
+                    .await;
+            }
+            ProviderKind::Oidc | ProviderKind::Oauth2 => provider.usable()?,
         }
         // Fail here, and not after the person signed in at the provider.
         provider.secret()?;
@@ -267,6 +272,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             }
             ProviderKind::Oauth2 => provider.oauth2_authorize_url(&flow, &redirect_uri),
             ProviderKind::Saml => return Err(crate::internal("a SAML provider has no flow")),
+            ProviderKind::Pam => return Err(not_a_redirect()),
         };
         Ok(ProviderStart {
             redirect,
@@ -394,8 +400,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
     }
 
     async fn finish(&self, provider: &External, callback: Callback<'_>) -> Result<CallbackOutcome> {
-        if provider.config.kind == ProviderKind::Saml {
-            return Err(provider.refused("a SAML provider answers at its own address"));
+        match provider.config.kind {
+            ProviderKind::Saml => {
+                return Err(provider.refused("a SAML provider answers at its own address"));
+            }
+            // No browser is ever sent away for a host account.
+            ProviderKind::Pam => return Err(not_a_redirect()),
+            ProviderKind::Oidc | ProviderKind::Oauth2 => {}
         }
         let now = self.now();
         let flow = callback
@@ -440,6 +451,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             }
             ProviderKind::Oauth2 => provider.oauth2_identity(code, &flow, &redirect_uri).await?,
             ProviderKind::Saml => return Err(crate::internal("a SAML provider has no code")),
+            ProviderKind::Pam => return Err(not_a_redirect()),
         };
         self.check_issuer(provider).await?;
         match &flow.reauth {
@@ -861,6 +873,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
         );
         Ok(())
     }
+}
+
+/// A provider of host accounts has no page of its own to send a browser to.
+fn not_a_redirect() -> Error {
+    Error::new(
+        ErrorCode::RequestNotFound,
+        "Host accounts sign in with the form on the Hub's sign-in page.",
+    )
 }
 
 fn group_of_another_source(group: &Group) -> String {

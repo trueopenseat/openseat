@@ -1386,6 +1386,46 @@ Departures from the design, where it was silent or simpler was safer:
   and the recorded finished HTML of both of Connect's clients through
   the extension).
 
+### Stage 3c, piece 3c.2-B: sign-in with host accounts
+
+- A provider of `type = "pam"` in `[[auth.providers]]`: the accounts of the
+  Hub's host, checked by `openseat-pam` over its socket (`socket`, default
+  `/run/openseat-pam/pam.sock`). At most one; it takes no client, and is
+  refused unless the Hub serves HTTPS or its `hub_host` is a loopback
+  name. Its recorded issuer is `pam:<machine id>`.
+- The sign-in page shows a second form for it, posted to
+  `POST /auth/signin/<id>`. `POST /api/v1/auth/token` takes `provider`, and
+  `openseat login --password --provider <id>` uses it. A host password that
+  arrived over plain HTTP from another machine is refused with `400`.
+- An identity is the pair `<uid>:<name>` from the program's answer; a uid
+  or name linked under another pairing is refused with the new code
+  `auth.account_mismatch` (`403`) and the event `sign_in.account_mismatch`.
+  Group names with a control character are dropped.
+- Throttles in `login_attempts`, without a migration: a name from one
+  address, a name from any address, an address with any name, and a
+  budget of failures per hour for the provider (`failure_budget`, default
+  200), with the event `sign_in.failure_budget_exceeded`. A browser that
+  signed in to the account before (the cookie `openseat_known`, 90 days)
+  passes the name's counter and the budget.
+- At most 16 requests at the program at once, 4 of them kept for known
+  browsers and for the `admin` scope; others wait up to 10 seconds, and an
+  answer may take 25.
+- The `admin` scope of a device request is granted to an account whose only
+  way to sign in is a host account by typing the host password again.
+- `openseat-hub check` asks the program for its version and warns about
+  the PAM stack.
+- New metrics `openseat.pam.wait.duration` and
+  `openseat.sign_in.budget_exceeded`. Sign-ins with host accounts (the
+  form, the password exchange and the password typed again for the
+  `admin` scope) are counted in `openseat.sign_in.attempts` under the
+  provider's id, with the outcomes of the other providers.
+- `GET /api/v1/meta` names the provider's `kind`, `pam`, as for the
+  other providers.
+- Tests: `crates/openseat-auth/src/pam/tests.rs` and
+  `crates/openseat-hub/tests/sign_in_pam.rs` against a stand-in program;
+  `crates/openseat-hub/tests/e2e_pam.rs` against the real program, the
+  sixth program of `scripts/host-tests.sh`.
+
 ### Stage 3c, piece 3c.2-A: `openseat-pam`, the host-account check
 
 - `openseat-pam`, a new root program, not yet used by the Hub: started by

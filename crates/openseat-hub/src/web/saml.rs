@@ -67,16 +67,10 @@ fn refused_page(app: &App, ctx: &Ctx, error: &Error) -> Response {
     )
 }
 
-/// The outcome of a sign-in for `openseat.sign_in.attempts`.
+/// The outcome of a sign-in for `openseat.sign_in.attempts`; host
+/// accounts record theirs in the auth crate by the same rule.
 pub fn outcome(result: Result<(), ErrorCode>) -> &'static str {
-    match result {
-        Ok(()) => "succeeded",
-        Err(ErrorCode::AuthThrottled) => "throttled",
-        Err(ErrorCode::AuthProviderUnavailable | ErrorCode::StorageDatabaseUnavailable) => {
-            "unavailable"
-        }
-        Err(_) => "refused",
-    }
+    openseat_auth::sign_in_outcome(result)
 }
 
 pub async fn acs(

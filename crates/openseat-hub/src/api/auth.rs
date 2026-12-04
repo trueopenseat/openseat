@@ -24,13 +24,23 @@ impl<S: Sync> FromRequestParts<S> for Ctx {
 pub async fn token(
     State(app): State<Arc<App>>,
     ctx: Ctx,
-    Json(request): Json<TokenRequest>,
+    Json(mut request): Json<TokenRequest>,
 ) -> ApiResult<Response> {
-    let issued = app.auth.exchange_password(&request, ctx.client).await;
-    if let Some(metrics) = &app.metrics {
-        let result = issued.as_ref().map(|_| ()).map_err(|e| e.code);
-        metrics.sign_in_attempt("local", crate::web::saml::outcome(result));
-    }
+    let issued = if request.provider.is_some() {
+        // A host account (stage 3c): the password goes to `openseat-pam`,
+        // and the auth crate counts the attempt under the provider's id.
+        app.auth
+            .exchange_host_password(&request, ctx.client, ctx.https)
+            .await
+    } else {
+        let issued = app.auth.exchange_password(&request, ctx.client).await;
+        if let Some(metrics) = &app.metrics {
+            let result = issued.as_ref().map(|_| ()).map_err(|e| e.code);
+            metrics.sign_in_attempt("local", crate::web::saml::outcome(result));
+        }
+        issued
+    };
+    zeroize::Zeroize::zeroize(&mut request.password);
     Ok(ok(&issued?))
 }
 

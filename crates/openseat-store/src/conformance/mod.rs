@@ -6,6 +6,7 @@
 
 pub mod concurrency;
 pub mod crud;
+pub mod host_accounts;
 pub mod integrations;
 pub mod mail;
 pub mod runs;
@@ -84,6 +85,8 @@ where
     crud::deleting_a_space_with_all_it_owns(&open().await).await;
     crud::deleting_a_user(&open().await).await;
     crud::user_numbers_token_forms_and_sign_in_times(&open().await).await;
+    host_accounts::several_counts_in_one_step(&open().await).await;
+    host_accounts::identities_sharing_a_uid_or_a_name(&open().await).await;
     concurrency::one_lease_two_holders(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::a_retry_after_a_conflict_succeeds(&open().await).await;

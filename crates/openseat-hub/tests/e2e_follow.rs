@@ -172,6 +172,7 @@ async fn token_for(app: &App, user: &str, otp: &str, admin: bool) -> String {
         password: otp.to_owned(),
         label: "test".to_owned(),
         admin,
+        provider: None,
     };
     let refused = app
         .auth
@@ -198,6 +199,7 @@ async fn sign_in(app: &App, user: &str) -> String {
         password: PASSWORD.to_owned(),
         label: "test".to_owned(),
         admin: false,
+        provider: None,
     };
     app.auth
         .exchange_password(&request, [127, 0, 0, 1].into())
