@@ -832,6 +832,9 @@ pub struct MailCount {
     /// For a space: the owner's failure mails sent, which are exempt from
     /// the space's limit and bounded on their own.
     pub exempt: i64,
+    /// For a space: the mails about commits that following gave up on,
+    /// bounded on their own (stage 3a).
+    pub follow: i64,
 }
 
 /// A run's unit the Hub stopped looking after while it may still be

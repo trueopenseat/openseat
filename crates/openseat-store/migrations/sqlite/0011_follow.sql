@@ -26,3 +26,7 @@ ALTER TABLE users ADD COLUMN last_signin_at INTEGER;
 -- The commit a mail of the kind `follow_failed` is about. Such a row names
 -- the source owner by id in `entry`, and has no run.
 ALTER TABLE mail_outbox ADD COLUMN commit_id TEXT;
+
+-- The mails about commits that following gave up on, per space and hour:
+-- bounded on their own, apart from the mails about runs.
+ALTER TABLE mail_counts ADD COLUMN follow INTEGER NOT NULL DEFAULT 0;

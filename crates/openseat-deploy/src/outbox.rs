@@ -28,12 +28,14 @@
 //! run and how many, and no address.
 //!
 //! A mail to a source owner about a commit that following gave up on
-//! (`follow_failed`, stage 3a) is one row with no run. It goes only to a
-//! person who is still the owner or a collaborator of the space and has
-//! not switched mail off. Like the owner's failure mail it is exempt from
-//! the space's limit, counted with those mails against
-//! [`OWNER_FAILURES_PER_HOUR`], and held to the next hour by the Hub's
-//! limit; it is tried again and given up as a mail about a run is.
+//! (`follow_failed`, stage 3a) is one row with no run. It goes to the
+//! person who set up following, while they may still deploy to the space
+//! (a role on it, or `admin`) and have not switched mail off. Like the
+//! owner's failure mail it is exempt from the space's limit and the Hub's,
+//! which neither hold it back nor count it; it is counted on its own, at
+//! most [`FOLLOW_FAILURES_PER_HOUR`] per space and hour, so that failing
+//! runs cannot use up its room. It is tried again and given up as a mail
+//! about a run is.
 //!
 //! The Hub hands the deployer the sender, the recipients and the text of a
 //! mail ([`MailParts`]); this crate depends on none of their crates.
@@ -146,6 +148,10 @@ pub struct OutboxReport {
 /// this many the owner has heard enough for the hour, and the rest are
 /// dropped.
 pub const OWNER_FAILURES_PER_HOUR: i64 = 12;
+
+/// The mails about commits that following gave up on that one space may
+/// cause in a clock hour, counted apart from every other mail.
+pub const FOLLOW_FAILURES_PER_HOUR: i64 = 12;
 
 /// What one look at the outbox carries from run to run.
 struct Look {
@@ -678,37 +684,31 @@ impl<S: Store + 'static> Deployer<S> {
             );
         };
         let expired = self.now() - row.created_at >= GIVE_UP_AFTER;
-        // The source owner, if they are still the space's owner or one of
-        // its collaborators, and want mail.
-        let owner: Option<UserId> = row.entry.parse().ok();
-        let mut to = None;
-        for role in [MailRole::Owner, MailRole::Collaborators] {
-            let found = match mail.recipients.resolve(space.id, role).await {
-                Ok(found) => found,
-                Err(e) => {
-                    tracing::warn!(
-                        space = %space.name,
-                        "the recipient of a mail about a followed commit could not be worked out: {e}"
-                    );
-                    if expired {
-                        given_up(report);
-                        return Ok(store.delete_mail(&[row.id]).await?);
-                    }
-                    let attempts = row.attempts + 1;
-                    store
-                        .postpone_mail(&[row.id], attempts, self.now() + backoff(attempts), &[], 0)
-                        .await?;
-                    report.postponed += 1;
-                    return Ok(());
+        // The person who set up following, if they may still deploy to
+        // the space and want mail.
+        let found = match row.entry.parse::<UserId>() {
+            Ok(owner) => mail.recipients.source_owner(space.id, owner).await,
+            Err(_) => Ok(None),
+        };
+        let to = match found {
+            Ok(Some(found)) => found.address,
+            Ok(None) => return Ok(store.delete_mail(&[row.id]).await?),
+            Err(e) => {
+                tracing::warn!(
+                    space = %space.name,
+                    "the recipient of a mail about a followed commit could not be worked out: {e}"
+                );
+                if expired {
+                    given_up(report);
+                    return Ok(store.delete_mail(&[row.id]).await?);
                 }
-            };
-            if let Some(found) = found.into_iter().find(|r| Some(r.user) == owner) {
-                to = Some(found.address);
-                break;
+                let attempts = row.attempts + 1;
+                store
+                    .postpone_mail(&[row.id], attempts, self.now() + backoff(attempts), &[], 0)
+                    .await?;
+                report.postponed += 1;
+                return Ok(());
             }
-        }
-        let Some(to) = to else {
-            return Ok(store.delete_mail(&[row.id]).await?);
         };
         if expired {
             given_up(report);
@@ -720,19 +720,13 @@ impl<S: Store + 'static> Deployer<S> {
         }
         let now = self.now();
         let hour = hour_of(now);
+        // Its own bound; the Hub's limit neither holds it back nor counts
+        // it.
         let here = store.mail_count(Some(space.id), hour).await?;
-        if here.exempt >= OWNER_FAILURES_PER_HOUR {
+        if here.follow >= FOLLOW_FAILURES_PER_HOUR {
             look.dropped.entry((space.id, hour)).or_insert((None, 0)).1 += 1;
             report.dropped += 1;
             return Ok(store.delete_mail(&[row.id]).await?);
-        }
-        if store.mail_count(None, hour).await?.sent >= i64::from(mail.per_hour) {
-            // Never dropped for the Hub's limit: it waits.
-            store
-                .postpone_mail(&[row.id], row.attempts, hour + HOUR, &[], 0)
-                .await?;
-            report.postponed += 1;
-            return Ok(());
         }
         // What the deployment fetched, or else the source as it is.
         let fetched = match row.deployment_id {
@@ -767,15 +761,10 @@ impl<S: Store + 'static> Deployer<S> {
                 // Deleted at once: a Hub that stops now mails nobody twice.
                 store.delete_mail(&[row.id]).await?;
                 let one = MailCount {
-                    sent: 1,
+                    follow: 1,
                     ..MailCount::default()
                 };
-                store.add_mail_count(None, hour, one).await?;
-                let exempt = MailCount {
-                    exempt: 1,
-                    ..MailCount::default()
-                };
-                store.add_mail_count(Some(space.id), hour, exempt).await?;
+                store.add_mail_count(Some(space.id), hour, one).await?;
             }
             Err(error) if error.for_good => {
                 tracing::warn!(

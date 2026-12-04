@@ -8,8 +8,12 @@
 //! valid address that have not switched mail off are named, and only at a
 //! verified address unless the operator allows the others
 //! (`email.unverified_addresses`).
+//!
+//! The mail about a commit that following gave up on goes to the person
+//! who set up following, while they may still deploy to the space: as an
+//! `admin` too.
 
-use crate::access::named_role;
+use crate::access::{self, SpaceAccess, Subject, named_role};
 use crate::db;
 use openseat_store::model::{Principal, SpaceRole, User};
 use openseat_store::repo::Store;
@@ -106,6 +110,35 @@ impl<S: Store> StoreRecipients<S> {
         Ok(found.into_iter().map(|(_, r)| r).collect())
     }
 
+    /// The source owner, if they may still deploy to the space, by the
+    /// same rule as following ([`crate::follow`]): an `admin` too.
+    async fn source_owner_now(&self, space: SpaceId, user: UserId) -> Result<Option<Recipient>> {
+        let Some(space) = self.store.space(space).await.map_err(db)? else {
+            return Ok(None);
+        };
+        let Some(user) = self.store.user(user).await.map_err(db)? else {
+            return Ok(None);
+        };
+        let groups = self
+            .store
+            .list_groups_of_user(user.id)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        let subject = Subject {
+            user_id: user.id,
+            role: user.role,
+            groups,
+        };
+        let rules = self.store.list_access_rules(space.id).await.map_err(db)?;
+        if !access::may_deploy(&subject, &SpaceAccess::of(&space, &rules)) {
+            return Ok(None);
+        }
+        Ok(self.recipient(&user))
+    }
+
     /// A listed address gets no mail when it is the address of an
     /// account that switched mail off or is disabled ([`Address::same_as`]).
     async fn wants_mail_now(&self, address: &Address) -> Result<bool> {
@@ -132,6 +165,14 @@ impl<S: Store> Recipients for StoreRecipients<S> {
     fn wants_mail<'a>(&'a self, address: &'a Address) -> PortFuture<'a, Result<bool>> {
         Box::pin(self.wants_mail_now(address))
     }
+
+    fn source_owner<'a>(
+        &'a self,
+        space: SpaceId,
+        user: UserId,
+    ) -> PortFuture<'a, Result<Option<Recipient>>> {
+        Box::pin(self.source_owner_now(space, user))
+    }
 }
 
 #[cfg(test)]
@@ -150,6 +191,49 @@ mod tests {
 
     fn names(found: &[Recipient]) -> Vec<String> {
         found.iter().map(|r| r.address.local().to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn the_source_owner_is_named_while_they_may_deploy_admins_too() {
+        let hub = hub().await;
+        let owner = with_address(&hub, "owner", ServerRole::Publisher).await;
+        let collaborator = with_address(&hub, "collaborator", ServerRole::Publisher).await;
+        let reader = with_address(&hub, "reader", ServerRole::Publisher).await;
+        let stranger = with_address(&hub, "stranger", ServerRole::Publisher).await;
+        let admin = with_address(&hub, "admin", ServerRole::Admin).await;
+        let quiet = with_address(&hub, "quiet", ServerRole::Admin).await;
+        hub.store
+            .set_mail_off(quiet.id, true, hub.now())
+            .await
+            .unwrap();
+        let space = hub.space("report", &owner, Visibility::Private).await;
+        hub.grant(
+            &space,
+            RulePrincipal::User(collaborator.id),
+            SpaceRole::Collaborator,
+        )
+        .await;
+        hub.grant(&space, RulePrincipal::User(reader.id), SpaceRole::Viewer)
+            .await;
+        let recipients = StoreRecipients::new(Arc::new(hub.store.clone()));
+        let named = |user: UserId| recipients.source_owner(space.id, user);
+        let local = |found: Option<Recipient>| found.map(|r| r.address.local().to_owned());
+        assert_eq!(
+            local(named(owner.id).await.unwrap()).as_deref(),
+            Some("owner")
+        );
+        assert_eq!(
+            local(named(collaborator.id).await.unwrap()).as_deref(),
+            Some("collaborator")
+        );
+        // An administrator with no role on the space.
+        assert_eq!(
+            local(named(admin.id).await.unwrap()).as_deref(),
+            Some("admin")
+        );
+        assert_eq!(named(reader.id).await.unwrap(), None);
+        assert_eq!(named(stranger.id).await.unwrap(), None);
+        assert_eq!(named(quiet.id).await.unwrap(), None);
     }
 
     #[tokio::test]

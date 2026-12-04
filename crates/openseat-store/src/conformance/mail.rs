@@ -30,6 +30,7 @@ fn counted(sent: i64, dropped: i64, exempt: i64) -> MailCount {
         sent,
         dropped,
         exempt,
+        follow: 0,
     }
 }
 
@@ -345,6 +346,22 @@ pub async fn hourly_counts_and_the_switch_of_a_user<S: Store>(store: &S) {
     assert_eq!(
         store.mail_count(Some(report.id), hour).await.unwrap(),
         counted(3, 3, 2)
+    );
+    // So are the mails about commits that following gave up on.
+    let follow = MailCount {
+        follow: 1,
+        ..MailCount::default()
+    };
+    store
+        .add_mail_count(Some(report.id), hour, follow)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.mail_count(Some(report.id), hour).await.unwrap(),
+        MailCount {
+            follow: 1,
+            ..counted(3, 3, 2)
+        }
     );
     assert_eq!(
         store.delete_mail_counts_before(hour + HOUR).await.unwrap(),

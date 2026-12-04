@@ -396,6 +396,31 @@ pub trait Recipients: Send + Sync {
     /// Whether a listed address may get mail: false when an account with
     /// that address switched mail off or is disabled.
     fn wants_mail<'a>(&'a self, address: &'a crate::mail::Address) -> PortFuture<'a, Result<bool>>;
+
+    /// The person who set up following of the space's source, as the
+    /// recipient of a mail about a commit that following gave up on: an
+    /// enabled account that has a valid address, has not switched mail
+    /// off, and may still deploy to the space, whatever gives it that
+    /// right (a role on the space, or the `admin` role). By default, a
+    /// person `owner` or `collaborators` names.
+    fn source_owner<'a>(
+        &'a self,
+        space: SpaceId,
+        user: UserId,
+    ) -> PortFuture<'a, Result<Option<crate::mail::Recipient>>> {
+        Box::pin(async move {
+            for role in [
+                crate::mail::MailRole::Owner,
+                crate::mail::MailRole::Collaborators,
+            ] {
+                let found = self.resolve(space, role).await?;
+                if let Some(found) = found.into_iter().find(|r| r.user == user) {
+                    return Ok(Some(found));
+                }
+            }
+            Ok(None)
+        })
+    }
 }
 
 /// The source a space follows, as polling and fetching need it (stage

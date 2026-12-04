@@ -54,11 +54,12 @@ fn outbox_from(row: &SqliteRow) -> StoreResult<OutboxRow> {
     })
 }
 
-fn count_from((sent, dropped, exempt): (i64, i64, i64)) -> MailCount {
+fn count_from((sent, dropped, exempt, follow): (i64, i64, i64, i64)) -> MailCount {
     MailCount {
         sent,
         dropped,
         exempt,
+        follow,
     }
 }
 
@@ -354,8 +355,8 @@ impl MailRepo for SqliteStore {
     }
 
     async fn mail_count(&self, space: Option<SpaceId>, hour: Millis) -> StoreResult<MailCount> {
-        let row: Option<(i64, i64, i64)> = sqlx::query_as(
-            "SELECT sent, dropped, exempt FROM mail_counts WHERE space_id IS ? AND hour = ?",
+        let row: Option<(i64, i64, i64, i64)> = sqlx::query_as(
+            "SELECT sent, dropped, exempt, follow FROM mail_counts WHERE space_id IS ? AND hour = ?",
         )
         .bind(space.map(|s| s.to_string()))
         .bind(hour)
@@ -376,8 +377,8 @@ impl MailRepo for SqliteStore {
         // be split by another. NULL is never equal to NULL in a unique
         // key, so the Hub's row is found by `IS`, not by the key.
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        let before: Option<(i64, i64, i64)> = sqlx::query_as(
-            "SELECT sent, dropped, exempt FROM mail_counts WHERE space_id IS ? AND hour = ?",
+        let before: Option<(i64, i64, i64, i64)> = sqlx::query_as(
+            "SELECT sent, dropped, exempt, follow FROM mail_counts WHERE space_id IS ? AND hour = ?",
         )
         .bind(&space)
         .bind(hour)
@@ -389,12 +390,13 @@ impl MailRepo for SqliteStore {
                 execute(
                     sqlx::query(
                         "UPDATE mail_counts SET sent = sent + ?, dropped = dropped + ?,
-                            exempt = exempt + ?
+                            exempt = exempt + ?, follow = follow + ?
                          WHERE space_id IS ? AND hour = ?",
                     )
                     .bind(add.sent)
                     .bind(add.dropped)
                     .bind(add.exempt)
+                    .bind(add.follow)
                     .bind(&space)
                     .bind(hour),
                     &mut *tx,
@@ -404,14 +406,15 @@ impl MailRepo for SqliteStore {
             None => {
                 execute(
                     sqlx::query(
-                        "INSERT INTO mail_counts (space_id, hour, sent, dropped, exempt)
-                         VALUES (?, ?, ?, ?, ?)",
+                        "INSERT INTO mail_counts (space_id, hour, sent, dropped, exempt, follow)
+                         VALUES (?, ?, ?, ?, ?, ?)",
                     )
                     .bind(&space)
                     .bind(hour)
                     .bind(add.sent)
                     .bind(add.dropped)
-                    .bind(add.exempt),
+                    .bind(add.exempt)
+                    .bind(add.follow),
                     &mut *tx,
                 )
                 .await?;

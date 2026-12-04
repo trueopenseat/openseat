@@ -133,10 +133,10 @@ Besides runs, a space that follows its Git source mails its source owner
 once about a commit that following will not try again
 ([deploy-from-git.md](./deploy-from-git.md#when-a-followed-commit-fails)),
 whatever the space's mail settings say. It goes only to that person, only
-while they are still the space's owner or one of its collaborators and
-have not switched mail off. It is exempt from the space's limit, counts
-against the Hub's, and is tried again and given up as a mail about a run
-is.
+while they may still deploy to the space (its owner, a collaborator, or an
+administrator, also one with no role on the space) and have not switched
+mail off. It is tried again and given up as a mail about a run is; its
+limit is below.
 
 ## Who receives it
 
@@ -186,6 +186,13 @@ Nor does the Hub's limit apply to it, which one busy space could
 otherwise use up for every other: it is sent when the Hub's hour is full,
 and does not count against that hour. The Hub therefore sends at most
 `mail_per_hour` mails an hour and 12 more for each space whose runs fail.
+
+The mail to a source owner about a commit that following gave up on is
+treated the same way, with a bound of its own: neither the space's limit
+nor the Hub's holds it back or counts it, and at most 12 per space and
+clock hour are sent, apart from the 12 failure mails of runs, so that
+failing runs cannot use up its room. Beyond that they are dropped, with
+`mail.rate_limited`.
 
 ## Sending
 
