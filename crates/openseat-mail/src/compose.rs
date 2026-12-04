@@ -2,7 +2,9 @@
 //! title, which is the publisher's: it is cleaned and goes in the body
 //! only, never in a header.
 
-use openseat_types::mail::{Address, MailFacts, MailMessage, MailReason, MailResult, clean_title};
+use openseat_types::mail::{
+    Address, FollowMailFacts, MailFacts, MailMessage, MailReason, MailResult, clean_title,
+};
 
 /// The mail about one run, to one recipient.
 pub fn compose(facts: &MailFacts) -> MailMessage {
@@ -44,6 +46,50 @@ pub fn compose(facts: &MailFacts) -> MailMessage {
     };
     body.push_str(&format!(
         "You get this mail because {why}. To stop all mail from this Hub:\n\
+         openseat account mail off\n"
+    ));
+    MailMessage {
+        to: facts.to.clone(),
+        subject: one_line(&subject),
+        body,
+    }
+}
+
+/// The mail to a source owner about a commit that following will not try
+/// again (stage 3a, C15).
+pub fn compose_follow_failed(facts: &FollowMailFacts) -> MailMessage {
+    let space = &facts.space;
+    let short: String = facts.commit.chars().take(12).collect();
+    let subject = format!(
+        "[{}] {space}: commit {short} was not deployed",
+        facts.hub_host
+    );
+    let mut body = String::new();
+    body.push_str(&format!("Space:    {space}\n"));
+    if let Some(title) = facts.title.as_deref().map(clean_title)
+        && !title.is_empty()
+    {
+        body.push_str(&format!("Title:    {title}\n"));
+    }
+    body.push_str(&format!(
+        "Source:   {} at {}\n",
+        facts.repository, facts.git_ref
+    ));
+    body.push_str(&format!("Commit:   {}\n", facts.commit));
+    body.push_str(&format!("Result:   failed ({})\n\n", facts.reason));
+    body.push_str(
+        "Following will not try this commit again. The space keeps its \
+         active version.\n",
+    );
+    if let Some(deployment) = facts.deployment {
+        body.push_str(&format!("Log: openseat deploy --follow {deployment}\n"));
+    }
+    body.push_str(&format!(
+        "To try it again: openseat deploy {space} --from-source\n\n"
+    ));
+    body.push_str(&format!(
+        "You get this mail because {space} follows its source with your \
+         account. To stop all mail from this Hub:\n\
          openseat account mail off\n"
     ));
     MailMessage {
@@ -234,6 +280,44 @@ mod tests {
         assert_eq!(duration(999), "0 s");
         assert_eq!(utc(0), "1970-01-01 00:00:00 UTC");
         assert_eq!(utc(951_825_600_000), "2000-02-29 12:00:00 UTC");
+    }
+
+    #[test]
+    fn a_mail_about_a_commit_following_gave_up() {
+        let deployment = openseat_types::id::DeploymentId::new();
+        let mut f = FollowMailFacts {
+            hub_host: "hub.example.com".into(),
+            space: "sales-report".into(),
+            title: Some("Weekly\nsales".into()),
+            repository: "acme/reports".into(),
+            git_ref: "main".into(),
+            commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            reason: "build.failed".into(),
+            deployment: Some(deployment),
+            to: Address::parse("carl@example.com").unwrap(),
+        };
+        let mail = compose_follow_failed(&f);
+        assert_eq!(
+            mail.subject,
+            "[hub.example.com] sales-report: commit 0123456789ab was not deployed"
+        );
+        let expected = format!(
+            "Space:    sales-report\n\
+             Title:    Weekly sales\n\
+             Source:   acme/reports at main\n\
+             Commit:   0123456789abcdef0123456789abcdef01234567\n\
+             Result:   failed (build.failed)\n\
+             \n\
+             Following will not try this commit again. The space keeps its active version.\n\
+             Log: openseat deploy --follow {deployment}\n\
+             To try it again: openseat deploy sales-report --from-source\n\
+             \n\
+             You get this mail because sales-report follows its source with your account. To stop all mail from this Hub:\n\
+             openseat account mail off\n"
+        );
+        assert_eq!(mail.body, expected);
+        f.deployment = None;
+        assert!(!compose_follow_failed(&f).body.contains("Log:"));
     }
 
     #[test]

@@ -8,5 +8,5 @@
 mod compose;
 mod smtp;
 
-pub use compose::{compose, compose_test};
+pub use compose::{compose, compose_follow_failed, compose_test};
 pub use smtp::{Smtp, TIMEOUT};
