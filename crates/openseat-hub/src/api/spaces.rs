@@ -181,6 +181,9 @@ async fn summary_out(app: &App, space: model::Space) -> ApiResult<SpaceSummary> 
         name: space.name,
         title: space.title,
         updated_at: Timestamp::from_millis(space.updated_at),
+        owner_id: Some(space.owner_id),
+        created_at: Some(Timestamp::from_millis(space.created_at)),
+        revision: space.revision,
     })
 }
 

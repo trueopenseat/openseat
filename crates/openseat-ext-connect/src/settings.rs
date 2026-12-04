@@ -144,6 +144,7 @@ mod tests {
         let info = ServerInfo {
             hub_version: "1.2.3".into(),
             public_spaces: false,
+            hub_origin: "https://hub.example.org".into(),
         };
         let s = server_settings(&info);
         assert_eq!(s["version"], "2025.05.0");

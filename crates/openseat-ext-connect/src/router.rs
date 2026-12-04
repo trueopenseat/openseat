@@ -7,11 +7,16 @@
 //! (C25).
 
 use crate::auth;
-use crate::error::{ConnectError, json};
+use crate::check;
+use crate::content;
+use crate::environment;
+use crate::error::{CODE_OTHER, ConnectError, json};
 use crate::inner::{Caller, InnerApi};
+use crate::legacy;
 use crate::settings::{self, Runtime};
 use crate::users;
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::Response;
@@ -29,6 +34,9 @@ pub struct ServerInfo {
     pub hub_version: String,
     /// Whether the operator allows public spaces.
     pub public_spaces: bool,
+    /// The Hub's own origin, for example `https://hub.example.com`, for
+    /// the address of a space's page.
+    pub hub_origin: String,
 }
 
 /// A request of the table.
@@ -43,6 +51,24 @@ enum Known {
     UsersCurrent,
     Me,
     OauthIntegrations,
+    /// `GET /v1/content`, with or without `?name=`.
+    ContentList,
+    /// `POST /v1/content`.
+    ContentCreate,
+    /// `GET /v1/content/{guid}`.
+    ContentGet,
+    /// `PATCH /v1/content/{guid}`.
+    ContentUpdate,
+    /// `GET /v1/content/{guid}/environment`.
+    EnvironmentGet,
+    /// `PATCH /v1/content/{guid}/environment`.
+    EnvironmentUpdate,
+    /// `GET /applications`: R's lookup of a name.
+    ApplicationsList,
+    /// `GET /applications/{id}`.
+    ApplicationsGet,
+    /// `/content/{guid}/…` on the Hub host, outside the prefix.
+    ContentCheck,
     /// `POST /tokens`: RStudio's sign-in dialog (C16).
     Tokens,
     /// The legacy create, upload, deploy and update of clients older than
@@ -67,6 +93,15 @@ impl Known {
             Known::UsersCurrent => "users_current",
             Known::Me => "me",
             Known::OauthIntegrations => "v1_oauth_integrations",
+            Known::ContentList => "v1_content_list",
+            Known::ContentCreate => "v1_content_create",
+            Known::ContentGet => "v1_content_get",
+            Known::ContentUpdate => "v1_content_update",
+            Known::EnvironmentGet => "v1_content_environment_get",
+            Known::EnvironmentUpdate => "v1_content_environment_update",
+            Known::ApplicationsList => "applications_list",
+            Known::ApplicationsGet => "applications_get",
+            Known::ContentCheck => "content_check",
             Known::Tokens => "tokens",
             Known::Legacy(label) | Known::NotServed(label) => label,
             Known::Other => "other",
@@ -91,11 +126,15 @@ fn segments(path: &str) -> Option<Vec<&str>> {
 }
 
 fn classify(method: &Method, path: &str) -> Known {
+    if check::guid_of(path).is_some() {
+        return Known::ContentCheck;
+    }
     let Some(segs) = segments(path) else {
         return Known::Other;
     };
     let get = *method == Method::GET;
     let post = *method == Method::POST;
+    let patch = *method == Method::PATCH;
     match (segs.as_slice(), method) {
         (["server_settings"], _) if get => Known::ServerSettings,
         (["server_settings", "applications"], _) if get => Known::ServerSettingsApplications,
@@ -115,6 +154,14 @@ fn classify(method: &Method, path: &str) -> Known {
         (["me"], _) if get => Known::Me,
         (["v1", "oauth", "integrations"], _) if get => Known::OauthIntegrations,
         (["tokens"], _) if post => Known::Tokens,
+        (["v1", "content"], _) if get => Known::ContentList,
+        (["v1", "content"], _) if post => Known::ContentCreate,
+        (["v1", "content", _], _) if get => Known::ContentGet,
+        (["v1", "content", _], _) if patch => Known::ContentUpdate,
+        (["v1", "content", _, "environment"], _) if get => Known::EnvironmentGet,
+        (["v1", "content", _, "environment"], _) if patch => Known::EnvironmentUpdate,
+        (["applications"], _) if get => Known::ApplicationsList,
+        (["applications", _], _) if get => Known::ApplicationsGet,
         (["applications"], _) if post => Known::Legacy("applications_create"),
         (["applications", _, "upload"], _) if post => Known::Legacy("applications_upload"),
         (["applications", _, "deploy"], _) if post => Known::Legacy("applications_deploy"),
@@ -157,15 +204,16 @@ pub fn routes(api: Arc<dyn InnerApi>, info: ServerInfo) -> Router {
         .route(PREFIX, any(handle))
         .route(&format!("{PREFIX}/"), any(handle))
         .route(&format!("{PREFIX}/{{*rest}}"), any(handle))
+        .route(&format!("{}/{{*rest}}", check::PREFIX), any(handle))
         .with_state(shared)
 }
 
 async fn handle(State(shared): State<Shared>, request: Request) -> Response {
-    // The body is not read by any request of this piece; the parts are
-    // what the answer needs, and they may be held across the inner calls.
-    let (parts, _body) = request.into_parts();
+    // The parts may be held across the inner calls; the body is read only
+    // by the requests that take one, after the key was read.
+    let (parts, body) = request.into_parts();
     let known = classify(&parts.method, parts.uri.path());
-    match answer(&shared, known, &parts).await {
+    match answer(&shared, known, &parts, body).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
@@ -175,15 +223,66 @@ fn ok(value: &serde_json::Value) -> Response {
     json(StatusCode::OK, value)
 }
 
+/// The body of a request, at most `limit` bytes.
+async fn read_body(body: Body, limit: usize) -> Result<Vec<u8>, ConnectError> {
+    axum::body::to_bytes(body, limit)
+        .await
+        .map(|b| b.to_vec())
+        .map_err(|_| {
+            ConnectError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                CODE_OTHER,
+                format!("request.too_large: The body of this request has at most {limit} bytes."),
+            )
+        })
+}
+
+/// The first value of `key` in a query, decoded.
+fn query_param(query: Option<&str>, key: &str) -> Result<Option<String>, ConnectError> {
+    for pair in query.unwrap_or_default().split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if legacy::decode(k).as_deref() == Some(key) {
+            return legacy::decode(v)
+                .map(Some)
+                .ok_or_else(|| content::invalid("The query could not be read."));
+        }
+    }
+    Ok(None)
+}
+
+/// The segment of the path at `index` under the prefix.
+fn segment(request: &axum::http::request::Parts, index: usize) -> String {
+    segments(request.uri.path())
+        .and_then(|s| s.get(index).map(|s| (*s).to_owned()))
+        .unwrap_or_default()
+}
+
 async fn answer(
     shared: &Shared,
     known: Known,
     request: &axum::http::request::Parts,
+    body: Body,
 ) -> Result<Response, ConnectError> {
     let headers = &request.headers;
+    let info = shared.info.as_ref();
     match known {
         // No key needed; a key, a wrong key or `X-Auth-Token` is ignored.
         Known::ServerSettings => return Ok(ok(&settings::server_settings(&shared.info))),
+        // Without a key, a redirect made without a lookup; a malformed
+        // guid is the not-found form.
+        Known::ContentCheck => {
+            let id = match check::before_lookup(&request.method, request.uri.path(), headers)? {
+                Ok(id) => id,
+                Err(redirect) => return Ok(redirect),
+            };
+            let key = auth::key(headers)?;
+            let caller = Caller {
+                api: shared.api.as_ref(),
+                outer: &request.extensions,
+                key: &key,
+            };
+            return check::with_key(&caller, id).await;
+        }
         Known::Tokens => return Err(ConnectError::not_implemented(helpful_text(headers))),
         Known::Legacy(_) => {
             return Err(ConnectError::not_implemented(
@@ -227,6 +326,28 @@ async fn answer(
             users::current(&caller, false).await?;
             Ok(ok(&serde_json::json!([])))
         }
+        Known::ContentList => {
+            let name = query_param(request.uri.query(), "name")?;
+            Ok(ok(&content::list(&caller, info, name.as_deref()).await?))
+        }
+        Known::ContentCreate => {
+            let body = read_body(body, content::MAX_BODY_BYTES).await?;
+            Ok(ok(&content::create(&caller, info, &body).await?))
+        }
+        Known::ContentGet => Ok(ok(&content::get(&caller, info, &segment(request, 2)).await?)),
+        Known::ContentUpdate => {
+            let body = read_body(body, content::MAX_BODY_BYTES).await?;
+            let guid = segment(request, 2);
+            Ok(ok(&content::update(&caller, info, &guid, &body).await?))
+        }
+        Known::EnvironmentGet => Ok(ok(&environment::get(&caller, &segment(request, 2)).await?)),
+        Known::EnvironmentUpdate => {
+            let body = read_body(body, environment::MAX_BODY_BYTES).await?;
+            let guid = segment(request, 2);
+            Ok(ok(&environment::update(&caller, &guid, &body).await?))
+        }
+        Known::ApplicationsList => Ok(ok(&legacy::list(&caller, request.uri.query()).await?)),
+        Known::ApplicationsGet => Ok(ok(&legacy::get(&caller, &segment(request, 1)).await?)),
         // Publisher accepts only a `404` here (§2).
         Known::ServerSettingsNodejs => {
             users::current(&caller, false).await?;
@@ -333,6 +454,30 @@ mod tests {
             (&post, "/__api__/v1/user", "other"),
             (&get, "/__api__x/v1/user", "other"),
             (&get, "/__api__/tokens", "other"),
+            (&get, "/__api__/v1/content", "v1_content_list"),
+            (&post, "/__api__/v1/content", "v1_content_create"),
+            (&get, "/__api__/v1/content/abc", "v1_content_get"),
+            (
+                &Method::PATCH,
+                "/__api__/v1/content/abc",
+                "v1_content_update",
+            ),
+            (
+                &get,
+                "/__api__/v1/content/abc/environment",
+                "v1_content_environment_get",
+            ),
+            (
+                &Method::PATCH,
+                "/__api__/v1/content/abc/environment",
+                "v1_content_environment_update",
+            ),
+            (&Method::PUT, "/__api__/v1/content/abc/environment", "other"),
+            (&get, "/__api__/applications", "applications_list"),
+            (&get, "/__api__/applications/9", "applications_get"),
+            (&get, "/content/abc/", "content_check"),
+            (&get, "/content/abc/_bundle2/x", "content_check"),
+            (&get, "/contentx/abc", "other"),
         ] {
             assert_eq!(route_label(method, path), label, "{method} {path}");
         }

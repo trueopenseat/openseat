@@ -1188,6 +1188,54 @@ Departures from the design, where it was silent or simpler was safer:
   `max_age=0`, before the page makes a token.
 - `GET /users` reads each user's number with the user rows.
 
+### Stage 3b, milestone 1, piece B: content items, names, environment, the content check
+
+- Content items through the Connect extension: `POST /__api__/v1/content`
+  makes a space without a type, with the client's name as its external
+  name; `GET /v1/content/{guid}`, `GET /v1/content` (with `?name=`, exact,
+  the caller's own content only) and `PATCH /v1/content/{guid}` (the title
+  only; `name`, `description` and runtime fields are ignored and never
+  rename anything). R's lookups `GET /applications?filter=account_id:<n>&
+  filter=name:<name>&count=&start=` and `GET /applications/{id}` answer as
+  R pages them; another user's number gives an empty list, an unknown
+  filter `400`.
+- Space names made from the client's name: lower case, other characters
+  as `-`, `c-` before a leading digit, at most 50 characters. A clash with
+  an existing space tries `-2` to `-9`, then random suffixes; an empty,
+  reserved or unusable name (Publisher sends `""`) gives `content-` and six
+  random characters. A second item of the same non-empty name for one
+  owner is `409` (`space.external_name_taken`).
+- `GET` and `PATCH /v1/content/{guid}/environment`: variables are the
+  space's secrets, set and removed (`"value": null`) as one change through
+  the batch request; answers list names only, never values. `CONNECT_` and
+  `OPENSEAT_` names are refused with `settings.reserved_name`.
+- `/content/{guid}/` and every path below it on the Hub's host: with a key,
+  `200` and a short text when the space has an active version, else `404`;
+  never forwarded to the space. Without a key, a `302` to
+  `/auth/spaces/<guid>` for every well-formed guid, made without a lookup.
+- A guid of a space that does not exist, was made with the Hub's tools, or
+  where the caller is not owner or collaborator, is the same `404` on every
+  content, environment and check request.
+- The Hub's gate admits the extension's requests only with the query keys
+  the extension sends to each route, and refuses paths with `.` or `..`
+  segments or an encoded slash, backslash, dot or `%`.
+- `GET /spaces` items gain `owner_id`, `created_at` and `revision`.
+
+Departures from the design, where it was silent or simpler was safer:
+
+- `DELETE /v1/content/{guid}` stays `501`, as the request table says;
+  content is deleted with `openseat delete`.
+- `last_deployed_time` is the space's last change while it has an active
+  version: the list of spaces has no time of activation.
+- Lists gather at most 1000 items; `applications` answers at most 1000 per
+  page.
+- A `PATCH …/environment` names at most 100 variables, the Hub's batch
+  limit; the last mention of a name wins. Its answer lists the names as
+  they will be once the Hub's change of the secrets is done, which may be
+  after the answer.
+- The content check answers `GET` and `HEAD` only; other methods get the
+  not-found form.
+
 ### Stage 3a, milestone 3: following a branch
 
 - A space can follow its Git source: `openseat source set ... --follow`
