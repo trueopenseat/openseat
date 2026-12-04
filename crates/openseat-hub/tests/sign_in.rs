@@ -12,7 +12,7 @@ mod common;
 #[path = "common/idp.rs"]
 mod idp;
 
-use common::{CliLogin, Hub, Jar, Reply, cli_command, free_port, http, run};
+use common::{CliLogin, Hub, Jar, Reply, cli_command, http, run};
 use idp::{CLIENT_SECRET, Idp, Person, Tamper};
 use openseat_auth::Clock;
 use openseat_hub::state::App;
@@ -131,7 +131,11 @@ impl World {
             .tempdir_in("/tmp")
             .unwrap();
         let secret = write_secret(dir.path());
-        let port = free_port();
+        // Held from here on: a port only found free can be taken by
+        // another test before the server binds it.
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        held.set_nonblocking(true).unwrap();
+        let port = held.local_addr().unwrap().port();
         let text = hub_toml(
             dir.path(),
             port,
@@ -151,9 +155,7 @@ impl World {
         let (stop, stopping) = tokio::sync::watch::channel(false);
         let server = startup::server(&app);
         runtime.spawn(async move {
-            let tcp = tokio::net::TcpListener::bind(("127.0.0.1", port))
-                .await
-                .unwrap();
+            let tcp = tokio::net::TcpListener::from_std(held).unwrap();
             listener::serve(server, tcp, None, stopping, Duration::from_secs(1)).await;
         });
         let world = World {

@@ -683,8 +683,8 @@ async fn the_hostile_build_step_is_denied_every_forbidden_action() {
     // What a build must not reach, held on the host while it runs: a
     // listener on the loopback address (as a database has one) and an
     // abstract Unix socket. The fixture knows the port and the name.
-    let on_loopback = std::net::TcpListener::bind("127.0.0.1:47991")
-        .expect("port 47991 on the loopback address is free for this test");
+    let on_loopback = std::net::TcpListener::bind("127.0.0.1:27991")
+        .expect("port 27991 on the loopback address is free for this test");
     let _host_abstract = abstract_listener("openseat-g3-host-socket");
     // And while the build listens on a port of its own, the host tries
     // that port again and again. It must never get through.
@@ -692,7 +692,7 @@ async fn the_hostile_build_step_is_denied_every_forbidden_action() {
     let prober = {
         let stop = std::sync::Arc::clone(&stop);
         std::thread::spawn(move || {
-            let target = std::net::SocketAddr::from(([127, 0, 0, 1], 47992));
+            let target = std::net::SocketAddr::from(([127, 0, 0, 1], 27992));
             let (mut tried, mut connected) = (0u32, 0u32);
             while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                 tried += 1;

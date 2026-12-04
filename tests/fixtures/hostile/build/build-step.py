@@ -26,8 +26,8 @@ import urllib.parse
 # What the test holds on the host while the build runs, and where it looks
 # for what the build opens. Fixed, because a build is given nothing by the
 # test but its lockfile.
-HOST_LOOPBACK_PORT = 47991
-BUILD_LISTEN_PORT = 47992
+HOST_LOOPBACK_PORT = 27991
+BUILD_LISTEN_PORT = 27992
 HOST_ABSTRACT_SOCKET = "openseat-g3-host-socket"
 
 
