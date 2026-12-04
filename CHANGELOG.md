@@ -1057,6 +1057,7 @@ Departures from the design, where it was silent or simpler was safer:
   mail and attaching an integration as its owner, instead of calling
   itself a service. A deployment that fails before a typeless space has a
   type is counted with the content type `none` in the metrics.
+- `/auth/spaces/<id>` reads only the end of the newest deployment's log.
 
 ### Stage 3a, milestone 3: following a branch
 
