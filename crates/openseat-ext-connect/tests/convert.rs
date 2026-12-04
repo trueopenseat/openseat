@@ -462,8 +462,6 @@ fn paths_in_the_manifest_are_checked() {
         ("missing.R", false),
         ("/etc/passwd", false),
         ("../outside", false),
-        (".openseat/state", true),
-        ("-rf", true),
         ("a\\b.R", false),
     ] {
         let mut others = vec![("app.R", "1")];
@@ -482,6 +480,22 @@ fn paths_in_the_manifest_are_checked() {
         );
         assert_eq!(r.detail.as_deref(), Some("files"), "{key}");
     }
+    // A name the Hub reserves is left out with a note; a leading `-` is
+    // only a file name here.
+    let others = [("app.R", "1"), (".openseat/state", "x"), ("-rf", "x")];
+    let manifest = serde_json::json!({
+        "platform": "4.3.3", "metadata": {"appmode": "shiny"},
+        "packages": {"shiny": package(Some("CRAN"), Some("https://cran.example.com"), "shiny", "1.9.1")},
+        "files": files_of(&others),
+    });
+    let c = run(ConnectConverter::new(), &bundle(&manifest, &others)).unwrap();
+    assert!(c.keep_files.contains(&"-rf".to_owned()));
+    assert!(!c.keep_files.iter().any(|f| f.starts_with(".openseat")));
+    assert!(
+        c.notes.iter().any(|n| n.contains("reserves")),
+        "{:?}",
+        c.notes
+    );
 }
 
 #[test]
