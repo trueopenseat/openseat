@@ -257,14 +257,20 @@ pub async fn list(
         if !caller.p.allows(Needed::Read, Some(&space.name)) {
             continue;
         }
-        let rules = app.store.list_access_rules(space.id).await?;
-        let access = SpaceAccess::of(&space, &rules);
-        if !access::may_open(Who::User(&subject), &access) {
-            continue;
-        }
-        // `role=collaborator`: only spaces the caller may deploy to.
-        if query.role == Some(RoleFilter::Collaborator) && !access::may_deploy(&subject, &access) {
-            continue;
+        // The owner has every role in their space: its rules are not read,
+        // which keeps a list of one's own spaces at one query.
+        if space.owner_id != subject.user_id {
+            let rules = app.store.list_access_rules(space.id).await?;
+            let access = SpaceAccess::of(&space, &rules);
+            if !access::may_open(Who::User(&subject), &access) {
+                continue;
+            }
+            // `role=collaborator`: only spaces the caller may deploy to.
+            if query.role == Some(RoleFilter::Collaborator)
+                && !access::may_deploy(&subject, &access)
+            {
+                continue;
+            }
         }
         visible.push(space);
     }

@@ -226,7 +226,9 @@ pub async fn list(
     if let Some(name) = name
         && !names::external_name_ok(name)
     {
-        // No space can have it.
+        // No space can have it; the key is still checked, so that a key
+        // that is none gets its `401` here as everywhere.
+        crate::users::current(caller, false).await?;
         return Ok(json!([]));
     }
     let found = own(caller, name).await?;
@@ -244,7 +246,9 @@ pub async fn get(
 
 /// Whether a refusal of the Hub is that the space name is taken.
 fn name_taken(error: &ConnectError) -> bool {
-    error.status == StatusCode::CONFLICT && error.error.starts_with("conflict.name_taken:")
+    error.status == StatusCode::CONFLICT
+        && (error.error.starts_with("conflict.name_taken:")
+            || error.error.starts_with("conflict.address_taken:"))
 }
 
 /// `POST /v1/content` `{name, title?}`: a space without a type, with the

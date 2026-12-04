@@ -132,6 +132,9 @@ pub async fn list(caller: &Caller<'_>, query: Option<&str>) -> Result<Value, Con
         .is_none_or(crate::names::external_name_ok);
     if !mismatched && name_ok {
         found = content::own(caller, query.name.as_deref()).await?;
+    } else if query.account_id.is_none() {
+        // Nothing was asked of the Hub yet: the key is still checked.
+        crate::users::current(caller, false).await?;
     }
     let total = found.len();
     let items: Vec<Value> = found

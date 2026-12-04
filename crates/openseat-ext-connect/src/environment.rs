@@ -24,6 +24,8 @@ pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// The most names listed.
 const MAX_LISTED: usize = 1000;
+/// The longest name looked at; the Hub's own rule is far shorter.
+const MAX_NAME: usize = 256;
 
 /// What one `PATCH` sets (`Some`) and removes (`None`).
 type Wanted = BTreeMap<String, Option<String>>;
@@ -52,6 +54,9 @@ fn parse(body: &[u8]) -> Result<Wanted, ConnectError> {
         let Some(Value::String(name)) = entry.remove("name") else {
             return Err(invalid("Each variable needs a `name`, a text."));
         };
+        if name.len() > MAX_NAME {
+            return Err(invalid("A variable's name is too long."));
+        }
         check_env_name(&name).map_err(|e| {
             let status = e
                 .code
@@ -62,7 +67,12 @@ fn parse(body: &[u8]) -> Result<Wanted, ConnectError> {
         })?;
         let value = match entry.remove("value") {
             Some(Value::String(value)) => Some(value),
-            Some(Value::Null) | None => None,
+            Some(Value::Null) => None,
+            None => {
+                return Err(invalid(&format!(
+                    "`{name}` needs a `value`: a text, or null to remove it."
+                )));
+            }
             Some(_) => {
                 return Err(invalid(&format!(
                     "The value of `{name}` must be a text, or null to remove it."
