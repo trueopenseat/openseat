@@ -82,6 +82,10 @@ impl Default for SocketLimits {
     }
 }
 
+/// How often at most a socket logs that it refused a request for its
+/// rate.
+const RATE_LOG_EVERY: Duration = Duration::from_secs(1);
+
 /// A token bucket: `rate` a second, at most `burst` at once.
 #[derive(Debug)]
 pub struct Bucket {
@@ -89,6 +93,16 @@ pub struct Bucket {
     burst: f64,
     tokens: f64,
     last: Instant,
+    /// When a request's worth was last taken.
+    taken: Option<Instant>,
+}
+
+/// What a bucket held when it refused a request, for the log.
+#[derive(Clone, Copy, Debug)]
+pub struct Empty {
+    pub tokens: f64,
+    /// Since a request's worth was last taken; `None` if never.
+    pub since_last_take: Option<Duration>,
 }
 
 impl Bucket {
@@ -98,19 +112,53 @@ impl Bucket {
             burst: f64::from(burst),
             tokens: f64::from(burst),
             last: now,
+            taken: None,
         }
     }
 
     /// Takes one request's worth if there is one.
     pub fn take(&mut self, now: Instant) -> bool {
+        self.try_take(now).is_ok()
+    }
+
+    /// Takes one request's worth if there is one, or says what the bucket
+    /// held.
+    pub fn try_take(&mut self, now: Instant) -> Result<(), Empty> {
         let passed = now.saturating_duration_since(self.last).as_secs_f64();
         self.last = now;
         self.tokens = (self.tokens + passed * self.rate).min(self.burst);
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
-            true
+            self.taken = Some(now);
+            Ok(())
         } else {
-            false
+            Err(Empty {
+                tokens: self.tokens,
+                since_last_take: self.taken.map(|t| now.saturating_duration_since(t)),
+            })
+        }
+    }
+}
+
+/// The requests a socket admitted in the last second, and when it last
+/// logged a refusal; for the log of a refusal.
+#[derive(Debug, Default)]
+struct Admissions {
+    /// At most a second's worth: the burst and the rate.
+    recent: std::collections::VecDeque<Instant>,
+    logged: Option<Instant>,
+    /// Refusals since the last line logged.
+    refused: u64,
+}
+
+impl Admissions {
+    fn forget_before(&mut self, now: Instant) {
+        while self
+            .recent
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= Duration::from_secs(1))
+        {
+            self.recent.pop_front();
         }
     }
 }
@@ -133,6 +181,7 @@ pub struct UnitContext {
     pub state: Option<String>,
     pub peer_uid: u32,
     bucket: Mutex<Bucket>,
+    admissions: Mutex<Admissions>,
     /// Connections open on this socket.
     connections: AtomicUsize,
 }
@@ -280,6 +329,7 @@ impl HubSockets {
             state,
             peer_uid: place.peer_uid,
             bucket: Mutex::new(Bucket::new(RATE_PER_SECOND, RATE_BURST, Instant::now())),
+            admissions: Mutex::default(),
             connections: AtomicUsize::new(0),
         });
         let accept = tokio::spawn(accept_loop(
@@ -306,23 +356,56 @@ impl HubSockets {
         }
     }
 
-    /// Takes one request from the unit's allowance and its space's.
+    /// Takes one request from the unit's allowance and its space's. A
+    /// refusal is logged, at most once a second per socket, with what the
+    /// refusing bucket held, so that a refusal can be explained.
     fn admit(&self, context: &UnitContext) -> bool {
         let now = Instant::now();
-        if !lock(&context.bucket).take(now) {
-            return false;
+        let taken = lock(&context.bucket)
+            .try_take(now)
+            .map_err(|empty| ("socket", empty))
+            .and_then(|()| {
+                let mut spaces = lock(&self.spaces);
+                spaces
+                    .entry(context.space)
+                    .or_insert_with(|| {
+                        Bucket::new(
+                            RATE_PER_SECOND * SPACE_RATE_FACTOR,
+                            RATE_BURST * SPACE_RATE_FACTOR,
+                            now,
+                        )
+                    })
+                    .try_take(now)
+                    .map_err(|empty| ("space", empty))
+            });
+        let mut admissions = lock(&context.admissions);
+        admissions.forget_before(now);
+        let (which, empty) = match taken {
+            Ok(()) => {
+                admissions.recent.push_back(now);
+                return true;
+            }
+            Err(refused) => refused,
+        };
+        admissions.refused += 1;
+        if admissions
+            .logged
+            .is_none_or(|at| now.saturating_duration_since(at) >= RATE_LOG_EVERY)
+        {
+            tracing::warn!(
+                instance = %context.instance,
+                space = %context.space,
+                bucket = which,
+                tokens = format!("{:.3}", empty.tokens),
+                since_last_take_ms = empty.since_last_take.map(|d| d.as_millis()),
+                admitted_last_second = admissions.recent.len(),
+                refused = admissions.refused,
+                "a request on a Hub socket was refused for its rate"
+            );
+            admissions.logged = Some(now);
+            admissions.refused = 0;
         }
-        let mut spaces = lock(&self.spaces);
-        spaces
-            .entry(context.space)
-            .or_insert_with(|| {
-                Bucket::new(
-                    RATE_PER_SECOND * SPACE_RATE_FACTOR,
-                    RATE_BURST * SPACE_RATE_FACTOR,
-                    now,
-                )
-            })
-            .take(now)
+        false
     }
 }
 
@@ -544,6 +627,46 @@ mod tests {
     }
 
     #[test]
+    fn a_refusing_bucket_says_what_it_held_and_since_when() {
+        let start = Instant::now();
+        let mut bucket = Bucket::new(RATE_PER_SECOND, RATE_BURST, start);
+        for _ in 0..RATE_BURST {
+            bucket.try_take(start).unwrap();
+        }
+        let later = start + Duration::from_millis(50);
+        let empty = bucket.try_take(later).unwrap_err();
+        assert!((empty.tokens - 0.5).abs() < 1e-9, "{empty:?}");
+        assert_eq!(empty.since_last_take, Some(Duration::from_millis(50)));
+        let never = Bucket::new(RATE_PER_SECOND, 0, start).try_take(start);
+        assert_eq!(never.unwrap_err().since_last_take, None);
+    }
+
+    #[tokio::test]
+    async fn a_socket_counts_what_it_admitted_in_the_last_second() {
+        let sockets = HubSockets::new();
+        let unit = UnitContext {
+            instance: InstanceId::new(),
+            space: SpaceId::new(),
+            version: VersionId::new(),
+            state: None,
+            peer_uid: 1,
+            bucket: Mutex::new(Bucket::new(RATE_PER_SECOND, RATE_BURST, Instant::now())),
+            admissions: Mutex::default(),
+            connections: AtomicUsize::new(0),
+        };
+        let admitted = (0..RATE_BURST + 5).filter(|_| sockets.admit(&unit)).count();
+        assert!((20..=21).contains(&admitted), "{admitted}");
+        let admissions = lock(&unit.admissions);
+        assert_eq!(admissions.recent.len(), admitted);
+        assert!(admissions.logged.is_some());
+        // Logged once; the refusals after it are counted for the next line.
+        assert_eq!(
+            admissions.refused,
+            (RATE_BURST as usize + 5 - admitted - 1) as u64
+        );
+    }
+
+    #[test]
     fn only_the_spaces_own_user_may_connect() {
         assert!(peer_allowed(Some(61200), 61200));
         assert!(!peer_allowed(Some(61201), 61200));
@@ -626,6 +749,7 @@ mod tests {
                 state: None,
                 peer_uid: 1,
                 bucket: Mutex::new(Bucket::new(RATE_PER_SECOND, RATE_BURST, Instant::now())),
+                admissions: Mutex::default(),
                 connections: AtomicUsize::new(0),
             })
             .collect();

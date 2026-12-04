@@ -925,6 +925,11 @@ the events and every answer the tests recorded).
   time, and the run is not tried again. Before, a stop that found nothing
   counted as stopped and the run was tried again beside a unit that could
   still appear.
+- A Hub socket that refuses a request for its rate logs it, at most once
+  a second per socket: which allowance refused (the socket's or the
+  space's), what it held, the time since a request last took from it, the
+  requests the socket admitted in the last second and the refusals since
+  the last such line. No token or identity is in it.
 
 ### Not in this state
 
