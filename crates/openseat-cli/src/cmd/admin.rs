@@ -604,6 +604,11 @@ fn list_tokens(ctx: &Ctx, client: &Client, user: Option<String>) -> Result<()> {
     Ok(())
 }
 
+/// What to do with a new token of Posit Connect's form.
+const REGISTER_CONNECT_TOKEN: &str = "Register it as the API key of this server in RStudio \
+     (rsconnect::connectApiUser), Posit Publisher or rsconnect-python \
+     (rsconnect add --api-key).";
+
 fn create_token(ctx: &Ctx, client: &Client, body: &CreateToken) -> Result<()> {
     let token: Token = client.call(Method::Post, tokens::CREATE.path, body, None)?;
     // The value is the result of this command: it is shown once, here.
@@ -616,9 +621,7 @@ fn create_token(ctx: &Ctx, client: &Client, body: &CreateToken) -> Result<()> {
                 println!("token:   {}", output::clean(value));
                 println!("Keep it now; it is not shown again.");
                 if token.form == TokenForm::Connect {
-                    println!(
-                        "Register it as the API key of this server in RStudio                          (rsconnect::connectApiUser), Posit Publisher or rsconnect-python                          (rsconnect add --api-key)."
-                    );
+                    println!("{REGISTER_CONNECT_TOKEN}");
                 }
             }
             None => println!("The server did not return the token's value."),
@@ -775,5 +778,16 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
                 TokensCommand::Revoke { id } => revoke_token(ctx, &client, id),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::REGISTER_CONNECT_TOKEN;
+
+    #[test]
+    fn the_word_on_a_connect_token_has_single_spaces() {
+        assert!(!REGISTER_CONNECT_TOKEN.contains("  "));
+        assert!(REGISTER_CONNECT_TOKEN.contains("RStudio (rsconnect::connectApiUser), Posit"));
     }
 }

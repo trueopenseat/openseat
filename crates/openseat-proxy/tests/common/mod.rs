@@ -574,6 +574,11 @@ pub struct Access {
     /// Custom domains: in `host` mode a flow at one of them ends at the
     /// domain's own callback.
     pub domains: Mutex<Vec<Place>>,
+    /// Connect keys the Hub issued (`Some(true)`), or that cannot be
+    /// checked (`None`). Any other value is unknown.
+    pub connect_keys: Mutex<HashMap<String, Option<bool>>>,
+    /// Every value asked about as a Connect key.
+    pub connect_asked: Mutex<Vec<String>>,
     counter: AtomicUsize,
 }
 
@@ -790,6 +795,18 @@ impl AccessDecider for Access {
                 .then(|| self.grants.lock().unwrap().contains(&(user, space_id)))
         })
     }
+
+    fn connect_key_known<'a>(&'a self, value: &'a str) -> PortFuture<'a, Option<bool>> {
+        Box::pin(async move {
+            self.connect_asked.lock().unwrap().push(value.to_owned());
+            self.connect_keys
+                .lock()
+                .unwrap()
+                .get(value)
+                .copied()
+                .unwrap_or(Some(false))
+        })
+    }
 }
 
 /// The space at the address made from its name. In these tests that
@@ -867,6 +884,7 @@ pub fn route(name: &str) -> SpaceRoute {
         identity: Identity::Header,
         request_timeout: Duration::from_secs(5),
         allowed_origins: Vec::new(),
+        pass_authorization: false,
     }
 }
 

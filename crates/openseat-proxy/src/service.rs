@@ -27,6 +27,7 @@ use openseat_dispatch::Dispatcher;
 use openseat_telemetry::metrics::spans;
 use openseat_telemetry::{Metrics, request_id};
 use openseat_types::api::meta::ContentMode;
+use openseat_types::api::tokens::is_connect_token_shape;
 use openseat_types::config::HubConfig;
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::ports::{
@@ -656,8 +657,28 @@ impl ProxyService {
             }
         }
 
-        // 6. Who is asking.
-        let viewer = self.viewer(&request, cookies, https, &route).await;
+        // 6. Who is asking. A token in `X-OpenSeat-Auth` comes before a
+        // Hub token in `Authorization` and before the session cookie; one
+        // that is not good is refused, never taken for no credential.
+        let alt = rewrite::alt_auth(request.headers());
+        let alt_present = alt != rewrite::AltAuth::Absent;
+        let viewer = match alt {
+            rewrite::AltAuth::Absent => self.viewer(&request, cookies, https, &route).await,
+            rewrite::AltAuth::Malformed => return self.alt_refused(rq).into(),
+            rewrite::AltAuth::Token(token) => {
+                // Only a token of the Hub's form: a Connect key is not
+                // looked up here, as in `Authorization`.
+                let found = if is_connect_token_shape(token) {
+                    None
+                } else {
+                    inner.access.token(&TokenValue::new(token)).await
+                };
+                match found {
+                    Some(viewer) => Some(viewer),
+                    None => return self.alt_refused(rq).into(),
+                }
+            }
+        };
 
         // 7. Whether they may.
         let visitor = viewer.as_ref().map_or(Visitor::Anonymous, Visitor::Viewer);
@@ -726,6 +747,16 @@ impl ProxyService {
                     .into();
             }
         }
+
+        // Which `Authorization` the application gets: its own when the
+        // caller sent the Hub token apart, or when the space passes it.
+        let authorization = if alt_present {
+            rewrite::AuthorizationRule::Application
+        } else if route.pass_authorization {
+            self.passed_authorization(request.headers()).await
+        } else {
+            rewrite::AuthorizationRule::Hub
+        };
 
         // 9. A slot on an instance.
         let mut wanted = openseat_dispatch::Request {
@@ -799,6 +830,7 @@ impl ProxyService {
                 now_s: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs()),
+                authorization,
             },
         );
         if let Ok(value) = HeaderValue::from_str(&forwarded.host) {
@@ -1127,6 +1159,39 @@ impl ProxyService {
             return None;
         }
         inner.access.token(&TokenValue::new(token)).await
+    }
+
+    /// The answer to a request whose `X-OpenSeat-Auth` is not a good Hub
+    /// token: sent twice, malformed, unknown, expired or of Connect's form.
+    fn alt_refused(&self, rq: &Rq) -> Response<ProxyBody> {
+        let mut response = self.fail_code(
+            rq,
+            Page::Denied,
+            ErrorCode::AuthInvalidCredentials,
+            "The token in the X-OpenSeat-Auth header is not valid. Send one Hub token there, as `Bearer <token>` or alone.",
+        );
+        response
+            .headers_mut()
+            .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        response
+    }
+
+    /// The rule for `Authorization` on a space with `pass_authorization`:
+    /// the application's, unless a piece of shape of a Connect key is one
+    /// the Hub knows, in any state, or cannot be checked. Only such pieces
+    /// are looked up. A Hub credential is removed by the rule itself.
+    async fn passed_authorization(&self, headers: &http::HeaderMap) -> rewrite::AuthorizationRule {
+        for value in headers.get_all(AUTHORIZATION) {
+            if rewrite::has_hub_credential(value.as_bytes()) {
+                return rewrite::AuthorizationRule::Application;
+            }
+            for piece in rewrite::connect_shaped(value.as_bytes()) {
+                if self.inner.access.connect_key_known(piece).await != Some(false) {
+                    return rewrite::AuthorizationRule::Remove;
+                }
+            }
+        }
+        rewrite::AuthorizationRule::Application
     }
 
     /// The page a failed content-session flow ends at.

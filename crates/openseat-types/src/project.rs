@@ -249,6 +249,25 @@ visibility = "all_users"
     }
 
     #[test]
+    fn the_session_table_holds_pass_authorization() {
+        let head = "schema_version = 1\n[space]\nname = \"a\"\ntype = \"fastapi\"\n";
+        let p =
+            ProjectFile::parse(&format!("{head}[session]\npass_authorization = true\n")).unwrap();
+        assert_eq!(p.settings().session.pass_authorization, Some(true));
+        assert_eq!(ProjectFile::parse(&p.to_toml()).unwrap(), p);
+        let plain = ProjectFile::parse(head).unwrap().settings();
+        assert!(
+            !serde_json::to_string(&plain)
+                .unwrap()
+                .contains("pass_authorization")
+        );
+        assert!(
+            refused(&format!("{head}[session]\npass_authorization = \"yes\"\n"))
+                .contains("pass_authorization")
+        );
+    }
+
+    #[test]
     fn the_compat_table_holds_connect_identity() {
         let head = "schema_version = 1\n[space]\nname = \"a\"\ntype = \"fastapi\"\n";
         let p = ProjectFile::parse(&format!("{head}[compat]\nconnect_identity = true\n")).unwrap();

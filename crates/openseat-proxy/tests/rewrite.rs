@@ -6,9 +6,9 @@ use common::TestSigner;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use openseat_proxy::forward::Forwarded;
 use openseat_proxy::rewrite::{
-    Outgoing, Prefixes, bearer, confine_set_cookie, confine_to_prefix, identity_token,
-    is_hub_cookie, prefix_targets, request_headers, response_headers, rewrite_set_cookie,
-    strip_hub_cookies,
+    AltAuth, AuthorizationRule, Outgoing, Prefixes, alt_auth, bearer, confine_set_cookie,
+    confine_to_prefix, identity_token, is_hub_cookie, prefix_targets, request_headers,
+    response_headers, rewrite_set_cookie, strip_hub_cookies,
 };
 use openseat_types::id::{ContentSessionId, SpaceId, TokenId, UserId};
 use openseat_types::ports::{Credential, SessionScope, SignPurpose, Signer, Viewer};
@@ -51,6 +51,16 @@ fn rewritten(
     identity: bool,
     ws: bool,
 ) -> HeaderMap {
+    rewritten_under(sent, viewer, identity, ws, AuthorizationRule::Hub)
+}
+
+fn rewritten_under(
+    sent: &[(&str, &str)],
+    viewer: Option<&Viewer>,
+    identity: bool,
+    ws: bool,
+    authorization: AuthorizationRule,
+) -> HeaderMap {
     let mut map = headers(sent);
     let forwarded = forwarded();
     request_headers(
@@ -66,6 +76,7 @@ fn rewritten(
             request_id: "req-1",
             websocket: ws,
             now_s: 1_800_000_000,
+            authorization,
         },
     );
     map
@@ -225,6 +236,17 @@ fn only_a_hub_token_is_taken_from_the_authorization_header() {
         // A token of Posit Connect's form, the way its clients send it.
         "Key aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
         "key  aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09 ",
+        // ... and under any other scheme, or none.
+        "Bearer aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
+        "aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
+        "Basic aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
+        // A tab is a separator too.
+        "Key\taZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
+        "Key\tost_x",
+        "Bearer\t\tosc_change",
+        // So is a comma, between credentials in one value.
+        "Basic dXNlcjpwYXNz,Bearer ost_x",
+        "Basic dXNlcjpwYXNz, Key aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
     ] {
         let out = rewritten(&[("authorization", hub)], None, true, false);
         assert!(!out.contains_key("authorization"), "{hub}");
@@ -237,9 +259,11 @@ fn only_a_hub_token_is_taken_from_the_authorization_header() {
         "Key abc",
         "Key aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ0",
         "Key aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09-",
-        // 32 letters and digits under another scheme is not Connect's.
-        "Bearer aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
-        "aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
+        "Bearer\teyJhbGciOi.app.token",
+        "Basic dXNlcjpwYXNz, Bearer app",
+        // 31 or 33 letters and digits is not a Connect key's shape.
+        "Bearer aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ0",
+        "Basic aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09a",
     ] {
         let out = rewritten(&[("authorization", own)], None, true, false);
         assert_eq!(get(&out, "authorization"), Some(own));
@@ -255,6 +279,28 @@ fn only_a_hub_token_is_taken_from_the_authorization_header() {
         false,
     );
     assert!(!out.contains_key("authorization"));
+    // So does a Connect-shaped one, under any scheme.
+    let out = rewritten(
+        &[
+            ("authorization", "Bearer eyJhbGciOi.app.token"),
+            ("authorization", "Bearer aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09"),
+        ],
+        None,
+        true,
+        false,
+    );
+    assert!(!out.contains_key("authorization"));
+    // Several values of the application's own pass on, all of them.
+    let out = rewritten(
+        &[
+            ("authorization", "Basic abc"),
+            ("authorization", "Bearer app"),
+        ],
+        None,
+        true,
+        false,
+    );
+    assert_eq!(out.get_all("authorization").iter().count(), 2);
     assert_eq!(bearer(b"Bearer  abc "), Some("abc"));
     assert_eq!(bearer(b"Bearer"), None);
     assert_eq!(bearer(b"Basic abc"), None);
@@ -365,6 +411,7 @@ fn the_viewer_is_named_in_headers_and_in_a_signed_token() {
             request_id: "req-1",
             websocket: false,
             now_s: 1_800_000_000,
+            authorization: AuthorizationRule::Hub,
         },
     );
     assert_eq!(get(&map, "x-openseat-user"), Some("alice"));
@@ -471,6 +518,7 @@ fn an_instance_started_for_a_user_gets_the_identity_token_only() {
             request_id: "req-1",
             websocket: false,
             now_s: 1_800_000_000,
+            authorization: AuthorizationRule::Hub,
         },
     );
     assert!(!map.contains_key("x-openseat-user"));
@@ -493,6 +541,7 @@ fn an_instance_started_for_a_user_gets_the_identity_token_only() {
             request_id: "req-1",
             websocket: false,
             now_s: 1_800_000_000,
+            authorization: AuthorizationRule::Hub,
         },
     );
     assert!(!map.contains_key("x-openseat-identity"));
@@ -646,6 +695,7 @@ fn under_a_path_prefix_the_instance_is_told_the_prefix_and_a_client_cannot_say_i
         request_id: "req-1",
         websocket: false,
         now_s: 1_800_000_000,
+        authorization: AuthorizationRule::Hub,
     };
     request_headers(&mut map, &outgoing("/s/sales"));
     let sent: Vec<&str> = map
@@ -787,4 +837,92 @@ fn the_address_in_a_refresh_and_the_targets_of_a_link_are_found_in_every_form() 
     prefix_targets(&mut map, kept);
     assert_eq!(get(&map, "location"), Some("/a"));
     assert_eq!(get(&map, "content-location"), Some("/shop/b"));
+}
+
+const CONNECT_SHAPED: &str = "aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09";
+
+#[test]
+fn the_application_s_authorization_passes_under_its_rule_and_a_hub_credential_never_does() {
+    let connect = format!("Bearer {CONNECT_SHAPED}");
+    for own in [
+        "Bearer app-secret",
+        "Basic dXNlcjpwYXNz",
+        connect.as_str(),
+        CONNECT_SHAPED,
+    ] {
+        let sent = [
+            ("authorization", own),
+            ("x-openseat-auth", "Bearer ost_caller"),
+        ];
+        let out = rewritten_under(&sent, None, true, false, AuthorizationRule::Application);
+        assert_eq!(get(&out, "authorization"), Some(own), "{own}");
+        assert!(!out.contains_key("x-openseat-auth"), "{own}");
+        // Without the header's rule, a Connect key's shape is removed.
+        let out = rewritten_under(&sent, None, true, false, AuthorizationRule::Hub);
+        assert!(!out.contains_key("x-openseat-auth"));
+        if own.contains(CONNECT_SHAPED) {
+            assert!(!out.contains_key("authorization"), "{own}");
+        } else {
+            assert_eq!(get(&out, "authorization"), Some(own), "{own}");
+        }
+    }
+    for hub in [
+        "Bearer ost_x",
+        "Key\tost_x",
+        "Basic abc, Bearer osc_y",
+        "ost_x",
+    ] {
+        let out = rewritten_under(
+            &[("authorization", hub), ("authorization", "Basic abc")],
+            None,
+            true,
+            false,
+            AuthorizationRule::Application,
+        );
+        assert!(!out.contains_key("authorization"), "{hub}");
+    }
+    let out = rewritten_under(
+        &[
+            ("authorization", "Bearer app-secret"),
+            ("X-OpenSeat-Auth", "ost_x"),
+        ],
+        None,
+        true,
+        true,
+        AuthorizationRule::Remove,
+    );
+    assert!(!out.contains_key("authorization"));
+    assert!(!out.contains_key("x-openseat-auth"), "also on an upgrade");
+}
+
+#[test]
+fn x_openseat_auth_is_read_as_one_bearer_token_or_a_bare_one() {
+    let read = |pairs: &[(&str, &str)]| -> AltAuth<'static> {
+        let map = Box::leak(Box::new(headers(pairs)));
+        alt_auth(map)
+    };
+    assert_eq!(read(&[]), AltAuth::Absent);
+    assert_eq!(
+        read(&[("X-OpenSeat-Auth", "Bearer ost_abc")]),
+        AltAuth::Token("ost_abc")
+    );
+    assert_eq!(
+        read(&[("x-openseat-auth", "bearer\tost_abc ")]),
+        AltAuth::Token("ost_abc")
+    );
+    assert_eq!(
+        read(&[("X-OPENSEAT-AUTH", "ost_abc")]),
+        AltAuth::Token("ost_abc")
+    );
+    for bad in ["", "Bearer", "Basic ost_abc", "Bearer a b", "Bearer "] {
+        assert_eq!(
+            read(&[("x-openseat-auth", bad)]),
+            AltAuth::Malformed,
+            "{bad:?}"
+        );
+    }
+    assert_eq!(
+        read(&[("x-openseat-auth", "ost_a"), ("x-openseat-auth", "ost_a")]),
+        AltAuth::Malformed
+    );
 }

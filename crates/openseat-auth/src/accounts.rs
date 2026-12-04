@@ -228,13 +228,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
         provider: &External,
         return_to: &str,
         reauth: Option<Reauthentication>,
+        fresh: bool,
     ) -> Result<ProviderStart> {
         provider.usable()?;
         // Fail here, and not after the person signed in at the provider.
         provider.secret()?;
         let now = self.now();
-        let sign_in_again = reauth.is_some();
-        let flow = Flow::new(provider.id(), return_to, reauth, now)?;
+        let sign_in_again = reauth.is_some() || fresh;
+        let mut flow = Flow::new(provider.id(), return_to, reauth, now)?;
+        flow.fresh = fresh;
         let redirect_uri = self.redirect_uri(provider);
         let redirect = match provider.config.kind {
             ProviderKind::Oidc => {
@@ -270,7 +272,35 @@ impl<S: Store + Clone + 'static> Auth<S> {
         {
             return Err(crate::local::throttled(START_WINDOW));
         }
-        self.start_flow(&provider, return_to, None).await
+        self.start_flow(&provider, return_to, None, false).await
+    }
+
+    /// Sends `user` to sign in again, in person, at an `oidc` provider
+    /// linked to the account, for an action that needs a recent sign-in
+    /// (a token for Posit Connect's clients from the account page). The
+    /// provider is asked with `prompt=login` and `max_age=0`, as for the
+    /// device flow's `admin` scope, and the callback refuses an answer
+    /// that does not show a sign-in made just now. `None` when the account
+    /// has no such provider: it signs in again on the sign-in page.
+    pub async fn begin_fresh_sign_in(
+        &self,
+        user: &User,
+        return_to: &str,
+        client_addr: IpAddr,
+    ) -> Result<Option<ProviderStart>> {
+        let Some(provider) = self.reauthentication_provider(user).await? else {
+            return Ok(None);
+        };
+        if !self
+            .inner
+            .starts
+            .allow(client_addr, self.now(), START_WINDOW, STARTS_PER_WINDOW)
+        {
+            return Err(crate::local::throttled(START_WINDOW));
+        }
+        self.start_flow(&provider, return_to, None, true)
+            .await
+            .map(Some)
     }
 
     /// Sends `user` to sign in again at an `oidc` provider linked to the
@@ -292,7 +322,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             device,
             user: user.id.to_string(),
         };
-        self.start_flow(&provider, return_to, Some(reauth)).await
+        self.start_flow(&provider, return_to, Some(reauth), false)
+            .await
     }
 
     /// An `oidc` provider that the account is linked to and that can be
@@ -382,6 +413,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
         };
         self.check_issuer(provider).await?;
         match &flow.reauth {
+            None if flow.fresh && !signed_in_just_now(identity.auth_time, now) => Err(Error::new(
+                ErrorCode::AuthForbidden,
+                "The provider did not sign you in again just now. Start again from the \
+                     account page and sign in at the provider when asked.",
+            )),
             None => {
                 let user = self
                     .account_of(provider, &identity, callback.client_addr)
@@ -828,6 +864,19 @@ fn issuer_changed(id: &str, recorded: &str, configured: &str) -> String {
 /// A time in the database as seconds since the Unix epoch.
 pub(crate) fn seconds(at: Millis) -> i64 {
     at / crate::SECOND
+}
+
+/// Whether a provider's `auth_time`, in seconds, is within
+/// [`crate::device::FRESH_SIGN_IN`] of `now`. A time no clock can show is
+/// not a recent one.
+pub(crate) fn signed_in_just_now(auth_time: Option<i64>, now: Millis) -> bool {
+    auth_time.is_some_and(|at| {
+        seconds(now).checked_sub(at).is_some_and(|age| {
+            (-(crate::oidc::CLOCK_LEEWAY / crate::SECOND)
+                ..=crate::device::FRESH_SIGN_IN / crate::SECOND)
+                .contains(&age)
+        })
+    })
 }
 
 #[cfg(test)]

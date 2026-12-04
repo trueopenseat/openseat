@@ -335,6 +335,26 @@ pub async fn version_numbers_are_distinct_and_consecutive<S: Store + Clone + 'st
     assert_eq!(stored, expected.iter().rev().copied().collect::<Vec<_>>());
 }
 
+/// Many users are created at once. Each gets a number of its own.
+pub async fn users_created_at_once_get_distinct_numbers<S: Store + Clone + 'static>(store: &S) {
+    let mut inserts = Vec::new();
+    for n in 0..WRITERS {
+        let store = store.clone();
+        inserts.push(tokio::spawn(async move {
+            let mine = user(&format!("user{n}"));
+            store.insert_user(&mine).await.unwrap();
+            store.user_number(mine.id).await.unwrap().unwrap()
+        }));
+    }
+    let mut numbers = Vec::new();
+    for insert in inserts {
+        numbers.push(insert.await.unwrap());
+    }
+    numbers.sort_unstable();
+    numbers.dedup();
+    assert_eq!(numbers.len(), WRITERS, "{numbers:?}");
+}
+
 /// Many failed sign-ins for one name from one address are counted at once,
 /// each reading the count and writing one more. None is lost.
 pub async fn no_failed_sign_in_is_lost<S: Store + Clone + 'static>(store: &S) {

@@ -1452,3 +1452,195 @@ async fn an_alias_is_a_host_of_its_own_with_a_content_session_of_its_own() {
     assert_eq!(elsewhere.header("location"), Some("/.openseat/refused"));
     assert!(elsewhere.set_cookie("__Host-openseat_content").is_none());
 }
+
+const KEY_SHAPED: &str = "aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09";
+
+#[tokio::test]
+async fn a_token_in_x_openseat_auth_opens_a_private_space_and_leaves_authorization_to_the_app() {
+    let (hub, upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    let bob = UserId::new();
+    hub.access.grants.lock().unwrap().insert((bob, space));
+    let token = hub.access.token_for(bob, "bob");
+    let bearer = format!("Bearer {token}");
+    let shaped = format!("Bearer {KEY_SHAPED}");
+
+    for (alt, own) in [
+        (bearer.as_str(), "Bearer app-secret"),
+        (token.as_str(), "Basic dXNlcjpwYXNz"),
+        (bearer.as_str(), shaped.as_str()),
+    ] {
+        let reply = get(SALES, "/data")
+            .header("X-OpenSeat-Auth", alt)
+            .header("Authorization", own)
+            .send(hub.addr)
+            .await;
+        assert_eq!(reply.status, 200, "{own}");
+        let seen = upstream.last();
+        assert_eq!(seen.header("authorization").as_deref(), Some(own));
+        assert_eq!(seen.header("x-openseat-auth"), None);
+        // The caller is named as with `Authorization: Bearer`.
+        assert_eq!(seen.header("x-openseat-user").as_deref(), Some("bob"));
+    }
+    // Without it, a 32-letter-and-digit `Authorization` is removed.
+    let (_, session) = hub.access.signed_in("carol", space);
+    get(SALES, "/data")
+        .cookie(&format!("{CONTENT}={session}"))
+        .header("Authorization", &shaped)
+        .send(hub.addr)
+        .await;
+    assert_eq!(upstream.last().header("authorization"), None);
+    // A Hub credential in `Authorization` never reaches the application,
+    // also beside a good `X-OpenSeat-Auth`.
+    let other = hub.access.token_for(bob, "bob");
+    let reply = get(SALES, "/data")
+        .header("X-OpenSeat-Auth", &bearer)
+        .header("Authorization", &format!("Bearer {other}"))
+        .send(hub.addr)
+        .await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(upstream.last().header("authorization"), None);
+    let served = upstream.seen().len();
+
+    // An unknown token, a Connect key, a malformed value and the header
+    // sent twice are refused, even beside a good cookie or `Authorization`.
+    let refused = |reply: &Reply| {
+        assert_eq!(reply.status, 401);
+        assert_eq!(reply.json()["code"], "auth.invalid_credentials");
+    };
+    for alt in ["Bearer ost_unknown", KEY_SHAPED, "Basic abc", "Bearer"] {
+        let reply = get(SALES, "/data")
+            .header("X-OpenSeat-Auth", alt)
+            .header("Authorization", &bearer)
+            .cookie(&format!("{CONTENT}={session}"))
+            .send(hub.addr)
+            .await;
+        refused(&reply);
+    }
+    let reply = get(SALES, "/data")
+        .header("X-OpenSeat-Auth", &bearer)
+        .header("X-OpenSeat-Auth", &bearer)
+        .send(hub.addr)
+        .await;
+    refused(&reply);
+    assert_eq!(upstream.seen().len(), served);
+    // A good token of a user without access is forbidden, as in
+    // `Authorization`.
+    let eve = hub.access.token_for(UserId::new(), "eve");
+    let reply = get(SALES, "/data")
+        .header("X-OpenSeat-Auth", &eve)
+        .send(hub.addr)
+        .await;
+    assert_eq!(reply.status, 403);
+}
+
+#[tokio::test]
+async fn x_openseat_auth_is_removed_on_a_public_space_and_a_bad_one_is_refused_there_too() {
+    let (hub, upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    hub.access.public.lock().unwrap().insert(space);
+    let bob = UserId::new();
+    let token = hub.access.token_for(bob, "bob");
+
+    let reply = get(SALES, "/")
+        .header("X-OpenSeat-Auth", &token)
+        .header("Authorization", "Bearer app-secret")
+        .send(hub.addr)
+        .await;
+    assert_eq!(reply.status, 200);
+    let seen = upstream.last();
+    assert_eq!(seen.header("x-openseat-auth"), None);
+    assert_eq!(
+        seen.header("authorization").as_deref(),
+        Some("Bearer app-secret")
+    );
+    let reply = get(SALES, "/")
+        .header("X-OpenSeat-Auth", "ost_unknown")
+        .send(hub.addr)
+        .await;
+    assert_eq!(reply.status, 401);
+}
+
+#[tokio::test]
+async fn a_public_space_that_passes_authorization_keeps_the_app_s_and_removes_the_hub_s() {
+    let (hub, upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    hub.access.public.lock().unwrap().insert(space);
+    hub.resolver
+        .change("sales", |r| r.pass_authorization = true);
+    let issued = "bZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09";
+    let revoked = "cZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09";
+    let unsure = "dZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09";
+    {
+        let mut keys = hub.access.connect_keys.lock().unwrap();
+        keys.insert(issued.to_owned(), Some(true));
+        // A revoked key is still one the Hub knows.
+        keys.insert(revoked.to_owned(), Some(true));
+        keys.insert(unsure.to_owned(), None);
+    }
+    let unknown = format!("Bearer {KEY_SHAPED}");
+    for own in [
+        "Bearer app-secret",
+        "Basic dXNlcjpwYXNz",
+        unknown.as_str(),
+        KEY_SHAPED,
+    ] {
+        let reply = get(SALES, "/")
+            .header("Authorization", own)
+            .send(hub.addr)
+            .await;
+        assert_eq!(reply.status, 200, "{own}");
+        assert_eq!(
+            upstream.last().header("authorization").as_deref(),
+            Some(own)
+        );
+    }
+    for hubs in [
+        "Bearer ost_unknown".to_owned(),
+        "Basic abc, Key osc_x".to_owned(),
+        format!("Bearer {issued}"),
+        format!("Key {revoked}"),
+        format!("Bearer {unsure}"),
+    ] {
+        let reply = get(SALES, "/")
+            .header("Authorization", &hubs)
+            .send(hub.addr)
+            .await;
+        assert_eq!(reply.status, 200, "{hubs}");
+        assert_eq!(upstream.last().header("authorization"), None, "{hubs}");
+    }
+    // Only pieces of a Connect key's shape are looked up.
+    let asked = hub.access.connect_asked.lock().unwrap().clone();
+    assert_eq!(asked, [KEY_SHAPED, KEY_SHAPED, issued, revoked, unsure]);
+
+    // A Hub token in `Authorization` still names the caller, and is
+    // removed.
+    let bob = UserId::new();
+    let token = hub.access.token_for(bob, "bob");
+    get(SALES, "/")
+        .header("Authorization", &format!("Bearer {token}"))
+        .send(hub.addr)
+        .await;
+    let seen = upstream.last();
+    assert_eq!(seen.header("authorization"), None);
+    assert_eq!(seen.header("x-openseat-user").as_deref(), Some("bob"));
+
+    // Off, as before: a Connect key's shape is removed without a look-up.
+    hub.resolver
+        .change("sales", |r| r.pass_authorization = false);
+    hub.access.connect_asked.lock().unwrap().clear();
+    get(SALES, "/")
+        .header("Authorization", &unknown)
+        .send(hub.addr)
+        .await;
+    assert_eq!(upstream.last().header("authorization"), None);
+    get(SALES, "/")
+        .header("Authorization", "Bearer app-secret")
+        .send(hub.addr)
+        .await;
+    assert_eq!(
+        upstream.last().header("authorization").as_deref(),
+        Some("Bearer app-secret")
+    );
+    assert!(hub.access.connect_asked.lock().unwrap().is_empty());
+}

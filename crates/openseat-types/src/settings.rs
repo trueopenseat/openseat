@@ -82,6 +82,11 @@ pub struct SessionSettings {
     pub max_sessions_per_user: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<Identity>,
+    /// Whether a client's `Authorization` header reaches the application
+    /// even when no `X-OpenSeat-Auth` header carries the caller's Hub
+    /// token. A Hub credential is removed all the same. Off when not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_authorization: Option<bool>,
 }
 
 /// The `[launch]` table: overrides of the plan.
@@ -284,7 +289,7 @@ impl SpaceSettings {
             max_lifetime, assignment);
         fill!(self.session, lower.session;
             session_idle_timeout, session_confirm_timeout,
-            max_sessions_per_user, identity);
+            max_sessions_per_user, identity, pass_authorization);
         fill!(self.launch, lower.launch; command);
         for (name, value) in &lower.launch.env {
             self.launch
@@ -391,6 +396,10 @@ pub struct EffectiveSettings {
     pub runs_kept: u32,
     #[serde(default = "default_outputs_kept")]
     pub outputs_kept: u32,
+    /// `[session] pass_authorization`. Left out when off, so that the spec
+    /// of a space that does not set it is what it was before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pass_authorization: bool,
 }
 
 /// The most retries a space may ask for.
@@ -520,6 +529,7 @@ pub fn resolve_for(
         retries: s.job.retries.unwrap_or(0),
         runs_kept: s.retention.runs_kept.unwrap_or(default_runs_kept()),
         outputs_kept: s.retention.outputs_kept.unwrap_or(default_outputs_kept()),
+        pass_authorization: s.session.pass_authorization.unwrap_or(false),
     };
     check_rules(&e)?;
     check_limits(&e, space, limits)?;

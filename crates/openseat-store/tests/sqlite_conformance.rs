@@ -234,10 +234,11 @@ async fn events_are_read_forward_from_an_id_and_a_time() {
     assert_eq!(kinds(since), ["e3", "e4"]);
 }
 
-/// Undoes the twelfth migration as far as the upgrade tests need: the
-/// columns and tables it added go; `deployments.bundle_id` stays nullable.
-/// What migration 13 added, removed again.
-const UNDO_13: [&str; 6] = [
+/// Undoes the thirteenth migration: the columns, tables and index it
+/// added go.
+const UNDO_13: [&str; 8] = [
+    "DROP TRIGGER tokens_retire_connect",
+    "DROP TABLE retired_connect_keys",
     "ALTER TABLE sessions DROP COLUMN signed_in_at",
     "DROP TABLE user_numbers",
     "DROP INDEX users_number",
@@ -246,6 +247,8 @@ const UNDO_13: [&str; 6] = [
     "DELETE FROM schema_migrations WHERE number = 13",
 ];
 
+/// Undoes the twelfth migration as far as the upgrade tests need: the
+/// columns and tables it added go; `deployments.bundle_id` stays nullable.
 const UNDO_12: [&str; 9] = [
     "DROP INDEX spaces_external_id",
     "DROP INDEX spaces_owner_external_name",

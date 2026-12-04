@@ -447,7 +447,9 @@ revoke tokens; for that a token needs `read`, `deploy` for every space, or
 `--expires <TIME>` sets when the token expires: a time like
 `2027-01-31T00:00:00Z`, or a duration from now like `90d`; by default in
 30 days. No token may live longer than the operator's
-`auth.token_max_lifetime`, a year by default.
+`auth.token_max_lifetime`, a year by default. A duration is counted on
+this computer's clock: an expiry up to five minutes beyond the maximum is
+cut to the maximum, and one further ahead is refused.
 
 `--connect` makes a token of Posit Connect's form: 32 letters and digits,
 which Connect's clients take as an API key. It works only under the Hub's
