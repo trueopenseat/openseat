@@ -63,8 +63,16 @@ It sends one mail at once, without the outbox and its limits, and prints
 the server's answer or the error. When the mail was not sent it ends with
 exit code 1. Any single plain address may be used.
 
+Without `host`, mail is off: a run's end writes nothing to the outbox, and
+nothing waits to be sent later.
+
 A Hub whose mail settings cannot be used (the password file is missing,
-for example) starts all the same, with mail off, and says why in its log.
+for example) starts all the same and says why in its log. It sends no
+mail, test mails included, but runs still write their rows into the
+outbox. Every try fails as with a server that cannot be reached, and a
+row is given up 24 hours after its run ended, with `mail.send_failed`.
+Fix the settings and restart the Hub within a day; failure mail of runs
+that ended more than a day before is lost.
 
 ## For owners: whom a space mails
 
@@ -123,7 +131,12 @@ A cancelled run mails nobody, nor does a firing that started no run.
 ## Who receives it
 
 The run's end writes one row per entry into an outbox, in the same update
-that records the end: a run's result never waits on mail. A task of the Hub
+that records the end: a run's result never waits on mail. A run that will
+be tried again writes its retry in that update instead, so a Hub that
+stops at any moment leaves either the retry or the mail. A space has at
+most 500 rows waiting: the end of a run whose rows would go beyond that
+writes none, and `mail.rate_limited` says so, once per space and hour,
+with `outbox_full`. Those rows count as dropped. A task of the Hub
 sends the outbox's mail and works out who each entry names when it sends,
 not when the run ended. A person removed from the space in between gets
 nothing.
@@ -223,5 +236,5 @@ the Hub would send you, from every space.
 | Event | When |
 | --- | --- |
 | `space.mail_changed` | The owner set the space's mail settings. |
-| `mail.rate_limited` | A limit dropped mails of the space in an hour; once per space and hour, with the run and the number dropped. |
+| `mail.rate_limited` | A limit dropped mails of the space in an hour, or its outbox was full; once per space and hour, with the run and the number dropped. |
 | `mail.send_failed` | Mails of a run were given up; with the run and how many. |

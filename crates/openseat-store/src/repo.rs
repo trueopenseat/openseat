@@ -15,11 +15,11 @@
 use crate::model::{
     AccessRule, Address, AddressAdded, Approved, Attachment, AttemptPolicy, AuthCode, Bundle,
     Change, ChangeState, Connection, ContentSession, Deployment, DeploymentSource, DeploymentState,
-    DeviceCode, DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit, Environment,
-    EnvironmentState, Firing, Grant, Group, Identity, IdentityId, Integration, Lease, LoginAttempt,
-    LoginReservation, MailCount, MailKind, Millis, OutboxRow, Output, Principal, ProviderRecord,
-    Run, ScheduleRow, SealedTokens, Secret, SecretChange, Session, Source, Space, SpaceHub,
-    SpaceMail, StrayUnit, Token, User, Version,
+    DeviceCode, DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit, EndWrites, EndedRun,
+    Environment, EnvironmentState, Firing, Grant, Group, Identity, IdentityId, Integration, Lease,
+    LoginAttempt, LoginReservation, MailCount, Millis, OutboxRow, Output, Principal,
+    ProviderRecord, Run, ScheduleRow, SealedTokens, Secret, SecretChange, Session, Source, Space,
+    SpaceHub, SpaceMail, StrayUnit, Token, User, Version,
 };
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::runs::RunState;
@@ -1150,24 +1150,17 @@ pub trait MailRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Option<SpaceMail>>> + Send;
 
     /// Writes the end of a run as `update_run` does and, in the same
-    /// transaction, with `mail`, one outbox row per entry of that list of
-    /// the space's settings, due at once. Nothing is written to the outbox
-    /// when the space has no such list. Returns the stored run.
+    /// transaction, what `writes` asks: the retry, or else, with a list,
+    /// one outbox row per entry of that list of the space's settings, due
+    /// at once. Nothing is written to the outbox when the space has no
+    /// such list, nor when the rows would take the space beyond
+    /// [`crate::model::OUTBOX_PER_SPACE`] waiting.
     fn end_run(
         &self,
         run: &Run,
         expected: RunState,
-        mail: Option<MailKind>,
-    ) -> impl Future<Output = StoreResult<Run>> + Send;
-
-    /// Writes outbox rows for a run that ended already, as `end_run` would
-    /// have: for a run whose retry could not be stored after all.
-    fn enqueue_mail(
-        &self,
-        run: &Run,
-        kind: MailKind,
-        now: Millis,
-    ) -> impl Future<Output = StoreResult<()>> + Send;
+        writes: &EndWrites,
+    ) -> impl Future<Output = StoreResult<EndedRun>> + Send;
 
     /// The outbox rows due at `now`, oldest first, at most `limit`.
     fn due_mail(

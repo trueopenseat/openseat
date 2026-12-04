@@ -24,7 +24,9 @@
 //! mail ([`MailParts`]); this crate depends on none of their crates.
 
 use crate::{Deployer, PrimaryAddress};
-use openseat_store::model::{MailKind, Millis, OutboxRow, SpaceKind, SpaceMail};
+use openseat_store::model::{
+    MailKind, Millis, OUTBOX_PER_SPACE, OutboxRow, Run, SpaceKind, SpaceMail,
+};
 use openseat_store::repo::Store;
 use openseat_types::api::mail::{MailSettings, SetMailSettings};
 use openseat_types::api::runs::{RunState, RunTrigger};
@@ -81,18 +83,17 @@ pub fn backoff(attempts: i64) -> Millis {
     }
 }
 
-/// Which list a run's end uses, if any: none while the run will be tried
-/// again, for a cancelled run, and for a run of a deployment or a
-/// rollback (the person doing it is watching). A retry only follows a run
-/// started by a schedule, the API or the space itself, so its own trigger
-/// says enough.
-pub fn mail_kind(trigger: RunTrigger, state: RunState, retried: bool) -> Option<MailKind> {
-    if retried
-        || !matches!(
-            trigger,
-            RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess | RunTrigger::Schedule
-        )
-    {
+/// Which list a run's end uses, if any: none for a cancelled run, and
+/// none for a run of a deployment or a rollback (the person doing it is
+/// watching). A retry only follows a run started by a schedule, the API
+/// or the space itself, so its own trigger says enough. A run that will
+/// be tried again writes no rows either: the store writes its retry
+/// instead.
+pub fn mail_kind(trigger: RunTrigger, state: RunState) -> Option<MailKind> {
+    if !matches!(
+        trigger,
+        RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess | RunTrigger::Schedule
+    ) {
         return None;
     }
     match state {
@@ -231,6 +232,35 @@ impl<S: Store + 'static> Deployer<S> {
             set_by,
             revision: stored.revision,
         })
+    }
+
+    /// Says that the end of `run` wrote no outbox rows, `unwritten` of
+    /// them, because its space had [`OUTBOX_PER_SPACE`] waiting: counted
+    /// as dropped, with one `mail.rate_limited` per space and hour.
+    pub(crate) async fn outbox_full(&self, run: &Run, unwritten: usize) {
+        let hour = hour_of(self.now());
+        let count = i64::try_from(unwritten).unwrap_or(i64::MAX);
+        match self
+            .inner
+            .store
+            .add_mail_count(Some(run.space_id), hour, 0, count)
+            .await
+        {
+            Ok(before) if before.dropped == 0 => self.event(
+                "mail.rate_limited",
+                run.space_id,
+                None,
+                None,
+                json!({
+                    "run": run.id.to_string(),
+                    "dropped": count,
+                    "hour": hour,
+                    "outbox_full": OUTBOX_PER_SPACE,
+                }),
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(run = %run.id, "a full outbox could not be counted: {e}"),
+        }
     }
 
     /// Starts the task that sends the outbox's mail, under the `scheduler`
@@ -536,21 +566,17 @@ mod tests {
             RunTrigger::SelfAccess,
             RunTrigger::Retry,
         ] {
-            assert_eq!(
-                mail_kind(trigger, Succeeded, false),
-                Some(MailKind::Success)
-            );
+            assert_eq!(mail_kind(trigger, Succeeded), Some(MailKind::Success));
             for state in [Failed, TimedOut, Lost] {
-                assert_eq!(mail_kind(trigger, state, false), Some(MailKind::Failure));
-                assert_eq!(mail_kind(trigger, state, true), None);
+                assert_eq!(mail_kind(trigger, state), Some(MailKind::Failure));
             }
-            assert_eq!(mail_kind(trigger, Cancelled, false), None);
+            assert_eq!(mail_kind(trigger, Cancelled), None);
         }
         // The render of a deployment, or of a rollback: the person doing
         // it is watching.
         for trigger in [RunTrigger::Deploy, RunTrigger::Rollback] {
             for state in RunState::ALL {
-                assert_eq!(mail_kind(trigger, state, false), None);
+                assert_eq!(mail_kind(trigger, state), None);
             }
         }
     }

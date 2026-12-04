@@ -4,7 +4,10 @@ use super::{
     SqliteStore, execute, fetch_list, fetch_opt, get, json, map_error, parsed, parsed_opt,
     unmatched, word,
 };
-use crate::model::{MailCount, MailKind, Millis, OutboxRow, Run, SpaceMail, User};
+use crate::model::{
+    EndWrites, EndedRun, MailCount, MailKind, Millis, OUTBOX_PER_SPACE, OutboxRow, Run, SpaceMail,
+    User,
+};
 use crate::repo::{MailRepo, StoreError, StoreResult};
 use openseat_types::api::runs::RunState;
 use openseat_types::id::{MailId, RunId, SpaceId, UserId};
@@ -48,13 +51,15 @@ fn list_text(list: &[String]) -> String {
 }
 
 /// Writes one outbox row per entry of the space's list for `kind`, due at
-/// `now`, in the caller's transaction.
+/// `now`, in the caller's transaction, unless the space would then have
+/// more than [`OUTBOX_PER_SPACE`] rows waiting. Returns how many rows were
+/// not written for that.
 async fn enqueue(
     tx: &mut sqlx::SqliteConnection,
     run: &Run,
     kind: MailKind,
     now: Millis,
-) -> StoreResult<()> {
+) -> StoreResult<usize> {
     let settings = fetch_opt(
         sqlx::query("SELECT * FROM space_mail WHERE space_id = ?").bind(run.space_id.to_string()),
         &mut *tx,
@@ -62,9 +67,21 @@ async fn enqueue(
     )
     .await?;
     let Some(settings) = settings else {
-        return Ok(());
+        return Ok(0);
     };
-    for entry in settings.list(kind) {
+    let entries = settings.list(kind);
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mail_outbox WHERE space_id = ?")
+        .bind(run.space_id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_error)?;
+    if waiting + i64::try_from(entries.len()).unwrap_or(i64::MAX) > OUTBOX_PER_SPACE {
+        return Ok(entries.len());
+    }
+    for entry in entries {
         execute(
             sqlx::query(
                 "INSERT INTO mail_outbox (id, created_at, space_id, run_id, deployment_id, entry,
@@ -88,7 +105,7 @@ async fn enqueue(
         )
         .await?;
     }
-    Ok(())
+    Ok(0)
 }
 
 impl MailRepo for SqliteStore {
@@ -166,8 +183,9 @@ impl MailRepo for SqliteStore {
         &self,
         run: &Run,
         expected: RunState,
-        mail: Option<MailKind>,
-    ) -> StoreResult<Run> {
+        writes: &EndWrites,
+    ) -> StoreResult<EndedRun> {
+        use sqlx::Acquire;
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let changed = execute(super::runs::update_query(run, expected), &mut *tx).await?;
         let read = || sqlx::query("SELECT * FROM runs WHERE id = ?").bind(run.id.to_string());
@@ -178,17 +196,31 @@ impl MailRepo for SqliteStore {
         let stored = fetch_opt(read(), &mut *tx, super::runs::run_from)
             .await?
             .ok_or(StoreError::NotFound)?;
-        if let Some(kind) = mail {
-            enqueue(&mut tx, &stored, kind, stored.updated_at).await?;
+        // The retry, under a savepoint: if it cannot be stored, the end
+        // and the mail are all the same.
+        let mut retry = None;
+        if let Some(wanted) = &writes.retry {
+            let mut savepoint = tx.begin().await.map_err(map_error)?;
+            let inserted = execute(super::runs::insert_query(wanted), &mut *savepoint).await;
+            if matches!(inserted, Ok(1..)) {
+                savepoint.commit().await.map_err(map_error)?;
+                retry = Some(wanted.clone());
+            } else {
+                savepoint.rollback().await.map_err(map_error)?;
+            }
+        }
+        let mut unwritten = 0;
+        if retry.is_none()
+            && let Some(kind) = writes.mail
+        {
+            unwritten = enqueue(&mut tx, &stored, kind, stored.updated_at).await?;
         }
         tx.commit().await.map_err(map_error)?;
-        Ok(stored)
-    }
-
-    async fn enqueue_mail(&self, run: &Run, kind: MailKind, now: Millis) -> StoreResult<()> {
-        let mut tx = self.writer.begin().await.map_err(map_error)?;
-        enqueue(&mut tx, run, kind, now).await?;
-        tx.commit().await.map_err(map_error)
+        Ok(EndedRun {
+            run: stored,
+            retry,
+            unwritten,
+        })
     }
 
     async fn due_mail(&self, now: Millis, limit: u32) -> StoreResult<Vec<OutboxRow>> {

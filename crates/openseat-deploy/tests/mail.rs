@@ -680,3 +680,31 @@ async fn a_person_mailed_before_a_failure_is_not_mailed_again() {
         ["olga@example.com", "v1@example.com"]
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_outbox_takes_no_more_rows_and_says_so_once_an_hour() {
+    let mail = with_mail(200, 2000).await;
+    let hub = &mail.hub;
+    let mut list: Vec<String> = (0..20).map(|i| format!("p{i}@example.com")).collect();
+    list.extend(["owner", "collaborators", "viewers"].map(str::to_owned));
+    let list: Vec<&str> = list.iter().map(String::as_str).collect();
+    let space = script(hub, "nightly", "").await;
+    set_lists(hub, space.id, &lists(&list, &[])).await.unwrap();
+    let fit = usize::try_from(openseat_store::model::OUTBOX_PER_SPACE).unwrap() / list.len();
+    for _ in 0..fit {
+        let run = run_once(hub, space.id, RunBehaviour::succeeds(&[])).await;
+        assert_eq!(outbox(hub, run.id).await.len(), list.len());
+    }
+    assert!(hub.events.kinds("mail.rate_limited").is_empty());
+    let full = run_once(hub, space.id, RunBehaviour::succeeds(&[])).await;
+    assert_eq!(full.state, RunState::Succeeded);
+    assert!(outbox(hub, full.id).await.is_empty());
+    let event = hub.events.last("mail.rate_limited").unwrap();
+    assert_eq!(event.space_id, Some(space.id));
+    assert_eq!(event.detail["run"], full.id.to_string());
+    assert_eq!(event.detail["dropped"], list.len());
+    // Once per space and hour.
+    let again = run_once(hub, space.id, RunBehaviour::succeeds(&[])).await;
+    assert!(outbox(hub, again.id).await.is_empty());
+    assert_eq!(hub.events.kinds("mail.rate_limited").len(), 1);
+}

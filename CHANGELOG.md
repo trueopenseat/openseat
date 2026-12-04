@@ -1048,6 +1048,16 @@ Departures from the specification:
   `PUT /api/v1/spaces/{name}/mail` takes it in `If-Match` and answers
   `409` `conflict.revision` when it is no longer the stored one;
   `openseat mail` sends the revision it read.
+- The retry of a failed run is stored in the update that records the
+  run's end; if it cannot be stored, the run's failure mail is written
+  there instead. Before, a crash between the two left neither.
+- A space has at most 500 outbox rows waiting; the end of a run beyond
+  that writes none and records `mail.rate_limited` (with `outbox_full`)
+  once per space and hour.
+- A Hub whose mail settings cannot be used still writes outbox rows;
+  they fail as with a server that cannot be reached and are given up
+  after 24 hours with `mail.send_failed`. Without `email.host` no row is
+  written.
 
 ### Stage 3a, milestone 1: the scheduler
 

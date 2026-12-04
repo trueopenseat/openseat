@@ -4,7 +4,7 @@
 use super::runs::run;
 use super::schedules::stored_version;
 use super::{T0, space, user};
-use crate::model::{MailCount, MailKind, Run, SpaceMail};
+use crate::model::{EndWrites, MailCount, MailKind, OUTBOX_PER_SPACE, Run, SpaceMail};
 use crate::repo::{Store, StoreError};
 use openseat_types::api::runs::RunState;
 use openseat_types::error::ErrorCode;
@@ -25,6 +25,13 @@ fn settings(space: SpaceId, by: UserId, success: &[&str], failure: &[&str]) -> S
 }
 
 /// A run that went and ends as `state` at `at`.
+fn mailing(kind: MailKind) -> EndWrites {
+    EndWrites {
+        mail: Some(kind),
+        retry: None,
+    }
+}
+
 fn ended(mut run: Run, state: RunState, at: i64) -> Run {
     run.state = state;
     run.started_at = Some(T0);
@@ -79,9 +86,11 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
     store.insert_run(&queued).await.unwrap();
     let failed = ended(queued.clone(), RunState::Failed, T0 + 5);
     let stored = store
-        .end_run(&failed, RunState::Queued, Some(MailKind::Failure))
+        .end_run(&failed, RunState::Queued, &mailing(MailKind::Failure))
         .await
         .unwrap();
+    assert_eq!((stored.retry, stored.unwritten), (None, 0));
+    let stored = stored.run;
     assert_eq!(stored.state, RunState::Failed);
     assert_eq!(stored.revision, 2);
     let rows = store.mail_of_run(queued.id).await.unwrap();
@@ -101,7 +110,7 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
 
     // An end that loses the race writes nothing, not even mail.
     let again = store
-        .end_run(&failed, RunState::Queued, Some(MailKind::Failure))
+        .end_run(&failed, RunState::Queued, &mailing(MailKind::Failure))
         .await
         .unwrap_err();
     assert_eq!(again, StoreError::Conflict);
@@ -114,7 +123,7 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
         .end_run(
             &ended(quiet.clone(), RunState::Cancelled, T0 + 6),
             RunState::Queued,
-            None,
+            &EndWrites::default(),
         )
         .await
         .unwrap();
@@ -139,17 +148,50 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
     store.delete_mail(&ids[..1]).await.unwrap();
     assert_eq!(store.mail_of_run(queued.id).await.unwrap().len(), 1);
 
-    // Rows for a run whose end is already stored.
-    let succeeded = ended(run(&version, &alice), RunState::Succeeded, T0 + 7);
-    store.insert_run(&succeeded).await.unwrap();
-    store
-        .enqueue_mail(&succeeded, MailKind::Success, T0 + 8)
+    // A run tried again: the retry is stored with the end, and no mail
+    // is written. A retry that cannot be stored (here: one that exists
+    // already) leaves the end, with its mail.
+    let first_try = run(&version, &alice);
+    store.insert_run(&first_try).await.unwrap();
+    let mut retry = run(&version, &alice);
+    retry.retry_of = Some(first_try.id);
+    let ended_once = store
+        .end_run(
+            &ended(first_try.clone(), RunState::Failed, T0 + 7),
+            RunState::Queued,
+            &EndWrites {
+                mail: Some(MailKind::Failure),
+                retry: Some(retry.clone()),
+            },
+        )
         .await
         .unwrap();
+    assert_eq!(ended_once.retry.as_ref().map(|r| r.id), Some(retry.id));
+    assert_eq!(
+        store.run(retry.id).await.unwrap().unwrap().retry_of,
+        Some(first_try.id)
+    );
+    assert!(store.mail_of_run(first_try.id).await.unwrap().is_empty());
+    let queued = run(&version, &alice);
+    store.insert_run(&queued).await.unwrap();
+    let succeeded = ended(queued, RunState::Succeeded, T0 + 7);
+    let ended_once = store
+        .end_run(
+            &succeeded,
+            RunState::Queued,
+            &EndWrites {
+                mail: Some(MailKind::Success),
+                retry: Some(retry.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ended_once.retry, None);
+    assert_eq!(ended_once.run.state, RunState::Succeeded);
     let rows = store.mail_of_run(succeeded.id).await.unwrap();
     let entries: Vec<&str> = rows.iter().map(|r| r.entry.as_str()).collect();
     assert_eq!(entries, ["viewers", "finance@example.com"]);
-    assert_eq!(rows[0].next_attempt_at, T0 + 8);
+    assert_eq!(rows[0].next_attempt_at, T0 + 7);
 
     // Two empty lists remove the settings; the outbox stays.
     let none = settings(report.id, alice.id, &[], &[]);
@@ -175,6 +217,44 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
         store.mail_count(Some(report.id), T0).await.unwrap(),
         MailCount::default()
     );
+}
+
+pub async fn a_space_with_a_full_outbox_gets_no_more_rows<S: Store>(store: &S) {
+    let alice = user("alice");
+    store.insert_user(&alice).await.unwrap();
+    let report = space("report", &alice);
+    store.insert_space(&report).await.unwrap();
+    let version = stored_version(store, &report).await;
+    let mut list: Vec<String> = (0..20).map(|i| format!("p{i}@example.com")).collect();
+    list.extend(["owner", "collaborators", "viewers"].map(str::to_owned));
+    let list: Vec<&str> = list.iter().map(String::as_str).collect();
+    store
+        .put_mail_settings(&settings(report.id, alice.id, &list, &[]), 0)
+        .await
+        .unwrap();
+    let per_run = list.len();
+    let fit = usize::try_from(OUTBOX_PER_SPACE).unwrap() / per_run;
+    for i in 0..=fit {
+        let queued = run(&version, &alice);
+        store.insert_run(&queued).await.unwrap();
+        let at = T0 + 1 + i64::try_from(i).unwrap();
+        let ended_now = store
+            .end_run(
+                &ended(queued.clone(), RunState::Succeeded, at),
+                RunState::Queued,
+                &mailing(MailKind::Success),
+            )
+            .await
+            .unwrap();
+        let rows = store.mail_of_run(queued.id).await.unwrap().len();
+        if i < fit {
+            assert_eq!((rows, ended_now.unwritten), (per_run, 0), "run {i}");
+        } else {
+            // One more run's rows would go beyond the cap: none is written.
+            assert_eq!((rows, ended_now.unwritten), (0, per_run));
+            assert_eq!(ended_now.run.state, RunState::Succeeded);
+        }
+    }
 }
 
 pub async fn hourly_counts_and_the_switch_of_a_user<S: Store>(store: &S) {

@@ -451,7 +451,8 @@ async fn a_failed_run_is_retried_after_a_wait_that_doubles() {
     hub.fake.set_run_behaviour(RunBehaviour::fails(1));
     let first = ended(&hub, request(&hub, space.id).await.id).await;
     assert_eq!(first.state, RunState::Failed);
-    let failed_at = hub.now();
+    // The retry is stored with the end, and waits from it.
+    let failed_at = first.finished_at.unwrap();
 
     let runs = runs_of(&hub, space.id, 2).await;
     let retry = runs[0].clone();
@@ -478,7 +479,7 @@ async fn a_failed_run_is_retried_after_a_wait_that_doubles() {
     );
     let second = ended(&hub, retry.id).await;
     assert_eq!(second.state, RunState::Failed);
-    let failed_at = hub.now();
+    let failed_at = second.finished_at.unwrap();
 
     let runs = runs_of(&hub, space.id, 3).await;
     let last = runs[0].clone();

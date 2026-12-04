@@ -756,6 +756,31 @@ impl SpaceMail {
     }
 }
 
+/// The most outbox rows one space may have waiting. The end of a run that
+/// would go beyond it writes none.
+pub const OUTBOX_PER_SPACE: i64 = 500;
+
+/// What the update that records the end of a run writes besides the run.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EndWrites {
+    /// The list whose outbox rows are written, unless `retry` is stored.
+    pub mail: Option<MailKind>,
+    /// A run that tries this one again, inserted in the same transaction.
+    /// When it cannot be stored, the rows of `mail` are written instead.
+    pub retry: Option<Run>,
+}
+
+/// What the update that recorded the end of a run wrote.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndedRun {
+    pub run: Run,
+    /// The retry, when it was stored.
+    pub retry: Option<Run>,
+    /// Outbox rows not written because the space had
+    /// [`OUTBOX_PER_SPACE`] waiting.
+    pub unwritten: usize,
+}
+
 /// One row of the outbox: one entry of a list, for one run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutboxRow {

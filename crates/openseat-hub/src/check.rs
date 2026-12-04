@@ -311,7 +311,10 @@ fn check_mail(out: &mut String, config: &HubConfig, problems: &mut u32) {
     );
     if let Err(why) = sender {
         *problems += 1;
-        let _ = writeln!(out, "  PROBLEM: mail is off until this is fixed: {why}");
+        let _ = writeln!(
+            out,
+            "  PROBLEM: no mail is sent until this is fixed, and mail older than 24 hours is given up: {why}"
+        );
     }
 }
 
