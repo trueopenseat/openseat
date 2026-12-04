@@ -365,6 +365,19 @@ impl<S: Store + 'static> Deployer<S> {
                 Err(e) => return Err(e.into()),
             }
         };
+        // A person's deployment from the source: following does not deploy
+        // this commit again unless it fails for a reason that may pass.
+        // Noted only once the deployment exists, so that one that is
+        // refused changes nothing.
+        if trigger == DeploymentTrigger::Request
+            && let Some(fetched) = &row.source
+            && let Err(e) = inner
+                .store
+                .note_tried_commit(space_id, &fetched.commit, self.now())
+                .await
+        {
+            tracing::warn!(space = %space.name, "the commit tried could not be noted: {e}");
+        }
         let superseded = if row.source.is_none() {
             self.follow_superseded(space_id, user)
                 .await
@@ -602,6 +615,12 @@ impl<S: Store + 'static> Deployer<S> {
             e.fault = body.fault;
             e
         });
+        // What a failure means for the source's commit is recorded while
+        // the deployment is still in progress: a poll in between would try
+        // the commit once more.
+        if let Some(failed) = &failed {
+            self.source_deployment_failed(&run.row, failed).await;
+        }
         let expected = run.row.state;
         let mut last = run.row.clone();
         last.state = state;
@@ -655,9 +674,6 @@ impl<S: Store + 'static> Deployer<S> {
             }),
         );
         run.log.result(api_state(state), error);
-        if let Some(failed) = failed {
-            self.source_deployment_failed(&run.row, &failed).await;
-        }
         if state == DeploymentState::Succeeded {
             // Versions beyond `versions_kept` go now, not an hour later.
             let _ = self.prune_versions(run.row.space_id).await;

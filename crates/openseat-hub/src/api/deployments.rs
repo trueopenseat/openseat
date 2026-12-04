@@ -116,11 +116,6 @@ pub async fn create(
             let (stored, source) =
                 super::sources::fetch_for_deployment(&app, &caller, &granted.space, &expected)
                     .await?;
-            // Following does not deploy this commit again unless it fails
-            // for a reason that may pass.
-            app.store
-                .note_tried_commit(granted.space.id, &source.commit, app.now())
-                .await?;
             (stored.bundle.id, Some((source, stored.existing)))
         }
         _ => {
