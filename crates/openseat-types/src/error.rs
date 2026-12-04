@@ -154,6 +154,7 @@ codes! {
     HubSelfAccessOff => "hub.self_access_off", Some(403), Caller;
     RequestTooLarge => "request.too_large", Some(413), Caller;
     RequestRateLimited => "request.rate_limited", Some(429), Caller;
+    RequestTimeout => "request.timeout", Some(408), Caller;
     // Stage 3a, the scheduler.
     ScheduleInvalid => "schedule.invalid", Some(400), Caller;
     ScheduleTooFrequent => "schedule.too_frequent", Some(400), Caller;
@@ -261,7 +262,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 109);
+        assert_eq!(seen.len(), 110);
     }
 
     #[test]

@@ -76,9 +76,12 @@ See [project-file.md](./project-file.md) for every setting.
     its project file also gets `RStudio-Connect-Credentials:
     {"user": "<name>", "groups": [...]}` for a signed-in viewer, and none
     for an anonymous one; a space published through Connect's clients has
-    it on. A client never sets that header itself: the Hub removes it from
-    every request. Names beyond ASCII arrive as JSON escapes (`\u00e9`),
-    which a JSON reader decodes.
+    it on. The same value comes in `Shiny-Server-Credentials`, from which
+    Shiny for R fills `session$user` and `session$groups`, as on Connect.
+    Both come only where the Hub's own identity headers do (`identity =
+    "header"`, the default). A client never sets either header itself: the
+    Hub removes them from every request. Names beyond ASCII arrive as JSON
+    escapes (`\u00e9`), which a JSON reader decodes.
 
 ## What `openseat init` reads
 
@@ -230,6 +233,15 @@ writes into it; a lockfile written by hand into an ordinary bundle is used
 this way only if it carries that line, which only someone who may deploy
 to the space can arrange. A `uv.lock` or `pylock.toml` inside the bundle
 is not kept.
+
+Unpinned packages get the newest releases, and those do not always work
+together. In December 2026, for example, FastAPI 0.165 and
+opentelemetry-api 1.46.0 failed every request (`TypeError: get_logger()
+takes 1 positional argument`), so a bundle that listed `fastapi` alone
+never became ready; `opentelemetry-api==1.45.2` in the package file fixed
+it. When a converted bundle fails to start, the error the client shows
+says to pin the versions the application last ran with
+(`name==version`).
 
 ### A token for Connect's clients
 

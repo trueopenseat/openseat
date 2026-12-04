@@ -1051,6 +1051,14 @@ More requests on a Hub socket than allowed: 10 a second per unit, with
 bursts of 20, and five times that for all units of a space together. Keep
 a token until its `expires_at` instead of asking for every page.
 
+### `request.timeout`
+
+HTTP 408. Fault: caller.
+
+An upload stopped sending: no bytes for 60 seconds, or the whole archive
+took longer than 30 minutes. Nothing of it was kept. Send it again, from a
+faster or steadier connection.
+
 ## Schedules
 
 ### `schedule.invalid`

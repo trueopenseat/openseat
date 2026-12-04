@@ -21,6 +21,10 @@ use openseat_types::id::{DeploymentId, SpaceName};
 use openseat_types::{Error, ErrorCode};
 use std::sync::Arc;
 
+/// The most of a deployment's log one read that does not follow gives, as
+/// the log file stores it. The rest follows with `Last-Event-ID`.
+pub const MAX_UNFOLLOWED_BYTES: usize = 4 * 1024 * 1024;
+
 fn state_out(state: model::DeploymentState) -> DeploymentState {
     match state {
         model::DeploymentState::Queued => DeploymentState::Queued,
@@ -306,10 +310,11 @@ pub async fn log(
         .unwrap_or(0);
     let id = deployment.id;
     if !query.follow.unwrap_or(false) {
+        // Bounded: a reader that wants more asks again after the last id.
         let frames = app
             .deployer
             .logs()
-            .read(id, after)
+            .read_bounded(id, after, MAX_UNFOLLOWED_BYTES)
             .iter()
             .map(|record| record.to_frame())
             .collect();

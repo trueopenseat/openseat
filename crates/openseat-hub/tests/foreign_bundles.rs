@@ -628,6 +628,25 @@ fn the_lookup_of_a_client_lists_a_space_for_its_owner_and_collaborators_only() {
         .api(&alice, "GET", "/api/v1/spaces?external_name=Report", None)
         .json();
     assert_eq!(by_name["items"][0]["name"], "report", "{by_name}");
+    // `name` is the exact name, never part of another.
+    let reply = w.create(&alice, serde_json::json!({ "name": "report-2" }));
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    for (token, query, expected) in [
+        (&alice, "name=report", 1),
+        (&alice, "name=repor", 0),
+        (&alice, "name=report-2", 1),
+        (&bob, "name=report&role=collaborator", 1),
+        (&carol, "name=report&role=collaborator", 0),
+        (&dave, "name=report", 0),
+    ] {
+        let listed = w.api(token, "GET", &format!("/api/v1/spaces?{query}"), None);
+        assert_eq!(listed.status, 200, "{}", listed.text());
+        let items = listed.json()["items"].as_array().unwrap().clone();
+        assert_eq!(items.len(), expected, "{query}: {items:?}");
+        if let Some(item) = items.first() {
+            assert_eq!(item["name"], query.split(['=', '&']).nth(1).unwrap());
+        }
+    }
 }
 
 #[test]

@@ -9,10 +9,11 @@
 //!
 //! *   Most tests use a stand-in for uv, so that a deployment converts and
 //!     then fails in its `restore` phase without the network.
-//! *   `a_fastapi_application_is_published_and_reads_its_viewer` runs the
-//!     real uv against the package index, as the `e2e_*` tests do: uv on
-//!     the `PATH`, Python at `/usr/local/bin/python3`, and a network that
-//!     reaches `pypi.org` and `files.pythonhosted.org`.
+//! *   `a_fastapi_application_is_published_and_reads_its_viewer` and
+//!     `the_recorded_bundle_unpinned_is_reported` run the real uv against
+//!     the package index, as the `e2e_*` tests do: uv on the `PATH`,
+//!     Python at `/usr/local/bin/python3`, and a network that reaches
+//!     `pypi.org` and `files.pythonhosted.org`.
 //! *   `an_r_shiny_bundle_converts_and_plans` needs R with `Rscript` beside
 //!     it. It restores from a repository that does not answer, so it ends
 //!     in the `restore` phase, unless `OPENSEAT_TEST_R_REPOSITORY` names a
@@ -22,7 +23,8 @@
 //!     `OPENSEAT_RSCONNECT` names the program, and
 //!     `r_rsconnect_deploys_to_the_hub` runs R's `rsconnect` when
 //!     `OPENSEAT_RSCRIPT` names `Rscript` and its library holds `rsconnect`
-//!     and `shiny`. Each says that it was skipped otherwise.
+//!     and `shiny`. Each says that it was skipped otherwise. CI installs
+//!     both clients and sets both variables.
 
 mod common;
 
@@ -65,6 +67,7 @@ def root(request: Request):\n    \
     names = ('POSIT_PRODUCT', 'RSTUDIO_PRODUCT')\n    \
     return {\n        \
         'credentials': request.headers.get('rstudio-connect-credentials'),\n        \
+        'shiny': request.headers.get('shiny-server-credentials'),\n        \
         'connect_env': sorted(k for k in os.environ if k.startswith('CONNECT_') or k in names),\n        \
         'setting': os.environ.get('MY_SETTING'),\n    \
     }\n";
@@ -407,17 +410,33 @@ impl World {
         self.deploy(key, guid, &bundle)
     }
 
-    /// Polls a task as the clients do, `first` from the last answer's
+    /// Polls a task as R and Python do, `first` from the last answer's
     /// `last` and `wait=1`, until it has finished; the last answer and
     /// every line in the order they came. No line comes twice.
     fn follow(&self, key: &str, task: &str, limit: Duration) -> (Value, Vec<String>) {
+        self.poll_to_end(key, task, limit, true)
+    }
+
+    /// Polls a task until it has finished: with `wait=1` as R and Python
+    /// do, or, as Publisher does, with `first` alone every 500 ms.
+    fn poll_to_end(
+        &self,
+        key: &str,
+        task: &str,
+        limit: Duration,
+        wait: bool,
+    ) -> (Value, Vec<String>) {
         let deadline = Instant::now() + limit;
         let mut lines = Vec::new();
         let mut first: Option<u64> = None;
         loop {
-            let path = match first {
-                None => format!("/__api__/v1/tasks/{task}?wait=1"),
-                Some(n) => format!("/__api__/v1/tasks/{task}?first={n}&wait=1"),
+            if !wait && first.is_some() {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            let path = match (first, wait) {
+                (None, true) => format!("/__api__/v1/tasks/{task}?wait=1"),
+                (Some(n), true) => format!("/__api__/v1/tasks/{task}?first={n}&wait=1"),
+                (n, false) => format!("/__api__/v1/tasks/{task}?first={}", n.unwrap_or(0)),
             };
             let reply = self.connect("GET", &path, key, "");
             assert_eq!(reply.status, 200, "{}", reply.text());
@@ -440,6 +459,92 @@ impl World {
                 "the task did not end: {}",
                 lines.join("\n")
             );
+        }
+    }
+
+    /// One poll of a task, and how long it took.
+    fn poll(&self, key: &str, task: &str, query: &str) -> (Value, Duration) {
+        let asked = Instant::now();
+        let reply = self.connect("GET", &format!("/__api__/v1/tasks/{task}?{query}"), key, "");
+        let took = asked.elapsed();
+        assert_eq!(reply.status, 200, "{query}: {}", reply.text());
+        (reply.json(), took)
+    }
+
+    /// The id of the user `name`.
+    fn app_user(&self, name: &str) -> openseat_types::id::UserId {
+        use openseat_store::repo::UserRepo;
+        self.runtime
+            .block_on(self.app.store.user_by_name(name))
+            .unwrap()
+            .unwrap()
+            .id
+    }
+
+    /// The Hub's own view of a deployment once it has ended.
+    fn ended(&self, task: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(300);
+        loop {
+            let shown = self
+                .api(
+                    "GET",
+                    &format!("/api/v1/deployments/{task}"),
+                    &self.pat,
+                    b"",
+                    "application/json",
+                )
+                .json();
+            if matches!(
+                shown["state"].as_str().unwrap_or_default(),
+                "succeeded" | "failed" | "cancelled"
+            ) {
+                return shown;
+            }
+            assert!(Instant::now() < deadline, "the deployment did not end");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Sends a request with a body of `body` and `Content-Length`, going on
+    /// if the Hub stops reading, and reads what it answers.
+    fn send_all(&self, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Reply {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let mut head = format!(
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            self.host(),
+            body.len()
+        );
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        // As a client that sends its whole body before it reads.
+        let _ = stream.write_all(body);
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let status = text
+            .split(' ')
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let body = if head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            dechunk(body)
+        } else {
+            body.to_owned()
+        };
+        Reply {
+            status,
+            headers: Vec::new(),
+            body: body.into_bytes(),
         }
     }
 
@@ -528,21 +633,52 @@ fn archive(name: &str, replaced: &[(&str, &[u8])]) -> Vec<u8> {
     tar_gz(&files)
 }
 
-/// Requirements of a FastAPI application: with `uvicorn`, which the
-/// converter does not add yet, and pinned to the versions of the Hub's own
-/// fixture, so that a release of either on the index does not change the
-/// test.
+/// Requirements of a FastAPI application, pinned to the versions of the
+/// Hub's own fixture so that a release on the index does not change the
+/// test. `opentelemetry-api` is pinned below 1.46.0 because of a bug of
+/// the two upstream projects: FastAPI 0.165.x calls
+/// `opentelemetry._logs.get_logger(name, version, provider, ...)` with
+/// positional arguments, which opentelemetry-api 1.46.0 no longer takes
+/// (its log API moved to `opentelemetry.logs`, and the proxy provider
+/// FastAPI checks for moved with it), so every request of the application
+/// fails with `TypeError: get_logger() takes 1 positional argument` and it
+/// never becomes ready. With today's releases unpinned, the recorded
+/// bundle fails to start for that reason; see
+/// `the_recorded_bundle_unpinned_is_reported`.
 const REQUIREMENTS: &str = "fastapi==0.165.0\nuvicorn==0.55.0\nopentelemetry-api==1.45.2\n";
 
-/// The recorded FastAPI bundle with [`REQUIREMENTS`].
-fn fastapi_archive(app: &str) -> Vec<u8> {
+/// As [`REQUIREMENTS`], without `uvicorn`, as Connect's bundles are: the
+/// conversion adds it.
+const REQUIREMENTS_WITHOUT_SERVER: &str = "fastapi==0.165.0\nopentelemetry-api==1.45.2\n";
+
+/// The recorded FastAPI bundle with `requirements`.
+fn fastapi_archive(app: &str, requirements: &str) -> Vec<u8> {
     archive(
         "py-fastapi",
         &[
-            ("requirements.txt", REQUIREMENTS.as_bytes()),
+            ("requirements.txt", requirements.as_bytes()),
             ("app.py", app.as_bytes()),
         ],
     )
+}
+
+/// `X-Content-Checksum` of a body, as Publisher sends it: the base64 of
+/// its MD5.
+fn content_checksum(body: &[u8]) -> String {
+    use base64::Engine;
+    let mut md5sum = Command::new("md5sum")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("md5sum runs");
+    md5sum.stdin.take().unwrap().write_all(body).unwrap();
+    let out = md5sum.wait_with_output().unwrap();
+    let hex = String::from_utf8(out.stdout).unwrap();
+    let bytes: Vec<u8> = (0..32)
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 /// The recorded FastAPI bundle, its mode changed to `mode`.
@@ -749,6 +885,36 @@ fn uploads_that_are_not_a_plain_gzip_archive_are_refused() {
         refused.status,
         refused.text()
     );
+    // A client that sends a body of a few megabytes before it reads gets
+    // the refusal, not a reset: before the body is read (not gzip, too
+    // large by its length), from the extension and from the Hub.
+    let mut zip = b"PK\x03\x04".to_vec();
+    zip.resize(4 << 20, 7);
+    let headers = [
+        ("Authorization", header.as_str()),
+        ("Content-Type", "application/zip"),
+    ];
+    let refused = w.send_all(&path, &headers, &zip);
+    connect_refusal(&refused, 400, "request.invalid: The bundle must be a gzip");
+    let mut large = vec![0x1f, 0x8b];
+    large.resize(4 << 20, 7);
+    let refused = w.send_all(&path, &headers, &large);
+    assert!(
+        refused.json()["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("deploy.bundle_rejected:"),
+        "{}",
+        refused.text()
+    );
+    let bearer = format!("Bearer {}", w.pat);
+    let refused = w.send_all(
+        "/api/v1/spaces/refusals/foreign-bundles?format=connect",
+        &[("Authorization", bearer.as_str())],
+        &large,
+    );
+    assert_eq!(refused.status, 400, "{}", refused.text());
+    assert_eq!(refused.json()["code"], "deploy.bundle_rejected");
     // A gzip that is not an archive is refused by the Hub's check.
     let refused = w.upload(&key, &guid, &[0x1f, 0x8b, 0, 1, 2, 3]);
     assert!((400..500).contains(&refused.status), "{}", refused.text());
@@ -789,6 +955,130 @@ fn uploads_that_are_not_a_plain_gzip_archive_are_refused() {
         &json!({ "bundle_id": bundle, "activate": true }).to_string(),
     );
     assert_eq!(accepted.status, 202, "{}", accepted.text());
+}
+
+/// Opens an upload that sends its first two bytes, gzip's, and then
+/// nothing: through the extension (chunked, as Python sends), or straight
+/// to the Hub's route with `Content-Length`.
+fn stalled_upload(w: &World, path: &str, authorization: &str) -> std::net::TcpStream {
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", w.port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(150)))
+        .unwrap();
+    let chunked = path.starts_with("/__api__/");
+    let framing = if chunked {
+        "Transfer-Encoding: chunked".to_owned()
+    } else {
+        "Content-Length: 100000".to_owned()
+    };
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: {authorization}\r\n{framing}\r\n\
+         Connection: close\r\n\r\n",
+        w.host()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    if chunked {
+        stream.write_all(b"2\r\n\x1f\x8b\r\n").unwrap();
+    } else {
+        stream.write_all(b"\x1f\x8b").unwrap();
+    }
+    stream
+}
+
+/// The status and body of the answer on a stalled upload.
+fn answer_of(mut stream: std::net::TcpStream) -> (u16, Value) {
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let status = text
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        dechunk(body)
+    } else {
+        body.to_owned()
+    };
+    (status, serde_json::from_str(&body).unwrap_or(Value::Null))
+}
+
+/// Uploads are bounded by the Hub, for a token of the Hub's own as for a
+/// Connect key: two of one user at once, and none idle for a minute. Takes
+/// a little over a minute.
+#[test]
+fn uploads_are_bounded_per_user_and_in_time() {
+    let w = World::start(Uv::StandIn);
+    let key = w.key(&w.pat, None);
+    let guid = w.create(&key, "bounded");
+    let path = format!("/__api__/v1/content/{guid}/bundles");
+    let connect_key = format!("Key {key}");
+    let held = [
+        stalled_upload(&w, &path, &connect_key),
+        stalled_upload(&w, &path, &connect_key),
+    ];
+    let pat = w.app_user("pat");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while w.app.held_uploads.count(pat).0 < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the uploads did not reach the Hub"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // A third, through the extension and straight to the Hub, is refused,
+    // and a client that sends the whole body first reads why.
+    let mut body = vec![0x1f, 0x8b];
+    body.resize(3 << 20, 1);
+    let refused = w.send_all(&path, &[("Authorization", connect_key.as_str())], &body);
+    connect_refusal(&refused, 429, "auth.throttled: ");
+    let bearer = format!("Bearer {}", w.pat);
+    let refused = w.send_all(
+        "/api/v1/spaces/bounded/foreign-bundles?format=connect",
+        &[("Authorization", bearer.as_str())],
+        &body,
+    );
+    assert_eq!(refused.status, 429, "{}", refused.text());
+    assert_eq!(refused.json()["code"], "auth.throttled");
+    // Another user's upload straight to the Hub, which stalls too.
+    let made = w.api(
+        "POST",
+        "/api/v1/spaces",
+        &w.bob,
+        br#"{"name": "bobs-space"}"#,
+        "application/json",
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    let bob = format!("Bearer {}", w.bob);
+    let direct = stalled_upload(
+        &w,
+        "/api/v1/spaces/bobs-space/foreign-bundles?format=connect",
+        &bob,
+    );
+    // A minute without bytes: `408`, through the extension too, and the
+    // places are given back.
+    let started = Instant::now();
+    let [first, second] = held;
+    for stream in [first, second] {
+        let (status, body) = answer_of(stream);
+        assert_eq!(status, 408, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("request.timeout: "),
+            "{body}"
+        );
+    }
+    let (status, body) = answer_of(direct);
+    assert_eq!(status, 408, "{body}");
+    assert_eq!(body["code"], "request.timeout");
+    assert!(started.elapsed() < Duration::from_secs(75));
+    assert_eq!(w.app.held_uploads.count(pat), (0, 0));
 }
 
 #[test]
@@ -942,12 +1232,26 @@ fn a_task_waits_for_new_lines_but_never_longer_than_twenty_seconds() {
         let answer = reply.json();
         let new = answer["last"].as_u64().unwrap();
         if new == last {
-            // A poll with nothing new waited about the second it asked.
             break;
         }
         last = new;
         assert!(started.elapsed() < Duration::from_secs(20));
     }
+    // Each later poll with nothing new waits about the second it asks,
+    // and not less.
+    for _ in 0..3 {
+        let (answer, took) = w.poll(&key, &task, &format!("first={last}&wait=1"));
+        assert_eq!(answer["output"], json!([]), "{answer}");
+        assert_eq!(answer["last"], last);
+        assert!(
+            took >= Duration::from_millis(900) && took < Duration::from_secs(4),
+            "{took:?}"
+        );
+    }
+    // Without `wait`, a poll answers at once.
+    let (answer, took) = w.poll(&key, &task, &format!("first={last}"));
+    assert_eq!(answer["finished"], false);
+    assert!(took < Duration::from_millis(900), "{took:?}");
     let asked = Instant::now();
     let reply = w.connect(
         "GET",
@@ -972,6 +1276,33 @@ fn a_task_waits_for_new_lines_but_never_longer_than_twenty_seconds() {
     let took = asked.elapsed();
     assert_eq!(reply.status, 200);
     assert!(took < Duration::from_secs(21), "{took:?}");
+    // With every stream the user may follow taken, a poll cannot follow
+    // the log: it waits out its `wait` all the same, and does not spin.
+    let held: Vec<std::net::TcpStream> = (0..8)
+        .map(|_| {
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", w.port)).unwrap();
+            let request = format!(
+                "GET /api/v1/deployments/{task}/log?follow=true HTTP/1.1\r\nHost: {}\r\n\
+                 Authorization: Bearer {}\r\n\r\n",
+                w.host(),
+                w.pat
+            );
+            stream.write_all(request.as_bytes()).unwrap();
+            stream
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while w.app.follows.count(w.app_user("pat")) < 8 {
+        assert!(Instant::now() < deadline, "the streams were not followed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (answer, took) = w.poll(&key, &task, &format!("first={last}&wait=2"));
+    assert_eq!(answer["finished"], false);
+    assert!(
+        took >= Duration::from_millis(1900) && took < Duration::from_secs(5),
+        "{took:?}"
+    );
+    drop(held);
     // A deployment in its `convert` phase refuses a second, as stage 1
     // refuses a second deployment.
     let uploaded = w.upload(&key, &guid, &archive("py-fastapi", &[]));
@@ -993,10 +1324,112 @@ fn a_task_waits_for_new_lines_but_never_longer_than_twenty_seconds() {
         );
         connect_refusal(&reply, 400, "request.invalid:");
     }
-    // The task ends, and every line came once.
+    // Cancelled, the task ends and says so; every line came once.
+    let cancelled = w.api(
+        "POST",
+        &format!("/api/v1/deployments/{task}/cancel"),
+        &w.pat,
+        b"",
+        "application/json",
+    );
+    assert_eq!(cancelled.status, 202, "{}", cancelled.text());
     let (end, lines) = w.follow(&key, &task, Duration::from_secs(120));
     assert_eq!(end["finished"], true);
+    assert_eq!(end["code"], 1);
+    let error = end["error"].as_str().unwrap();
+    assert!(error.starts_with("deploy.cancelled: "), "{error}");
+    assert!(!error.contains("pin the versions"), "{error}");
+    assert_eq!(
+        lines[lines.len() - 2],
+        format!("The deployment failed: {error}")
+    );
     assert_eq!(lines, w.output(&key, &task));
+}
+
+#[test]
+fn a_task_ends_without_its_log_after_a_while_and_a_long_log_comes_in_pieces() {
+    let w = World::start(Uv::StandIn);
+    let key = w.key(&w.pat, None);
+    let guid = w.create(&key, "pieces");
+    let task = w.publish(&key, &guid, &archive("py-fastapi", &[]));
+    w.ended(&task);
+    let seen = Instant::now();
+    let id: openseat_types::id::DeploymentId = task.parse().unwrap();
+    let logs = w.app.deployer.logs();
+
+    // The log is gone. For ten seconds after the end the task waits for
+    // it, and a poll sleeps out its `wait` rather than answer at once.
+    std::fs::remove_file(logs.path(id)).unwrap();
+    let header = "Deploying to space `pieces` of True Open Seat Hub.";
+    let (answer, took) = w.poll(&key, &task, "first=0&wait=2");
+    if seen.elapsed() < Duration::from_secs(8) {
+        assert_eq!(answer["finished"], false, "{answer}");
+        assert_eq!(answer["output"], json!([header]));
+        assert_eq!(answer["last"], 1);
+        assert!(took >= Duration::from_millis(1900), "{took:?}");
+    } else {
+        eprintln!("NOTE: the machine was too slow to see the ten seconds after the end");
+    }
+    std::thread::sleep((seen + Duration::from_secs(11)).saturating_duration_since(Instant::now()));
+    let (answer, _) = w.poll(&key, &task, "first=0");
+    assert_eq!(answer["finished"], true, "{answer}");
+    let output = answer["output"].as_array().unwrap();
+    assert_eq!(output.len(), 3, "{answer}");
+    assert_eq!(output[0], header);
+    let error = answer["error"].as_str().unwrap();
+    assert!(!error.is_empty());
+    assert_eq!(output[1], format!("The deployment failed: {error}"));
+    assert_eq!(answer["last"], 3);
+    // Past the lines of a lost log: the end.
+    let (answer, _) = w.poll(&key, &task, "first=3&wait=1");
+    assert_eq!(answer["finished"], true, "{answer}");
+    assert_eq!(answer["output"], json!([]));
+    assert_eq!(answer["last"], 3);
+
+    // A log longer than one poll answers: polled as Publisher polls, with
+    // `first` and no `wait`, it comes in pieces and ends with its result.
+    let log = logs.open(id).unwrap();
+    for n in 0..2500 {
+        log.hub(&format!("line {n}"));
+    }
+    log.result(
+        openseat_types::api::deployments::DeploymentState::Failed,
+        None,
+    );
+    logs.close(id);
+    drop(log);
+    let mut first = 0;
+    let mut lines: Vec<String> = Vec::new();
+    let mut polls = 0;
+    loop {
+        let (answer, took) = w.poll(&key, &task, &format!("first={first}"));
+        polls += 1;
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        let output = answer["output"].as_array().unwrap();
+        assert!(output.len() <= 1001, "{}", output.len());
+        lines.extend(output.iter().map(|l| l.as_str().unwrap().to_owned()));
+        first = answer["last"].as_u64().unwrap();
+        assert_eq!(first as usize, lines.len());
+        if answer["finished"] == true {
+            assert!(!answer["error"].as_str().unwrap().is_empty(), "{answer}");
+            break;
+        }
+        assert!(!output.is_empty(), "a poll that is not the end has lines");
+    }
+    assert!(polls >= 3, "{polls}");
+    assert_eq!(lines.len(), 1 + 2500 + 2);
+    assert_eq!(lines[0], header);
+    assert_eq!(lines[1], "line 0");
+    assert_eq!(lines[2500], "line 2499");
+    assert!(lines[2501].starts_with("The deployment failed: "));
+    // Asked from a line past the end, the task has ended and has nothing.
+    let (answer, _) = w.poll(&key, &task, "first=10000&wait=1");
+    assert_eq!(answer["finished"], true, "{answer}");
+    assert_eq!(answer["output"], json!([]));
+    assert_eq!(answer["last"], 10000);
+    // From a line near the end, the lines that follow it.
+    let (answer, _) = w.poll(&key, &task, "first=2500");
+    assert_eq!(answer["output"], json!(lines[2500..]));
 }
 
 /// Sends a request on the Hub's own API through the extension's client.
@@ -1035,7 +1468,7 @@ fn the_inner_requests_of_publishing_are_admitted_only_in_the_extension_s_form() 
         for (method, path) in [
             (
                 "GET",
-                "/api/v1/spaces?q=inner-deploy&role=collaborator&external=true&limit=200"
+                "/api/v1/spaces?name=inner-deploy&role=collaborator&external=true&limit=200"
                     .to_owned(),
             ),
             ("GET", format!("/api/v1/deployments/{task}")),
@@ -1063,7 +1496,8 @@ fn the_inner_requests_of_publishing_are_admitted_only_in_the_extension_s_form() 
                 "POST",
                 "/api/v1/spaces/inner-deploy/deployments?wait=true".to_owned(),
             ),
-            ("GET", "/api/v1/spaces?q=a&q=b".to_owned()),
+            ("GET", "/api/v1/spaces?name=a&name=b".to_owned()),
+            ("GET", "/api/v1/spaces?q=inner-deploy".to_owned()),
             ("GET", "/api/v1/versions".to_owned()),
         ] {
             let (status, body) = inner(&client, method, &path, &w.pat).await;
@@ -1120,6 +1554,43 @@ const PY_DRAFT: &[Step] = &[
     ),
 ];
 
+/// Posit Publisher 2.12.0's first deployment, as its source makes it
+/// (connect-ides.md): a preflight, content with an empty name, an upload
+/// with `Content-Type: application/gzip` and `X-Content-Checksum` (`@pub`),
+/// the `PATCH` of its settings after the upload, the deployment, and the
+/// task polled with `first` alone every 500 ms.
+const PUBLISHER_FIRST: &[Step] = &[
+    ("GET", "/__api__/v1/user", "", 200),
+    ("GET", "/__api__/server_settings", "", 200),
+    ("GET", "/__api__/server_settings/applications", "", 200),
+    (
+        "GET",
+        "/__api__/server_settings/scheduler/python-fastapi",
+        "",
+        200,
+    ),
+    ("GET", "/__api__/v1/server_settings/python", "", 200),
+    ("GET", "/__api__/v1/server_settings/r", "", 200),
+    ("GET", "/__api__/v1/server_settings/quarto", "", 200),
+    ("GET", "/__api__/v1/server_settings/nodejs", "", 404),
+    ("POST", "/__api__/v1/content", r#"{"name": ""}"#, 200),
+    ("POST", "/__api__/v1/content/GUID/bundles", "@pub", 200),
+    (
+        "PATCH",
+        "/__api__/v1/content/GUID",
+        r#"{"name": "", "title": "Publisher app", "description": ""}"#,
+        200,
+    ),
+    (
+        "POST",
+        "/__api__/v1/content/GUID/deploy",
+        r#"{"bundle_id": "BUNDLE"}"#,
+        202,
+    ),
+    ("GET", "/__api__/v1/tasks/TASK?first=0", "", 200),
+    ("GET", "/content/GUID/", "", 200),
+];
+
 const R_FIRST: &[Step] = &[
     (
         "GET",
@@ -1162,6 +1633,7 @@ fn the_recorded_publishing_requests_get_connect_s_statuses() {
         ("py-fastapi-oldserver", PY_OLD_SERVER),
         ("py-fastapi-first", PY_DRAFT),
         ("r-shiny-first", R_FIRST),
+        ("publisher-first", PUBLISHER_FIRST),
     ] {
         let (mut guid, mut bundle, mut task) = (String::new(), String::new(), String::new());
         for (method, path, body, status) in steps {
@@ -1173,6 +1645,21 @@ fn the_recorded_publishing_requests_get_connect_s_statuses() {
             let reply = match body.as_str() {
                 "@py" => w.upload_chunked(&key, &guid, &py, 256),
                 "@r" => w.upload(&key, &guid, &r),
+                "@pub" => {
+                    let header = format!("Key {key}");
+                    let checksum = content_checksum(&py);
+                    w.send(
+                        "POST",
+                        &path,
+                        &[
+                            ("Authorization", &header),
+                            ("Content-Type", "application/gzip"),
+                            ("X-Content-Checksum", &checksum),
+                            ("User-Agent", "PositPublisher/2.12.0"),
+                        ],
+                        &py,
+                    )
+                }
                 _ => w.connect(method, &path, &key, &body),
             };
             let what = format!("{journey}: {method} {path}");
@@ -1203,8 +1690,13 @@ fn the_recorded_publishing_requests_get_connect_s_statuses() {
                 assert!(answer["finished"].is_boolean());
                 assert!(answer["code"].is_i64());
                 assert!(answer["error"].is_string());
-                let (end, _) = w.follow(&key, &task, Duration::from_secs(300));
+                // R and Python wait a second at each poll; Publisher asks
+                // with `first` alone, every 500 ms.
+                let waits = path.contains("wait=");
+                let (end, lines) = w.poll_to_end(&key, &task, Duration::from_secs(300), waits);
                 assert_eq!(end["finished"], true);
+                assert!(!end["error"].as_str().unwrap().is_empty(), "{end}");
+                assert!(lines.last().unwrap().starts_with("Its log on the Hub: "));
             } else if *method == "POST" && path == "/__api__/v1/content" {
                 guid = answer["guid"].as_str().unwrap().to_owned();
             }
@@ -1258,11 +1750,20 @@ fn a_fastapi_application_is_published_and_reads_its_viewer() {
         r#"[{"name": "MY_SETTING", "value": "hello"}]"#,
     );
     assert_eq!(env.status, 200, "{}", env.text());
-    let task = w.publish(&key, &guid, &fastapi_archive(SHOWING_APP));
+    // The recorded bundle, without `uvicorn` as Connect's bundles are.
+    let task = w.publish(
+        &key,
+        &guid,
+        &fastapi_archive(SHOWING_APP, REQUIREMENTS_WITHOUT_SERVER),
+    );
     let (end, lines) = w.follow(&key, &task, Duration::from_secs(900));
     let all = lines.join("\n");
     assert_eq!(end["code"], 0, "{end}\n{all}");
     assert_eq!(end["error"], "");
+    assert!(
+        all.contains("uvicorn added, unpinned, to the packages of requirements.txt"),
+        "{all}"
+    );
     assert!(all.contains("[activate] done"), "{all}");
     let item = w
         .connect("GET", &format!("/__api__/v1/content/{guid}"), &key, "")
@@ -1307,6 +1808,8 @@ fn a_fastapi_application_is_published_and_reads_its_viewer() {
     let credentials: Value = serde_json::from_str(shown["credentials"].as_str().unwrap()).unwrap();
     assert_eq!(credentials["user"], "pat");
     assert!(credentials["groups"].is_array());
+    // Shiny for R's `session$user` reads the same value.
+    assert_eq!(shown["shiny"], shown["credentials"]);
     assert_eq!(shown["connect_env"], json!([]));
     assert_eq!(shown["setting"], "hello");
 
@@ -1315,7 +1818,7 @@ fn a_fastapi_application_is_published_and_reads_its_viewer() {
     let task = w.publish(
         &key,
         &guid,
-        &fastapi_archive(&format!("{SHOWING_APP}# 2\n")),
+        &fastapi_archive(&format!("{SHOWING_APP}# 2\n"), REQUIREMENTS_WITHOUT_SERVER),
     );
     let (end, lines) = w.follow(&key, &task, Duration::from_secs(900));
     assert_eq!(end["code"], 0, "{end}\n{}", lines.join("\n"));
@@ -1331,6 +1834,36 @@ fn a_fastapi_application_is_published_and_reads_its_viewer() {
         None,
     );
     assert!(shown.json()["credentials"].is_string(), "{}", shown.text());
+}
+
+/// Needs uv and the package index. The recorded bundle as it is, its
+/// `requirements.txt` naming `fastapi` alone: what today's releases do is
+/// reported, not judged, since the versions are the index's. On
+/// 2026-12-04 they did not start (see [`REQUIREMENTS`]). What is checked
+/// is the Hub's part: the conversion and the plan pass, and a start that
+/// fails tells the publisher to pin versions.
+#[test]
+fn the_recorded_bundle_unpinned_is_reported() {
+    let w = World::start(Uv::Real);
+    let key = w.key(&w.pat, None);
+    let guid = w.create(&key, "unpinned");
+    let task = w.publish(&key, &guid, &archive("py-fastapi", &[]));
+    let (end, lines) = w.follow(&key, &task, Duration::from_secs(900));
+    let all = lines.join("\n");
+    assert!(all.contains("[plan] done"), "{all}");
+    if end["code"] == 0 {
+        eprintln!("NOTE: today's releases of the recorded bundle's packages start");
+        return;
+    }
+    let error = end["error"].as_str().unwrap();
+    eprintln!("NOTE: today's releases of the recorded bundle's packages did not run: {error}");
+    let ended = w.ended(&task);
+    if ended["phase"] == "start" {
+        assert!(
+            error.ends_with(openseat_ext_connect::tasks::PIN_HINT),
+            "{error}"
+        );
+    }
 }
 
 /// A directory with a FastAPI application for a client to publish.

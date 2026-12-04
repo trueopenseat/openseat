@@ -32,6 +32,10 @@ pub const IDENTITY: HeaderName = HeaderName::from_static("x-openseat-identity");
 /// The header in which Posit Connect names the viewer to an application
 /// written for it, added with `[compat] connect_identity` (stage 3b §6).
 pub const CONNECT_CREDENTIALS: HeaderName = HeaderName::from_static("rstudio-connect-credentials");
+/// The header in which Shiny for R reads `session$user` and
+/// `session$groups`, as Posit Connect sends it beside
+/// [`CONNECT_CREDENTIALS`], with the same value.
+pub const SHINY_CREDENTIALS: HeaderName = HeaderName::from_static("shiny-server-credentials");
 pub const REQUEST_ID: HeaderName = HeaderName::from_static("x-openseat-request-id");
 /// The header in which a caller may send its Hub token to a space instead
 /// of `Authorization`, so that `Authorization` stays the application's. It
@@ -307,8 +311,9 @@ pub struct Outgoing<'a> {
     pub now_s: u64,
     /// Which `Authorization` headers are passed on.
     pub authorization: AuthorizationRule,
-    /// Whether `RStudio-Connect-Credentials` is added for a signed-in
-    /// viewer (`[compat] connect_identity`).
+    /// Whether `RStudio-Connect-Credentials` and `Shiny-Server-Credentials`
+    /// are added for a signed-in viewer (`[compat] connect_identity`), where
+    /// the identity headers are (`identity_headers`).
     pub connect_identity: bool,
 }
 
@@ -380,9 +385,12 @@ pub fn request_headers(headers: &mut HeaderMap, out: &Outgoing<'_>) {
             }
         }
     }
-    if let (Some(viewer), true) = (out.viewer, out.connect_identity)
+    // Connect's form of the same identity, under the same rule for which
+    // viewers are named to the application.
+    if let (Some(viewer), true, true) = (out.viewer, out.identity_headers, out.connect_identity)
         && let Ok(value) = HeaderValue::from_str(&connect_credentials(viewer))
     {
+        headers.insert(SHINY_CREDENTIALS, value.clone());
         headers.insert(CONNECT_CREDENTIALS, value);
     }
     if let (Some(viewer), true) = (out.viewer, out.identity_token) {

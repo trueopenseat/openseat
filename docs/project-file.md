@@ -203,7 +203,7 @@ space's settings.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `connect_identity` | boolean | `false` | Each request of a signed-in viewer carries `RStudio-Connect-Credentials: {"user": "<name>", "groups": [...]}`, as Posit Connect sends it, besides the Hub's own identity headers; an anonymous viewer's carries none. A client's own header of that name is always removed. A bundle published through Connect's clients has it on. |
+| `connect_identity` | boolean | `false` | Each request of a signed-in viewer carries `RStudio-Connect-Credentials: {"user": "<name>", "groups": [...]}`, and the same value in `Shiny-Server-Credentials` (Shiny for R's `session$user`), as Posit Connect sends them, besides the Hub's own identity headers and only where those are sent (`identity = "header"`); an anonymous viewer's carries none. A client's own headers of those names are always removed. A bundle published through Connect's clients has it on. |
 
 ## `[access]`
 

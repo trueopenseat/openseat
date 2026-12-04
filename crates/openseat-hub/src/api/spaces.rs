@@ -219,8 +219,13 @@ pub async fn list(
         None => None,
     };
     let q = query.q.as_deref().map(str::to_lowercase);
+    // An exact name is one space at most: it alone is read.
+    let candidates = match &query.name {
+        Some(name) => app.store.space_by_name(name).await?.into_iter().collect(),
+        None => app.store.list_spaces().await?,
+    };
     let mut visible = Vec::new();
-    for space in app.store.list_spaces().await? {
+    for space in candidates {
         if query
             .content_type
             .as_ref()
