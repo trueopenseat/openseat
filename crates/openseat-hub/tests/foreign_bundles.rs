@@ -1025,3 +1025,254 @@ fn a_space_without_a_type_made_for_a_client_is_cleaned_up_a_day_after_its_last_u
     w.runtime.block_on(w.app.deployer.run_once(now));
     assert_eq!(names(), ["own"]);
 }
+
+/// An upload of a bundle of this Hub that sends `first` and then nothing,
+/// as a slow or hostile client does.
+fn stalled_bundle(w: &World, token: &str, space: &str, first: &[u8]) -> std::net::TcpStream {
+    use std::io::Write;
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", w.port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let head = format!(
+        "POST /api/v1/spaces/{space}/bundles HTTP/1.1\r\nHost: localhost\r\n\
+         Authorization: Bearer {token}\r\nContent-Length: 60000\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(first).unwrap();
+    stream
+}
+
+/// The status and body of the answer on a connection.
+fn answer_on(mut stream: std::net::TcpStream) -> (u16, serde_json::Value) {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let status = text
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    (status, serde_json::from_str(body).unwrap_or_default())
+}
+
+/// The uploads of bundles of this Hub in progress, of everyone.
+fn bundle_uploads(w: &World) -> usize {
+    w.app
+        .bundle_uploads
+        .count(openseat_types::id::UserId::new())
+        .1
+}
+
+/// What is left of uploads under the data directory: their temporary
+/// trees and files.
+fn partial_uploads(w: &World) -> Vec<PathBuf> {
+    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_name().to_string_lossy().starts_with(".tmp-") {
+                found.push(path);
+            } else if path.is_dir() {
+                walk(&path, found);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(&w.dir.path().join("data"), &mut found);
+    found
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The uploads of bundles of this Hub are bounded as foreign ones are, with
+/// places of their own: so many of one user and of everyone, and a pace
+/// (the window is shortened to 2 seconds from a minute). A refused or
+/// stalled upload leaves nothing behind, and its place is given back.
+#[test]
+fn bundle_uploads_are_bounded_in_number_and_pace_apart_from_foreign_ones() {
+    let w = World::start();
+    let limits = w.app.bundle_uploads.limits();
+    w.app
+        .bundle_uploads
+        .set_limits(openseat_hub::api::uploads::UploadLimits {
+            per_user: 2,
+            total: 3,
+            window: Duration::from_secs(2),
+            ..limits
+        });
+    let users: Vec<String> = ["alice", "bob", "carol"]
+        .iter()
+        .map(|name| {
+            let token = w.user(name);
+            let reply = w.create(&token, serde_json::json!({ "name": name }));
+            assert_eq!(reply.status, 201, "{}", reply.text());
+            token
+        })
+        .collect();
+    let (alice, bob, carol) = (&users[0], &users[1], &users[2]);
+    let bundle = archive(&[("openseat.toml", "[space]\n")]);
+    let send = |token: &str, space: &str| {
+        let bearer = format!("Bearer {token}");
+        http(
+            w.port,
+            "POST",
+            "localhost",
+            &format!("/api/v1/spaces/{space}/bundles"),
+            &[("Authorization", bearer.as_str())],
+            Some(&bundle),
+        )
+    };
+
+    let started = Instant::now();
+    let mut stalled = vec![
+        stalled_bundle(&w, alice, "alice", &bundle[..100]),
+        stalled_bundle(&w, alice, "alice", &bundle[..100]),
+    ];
+    until("alice's uploads reached the Hub", || {
+        bundle_uploads(&w) == 2
+    });
+    let refused = send(alice, "alice");
+    assert_eq!(refused.status, 429, "{}", refused.text());
+    assert!(refused.text().contains("2 bundles"), "{}", refused.text());
+    // A foreign archive has places of its own.
+    let held = w.upload(alice, "alice", "test", &script_archive());
+    assert_eq!(held.status, 201, "{}", held.text());
+    stalled.push(stalled_bundle(&w, bob, "bob", &bundle[..100]));
+    until("bob's upload reached the Hub", || bundle_uploads(&w) == 3);
+    let refused = send(carol, "carol");
+    assert_eq!(refused.status, 429, "{}", refused.text());
+    assert!(
+        refused.text().contains("most it takes"),
+        "{}",
+        refused.text()
+    );
+
+    // Bytes in the first window, none in the second: `408`.
+    for stream in stalled {
+        let (status, body) = answer_on(stream);
+        assert_eq!(status, 408, "{body}");
+        assert_eq!(body["code"], "request.timeout");
+    }
+    assert!(started.elapsed() < Duration::from_secs(20));
+    until("the places were given back", || bundle_uploads(&w) == 0);
+    until("the partial uploads were removed", || {
+        partial_uploads(&w).is_empty()
+    });
+    let stored = send(carol, "carol");
+    assert!(
+        stored.status == 200 || stored.status == 201,
+        "{}",
+        stored.text()
+    );
+}
+
+/// A client that sends a byte now and then, never idle for a whole window,
+/// is ended all the same when it sends less than the least in a window
+/// after the first.
+#[test]
+fn a_bundle_upload_under_the_least_pace_is_ended() {
+    use std::io::Write;
+    let w = World::start();
+    let limits = w.app.bundle_uploads.limits();
+    w.app
+        .bundle_uploads
+        .set_limits(openseat_hub::api::uploads::UploadLimits {
+            window: Duration::from_secs(1),
+            min_per_window: 1024,
+            ..limits
+        });
+    let alice = w.user("alice");
+    let reply = w.create(&alice, serde_json::json!({ "name": "slow" }));
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    let bundle = archive(&[("openseat.toml", "[space]\n")]);
+    let stream = stalled_bundle(&w, &alice, "slow", &bundle[..10]);
+    let mut writer = stream.try_clone().unwrap();
+    let bytes = bundle[10..].to_vec();
+    let trickle = std::thread::spawn(move || {
+        for byte in bytes {
+            std::thread::sleep(Duration::from_millis(100));
+            if writer.write_all(&[byte]).is_err() {
+                return;
+            }
+        }
+    });
+    let started = Instant::now();
+    let (status, body) = answer_on(stream);
+    assert_eq!(status, 408, "{body}");
+    assert_eq!(body["code"], "request.timeout");
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+    let _ = trickle.join();
+    until("the partial upload was removed", || {
+        partial_uploads(&w).is_empty()
+    });
+}
+
+/// An upload refused before its body is read, of a body far larger than
+/// the sockets' buffers, sent whole by a client that reads only after:
+/// the client gets the refusal and not a reset, because the Hub closes the
+/// connection politely.
+#[test]
+fn a_client_that_sends_a_large_body_before_it_reads_gets_the_refusal() {
+    use std::io::{Read, Write};
+    let w = World::start();
+    let alice = w.user("alice");
+    let reply = w.create(&alice, serde_json::json!({ "name": "large" }));
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    let size = 32 << 20;
+    for path in [
+        "/api/v1/spaces/large/bundles",
+        "/api/v1/spaces/large/foreign-bundles?format=test",
+    ] {
+        let mut stream = w.runtime.block_on(async {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(4096).unwrap();
+            let stream = socket
+                .connect(([127, 0, 0, 1], w.port).into())
+                .await
+                .unwrap();
+            stream.into_std().unwrap()
+        });
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {alice}\r\n\
+             Content-Length: {size}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        let chunk = vec![0u8; 1 << 20];
+        let mut sent = 0;
+        while sent < size {
+            if stream.write_all(&chunk).is_err() {
+                break;
+            }
+            sent += chunk.len();
+        }
+        assert_eq!(sent, size, "{path}: the Hub stopped reading what was sent");
+        let mut raw = Vec::new();
+        let read = stream.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(read.is_ok(), "{path}: {read:?} after {text}");
+        assert!(text.starts_with("HTTP/1.1 400 "), "{path}: {text}");
+        assert!(text.contains("deploy.bundle_rejected"), "{path}: {text}");
+    }
+}

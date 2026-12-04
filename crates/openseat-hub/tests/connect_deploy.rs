@@ -23,8 +23,10 @@
 //!     `OPENSEAT_RSCONNECT` names the program, and
 //!     `r_rsconnect_deploys_to_the_hub` runs R's `rsconnect` when
 //!     `OPENSEAT_RSCRIPT` names `Rscript` and its library holds `rsconnect`
-//!     and `shiny`. Each says that it was skipped otherwise. CI installs
-//!     both clients and sets both variables.
+//!     and `shiny`. Each says that it was skipped otherwise, and fails
+//!     instead where `OPENSEAT_REQUIRE_CLIENTS=1`. CI installs both
+//!     clients at pinned versions, sets both variables, and sets
+//!     `OPENSEAT_REQUIRE_CLIENTS=1` in the step that runs these tests.
 
 mod common;
 
@@ -1008,11 +1010,19 @@ fn answer_of(mut stream: std::net::TcpStream) -> (u16, Value) {
 }
 
 /// Uploads are bounded by the Hub, for a token of the Hub's own as for a
-/// Connect key: two of one user at once, and none idle for a minute. Takes
-/// a little over a minute.
+/// Connect key: two of one user at once, and none under the least pace
+/// in a window after its first. The window is shortened to 3 seconds from
+/// a minute, so that the test takes seconds.
 #[test]
 fn uploads_are_bounded_per_user_and_in_time() {
     let w = World::start(Uv::StandIn);
+    let limits = w.app.held_uploads.limits();
+    w.app
+        .held_uploads
+        .set_limits(openseat_hub::api::uploads::UploadLimits {
+            window: Duration::from_secs(3),
+            ..limits
+        });
     let key = w.key(&w.pat, None);
     let guid = w.create(&key, "bounded");
     let path = format!("/__api__/v1/content/{guid}/bundles");
@@ -1059,8 +1069,8 @@ fn uploads_are_bounded_per_user_and_in_time() {
         "/api/v1/spaces/bobs-space/foreign-bundles?format=connect",
         &bob,
     );
-    // A minute without bytes: `408`, through the extension too, and the
-    // places are given back.
+    // A window without bytes after the first: `408`, through the extension
+    // too, and the places are given back.
     let started = Instant::now();
     let [first, second] = held;
     for stream in [first, second] {
@@ -1077,8 +1087,14 @@ fn uploads_are_bounded_per_user_and_in_time() {
     let (status, body) = answer_of(direct);
     assert_eq!(status, 408, "{body}");
     assert_eq!(body["code"], "request.timeout");
-    assert!(started.elapsed() < Duration::from_secs(75));
-    assert_eq!(w.app.held_uploads.count(pat), (0, 0));
+    assert!(started.elapsed() < Duration::from_secs(30));
+    // The places are given back when the threads that checked the
+    // archives have ended, a moment after the answers.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while w.app.held_uploads.count(pat) != (0, 0) {
+        assert!(Instant::now() < deadline, "the places were not given back");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -1380,11 +1396,16 @@ fn a_task_ends_without_its_log_after_a_while_and_a_long_log_comes_in_pieces() {
     assert!(!error.is_empty());
     assert_eq!(output[1], format!("The deployment failed: {error}"));
     assert_eq!(answer["last"], 3);
-    // Past the lines of a lost log: the end.
-    let (answer, _) = w.poll(&key, &task, "first=3&wait=1");
+    // Past the lines of a lost log, as a client is whose log was removed
+    // after its last poll: nothing says where the end lines were, so they
+    // begin where the client asks, and none is lost. (A client stops at
+    // `finished`; one that asks again sees them again.)
+    let (answer, _) = w.poll(&key, &task, "first=7&wait=1");
     assert_eq!(answer["finished"], true, "{answer}");
-    assert_eq!(answer["output"], json!([]));
-    assert_eq!(answer["last"], 3);
+    let again = answer["output"].as_array().unwrap();
+    assert_eq!(again.len(), 2, "{answer}");
+    assert_eq!(again[0], output[1]);
+    assert_eq!(answer["last"], 9);
 
     // A log longer than one poll answers: polled as Publisher polls, with
     // `first` and no `wait`, it comes in pieces and ends with its result.
@@ -1899,8 +1920,8 @@ fn run_client(mut command: Command, home: &Path) -> (bool, String) {
 /// `OPENSEAT_RSCONNECT` names the `rsconnect` program, with the real uv.
 #[test]
 fn rsconnect_python_deploys_to_the_hub() {
-    let Some(program) = std::env::var_os("OPENSEAT_RSCONNECT") else {
-        eprintln!("SKIPPED: OPENSEAT_RSCONNECT does not name rsconnect-python's program");
+    let Some(program) = common::client_program("OPENSEAT_RSCONNECT", "rsconnect-python's program")
+    else {
         return;
     };
     let w = World::start(Uv::Real);
@@ -1955,8 +1976,7 @@ fn rsconnect_python_deploys_to_the_hub() {
 /// lines and error.
 #[test]
 fn r_rsconnect_deploys_to_the_hub() {
-    let Some(rscript) = std::env::var_os("OPENSEAT_RSCRIPT") else {
-        eprintln!("SKIPPED: OPENSEAT_RSCRIPT does not name Rscript");
+    let Some(rscript) = common::client_program("OPENSEAT_RSCRIPT", "Rscript") else {
         return;
     };
     let (version, r) = find_r().expect("R for the Hub");

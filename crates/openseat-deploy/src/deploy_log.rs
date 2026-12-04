@@ -5,6 +5,11 @@
 //! counts from 1, so a client that lost its connection asks for what
 //! follows the last id it saw. While a deployment runs, its events are
 //! also sent to whoever follows it.
+//!
+//! The ids rise through the file, so a read from an id finds its start by
+//! a binary search over the file's bytes, reading only each line's id, and
+//! a reader of a long log holds one page of it at a time: neither a read
+//! nor a follower loads the whole file.
 
 use crate::util::io_error;
 use openseat_types::api::deployments::{
@@ -29,6 +34,8 @@ pub const MAX_LINE_BYTES: usize = 8 * 1024;
 pub const MAX_LINES: u64 = 100_000;
 /// How many of the latest lines an error carries as its `log_tail`.
 pub const TAIL_LINES: usize = 20;
+/// The most of the file, as stored, one page of a follower holds.
+pub const FOLLOW_PAGE_BYTES: usize = 1024 * 1024;
 
 /// One event of a deployment log, with its id.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,7 +63,15 @@ struct Stored {
     data: serde_json::Value,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many lines this thread decoded whole.
+    static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn decode(line: &str) -> Option<LogRecord> {
+    #[cfg(test)]
+    DECODED.with(|n| n.set(n.get() + 1));
     let stored: Stored = serde_json::from_str(line).ok()?;
     let frame = SseFrame {
         event: stored.event,
@@ -117,7 +132,7 @@ impl DeployLogs {
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| io_error("cannot create the deployment log directory", &e))?;
         let path = self.path(deployment);
-        let earlier = read_file(&path, 0);
+        let (last_id, lines) = count_file(&path);
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -127,11 +142,8 @@ impl DeployLogs {
         let live = Arc::new(Live {
             state: Mutex::new(LiveState {
                 file,
-                next_id: earlier.last().map_or(1, |r| r.id + 1),
-                lines: earlier
-                    .iter()
-                    .filter(|r| matches!(r.event, DeploymentLogEvent::Line(_)))
-                    .count() as u64,
+                next_id: last_id + 1,
+                lines,
                 tail: VecDeque::new(),
                 finished: false,
             }),
@@ -146,7 +158,8 @@ impl DeployLogs {
         self.lives().remove(&deployment);
     }
 
-    /// The events with an id greater than `after` that exist now.
+    /// The events with an id greater than `after` that exist now. All of
+    /// them: for tests and short logs; the API reads in pages.
     pub fn read(&self, deployment: DeploymentId, after: u64) -> Vec<LogRecord> {
         read_file(&self.path(deployment), after)
     }
@@ -162,6 +175,17 @@ impl DeployLogs {
         max_bytes: usize,
     ) -> Vec<LogRecord> {
         read_file_bounded(&self.path(deployment), after, max_bytes)
+    }
+
+    /// [`DeployLogs::read_bounded`] on a thread for blocking work, for a
+    /// caller on the runtime's own threads.
+    pub async fn read_page(
+        &self,
+        deployment: DeploymentId,
+        after: u64,
+        max_bytes: usize,
+    ) -> Vec<LogRecord> {
+        read_page(self.path(deployment), after, max_bytes).await
     }
 
     /// At most the last `n` events, read from the end of the file, so that
@@ -185,7 +209,8 @@ impl DeployLogs {
     /// The events with an id greater than `after`, then, while the
     /// deployment runs, each new event as it is written. The stream ends
     /// after the `result` event, or at the end of what exists when the
-    /// deployment is not running in this process.
+    /// deployment is not running in this process. Nothing is read here:
+    /// the follower reads the file a page at a time as it is asked.
     pub fn follow(&self, deployment: DeploymentId, after: u64) -> LogFollower {
         // Subscribe first, so that nothing written while the file is read
         // is missed; what arrives twice is told apart by its id.
@@ -193,13 +218,16 @@ impl DeployLogs {
             .lives()
             .get(&deployment)
             .map(|live| live.tx.subscribe());
-        let backlog: VecDeque<LogRecord> = self.read(deployment, after).into();
         LogFollower {
             path: self.path(deployment),
             last: after,
-            backlog,
+            backlog: VecDeque::new(),
             rx,
+            from_file: true,
+            pending: None,
             done: false,
+            #[cfg(test)]
+            most_held: 0,
         }
     }
 
@@ -213,25 +241,141 @@ fn read_file(path: &Path, after: u64) -> Vec<LogRecord> {
     read_file_bounded(path, after, usize::MAX)
 }
 
+async fn read_page(path: PathBuf, after: u64, max_bytes: usize) -> Vec<LogRecord> {
+    tokio::task::spawn_blocking(move || read_file_bounded(&path, after, max_bytes))
+        .await
+        .unwrap_or_default()
+}
+
+/// The id of a stored line, read from its start without decoding the
+/// rest: a line is written as `{"id":<n>,...`. `None` for a line that is
+/// not one, or not whole.
+fn line_id(line: &[u8]) -> Option<u64> {
+    let rest = line.strip_prefix(b"{\"id\":")?;
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || digits > 19 || rest.get(digits) != Some(&b',') {
+        return None;
+    }
+    std::str::from_utf8(&rest[..digits]).ok()?.parse().ok()
+}
+
+/// The first line at or after byte `at` that has an id: where it starts,
+/// and its id. Only that part of the file is read.
+fn line_from(reader: &mut BufReader<File>, at: u64, line: &mut Vec<u8>) -> Option<(u64, u64)> {
+    // A position just after a line break is the start of a line.
+    let mut start = at;
+    if at > 0 {
+        reader.seek(SeekFrom::Start(at - 1)).ok()?;
+        line.clear();
+        let n = reader.read_until(b'\n', line).ok()?;
+        start = at - 1 + n as u64;
+    } else {
+        reader.seek(SeekFrom::Start(0)).ok()?;
+    }
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', line).ok()?;
+        if n == 0 || line.last() != Some(&b'\n') {
+            return None;
+        }
+        if let Some(id) = line_id(line) {
+            return Some((start, id));
+        }
+        start += n as u64;
+    }
+}
+
+/// Where the first line with an id greater than `after` starts. The ids
+/// rise through the file, so this is a binary search over its bytes that
+/// reads one line at each step.
+fn start_after(reader: &mut BufReader<File>, len: u64, after: u64) -> u64 {
+    if after == 0 {
+        return 0;
+    }
+    let mut line = Vec::new();
+    let (mut lo, mut hi) = (0u64, len);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match line_from(reader, mid, &mut line) {
+            Some((start, id)) if id <= after => lo = start + 1,
+            _ => hi = mid,
+        }
+    }
+    lo
+}
+
 fn read_file_bounded(path: &Path, after: u64, max_bytes: usize) -> Vec<LogRecord> {
     let Ok(file) = File::open(path) else {
         return Vec::new();
     };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    let mut reader = BufReader::new(file);
+    let start = start_after(&mut reader, len, after);
+    let mut line = Vec::new();
+    // The search ends at the start of a line or just after one: the rest
+    // of that one is passed over.
+    if reader
+        .seek(SeekFrom::Start(start.saturating_sub(1)))
+        .is_err()
+    {
+        return Vec::new();
+    }
+    if start > 0 && reader.read_until(b'\n', &mut line).is_err() {
+        return Vec::new();
+    }
     let mut read = 0usize;
     let mut records = Vec::new();
-    for line in BufReader::new(file).lines().map_while(|line| line.ok()) {
-        if read >= max_bytes {
+    while read < max_bytes {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        // A line still being written is read when it is whole.
+        if line.last() != Some(&b'\n') {
             break;
         }
-        let Some(record) = decode(&line) else {
+        if line_id(&line).is_none_or(|id| id <= after) {
+            continue;
+        }
+        let Some(record) = std::str::from_utf8(&line)
+            .ok()
+            .and_then(|l| decode(l.trim_end()))
+        else {
             continue;
         };
-        if record.id > after {
-            read = read.saturating_add(line.len() + 1);
-            records.push(record);
-        }
+        read = read.saturating_add(line.len());
+        records.push(record);
     }
     records
+}
+
+/// The last id in the file and how many `line` events it has, read
+/// through once without keeping them.
+fn count_file(path: &Path) -> (u64, u64) {
+    #[derive(Deserialize)]
+    struct Head {
+        id: u64,
+        event: String,
+    }
+    let Ok(file) = File::open(path) else {
+        return (0, 0);
+    };
+    let (mut last, mut lines) = (0, 0);
+    for line in BufReader::new(file)
+        .split(b'\n')
+        .map_while(|line| line.ok())
+    {
+        if let Ok(head) = serde_json::from_slice::<Head>(&line) {
+            last = head.id;
+            if head.event == DeploymentLogEvent::LINE {
+                lines += 1;
+            }
+        }
+    }
+    (last, lines)
 }
 
 /// The last `n` records of the file: it is read backwards a block at a
@@ -397,12 +541,27 @@ impl DeployLog {
 }
 
 /// Reads a deployment's log from an id onwards. See [`DeployLogs::follow`].
+///
+/// What the file holds is read a page of [`FOLLOW_PAGE_BYTES`] at a time,
+/// on a thread for blocking work, until a page is empty; then the events
+/// sent as they are written follow. The follower subscribed before it read
+/// the file, and an event is written to the file before it is sent, so
+/// the two meet without a gap; what both give is told apart by its id. A
+/// follower too slow for the channel, or one that sees an id it did not
+/// expect, reads the file again from its last id.
 pub struct LogFollower {
     path: PathBuf,
     last: u64,
     backlog: VecDeque<LogRecord>,
     rx: Option<broadcast::Receiver<LogRecord>>,
+    /// Whether the file may hold events after `last` not yet read.
+    from_file: bool,
+    /// An event sent after a gap, kept until the file has filled the gap.
+    pending: Option<LogRecord>,
     done: bool,
+    /// The most events the backlog held at once.
+    #[cfg(test)]
+    most_held: usize,
 }
 
 impl LogFollower {
@@ -426,21 +585,39 @@ impl LogFollower {
                 }
                 continue;
             }
+            if self.from_file {
+                let page = read_page(self.path.clone(), self.last, FOLLOW_PAGE_BYTES).await;
+                if page.is_empty() {
+                    self.from_file = false;
+                    if let Some(record) = self.pending.take()
+                        && record.id > self.last
+                    {
+                        return Some(self.deliver(record));
+                    }
+                } else {
+                    self.backlog = page.into();
+                    #[cfg(test)]
+                    {
+                        self.most_held = self.most_held.max(self.backlog.len());
+                    }
+                }
+                continue;
+            }
             let rx = self.rx.as_mut()?;
             match rx.recv().await {
-                Ok(record) if record.id > self.last => return Some(self.deliver(record)),
+                Ok(record) if record.id == self.last + 1 => return Some(self.deliver(record)),
+                // Events are missing before this one: the file has them.
+                Ok(record) if record.id > self.last => {
+                    self.pending = Some(record);
+                    self.from_file = true;
+                }
                 Ok(_) => {}
                 // This reader was too slow for the channel: the file has
                 // what it missed.
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    self.backlog = read_file(&self.path, self.last).into();
-                }
+                Err(broadcast::error::RecvError::Lagged(_)) => self.from_file = true,
                 Err(broadcast::error::RecvError::Closed) => {
                     self.rx = None;
-                    self.backlog = read_file(&self.path, self.last).into();
-                    if self.backlog.is_empty() {
-                        return None;
-                    }
+                    self.from_file = true;
                 }
             }
         }
@@ -629,6 +806,159 @@ mod tests {
         }
         assert_eq!(got, all);
         assert!(logs.read_bounded(DeploymentId::new(), 0, 10).is_empty());
+    }
+
+    fn long_log(logs: &DeployLogs, id: DeploymentId, n: usize) -> DeployLog {
+        let log = logs.open(id).unwrap();
+        for i in 0..n {
+            log.line(LogStream::Stdout, &format!("line {i} {}", "y".repeat(200)));
+        }
+        log
+    }
+
+    fn assert_rising_from_one(records: &[LogRecord]) {
+        for (n, record) in records.iter().enumerate() {
+            assert_eq!(record.id, n as u64 + 1, "no event is lost or given twice");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_ids_of_lines_are_read_without_decoding_them() {
+        assert_eq!(line_id(br#"{"id":42,"event":"line"}"#), Some(42));
+        for bad in [
+            &b"{\"id\":42"[..],
+            b"{\"id\":,",
+            b"{\"id\": 4,",
+            b"{\"event\":\"x\",\"id\":4,",
+            b"{\"id\":99999999999999999999,",
+            b"",
+        ] {
+            assert_eq!(line_id(bad), None, "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[tokio::test]
+    async fn pages_of_a_long_log_find_their_start_without_decoding_what_is_before() {
+        let (_dir, logs) = logs();
+        let id = DeploymentId::new();
+        let log = long_log(&logs, id, 50_000);
+        log.result(DeploymentState::Succeeded, None);
+        let started = std::time::Instant::now();
+        DECODED.with(|n| n.set(0));
+        let mut got = Vec::new();
+        let mut after = 0;
+        let mut pages = 0u64;
+        loop {
+            let page = logs.read_bounded(id, after, 64 * 1024);
+            let Some(last) = page.last() else { break };
+            after = last.id;
+            got.extend(page);
+            pages += 1;
+        }
+        let decoded = DECODED.with(|n| n.get());
+        assert_eq!(got.len(), 50_001);
+        assert_rising_from_one(&got);
+        assert!(pages > 100, "{pages}");
+        // Each line is decoded once, and the search reads no line whole:
+        // reading from the start each time would decode millions.
+        assert!(
+            decoded <= 50_001 + pages,
+            "{decoded} lines decoded in {pages} pages"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        // A read from the middle starts at the right event, and one past
+        // the end is empty.
+        let page = logs.read_bounded(id, 31_337, 1000);
+        assert_eq!(page[0].id, 31_338);
+        assert!(logs.read_bounded(id, 50_001, 1000).is_empty());
+        assert!(logs.read_bounded(id, u64::MAX, 1000).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_search_passes_over_lines_that_are_not_whole_or_not_records() {
+        let (dir, logs) = logs();
+        let id = DeploymentId::new();
+        let log = long_log(&logs, id, 300);
+        logs.close(id);
+        drop(log);
+        // Damage: a line that is not a record in the middle, and a line
+        // still being written at the end.
+        let path = logs.path(id);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<&str> = text.lines().collect();
+        lines.insert(150, "not a record");
+        let mut damaged = lines.join("\n");
+        damaged.push_str("\n{\"id\":301,\"event\":\"li");
+        std::fs::write(&path, damaged).unwrap();
+        let _keep = dir;
+        for after in [0, 1, 148, 149, 150, 151, 299, 300] {
+            let page = logs.read_bounded(id, after, usize::MAX);
+            assert_eq!(page.len() as u64, 300 - after, "after {after}");
+            if let Some(first) = page.first() {
+                assert_eq!(first.id, after + 1);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_long_log_is_followed_a_page_at_a_time_into_the_live_events() {
+        let (_dir, logs) = logs();
+        let logs = Arc::new(logs);
+        let id = DeploymentId::new();
+        let log = long_log(&logs, id, 50_000);
+        let mut follower = logs.follow(id, 0);
+        assert!(
+            follower.backlog.is_empty(),
+            "nothing is read before it is asked"
+        );
+        // More is written while the follower reads, faster than it reads at
+        // first, so that it also falls behind the channel.
+        let writer = {
+            let log = log.clone();
+            tokio::task::spawn_blocking(move || {
+                for i in 0..5000 {
+                    log.hub(&format!("live {i}"));
+                }
+                log.result(DeploymentState::Succeeded, None);
+            })
+        };
+        let mut got = Vec::new();
+        while let Some(record) = follower.next().await {
+            got.push(record);
+        }
+        writer.await.unwrap();
+        assert_eq!(got.len(), 55_001);
+        assert_rising_from_one(&got);
+        assert!(matches!(
+            got.last().unwrap().event,
+            DeploymentLogEvent::Result(_)
+        ));
+        // One page at a time: never the whole log.
+        let most = follower.most_held;
+        assert!(most > 0 && most < 10_000, "the backlog held {most} events");
+    }
+
+    #[tokio::test]
+    async fn a_follower_after_a_gap_in_the_channel_reads_the_gap_from_the_file() {
+        let (_dir, logs) = logs();
+        let id = DeploymentId::new();
+        let log = logs.open(id).unwrap();
+        log.hub("one");
+        let mut follower = logs.follow(id, 0);
+        assert_eq!(follower.next().await.unwrap().id, 1);
+        // The file is read to its end; what follows comes by the channel.
+        assert!(follower.backlog.is_empty());
+        follower.from_file = false;
+        log.hub("two");
+        log.hub("three");
+        // As if event 2 had not come through the channel.
+        let rx = follower.rx.as_mut().unwrap();
+        assert_eq!(rx.recv().await.unwrap().id, 2);
+        assert_eq!(follower.next().await.unwrap().id, 2);
+        assert_eq!(follower.next().await.unwrap().id, 3);
+        log.result(DeploymentState::Succeeded, None);
+        assert_eq!(follower.next().await.unwrap().id, 4);
+        assert!(follower.next().await.is_none());
     }
 
     #[tokio::test]

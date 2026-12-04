@@ -477,7 +477,10 @@ pub async fn build_with_clocks(
             per_hour: config.limits.mail_per_hour,
         });
     }
+    let upload_limits = crate::api::uploads::UploadLimits::of(&config.limits);
     let app = Arc::new(App {
+        bundle_uploads: Arc::new(crate::api::uploads::Uploads::new("bundles", upload_limits)),
+        held_uploads: Arc::new(crate::api::uploads::Uploads::new("archives", upload_limits)),
         mail,
         hub_sockets,
         socket_backend,
@@ -500,7 +503,6 @@ pub async fn build_with_clocks(
         signer,
         open_addresses: Arc::default(),
         follows: Arc::default(),
-        held_uploads: Arc::default(),
         detects: Arc::default(),
         checker,
     });

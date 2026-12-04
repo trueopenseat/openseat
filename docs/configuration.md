@@ -154,6 +154,10 @@ The most a space may ask for, and the budget of the host.
 | `host_memory` | size | unset | The memory budget of the host. Unset means memory is not counted. |
 | `bundle_size` | size | `"1GiB"` | The largest bundle accepted. |
 | `bundle_files` | integer | `50000` | The most files in a bundle. |
+| `uploads_per_user` | integer | `2` | Uploads of bundles one user sends at once, counted apart for each kind: bundles of this Hub (`openseat deploy`) and archives in another program's format (foreign bundles, the Connect extension). One more is refused with `auth.throttled` (429). At least 1. |
+| `concurrent_uploads` | integer | `32` | Uploads the Hub takes at once of each kind, of everyone. One more is refused with `auth.throttled`. Each upload in progress holds a thread that unpacks or checks the archive as it arrives. At least `uploads_per_user`. See [Uploads](#uploads). |
+| `upload_time` | duration | `"30m"` | The longest an upload may take, start to end. Beyond it: `request.timeout` (408), and what arrived is removed. From 1 minute to 24 hours. |
+| `upload_min_per_minute` | size | `"64KiB"` | The least an upload must send in each minute after its first; in the first minute some bytes must come. A slower upload is ended with `request.timeout`, and what arrived is removed. At least 1 byte, at most `bundle_size`. |
 | `concurrent_runs` | integer | `4` | Runs of jobs across the server at once. Further runs wait; spaces take turns. |
 | `runs_per_space` | integer | `2` | Runs of one space at once, for a space with `concurrency = "allow"`. |
 | `run_queue` | integer | `10` | Runs of one space that may wait. A request beyond it is refused with `run.queue_full`. |
@@ -165,12 +169,24 @@ The most a space may ask for, and the budget of the host.
 | `output_files` | integer | `50000` | The most files and directories in an output. |
 | `aliases_per_space` | integer | `5` | The most aliases one space may have. One more is refused with `conflict.address_limit`. See [addresses.md](./addresses.md). |
 | `domains_per_space` | integer | `3` | The most custom domains one space may have, counted apart from aliases. One more is refused with `conflict.address_limit`. See [custom-domains.md](./custom-domains.md). |
-
 | `source_download` | size | `"1GiB"` | The largest repository archive a deployment from a Git source downloads. Beyond it: `source.too_large`. What it unpacks to, the part outside the project's directory included, may be four times this. See [deploy-from-git.md](./deploy-from-git.md). |
 | `source_download_time` | duration | `"10m"` | The longest that download may take, start to end, redirects included: a service that sends slowly cannot hold a request. Beyond it: `source.unavailable`. From 10 seconds to 30 minutes; the CLI waits 45 minutes for the answer. |
 | `hub_socket_connections` | integer | `4096` | Connections open at once on all the [Hub sockets](./hub-socket.md) together; a connection beyond it is closed at once without an answer. Keep it well under the Hub's `LimitNOFILE` (65536 in the packaged unit). At least 160: 4 times the 40 connections one space may hold, so that a few spaces cannot take them all. |
 
 A space that asks for more than a limit fails with `plan.limit_exceeded`.
+
+### Uploads
+
+The two kinds of upload (bundles, and archives in another program's
+format) each have their own `concurrent_uploads` places, so that many
+uploads of one kind, such as a fleet of Connect clients, never refuse the
+other: the Hub holds at most twice `concurrent_uploads` upload threads.
+A place is held until the thread that unpacks the archive has ended, not
+only until the answer is sent. The pace rule replaces a bare idle limit:
+a client that sends one byte a minute cannot hold a place for
+`upload_time`; it must send `upload_min_per_minute` in every minute after
+the first. The default, 64 KiB a minute, is about 1 KiB a second, far
+below any working link.
 
 ## `[defaults.resources]`
 

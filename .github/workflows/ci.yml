@@ -88,24 +88,31 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends r-base-core r-base-dev \
             libuv1-dev zlib1g-dev libsodium-dev libicu-dev libcurl4-openssl-dev
-      # The real clients of Posit Connect, which connect_deploy.rs runs
-      # against the Hub: rsconnect-python 1.34.1 in a virtual environment,
-      # and R's rsconnect with shiny as Posit Package Manager's binaries for
-      # this Ubuntu, in a library of their own that only the client's
-      # Rscript sees. Without the variables those tests skip and say so.
+      # The real clients of Posit Connect, which connect_deploy.rs and
+      # connect_tokens.rs run against the Hub: rsconnect-python 1.34.1 and
+      # its whole dependency tree at exact versions with their hashes
+      # (.github/requirements/rsconnect-python.txt) in a virtual
+      # environment, and R's rsconnect with shiny as Posit Package
+      # Manager's binaries for this Ubuntu from a dated snapshot, in a
+      # library of their own that only the client's Rscript sees. The Test
+      # step sets OPENSEAT_REQUIRE_CLIENTS, so that a client missing here
+      # fails those tests instead of skipping them.
       - name: Install Connect's clients
+        env:
+          R_SNAPSHOT: "https://packagemanager.posit.co/cran/__linux__/noble/2026-11-30"
         run: |
           "$HOME/.local/bin/uv" venv --python 3.13 "$RUNNER_TEMP/rsconnect"
           "$HOME/.local/bin/uv" pip install --python "$RUNNER_TEMP/rsconnect/bin/python" \
-            rsconnect-python==1.34.1
+            --require-hashes -r .github/requirements/rsconnect-python.txt
           "$RUNNER_TEMP/rsconnect/bin/rsconnect" version
           echo "OPENSEAT_RSCONNECT=$RUNNER_TEMP/rsconnect/bin/rsconnect" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/rlib"
           R_LIBS="$RUNNER_TEMP/rlib" Rscript -e 'options(HTTPUserAgent = sprintf("R/%s R (%s)",
             getRversion(), paste(getRversion(), R.version["platform"], R.version["arch"],
             R.version["os"]))); install.packages(c("rsconnect", "shiny"), lib = Sys.getenv("R_LIBS"),
-            repos = "https://packagemanager.posit.co/cran/__linux__/noble/latest")'
-          R_LIBS="$RUNNER_TEMP/rlib" Rscript -e 'library(rsconnect); library(shiny)'
+            repos = Sys.getenv("R_SNAPSHOT"))'
+          R_LIBS="$RUNNER_TEMP/rlib" Rscript -e 'library(rsconnect); library(shiny);
+            cat("rsconnect", format(packageVersion("rsconnect")), "shiny", format(packageVersion("shiny")), "\n")'
           printf '#!/bin/sh\nR_LIBS=%s exec %s "$@"\n' "$RUNNER_TEMP/rlib" "$(command -v Rscript)" \
             > "$RUNNER_TEMP/rscript-connect"
           chmod +x "$RUNNER_TEMP/rscript-connect"
@@ -176,8 +183,12 @@ jobs:
       # The tests create files owned by other users and start processes in
       # their own groups, so they run as root. They build real Python and R
       # environments and need the network.
+      # Only this step runs the tests of the real clients: they fail here,
+      # not skip, when a client is missing.
       - name: Test
-        run: sudo --preserve-env=OPENSEAT_SKIP_HOST_TESTS,OPENSEAT_TEST_QUARTO,OPENSEAT_TEST_PANDOC,OPENSEAT_TEST_DEX,OPENSEAT_RSCONNECT,OPENSEAT_RSCRIPT,NODE_PATH,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" "$(which cargo)" test --workspace --locked
+        env:
+          OPENSEAT_REQUIRE_CLIENTS: "1"
+        run: sudo --preserve-env=OPENSEAT_SKIP_HOST_TESTS,OPENSEAT_REQUIRE_CLIENTS,OPENSEAT_TEST_QUARTO,OPENSEAT_TEST_PANDOC,OPENSEAT_TEST_DEX,OPENSEAT_RSCONNECT,OPENSEAT_RSCRIPT,NODE_PATH,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" "$(which cargo)" test --workspace --locked
       - name: Test the Hub without the Connect extension
         run: sudo --preserve-env=OPENSEAT_SKIP_HOST_TESTS,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" "$(which cargo)" test -p openseat-hub --no-default-features --locked --lib --test in_process --test foreign_bundles
       - name: dex's log

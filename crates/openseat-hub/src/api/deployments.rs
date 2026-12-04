@@ -311,10 +311,13 @@ pub async fn log(
     let id = deployment.id;
     if !query.follow.unwrap_or(false) {
         // Bounded: a reader that wants more asks again after the last id.
+        // On a thread for blocking work; the start is found without
+        // reading what is before it.
         let frames = app
             .deployer
             .logs()
-            .read_bounded(id, after, MAX_UNFOLLOWED_BYTES)
+            .read_page(id, after, MAX_UNFOLLOWED_BYTES)
+            .await
             .iter()
             .map(|record| record.to_frame())
             .collect();

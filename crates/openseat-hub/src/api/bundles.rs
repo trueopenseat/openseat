@@ -1,12 +1,15 @@
 //! `POST /spaces/{name}/bundles`: the archive is unpacked as it arrives.
+//!
+//! The uploads are bounded in number, time and pace as
+//! [`super::uploads`] says, with places of their own.
 
-use super::{ApiResult, Caller, Role, invalid, json_response, space_for};
+use super::uploads::Pace;
+use super::{ApiResult, Caller, Role, json_response, space_for};
 use crate::state::App;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
-use http_body_util::BodyExt;
 use openseat_types::api::bundles::Bundle;
 use openseat_types::api::tokens::Needed;
 use openseat_types::error::BundleRejection;
@@ -42,16 +45,18 @@ pub async fn upload(
     if declared.is_some_and(|length| length > limit) {
         return Err(too_large(limit));
     }
-    let mut upload = app.deployer.bundles().begin(granted.space.id);
+    // The place is held until the thread that unpacks the archive ends.
+    let slot = Arc::new(app.bundle_uploads.open(caller.user_id())?);
+    let limits = app.bundle_uploads.limits();
+    let mut upload = app
+        .deployer
+        .bundles()
+        .begin_holding(granted.space.id, Arc::clone(&slot));
+    let mut pace = Pace::new(limits);
     let mut body = body;
     let mut received: u64 = 0;
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|_| {
-            invalid("The upload ended before the whole bundle arrived; send it again.")
-        })?;
-        let Ok(chunk) = frame.into_data() else {
-            continue;
-        };
+    // Dropping the upload on an error discards what arrived.
+    while let Some(chunk) = pace.next(&mut body).await.map_err(|e| e.error(&limits))? {
         received += chunk.len() as u64;
         if received > limit {
             return Err(too_large(limit));

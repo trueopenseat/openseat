@@ -41,6 +41,11 @@ const OPENSEAT_REQUEST_ID: HeaderName = HeaderName::from_static(request_id::HEAD
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// What a connection the Hub closes reads at most of what the client still
+/// sends, and for how long. See [`Lingering`].
+pub const LINGER_BYTES: u64 = 64 * 1024 * 1024;
+pub const LINGER_TIME: Duration = Duration::from_secs(10);
+
 /// What serves every connection.
 pub struct Server {
     pub app: Arc<App>,
@@ -441,6 +446,128 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
     }
 }
 
+/// A connection that closes politely. The HTTP library closes a
+/// connection whose request body it did not read to the end, as after an
+/// upload refused before its body; a socket closed with bytes unread is
+/// reset by the system, and a client that sends its whole body before it
+/// reads loses the answer it was sent. So once the library has shut the
+/// sending side (the client sees the end of the answer), what the client
+/// still sends is read and dropped on a task of its own, at most
+/// [`LINGER_BYTES`] for at most [`LINGER_TIME`], before the socket is
+/// closed.
+struct Lingering<I: AsyncRead + Unpin + Send + 'static> {
+    io: Option<I>,
+    /// Whether the sending side was shut.
+    shut: bool,
+}
+
+impl<I: AsyncRead + Unpin + Send + 'static> Lingering<I> {
+    fn new(io: I) -> Self {
+        Self {
+            io: Some(io),
+            shut: false,
+        }
+    }
+
+    fn io(&mut self) -> std::io::Result<&mut I> {
+        self.io
+            .as_mut()
+            .ok_or_else(|| std::io::ErrorKind::NotConnected.into())
+    }
+}
+
+impl<I: AsyncRead + Unpin + Send + 'static> AsyncRead for Lingering<I> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.io() {
+            Ok(io) => std::pin::Pin::new(io).poll_read(cx, buf),
+            Err(e) => std::task::Poll::Ready(Err(e)),
+        }
+    }
+}
+
+impl<I: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for Lingering<I> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.io() {
+            Ok(io) => std::pin::Pin::new(io).poll_write(cx, buf),
+            Err(e) => std::task::Poll::Ready(Err(e)),
+        }
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.io() {
+            Ok(io) => std::pin::Pin::new(io).poll_write_vectored(cx, bufs),
+            Err(e) => std::task::Poll::Ready(Err(e)),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.as_ref().is_some_and(AsyncWrite::is_write_vectored)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.io() {
+            Ok(io) => std::pin::Pin::new(io).poll_flush(cx),
+            Err(e) => std::task::Poll::Ready(Err(e)),
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let polled = match self.io() {
+            Ok(io) => std::pin::Pin::new(io).poll_shutdown(cx),
+            Err(e) => return std::task::Poll::Ready(Err(e)),
+        };
+        if matches!(polled, std::task::Poll::Ready(Ok(()))) {
+            self.shut = true;
+        }
+        polled
+    }
+}
+
+impl<I: AsyncRead + Unpin + Send + 'static> Drop for Lingering<I> {
+    fn drop(&mut self) {
+        let Some(io) = self.io.take() else { return };
+        if !self.shut {
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(linger(io));
+        }
+    }
+}
+
+/// Reads and drops what the client still sends, until it closes its side,
+/// [`LINGER_BYTES`] are read or [`LINGER_TIME`] is over.
+async fn linger<I: AsyncRead + Unpin>(mut io: I) {
+    use tokio::io::AsyncReadExt;
+    let deadline = tokio::time::Instant::now() + LINGER_TIME;
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut read = 0u64;
+    while read < LINGER_BYTES {
+        match tokio::time::timeout_at(deadline, io.read(&mut buffer)).await {
+            Ok(Ok(n)) if n > 0 => read += n as u64,
+            _ => return,
+        }
+    }
+}
+
 async fn connection<I>(
     server: Arc<Server>,
     io: I,
@@ -452,7 +579,7 @@ async fn connection<I>(
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     // The guard sees the bytes before the HTTP library does.
-    let (guarded, watch) = Guarded::new(io);
+    let (guarded, watch) = Guarded::new(Lingering::new(io));
     let info = ConnInfo::new(peer, tls)
         .server_name(server_name)
         .framing(watch);

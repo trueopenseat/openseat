@@ -88,6 +88,14 @@ host_instances = 200
 # Largest bundle accepted.
 bundle_size = "1GiB"
 bundle_files = 50000
+# Uploads of bundles: of one user at once and of everyone at once, for
+# each kind (bundles of this Hub; archives of other programs), the
+# longest one may take, and the least it must send in each minute after
+# its first. A slower upload is ended with `request.timeout`.
+uploads_per_user = 2
+concurrent_uploads = 32
+upload_time = "30m"
+upload_min_per_minute = "64KiB"
 # Runs of scripts and documents: across the server at once, of one space
 # at once, and waiting for one space.
 concurrent_runs = 4

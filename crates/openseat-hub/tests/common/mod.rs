@@ -1021,3 +1021,20 @@ pub fn computed_by_shiny_at(hub: &Hub, host: &str, base: &str, jar: &Jar, n: u32
         answer.unwrap_or_else(|| panic!("the application sent no computed value; it sent {seen:?}"))
     })
 }
+
+/// The program a variable names, for a test of a real client. Without the
+/// variable the test skips and says so, except where
+/// `OPENSEAT_REQUIRE_CLIENTS=1` says the clients are installed (CI's test
+/// step): there it fails, so that a client lost from CI is never a silent
+/// skip.
+pub fn client_program(variable: &str, what: &str) -> Option<std::ffi::OsString> {
+    if let Some(program) = std::env::var_os(variable) {
+        return Some(program);
+    }
+    assert!(
+        std::env::var("OPENSEAT_REQUIRE_CLIENTS").as_deref() != Ok("1"),
+        "{variable} does not name {what}, and OPENSEAT_REQUIRE_CLIENTS=1 requires it"
+    );
+    eprintln!("SKIPPED: {variable} does not name {what}");
+    None
+}
