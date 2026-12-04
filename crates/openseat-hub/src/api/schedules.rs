@@ -53,7 +53,7 @@ pub async fn pause(
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
     Ok(ok(&app
         .deployer
-        .pause_schedule(granted.space.id, true)
+        .pause_schedule(granted.space.id, caller.user_id(), true)
         .await?))
 }
 
@@ -65,6 +65,6 @@ pub async fn resume(
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
     Ok(ok(&app
         .deployer
-        .pause_schedule(granted.space.id, false)
+        .pause_schedule(granted.space.id, caller.user_id(), false)
         .await?))
 }

@@ -556,21 +556,40 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(())
     }
 
-    /// Pauses or resumes the schedule. Firings while it is paused are not
-    /// made up afterwards. A deployment does not change it.
+    /// Pauses or resumes the schedule, as `user`, and records
+    /// `schedule.paused` or `schedule.resumed` with them when the state
+    /// changes. Firings while it is paused are not made up afterwards. A
+    /// deployment does not change it.
     ///
     /// Errors: `schedule.not_set`.
-    pub async fn pause_schedule(&self, space_id: SpaceId, paused: bool) -> Result<ScheduleView> {
+    pub async fn pause_schedule(
+        &self,
+        space_id: SpaceId,
+        user: UserId,
+        paused: bool,
+    ) -> Result<ScheduleView> {
         let space = self.space(space_id).await?;
-        if space.settings.job.schedule.is_none()
-            || self
-                .inner
-                .store
-                .set_schedule_paused(space_id, paused, self.now())
-                .await?
-                .is_none()
-        {
+        let store = &self.inner.store;
+        let before = match space.settings.job.schedule {
+            Some(_) => store.schedule(space_id).await?,
+            None => None,
+        };
+        let Some(before) = before else {
             return Err(not_set(&space));
+        };
+        let Some(after) = store
+            .set_schedule_paused(space_id, paused, self.now())
+            .await?
+        else {
+            return Err(not_set(&space));
+        };
+        if before.paused != paused && after.revision != before.revision {
+            let kind = if paused {
+                "schedule.paused"
+            } else {
+                "schedule.resumed"
+            };
+            self.event(kind, space_id, Some(user), None, json!({}));
         }
         self.schedule_of(space_id).await
     }

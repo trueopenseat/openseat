@@ -479,4 +479,18 @@ fn a_settings_patch_keeps_the_schedule_its_mark_and_its_pause() {
     assert_eq!(w.schedule_row(SPACE).unwrap(), after);
     let shown = w.api("GET", &path, None).json();
     assert_eq!(shown["schedule"], "0 7 * * 1-5");
+
+    // Pausing and resuming show in `openseat events` with who did it.
+    let reply = w.api("POST", &format!("{path}/resume"), None);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let ran = w.cli(&dir, &["events"]);
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    for kind in ["schedule.paused", "schedule.resumed"] {
+        let line = ran
+            .stdout
+            .lines()
+            .find(|line| line.contains(kind))
+            .unwrap_or_else(|| panic!("no {kind}:\n{}", ran.all()));
+        assert!(line.contains("admin"), "{line}");
+    }
 }

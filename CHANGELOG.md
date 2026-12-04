@@ -1054,6 +1054,8 @@ Changed after the review:
   schedule with its mark and pause, and a schedule set there skipped the
   checks and the event `schedule.changed`. A schedule is now set only by
   a deployment and by `PUT .../schedule`.
+- Pausing and resuming record `schedule.paused` and `schedule.resumed`
+  with the user, shown by `openseat events`.
 
 ### Not in this state
 

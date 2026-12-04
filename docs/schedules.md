@@ -142,7 +142,9 @@ the last firing dealt with instead, so changing a schedule and changing it
 back does not start a firing again.
 
 `--pause` stops firings until `--resume`. Firings while paused are not made
-up afterwards and leave no event. A deployment keeps a pause.
+up afterwards and leave no event. A deployment keeps a pause. Any
+collaborator can pause and resume; each records `schedule.paused` or
+`schedule.resumed` with who did it, shown by `openseat events`.
 
 `openseat schedule` shows the fields, the zone, `missed`, the state
 (`active`, `paused` or `waiting`), the next five firing times with their

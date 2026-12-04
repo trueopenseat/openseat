@@ -474,14 +474,22 @@ async fn a_paused_schedule_fires_nothing_and_makes_nothing_up_after_resuming() {
             ),
         )
         .await;
-        let shown = hub.deployer.pause_schedule(space.id, true).await.unwrap();
+        let shown = hub
+            .deployer
+            .pause_schedule(space.id, hub.user, true)
+            .await
+            .unwrap();
         assert_eq!(shown.state, ScheduleState::Paused);
         for hour in ["07", "08", "09"] {
             pass_to(&hub, ms(&format!("2026-12-01T{hour}:00:01Z")));
             assert!(tick(&hub).await.started.is_empty());
         }
         pass_to(&hub, ms("2026-12-01T09:30:00Z"));
-        let shown = hub.deployer.pause_schedule(space.id, false).await.unwrap();
+        let shown = hub
+            .deployer
+            .pause_schedule(space.id, hub.user, false)
+            .await
+            .unwrap();
         assert_eq!(shown.state, ScheduleState::Active);
         let report = tick(&hub).await;
         assert!(report.started.is_empty(), "{missed:?}");
@@ -492,6 +500,26 @@ async fn a_paused_schedule_fires_nothing_and_makes_nothing_up_after_resuming() {
         // after resuming starts.
         pass_to(&hub, ms("2026-12-01T10:00:01Z"));
         assert_eq!(tick(&hub).await.started.len(), 1);
+        // Pausing and resuming are recorded with who did it; asking for
+        // the state the schedule is in records nothing.
+        hub.deployer
+            .pause_schedule(space.id, hub.user, false)
+            .await
+            .unwrap();
+        let recorded: Vec<_> = hub
+            .events
+            .all()
+            .into_iter()
+            .filter(|e| e.kind == "schedule.paused" || e.kind == "schedule.resumed")
+            .map(|e| (e.kind, e.actor_id))
+            .collect();
+        assert_eq!(
+            recorded,
+            [
+                ("schedule.paused".to_owned(), Some(hub.user)),
+                ("schedule.resumed".to_owned(), Some(hub.user)),
+            ]
+        );
     }
 }
 
@@ -500,7 +528,10 @@ async fn a_deployment_keeps_a_pause() {
     let hub = Hub::new().await;
     set_wall(&hub, ms("2026-12-01T06:50:00Z"));
     let space = script(&hub, "hourly", "schedule = \"0 * * * *\"\n").await;
-    hub.deployer.pause_schedule(space.id, true).await.unwrap();
+    hub.deployer
+        .pause_schedule(space.id, hub.user, true)
+        .await
+        .unwrap();
     deploy(&hub, space.id, "hourly", "schedule = \"0 * * * *\"\n").await;
     assert_eq!(
         hub.deployer.schedule_of(space.id).await.unwrap().state,
@@ -681,7 +712,7 @@ async fn the_api_sets_clears_and_refuses_schedules() {
     );
     assert_eq!(
         hub.deployer
-            .pause_schedule(space.id, true)
+            .pause_schedule(space.id, hub.user, true)
             .await
             .unwrap_err()
             .code,
@@ -974,10 +1005,16 @@ async fn resuming_without_a_look_during_the_pause_starts_no_firing_of_it() {
     )
     .await;
     tick(&hub).await;
-    hub.deployer.pause_schedule(space.id, true).await.unwrap();
+    hub.deployer
+        .pause_schedule(space.id, hub.user, true)
+        .await
+        .unwrap();
     // No look while paused: 07:00 and 08:00 pass.
     pass_to(&hub, ms("2026-12-01T08:00:30Z"));
-    hub.deployer.pause_schedule(space.id, false).await.unwrap();
+    hub.deployer
+        .pause_schedule(space.id, hub.user, false)
+        .await
+        .unwrap();
     let report = tick(&hub).await;
     assert!(report.started.is_empty(), "{report:?}");
     assert_eq!(report.missed, 0);
