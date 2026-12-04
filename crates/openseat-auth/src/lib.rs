@@ -588,6 +588,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .map_err(db)?;
         store.delete_expired_saml_rows(now).await.map_err(db)?;
         self.record_passed_refusal_counts();
+        self.record_passed_host_refusal_counts();
         Ok(())
     }
 
@@ -630,7 +631,7 @@ pub(crate) fn db(e: StoreError) -> Error {
 pub fn sign_in_outcome(result: std::result::Result<(), ErrorCode>) -> &'static str {
     match result {
         Ok(()) => "succeeded",
-        Err(ErrorCode::AuthThrottled) => "throttled",
+        Err(ErrorCode::AuthThrottled | ErrorCode::AuthBusy) => "throttled",
         Err(ErrorCode::AuthProviderUnavailable | ErrorCode::StorageDatabaseUnavailable) => {
             "unavailable"
         }

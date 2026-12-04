@@ -1,7 +1,8 @@
 //! `POST /auth/token` and `POST /auth/password`: the CLI's sign-in.
 
 use super::{
-    ApiResult, Ctx, Json, authenticate, bearer, ctx_of, invalid, no_content, ok, parse_json,
+    ApiResult, Ctx, HostTransport, Json, authenticate, bearer, ctx_of, invalid, no_content, ok,
+    parse_json,
 };
 use crate::state::App;
 use axum::extract::{FromRequestParts, State};
@@ -24,13 +25,17 @@ impl<S: Sync> FromRequestParts<S> for Ctx {
 pub async fn token(
     State(app): State<Arc<App>>,
     ctx: Ctx,
+    HostTransport(transport): HostTransport,
+    headers: HeaderMap,
     Json(mut request): Json<TokenRequest>,
 ) -> ApiResult<Response> {
     let issued = if request.provider.is_some() {
         // A host account (stage 3c): the password goes to `openseat-pam`,
-        // and the auth crate counts the attempt under the provider's id.
+        // and the auth crate counts the attempt under the provider's id. A
+        // valid token of the account, sent along, stands for the cookie of
+        // a known browser.
         app.auth
-            .exchange_host_password(&request, ctx.client, ctx.https)
+            .exchange_host_password(&request, ctx.client, transport, bearer(&headers))
             .await
     } else {
         let issued = app.auth.exchange_password(&request, ctx.client).await;

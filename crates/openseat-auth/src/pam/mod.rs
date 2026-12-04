@@ -4,15 +4,17 @@
 //!
 //! Before the program is asked, the Hub answers what it already knows to
 //! refuse: a request that did not come over HTTPS, a name the program
-//! would refuse, an empty password, and every attempt its throttles hold
-//! back. A password is never logged, never stored, and never part of an
-//! error or an event.
+//! would refuse, an empty password, a second check of a name or too many
+//! of an address while others are being checked, and every attempt its
+//! throttles hold back. A password is never logged, never stored, and
+//! never part of an error or an event.
 
 pub mod client;
 pub mod known;
 #[cfg(test)]
 mod tests;
 
+use crate::limit::EventCap;
 use crate::local::POLICY;
 use crate::provider::{External, ExternalIdentity};
 use crate::session::SignIn;
@@ -29,10 +31,11 @@ use openseat_types::api::auth::{TokenRequest, TokenResponse};
 use openseat_types::api::tokens::TokenScope;
 use openseat_types::config::{ProviderConfig, ProviderKind};
 use openseat_types::event::Event;
+use openseat_types::id::{SessionId, UserId};
 use openseat_types::pam_protocol::{self, Account, limits};
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Mutex, OnceLock};
 
@@ -49,8 +52,35 @@ pub const ADDRESS_POLICY: AttemptPolicy = AttemptPolicy {
     first_delay: SECOND,
     max_delay: 5 * MINUTE,
 };
-/// Beyond the budget, one attempt every this long for the whole provider.
+/// Beyond the budget, attempts from browsers not known to the account are
+/// admitted through a token bucket for the whole provider: one more every
+/// this long...
 pub const BUDGET_PACE: Millis = 10 * SECOND;
+/// ...and at most this many at once.
+pub const BUDGET_BURST: i64 = 5;
+/// Failed attempts an hour, for one name, by browsers known to the
+/// account and by the password typed again for the `admin` scope. Beyond
+/// them the per-name counter applies to those too, until the hour ends.
+pub const KNOWN_FREE_FAILURES: i64 = 30;
+/// Wrong host passwords typed again for the `admin` scope within one
+/// sign-in session; the last of them ends the session.
+pub const AGAIN_FAILURES: i64 = 5;
+/// Sign-ins from one address (IPv6 by /64) the Hub checks at once. Of one
+/// name, it checks one at a time.
+pub const IN_FLIGHT_PER_ADDRESS: usize = 4;
+/// What a busy answer asks the client to wait.
+pub const BUSY_RETRY_SECONDS: i64 = 5;
+/// At most this many events of refusals the Hub answers without the
+/// program (a name it would refuse, a throttled attempt), per provider and
+/// minute; the others are counted in one `sign_in.refused_suppressed`.
+pub const REFUSAL_EVENTS_PER_MINUTE: u32 = 10;
+/// A count that never delays: the budget and the counts of known askers
+/// and of the password typed again, which other rules read.
+const COUNT_ONLY: AttemptPolicy = AttemptPolicy {
+    free_failures: i64::MAX,
+    first_delay: 0,
+    max_delay: 0,
+};
 /// The most distinct names and addresses the budget's event counts.
 const MAX_DISTINCT: usize = 100_000;
 /// The address of the counters that are not of one address.
@@ -63,7 +93,91 @@ pub(crate) struct Host {
     pub(crate) client: Client,
     budget: u32,
     hour: Mutex<BudgetHour>,
+    /// Admits attempts beyond the budget.
+    bucket: Mutex<Bucket>,
+    /// The names and addresses whose sign-ins are being checked.
+    flight: Mutex<Flight>,
+    /// Caps the events of refusals answered without the program.
+    events: EventCap,
     metrics: OnceLock<Metrics>,
+}
+
+/// How the request that carries a host password reached the Hub, as the
+/// hub works it out (S3C-22).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    /// Over HTTPS: the listener's TLS, or a trusted proxy that says so.
+    Https,
+    /// Over plain HTTP straight from this machine: the connection's peer
+    /// is a loopback address, the request carries no forwarding header,
+    /// and the Hub's host name is a loopback name.
+    Local,
+    /// Over plain HTTP from anywhere else, or through a proxy.
+    Plain,
+}
+
+impl Transport {
+    fn carries_passwords(self) -> bool {
+        self != Transport::Plain
+    }
+}
+
+/// The token bucket beyond the budget, in milliseconds of
+/// [`BUDGET_PACE`]: one attempt takes a whole pace. Kept in memory: after
+/// a restart the bucket is full.
+#[derive(Default)]
+struct Bucket {
+    level: Millis,
+    at: Option<Millis>,
+}
+
+impl Bucket {
+    /// Takes one attempt, or says how long until one is there.
+    fn take(&mut self, now: Millis) -> std::result::Result<(), Millis> {
+        let full = BUDGET_BURST * BUDGET_PACE;
+        let level = match self.at {
+            None => full,
+            Some(at) => (self.level + (now - at).max(0)).min(full),
+        };
+        self.at = Some(now.max(self.at.unwrap_or(now)));
+        if level >= BUDGET_PACE {
+            self.level = level - BUDGET_PACE;
+            Ok(())
+        } else {
+            self.level = level;
+            Err(BUDGET_PACE - level)
+        }
+    }
+}
+
+/// What is being checked at the program.
+#[derive(Default)]
+struct Flight {
+    /// Names in lower case.
+    names: HashSet<String>,
+    /// Counted addresses, with how many of their sign-ins.
+    addresses: HashMap<IpAddr, usize>,
+}
+
+/// A place in [`Flight`], given up when it is dropped: when the answer is
+/// in, or the request was abandoned.
+struct InFlight<'a> {
+    host: &'a Host,
+    name: String,
+    addr: IpAddr,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        let mut flight = self.host.flight.lock().unwrap_or_else(|e| e.into_inner());
+        flight.names.remove(&self.name);
+        if let Some(count) = flight.addresses.get_mut(&self.addr) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                flight.addresses.remove(&self.addr);
+            }
+        }
+    }
 }
 
 /// What the event of an exceeded budget reports, for the current hour.
@@ -89,8 +203,36 @@ impl Host {
             client: Client::new(config.pam_socket()),
             budget: config.failure_budget(),
             hour: Mutex::new(BudgetHour::default()),
+            bucket: Mutex::new(Bucket::default()),
+            flight: Mutex::new(Flight::default()),
+            events: EventCap::default(),
             metrics: OnceLock::new(),
         })
+    }
+
+    /// A place for a sign-in of `name` (in lower case) from `addr`, if
+    /// neither is busy.
+    fn enter(&self, name: &str, addr: IpAddr) -> Option<InFlight<'_>> {
+        let mut flight = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+        let of_addr = flight.addresses.get(&addr).copied().unwrap_or(0);
+        if flight.names.contains(name) || of_addr >= IN_FLIGHT_PER_ADDRESS {
+            return None;
+        }
+        flight.names.insert(name.to_owned());
+        *flight.addresses.entry(addr).or_insert(0) += 1;
+        Some(InFlight {
+            host: self,
+            name: name.to_owned(),
+            addr,
+        })
+    }
+
+    /// Takes an attempt from the bucket beyond the budget.
+    fn take(&self, now: Millis) -> std::result::Result<(), Millis> {
+        self.bucket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(now)
     }
 
     /// Counts a sign-in with a host account in `openseat.sign_in.attempts`,
@@ -103,15 +245,7 @@ impl Host {
         }
     }
 
-    fn budget_policy(&self) -> AttemptPolicy {
-        AttemptPolicy {
-            free_failures: i64::from(self.budget),
-            first_delay: BUDGET_PACE,
-            max_delay: BUDGET_PACE,
-        }
-    }
-
-    /// Notes an attempt from an unknown browser for the budget's event.
+    /// Notes a failure from an unknown browser for the budget's event.
     /// Returns the counts to report when the budget has just been used up
     /// for the first time this hour.
     fn note(&self, now: Millis, name: &str, addr: IpAddr, failures: i64) -> Option<(usize, usize)> {
@@ -146,14 +280,47 @@ pub struct HostSignIn {
     pub known_cookie: String,
 }
 
+/// What becomes of the cookie of a known browser at sign-out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KnownCookie {
+    /// It names none of the account's host identities: left as it is.
+    Keep,
+    /// It named only the account's: removed.
+    Clear,
+    /// The other entries, sealed again.
+    Set(String),
+}
+
 /// Who asks the program, and how the throttles treat them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Asker {
     /// A sign-in from a browser not known to the account.
     Unknown,
-    /// A sign-in from a browser known to the account, or the password
-    /// typed again by a signed-in person for the `admin` scope.
+    /// A sign-in from a browser known to the account, or a password
+    /// exchange that carries a valid token of the account.
     Known,
+    /// The password typed again by a signed-in person for the `admin`
+    /// scope, in this session.
+    Again(Option<SessionId>),
+}
+
+impl Asker {
+    fn is_known(self) -> bool {
+        self != Asker::Unknown
+    }
+}
+
+/// What a counter in `login_attempts` is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Counter {
+    /// A name from one address.
+    NameAddress,
+    /// An address with any name.
+    Address,
+    /// A name from any address.
+    Name,
+    /// The provider's failures in the current hour.
+    Budget,
 }
 
 /// The subject of a host identity: the uid and the name together
@@ -188,6 +355,19 @@ fn throttled(wait: Millis) -> Error {
     .with_detail(json!({ "retry_after_seconds": seconds }))
 }
 
+/// A wait beyond the provider's budget.
+fn slowed(wait: Millis) -> Error {
+    let seconds = (wait.max(0) + SECOND - 1) / SECOND;
+    Error::new(
+        ErrorCode::AuthThrottled,
+        format!(
+            "Sign-in with host accounts is being slowed down because of many failed attempts. \
+             Wait {seconds} seconds and try again."
+        ),
+    )
+    .with_detail(json!({ "retry_after_seconds": seconds }))
+}
+
 fn plain_http() -> Error {
     Error::new(
         ErrorCode::RequestInvalid,
@@ -197,11 +377,44 @@ fn plain_http() -> Error {
 
 fn busy() -> Error {
     Error::new(
-        ErrorCode::AuthThrottled,
+        ErrorCode::AuthBusy,
         "Too many sign-ins with host accounts are being checked at the moment. Wait a few \
          seconds and try again.",
     )
-    .with_detail(json!({ "retry_after_seconds": 5 }))
+    .with_detail(json!({ "retry_after_seconds": BUSY_RETRY_SECONDS }))
+}
+
+/// A second check of a name, or one too many of an address, while others
+/// are being checked. Nothing is counted.
+fn checking() -> Error {
+    Error::new(
+        ErrorCode::AuthBusy,
+        "A sign-in with this host account, or several from your address, are being checked at \
+         the moment. Wait a few seconds and try again.",
+    )
+    .with_detail(json!({ "retry_after_seconds": BUSY_RETRY_SECONDS }))
+}
+
+/// What a visitor and an API caller are told when the program cannot be
+/// used. The reason goes to the Hub's log only: it names the socket.
+fn unavailable() -> Error {
+    Error::new(
+        ErrorCode::AuthProviderUnavailable,
+        "Sign-in with host accounts is not available at the moment. Try again later. Existing \
+         sessions and tokens keep working.",
+    )
+}
+
+/// The session in which the host password was typed wrong again too
+/// often.
+fn session_ended() -> Error {
+    Error::new(
+        ErrorCode::AuthInvalidCredentials,
+        format!(
+            "The host password was wrong {AGAIN_FAILURES} times. This sign-in session has \
+             ended; sign in again."
+        ),
+    )
 }
 
 /// A group name the Hub takes from the program: the program's answer is
@@ -235,16 +448,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// `POST /auth/signin/<id>`: signs in with a host account. `known` is
     /// the value of the browser's cookie of a known browser, if any;
-    /// `https` whether the request came over HTTPS, as the hub worked it
+    /// `transport` how the request reached the Hub, as the hub worked it
     /// out. The answer carries the cookie's new value.
-    #[allow(clippy::too_many_arguments)]
     pub async fn sign_in_with_host_password(
         &self,
         provider_id: &str,
         username: &str,
         password: &str,
         client_addr: IpAddr,
-        https: bool,
+        transport: Transport,
         known: Option<&str>,
     ) -> Result<HostSignIn> {
         let (provider, host) = self.host_provider(provider_id)?;
@@ -253,6 +465,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
             let entries = known
                 .map(|value| known::open(&self.inner.sealer, value, now))
                 .unwrap_or_default();
+            let asker = if self.is_known(provider, username, &entries).await? {
+                Asker::Known
+            } else {
+                Asker::Unknown
+            };
             let (user, subject) = self
                 .host_sign_in(
                     provider,
@@ -260,8 +477,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     username,
                     password,
                     client_addr,
-                    https,
-                    &entries,
+                    transport,
+                    asker,
                 )
                 .await?;
             // A host account's session ends by `auth.session_max` alone:
@@ -285,16 +502,24 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// `POST /auth/token` with `provider`: a token for a host account, as
     /// [`Auth::exchange_password`] gives one for a local account. The CLI
-    /// has no cookie of a known browser.
+    /// has no cookie of a known browser: `bearer`, the token the request
+    /// came with, stands for it when it is a valid token of an account
+    /// linked to the typed name.
     pub async fn exchange_host_password(
         &self,
         request: &TokenRequest,
         client_addr: IpAddr,
-        https: bool,
+        transport: Transport,
+        bearer: Option<&str>,
     ) -> Result<TokenResponse> {
         let provider_id = request.provider.as_deref().unwrap_or_default();
         let (provider, host) = self.host_provider(provider_id)?;
         let result = async {
+            let asker = if self.token_knows(provider, &request.username, bearer).await {
+                Asker::Known
+            } else {
+                Asker::Unknown
+            };
             let (user, _) = self
                 .host_sign_in(
                     provider,
@@ -302,10 +527,19 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     &request.username,
                     &request.password,
                     client_addr,
-                    https,
-                    &[],
+                    transport,
+                    asker,
                 )
-                .await?;
+                .await
+                .map_err(|mut e| {
+                    if e.code == ErrorCode::AuthThrottled {
+                        e.message.push_str(
+                            " Signing in through the browser still works: run `openseat login` \
+                             without `--password`.",
+                        );
+                    }
+                    e
+                })?;
             let mut scopes = vec![TokenScope::Read, TokenScope::DEPLOY, TokenScope::RUN];
             if request.admin {
                 // The password was typed just now.
@@ -368,12 +602,16 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// `admin` scope: the program must accept it for the name of the
     /// account's linked identity, and answer with that identity's subject.
     /// It takes a reserved place and is not held back by the per-name
-    /// counter, as for a known browser.
+    /// counter, as for a known browser, until the name's failures by known
+    /// askers pass [`KNOWN_FREE_FAILURES`]. The [`AGAIN_FAILURES`]th wrong
+    /// password in `session` ends it.
     pub(crate) async fn check_host_password_again(
         &self,
         user: &User,
         password: &str,
         client_addr: IpAddr,
+        transport: Transport,
+        session: Option<SessionId>,
     ) -> Result<()> {
         let refused = |why: &str| Error::new(ErrorCode::AuthForbidden, why.to_owned());
         let Some((identity, name)) = self.host_identity_of(user).await? else {
@@ -382,8 +620,6 @@ impl<S: Store + Clone + 'static> Auth<S> {
             ));
         };
         let (provider, host) = self.host_provider(&identity.provider)?;
-        // The page is reached only with a session cookie, which is set
-        // over HTTPS, or on a Hub that serves this machine alone.
         let account = self
             .ask_host(
                 provider,
@@ -391,8 +627,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 &name,
                 password,
                 client_addr,
-                true,
-                Asker::Known,
+                transport,
+                Asker::Again(session),
             )
             .await;
         let result = account.and_then(|account| {
@@ -419,17 +655,20 @@ impl<S: Store + Clone + 'static> Auth<S> {
         typed: &str,
         password: &str,
         client_addr: IpAddr,
-        https: bool,
-        entries: &[known::Entry],
+        transport: Transport,
+        asker: Asker,
     ) -> Result<(User, String)> {
         provider.usable()?;
-        let asker = if self.is_known(provider, typed, entries).await? {
-            Asker::Known
-        } else {
-            Asker::Unknown
-        };
         let account = self
-            .ask_host(provider, host, typed, password, client_addr, https, asker)
+            .ask_host(
+                provider,
+                host,
+                typed,
+                password,
+                client_addr,
+                transport,
+                asker,
+            )
             .await?;
         let groups: Vec<String> = account
             .groups
@@ -476,6 +715,51 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(linked
             .iter()
             .any(|identity| known::knows(entries, provider.id(), &identity.subject)))
+    }
+
+    /// Whether `token` is a valid token of an account linked under this
+    /// provider to the typed name: the CLI's stand-in for the cookie of a
+    /// known browser. Any failure means no.
+    async fn token_knows(&self, provider: &External, typed: &str, token: Option<&str>) -> bool {
+        let Some(token) = token else {
+            return false;
+        };
+        if !pam_protocol::valid_user_name(typed) {
+            return false;
+        }
+        let Ok(principal) = self.authenticate_bearer(token, None).await else {
+            return false;
+        };
+        let Ok(identities) = self.inner.store.list_identities(principal.user.id).await else {
+            return false;
+        };
+        identities
+            .iter()
+            .any(|i| i.provider == provider.id() && name_in(&i.subject) == Some(typed))
+    }
+
+    /// The cookie of a known browser after `user` signs out: the entries
+    /// of the user's host identities are taken out of it.
+    pub async fn known_after_sign_out(&self, user: UserId, value: &str) -> Result<KnownCookie> {
+        let Some(host) = &self.inner.pam else {
+            return Ok(KnownCookie::Keep);
+        };
+        let entries = known::open(&self.inner.sealer, value, self.now());
+        let identities = self.inner.store.list_identities(user).await.map_err(db)?;
+        let subjects: Vec<&str> = identities
+            .iter()
+            .filter(|i| i.provider == host.id)
+            .map(|i| i.subject.as_str())
+            .collect();
+        let before = entries.len();
+        let left = known::without(entries, &host.id, &subjects);
+        if left.len() == before {
+            return Ok(KnownCookie::Keep);
+        }
+        if left.is_empty() {
+            return Ok(KnownCookie::Clear);
+        }
+        known::sealed(&self.inner.sealer, &left).map(KnownCookie::Set)
     }
 
     /// Refuses with `auth.account_mismatch` an account whose uid or name
@@ -535,12 +819,12 @@ impl<S: Store + Clone + 'static> Auth<S> {
         typed: &str,
         password: &str,
         client_addr: IpAddr,
-        https: bool,
+        transport: Transport,
         asker: Asker,
     ) -> Result<Account> {
         // Before anything is looked at: a host password never crosses the
         // network in clear.
-        if !https && !client_addr.is_loopback() {
+        if !transport.carries_passwords() {
             return Err(plain_http());
         }
         // What the program would refuse is refused here, without a place
@@ -550,7 +834,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             || password.is_empty()
             || password.len() > limits::MAX_PASSWORD
         {
-            self.host_event("sign_in.failed", provider, typed, client_addr)
+            self.host_event("sign_in.failed", provider, typed, client_addr, true)
                 .await;
             return Err(wrong());
         }
@@ -559,42 +843,80 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let id = provider.id();
         let lower = typed.to_ascii_lowercase();
         let counted = crate::limit::counted_addr(client_addr);
+        // One check of a name at a time, and a few of an address: a second
+        // is answered at once and not counted.
+        let Some(_flight) = host.enter(&lower, counted) else {
+            return Err(checking());
+        };
+        let hour = now / HOUR;
+        let known_key = format!("host-known:{id}:{lower}:{hour}");
+        let budget_key = format!("host-budget:{id}:{hour}");
+        // A known asker passes the per-name counter until the name's
+        // failures by known askers this hour are used up.
+        let name_counted = match asker {
+            Asker::Unknown => true,
+            Asker::Known | Asker::Again(_) => {
+                self.failures(&known_key, ANY_ADDR).await? >= KNOWN_FREE_FAILURES
+            }
+        };
+        // Beyond the budget, an unknown asker needs a place in the bucket.
+        if asker == Asker::Unknown
+            && self.failures(&budget_key, ANY_ADDR).await? >= i64::from(host.budget)
+            && let Err(wait) = host.take(now)
+        {
+            self.host_event("sign_in.throttled", provider, typed, client_addr, true)
+                .await;
+            return Err(slowed(wait));
+        }
         let mut keys = vec![
-            (format!("host:{id}:{lower}"), counted, POLICY),
-            (format!("host-addr:{id}"), counted, ADDRESS_POLICY),
+            (
+                Counter::NameAddress,
+                format!("host:{id}:{lower}"),
+                counted,
+                POLICY,
+            ),
+            (
+                Counter::Address,
+                format!("host-addr:{id}"),
+                counted,
+                ADDRESS_POLICY,
+            ),
         ];
-        if asker == Asker::Unknown {
-            keys.push((format!("host-name:{id}:{lower}"), ANY_ADDR, NAME_POLICY));
+        if name_counted {
             keys.push((
-                format!("host-budget:{id}:{}", now / HOUR),
+                Counter::Name,
+                format!("host-name:{id}:{lower}"),
                 ANY_ADDR,
-                host.budget_policy(),
+                NAME_POLICY,
             ));
         }
-        let rows = match store.reserve_login_attempts(&keys, now).await.map_err(db)? {
+        if asker == Asker::Unknown {
+            keys.push((Counter::Budget, budget_key, ANY_ADDR, COUNT_ONLY));
+        }
+        let asked: Vec<_> = keys
+            .iter()
+            .map(|(_, key, addr, policy)| (key.clone(), *addr, *policy))
+            .collect();
+        let rows = match store
+            .reserve_login_attempts(&asked, now)
+            .await
+            .map_err(db)?
+        {
             LoginReservations::Allowed(rows) => rows,
             LoginReservations::Refused(row) => {
-                self.host_event("sign_in.throttled", provider, typed, client_addr)
+                self.host_event("sign_in.throttled", provider, typed, client_addr, true)
                     .await;
                 return Err(throttled(row.next_allowed_at - now));
             }
         };
-        if asker == Asker::Unknown
-            && let Some(budget) = rows.get(3)
-            && let Some((names, addresses)) = host.note(now, &lower, counted, budget.failures)
-        {
-            let mut event = Event::new("sign_in.failure_budget_exceeded", now);
-            event.detail = json!({
-                "provider": id, "count": budget.failures, "names": names,
-                "addresses": addresses,
-            });
-            self.record(event);
-            if let Some(metrics) = host.metrics.get() {
-                metrics.budget_exceeded(id);
-            }
-        }
+        let row_of = |counter: Counter| {
+            keys.iter()
+                .zip(&rows)
+                .find(|((c, ..), _)| *c == counter)
+                .map(|(_, row)| row)
+        };
         let priority = match asker {
-            Asker::Known => Priority::Known,
+            Asker::Known | Asker::Again(_) => Priority::Known,
             Asker::Unknown => Priority::Ordinary,
         };
         let (answer, waited) = host
@@ -606,28 +928,93 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
         match answer {
             Ok(account) => {
-                // A success clears the counts of the name, never those of
-                // the address or the budget: one valid account must not
-                // reset them between guesses.
-                store
-                    .delete_login_attempt(&keys[0].0, counted)
-                    .await
-                    .map_err(db)?;
-                store
-                    .delete_login_attempt(&format!("host-name:{id}:{lower}"), ANY_ADDR)
-                    .await
-                    .map_err(db)?;
+                // The program may accept a name for an account of another
+                // name (an alias): that account's own counters of a name
+                // hold it back too.
+                let account_lower = account.name.to_ascii_lowercase();
+                if account_lower != lower
+                    && let Some(wait) = self
+                        .name_delay(id, &account_lower, counted, name_counted, now)
+                        .await?
+                {
+                    self.host_event("sign_in.throttled", provider, typed, client_addr, true)
+                        .await;
+                    return Err(throttled(wait));
+                }
+                // A success clears the counts of the name. Of the address
+                // and the budget it gives back its own attempt and no more:
+                // one valid account must not reset them between guesses.
+                let names = if account_lower == lower {
+                    vec![&lower]
+                } else {
+                    vec![&lower, &account_lower]
+                };
+                for name in names {
+                    store
+                        .delete_login_attempt(&format!("host:{id}:{name}"), counted)
+                        .await
+                        .map_err(db)?;
+                    store
+                        .delete_login_attempt(&format!("host-name:{id}:{name}"), ANY_ADDR)
+                        .await
+                        .map_err(db)?;
+                }
+                for counter in [Counter::Address, Counter::Budget] {
+                    if let Some(row) = row_of(counter) {
+                        self.give_back(row, now).await?;
+                    }
+                }
                 Ok(account)
             }
             Err(Failure::Refused) => {
-                self.host_event("sign_in.failed", provider, typed, client_addr)
+                self.host_event("sign_in.failed", provider, typed, client_addr, false)
                     .await;
-                // A failure beyond a counter's free ones is answered as
-                // throttled, with the wait it started.
+                // The budget counts failures: its event names the names
+                // and addresses that failed.
+                if let Some(budget) = row_of(Counter::Budget)
+                    && let Some((names, addresses)) =
+                        host.note(now, &lower, counted, budget.failures)
+                {
+                    let mut event = Event::new("sign_in.failure_budget_exceeded", now);
+                    event.detail = json!({
+                        "provider": id, "count": budget.failures, "names": names,
+                        "addresses": addresses,
+                    });
+                    self.record(event);
+                    if let Some(metrics) = host.metrics.get() {
+                        metrics.budget_exceeded(id);
+                    }
+                }
+                if asker.is_known() {
+                    store
+                        .reserve_login_attempt(&known_key, ANY_ADDR, now, COUNT_ONLY)
+                        .await
+                        .map_err(db)?;
+                }
+                if let Asker::Again(Some(session)) = asker {
+                    let again = store
+                        .reserve_login_attempt(
+                            &format!("host-again:{session}"),
+                            ANY_ADDR,
+                            now,
+                            COUNT_ONLY,
+                        )
+                        .await
+                        .map_err(db)?;
+                    if let openseat_store::model::LoginReservation::Allowed(row) = again
+                        && row.failures >= AGAIN_FAILURES
+                    {
+                        self.sign_out(session).await?;
+                        return Err(session_ended());
+                    }
+                }
+                // A failure that started a counter's delay is answered as
+                // throttled, with the wait: the delay starts once a count
+                // reaches its free failures (`AttemptPolicy::delay_after`).
                 let delayed = rows
                     .iter()
-                    .zip(&keys)
-                    .filter(|(row, (_, _, policy))| row.failures > policy.free_failures)
+                    .zip(&asked)
+                    .filter(|(row, (_, _, policy))| row.failures >= policy.free_failures)
                     .map(|(row, _)| row.next_allowed_at)
                     .max();
                 match delayed {
@@ -640,51 +1027,164 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 for row in &rows {
                     self.give_back(row, now).await?;
                 }
-                match failure {
-                    Failure::Busy => Err(busy()),
-                    Failure::Versions { oldest, newest } => {
-                        Err(provider.unavailable(client::versions_differ(oldest, newest)))
-                    }
-                    Failure::Unavailable(why) => {
-                        Err(provider.unavailable(format!("openseat-pam did not answer: {why}")))
-                    }
-                    Failure::Refused => Err(wrong()),
-                }
+                let why = match failure {
+                    Failure::Busy => return Err(busy()),
+                    Failure::Refused => return Err(wrong()),
+                    Failure::Versions { oldest, newest } => client::versions_differ(oldest, newest),
+                    Failure::Unavailable(why) => format!("openseat-pam did not answer: {why}"),
+                };
+                // The reason names the socket: it is for the operator.
+                tracing::warn!(
+                    provider = id,
+                    "a sign-in with a host account could not be checked: {why}"
+                );
+                Err(unavailable())
             }
         }
     }
 
-    /// Takes one attempt off a count. If another attempt changed the row
-    /// meanwhile, it stays counted: that errs on the side of the delay.
+    /// The failures counted under a key, 0 when there is no row.
+    async fn failures(&self, key: &str, addr: IpAddr) -> Result<i64> {
+        Ok(self
+            .inner
+            .store
+            .login_attempt(key, addr)
+            .await
+            .map_err(db)?
+            .map_or(0, |row| row.failures))
+    }
+
+    /// The wait of a delay that runs on the counters of a name, if one
+    /// does: the name from this address, and from any address when that
+    /// counter applies.
+    async fn name_delay(
+        &self,
+        id: &str,
+        name: &str,
+        counted: IpAddr,
+        name_counted: bool,
+        now: Millis,
+    ) -> Result<Option<Millis>> {
+        let mut keys = vec![(format!("host:{id}:{name}"), counted, POLICY)];
+        if name_counted {
+            keys.push((format!("host-name:{id}:{name}"), ANY_ADDR, NAME_POLICY));
+        }
+        let mut wait = None;
+        for (key, addr, policy) in keys {
+            if let Some(row) = self
+                .inner
+                .store
+                .login_attempt(&key, addr)
+                .await
+                .map_err(db)?
+                && row.failures >= policy.free_failures
+                && now < row.next_allowed_at
+            {
+                wait = wait.max(Some(row.next_allowed_at - now));
+            }
+        }
+        Ok(wait)
+    }
+
+    /// Takes this request's own attempt off a count, and the delay it
+    /// started. If another attempt changed the row meanwhile, the count
+    /// is read again and one is taken off it, and the other attempt's
+    /// delay stays.
     async fn give_back(&self, row: &LoginAttempt, now: Millis) -> Result<()> {
-        let back = LoginAttempt {
+        let store = &self.inner.store;
+        let mut back = LoginAttempt {
             failures: row.failures.saturating_sub(1),
             next_allowed_at: row.next_allowed_at.min(now.max(row.updated_at)),
             updated_at: now,
             ..row.clone()
         };
-        match self.inner.store.put_login_attempt(&back).await {
-            Ok(_) | Err(StoreError::Conflict) => Ok(()),
-            Err(other) => Err(db(other)),
+        for _ in 0..3 {
+            match store.put_login_attempt(&back).await {
+                Ok(_) => return Ok(()),
+                Err(StoreError::Conflict) => {}
+                Err(other) => return Err(db(other)),
+            }
+            let Some(current) = store
+                .login_attempt(&row.user_name, row.client_addr)
+                .await
+                .map_err(db)?
+            else {
+                return Ok(());
+            };
+            back = LoginAttempt {
+                failures: current.failures.saturating_sub(1).max(0),
+                updated_at: now,
+                ..current
+            };
         }
+        // Still changing: it stays counted, which errs on the side of the
+        // delay.
+        Ok(())
+    }
+
+    /// Records the counts of refusal events held back in windows that
+    /// have passed. Part of [`Auth::sweep`].
+    pub(crate) fn record_passed_host_refusal_counts(&self) {
+        let Some(host) = &self.inner.pam else {
+            return;
+        };
+        let now = self.now();
+        for (provider, count) in host.events.passed(now, MINUTE) {
+            self.record_suppressed(&provider, count, now);
+        }
+    }
+
+    fn record_suppressed(&self, provider: &str, count: u64, now: Millis) {
+        self.record(
+            Event::new("sign_in.refused_suppressed", now)
+                .detail(json!({ "provider": provider, "count": count })),
+        );
     }
 
     /// `sign_in.failed` or `sign_in.throttled`. The typed name is recorded
     /// only when it is the name of a linked identity, and then as the
     /// account's name: what was typed into the name field may be a
-    /// password.
-    async fn host_event(&self, kind: &str, provider: &External, typed: &str, addr: IpAddr) {
-        let mut event = Event::new(kind, self.now());
+    /// password. The same look-ups are made for every name, so that the
+    /// time of a refusal does not tell a linked name. A `capped` event, of
+    /// a refusal the Hub answers without the program, is one of at most
+    /// [`REFUSAL_EVENTS_PER_MINUTE`] of the provider a minute.
+    async fn host_event(
+        &self,
+        kind: &str,
+        provider: &External,
+        typed: &str,
+        addr: IpAddr,
+        capped: bool,
+    ) {
+        let store = &self.inner.store;
+        let valid = pam_protocol::valid_user_name(typed);
+        let linked = store
+            .identities_conflicting(provider.id(), "", &format!(":{typed}"))
+            .await
+            .ok()
+            .and_then(|linked| linked.into_iter().next());
+        let user_id = linked.as_ref().map_or_else(UserId::new, |i| i.user_id);
+        let user = store.user(user_id).await.ok().flatten();
+        let now = self.now();
+        if capped {
+            let host = self.inner.pam.as_ref();
+            let allowed = host.map(|host| {
+                host.events
+                    .note(provider.id(), now, MINUTE, REFUSAL_EVENTS_PER_MINUTE)
+            });
+            if let Some(count) = allowed.and_then(|a| a.held_back) {
+                self.record_suppressed(provider.id(), count, now);
+            }
+            if allowed.is_some_and(|a| !a.record) {
+                return;
+            }
+        }
+        let mut event = Event::new(kind, now);
         event.source_addr = Some(addr);
         let mut detail = json!({ "by": provider.id() });
-        if pam_protocol::valid_user_name(typed)
-            && let Ok(linked) = self
-                .inner
-                .store
-                .identities_conflicting(provider.id(), "", &format!(":{typed}"))
-                .await
-            && let Some(identity) = linked.first()
-            && let Ok(Some(user)) = self.inner.store.user(identity.user_id).await
+        if valid
+            && linked.is_some()
+            && let Some(user) = user
         {
             event.actor_id = Some(user.id);
             detail["user"] = json!(user.name);

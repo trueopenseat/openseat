@@ -6,7 +6,7 @@ use super::client::{Client, Failure, Priority};
 use super::*;
 use crate::provider::ProviderSetup;
 use crate::testing::{Hub, T0, addr, config, hub_with};
-use openseat_store::repo::{GroupRepo, HostAccountRepo};
+use openseat_store::repo::{GroupRepo, HostAccountRepo, SessionRepo, TokenRepo, UserRepo};
 use openseat_types::pam_protocol::{Answer, Group, Request, decode_request, encode_answer};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -205,8 +205,31 @@ impl Hub {
         known: Option<&str>,
     ) -> Result<HostSignIn> {
         self.auth
-            .sign_in_with_host_password("host", name, password, addr(from), true, known)
+            .sign_in_with_host_password("host", name, password, addr(from), Transport::Https, known)
             .await
+    }
+
+    /// The count of a counter, 0 when it has no row.
+    async fn count(&self, key: &str, from: &str) -> i64 {
+        self.store
+            .login_attempt(key, addr(from))
+            .await
+            .unwrap()
+            .map_or(0, |row| row.failures)
+    }
+
+    async fn exchange(&self, name: &str, password: &str, bearer: Option<&str>) -> Result<String> {
+        let request = TokenRequest {
+            username: name.to_owned(),
+            password: password.to_owned(),
+            label: "laptop".to_owned(),
+            admin: false,
+            provider: Some("host".to_owned()),
+        };
+        self.auth
+            .exchange_host_password(&request, addr("198.51.100.7"), Transport::Https, bearer)
+            .await
+            .map(|issued| issued.token)
     }
 }
 
@@ -265,16 +288,20 @@ async fn a_wrong_password_is_refused_and_counted_and_never_recorded() {
     let fake = FakePam::start(Mode::Normal);
     let hub = host_hub(&fake, json!({})).await;
     let mut codes = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..5 {
         let e = hub
             .host("alice", "not it", "203.0.113.5", None)
             .await
             .unwrap_err();
         codes.push(e.code);
     }
-    assert_eq!(&codes[..5], [ErrorCode::AuthInvalidCredentials; 5]);
-    // The sixth failure from this address started a wait.
-    assert_eq!(codes[5], ErrorCode::AuthThrottled);
+    assert_eq!(&codes[..4], [ErrorCode::AuthInvalidCredentials; 4]);
+    // The fifth failure from this address, the last free one of the
+    // name-and-address counter, started a wait, and says so: the answer
+    // agrees with the delay the store set.
+    assert_eq!(codes[4], ErrorCode::AuthThrottled);
+    assert_eq!(POLICY.delay_after(4), 0);
+    assert!(POLICY.delay_after(5) > 0);
     let asked = fake.asked();
     // The next attempt waits without asking the program, even with the
     // right password.
@@ -323,18 +350,40 @@ async fn what_the_program_would_refuse_is_refused_without_asking_it() {
 async fn a_host_password_is_refused_over_plain_http_except_from_this_machine() {
     let fake = FakePam::start(Mode::Normal);
     let hub = host_hub(&fake, json!({})).await;
+    // Plain HTTP is refused whatever the address the hub derived: a
+    // proxy on this machine makes every client look local.
+    for from in ["203.0.113.5", "127.0.0.1", "::1"] {
+        let e = hub
+            .auth
+            .sign_in_with_host_password("host", "alice", SECRET, addr(from), Transport::Plain, None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::RequestInvalid);
+        assert!(e.message.contains("HTTPS"));
+    }
+    assert_eq!(fake.asked(), 0);
+    // Straight from this machine to a Hub of this machine, as the hub
+    // works it out.
+    hub.auth
+        .sign_in_with_host_password(
+            "host",
+            "alice",
+            SECRET,
+            addr("127.0.0.1"),
+            Transport::Local,
+            None,
+        )
+        .await
+        .unwrap();
+    // The device page's password typed again follows the same rule.
+    let mut user = hub.store.user_by_name("alice").await.unwrap().unwrap();
+    user.role = ServerRole::Admin;
     let e = hub
         .auth
-        .sign_in_with_host_password("host", "alice", SECRET, addr("203.0.113.5"), false, None)
+        .check_host_password_again(&user, SECRET, addr("127.0.0.1"), Transport::Plain, None)
         .await
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::RequestInvalid);
-    assert!(e.message.contains("HTTPS"));
-    assert_eq!(fake.asked(), 0);
-    hub.auth
-        .sign_in_with_host_password("host", "alice", SECRET, addr("127.0.0.1"), false, None)
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
@@ -382,9 +431,17 @@ async fn beyond_the_failure_budget_the_provider_slows_down_and_says_so_once() {
         .await
         .unwrap()
         .known_cookie;
-    // The success counted too: the budget is not given back, so that one
-    // valid account cannot reset it between guesses.
-    let mut codes = Vec::new();
+    // Successes do not count against the budget: they give back their
+    // own attempt.
+    for n in 0..5 {
+        hub.host("alice", SECRET, &format!("198.51.100.{}", n + 20), None)
+            .await
+            .unwrap();
+    }
+    let budget = format!("host-budget:host:{}", hub.now() / HOUR);
+    assert_eq!(hub.count(&budget, "0.0.0.0").await, 0);
+    // Three failures reach the budget of three. They are refused as wrong,
+    // not slowed.
     for n in 0..3 {
         let e = hub
             .host(
@@ -395,38 +452,380 @@ async fn beyond_the_failure_budget_the_provider_slows_down_and_says_so_once() {
             )
             .await
             .unwrap_err();
-        codes.push(e.code);
+        assert_eq!(e.code, ErrorCode::AuthInvalidCredentials);
     }
-    assert_eq!(
-        codes,
-        [
-            ErrorCode::AuthInvalidCredentials,
-            ErrorCode::AuthInvalidCredentials,
-            ErrorCode::AuthThrottled
-        ]
-    );
-    // The third attempt reached the budget of three.
     let reported = hub.events.details("sign_in.failure_budget_exceeded");
     assert_eq!(reported.len(), 1);
     assert_eq!(reported[0]["count"], 3);
     assert_eq!(reported[0]["names"], 3);
     assert_eq!(reported[0]["addresses"], 3);
-    // Now one unknown attempt every ten seconds, for anyone.
+    // Now a bucket for anyone unknown: five at once, then one every ten
+    // seconds.
+    for n in 0..BUDGET_BURST {
+        let e = hub
+            .host(
+                &format!("user{}", n + 3),
+                "guess",
+                &format!("192.0.2.{}", n + 1),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::AuthInvalidCredentials, "{n}");
+    }
     let e = hub
         .host("alice", SECRET, "192.0.2.9", None)
         .await
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::AuthThrottled);
+    assert!(
+        e.message
+            .contains("being slowed down because of many failed attempts"),
+        "{}",
+        e.message
+    );
+    assert_eq!(e.detail.unwrap()["retry_after_seconds"], 10);
     // A known browser is not slowed down.
     hub.host("alice", SECRET, "192.0.2.9", Some(&known))
         .await
         .unwrap();
     hub.clock.advance(BUDGET_PACE);
-    let _ = hub.host("user9", "guess", "192.0.2.10", None).await;
+    hub.host("alice", SECRET, "192.0.2.10", None).await.unwrap();
+    let e = hub
+        .host("alice", SECRET, "192.0.2.10", None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::AuthThrottled);
     assert_eq!(hub.events.count("sign_in.failure_budget_exceeded"), 1);
     // The next hour has a new budget.
     hub.clock.advance(HOUR);
     hub.host("alice", SECRET, "192.0.2.11", None).await.unwrap();
+}
+
+#[test]
+fn the_bucket_beyond_the_budget_refills_one_attempt_every_ten_seconds() {
+    let mut bucket = Bucket::default();
+    for _ in 0..BUDGET_BURST {
+        bucket.take(1_000).unwrap();
+    }
+    assert_eq!(bucket.take(1_000), Err(BUDGET_PACE));
+    assert_eq!(bucket.take(1_000 + 4_000), Err(BUDGET_PACE - 4_000));
+    bucket.take(1_000 + BUDGET_PACE).unwrap();
+    assert!(bucket.take(1_000 + BUDGET_PACE).is_err());
+    // It never holds more than its burst.
+    let later = 1_000 + 100 * BUDGET_PACE;
+    for _ in 0..BUDGET_BURST {
+        bucket.take(later).unwrap();
+    }
+    assert!(bucket.take(later).is_err());
+    // A clock set back does not fill it.
+    assert!(bucket.take(0).is_err());
+}
+
+#[tokio::test]
+async fn successes_from_one_address_do_not_use_up_its_counter() {
+    let fake = FakePam::start(Mode::Normal);
+    let hub = host_hub(&fake, json!({})).await;
+    // An office behind one address: many more successes than the
+    // address's twenty free failures.
+    for n in 0..30 {
+        let name = if n % 2 == 0 { "alice" } else { "bob" };
+        if n == 1 {
+            fake.add(account(1001, "bob", &[]));
+        }
+        hub.host(name, SECRET, "203.0.113.5", None)
+            .await
+            .unwrap_or_else(|e| panic!("{n}: {e:?}"));
+    }
+    assert_eq!(hub.count("host-addr:host", "203.0.113.5").await, 0);
+    // A failure still counts, and a success gives back only its own.
+    let _ = hub.host("carol", "guess", "203.0.113.5", None).await;
+    hub.host("alice", SECRET, "203.0.113.5", None)
+        .await
+        .unwrap();
+    assert_eq!(hub.count("host-addr:host", "203.0.113.5").await, 1);
+}
+
+#[tokio::test]
+async fn one_check_of_a_name_and_four_of_an_address_at_a_time() {
+    let fake = FakePam::start(Mode::Hold(Duration::from_millis(300)));
+    let hub = host_hub(&fake, json!({})).await;
+    // A double click: the second is answered busy at once, not counted.
+    let (first, second) = tokio::join!(
+        hub.host("alice", SECRET, "203.0.113.5", None),
+        hub.host("ALICE", "guess", "198.51.100.7", None),
+    );
+    first.unwrap();
+    let e = second.unwrap_err();
+    assert_eq!(e.code, ErrorCode::AuthBusy);
+    assert_eq!(e.code.http_status(), Some(503));
+    assert_eq!(e.detail.unwrap()["retry_after_seconds"], 5);
+    assert_eq!(hub.count("host:host:alice", "198.51.100.7").await, 0);
+    assert_eq!(hub.count("host-addr:host", "198.51.100.7").await, 0);
+    assert_eq!(fake.asked(), 1);
+    // Five names from one address: four are checked, one is busy.
+    let from = "192.0.2.5";
+    let results = tokio::join!(
+        hub.host("user1", "guess", from, None),
+        hub.host("user2", "guess", from, None),
+        hub.host("user3", "guess", from, None),
+        hub.host("user4", "guess", from, None),
+        hub.host("user5", "guess", from, None),
+    );
+    let codes =
+        [results.0, results.1, results.2, results.3, results.4].map(|r| r.unwrap_err().code);
+    assert_eq!(
+        codes.iter().filter(|c| **c == ErrorCode::AuthBusy).count(),
+        1,
+        "{codes:?}"
+    );
+    assert_eq!(hub.count("host-addr:host", from).await, 4);
+    // Once the answers are in, the places are free again.
+    let e = hub.host("user5", "guess", from, None).await.unwrap_err();
+    assert_ne!(e.code, ErrorCode::AuthBusy);
+}
+
+#[tokio::test]
+async fn known_askers_get_thirty_failures_an_hour_and_then_the_name_counter() {
+    let fake = FakePam::start(Mode::Normal);
+    let hub = host_hub(&fake, json!({})).await;
+    let known = hub
+        .host("alice", SECRET, "198.51.100.7", None)
+        .await
+        .unwrap()
+        .known_cookie;
+    // A stolen cookie, from many addresses.
+    for n in 0..KNOWN_FREE_FAILURES {
+        let e = hub
+            .host(
+                "alice",
+                "guess",
+                &format!("203.0.113.{}", n + 1),
+                Some(&known),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::AuthInvalidCredentials, "{n}");
+    }
+    // Beyond them the per-name counter applies: ten more, then a wait.
+    let mut last = None;
+    for n in 0..NAME_POLICY.free_failures {
+        last = Some(
+            hub.host(
+                "alice",
+                "guess",
+                &format!("192.0.2.{}", n + 1),
+                Some(&known),
+            )
+            .await
+            .unwrap_err()
+            .code,
+        );
+    }
+    assert_eq!(last, Some(ErrorCode::AuthThrottled));
+    let e = hub
+        .host("alice", SECRET, "192.0.2.200", Some(&known))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::AuthThrottled);
+    // In the next hour the cookie passes the name's counter again, once
+    // its delay is over.
+    hub.clock.advance(HOUR);
+    hub.host("alice", SECRET, "192.0.2.201", Some(&known))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn five_wrong_passwords_typed_again_end_the_session() {
+    let fake = FakePam::start(Mode::Normal);
+    let hub = host_hub(&fake, json!({})).await;
+    let done = hub
+        .host("alice", SECRET, "198.51.100.7", None)
+        .await
+        .unwrap();
+    let session = done.sign_in.session.id;
+    let mut user = done.sign_in.user.clone();
+    user.role = ServerRole::Admin;
+    for n in 1..AGAIN_FAILURES {
+        let e = hub
+            .auth
+            .check_host_password_again(
+                &user,
+                "guess",
+                addr("198.51.100.7"),
+                Transport::Https,
+                Some(session),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::AuthInvalidCredentials, "{n}");
+        assert!(hub.store.session(session).await.unwrap().is_some());
+    }
+    let e = hub
+        .auth
+        .check_host_password_again(
+            &user,
+            "guess",
+            addr("198.51.100.7"),
+            Transport::Https,
+            Some(session),
+        )
+        .await
+        .unwrap_err();
+    assert!(e.message.contains("session has ended"), "{}", e.message);
+    assert!(hub.store.session(session).await.unwrap().is_none());
+    // They count among the failures of known askers too.
+    let key = format!("host-known:host:alice:{}", hub.now() / HOUR);
+    assert_eq!(hub.count(&key, "0.0.0.0").await, AGAIN_FAILURES);
+}
+
+#[tokio::test]
+async fn a_sign_out_takes_the_account_out_of_the_known_cookie() {
+    let fake = FakePam::start(Mode::Normal);
+    fake.add(account(1001, "bob", &[]));
+    let hub = host_hub(&fake, json!({})).await;
+    let alice = hub
+        .host("alice", SECRET, "198.51.100.7", None)
+        .await
+        .unwrap();
+    let only_alice = alice.known_cookie.clone();
+    let both = hub
+        .host("bob", SECRET, "198.51.100.7", Some(&only_alice))
+        .await
+        .unwrap()
+        .known_cookie;
+    let user = alice.sign_in.user.id;
+    assert_eq!(
+        hub.auth
+            .known_after_sign_out(user, &only_alice)
+            .await
+            .unwrap(),
+        KnownCookie::Clear
+    );
+    let KnownCookie::Set(left) = hub.auth.known_after_sign_out(user, &both).await.unwrap() else {
+        panic!("bob's entry stays");
+    };
+    let entries = known::open(&hub.auth.inner.sealer, &left, hub.now());
+    assert!(known::knows(&entries, "host", "1001:bob"));
+    assert!(!known::knows(&entries, "host", "1000:alice"));
+    // Another account's cookie is left alone.
+    let bob = hub.store.user_by_name("bob").await.unwrap().unwrap();
+    assert_eq!(
+        hub.auth
+            .known_after_sign_out(bob.id, &only_alice)
+            .await
+            .unwrap(),
+        KnownCookie::Keep
+    );
+}
+
+#[tokio::test]
+async fn a_valid_token_of_the_account_makes_the_password_exchange_known() {
+    let fake = FakePam::start(Mode::Normal);
+    fake.add(account(1001, "bob", &[]));
+    let hub = host_hub(&fake, json!({})).await;
+    let token = hub.exchange("alice", SECRET, None).await.unwrap();
+    let bobs = hub.exchange("bob", SECRET, None).await.unwrap();
+    // The name is held back from new places.
+    for n in 0..11 {
+        let _ = hub
+            .host("alice", "guess", &format!("203.0.113.{}", n + 1), None)
+            .await;
+    }
+    let e = hub.exchange("alice", SECRET, None).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::AuthThrottled);
+    assert!(
+        e.message.contains("through the browser still works"),
+        "{}",
+        e.message
+    );
+    // Another account's token, or no valid token, does not help.
+    let e = hub
+        .exchange("alice", SECRET, Some(&bobs))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::AuthThrottled);
+    let e = hub
+        .exchange("alice", SECRET, Some("not a token"))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::AuthThrottled);
+    // The account's own token passes the name's counter.
+    hub.exchange("alice", SECRET, Some(&token)).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_alias_is_held_back_by_the_counters_of_the_account_it_names() {
+    let fake = FakePam::start(Mode::Normal);
+    // The program accepts `davey` for the account `dave`.
+    fake.add(account(1600, "dave", &[]));
+    fake.add_as("davey", account(1600, "dave", &[]));
+    let hub = host_hub(&fake, json!({})).await;
+    for n in 0..NAME_POLICY.free_failures {
+        let _ = hub
+            .host("dave", "guess", &format!("203.0.113.{}", n + 1), None)
+            .await;
+    }
+    let e = hub
+        .host("davey", SECRET, "192.0.2.7", None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::AuthThrottled);
+    // Once the delay is over, a success through the alias clears the
+    // account's counters too.
+    hub.clock.advance(10 * MINUTE);
+    hub.host("davey", SECRET, "192.0.2.7", None).await.unwrap();
+    assert_eq!(hub.count("host-name:host:dave", "0.0.0.0").await, 0);
+}
+
+#[tokio::test]
+async fn refusal_events_are_capped_at_ten_a_minute_and_the_rest_counted() {
+    let fake = FakePam::start(Mode::Normal);
+    let hub = host_hub(&fake, json!({})).await;
+    for n in 0..30 {
+        let _ = hub
+            .host("root", SECRET, &format!("203.0.113.{}", n + 1), None)
+            .await;
+    }
+    assert_eq!(hub.events.count("sign_in.failed"), 10);
+    hub.clock.advance(MINUTE);
+    hub.auth.sweep().await.unwrap();
+    let held = hub.events.details("sign_in.refused_suppressed");
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0]["count"], 20);
+    assert_eq!(held[0]["provider"], "host");
+    // A wrong password the program refused is not capped here: the
+    // program's pace bounds those.
+    for n in 0..12 {
+        let _ = hub
+            .host(
+                &format!("user{n}"),
+                "guess",
+                &format!("192.0.2.{}", n + 1),
+                None,
+            )
+            .await;
+    }
+    assert_eq!(hub.events.count("sign_in.failed"), 22);
+}
+
+#[tokio::test]
+async fn a_refusal_looks_up_the_name_the_same_way_whether_it_is_linked_or_not() {
+    let fake = FakePam::start(Mode::Normal);
+    let hub = host_hub(&fake, json!({})).await;
+    hub.host("alice", SECRET, "198.51.100.7", None)
+        .await
+        .unwrap();
+    for name in ["alice", "nobody", "al ice"] {
+        let _ = hub.host(name, "guess", "203.0.113.5", None).await;
+    }
+    let failed = hub.events.details("sign_in.failed");
+    assert_eq!(failed.len(), 3);
+    // Only the linked name is named, as the account's name.
+    assert_eq!(failed[0]["user"], "alice");
+    assert!(failed[1].get("user").is_none());
+    assert!(failed[2].get("user").is_none());
 }
 
 #[tokio::test]
@@ -477,7 +876,17 @@ async fn a_program_that_does_not_answer_is_unavailable_and_nothing_is_counted() 
             .await
             .unwrap_err();
         assert_eq!(e.code, ErrorCode::AuthProviderUnavailable);
-        assert!(e.message.contains("closed the connection"), "{}", e.message);
+        // The reason is for the Hub's log; the visitor gets one sentence.
+        assert!(
+            e.message.contains("not available at the moment"),
+            "{}",
+            e.message
+        );
+        assert!(
+            !e.message.contains("closed the connection"),
+            "{}",
+            e.message
+        );
         assert!(!e.message.contains(SECRET));
     }
     assert_eq!(hub.events.count("sign_in.failed"), 0);
@@ -503,7 +912,9 @@ async fn a_program_that_does_not_answer_is_unavailable_and_nothing_is_counted() 
         .await
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::AuthProviderUnavailable);
-    assert!(e.message.contains("cannot be reached"), "{}", e.message);
+    let socket = gone.socket.display().to_string();
+    assert!(!e.message.contains(&socket), "{}", e.message);
+    assert!(!e.message.contains("NotFound"), "{}", e.message);
 }
 
 #[tokio::test]
@@ -515,7 +926,8 @@ async fn a_program_of_other_versions_is_reported_as_such() {
         .await
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::AuthProviderUnavailable);
-    assert!(e.message.contains("versions differ"), "{}", e.message);
+    assert!(!e.message.contains("versions"), "{}", e.message);
+    // `openseat-hub check` says it to the operator.
     let found = probe(&fake.socket).await.unwrap_err();
     assert!(found.contains("versions 7 to 8"), "{found}");
     let good = FakePam::start(Mode::Normal);
@@ -608,23 +1020,21 @@ async fn the_admin_scope_takes_the_host_password_typed_again() {
     user.role = ServerRole::Admin;
     let (_, name) = hub.auth.host_identity_of(&user).await.unwrap().unwrap();
     assert_eq!(name, "alice");
-    let e = hub
-        .auth
-        .check_host_password_again(&user, "guess", addr("198.51.100.7"))
-        .await
-        .unwrap_err();
+    let again = |password: &'static str| {
+        hub.auth.check_host_password_again(
+            &user,
+            password,
+            addr("198.51.100.7"),
+            Transport::Https,
+            None,
+        )
+    };
+    let e = again("guess").await.unwrap_err();
     assert_eq!(e.code, ErrorCode::AuthInvalidCredentials);
-    hub.auth
-        .check_host_password_again(&user, SECRET, addr("198.51.100.7"))
-        .await
-        .unwrap();
+    again(SECRET).await.unwrap();
     // The answer must be the linked identity's.
     fake.add(account(1999, "alice", &[]));
-    let e = hub
-        .auth
-        .check_host_password_again(&user, SECRET, addr("198.51.100.7"))
-        .await
-        .unwrap_err();
+    let e = again(SECRET).await.unwrap_err();
     assert_eq!(e.code, ErrorCode::AuthForbidden);
 }
 
@@ -641,7 +1051,7 @@ async fn a_token_for_the_cli_is_made_from_a_host_password() {
     };
     let issued = hub
         .auth
-        .exchange_host_password(&request, addr("198.51.100.7"), true)
+        .exchange_host_password(&request, addr("198.51.100.7"), Transport::Https, None)
         .await
         .unwrap();
     assert!(!issued.token.is_empty());
@@ -654,7 +1064,8 @@ async fn a_token_for_the_cli_is_made_from_a_host_password() {
                 ..request.clone()
             },
             addr("198.51.100.7"),
-            true,
+            Transport::Https,
+            None,
         )
         .await
         .unwrap_err();
@@ -667,7 +1078,8 @@ async fn a_token_for_the_cli_is_made_from_a_host_password() {
                 ..request
             },
             addr("198.51.100.7"),
-            true,
+            Transport::Https,
+            None,
         )
         .await
         .unwrap_err();

@@ -405,7 +405,7 @@ its own; every other key is refused.
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `socket` | path | `"/run/openseat-pam/pam.sock"` | The program's socket. Absolute. |
-| `failure_budget` | number | `200` | Failed sign-ins in an hour, for all names together, before attempts from browsers not known to the account are admitted one every 10 seconds. 1 to 100000. |
+| `failure_budget` | number | `200` | Failed sign-ins in an hour, for all names together, before attempts from browsers not known to the account are slowed down: 5 at once, then one every 10 seconds. Successes are not counted. 1 to 100000. |
 
 At most one provider of type `pam` is allowed. Host passwords are never
 sent in clear: the Hub refuses the provider unless it serves HTTPS (`tls_cert`,

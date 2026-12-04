@@ -1,7 +1,7 @@
 //! The one listener: TLS by server name, and each request sent by its
 //! host to the API and pages, to the proxy, or refused with `421`.
 
-use crate::api::{Ctx, ErrorMark, error_response};
+use crate::api::{Ctx, ErrorMark, StraightFromHere, error_response};
 use crate::certs::{Certificates, certified};
 use crate::origin;
 use crate::state::App;
@@ -235,6 +235,27 @@ pub fn client_of(
     (client, https, host)
 }
 
+/// The headers by which a proxy reports a client. A request that carries
+/// any of them came through a proxy, or claims to.
+const FORWARDING: [&str; 4] = [
+    "x-forwarded-for",
+    "forwarded",
+    "x-forwarded-proto",
+    "x-real-ip",
+];
+
+/// Whether a plain-HTTP request came straight from this machine to a Hub
+/// that serves this machine alone: the connection's peer is a loopback
+/// address, no forwarding header is present, and the Hub's host name is a
+/// loopback name. Only then may it carry a host password (S3C-22). The
+/// client address worked out from trusted proxies is not enough: a proxy
+/// on this machine that is not listed makes every client look local.
+pub fn straight_from_here(headers: &HeaderMap, peer: SocketAddr, hub_host: &str) -> bool {
+    peer.ip().to_canonical().is_loopback()
+        && !FORWARDING.iter().any(|name| headers.contains_key(*name))
+        && openseat_types::config::is_loopback_host(hub_host)
+}
+
 /// Whether the peer is in `server.trusted_proxies`.
 fn is_trusted(peer: SocketAddr, trusted: &[IpAddr]) -> bool {
     let peer = peer.ip().to_canonical();
@@ -408,6 +429,8 @@ impl Server {
         let mut response = match refusal {
             Some(error) => error_response(error.into(), None),
             None => {
+                let here = straight_from_here(request.headers(), conn.peer, self.hub_host());
+                request.extensions_mut().insert(StraightFromHere(here));
                 request.extensions_mut().insert(Ctx {
                     request_id: id.clone(),
                     client,
@@ -770,6 +793,26 @@ mod tests {
     }
 
     const PEER: &str = "10.0.0.1:5000";
+
+    #[test]
+    fn only_a_request_straight_from_this_machine_counts_as_local() {
+        let local: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let local6: SocketAddr = "[::1]:5000".parse().unwrap();
+        assert!(straight_from_here(&headers(&[]), local, "localhost"));
+        assert!(straight_from_here(&headers(&[]), local6, "127.0.0.1"));
+        // A proxy on this machine forwards for someone else.
+        for name in FORWARDING {
+            let h = headers(&[(name, "203.0.113.9")]);
+            assert!(!straight_from_here(&h, local, "localhost"), "{name}");
+        }
+        // Another peer, or a Hub named for the network.
+        assert!(!straight_from_here(
+            &headers(&[]),
+            PEER.parse().unwrap(),
+            "localhost"
+        ));
+        assert!(!straight_from_here(&headers(&[]), local, "hub.example.com"));
+    }
 
     #[test]
     fn forwarded_headers_from_a_stranger_are_discarded() {
