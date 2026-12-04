@@ -29,7 +29,7 @@ fn unsupported(message: String, detail: Option<String>) -> Refusal {
 pub(crate) fn package_file(
     m: &Manifest,
     archive: &Archive<'_>,
-    read: &dyn Fn(&str, u64) -> Option<Vec<u8>>,
+    read: openseat_types::foreign::ReadFile<'_>,
 ) -> Result<String, Refusal> {
     const FIELD: &str = "python.package_manager.package_file";
     let python = m.python.clone().unwrap_or_default();

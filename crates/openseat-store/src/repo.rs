@@ -16,18 +16,18 @@ use crate::model::{
     AccessRule, Address, AddressAdded, Approved, Attachment, AttemptPolicy, AuthCode, Bundle,
     Change, ChangeState, Connection, ContentSession, Deployment, DeploymentSource, DeploymentState,
     DeviceCode, DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit, EndWrites, EndedRun,
-    Environment, EnvironmentState, Firing, Grant, Group, Identity, IdentityId, Integration, Lease,
-    LoginAttempt, LoginReservation, MailCount, Millis, OutboxRow, Output, Principal,
-    ProviderRecord, Run, ScheduleRow, SealedTokens, Secret, SecretChange, Session, Source, Space,
-    SpaceHub, SpaceMail, StrayUnit, Token, User, Version,
+    Environment, EnvironmentState, Firing, ForeignBundle, Grant, Group, Identity, IdentityId,
+    Integration, Lease, LoginAttempt, LoginReservation, MailCount, Millis, OutboxRow, Output,
+    Principal, ProviderRecord, Run, ScheduleRow, SealedTokens, Secret, SecretChange, Session,
+    Source, Space, SpaceHub, SpaceMail, StrayUnit, Token, User, Version,
 };
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::runs::RunState;
 use openseat_types::event::Event;
 use openseat_types::id::{
-    AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, EventId, GrantId,
-    GroupId, IntegrationId, MailId, OutputId, RunId, SessionId, SpaceId, TokenId, UserId,
-    VersionId,
+    AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, EventId,
+    ForeignBundleId, GrantId, GroupId, IntegrationId, MailId, OutputId, RunId, SessionId, SpaceId,
+    TokenId, UserId, VersionId,
 };
 use openseat_types::{Error, ErrorCode};
 use std::fmt;
@@ -42,6 +42,8 @@ pub enum StoreError {
     Conflict,
     /// A unique name is already taken.
     NameTaken,
+    /// The owner has a space with this non-empty external name already.
+    ExternalNameTaken,
     /// The row does not exist.
     NotFound,
     /// Other rows still refer to the row, or the row refers to one that
@@ -61,6 +63,9 @@ impl fmt::Display for StoreError {
         match self {
             StoreError::Conflict => f.write_str("the record changed since it was read"),
             StoreError::NameTaken => f.write_str("the name is already taken"),
+            StoreError::ExternalNameTaken => {
+                f.write_str("you already have a space with this external name")
+            }
             StoreError::NotFound => f.write_str("the record does not exist"),
             StoreError::InUse => f.write_str("other records still refer to the record"),
             StoreError::InProgress => f.write_str(
@@ -79,6 +84,7 @@ impl From<StoreError> for Error {
         let code = match e {
             StoreError::Conflict | StoreError::InUse => ErrorCode::ConflictRevision,
             StoreError::NameTaken => ErrorCode::ConflictNameTaken,
+            StoreError::ExternalNameTaken => ErrorCode::SpaceExternalNameTaken,
             StoreError::InProgress => ErrorCode::DeployInProgress,
             StoreError::NotFound => ErrorCode::RequestNotFound,
             StoreError::NoSpace => ErrorCode::StorageNoSpace,
@@ -415,11 +421,45 @@ pub trait SessionRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<u64>> + Send;
 }
 
+/// Foreign bundles a space holds (stage 3b). The files are the caller's;
+/// these are their rows.
+pub trait ForeignBundleRepo: Send + Sync {
+    /// Stores the space's held bundle in place of the one it held, in one
+    /// step, and returns the one replaced, whose file the caller deletes.
+    /// The space's `updated_at` becomes the upload's time if that is later,
+    /// so that the space remembers its last upload after the bundle is
+    /// gone; its revision stays.
+    /// [`StoreError::NotFound`] if the space does not exist.
+    fn put_foreign_bundle(
+        &self,
+        bundle: &ForeignBundle,
+    ) -> impl Future<Output = StoreResult<Option<ForeignBundle>>> + Send;
+    fn foreign_bundle(
+        &self,
+        id: ForeignBundleId,
+    ) -> impl Future<Output = StoreResult<Option<ForeignBundle>>> + Send;
+    /// The bundle the space holds.
+    fn held_foreign_bundle(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Option<ForeignBundle>>> + Send;
+    /// Every held bundle, by id.
+    fn list_foreign_bundles(&self) -> impl Future<Output = StoreResult<Vec<ForeignBundle>>> + Send;
+    /// Removes the row. Returns whether it existed.
+    fn delete_foreign_bundle(
+        &self,
+        id: ForeignBundleId,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+}
+
 /// Spaces.
 pub trait SpaceRepo: Send + Sync {
     /// Inserts the space with its generated address, which is primary.
     /// Fails with [`StoreError::NameTaken`] when the name is the name or an
-    /// alias of another space.
+    /// alias of another space. A space with an external name gets the next
+    /// external number, which is never given again; it fails with
+    /// [`StoreError::ExternalNameTaken`] when its owner has a space with
+    /// the same non-empty external name.
     fn insert_space(&self, space: &Space) -> impl Future<Output = StoreResult<()>> + Send;
     fn space(&self, id: SpaceId) -> impl Future<Output = StoreResult<Option<Space>>> + Send;
     fn space_by_name(&self, name: &str) -> impl Future<Output = StoreResult<Option<Space>>> + Send;
@@ -540,6 +580,15 @@ pub trait AccessRepo: Send + Sync {
         change: &SecretChange,
         now: Millis,
     ) -> impl Future<Output = StoreResult<i64>> + Send;
+    /// Applies several changes as one, as [`AccessRepo::change_secret`]
+    /// does one, raising each revision once (stage 3b). Deleting a secret
+    /// that is not set is no error.
+    fn change_secrets(
+        &self,
+        space: SpaceId,
+        changes: &[SecretChange],
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<i64>> + Send;
 }
 
 /// Bundles, deployments, changes and versions.
@@ -584,7 +633,8 @@ pub trait DeploymentRepo: Send + Sync {
     fn list_unfinished_deployments(
         &self,
     ) -> impl Future<Output = StoreResult<Vec<Deployment>>> + Send;
-    /// Stores the deployment's state, error, version and finishing time if
+    /// Stores the deployment's state, error, version, bundle and finishing
+    /// time if
     /// its `revision` is the stored one and the stored state is
     /// `expected`. Otherwise [`StoreError::Conflict`]. Returns the row as
     /// stored.
@@ -1329,6 +1379,7 @@ pub trait Store:
     + TokenRepo
     + SessionRepo
     + SpaceRepo
+    + ForeignBundleRepo
     + AddressRepo
     + AccessRepo
     + DeploymentRepo
@@ -1349,6 +1400,7 @@ impl<T> Store for T where
         + TokenRepo
         + SessionRepo
         + SpaceRepo
+        + ForeignBundleRepo
         + AddressRepo
         + AccessRepo
         + DeploymentRepo

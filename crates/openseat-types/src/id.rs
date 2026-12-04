@@ -89,6 +89,8 @@ uuid_id! {
     ConnectionId;
     GrantId;
     MailId;
+    /// A foreign bundle a space holds (stage 3b).
+    ForeignBundleId;
 }
 
 const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";

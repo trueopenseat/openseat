@@ -15,7 +15,8 @@ mod renv;
 
 use manifest::Manifest;
 use modes::Language;
-use openseat_types::foreign::{Conversion, ForeignConverter, Lock, Refusal};
+use openseat_types::ErrorCode;
+use openseat_types::foreign::{Conversion, ForeignConverter, Lock, ReadFile, Refusal};
 use openseat_types::id::SpaceName;
 use openseat_types::ports::FileEntry;
 use openseat_types::project::FILE_NAME as PROJECT_FILE;
@@ -42,18 +43,24 @@ pub const PLACEHOLDER_SPACE: &str = "connect-content";
 
 /// The codes of the conversion's refusals: a deployment's errors.
 pub mod codes {
-    pub const MANIFEST_INVALID: &str = "connect.manifest_invalid";
-    pub const MODE_UNSUPPORTED: &str = "connect.mode_unsupported";
-    pub const REQUIREMENTS_UNSUPPORTED: &str = "connect.requirements_unsupported";
-    pub const LOCKFILE_MISSING: &str = "connect.lockfile_missing";
-    pub const PACKAGE_SOURCE_UNSUPPORTED: &str = "connect.package_source_unsupported";
+    use openseat_types::ErrorCode;
+
+    pub const MANIFEST_INVALID: ErrorCode = ErrorCode::ConnectManifestInvalid;
+    pub const MODE_UNSUPPORTED: ErrorCode = ErrorCode::ConnectModeUnsupported;
+    pub const REQUIREMENTS_UNSUPPORTED: ErrorCode = ErrorCode::ConnectRequirementsUnsupported;
+    pub const LOCKFILE_MISSING: ErrorCode = ErrorCode::ConnectLockfileMissing;
+    pub const PACKAGE_SOURCE_UNSUPPORTED: ErrorCode = ErrorCode::ConnectPackageSourceUnsupported;
     /// Given by the Hub when its resolution fails; never by the converter.
-    pub const RESOLVE_FAILED: &str = "connect.resolve_failed";
+    pub const RESOLVE_FAILED: ErrorCode = ErrorCode::ConnectResolveFailed;
 }
 
-pub(crate) fn refusal(code: &str, message: impl Into<String>, detail: Option<String>) -> Refusal {
+pub(crate) fn refusal(
+    code: ErrorCode,
+    message: impl Into<String>,
+    detail: Option<String>,
+) -> Refusal {
     Refusal {
-        code: code.to_owned(),
+        code,
         message: message.into(),
         detail,
     }
@@ -100,7 +107,7 @@ impl ConnectConverter {
     pub fn convert(
         &self,
         files: &[FileEntry],
-        read: &dyn Fn(&str, u64) -> Option<Vec<u8>>,
+        read: ReadFile<'_>,
         space: &SpaceName,
     ) -> Result<Conversion, Refusal> {
         let archive = Archive::list(files)?;
@@ -202,11 +209,8 @@ impl ConnectConverter {
             Language::Neither => Lock::None,
         };
 
-        if keep.remove(PROJECT_FILE) || archive.has(PROJECT_FILE) {
-            notes.push(format!(
-                "the bundle's {PROJECT_FILE} is replaced by the generated one"
-            ));
-        }
+        // A generated file wins; the Hub notes the replacement in the log.
+        keep.remove(PROJECT_FILE);
         let project = project::write(
             space,
             target.content_type,
@@ -244,11 +248,7 @@ impl ForeignConverter for ConnectConverter {
         FORMAT
     }
 
-    fn describe(
-        &self,
-        files: &[FileEntry],
-        read: &dyn Fn(&str, u64) -> Option<Vec<u8>>,
-    ) -> Result<Conversion, Refusal> {
+    fn describe(&self, files: &[FileEntry], read: ReadFile<'_>) -> Result<Conversion, Refusal> {
         let space: SpaceName = PLACEHOLDER_SPACE
             .parse()
             .expect("the placeholder is a valid space name");
@@ -256,10 +256,7 @@ impl ForeignConverter for ConnectConverter {
     }
 }
 
-fn read_manifest(
-    archive: &Archive<'_>,
-    read: &dyn Fn(&str, u64) -> Option<Vec<u8>>,
-) -> Result<Manifest, Refusal> {
+fn read_manifest(archive: &Archive<'_>, read: ReadFile<'_>) -> Result<Manifest, Refusal> {
     let Some(size) = archive.size(MANIFEST) else {
         return Err(refusal(
             codes::MANIFEST_INVALID,

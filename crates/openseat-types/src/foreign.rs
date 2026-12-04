@@ -1,72 +1,76 @@
-//! Foreign bundles: archives made by another product's publishing tools,
-//! such as a Posit Connect bundle. A converter describes how one becomes a
-//! Hub bundle; the Hub checks the description and does the work in the
-//! deployment's `convert` phase.
+//! Converting a foreign bundle: an archive made for another program, held
+//! by the Hub until a deployment turns it into a bundle of its own (stage
+//! 3b). A converter only describes the result; the deployer checks the
+//! description, assembles the bundle and stores it.
 
+use crate::error::ErrorCode;
 use crate::ports::FileEntry;
-use std::collections::BTreeMap;
 
-/// Turns the contents of a foreign archive into a description of the Hub
-/// bundle to assemble. A pure function of the file list and the files it
-/// reads: no other input, no clock, no network.
+/// Reads a file of the held archive: its content, or `None` when it is
+/// absent or larger than the limit in bytes.
+pub type ReadFile<'a> = &'a dyn Fn(&str, u64) -> Option<Vec<u8>>;
+
+/// Turns archives of one format into a description of a bundle.
 pub trait ForeignConverter: Send + Sync {
-    /// The format the converter reads, as `?format=` names it: `connect`.
+    /// The format, as `?format=` names it, for example `connect`.
     fn format(&self) -> &str;
 
-    /// Describes the conversion. `read(path, max_bytes)` returns a file's
-    /// content, or `None` if it is absent or larger than `max_bytes`.
-    fn describe(
-        &self,
-        files: &[FileEntry],
-        read: &dyn Fn(&str, u64) -> Option<Vec<u8>>,
-    ) -> Result<Conversion, Refusal>;
+    /// Describes the bundle to make from the archive's files.
+    fn describe(&self, files: &[FileEntry], read: ReadFile<'_>) -> Result<Conversion, Refusal>;
 }
 
-/// What the Hub is to make of a foreign archive.
+/// The bundle a converter asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conversion {
-    /// The Hub content type, such as `fastapi`.
+    /// The content type of the new bundle.
     pub content_type: String,
-    /// The type settings, as `[runtime]` holds them.
-    pub type_settings: BTreeMap<String, String>,
-    /// The language and its version, such as `("python", "3.13.18")`.
+    /// The `[runtime]` table, without the interpreter.
+    pub type_settings: std::collections::BTreeMap<String, String>,
+    /// The language and version, for example `("python", "3.12")`; written
+    /// to `[runtime]` under the language's name.
     pub interpreter: Option<(String, String)>,
-    /// Files the converter made: the project file, a generated `renv.lock`.
-    /// A file here replaces one of the same path in the archive.
+    /// Files the converter writes. One of the same name as a kept file
+    /// wins. An `openseat.toml` here is taken as the project file, with
+    /// the space's own name; without one the Hub writes it.
     pub add_files: Vec<(String, Vec<u8>)>,
-    /// The archive's files that go into the bundle, by their path in the
-    /// file list.
+    /// Files of the archive that go into the bundle unchanged.
     pub keep_files: Vec<String>,
     pub lock: Lock,
     /// Lines for the deployment log.
     pub notes: Vec<String>,
 }
 
-/// Where the bundle's lockfile comes from.
+/// Where the new bundle's lockfile comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Lock {
-    /// The archive has one, at this path.
+    /// A file of the archive.
     InBundle(String),
-    /// The converter wrote one; it is among `add_files`.
+    /// One of the added files.
     Generated,
-    /// A Python lockfile, taken from the space's active version when its
-    /// package file and Python version are the same, else resolved by the
-    /// Hub from the package file.
+    /// A lockfile from the space's last environment that fits, or one
+    /// resolved from the package file in a build sandbox.
     ReusePythonOrResolve {
         package_file: String,
         python: String,
     },
-    /// None is needed.
+    /// The type needs none.
     None,
 }
 
-/// Why an archive cannot be converted. It becomes the deployment's error.
+/// Why an archive cannot be converted: the deployment fails with this.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
-    /// A stable code, such as `connect.manifest_invalid`.
-    pub code: String,
-    /// What the publisher can do about it.
+    pub code: ErrorCode,
     pub message: String,
-    /// What the refusal is about: a manifest field, a line, package names.
     pub detail: Option<String>,
+}
+
+impl Refusal {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            detail: None,
+        }
+    }
 }

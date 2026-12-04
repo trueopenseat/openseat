@@ -72,11 +72,11 @@ pub struct ProjectFile {
     /// Settings of a job-kind space: scripts and documents.
     #[serde(default, skip_serializing_if = "is_default")]
     pub job: JobSettings,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub access: AccessTable,
-    /// Behaviour for applications written for another product.
+    /// Settings for programs written for another server (stage 3b).
     #[serde(default, skip_serializing_if = "is_default")]
     pub compat: CompatSettings,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub access: AccessTable,
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -249,19 +249,19 @@ visibility = "all_users"
     }
 
     #[test]
-    fn the_compat_table_sets_the_connect_identity_header() {
-        let head = "schema_version = 1\n[space]\nname = \"a\"\ntype = \"plumber\"\n";
-        let off = ProjectFile::parse(head).unwrap();
-        assert_eq!(off.settings().compat.connect_identity, None);
-        assert!(!off.to_toml().contains("compat"));
-        let on = ProjectFile::parse(&format!("{head}[compat]\nconnect_identity = true\n")).unwrap();
-        assert_eq!(on.settings().compat.connect_identity, Some(true));
-        assert_eq!(ProjectFile::parse(&on.to_toml()).unwrap(), on);
+    fn the_compat_table_holds_connect_identity() {
+        let head = "schema_version = 1\n[space]\nname = \"a\"\ntype = \"fastapi\"\n";
+        let p = ProjectFile::parse(&format!("{head}[compat]\nconnect_identity = true\n")).unwrap();
+        assert_eq!(p.settings().compat.connect_identity, Some(true));
+        assert_eq!(ProjectFile::parse(&p.to_toml()).unwrap(), p);
+        // Unset, it is left out of the stored settings.
+        let plain = ProjectFile::parse(head).unwrap().settings();
+        assert!(!serde_json::to_string(&plain).unwrap().contains("compat"));
         assert!(
             refused(&format!("{head}[compat]\nconnect_identity = \"yes\"\n"))
                 .contains("connect_identity")
         );
-        assert!(refused(&format!("{head}[compat]\nidentity = true\n")).contains("identity"));
+        assert!(refused(&format!("{head}[compat]\nother = true\n")).contains("other"));
     }
 
     #[test]

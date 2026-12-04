@@ -13,10 +13,12 @@ pub mod content_types;
 pub mod deployments;
 pub mod device;
 pub mod follow;
+pub mod foreign_bundles;
 pub mod groups;
 pub mod identities;
 pub mod instances;
 pub mod integrations;
+pub mod interpreters;
 pub mod logs;
 pub mod mail;
 pub mod meta;
@@ -522,8 +524,9 @@ pub fn router(app: Arc<App>) -> Router {
     use types::{
         access as t_access, addresses as t_addresses, admin as t_admin, auth as t_auth,
         bundles as t_bundles, changes as t_changes, content_types as t_types,
-        deployments as t_deployments, device as t_device, groups as t_groups, hub_socket as t_hub,
-        identities as t_identities, instances as t_instances, integrations as t_integrations,
+        deployments as t_deployments, device as t_device, foreign_bundles as t_foreign,
+        groups as t_groups, hub_socket as t_hub, identities as t_identities,
+        instances as t_instances, integrations as t_integrations, interpreters as t_interpreters,
         logs as t_logs, mail as t_mail, meta as t_meta, runs as t_runs, schedules as t_schedules,
         secrets as t_secrets, sources as t_sources, spaces as t_spaces, tokens as t_tokens,
         users as t_users, versions as t_versions,
@@ -578,6 +581,9 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_secrets::LIST, secrets::list)
         .mount(&t_secrets::PUT, secrets::put)
         .mount(&t_secrets::DELETE, secrets::delete)
+        .mount(&t_secrets::BATCH, secrets::batch)
+        .mount(&t_foreign::UPLOAD, foreign_bundles::upload)
+        .mount(&t_interpreters::LIST, interpreters::list)
         .mount(&t_types::LIST, content_types::list)
         .route(
             t_types::DETECT.path,

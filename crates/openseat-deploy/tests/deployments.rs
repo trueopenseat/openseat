@@ -74,7 +74,7 @@ async fn a_first_deployment_goes_through_every_state_and_serves() {
     let version = hub.active_version(space.id).await;
     assert_eq!(ended.version_id, Some(version.id));
     assert_eq!(version.number, 1);
-    assert_eq!(version.bundle_id, begun.bundle_id);
+    assert_eq!(version.bundle_id, begun.bundle_id.unwrap());
     assert_eq!(
         version.plan.service().unwrap().launch.command[0],
         "{env}/bin/uvicorn"
@@ -398,7 +398,7 @@ async fn a_deployment_cut_off_by_a_hub_stop_is_marked_interrupted_at_the_next_st
     // What a crash leaves in the data directory.
     let stray_upload = hub
         .layout
-        .bundle(space.id, begun.bundle_id)
+        .bundle(space.id, begun.bundle_id.unwrap())
         .with_file_name(".tmp-0193-stray");
     std::fs::create_dir_all(stray_upload.join("half")).unwrap();
     let stray_build = hub.layout.data_dir().join("builds").join("0193-stray");

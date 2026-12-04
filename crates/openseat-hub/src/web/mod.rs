@@ -8,6 +8,7 @@ pub mod consent;
 pub mod device;
 pub mod provider;
 pub mod signin;
+pub mod space;
 
 use crate::api::Ctx;
 use crate::state::App;
@@ -56,6 +57,14 @@ pub fn routes() -> Router<Arc<App>> {
         .route(consent::CONNECT_ROUTE, get(consent::show))
         .route(consent::CONSENT_ROUTE, post(consent::decide))
         .route(consent::WITHDRAW_ROUTE, post(consent::withdraw))
+        .route(
+            space::PAGE_ROUTE,
+            get(space::show).fallback(space::not_allowed),
+        )
+        .route(
+            space::BELOW_ROUTE,
+            get(space::show_below).fallback(space::not_allowed),
+        )
 }
 
 async fn style() -> Response {

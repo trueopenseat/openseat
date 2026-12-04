@@ -132,6 +132,7 @@ openseat deploy
 | `--detach` | Start the deployment and return without following it. |
 | `--follow <ID>` | Follow a deployment that was started before, by its id. |
 | `-o`, `--output <FILE>` | Write the bundle to a file and stop. Nothing is sent. |
+| `--keep-settings` | Keep the space's settings as they are; only the version changes, and the project file's settings are not used. An owner's deployment with it approves the version only, not the settings (see [hub-socket.md](./hub-socket.md)). Not with `--from-source` or `--output`. |
 | `--from-source` | Deploy the space's Git source instead of the directory; see `openseat source` below and [deploy-from-git.md](./deploy-from-git.md). With `--space`, `--accept-source`, `--expect-integration`, `--expect-repository`, `--expect-ref`, `--expect-path`. |
 
 The first deployment creates the space. The phases are `upload`, `plan`,
@@ -243,7 +244,9 @@ keeps what it was.
 
 Show a space and its instances. For a job it shows the state (`not
 deployed`, `no output`, `ready` or `running`), the output that is served,
-its schedule with the next firing, and the last run instead.
+its schedule with the next firing, and the last run instead. A space made
+for another program's client shows its external name and number, and a
+space without a type says so.
 
 | Option | Meaning |
 | --- | --- |
@@ -331,7 +334,7 @@ and never shows again.
 | Command | Meaning |
 | --- | --- |
 | `secrets list` | List the names. Values are never shown. |
-| `secrets set <NAME>` | Set a secret. The value is read from standard input, or asked for without echo. It is never an argument. |
+| `secrets set <NAME>...` | Set a secret. The value is read from standard input, or asked for without echo. It is never an argument. With several names, all are set in one change: at a terminal each value is asked for in turn; from standard input, one line holds each value, in the order of the names. |
 | `secrets unset <NAME>` | Remove a secret. |
 
 ```bash

@@ -29,6 +29,7 @@ pub async fn put(
     Json(body): Json<SetMailSettings>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
+    super::spaces::refuse_without_type(&granted.space)?;
     Ok(ok(&app
         .deployer
         .set_mail_settings(granted.space.id, caller.user_id(), revision, &body)

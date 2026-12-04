@@ -1,7 +1,7 @@
 //! Where things are on the host. One definition, used by the Hub and the
 //! helper, so that the two cannot disagree.
 
-use crate::id::{BuildId, BundleId, InstanceId, OutputId, RunId, SpaceId};
+use crate::id::{BuildId, BundleId, ForeignBundleId, InstanceId, OutputId, RunId, SpaceId};
 use std::path::{Path, PathBuf};
 
 /// The data-directory layout version this release writes and accepts.
@@ -69,6 +69,16 @@ impl Layout {
             .join("bundles")
             .join(space.to_string())
             .join(bundle.to_string())
+    }
+
+    /// The held foreign bundles of a space (stage 3b).
+    pub fn held_dir(&self, space: SpaceId) -> PathBuf {
+        self.data_dir.join("held").join(space.to_string())
+    }
+
+    /// A held foreign bundle: the archive as it was uploaded.
+    pub fn held(&self, space: SpaceId, bundle: ForeignBundleId) -> PathBuf {
+        self.held_dir(space).join(format!("{bundle}.tar.gz"))
     }
 
     /// An environment. Read-only after its build. `key` must be a single

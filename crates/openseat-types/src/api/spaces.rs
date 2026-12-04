@@ -35,6 +35,44 @@ pub fn space_path(name: &SpaceName) -> String {
     path(&GET, &[name.as_str()])
 }
 
+/// The longest external name a space may have.
+pub const MAX_EXTERNAL_NAME: usize = 200;
+
+/// The name and number another program knows a space by (stage 3b).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct External {
+    /// The name the other program gave; may be empty.
+    pub name: String,
+    /// A number the Hub gave, unique on the server and never reused.
+    pub id: i64,
+}
+
+/// What a request gives of [`External`]: only the name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalName {
+    pub name: String,
+}
+
+impl ExternalName {
+    /// At most [`MAX_EXTERNAL_NAME`] characters and no control characters.
+    pub fn check(&self) -> Result<(), Error> {
+        if self.name.chars().count() > MAX_EXTERNAL_NAME {
+            return Err(Error::new(
+                ErrorCode::RequestInvalid,
+                format!("an external name has at most {MAX_EXTERNAL_NAME} characters"),
+            ));
+        }
+        if self.name.chars().any(char::is_control) {
+            return Err(Error::new(
+                ErrorCode::RequestInvalid,
+                "an external name may not hold control characters",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// What a space serves: an application that is started on demand, or the
 /// output of a job that runs to completion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -42,6 +80,37 @@ pub fn space_path(name: &SpaceName) -> String {
 pub enum SpaceKind {
     Service,
     Job,
+}
+
+/// A kind that may be absent, for a space that has no type yet. It is sent
+/// as the empty text then, as the type is.
+pub mod optional_kind {
+    use super::SpaceKind;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[allow(clippy::ref_option)] // serde passes a reference
+    pub fn serialize<S: Serializer>(kind: &Option<SpaceKind>, s: S) -> Result<S::Ok, S::Error> {
+        match kind {
+            Some(kind) => kind.serialize(s),
+            None => s.serialize_str(""),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SpaceKind>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Either {
+            Kind(SpaceKind),
+            Text(String),
+        }
+        match Either::deserialize(d)? {
+            Either::Kind(kind) => Ok(Some(kind)),
+            Either::Text(text) if text.is_empty() => Ok(None),
+            Either::Text(text) => Err(serde::de::Error::custom(format!(
+                "`{text}` is not a kind of space"
+            ))),
+        }
+    }
 }
 
 /// What a space is doing.
@@ -89,11 +158,17 @@ pub struct LastRun {
 pub struct Space {
     pub id: SpaceId,
     pub name: SpaceName,
-    /// The content type, for example `shiny-r`.
+    /// The content type, for example `shiny-r`. Empty for a space that has
+    /// no type yet; its first deployment gives it one.
     #[serde(rename = "type")]
     pub content_type: String,
-    pub kind: SpaceKind,
+    /// Absent, sent as the empty text, while the space has no type.
+    #[serde(with = "optional_kind")]
+    pub kind: Option<SpaceKind>,
     pub title: Option<String>,
+    /// The name and number another program knows the space by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<External>,
     /// The owner's user name.
     pub owner: String,
     pub visibility: Visibility,
@@ -141,8 +216,11 @@ pub struct SpaceSummary {
     pub name: SpaceName,
     #[serde(rename = "type")]
     pub content_type: String,
-    pub kind: SpaceKind,
+    #[serde(with = "optional_kind")]
+    pub kind: Option<SpaceKind>,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<External>,
     pub owner: String,
     pub visibility: Visibility,
     pub url: String,
@@ -167,6 +245,39 @@ pub struct SpaceListQuery {
     /// Only spaces whose name or title contains this text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q: Option<String>,
+    /// `collaborator`: only spaces the caller may deploy to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<RoleFilter>,
+    /// `true`: only spaces with an external name and number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<bool>,
+    /// Only spaces with this external name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_name: Option<String>,
+    /// Only the space with this external number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<i64>,
+    /// Only the space with this id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<SpaceId>,
+}
+
+/// `owner=` takes this in place of a user name for the caller.
+pub const OWNER_ME: &str = "me";
+
+/// The role a list may be narrowed to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleFilter {
+    Collaborator,
+}
+
+impl std::fmt::Display for RoleFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            RoleFilter::Collaborator => "collaborator",
+        })
+    }
 }
 
 impl SpaceListQuery {
@@ -177,6 +288,11 @@ impl SpaceListQuery {
             .opt("type", self.content_type.as_ref())
             .opt("owner", self.owner.as_ref())
             .opt("q", self.q.as_ref())
+            .opt("role", self.role.as_ref())
+            .opt("external", self.external.as_ref())
+            .opt("external_name", self.external_name.as_ref())
+            .opt("external_id", self.external_id.as_ref())
+            .opt("id", self.id.as_ref())
             .finish()
     }
 }
@@ -185,13 +301,17 @@ impl SpaceListQuery {
 #[serde(deny_unknown_fields)]
 pub struct CreateSpace {
     pub name: SpaceName,
-    #[serde(rename = "type")]
+    /// Absent or empty: the space has no type until its first deployment.
+    #[serde(default, rename = "type", skip_serializing_if = "String::is_empty")]
     pub content_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// `private` when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visibility: Option<Visibility>,
+    /// Gives the space an external name and number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalName>,
 }
 
 /// A partial update. What is absent is left alone.
@@ -353,8 +473,9 @@ mod tests {
             id: "0193a5b0-0000-7000-8000-000000000010".parse().unwrap(),
             name: "sales-dashboard".parse().unwrap(),
             content_type: "shiny-r".into(),
-            kind: SpaceKind::Service,
+            kind: Some(SpaceKind::Service),
             title: Some("Sales dashboard".into()),
+            external: None,
             owner: "alice".into(),
             visibility: Visibility::AllUsers,
             url: "https://sales-dashboard.example-apps.com/".into(),
@@ -424,8 +545,9 @@ mod tests {
                 id: "0193a5b0-0000-7000-8000-000000000010".parse().unwrap(),
                 name: "sales-dashboard".parse().unwrap(),
                 content_type: "shiny-r".into(),
-                kind: SpaceKind::Service,
+                kind: Some(SpaceKind::Service),
                 title: None,
+                external: None,
                 owner: "alice".into(),
                 visibility: Visibility::Private,
                 url: "https://sales-dashboard.example-apps.com/".into(),
@@ -452,6 +574,7 @@ mod tests {
                 content_type: "shiny-r".into(),
                 title: None,
                 visibility: Some(Visibility::Public),
+                external: None,
             },
             body.clone(),
         );
@@ -643,6 +766,7 @@ mod tests {
             content_type: Some("shiny-r".into()),
             owner: Some("alice".into()),
             q: Some("sales & more".into()),
+            ..SpaceListQuery::default()
         };
         assert_eq!(
             q.to_query(),
@@ -653,5 +777,64 @@ mod tests {
             json!({"limit": 20, "after": "0193", "type": "shiny-r", "owner": "alice", "q": "sales & more"}),
         );
         refuses_unknown::<SpaceListQuery>(json!({"type": "shiny-r"}));
+        let q = SpaceListQuery {
+            owner: Some(OWNER_ME.into()),
+            role: Some(RoleFilter::Collaborator),
+            external: Some(true),
+            external_name: Some("a b".into()),
+            external_id: Some(7),
+            id: Some("0193a5b0-0000-7000-8000-000000000010".parse().unwrap()),
+            ..SpaceListQuery::default()
+        };
+        assert_eq!(
+            q.to_query(),
+            "?owner=me&role=collaborator&external=true&external_name=a%20b&external_id=7\
+             &id=0193a5b0-0000-7000-8000-000000000010"
+        );
+    }
+
+    #[test]
+    fn a_space_without_a_type_has_an_empty_type_and_kind() {
+        let mut typeless = space();
+        typeless.content_type = String::new();
+        typeless.kind = None;
+        typeless.external = Some(External {
+            name: "My report".into(),
+            id: 12,
+        });
+        let mut json = space_json();
+        json["type"] = json!("");
+        json["kind"] = json!("");
+        json["external"] = json!({"name": "My report", "id": 12});
+        round_trip(&typeless, json.clone());
+        json["kind"] = json!("other");
+        assert!(serde_json::from_value::<Space>(json).is_err());
+    }
+
+    #[test]
+    fn a_space_may_be_created_without_a_type_and_with_an_external_name() {
+        let create: CreateSpace =
+            serde_json::from_value(json!({"name": "x", "external": {"name": ""}})).unwrap();
+        assert_eq!(create.content_type, "");
+        assert_eq!(
+            create.external,
+            Some(ExternalName {
+                name: String::new()
+            })
+        );
+        assert!(create.external.unwrap().check().is_ok());
+        let long = ExternalName {
+            name: "é".repeat(MAX_EXTERNAL_NAME + 1),
+        };
+        assert_eq!(long.check().unwrap_err().code, ErrorCode::RequestInvalid);
+        let exact = ExternalName {
+            name: "é".repeat(MAX_EXTERNAL_NAME),
+        };
+        assert!(exact.check().is_ok());
+        let control = ExternalName {
+            name: "a\nb".into(),
+        };
+        assert!(control.check().is_err());
+        refuses_unknown::<ExternalName>(json!({"name": "x"}));
     }
 }

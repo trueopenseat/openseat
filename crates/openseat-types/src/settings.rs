@@ -139,6 +139,17 @@ pub enum Concurrency {
     Allow,
 }
 
+/// The `[compat]` table (stage 3b): how the space behaves for programs
+/// written for another server.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompatSettings {
+    /// Whether the proxy tells the application who the viewer is in the
+    /// header another server uses. Off when not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_identity: Option<bool>,
+}
+
 /// The `[job]` table: settings of a job-kind space.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,17 +171,6 @@ pub struct JobSettings {
     /// What happens to firings that were not started on time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missed: Option<Missed>,
-}
-
-/// The `[compat]` table: behaviour that applications written for another
-/// product expect.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CompatSettings {
-    /// Whether the proxy sends Posit Connect's identity header,
-    /// `RStudio-Connect-Credentials`. Off when not set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connect_identity: Option<bool>,
 }
 
 impl JobSettings {

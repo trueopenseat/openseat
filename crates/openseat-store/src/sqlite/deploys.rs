@@ -59,7 +59,9 @@ fn deployment_from(row: &SqliteRow) -> StoreResult<Deployment> {
         updated_at: get(row, "updated_at")?,
         revision: get(row, "revision")?,
         space_id: parsed(row, "space_id")?,
-        bundle_id: parsed(row, "bundle_id")?,
+        bundle_id: parsed_opt(row, "bundle_id")?,
+        foreign_bundle_id: parsed_opt(row, "foreign_bundle_id")?,
+        keep_settings: get::<i64>(row, "keep_settings")? != 0,
         user_id: parsed(row, "user_id")?,
         state: word(row, "state", DeploymentState::parse)?,
         error_code: parsed_opt(row, "error_code")?,
@@ -230,8 +232,10 @@ impl DeploymentRepo for SqliteStore {
         let sql = format!(
             "INSERT INTO deployments (id, created_at, updated_at, revision, space_id, bundle_id,
                 user_id, state, error_code, fault, version_id, finished_at, node_id,
-                source_repository, source_ref, source_commit, trigger)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
+                source_repository, source_ref, source_commit, trigger, foreign_bundle_id,
+                keep_settings)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                ?18, ?19
              WHERE NOT EXISTS
                 (SELECT 1 FROM deployments WHERE space_id = ?5 AND NOT {DEPLOYMENT_OVER})
              AND (?17 = 'request' OR EXISTS
@@ -247,7 +251,7 @@ impl DeploymentRepo for SqliteStore {
                 .bind(deployment.updated_at)
                 .bind(deployment.revision)
                 .bind(deployment.space_id.to_string())
-                .bind(deployment.bundle_id.to_string())
+                .bind(deployment.bundle_id.map(|b| b.to_string()))
                 .bind(deployment.user_id.to_string())
                 .bind(deployment.state.as_str())
                 .bind(deployment.error_code.map(|c| c.as_str()))
@@ -258,7 +262,9 @@ impl DeploymentRepo for SqliteStore {
                 .bind(deployment.source.as_ref().map(|s| s.repository.as_str()))
                 .bind(deployment.source.as_ref().map(|s| s.git_ref.as_str()))
                 .bind(deployment.source.as_ref().map(|s| s.commit.as_str()))
-                .bind(deployment.trigger.as_str()),
+                .bind(deployment.trigger.as_str())
+                .bind(deployment.foreign_bundle_id.map(|b| b.to_string()))
+                .bind(i64::from(deployment.keep_settings)),
             &self.writer,
         )
         .await?;
@@ -329,7 +335,7 @@ impl DeploymentRepo for SqliteStore {
         let changed = execute(
             sqlx::query(
                 "UPDATE deployments SET updated_at = ?, revision = revision + 1, state = ?,
-                    error_code = ?, fault = ?, version_id = ?, finished_at = ?
+                    error_code = ?, fault = ?, version_id = ?, finished_at = ?, bundle_id = ?
                  WHERE id = ? AND revision = ? AND state = ?",
             )
             .bind(deployment.updated_at)
@@ -338,6 +344,7 @@ impl DeploymentRepo for SqliteStore {
             .bind(deployment.fault.map(fault_text))
             .bind(deployment.version_id.map(|v| v.to_string()))
             .bind(deployment.finished_at)
+            .bind(deployment.bundle_id.map(|b| b.to_string()))
             .bind(deployment.id.to_string())
             .bind(deployment.revision)
             .bind(expected.as_str()),

@@ -168,7 +168,7 @@ impl<'a> Archive<'a> {
     /// The file's content, read under the name the file list gave it.
     pub(crate) fn read(
         &self,
-        read: &dyn Fn(&str, u64) -> Option<Vec<u8>>,
+        read: openseat_types::foreign::ReadFile<'_>,
         path: &str,
         max_bytes: u64,
     ) -> Option<Vec<u8>> {

@@ -554,8 +554,8 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
         job: Default::default(),
         resources: Default::default(),
         retention: Default::default(),
-        access: AccessTable::default(),
         compat: Default::default(),
+        access: AccessTable::default(),
     };
     let text = file.to_toml();
     // What is written must be what a deployment reads.

@@ -284,7 +284,7 @@ impl Manifest {
 mod tests {
     use super::*;
 
-    fn code_and_detail(text: &str) -> (String, Option<String>) {
+    fn code_and_detail(text: &str) -> (openseat_types::ErrorCode, Option<String>) {
         let r = Manifest::parse(text.as_bytes()).unwrap_err();
         (r.code, r.detail)
     }

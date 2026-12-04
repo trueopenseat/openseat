@@ -356,7 +356,7 @@ fn r_app(packages: serde_json::Value) -> Result<Conversion, Refusal> {
     run(ConnectConverter::new(), &bundle(&manifest, &others))
 }
 
-fn refused(result: Result<Conversion, Refusal>, code: &str) -> Refusal {
+fn refused(result: Result<Conversion, Refusal>, code: openseat_types::ErrorCode) -> Refusal {
     let r = result.expect_err("refused");
     assert_eq!(r.code, code, "{r:?}");
     r
@@ -820,7 +820,7 @@ fn generated_files_win_and_python_lockfiles_are_dropped() {
         ["app.py", "manifest.json", "requirements.txt"]
     );
     assert_eq!(project(&c).space.content_type, "fastapi");
-    for name in ["uv.lock", "pylock.toml", "openseat.toml"] {
+    for name in ["uv.lock", "pylock.toml"] {
         assert!(
             c.notes.iter().any(|n| n.contains(name)),
             "{name}: {:?}",

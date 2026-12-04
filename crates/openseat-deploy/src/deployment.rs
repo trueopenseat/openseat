@@ -27,7 +27,7 @@ use openseat_types::api::{ErrorBody, LogStream, Phase};
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::OutputId;
 use openseat_types::id::{
-    BundleId, DeploymentId, EnvironmentId, SpaceId, SpaceName, UserId, VersionId,
+    BundleId, DeploymentId, EnvironmentId, ForeignBundleId, SpaceId, SpaceName, UserId, VersionId,
 };
 use openseat_types::plan::{PLAN_VERSION, VersionPlan};
 use openseat_types::project::{self, ProjectFile, Visibility};
@@ -41,6 +41,15 @@ use tokio::sync::watch;
 
 /// How often a compare-and-set that lost to another writer is tried again.
 const CAS_ATTEMPTS: usize = 8;
+
+/// What a deployment deploys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeployFrom {
+    /// An uploaded bundle.
+    Bundle(BundleId),
+    /// A held foreign bundle, converted in the `convert` phase (stage 3b).
+    Foreign(ForeignBundleId),
+}
 
 /// What [`Deployer::recover`] found and put right.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -70,6 +79,7 @@ pub struct StartupSpecs {
 fn api_state(state: DeploymentState) -> ApiState {
     match state {
         DeploymentState::Queued => ApiState::Queued,
+        DeploymentState::Converting => ApiState::Converting,
         DeploymentState::Planning => ApiState::Planning,
         DeploymentState::Restoring => ApiState::Restoring,
         DeploymentState::Starting => ApiState::Starting,
@@ -129,6 +139,26 @@ struct Planned {
     project: ProjectFile,
     plan: VersionPlan,
     settings: EffectiveSettings,
+    /// The type and kind the space has once this deployment is active:
+    /// its own, or for a space without a type the bundle's (stage 3b).
+    content_type: String,
+    kind: SpaceKind,
+    /// Whether the space keeps its settings: the deployment asked for it
+    /// and the space has an active version (stage 3b). The project file's
+    /// space settings are then replaced by the space's own.
+    kept: bool,
+}
+
+impl Planned {
+    /// The space as this deployment sees it: with its type, also while
+    /// the space has none yet.
+    fn typed(&self, mut space: Space) -> Space {
+        if !space.has_type() {
+            space.content_type.clone_from(&self.content_type);
+            space.kind = self.kind;
+        }
+        space
+    }
 }
 
 /// The environment of the new version. A job may have none.
@@ -154,6 +184,8 @@ struct Started {
     number: i64,
     /// What the run of a document's deployment published.
     output: Option<OutputId>,
+    /// The settings the version and the space keep.
+    settings: SpaceSettings,
 }
 
 impl<S: Store + 'static> Deployer<S> {
@@ -171,17 +203,36 @@ impl<S: Store + 'static> Deployer<S> {
         visibility: Option<Visibility>,
         owner: UserId,
     ) -> Result<(Space, bool)> {
+        self.ensure_space_with(name, content_type, title, visibility, owner, None)
+            .await
+    }
+
+    /// [`Deployer::ensure_space`] for stage 3b. An empty `content_type`
+    /// makes a space without a type, which its first deployment gives
+    /// one; a space without a type that exists is taken whatever type is
+    /// asked for. `external` gives a new space an external name, and the
+    /// store gives it an external number.
+    pub async fn ensure_space_with(
+        &self,
+        name: &SpaceName,
+        content_type: &str,
+        title: Option<String>,
+        visibility: Option<Visibility>,
+        owner: UserId,
+        external: Option<String>,
+    ) -> Result<(Space, bool)> {
         let store = &self.inner.store;
         for _ in 0..2 {
             if let Some(space) = store.space_by_name(name.as_str()).await? {
-                if space.content_type != content_type {
+                if space.has_type() && space.content_type != content_type {
                     return Err(type_mismatch(&space, content_type));
                 }
                 return Ok((space, false));
             }
             // Read once: the set of types may be replaced at any moment,
             // and the space gets the kind of the type that was found.
-            let Some(defined) = self.inner.registry.get(content_type) else {
+            let defined = self.inner.registry.get(content_type);
+            if defined.is_none() && !content_type.is_empty() {
                 return Err(Error::new(
                     ErrorCode::PlanUnknownType,
                     format!(
@@ -190,7 +241,7 @@ impl<S: Store + 'static> Deployer<S> {
                         content_type.escape_default()
                     ),
                 ));
-            };
+            }
             // Only a new space is refused such a name; one that has it
             // was found above and keeps it.
             if name.has_encoded_form() {
@@ -211,12 +262,20 @@ impl<S: Store + 'static> Deployer<S> {
                 revision: 1,
                 name: name.clone(),
                 content_type: content_type.to_owned(),
-                kind: if defined.kind == "job" {
+                // A space without a type is stored with an empty kind.
+                kind: if defined.is_some_and(|d| d.kind == "job") {
                     SpaceKind::Job
                 } else {
                     SpaceKind::Service
                 },
                 title: title.clone(),
+                external: external
+                    .clone()
+                    .map(|name| openseat_store::model::External {
+                        name,
+                        // The store gives the number.
+                        id: 0,
+                    }),
                 owner_id: owner,
                 // Private unless the creator says otherwise.
                 visibility: visibility.unwrap_or(Visibility::Private),
@@ -298,31 +357,88 @@ impl<S: Store + 'static> Deployer<S> {
         source: Option<openseat_store::model::DeploymentSource>,
         trigger: DeploymentTrigger,
     ) -> Result<Deployment> {
+        self.create_deployment_full(
+            space_id,
+            DeployFrom::Bundle(bundle_id),
+            user,
+            wait,
+            source,
+            trigger,
+            false,
+        )
+        .await
+    }
+
+    /// [`Deployer::create_deployment`] of a bundle or of a held foreign
+    /// bundle, which its `convert` phase turns into a bundle, and with
+    /// `keep_settings` (stage 3b). Only the person who uploaded a held
+    /// archive may deploy it; to anyone else it is `foreign.not_held`.
+    pub async fn create_deployment_of(
+        &self,
+        space_id: SpaceId,
+        from: DeployFrom,
+        user: UserId,
+        wait: bool,
+        keep_settings: bool,
+    ) -> Result<Deployment> {
+        self.create_deployment_full(
+            space_id,
+            from,
+            user,
+            wait,
+            None,
+            DeploymentTrigger::Request,
+            keep_settings,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_deployment_full(
+        &self,
+        space_id: SpaceId,
+        from: DeployFrom,
+        user: UserId,
+        wait: bool,
+        source: Option<openseat_store::model::DeploymentSource>,
+        trigger: DeploymentTrigger,
+        keep_settings: bool,
+    ) -> Result<Deployment> {
         let inner = &self.inner;
         let space = self.space(space_id).await?;
-        let bundle = inner
-            .store
-            .bundle(bundle_id)
-            .await?
-            .filter(|b| b.space_id == space_id);
-        let bundle_dir = inner.layout.bundle(space_id, bundle_id);
-        if bundle.is_none() || !bundle_dir.is_dir() {
-            return Err(Error::new(
-                ErrorCode::RequestNotFound,
-                format!(
-                    "space `{}` has no bundle `{bundle_id}`; upload the bundle again",
-                    space.name
-                ),
-            ));
-        }
-        // What can be refused at once is refused before anything is
-        // stored. A project file that cannot be read fails the plan phase.
-        if let Some(project) = std::fs::read_to_string(bundle_dir.join(project::FILE_NAME))
-            .ok()
-            .and_then(|text| ProjectFile::parse(&text).ok())
-        {
-            check_project(&space, &project)?;
-        }
+        let (bundle_id, foreign_bundle_id) = match from {
+            DeployFrom::Bundle(bundle_id) => {
+                let bundle = inner
+                    .store
+                    .bundle(bundle_id)
+                    .await?
+                    .filter(|b| b.space_id == space_id);
+                let bundle_dir = inner.layout.bundle(space_id, bundle_id);
+                if bundle.is_none() || !bundle_dir.is_dir() {
+                    return Err(Error::new(
+                        ErrorCode::RequestNotFound,
+                        format!(
+                            "space `{}` has no bundle `{bundle_id}`; upload the bundle again",
+                            space.name
+                        ),
+                    ));
+                }
+                // What can be refused at once is refused before anything
+                // is stored. A project file that cannot be read fails the
+                // plan phase.
+                if let Some(project) = std::fs::read_to_string(bundle_dir.join(project::FILE_NAME))
+                    .ok()
+                    .and_then(|text| ProjectFile::parse(&text).ok())
+                {
+                    check_project(&space, &project)?;
+                }
+                (Some(bundle_id), None)
+            }
+            DeployFrom::Foreign(id) => {
+                self.held_for(space_id, id, user).await?;
+                (None, Some(id))
+            }
+        };
 
         let deadline = inner
             .clock
@@ -337,6 +453,8 @@ impl<S: Store + 'static> Deployer<S> {
                 revision: 1,
                 space_id,
                 bundle_id,
+                foreign_bundle_id,
+                keep_settings,
                 user_id: user,
                 state: DeploymentState::Queued,
                 error_code: None,
@@ -422,7 +540,11 @@ impl<S: Store + 'static> Deployer<S> {
             space_id,
             Some(user),
             None,
-            json!({ "deployment": row.id.to_string(), "bundle": bundle_id.to_string() }),
+            json!({
+                "deployment": row.id.to_string(),
+                "bundle": bundle_id.map(|b| b.to_string()),
+                "foreign_bundle": foreign_bundle_id.map(|b| b.to_string()),
+            }),
         );
         let run = Run {
             row: row.clone(),
@@ -685,7 +807,32 @@ impl<S: Store + 'static> Deployer<S> {
         let timeouts = inner.config.timeouts;
         let clock = inner.clock.as_ref();
         let space = self.space(run.row.space_id).await?;
-        let bundle_dir = inner.layout.bundle(space.id, run.row.bundle_id);
+        if run.row.bundle_id.is_none() {
+            let Some(held) = run.row.foreign_bundle_id else {
+                return Err(internal("the deployment has no bundle"));
+            };
+            self.enter(run, DeploymentState::Converting).await?;
+            let bundle = step(
+                clock,
+                &run.cancel,
+                timeouts.plan,
+                || {
+                    Error::new(
+                        ErrorCode::PlanScriptLimit,
+                        "converting the archive took too long and was given up; deploy again, \
+                         and tell the operator if it happens every time",
+                    )
+                },
+                self.convert(&space, held, &run.log),
+            )
+            .await?;
+            // Stored with the next state.
+            run.row.bundle_id = Some(bundle);
+        }
+        let Some(bundle_id) = run.row.bundle_id else {
+            return Err(internal("the deployment has no bundle"));
+        };
+        let bundle_dir = inner.layout.bundle(space.id, bundle_id);
 
         self.enter(run, DeploymentState::Planning).await?;
         let planned = step(
@@ -699,9 +846,11 @@ impl<S: Store + 'static> Deployer<S> {
                      operator if it happens every time",
                 )
             },
-            self.plan(&space, &bundle_dir, &run.log),
+            self.plan(&space, &bundle_dir, &run.log, run.row.keep_settings),
         )
         .await?;
+        let space = planned.typed(space);
+        run.content_type.clone_from(&planned.content_type);
 
         self.enter(run, DeploymentState::Restoring).await?;
         let restored = step(
@@ -757,7 +906,7 @@ impl<S: Store + 'static> Deployer<S> {
             // does not name it. The database is what counts.
             self.resync(space.id).await;
         } else {
-            self.record_approval(&run.row).await;
+            self.record_approval(&run.row, planned.kept).await;
         }
         activated
     }
@@ -799,6 +948,7 @@ impl<S: Store + 'static> Deployer<S> {
         space: &Space,
         bundle_dir: &std::path::Path,
         log: &DeployLog,
+        keep_settings: bool,
     ) -> Result<Planned> {
         let inner = &self.inner;
         let text = std::fs::read_to_string(bundle_dir.join(project::FILE_NAME)).map_err(|e| {
@@ -807,8 +957,56 @@ impl<S: Store + 'static> Deployer<S> {
                 format!("{} cannot be read as text: {e}", project::FILE_NAME),
             )
         })?;
-        let project = ProjectFile::parse(&text)?;
+        let mut project = ProjectFile::parse(&text)?;
         check_project(space, &project)?;
+        // A space without a type takes the bundle's, and the kind of that
+        // type as it is defined now.
+        let typed;
+        let space = if space.has_type() {
+            space
+        } else {
+            let Some(defined) = inner.registry.get(&project.space.content_type) else {
+                return Err(Error::new(
+                    ErrorCode::PlanUnknownType,
+                    format!(
+                        "this server has no content type `{}`; `openseat types` lists those it \
+                         has",
+                        project.space.content_type.escape_default()
+                    ),
+                ));
+            };
+            let mut with_type = space.clone();
+            with_type
+                .content_type
+                .clone_from(&project.space.content_type);
+            with_type.kind = if defined.kind == "job" {
+                SpaceKind::Job
+            } else {
+                SpaceKind::Service
+            };
+            log.hub(&format!(
+                "the space has no type yet; it takes `{}` from this deployment",
+                with_type.content_type
+            ));
+            typed = with_type;
+            &typed
+        };
+        // Kept settings replace the project file's, which are ignored.
+        let kept = keep_settings && space.active_version_id.is_some();
+        if kept {
+            if project.settings() != space.settings {
+                log.hub(
+                    "notice: the space keeps its current settings; the settings of the \
+                     project file are ignored",
+                );
+            }
+            replace_settings(&mut project, &space.settings);
+        } else if keep_settings {
+            log.hub(
+                "notice: the space has no active version, so there are no settings to keep; \
+                 the project file's are taken",
+            );
+        }
 
         let registry = inner.registry.clone();
         let primary = self.primary_address(space).await?;
@@ -944,6 +1142,9 @@ impl<S: Store + 'static> Deployer<S> {
             project,
             plan,
             settings,
+            content_type: space.content_type.clone(),
+            kind: space.kind,
+            kept,
         })
     }
 
@@ -1145,8 +1346,15 @@ impl<S: Store + 'static> Deployer<S> {
             .capabilities()
             .require(&inner.config.required_protections)?;
         // Read again: a change may have ended while this deployment built.
-        let space = self.space(run.row.space_id).await?;
+        let space = planned.typed(self.space(run.row.space_id).await?);
         inner.backend.prepare_space(space.id).await?;
+        // Kept settings are read here, under the space's gate, so that
+        // a change that ended meanwhile is kept and not undone.
+        let settings = if planned.kept {
+            space.settings.clone()
+        } else {
+            own_settings(planned)
+        };
 
         // The version's number is known before the version is stored,
         // because the instance is told it. Only a deployment stores
@@ -1157,7 +1365,10 @@ impl<S: Store + 'static> Deployer<S> {
             id: VersionId::new(),
             created_at: self.now(),
             space_id: space.id,
-            bundle_id: run.row.bundle_id,
+            bundle_id: run
+                .row
+                .bundle_id
+                .ok_or_else(|| internal("the deployment has no bundle"))?,
             number,
             plan: planned.plan.clone(),
             plan_version: PLAN_VERSION,
@@ -1165,7 +1376,11 @@ impl<S: Store + 'static> Deployer<S> {
             environment_id: restored.environment_id,
             interpreter_version: restored.interpreter_version(),
             interpreter_path: restored.interpreter_path(),
-            settings: planned.project.settings(),
+            settings: if planned.kept {
+                settings.clone()
+            } else {
+                planned.project.settings()
+            },
         };
         if let VersionPlan::Job(job) = &planned.plan {
             // A job starts no instance. A document is rendered now, so
@@ -1178,6 +1393,7 @@ impl<S: Store + 'static> Deployer<S> {
                     version_id: version.id,
                     number,
                     output: None,
+                    settings,
                 });
             }
             let cancel = run.cancel.clone();
@@ -1206,6 +1422,7 @@ impl<S: Store + 'static> Deployer<S> {
                 version_id: version.id,
                 number,
                 output: Some(output.id),
+                settings,
             });
         }
         let secrets = self.open_secrets(space.id).await?;
@@ -1271,6 +1488,7 @@ impl<S: Store + 'static> Deployer<S> {
             version_id: version.id,
             number,
             output: None,
+            settings,
         })
     }
 
@@ -1278,7 +1496,11 @@ impl<S: Store + 'static> Deployer<S> {
     /// A deployment from a source counts as the owner's only if the owner
     /// also set the source. One that following started never counts: its
     /// code was put in place by whoever pushed (C14).
-    async fn record_approval(&self, row: &Deployment) {
+    ///
+    /// A deployment that kept the space's settings approves the version
+    /// alone: the settings may be a collaborator's that the owner never
+    /// saw (stage 3b).
+    async fn record_approval(&self, row: &Deployment, kept: bool) {
         let inner = &self.inner;
         if row.trigger == DeploymentTrigger::Follow {
             return;
@@ -1299,7 +1521,11 @@ impl<S: Store + 'static> Deployer<S> {
             &*inner.store,
             &space,
             row.user_id,
-            crate::approval::Part::Version,
+            if kept {
+                crate::approval::Part::VersionAlone
+            } else {
+                crate::approval::Part::Version
+            },
             self.now(),
         )
         .await
@@ -1331,7 +1557,10 @@ impl<S: Store + 'static> Deployer<S> {
                 id: started.version_id,
                 created_at: self.now(),
                 space_id,
-                bundle_id: run.row.bundle_id,
+                bundle_id: run
+                    .row
+                    .bundle_id
+                    .ok_or_else(|| internal("the deployment has no bundle"))?,
                 number: started.number,
                 plan: planned.plan.clone(),
                 plan_version: PLAN_VERSION,
@@ -1339,7 +1568,7 @@ impl<S: Store + 'static> Deployer<S> {
                 environment_id: restored.environment_id,
                 interpreter_version: restored.interpreter_version(),
                 interpreter_path: restored.interpreter_path(),
-                settings: own_settings(planned),
+                settings: started.settings.clone(),
             })
             .await?;
         if version.number != started.number {
@@ -1356,8 +1585,14 @@ impl<S: Store + 'static> Deployer<S> {
             let mut space = self.space(space_id).await?;
             before = space.clone();
             space.active_version_id = Some(version.id);
-            // A deployment takes the space's settings from the project file.
-            space.settings = own_settings(planned);
+            // A deployment takes the space's settings from the project
+            // file, unless it keeps the space's own.
+            space.settings = started.settings.clone();
+            // The first deployment of a space without a type gives it one.
+            if !space.has_type() {
+                space.content_type.clone_from(&planned.content_type);
+                space.kind = planned.kind;
+            }
             if let Some(title) = &planned.project.space.title {
                 space.title = Some(title.clone());
             }
@@ -1391,7 +1626,7 @@ impl<S: Store + 'static> Deployer<S> {
         self.report_schedule_change(
             &before,
             &before.settings.job,
-            &own_settings(planned).job,
+            &started.settings.job,
             Some(run.row.user_id),
             "deployment",
             Some(&run.log),
@@ -1541,8 +1776,12 @@ impl<S: Store + 'static> Deployer<S> {
                     removed += 1;
                 }
             }
-            // Uploads that were never finished.
-            for space in read_dir(&data.join("bundles")) {
+            // Uploads that were never finished, of bundles and of held
+            // archives, and conversions that were cut off.
+            for space in read_dir(&data.join("bundles"))
+                .into_iter()
+                .chain(read_dir(&data.join("held")))
+            {
                 for entry in read_dir(&space) {
                     let temporary = entry
                         .file_name()
@@ -1623,6 +1862,17 @@ fn own_settings(planned: &Planned) -> SpaceSettings {
     settings
 }
 
+/// Puts the space settings into the project file in place of its own.
+fn replace_settings(project: &mut ProjectFile, settings: &SpaceSettings) {
+    project.capacity = settings.capacity.clone();
+    project.session = settings.session.clone();
+    project.launch = settings.launch.clone();
+    project.resources = settings.resources.clone();
+    project.retention = settings.retention.clone();
+    project.job = settings.job.clone();
+    project.compat = settings.compat.clone();
+}
+
 fn read_dir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     std::fs::read_dir(dir)
         .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
@@ -1644,7 +1894,8 @@ fn type_mismatch(space: &Space, asked: &str) -> Error {
 
 /// The project file must be for this space and its type.
 fn check_project(space: &Space, project: &ProjectFile) -> Result<()> {
-    if project.space.content_type != space.content_type {
+    // A space without a type takes the bundle's (stage 3b).
+    if space.has_type() && project.space.content_type != space.content_type {
         return Err(type_mismatch(space, &project.space.content_type));
     }
     if project.space.name != space.name {

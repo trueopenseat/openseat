@@ -1,0 +1,795 @@
+//! Foreign bundles (stage 3b): archives made for another program, held
+//! until a deployment converts them into a bundle of this Hub.
+//!
+//! An upload is checked as it arrives with the rules of a bundle upload:
+//! sizes, file count, no links leading outside and no special files. The
+//! archive is kept as it came, at `<data-dir>/held/<space>/<id>.tar.gz`; a
+//! space holds one, and a new upload replaces it. A deployment's `convert`
+//! phase unpacks it again, asks the converter of its format for a
+//! description of the bundle to make, checks the description, assembles
+//! the bundle and stores it like an upload. The held archive is deleted
+//! once a deployment has used it, and by the clean-up an hour after its
+//! upload.
+
+use crate::bundle::{
+    BundleLimits, ChunkReader, TEMP_PREFIX, UnpackedBundle, components, extract_foreign,
+};
+use crate::deploy_log::DeployLog;
+use crate::util::{internal, io_error, remove_tree};
+use crate::{Deployer, locked};
+use openseat_store::model::{ForeignBundle, Millis, Space};
+use openseat_store::repo::Store;
+use openseat_types::error::{BundleRejection, Error, ErrorCode, Result};
+use openseat_types::foreign::{Conversion, ForeignConverter, Lock};
+use openseat_types::id::{BundleId, ForeignBundleId, SpaceId, UserId};
+use openseat_types::ports::BundleFacts;
+use openseat_types::project::{self, ProjectFile, SpaceTable};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+/// How long a held archive is kept for a deployment: one hour.
+pub const HELD_FOR_MS: Millis = 60 * 60 * 1000;
+
+/// The most a converter may add, in bytes, all files together.
+const MAX_ADDED_BYTES: usize = 16 * 1024 * 1024;
+
+/// A file removed when this value is dropped, unless it was renamed into
+/// place first.
+struct TempFile(Option<PathBuf>);
+
+impl TempFile {
+    fn keep_as(mut self, to: &Path) -> io::Result<()> {
+        let from = self.0.take().unwrap_or_default();
+        fs::rename(&from, to).inspect_err(|_| self.0 = Some(from))
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// A directory removed when this value is dropped.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = remove_tree(&self.0);
+    }
+}
+
+/// Writes what is read to a file as well.
+struct Tee<R> {
+    inner: R,
+    file: fs::File,
+    size: u64,
+}
+
+impl<R: Read> Read for Tee<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.file.write_all(&buf[..n])?;
+        self.size += n as u64;
+        Ok(n)
+    }
+}
+
+fn too_large(limit: u64) -> Error {
+    Error::new(
+        ErrorCode::DeployBundleRejected,
+        format!(
+            "the archive is larger than {limit} bytes, the most this server accepts. Leave \
+             files out, or ask the operator to raise `limits.bundle_size`"
+        ),
+    )
+    .with_detail(BundleRejection::TooLarge)
+}
+
+pub(crate) fn not_held(id: ForeignBundleId) -> Error {
+    Error::new(
+        ErrorCode::ForeignNotHeld,
+        format!(
+            "the space holds no foreign bundle `{id}` that you uploaded. A held archive is \
+             deleted when a deployment used it, when another replaced it, and an hour after \
+             its upload; upload it again"
+        ),
+    )
+}
+
+fn format_unknown(format: &str) -> Error {
+    Error::new(
+        ErrorCode::ForeignFormatUnknown,
+        format!(
+            "this Hub has no converter for the format `{}`",
+            format.escape_default()
+        ),
+    )
+}
+
+fn temp_name(suffix: &str) -> String {
+    format!("{TEMP_PREFIX}{}{suffix}", BundleId::new())
+}
+
+type Checked = JoinHandle<Result<(TempFile, u64)>>;
+
+/// An upload of a foreign bundle in progress. Dropping it without
+/// [`HeldUpload::finish`] discards what arrived.
+pub struct HeldUpload<'a, S> {
+    deployer: &'a Deployer<S>,
+    space: SpaceId,
+    tx: Option<mpsc::Sender<Vec<u8>>>,
+    task: Option<Checked>,
+    received: u64,
+    failed: Option<Error>,
+}
+
+impl<S: Store + 'static> HeldUpload<'_, S> {
+    async fn outcome(&mut self) -> Result<(TempFile, u64)> {
+        self.tx = None;
+        match self.task.take() {
+            Some(task) => task
+                .await
+                .unwrap_or_else(|e| Err(internal(format!("checking the archive failed: {e}")))),
+            None => Err(internal("the upload has ended already")),
+        }
+    }
+
+    /// Takes the next bytes of the archive. An error is final.
+    pub async fn write(&mut self, chunk: &[u8]) -> Result<()> {
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
+        self.received = self.received.saturating_add(chunk.len() as u64);
+        let limit = self.deployer.inner.config.bundle_limits.archive_bytes;
+        let error = if self.received > limit {
+            self.tx = None;
+            too_large(limit)
+        } else {
+            let sent = match &self.tx {
+                Some(tx) => tx.send(chunk.to_vec()).await.is_ok(),
+                None => false,
+            };
+            if sent {
+                return Ok(());
+            }
+            match self.outcome().await {
+                Err(error) => error,
+                Ok(_) => return Ok(()),
+            }
+        };
+        self.failed = Some(error.clone());
+        Err(error)
+    }
+
+    /// Ends the upload: the archive is held in place of the one the space
+    /// held, which is deleted.
+    pub async fn finish(mut self, format: &str, uploaded_by: UserId) -> Result<ForeignBundle> {
+        if let Some(error) = self.failed.take() {
+            return Err(error);
+        }
+        let (file, size) = self.outcome().await?;
+        // The deployer's clock, which also judges the expiry.
+        let now = self.deployer.now();
+        let inner = &self.deployer.inner;
+        let held = ForeignBundle {
+            id: ForeignBundleId::new(),
+            created_at: now,
+            space_id: self.space,
+            format: format.to_owned(),
+            size: i64::try_from(size).unwrap_or(i64::MAX),
+            uploaded_by,
+            expires_at: now.saturating_add(HELD_FOR_MS),
+        };
+        let path = inner.layout.held(self.space, held.id);
+        file.keep_as(&path)
+            .map_err(|e| io_error("cannot put the archive in place", &e))?;
+        match inner.store.put_foreign_bundle(&held).await {
+            Ok(replaced) => {
+                if let Some(old) = replaced {
+                    let _ = fs::remove_file(inner.layout.held(old.space_id, old.id));
+                }
+                Ok(held)
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&path);
+                Err(e.into())
+            }
+        }
+    }
+}
+
+impl<S: Store + 'static> Deployer<S> {
+    /// Adds the converter of a format, in place of one of the same format.
+    pub fn add_converter(&self, converter: Arc<dyn ForeignConverter>) {
+        let mut converters = locked(&self.inner.converters);
+        converters.retain(|c| c.format() != converter.format());
+        converters.push(converter);
+    }
+
+    /// Whether a converter takes this format.
+    pub fn knows_format(&self, format: &str) -> bool {
+        self.converter(format).is_some()
+    }
+
+    fn converter(&self, format: &str) -> Option<Arc<dyn ForeignConverter>> {
+        locked(&self.inner.converters)
+            .iter()
+            .find(|c| c.format() == format)
+            .cloned()
+    }
+
+    /// Begins the upload of a foreign bundle to a space. The archive is
+    /// checked while it arrives, on a thread of its own. Must be called
+    /// inside a tokio runtime.
+    pub fn begin_held(&self, space: SpaceId) -> HeldUpload<'_, S> {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(16);
+        let dir = self.inner.layout.held_dir(space);
+        let limits = self.inner.config.bundle_limits;
+        let task = tokio::task::spawn_blocking(move || {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|e| {
+                    io_error("cannot create the space's directory of held archives", &e)
+                })?;
+            let path = dir.join(temp_name(".tar.gz"));
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|e| io_error("cannot store the archive", &e))?;
+            let kept = TempFile(Some(path));
+            let mut tee = Tee {
+                inner: ChunkReader::new(rx),
+                file,
+                size: 0,
+            };
+            let checked = TempDir(dir.join(temp_name("")));
+            extract_foreign(&mut tee, &checked.0, &limits)?;
+            // What follows the archive is kept too, as it came.
+            io::copy(&mut tee, &mut io::sink())
+                .map_err(|e| io_error("cannot store the archive", &e))?;
+            tee.file
+                .sync_all()
+                .map_err(|e| io_error("cannot store the archive", &e))?;
+            Ok((kept, tee.size))
+        });
+        HeldUpload {
+            deployer: self,
+            space,
+            tx: Some(tx),
+            task: Some(task),
+            received: 0,
+            failed: None,
+        }
+    }
+
+    /// Holds an archive that is already in memory. For tests.
+    pub async fn hold_archive(
+        &self,
+        space: SpaceId,
+        format: &str,
+        archive: &[u8],
+        uploaded_by: UserId,
+    ) -> Result<ForeignBundle> {
+        if !self.knows_format(format) {
+            return Err(format_unknown(format));
+        }
+        let mut upload = self.begin_held(space);
+        for chunk in archive.chunks(64 * 1024) {
+            upload.write(chunk).await?;
+        }
+        upload.finish(format, uploaded_by).await
+    }
+
+    /// The held archive a deployment by `user` may convert: the space's,
+    /// uploaded by `user`, not expired, with its file in place.
+    pub async fn held_for(
+        &self,
+        space: SpaceId,
+        id: ForeignBundleId,
+        user: UserId,
+    ) -> Result<ForeignBundle> {
+        let held = self
+            .inner
+            .store
+            .foreign_bundle(id)
+            .await?
+            .filter(|h| h.space_id == space && h.uploaded_by == user)
+            .filter(|h| h.expires_at > self.now())
+            .filter(|h| self.inner.layout.held(space, h.id).is_file());
+        held.ok_or_else(|| not_held(id))
+    }
+
+    /// Deletes a held archive: its row, then its file.
+    pub(crate) async fn drop_held(&self, held: &ForeignBundle) {
+        if let Err(e) = self.inner.store.delete_foreign_bundle(held.id).await {
+            tracing::warn!(space = %held.space_id, "a held archive was not deleted: {e}");
+            return;
+        }
+        let _ = fs::remove_file(self.inner.layout.held(held.space_id, held.id));
+    }
+
+    /// Deletes the held archives whose time is over. Returns how many.
+    pub(crate) async fn expire_held(&self, now: Millis) -> Result<usize> {
+        let mut gone = 0;
+        for held in self.inner.store.list_foreign_bundles().await? {
+            if held.expires_at <= now {
+                // A deployment that is converting it keeps it; the
+                // deployment deletes it when done with it.
+                let newest = self
+                    .inner
+                    .store
+                    .list_deployments(held.space_id, None, 1)
+                    .await?;
+                if newest
+                    .iter()
+                    .any(|d| !d.state.is_terminal() && d.foreign_bundle_id == Some(held.id))
+                {
+                    continue;
+                }
+                self.drop_held(&held).await;
+                gone += 1;
+            }
+        }
+        Ok(gone)
+    }
+
+    /// The `convert` phase: the held archive becomes a bundle of the
+    /// space, which is returned. The archive is deleted once the bundle is
+    /// stored.
+    pub(crate) async fn convert(
+        &self,
+        space: &Space,
+        id: ForeignBundleId,
+        log: &DeployLog,
+    ) -> Result<BundleId> {
+        let inner = &self.inner;
+        let held = inner
+            .store
+            .foreign_bundle(id)
+            .await?
+            .filter(|h| h.space_id == space.id)
+            .ok_or_else(|| not_held(id))?;
+        let converter = self
+            .converter(&held.format)
+            .ok_or_else(|| format_unknown(&held.format))?;
+        log.hub(&format!("converting the held `{}` archive", held.format));
+        let archive = inner.layout.held(space.id, held.id);
+        let work = TempDir(inner.layout.held_dir(space.id).join(temp_name("")));
+        let limits = inner.config.bundle_limits;
+        let name = space.name.to_string();
+        let registry = inner.registry.clone();
+        let (assembled, work) = tokio::task::spawn_blocking(move || {
+            let assembled = assemble(&archive, &work.0, &limits, &name, &*converter, |t| {
+                registry.get(t).is_some()
+            });
+            (assembled, work)
+        })
+        .await
+        .map_err(|e| internal(format!("the conversion failed: {e}")))?;
+        let (path, notes) = assembled?;
+        for note in notes {
+            log.hub(&note);
+        }
+        let stored = self.store_file(space.id, path).await;
+        drop(work);
+        let stored = stored?;
+        log.hub(&format!(
+            "the converted bundle is stored as `{}`",
+            stored.bundle.id
+        ));
+        self.drop_held(&held).await;
+        Ok(stored.bundle.id)
+    }
+
+    /// Stores an archive on disk as an upload of the space.
+    async fn store_file(&self, space: SpaceId, path: PathBuf) -> Result<crate::StoredBundle> {
+        let (tx, mut rx) = mpsc::channel::<io::Result<Vec<u8>>>(4);
+        let reader = tokio::task::spawn_blocking(move || {
+            let mut file = match fs::File::open(&path) {
+                Ok(file) => file,
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    return;
+                }
+            };
+            loop {
+                let mut buf = vec![0u8; 64 * 1024];
+                match file.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        if tx.blocking_send(Ok(buf)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(e));
+                        return;
+                    }
+                }
+            }
+        });
+        let mut upload = self.inner.bundles.begin(space);
+        let mut failed = None;
+        while let Some(chunk) = rx.recv().await {
+            match chunk {
+                Ok(chunk) => {
+                    if let Err(e) = upload.write(&chunk).await {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+                Err(e) => {
+                    failed = Some(io_error("cannot read the converted bundle", &e));
+                    break;
+                }
+            }
+        }
+        drop(rx);
+        let _ = reader.await;
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        upload.finish(self.now()).await
+    }
+}
+
+/// A path a converter named: relative, without `..`, written as the
+/// bundle writes it.
+fn checked_path(path: &str) -> Result<String> {
+    let parts = components(path.as_bytes()).map_err(|e| {
+        Error::new(
+            ErrorCode::DeployInterrupted,
+            format!("the converter named an unusable path: {}", e.message),
+        )
+    })?;
+    let joined = parts.join("/");
+    if joined.is_empty() {
+        return Err(internal("the converter named an empty path"));
+    }
+    Ok(joined)
+}
+
+/// The project file of a converted bundle. A converter does not know the
+/// space; the file it adds is given the space's name, and without one the
+/// Hub writes it from the description.
+fn project_text(name: &str, conversion: &Conversion) -> Result<String> {
+    let added = conversion
+        .add_files
+        .iter()
+        .find(|(path, _)| path == project::FILE_NAME);
+    let mut file = match added {
+        Some((_, bytes)) => {
+            let text = String::from_utf8(bytes.clone()).map_err(|_| {
+                Error::new(
+                    ErrorCode::PlanInvalidProjectFile,
+                    "the converted project file is not UTF-8",
+                )
+            })?;
+            ProjectFile::parse(&text)?
+        }
+        None => {
+            let mut runtime = conversion.type_settings.clone();
+            if let Some((language, version)) = &conversion.interpreter {
+                runtime.insert(language.clone(), version.clone());
+            }
+            ProjectFile {
+                schema_version: project::SCHEMA_VERSION,
+                space: SpaceTable {
+                    name: name.parse().map_err(|_| internal("the space's name"))?,
+                    content_type: conversion.content_type.clone(),
+                    title: None,
+                },
+                runtime,
+                capacity: Default::default(),
+                session: Default::default(),
+                launch: Default::default(),
+                resources: Default::default(),
+                retention: Default::default(),
+                job: Default::default(),
+                compat: Default::default(),
+                access: Default::default(),
+            }
+        }
+    };
+    file.space.name = name.parse().map_err(|_| internal("the space's name"))?;
+    let text = file.to_toml();
+    // What is written must be what a deployment reads.
+    ProjectFile::parse(&text)?;
+    Ok(text)
+}
+
+/// Unpacks the archive under `work`, describes it with the converter,
+/// checks the description and writes the new bundle as a `tar.gz` under
+/// `work`. Returns its path and the converter's notes. Blocking.
+fn assemble(
+    archive: &Path,
+    work: &Path,
+    limits: &BundleLimits,
+    name: &str,
+    converter: &dyn ForeignConverter,
+    type_exists: impl Fn(&str) -> bool,
+) -> Result<(PathBuf, Vec<String>)> {
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(work)
+        .map_err(|e| io_error("cannot create the directory of the conversion", &e))?;
+    let source = work.join("source");
+    let file = fs::File::open(archive).map_err(|e| io_error("cannot read the held archive", &e))?;
+    extract_foreign(file, &source, limits)?;
+    let facts = UnpackedBundle::open(&source)?;
+    let read = |path: &str, max: u64| facts.read(path, max);
+    let conversion = converter
+        .describe(facts.files(), &read)
+        .map_err(|refusal| {
+            let error = Error::new(refusal.code, refusal.message);
+            match refusal.detail {
+                Some(detail) => error.with_detail(detail),
+                None => error,
+            }
+        })?;
+    if !type_exists(&conversion.content_type) {
+        return Err(Error::new(
+            ErrorCode::PlanUnknownType,
+            format!(
+                "the archive converts to the content type `{}`, which this server does not have",
+                conversion.content_type.escape_default()
+            ),
+        ));
+    }
+    if let Lock::ReusePythonOrResolve { .. } = &conversion.lock {
+        return Err(Error::new(
+            ErrorCode::ConnectResolveFailed,
+            "the archive has no lockfile, and choosing package versions for it is not \
+             available in this release. Publish the content with its lockfile",
+        ));
+    }
+
+    // The files: those added, then those kept that no added one replaces.
+    // A generated file wins over a file of the same name in the archive.
+    let mut added: BTreeMap<String, &[u8]> = BTreeMap::new();
+    let mut added_bytes = 0usize;
+    for (path, bytes) in &conversion.add_files {
+        let path = checked_path(path)?;
+        added_bytes = added_bytes.saturating_add(bytes.len());
+        added.insert(path, bytes);
+    }
+    if added_bytes > MAX_ADDED_BYTES {
+        return Err(internal("the converter added more than 16 MiB of files"));
+    }
+    let project = project_text(name, &conversion)?;
+    added.insert(project::FILE_NAME.to_owned(), project.as_bytes());
+    let mut notes = conversion.notes.clone();
+    for path in added.keys() {
+        if facts.files().iter().any(|f| &f.path == path) {
+            notes.push(format!(
+                "the archive's `{}` was replaced by a generated one",
+                path.escape_default()
+            ));
+        }
+    }
+    let mut kept = BTreeMap::new();
+    for path in &conversion.keep_files {
+        let path = checked_path(path)?;
+        if added.contains_key(&path) {
+            continue;
+        }
+        let Some(entry) = facts.files().iter().find(|f| f.path == path) else {
+            return Err(internal(format!(
+                "the converter kept `{}`, which is not a file of the archive",
+                path.escape_default()
+            )));
+        };
+        kept.insert(path, entry.mode);
+    }
+    if let Lock::InBundle(path) = &conversion.lock {
+        let path = checked_path(path)?;
+        if !kept.contains_key(&path) && !added.contains_key(&path) {
+            return Err(Error::new(
+                ErrorCode::ConnectLockfileMissing,
+                format!(
+                    "the lockfile `{}` is not in the converted bundle",
+                    path.escape_default()
+                ),
+            ));
+        }
+    }
+
+    let out = work.join("bundle.tar.gz");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&out)
+        .map_err(|e| io_error("cannot write the converted bundle", &e))?;
+    let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+    let mut tar = tar::Builder::new(gz);
+    let broken = |e: io::Error| io_error("cannot write the converted bundle", &e);
+    let header = |size: u64, mode: u32| {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(size);
+        header.set_mode(mode);
+        header.set_mtime(0);
+        header
+    };
+    for (path, mode) in &kept {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(source.join(path))
+            .map_err(broken)?;
+        let size = file.metadata().map_err(broken)?.len();
+        let mode = if mode & 0o100 != 0 { 0o755 } else { 0o644 };
+        let mut header = header(size, mode);
+        tar.append_data(&mut header, path, file).map_err(broken)?;
+    }
+    for (path, bytes) in &added {
+        let mut header = header(bytes.len() as u64, 0o644);
+        tar.append_data(&mut header, path, *bytes).map_err(broken)?;
+    }
+    let gz = tar.into_inner().map_err(broken)?;
+    gz.finish().map_err(broken)?.sync_all().map_err(broken)?;
+    Ok((out, notes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openseat_types::foreign::Refusal;
+    use openseat_types::ports::FileEntry;
+
+    struct Fixed(Conversion);
+
+    impl ForeignConverter for Fixed {
+        fn format(&self) -> &str {
+            "fixed"
+        }
+
+        fn describe(
+            &self,
+            _files: &[FileEntry],
+            _read: openseat_types::foreign::ReadFile<'_>,
+        ) -> std::result::Result<Conversion, Refusal> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn conversion() -> Conversion {
+        Conversion {
+            content_type: "script-bash".into(),
+            type_settings: BTreeMap::from([("entrypoint".into(), "run.sh".into())]),
+            interpreter: None,
+            add_files: vec![("renv.lock".into(), b"generated".to_vec())],
+            keep_files: vec!["./run.sh".into(), "renv.lock".into(), "data/x.csv".into()],
+            lock: Lock::None,
+            notes: vec!["one note".into()],
+        }
+    }
+
+    fn archive(dir: &Path) -> PathBuf {
+        let bytes = crate::bundle::testing::Tar::new()
+            .dir("./")
+            .file_mode("./run.sh", 0o755, b"echo hi\n")
+            .file("./renv.lock", b"from the archive")
+            .file("./openseat.toml", b"not even toml")
+            .dir("./data")
+            .file("./data/x.csv", b"1,2\n")
+            .gz();
+        let path = dir.join("held.tar.gz");
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn limits() -> BundleLimits {
+        BundleLimits {
+            archive_bytes: 1 << 20,
+            expanded_bytes: 1 << 22,
+            files: 100,
+        }
+    }
+
+    fn unpack(out: &Path, into: &Path) -> BTreeMap<String, Vec<u8>> {
+        crate::bundle::extract(fs::File::open(out).unwrap(), into, &limits()).unwrap();
+        let facts = UnpackedBundle::open(into).unwrap();
+        facts
+            .files()
+            .iter()
+            .map(|f| (f.path.clone(), facts.read(&f.path, 1 << 20).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn a_conversion_is_assembled_with_the_hubs_project_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = archive(dir.path());
+        let (out, notes) = assemble(
+            &held,
+            &dir.path().join("work"),
+            &limits(),
+            "sales",
+            &Fixed(conversion()),
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(
+            notes,
+            [
+                "one note",
+                "the archive's `openseat.toml` was replaced by a generated one",
+                "the archive's `renv.lock` was replaced by a generated one",
+            ]
+        );
+        let files = unpack(&out, &dir.path().join("check"));
+        let names: Vec<&str> = files.keys().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            ["data/x.csv", "openseat.toml", "renv.lock", "run.sh"]
+        );
+        // A generated file wins over the archive's.
+        assert_eq!(files["renv.lock"], b"generated");
+        let project =
+            ProjectFile::parse(std::str::from_utf8(&files["openseat.toml"]).unwrap()).unwrap();
+        assert_eq!(project.space.name.as_str(), "sales");
+        assert_eq!(project.space.content_type, "script-bash");
+        assert_eq!(project.runtime["entrypoint"], "run.sh");
+        let mode = UnpackedBundle::open(&dir.path().join("check"))
+            .unwrap()
+            .files()
+            .iter()
+            .find(|f| f.path == "run.sh")
+            .unwrap()
+            .mode;
+        assert_ne!(mode & 0o100, 0, "the mode is kept");
+    }
+
+    #[test]
+    fn a_description_that_reaches_outside_or_needs_a_resolution_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = archive(dir.path());
+        let mut n = 0;
+        let mut refused = |conversion: Conversion| {
+            n += 1;
+            assemble(
+                &held,
+                &dir.path().join(format!("work-{n}")),
+                &limits(),
+                "sales",
+                &Fixed(conversion),
+                |t| t == "script-bash",
+            )
+            .unwrap_err()
+        };
+        let mut outside = conversion();
+        outside.keep_files = vec!["../etc/passwd".into()];
+        assert!(refused(outside).message.contains(".."));
+        let mut absent = conversion();
+        absent.keep_files = vec!["nowhere.txt".into()];
+        assert!(refused(absent).message.contains("nowhere.txt"));
+        let mut resolve = conversion();
+        resolve.lock = Lock::ReusePythonOrResolve {
+            package_file: "requirements.txt".into(),
+            python: "3.12".into(),
+        };
+        assert_eq!(refused(resolve).code, ErrorCode::ConnectResolveFailed);
+        let mut unknown = conversion();
+        unknown.content_type = "nope".into();
+        assert_eq!(refused(unknown).code, ErrorCode::PlanUnknownType);
+        let mut no_lock = conversion();
+        no_lock.lock = Lock::InBundle("uv.lock".into());
+        assert_eq!(refused(no_lock).code, ErrorCode::ConnectLockfileMissing);
+    }
+}

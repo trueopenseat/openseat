@@ -3,6 +3,7 @@
 use super::{Method, QueryBuilder, Route, Timestamp, path};
 use crate::id::SpaceName;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// `GET /spaces/{name}/secrets`. `collaborator`, scope `read`. Query
 /// [`super::PageQuery`]; answers `200` with a page of [`SecretSummary`]:
@@ -13,6 +14,12 @@ pub const LIST: Route = Route::new(Method::Get, "/api/v1/spaces/{name}/secrets")
 /// Body [`PutSecret`]; answers `202` with a [`super::changes::Change`] of
 /// kind `secrets`.
 pub const PUT: Route = Route::new(Method::Put, "/api/v1/spaces/{name}/secrets/{secret}");
+
+/// `PUT /spaces/{name}/secrets`. `collaborator`, scope `deploy`. Body
+/// [`SecretBatch`]: several secrets set and removed as one change. Answers
+/// `202` with a [`super::changes::Change`] of kind `secrets`. A name that
+/// may not be set refuses the whole request.
+pub const BATCH: Route = Route::new(Method::Put, "/api/v1/spaces/{name}/secrets");
 
 /// `DELETE /spaces/{name}/secrets/{secret}`. `collaborator`, scope
 /// `deploy`. Query [`DeleteSecretQuery`]; answers `202` with a change.
@@ -50,6 +57,31 @@ impl std::fmt::Debug for PutSecret {
         f.debug_struct("PutSecret")
             .field("force", &self.force)
             .finish_non_exhaustive()
+    }
+}
+
+/// Secrets to set and to remove, as one change (stage 3b).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretBatch {
+    /// Names and their new values.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set: BTreeMap<String, String>,
+    /// Names to remove. A name that is not set is no error.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unset: Vec<String>,
+    /// As for [`PutSecret`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
+}
+
+impl std::fmt::Debug for SecretBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretBatch")
+            .field("set", &self.set.keys().collect::<Vec<_>>())
+            .field("unset", &self.unset)
+            .field("force", &self.force)
+            .finish()
     }
 }
 
@@ -106,6 +138,22 @@ mod tests {
             json!({"value": "", "force": true}),
         );
         assert!(serde_json::from_value::<PutSecret>(json!({"force": true})).is_err());
+    }
+
+    #[test]
+    fn a_batch_round_trips_and_hides_its_values() {
+        let body = json!({"set": {"A": "one", "B": "two"}, "unset": ["C"]});
+        let batch: SecretBatch = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(batch.set.len(), 2);
+        assert_eq!(batch.unset, ["C"]);
+        round_trip(&batch, body.clone());
+        refuses_unknown::<SecretBatch>(body);
+        let shown = format!("{batch:?}");
+        assert!(!shown.contains("one") && shown.contains("\"A\""), "{shown}");
+        assert_eq!(
+            BATCH.fill(&["sales"]).unwrap(),
+            "/api/v1/spaces/sales/secrets"
+        );
     }
 
     #[test]
