@@ -10,7 +10,7 @@ use crate::state::{
 use crate::{api, config, shutdown};
 use openseat_auth::Auth;
 use openseat_deploy::{Deployer, Parts};
-use openseat_dispatch::{DispatchOptions, Dispatcher, SystemClock, WantedSpec};
+use openseat_dispatch::{Clock, DispatchOptions, Dispatcher, SystemClock, WantedSpec};
 use openseat_exec::DynBackend;
 use openseat_exec::logs::instance_log;
 use openseat_exec::process::{DEFAULT_MAX_LOG_BYTES, ProcessBackend};
@@ -313,6 +313,25 @@ pub async fn build_with(
     auth_clock: Arc<dyn openseat_auth::Clock>,
     checker: crate::eval_child::Checker,
 ) -> Result<Arc<App>, String> {
+    build_with_clocks(
+        config,
+        metrics,
+        auth_clock,
+        checker,
+        Arc::new(SystemClock::new()),
+    )
+    .await
+}
+
+/// As [`build_with`], with the clock that runs, deployments and the
+/// scheduler go by. Tests set its wall time to just before a firing.
+pub async fn build_with_clocks(
+    config: HubConfig,
+    metrics: Option<Metrics>,
+    auth_clock: Arc<dyn openseat_auth::Clock>,
+    checker: crate::eval_child::Checker,
+    clock: Arc<dyn Clock>,
+) -> Result<Arc<App>, String> {
     let layout = config::layout(&config);
     ensure_layout(&layout)?;
     let store = SqliteStore::open(&layout.database(), now_ms())
@@ -346,7 +365,6 @@ pub async fn build_with(
     let events = EventWriter::start(store.clone());
     let sink: Arc<dyn EventSink> = Arc::new(events.clone());
     let signer: Arc<dyn Signer> = Arc::new(keys.signer());
-    let clock = Arc::new(SystemClock::new());
     let dispatcher = Dispatcher::new(
         Arc::clone(&backend),
         clock.clone(),
@@ -539,6 +557,7 @@ pub async fn recover(app: &App) -> Result<(), String> {
         .await
         .map_err(|e| format!("reading what the spaces serve failed: {}", e.message))?;
     app.deployer.start_runner();
+    app.deployer.start_scheduler();
     let specs = app
         .deployer
         .wanted_specs()

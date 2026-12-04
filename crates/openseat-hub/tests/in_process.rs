@@ -184,8 +184,8 @@ async fn every_route_of_the_api_is_mounted() {
     let fixture = fixture().await;
     // 48 of stage 1 and sign-in, the six of runs and outputs, the four
     // of addresses, the two of operator content types, and the eleven of
-    // integrations and sources.
-    assert_eq!(ROUTES.len(), 71);
+    // integrations and sources, and the five of schedules.
+    assert_eq!(ROUTES.len(), 76);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];
