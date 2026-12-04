@@ -115,6 +115,14 @@ impl Address {
         self.0.to_ascii_lowercase()
     }
 
+    /// Whether `text`, an address as an account stores it, is this one:
+    /// the same once letters are put in lower case, in the local part as
+    /// in the domain. Only ASCII letters are folded; any other character
+    /// must be equal.
+    pub fn same_as(&self, text: &str) -> bool {
+        text.eq_ignore_ascii_case(&self.0)
+    }
+
     /// Whether the domain is one of `allowed`, compared in lower case and
     /// exactly: a subdomain of an allowed domain is not allowed.
     pub fn in_domains(&self, allowed: &[String]) -> bool {

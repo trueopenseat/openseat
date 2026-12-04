@@ -62,6 +62,16 @@ fn a_message_about_an_invalid_address_shows_no_line_break() {
 }
 
 #[test]
+fn an_account_s_address_is_the_same_whatever_the_case_of_its_letters() {
+    let listed = Address::parse("Finance.Team@Example.COM").unwrap();
+    assert!(listed.same_as("finance.team@example.com"));
+    assert!(listed.same_as("FINANCE.TEAM@EXAMPLE.COM"));
+    assert!(!listed.same_as("finance.team@example.com.evil"));
+    assert!(!listed.same_as("finance.team2@example.com"));
+    assert!(!listed.same_as(" finance.team@example.com"));
+}
+
+#[test]
 fn only_the_exact_domain_is_allowed() {
     let allowed = vec!["example.com".to_owned()];
     assert!(

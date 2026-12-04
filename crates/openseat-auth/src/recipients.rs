@@ -106,15 +106,16 @@ impl<S: Store> StoreRecipients<S> {
         Ok(found.into_iter().map(|(_, r)| r).collect())
     }
 
+    /// A listed address gets no mail when it is the address of an
+    /// account that switched mail off or is disabled ([`Address::same_as`]).
     async fn wants_mail_now(&self, address: &Address) -> Result<bool> {
-        let key = address.key();
         let users = self.store.list_users().await.map_err(db)?;
         Ok(!users.iter().any(|user| {
-            user.mail_off
+            (user.mail_off || user.disabled)
                 && user
                     .email
                     .as_deref()
-                    .is_some_and(|email| email.to_lowercase() == key)
+                    .is_some_and(|email| address.same_as(email))
         }))
     }
 }
@@ -245,11 +246,18 @@ mod tests {
                 .is_empty()
         );
 
-        // A listed address of a user who switched mail off gets none.
+        // A listed address of a user who switched mail off, or whose
+        // account is disabled, gets none, whatever the case of its letters.
         let listed = |a: &str| Address::parse(a).unwrap();
         assert!(
             !recipients
                 .wants_mail(&listed("Otto@Example.com"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !recipients
+                .wants_mail(&listed("DORA@example.com"))
                 .await
                 .unwrap()
         );

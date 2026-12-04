@@ -1079,6 +1079,9 @@ Departures from the specification:
   verified). The new key `email.unverified_addresses` (default `false`)
   mails the others too. `openseat-hub check` says how many enabled
   accounts have an address that is not verified.
+- A listed address that is the address of a disabled account gets no
+  mail, as one of an account that switched mail off. The two are compared
+  with ASCII letters in lower case, in the local part and the domain.
 
 ### Stage 3a, milestone 1: the scheduler
 

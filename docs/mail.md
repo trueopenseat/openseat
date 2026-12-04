@@ -152,7 +152,10 @@ nothing.
 *   A person gets one mail per run, whichever entries name them.
 *   A listed address is checked against `email.allowed_domains` again: an
     address whose domain the operator removed gets nothing. A listed
-    address of an account that switched mail off gets nothing either.
+    address of an account that switched mail off, or that is disabled,
+    gets nothing either. A listed address is an account's when the two
+    are the same once letters are put in lower case, in the part before
+    `@` as in the domain.
 
 ## Limits
 
