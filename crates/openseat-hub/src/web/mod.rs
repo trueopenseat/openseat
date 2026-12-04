@@ -52,6 +52,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route(account::CONFIRM_ROUTE, post(account::confirm))
         .route(account::DECLINE_ROUTE, post(account::decline))
         .route(account::DISCONNECT_ROUTE, post(account::disconnect))
+        .route(account::MAIL_ROUTE, post(account::mail))
         .route(consent::CONNECT_ROUTE, get(consent::show))
         .route(consent::CONSENT_ROUTE, post(consent::decide))
         .route(consent::WITHDRAW_ROUTE, post(consent::withdraw))

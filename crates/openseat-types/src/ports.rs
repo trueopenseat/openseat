@@ -371,6 +371,33 @@ pub trait OutputLocator: Send + Sync {
     fn current(&self, space: SpaceId) -> StaticContent;
 }
 
+/// Sends one mail through the operator's server. Implemented by
+/// `openseat-mail`, used by the outbox of `openseat-deploy` and by the
+/// test mail of `openseat-hub`.
+pub trait MailSender: Send + Sync {
+    /// Sends the mail and returns the server's answer to it.
+    fn send<'a>(
+        &'a self,
+        message: &'a crate::mail::MailMessage,
+    ) -> PortFuture<'a, std::result::Result<String, crate::mail::SendError>>;
+}
+
+/// Works out who a role of a space names at this moment. Implemented by
+/// `openseat-auth`, used by the outbox of `openseat-deploy`.
+pub trait Recipients: Send + Sync {
+    /// The people `role` names: enabled accounts that have a valid
+    /// address and have not switched mail off, each once.
+    fn resolve<'a>(
+        &'a self,
+        space: SpaceId,
+        role: crate::mail::MailRole,
+    ) -> PortFuture<'a, Result<Vec<crate::mail::Recipient>>>;
+
+    /// Whether a listed address may get mail: false when an account with
+    /// that address switched mail off.
+    fn wants_mail<'a>(&'a self, address: &'a crate::mail::Address) -> PortFuture<'a, Result<bool>>;
+}
+
 #[cfg(test)]
 mod access_tests {
     use super::*;

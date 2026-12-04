@@ -272,6 +272,11 @@ pub struct LimitsConfig {
     /// Connections open at once on all the Hub sockets together; one
     /// beyond it is closed at once. Well under the Hub's `LimitNOFILE`.
     pub hub_socket_connections: u32,
+    /// Mails one space may cause in a clock hour. A mail to the owner
+    /// about a failure does not count and is never held back by it.
+    pub mail_per_space_per_hour: u32,
+    /// Mails the Hub may send in a clock hour.
+    pub mail_per_hour: u32,
 }
 
 impl Default for LimitsConfig {
@@ -300,6 +305,8 @@ impl Default for LimitsConfig {
             source_download: ByteSize::from_gib(1),
             source_download_time: Duration::from_mins(10),
             hub_socket_connections: 4096,
+            mail_per_space_per_hour: 200,
+            mail_per_hour: 2000,
         }
     }
 }
@@ -909,6 +916,84 @@ impl Default for DownloadHosts {
     }
 }
 
+/// How the Hub talks to the operator's SMTP server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailEncryption {
+    /// TLS from the first byte.
+    Tls,
+    /// STARTTLS, required: a server that does not offer it gets nothing.
+    #[default]
+    Starttls,
+    /// Plain text; accepted for a loopback address only.
+    None,
+}
+
+impl MailEncryption {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MailEncryption::Tls => "tls",
+            MailEncryption::Starttls => "starttls",
+            MailEncryption::None => "none",
+        }
+    }
+
+    /// The port used when `email.port` is not set.
+    pub const fn default_port(self) -> u16 {
+        match self {
+            MailEncryption::Tls => 465,
+            MailEncryption::Starttls => 587,
+            MailEncryption::None => 25,
+        }
+    }
+}
+
+/// The `[email]` table (stage 3a). Mail is off without a host.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EmailConfig {
+    /// The SMTP server: a host name or an IP address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// 465 with `tls`, 587 with `starttls`, 25 with `none` when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    pub encryption: MailEncryption,
+    /// Certificates, in one PEM file, trusted for the server instead of
+    /// the system's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// A file that holds the password on one line, readable by the Hub's
+    /// user alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password_file: Option<PathBuf>,
+    /// The sender: `hub@example.com` or `Open Seat Hub <hub@example.com>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Domains to which mail may go at addresses a space lists.
+    pub allowed_domains: Vec<String>,
+}
+
+impl EmailConfig {
+    /// Whether mail is on: a host is set.
+    pub fn is_on(&self) -> bool {
+        self.host.is_some()
+    }
+
+    /// The port the Hub connects to.
+    pub fn port(&self) -> u16 {
+        self.port.unwrap_or(self.encryption.default_port())
+    }
+}
+
+/// Whether `host` names this machine: `localhost` or a loopback address.
+pub fn is_loopback_host(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    host == "localhost" || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 /// The whole file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -929,6 +1014,7 @@ pub struct HubConfig {
     pub telemetry: TelemetryConfig,
     pub auth: AuthSection,
     pub integrations: IntegrationsConfig,
+    pub email: EmailConfig,
     /// Without the table: one backend named `default` of kind `systemd`.
     pub backends: Vec<BackendConfig>,
 }
@@ -954,6 +1040,7 @@ impl Default for HubConfig {
             telemetry: TelemetryConfig::default(),
             auth: AuthSection::default(),
             integrations: IntegrationsConfig::default(),
+            email: EmailConfig::default(),
             backends: one_systemd_backend(),
         }
     }
@@ -1089,7 +1176,74 @@ impl HubConfig {
         self.validate_rest()?;
         self.validate_auth()?;
         self.validate_integrations()?;
+        self.validate_email()?;
         self.validate_backends()
+    }
+
+    fn validate_email(&self) -> Check {
+        let e = &self.email;
+        ensure(
+            self.limits.mail_per_space_per_hour >= 1,
+            "limits.mail_per_space_per_hour",
+            "must be at least 1",
+        )?;
+        ensure(
+            self.limits.mail_per_hour >= 1,
+            "limits.mail_per_hour",
+            "must be at least 1",
+        )?;
+        for domain in &e.allowed_domains {
+            ensure(
+                crate::mail::is_allowed_domain(domain),
+                "email.allowed_domains",
+                &format!("`{domain}` must be a domain name in lower case, such as \"example.com\""),
+            )?;
+        }
+        if let Some(path) = &e.ca_file {
+            absolute("email.ca_file", path)?;
+        }
+        if let Some(path) = &e.password_file {
+            absolute("email.password_file", path)?;
+        }
+        if let Some(name) = &e.username {
+            ensure(
+                !name.is_empty() && !name.chars().any(char::is_control),
+                "email.username",
+                "must be a name on one line",
+            )?;
+        }
+        ensure(
+            e.username.is_some() == e.password_file.is_some(),
+            "email.username",
+            "give email.username and email.password_file together, or neither",
+        )?;
+        if let Some(from) = &e.from {
+            crate::mail::parse_sender(from)
+                .map_err(|problem| fail("email.from", problem.message))?;
+        }
+        if let Some(port) = e.port {
+            ensure(port != 0, "email.port", "must be from 1 to 65535")?;
+        }
+        let Some(host) = &e.host else {
+            return Ok(());
+        };
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        ensure(
+            is_host_name(host) || bare.parse::<IpAddr>().is_ok(),
+            "email.host",
+            "must be a host name in lower case or an IP address, without a scheme or port",
+        )?;
+        ensure(
+            e.from.is_some(),
+            "email.from",
+            "is required when email.host is set; for example \"Open Seat Hub <hub@example.com>\"",
+        )?;
+        ensure(
+            e.encryption != MailEncryption::None || is_loopback_host(host),
+            "email.encryption",
+            "\"none\" is accepted only for a server on this machine (localhost or a loopback \
+             address); use \"starttls\" or \"tls\"",
+        )
     }
 
     fn validate_integrations(&self) -> Check {
@@ -2459,6 +2613,9 @@ path = "/usr/bin/python3.12"
                 || setting.starts_with("host ")
                 // Certificates need the Hub's own; tested apart.
                 || setting.starts_with("certificates ")
+                // The sign-in at a mail server is a pair; tested apart.
+                || setting.starts_with("username ")
+                || setting.starts_with("password_file ")
             {
                 continue;
             }
@@ -2472,8 +2629,8 @@ path = "/usr/bin/python3.12"
             enabled += 1;
         }
         assert_eq!(
-            enabled, 6,
-            "host_memory, TZ, r, otlp_endpoint, outbound_proxy and ca_file"
+            enabled, 9,
+            "host_memory, TZ, r, otlp_endpoint, outbound_proxy, ca_file twice, port and from"
         );
 
         let both = EXAMPLE
@@ -3173,6 +3330,96 @@ path = "/usr/bin/python3.12"
             "defaults.resources.memory",
             "limits.memory",
         );
+    }
+
+    #[test]
+    fn mail_is_off_without_a_host_and_checked_with_one() {
+        let config = HubConfig::parse(MINIMAL).unwrap();
+        assert!(!config.email.is_on());
+        assert_eq!(config.email.encryption, MailEncryption::Starttls);
+        assert_eq!(config.email.port(), 587);
+        assert_eq!(config.limits.mail_per_space_per_hour, 200);
+        assert_eq!(config.limits.mail_per_hour, 2000);
+
+        let on = "host = \"mail.example.com\"\nfrom = \"Hub <hub@example.com>\"";
+        let config = HubConfig::parse(&with("email", on)).unwrap();
+        assert!(config.email.is_on());
+        let tls = format!("{on}\nencryption = \"tls\"");
+        assert_eq!(
+            HubConfig::parse(&with("email", &tls)).unwrap().email.port(),
+            465
+        );
+
+        for (lines, key, part) in [
+            ("host = \"mail.example.com\"", "email.from", "required"),
+            (
+                "host = \"mail.example.com\"\nfrom = \"hub@example.com\"\nencryption = \"none\"",
+                "email.encryption",
+                "loopback",
+            ),
+            (
+                "host = \"10.0.0.5\"\nfrom = \"hub@example.com\"\nencryption = \"none\"",
+                "email.encryption",
+                "loopback",
+            ),
+            ("host = \"smtp://mail.example.com\"", "email.host", "must"),
+            ("host = \"Mail.example.com\"", "email.host", "must"),
+            ("from = \"Hub <hub@example.com\"", "email.from", "`>`"),
+            (
+                "from = \"x\\r\\nBcc: y@evil.example\"",
+                "email.from",
+                "not a plain",
+            ),
+            (
+                "allowed_domains = [\"Example.com\"]",
+                "email.allowed_domains",
+                "lower case",
+            ),
+            (
+                "allowed_domains = [\"*.example.com\"]",
+                "email.allowed_domains",
+                "must",
+            ),
+            ("username = \"hub\"", "email.username", "together"),
+            (
+                "password_file = \"/etc/openseat/mail.password\"",
+                "email.username",
+                "together",
+            ),
+            (
+                "password_file = \"mail.password\"\nusername = \"hub\"",
+                "email.password_file",
+                "absolute",
+            ),
+            ("ca_file = \"ca.pem\"", "email.ca_file", "absolute"),
+            ("port = 0", "email.port", "must"),
+        ] {
+            refused(&with("email", lines), key, part);
+        }
+        for (line, key) in [
+            (
+                "mail_per_space_per_hour = 0",
+                "limits.mail_per_space_per_hour",
+            ),
+            ("mail_per_hour = 0", "limits.mail_per_hour"),
+        ] {
+            refused(&with("limits", line), key, "at least 1");
+        }
+        for host in ["127.0.0.1", "localhost", "::1", "[::1]"] {
+            let lines =
+                format!("host = \"{host}\"\nfrom = \"hub@example.com\"\nencryption = \"none\"");
+            HubConfig::parse(&with("email", &lines)).unwrap_or_else(|e| panic!("{host}: {e}"));
+        }
+        // The whole commented block of the example, enabled.
+        let block = EXAMPLE
+            .replace("# host = \"mail.", "host = \"mail.")
+            .replace("# port = 587", "port = 587")
+            .replace("# username = ", "username = ")
+            .replace("# password_file = ", "password_file = ")
+            .replace("# from = ", "from = ");
+        let config = HubConfig::parse(&block).unwrap();
+        assert_eq!(config.email.username.as_deref(), Some("openseat"));
+        assert_eq!(config.email.host.as_deref(), Some("mail.example.com"));
     }
 
     #[test]

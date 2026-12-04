@@ -114,6 +114,11 @@ source_download_time = "10m"
 # is closed at once. Keep it well under the Hub's LimitNOFILE (65536), and
 # at least 160, 4 times the 40 one space may hold.
 hub_socket_connections = 4096
+# Mails one space may cause in a clock hour, and mails the Hub may send in
+# one. A mail to a space's owner about a failure does not count against
+# the space's limit and is never held back by it.
+mail_per_space_per_hour = 200
+mail_per_hour = 2000
 
 [defaults.resources]
 # Used where a space sets none.
@@ -203,6 +208,30 @@ allow_private_hosts = []
 github = ["codeload.github.com"]
 # A GitLab server's own host is always allowed.
 gitlab = []
+
+[email]
+# The SMTP server the Hub sends mail through. Mail is off without a host.
+# See docs/mail.md.
+# host = "mail.example.com"
+# 465 with "tls", 587 with "starttls", 25 with "none" when unset.
+# port = 587
+# "tls" (from the first byte), "starttls" (required: a server that does
+# not offer it gets nothing) or "none" (only for a server on this machine).
+# The server's certificate and name are always checked.
+encryption = "starttls"
+# Certificates, in one PEM file, to trust for the server instead of the
+# system's.
+# ca_file = "/etc/openseat/tls/mail-ca.pem"
+# Sign-in at the server, if it needs one. The password file holds the
+# password on one line and is readable by the Hub's user alone.
+# username = "openseat"
+# password_file = "/etc/openseat/mail.password"
+# The sender. Required with a host.
+# from = "Open Seat Hub <hub@example.com>"
+# Domains to which mail may go at addresses a space lists, compared
+# exactly: a subdomain must be listed too. Users' own addresses do not
+# need to be in them.
+allowed_domains = []
 
 [retention]
 env_unused = "30d"

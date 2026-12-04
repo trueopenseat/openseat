@@ -159,6 +159,8 @@ The most a space may ask for, and the budget of the host.
 | `run_queue` | integer | `10` | Runs of one space that may wait. A request beyond it is refused with `run.queue_full`. |
 | `run_timeout` | duration | `"6h"` | The longest `[job] run_timeout` a space may set. |
 | `schedule_firings_per_day` | integer | `288` | The most firings a schedule may have on a day without a clock change: its matching minutes times its matching hours. More is refused with `schedule.too_frequent`. From 1 to 1440. See [schedules.md](./schedules.md). |
+| `mail_per_space_per_hour` | integer | `200` | Mails one space may cause in a clock hour; the rest are dropped. A mail to the owner about a failure is exempt. At least 1. See [mail.md](./mail.md#limits). |
+| `mail_per_hour` | integer | `2000` | Mails the Hub may send in a clock hour. At least 1. |
 | `output_size` | size | `"1GiB"` | The largest output of a run that is published. Beyond it: `run.output_too_large`. |
 | `output_files` | integer | `50000` | The most files and directories in an output. |
 | `aliases_per_space` | integer | `5` | The most aliases one space may have. One more is refused with `conflict.address_limit`. See [addresses.md](./addresses.md). |
@@ -401,6 +403,26 @@ with bursts of 20 per socket, five times that per space) are fixed.
 `[integrations.testing]`, with `github_url` and `github_api_url`, replaces
 GitHub's addresses for the Hub's own tests. It is not for production, and
 `openseat-hub check` warns when it is set.
+
+## `[email]`
+
+The mail server, for mail about runs. Without `host`, mail is off. See
+[mail.md](./mail.md).
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `host` | host name or IP address | unset | The SMTP server. |
+| `port` | integer | 465 with `tls`, 587 with `starttls`, 25 with `none` | Its port. |
+| `encryption` | `"tls"`, `"starttls"` or `"none"` | `"starttls"` | TLS from the first byte; STARTTLS, required; or plain text, accepted only for a loopback host. The certificate and its name are always checked. |
+| `ca_file` | absolute path | unset | Certificates, in one PEM file, trusted for the server instead of the system's. Read at start. |
+| `username` | text | unset | The user to sign in as. Needs `password_file`. |
+| `password_file` | absolute path | unset | A file that holds the password on one line, readable by its owner alone (the Hub's user or root). Read at start; never logged. Needs `username`. |
+| `from` | address, or `Name <address>` | required with `host` | The sender. |
+| `allowed_domains` | list of domains | `[]` | Domains, in lower case, to which mail may go at addresses a space lists. A subdomain is not included. |
+
+A setting that cannot be used (a missing password file, a certificate file
+that holds no certificate) turns mail off; the Hub starts all the same and
+`openseat-hub check` reports it as a problem.
 
 ## `[retention]`
 

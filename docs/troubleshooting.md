@@ -1063,6 +1063,40 @@ The space has no schedule to show, remove, pause or resume. Set one with
 `openseat schedule <space> "<fields>"` or in the project file's `[job]`
 table.
 
+### `mail.invalid`
+
+HTTP 400. Fault: caller.
+
+An entry of a mail list is neither `owner`, `collaborators` nor `viewers`
+and not one plain address: letters, digits and `._%+-`, an `@` and a
+domain. A display name, quotes, a comment, an address in brackets or a
+line break is refused. A list may hold at most 20 addresses. See
+[mail](mail.md).
+
+### `mail.recipient_not_allowed`
+
+HTTP 400. Fault: caller.
+
+The address is not in a domain the operator lists in
+`email.allowed_domains`. The domain must be listed exactly: a subdomain of
+a listed domain is not allowed. Name a Hub user by role instead, or ask
+the operator to add the domain.
+
+### `mail.not_configured`
+
+HTTP 409. Fault: operator.
+
+The Hub has no SMTP server: `email.host` is not set. Mail settings cannot
+be set and no mail can be tested until the operator configures one (see
+[mail](mail.md)).
+
+### `mail.not_job`
+
+HTTP 409. Fault: caller.
+
+Only a script or a document has runs that can be mailed about; the space
+is a service.
+
 ## Problems without a code
 
 ### The CLI says the Hub does not know Git sources

@@ -15,7 +15,7 @@ use sqlx::sqlite::SqliteRow;
 /// for which [`RunState::is_terminal`] holds.
 const RUN_OVER: &str = "state NOT IN ('queued', 'running')";
 
-fn run_from(row: &SqliteRow) -> StoreResult<Run> {
+pub(super) fn run_from(row: &SqliteRow) -> StoreResult<Run> {
     let exit_code: Option<i64> = get(row, "exit_code")?;
     Ok(Run {
         id: parsed(row, "id")?,
@@ -95,8 +95,35 @@ pub(super) fn insert_query(run: &Run) -> super::Query<'static> {
     .bind(run.scheduled_for)
 }
 
+/// The compare-and-set write of a run: its revision and its state.
+pub(super) fn update_query(run: &Run, expected: RunState) -> super::Query<'static> {
+    sqlx::query(
+        "UPDATE runs SET updated_at = ?, revision = revision + 1, state = ?,
+            not_before = ?, exit_code = ?, reason = ?, message = ?, started_at = ?,
+            finished_at = ?, instance_id = ?, time_limit = ?
+         WHERE id = ? AND revision = ? AND state = ?",
+    )
+    .bind(run.updated_at)
+    .bind(run.state.as_str())
+    .bind(run.not_before)
+    .bind(run.exit_code)
+    .bind(run.reason.map(|c| c.as_str()))
+    .bind(run.message.clone())
+    .bind(run.started_at)
+    .bind(run.finished_at)
+    .bind(run.instance_id.as_ref().map(|i| i.to_string()))
+    .bind(run.time_limit)
+    .bind(run.id.to_string())
+    .bind(run.revision)
+    .bind(expected.as_str())
+}
+
 impl SqliteStore {
-    async fn run_on(&self, pool: &sqlx::SqlitePool, id: RunId) -> StoreResult<Option<Run>> {
+    pub(super) async fn run_on(
+        &self,
+        pool: &sqlx::SqlitePool,
+        id: RunId,
+    ) -> StoreResult<Option<Run>> {
         fetch_opt(
             sqlx::query("SELECT * FROM runs WHERE id = ?").bind(id.to_string()),
             pool,
@@ -161,29 +188,7 @@ impl RunRepo for SqliteStore {
     }
 
     async fn update_run(&self, run: &Run, expected: RunState) -> StoreResult<Run> {
-        let changed = execute(
-            sqlx::query(
-                "UPDATE runs SET updated_at = ?, revision = revision + 1, state = ?,
-                    not_before = ?, exit_code = ?, reason = ?, message = ?, started_at = ?,
-                    finished_at = ?, instance_id = ?, time_limit = ?
-                 WHERE id = ? AND revision = ? AND state = ?",
-            )
-            .bind(run.updated_at)
-            .bind(run.state.as_str())
-            .bind(run.not_before)
-            .bind(run.exit_code)
-            .bind(run.reason.map(|c| c.as_str()))
-            .bind(&run.message)
-            .bind(run.started_at)
-            .bind(run.finished_at)
-            .bind(run.instance_id.as_ref().map(|i| i.to_string()))
-            .bind(run.time_limit)
-            .bind(run.id.to_string())
-            .bind(run.revision)
-            .bind(expected.as_str()),
-            &self.writer,
-        )
-        .await?;
+        let changed = execute(update_query(run, expected), &self.writer).await?;
         if changed == 0 {
             return Err(unmatched(self.run_on(&self.writer, run.id).await?));
         }

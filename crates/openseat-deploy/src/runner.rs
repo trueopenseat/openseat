@@ -194,6 +194,23 @@ impl Ending {
     }
 }
 
+/// Whether a run that ended as `run` is tried again: it failed or was
+/// lost, was not given up, was started by a schedule, the API, the space
+/// itself or a retry, and has attempts left. `retries` is `None` where the
+/// caller never tries again.
+fn will_retry(run: &Run, given_up: bool, retries: Option<u32>) -> bool {
+    let Some(retries) = retries else {
+        return false;
+    };
+    !given_up
+        && matches!(run.reason, Some(ErrorCode::RunFailed | ErrorCode::RunLost))
+        && matches!(
+            run.trigger,
+            RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess | RunTrigger::Schedule
+        )
+        && run.attempt <= i64::from(retries)
+}
+
 /// The end of a run that was cancelled while it went, whatever else
 /// ended it: its exit code is kept, and its output is not published.
 fn cancelled_ending(ending: &Ending) -> Ending {
@@ -1572,7 +1589,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// Stores how a run ended. Returns the stored row, or `None` if the
     /// run was over already.
     async fn record_end(&self, id: RunId, ending: Ending) -> Result<Option<Run>> {
-        self.record_end_of(id, ending, false).await
+        self.record_end_of(id, ending, false, None).await
     }
 
     /// As [`Deployer::record_end`]; `published` says whether the run's
@@ -1580,11 +1597,17 @@ impl<S: Store + 'static> Deployer<S> {
     /// cancelled ends `cancelled`, however it ended otherwise, and is never
     /// tried again; only a cancellation that came after its output was
     /// published is too late, and the run keeps its end.
+    ///
+    /// `retries` is the space's `retries` when the caller tries a failed
+    /// run again, `None` when it never does. A run that will not be tried
+    /// again and causes mail has its outbox rows written in the same
+    /// update as its end, when mail is on.
     async fn record_end_of(
         &self,
         id: RunId,
         ending: Ending,
         published: bool,
+        retries: Option<u32>,
     ) -> Result<Option<Run>> {
         let inner = &self.inner;
         for _ in 0..CAS_ATTEMPTS {
@@ -1609,7 +1632,13 @@ impl<S: Store + 'static> Deployer<S> {
             last.exit_code = ending.exit_code;
             last.updated_at = self.now();
             last.finished_at = Some(last.updated_at);
-            match inner.store.update_run(&last, row.state).await {
+            let retried = will_retry(&last, ending.given_up, retries);
+            let mail = if self.mail_on() {
+                crate::outbox::mail_kind(last.trigger, last.state, retried)
+            } else {
+                None
+            };
+            match inner.store.end_run(&last, row.state, mail).await {
                 Ok(stored) => {
                     self.event(
                         &format!("run.{}", stored.state.as_str()),
@@ -1675,21 +1704,12 @@ impl<S: Store + 'static> Deployer<S> {
             }
         }
         let given_up = ending.given_up;
-        let stored = match self.record_end_of(run.id, ending, published).await {
+        let retries = Some(context.settings.retries);
+        let stored = match self.record_end_of(run.id, ending, published, retries).await {
             Ok(Some(stored)) => stored,
             _ => return,
         };
-        let retried = !given_up
-            && matches!(
-                stored.reason,
-                Some(ErrorCode::RunFailed | ErrorCode::RunLost)
-            )
-            && matches!(
-                stored.trigger,
-                RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess | RunTrigger::Schedule
-            )
-            && stored.attempt <= i64::from(context.settings.retries);
-        if retried {
+        if will_retry(&stored, given_up, retries) {
             // 30 seconds, then twice as long each time.
             let doublings = u32::try_from(stored.attempt - 1).unwrap_or(0).min(20);
             let wait = inner
@@ -1721,7 +1741,16 @@ impl<S: Store + 'static> Deployer<S> {
                 scheduled_for: None,
                 ..stored.clone()
             };
-            if inner.store.insert_run(&retry).await.is_ok() {
+            let inserted = inner.store.insert_run(&retry).await.is_ok();
+            if !inserted
+                && self.mail_on()
+                && let Some(kind) = crate::outbox::mail_kind(stored.trigger, stored.state, false)
+            {
+                // No retry after all: this attempt was the last, and its
+                // mail goes now.
+                let _ = inner.store.enqueue_mail(&stored, kind, now).await;
+            }
+            if inserted {
                 let _ = self.track(retry.id);
                 self.event(
                     "run.queued",

@@ -88,6 +88,7 @@ uuid_id! {
     IntegrationId;
     ConnectionId;
     GrantId;
+    MailId;
 }
 
 const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";

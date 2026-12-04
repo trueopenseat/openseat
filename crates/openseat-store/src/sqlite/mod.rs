@@ -9,6 +9,7 @@ mod events;
 mod hub_socket;
 mod integrations;
 mod leases;
+mod mail;
 mod providers;
 mod runs;
 mod schedules;
@@ -60,6 +61,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         9,
         include_str!("../../migrations/sqlite/0009_scheduler.sql"),
     ),
+    (10, include_str!("../../migrations/sqlite/0010_mail.sql")),
 ];
 
 /// A store over one SQLite file.

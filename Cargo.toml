@@ -23,6 +23,7 @@ openseat-auth = { path = "crates/openseat-auth" }
 openseat-proxy = { path = "crates/openseat-proxy" }
 openseat-deploy = { path = "crates/openseat-deploy" }
 openseat-integrations = { path = "crates/openseat-integrations" }
+openseat-mail = { path = "crates/openseat-mail" }
 openseat-hub = { path = "crates/openseat-hub" }
 openseat-cli = { path = "crates/openseat-cli" }
 rustix = { version = "1", features = ["process", "fs"] }
@@ -85,6 +86,10 @@ jsonwebtoken = { version = "9", default-features = false }
 # system's zone data first.
 croner = { version = "5.0.1", default-features = false, features = ["std", "jiff"] }
 jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+# Mail (stage 3a): SMTP only, over rustls with `ring` and the platform's
+# verifier, and the message builder. No OpenSSL, no pool, no copy of root
+# certificates.
+lettre = { version = "0.11.25", default-features = false, features = ["smtp-transport", "tokio1", "tokio1-rustls", "ring", "rustls-platform-verifier", "builder"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 
 [workspace.lints.rust]

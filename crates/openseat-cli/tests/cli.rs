@@ -43,6 +43,7 @@ fn user() -> User {
         email: Some("alice@example.com".into()),
         role: ServerRole::Publisher,
         disabled: false,
+        mail_off: false,
         must_change_password: false,
         groups: vec!["analysts".into()],
         revision: 3,

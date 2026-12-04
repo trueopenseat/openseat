@@ -197,6 +197,16 @@ What happens, and what the test checks:
     earlier release refuses a schema with the ninth migration, and it
     cannot read the settings of a space that hold a schedule, since it
     does not know `[job] schedule`, `timezone` or `missed`.
+    The tenth migration, `0010_mail.sql`, adds the tables `space_mail` (a
+    space's mail settings), `mail_outbox` (mail still to be sent) and
+    `mail_counts` (mails sent and dropped per clock hour), and the column
+    `users.mail_off`. It only adds: no space mails anybody until its owner
+    sets its mail settings, and no user has switched mail off. The store's
+    tests apply it to a database of milestone 3a.1
+    (`a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration`).
+    The way back is the backup taken before the upgrade: a Hub of an
+    earlier release refuses a schema with the tenth migration. Mail still
+    in the outbox at a downgrade is lost.
 *   **The helper's protocol.** The Hub of stage 2b, milestone 3, speaks
     version 2 of the helper's protocol, which names each unit's Hub socket
     directory. The new helper answers a request of version 1 in version 1,

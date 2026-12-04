@@ -47,6 +47,11 @@ enum AdminCommand {
         #[command(subcommand)]
         command: Box<super::integrations::AdminIntegrationsCommand>,
     },
+    /// Mail: send a test mail.
+    Mail {
+        #[command(subcommand)]
+        command: super::mail::AdminMailCommand,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -659,6 +664,7 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
         AdminCommand::Groups { command } => groups(ctx, command),
         AdminCommand::Status => status(ctx),
         AdminCommand::Integrations { command } => super::integrations::admin(ctx, *command),
+        AdminCommand::Mail { command } => super::mail::admin(ctx, command),
         AdminCommand::Tokens { command } => {
             let client = ctx.client()?;
             match command {

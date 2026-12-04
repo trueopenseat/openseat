@@ -56,7 +56,7 @@ const LEASE_TTL: Millis = 30_000;
 
 /// How long after taking or renewing the lease the holder renews it: a
 /// third of its time, so that two looks can fail before it lapses.
-const LEASE_RENEW_AFTER: Millis = LEASE_TTL / 3;
+pub(crate) const LEASE_RENEW_AFTER: Millis = LEASE_TTL / 3;
 
 /// Firings counted one by one before the count stops.
 const COUNT_CAP: u64 = 100_000;
@@ -186,7 +186,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// change nothing here. A second process on the same database that
     /// looks at the schedules anyway starts no firing twice: the mark
     /// decides.
-    async fn hold_scheduler_lease(&self) -> bool {
+    pub(crate) async fn hold_scheduler_lease(&self) -> bool {
         let holder = &self.inner.config.node_id;
         match self
             .inner

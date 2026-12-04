@@ -379,6 +379,7 @@ impl Hub {
             must_change_password: false,
             otp_expires_at: None,
             disabled: false,
+            mail_off: false,
         };
         store.insert_user(&user).await.unwrap();
         let keys = Arc::new(Keys::load_or_create(&dir.path().join("keys")).unwrap());

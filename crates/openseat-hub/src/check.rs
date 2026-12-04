@@ -273,6 +273,48 @@ async fn check_sign_in(out: &mut String, config: &HubConfig, problems: &mut u32)
     }
 }
 
+/// What the Hub would do with mail. The server is not contacted: `openseat
+/// admin mail test` does that.
+fn check_mail(out: &mut String, config: &HubConfig, problems: &mut u32) {
+    let _ = writeln!(out, "mail:");
+    let email = &config.email;
+    let Some(sender) = config::mail_sender(config) else {
+        let _ = writeln!(out, "  off: `email.host` is not set");
+        return;
+    };
+    let _ = writeln!(
+        out,
+        "  server {}:{} with {}{}; from {}",
+        email.host.as_deref().unwrap_or_default(),
+        email.port(),
+        email.encryption.as_str(),
+        if email.ca_file.is_some() {
+            ", trusting only `email.ca_file`"
+        } else {
+            ""
+        },
+        email.from.as_deref().unwrap_or_default()
+    );
+    let _ = writeln!(
+        out,
+        "  listed addresses may be in: {}",
+        if email.allowed_domains.is_empty() {
+            "no domain".to_owned()
+        } else {
+            email.allowed_domains.join(", ")
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  at most {} mails per space and {} in all per hour",
+        config.limits.mail_per_space_per_hour, config.limits.mail_per_hour
+    );
+    if let Err(why) = sender {
+        *problems += 1;
+        let _ = writeln!(out, "  PROBLEM: mail is off until this is fixed: {why}");
+    }
+}
+
 /// Checks a configuration that parsed. Returns the report and whether
 /// the Hub would serve deployments with it.
 /// With `server.outbound_proxy`, the Hub checks the private-address rule
@@ -639,6 +681,8 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
     check_content_types(&mut out, config, &Checker::of_this_program(), &mut problems).await;
 
     check_sign_in(&mut out, config, &mut problems).await;
+
+    check_mail(&mut out, config, &mut problems);
 
     let ok = problems == 0;
     let _ = writeln!(

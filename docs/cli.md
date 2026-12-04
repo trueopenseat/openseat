@@ -213,6 +213,32 @@ deployment, which takes it from the project file; the command says so.
 Against a Hub older than this CLI it says that the Hub does not know
 schedules.
 
+### `openseat mail`
+
+Show or set whom the runs of a script or a document are mailed to. Only
+the space's owner may set them. See [mail.md](./mail.md).
+
+```bash
+openseat mail sales-report --on-success viewers,finance@example.com --on-failure owner
+```
+
+| Argument or option | Meaning |
+| --- | --- |
+| `[SPACE]` | The space; by default the one of `openseat.toml` in this directory. |
+| `--on-success <LIST>` | Whom a run that succeeded is mailed to: entries separated by commas, each `owner`, `collaborators`, `viewers` or an address. An empty list mails nobody. |
+| `--on-failure <LIST>` | Whom a run that failed, timed out or was lost is mailed to. |
+| `--clear` | Mail nobody about the space's runs. |
+
+Without options it shows both lists and who set them. A list not given
+keeps what it was.
+
+### `openseat account`
+
+| Command | Meaning |
+| --- | --- |
+| `account mail off` | The Hub sends you no mail at all. |
+| `account mail on` | The Hub mails you again about the runs whose lists name you. |
+
 ### `openseat status`
 
 Show a space and its instances. For a job it shows the state (`not
@@ -480,6 +506,7 @@ Administration. Needs the admin role and a token from `openseat login
 | `admin tokens create --label <LABEL> --scope <SCOPE> [--user <NAME>] [--expires <TIME>]` | Create a token, for yourself or another user. The scope is `read`, `deploy`, `deploy:<space>`, `run`, `run:<space>` or `admin`, and may be repeated. The value is printed once. |
 | `admin tokens revoke <ID>` | Revoke a token by its id. |
 | `admin status` | The node, backend, protections, database, versions and host budget. |
+| `admin mail test <ADDRESS>` | Send one mail to the address now, without the outbox, and print the server's answer or the error. Ends with exit code 4 when the mail was not sent. See [mail.md](./mail.md). |
 | `admin integrations list` | The integrations, with how many users are connected. |
 | `admin integrations show <NAME>` | One integration and the redirect address to register at the service. |
 | `admin integrations create <NAME> --template <github\|gitlab\|oauth2> --client-id <ID> --client-secret-file <FILE> [--scope <SCOPE>]...` | Register an integration; prints the redirect address. Also `--kind service` (oauth2 only), `--display-name`, `--base-url` (gitlab), `--authorize-url`, `--token-url`, `--userinfo-url`, `--revoke-url`, `--account-id-field`, `--account-name-field` (oauth2). `-` as the file reads standard input. See [integrations.md](./integrations.md). |

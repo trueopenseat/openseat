@@ -7,6 +7,7 @@ pub mod deploy;
 pub mod init;
 pub mod integrations;
 pub mod login;
+pub mod mail;
 pub mod runs;
 pub mod schedule;
 pub mod space;

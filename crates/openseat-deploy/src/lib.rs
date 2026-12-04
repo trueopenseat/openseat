@@ -15,6 +15,7 @@
 //! * [`runner`]: runs of scripts and documents.
 //! * [`scheduler`]: schedules, and the loop that starts their firings.
 //! * [`output`]: what a run published, and what a space serves.
+//! * [`outbox`]: mail about runs, and a space's mail settings.
 //! * [`retention`]: the hourly clean-up, and deleting a space.
 //!
 //! At start the Hub calls [`Deployer::recover`], then
@@ -27,6 +28,7 @@ pub mod change;
 pub mod config;
 pub mod deploy_log;
 pub mod deployment;
+pub mod outbox;
 pub mod output;
 pub mod retention;
 pub mod runner;
@@ -42,6 +44,7 @@ pub use config::{
 };
 pub use deploy_log::{DeployLog, DeployLogs, LogFollower, LogRecord};
 pub use deployment::{RecoveryReport, StartupSpecs};
+pub use outbox::{Compose, MailParts, OutboxReport};
 pub use output::OutputIndex;
 pub use retention::RetentionReport;
 pub use runner::{JobStatus, ResumeReport, SweepReport};
@@ -227,6 +230,10 @@ pub(crate) struct Inner<S> {
     pub(crate) jobs: runner::Jobs,
     /// Set once the task that looks at schedules was started.
     pub(crate) scheduler_started: std::sync::atomic::AtomicBool,
+    /// Set when mail is on.
+    pub(crate) mail: std::sync::OnceLock<Arc<outbox::MailParts>>,
+    /// Set once the task that sends mail was started.
+    pub(crate) outbox_started: std::sync::atomic::AtomicBool,
 }
 
 /// Deployments, changes and retention for one Hub. Cheap to clone.
@@ -275,6 +282,8 @@ impl<S: Store + 'static> Deployer<S> {
                 changes: Mutex::new(BTreeMap::new()),
                 jobs: runner::Jobs::new(),
                 scheduler_started: std::sync::atomic::AtomicBool::new(false),
+                mail: std::sync::OnceLock::new(),
+                outbox_started: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }

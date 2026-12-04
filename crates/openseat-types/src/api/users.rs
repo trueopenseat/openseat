@@ -39,6 +39,9 @@ pub struct User {
     pub disabled: bool,
     /// The user signs in next with a one-time password and must replace it.
     pub must_change_password: bool,
+    /// The user switched off all mail from the Hub.
+    #[serde(default)]
+    pub mail_off: bool,
     /// The names of the groups the user is in.
     pub groups: Vec<String>,
     pub revision: i64,
@@ -128,6 +131,7 @@ mod tests {
             role: ServerRole::Publisher,
             disabled: false,
             must_change_password: true,
+            mail_off: false,
             groups: vec!["data-science".into()],
             revision: 1,
             created_at: ts("2026-11-29T12:00:00Z"),
@@ -141,7 +145,8 @@ mod tests {
         let body = json!({
             "id": "0193a5b0-0000-7000-8000-000000000001", "name": "alice",
             "email": "alice@example.com", "role": "publisher", "disabled": false,
-            "must_change_password": true, "groups": ["data-science"], "revision": 1,
+            "must_change_password": true, "mail_off": false, "groups": ["data-science"],
+            "revision": 1,
             "created_at": "2026-11-29T12:00:00.000Z", "updated_at": "2026-11-29T12:00:00.000Z"
         });
         round_trip(&alice(), body.clone());
