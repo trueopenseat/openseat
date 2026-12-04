@@ -9,7 +9,7 @@ use openseat_deploy::outbox::backoff;
 use openseat_deploy::{Compose, MailParts};
 use openseat_dispatch::FakeClock;
 use openseat_exec::fake::{FakeOutput, RunBehaviour};
-use openseat_store::model::{MailCount, OutboxRow, Run, Space};
+use openseat_store::model::{OutboxRow, Run, Space};
 use openseat_store::repo::{MailRepo, RunRepo, SpaceRepo};
 use openseat_types::api::mail::SetMailSettings;
 use openseat_types::api::runs::{RunState, RunTrigger};
@@ -569,7 +569,7 @@ async fn limits_drop_the_rest_but_never_the_owner_s_failure_mail() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_hub_s_limit_holds_even_for_the_owner() {
+async fn the_hub_s_limit_leaves_the_owner_s_failure_mail_out() {
     let mail = with_mail(200, 2).await;
     let hub = &mail.hub;
     mail.recipients.set(MailRole::Owner, &["olga@example.com"]);
@@ -577,10 +577,10 @@ async fn the_hub_s_limit_holds_even_for_the_owner() {
         .set(MailRole::Viewers, &["v1@example.com", "v2@example.com"]);
     mailed_run(&mail, &[], &["owner", "viewers"], false).await;
     let report = hub.deployer.tick_outbox().await.unwrap();
-    assert_eq!((report.sent, report.dropped), (2, 1), "{report:?}");
+    assert_eq!((report.sent, report.dropped), (3, 0), "{report:?}");
     assert_eq!(
         mail.sender.sent_to(),
-        ["olga@example.com", "v1@example.com"]
+        ["olga@example.com", "v1@example.com", "v2@example.com"]
     );
 }
 
@@ -738,64 +738,27 @@ fn to_next_hour(hub: &Hub) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_hub_s_limit_postpones_the_owner_s_failure_mail_to_the_next_hour() {
+async fn the_hub_s_limit_neither_stops_nor_counts_the_owner_s_failure_mail() {
     let mail = with_mail(200, 1).await;
     let hub = &mail.hub;
     to_next_hour(hub);
     mail.recipients.set(MailRole::Owner, &["olga@example.com"]);
-    mail.recipients.set(MailRole::Viewers, &["v1@example.com"]);
-    // Another space's mail uses up the Hub's hour.
-    let (space, _) = mailed_run(&mail, &["viewers"], &["owner"], true).await;
-    hub.deployer.tick_outbox().await.unwrap();
-    assert_eq!(mail.sender.sent_to(), ["v1@example.com"]);
-
+    mail.recipients
+        .set(MailRole::Viewers, &["v1@example.com", "v2@example.com"]);
+    // Failure mail to the owner first: it leaves the Hub's hour alone.
+    let (space, _) = mailed_run(&mail, &["viewers"], &["owner"], false).await;
+    let report = hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!((report.sent, report.dropped), (1, 0));
+    // The Hub's hour of one mail is then used up by a success.
+    run_once(hub, space.id, RunBehaviour::succeeds(&[])).await;
+    let report = hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!((report.sent, report.dropped), (1, 1));
+    // With the hour full, the owner still hears of a failure at once.
     let failed = run_once(hub, space.id, RunBehaviour::fails(1)).await;
     let report = hub.deployer.tick_outbox().await.unwrap();
-    assert_eq!((report.sent, report.dropped, report.postponed), (0, 0, 1));
-    let rows = outbox(hub, failed.id).await;
-    assert_eq!(rows.len(), 1);
-    // Not a failed try: it is due at the start of the next hour.
-    assert_eq!(rows[0].attempts, 0);
-    assert_eq!(rows[0].next_attempt_at % 3_600_000, 0);
-    assert!(hub.events.kinds("mail.rate_limited").is_empty());
-    hub.deployer.tick_outbox().await.unwrap();
-    assert_eq!(mail.sender.tries(), 1);
-
-    to_next_hour(hub);
-    let report = hub.deployer.tick_outbox().await.unwrap();
-    assert_eq!(report.sent, 1, "{report:?}");
+    assert_eq!((report.sent, report.dropped, report.postponed), (1, 0, 0));
     assert_eq!(mail.sender.sent_to().last().unwrap(), "olga@example.com");
     assert!(outbox(hub, failed.id).await.is_empty());
-
-    // Held back hour after hour, it is still given up after a day.
-    let failed = run_once(hub, space.id, RunBehaviour::fails(1)).await;
-    let failures = hub.events.kinds("mail.send_failed").len();
-    for _ in 0..30 {
-        // The hour's one mail went elsewhere already.
-        to_next_hour(hub);
-        let hour = hub.now() - hub.now() % 3_600_000;
-        hub.store
-            .add_mail_count(
-                None,
-                hour,
-                MailCount {
-                    sent: 1,
-                    ..MailCount::default()
-                },
-            )
-            .await
-            .unwrap();
-        hub.deployer.tick_outbox().await.unwrap();
-        if outbox(hub, failed.id).await.is_empty() {
-            break;
-        }
-    }
-    assert!(outbox(hub, failed.id).await.is_empty());
-    assert_eq!(hub.events.kinds("mail.send_failed").len(), failures + 1);
-    assert_eq!(
-        hub.events.last("mail.send_failed").unwrap().detail["run"],
-        failed.id.to_string()
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

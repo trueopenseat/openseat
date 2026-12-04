@@ -249,7 +249,7 @@ pub async fn a_space_with_a_full_outbox_gets_no_more_rows<S: Store>(store: &S) {
     list.extend(["owner", "collaborators", "viewers"].map(str::to_owned));
     let list: Vec<&str> = list.iter().map(String::as_str).collect();
     store
-        .put_mail_settings(&settings(report.id, alice.id, &list, &[]), 0)
+        .put_mail_settings(&settings(report.id, alice.id, &list, &list), 0)
         .await
         .unwrap();
     let per_run = list.len();
@@ -275,6 +275,23 @@ pub async fn a_space_with_a_full_outbox_gets_no_more_rows<S: Store>(store: &S) {
             assert_eq!(ended_now.run.state, RunState::Succeeded);
         }
     }
+    // The owner's failure row is written all the same; the others not.
+    let failing = run(&version, &alice);
+    store.insert_run(&failing).await.unwrap();
+    let ended_now = store
+        .end_run(
+            &ended(failing.clone(), RunState::Failed, T0 + 1000),
+            RunState::Queued,
+            &mailing(MailKind::Failure),
+        )
+        .await
+        .unwrap();
+    let rows = store.mail_of_run(failing.id).await.unwrap();
+    assert_eq!(ended_now.unwritten, per_run - 1);
+    assert_eq!(
+        rows.iter().map(|r| r.entry.as_str()).collect::<Vec<_>>(),
+        ["owner"]
+    );
 }
 
 pub async fn hourly_counts_and_the_switch_of_a_user<S: Store>(store: &S) {

@@ -13,7 +13,7 @@
 //! and one `mail.rate_limited` event per space and hour says how many. A
 //! mail to the owner about a failure is exempt from the space's limit and
 //! counted apart, at most [`OWNER_FAILURES_PER_HOUR`] per space and hour;
-//! the Hub's limit never drops it but holds it to the next hour.
+//! the Hub's limit neither stops it nor counts it.
 //!
 //! Each mail sent is written to the run's rows at once, and a look stops
 //! between two mails when its time is up, so that a stop mails nobody
@@ -474,9 +474,6 @@ impl<S: Store + 'static> Deployer<S> {
                 }
             };
             let mut pending = false;
-            // Set when the Hub's limit holds back the owner's failure mail
-            // until the next hour.
-            let mut next_hour: Option<Millis> = None;
             for target in targets {
                 let key = target.address.key();
                 if done.contains(&key) {
@@ -520,11 +517,6 @@ impl<S: Store + 'static> Deployer<S> {
                     report.dropped += 1;
                     continue;
                 }
-                if over_hub {
-                    // Never dropped for the Hub's limit: it waits.
-                    next_hour = Some(hour + HOUR);
-                    continue;
-                }
                 let facts = MailFacts {
                     hub_host: mail.hub_host.clone(),
                     space: space.name.to_string(),
@@ -556,13 +548,16 @@ impl<S: Store + 'static> Deployer<S> {
                             sent: 1,
                             ..MailCount::default()
                         };
-                        store.add_mail_count(None, hour, one).await?;
                         let here = if target.exempt {
+                            // Outside the Hub's hour too: spaces that
+                            // fail often cannot use it up, nor hold this
+                            // mail back, for the others.
                             MailCount {
                                 exempt: 1,
                                 ..MailCount::default()
                             }
                         } else {
+                            store.add_mail_count(None, hour, one).await?;
                             one
                         };
                         store.add_mail_count(Some(space.id), hour, here).await?;
@@ -601,12 +596,6 @@ impl<S: Store + 'static> Deployer<S> {
                         &sorted(&done),
                         given_up,
                     )
-                    .await?;
-                report.postponed += 1;
-            } else if let Some(at) = next_hour {
-                // Not a failed try: the count of attempts stays.
-                store
-                    .postpone_mail(&[row.id], row.attempts, at, &sorted(&done), given_up)
                     .await?;
                 report.postponed += 1;
             } else {
