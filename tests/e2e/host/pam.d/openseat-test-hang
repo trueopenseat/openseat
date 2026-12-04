@@ -1,0 +1,7 @@
+# A PAM service whose first module does not return: pam_exec runs a
+# command that sleeps 37 seconds, longer than the watchdog of openseat-pam
+# (20 s) and its unit's RuntimeMaxSec (25 s). The host tests of
+# openseat-pam use it to see that nothing of the unit is left behind.
+auth     required   pam_exec.so /bin/sleep 37
+auth     required   pam_unix.so
+account  required   pam_unix.so

@@ -1303,6 +1303,28 @@ Departures from the design, where it was silent or simpler was safer:
   and the recorded finished HTML of both of Connect's clients through
   the extension).
 
+### Stage 3c, piece 3c.2-A: `openseat-pam`, the host-account check
+
+- `openseat-pam`, a new root program, not yet used by the Hub: started by
+  systemd once per connection of `openseat-pam.socket` (at most 16), it
+  takes one request from the Hub's user only, applies the limits of its
+  own root-owned `/etc/openseat/pam.toml` (uid floor and ranges, root,
+  `openseat-` names, `nologin` shells, `allowed_groups`, empty passwords),
+  asks PAM through the pinned `nonstick` crate (`pam_authenticate`, then
+  `pam_acct_mgmt`), and answers 3 seconds after the request when it
+  refuses and no sooner than half a second when it accepts. A watchdog
+  kills it after 20 seconds. It logs PAM's result names, never a password
+  or PAM's messages.
+- Its binary protocol in `openseat_types::pam_protocol`.
+- The package installs the program, its units, `/etc/pam.d/openseat`
+  (`pam_unix` alone, a configuration file) and `/etc/openseat/pam.toml`;
+  it does not enable the socket. It now depends on `libpam0g`.
+- Building the workspace needs libpam's development files
+  (`libpam0g-dev`, `pam-devel` on Rocky): `openseat-pam` links libpam, and
+  only it may depend on `nonstick`.
+- The host tests run the program under its real units against real
+  accounts (`tests/host_pam.rs`, `tests/e2e/host/pam-accounts.sh`).
+
 ### Stage 3c, piece 3c.1-A: the SAML core
 
 - `openseat_auth::saml`, not yet wired into the Hub: reads an identity

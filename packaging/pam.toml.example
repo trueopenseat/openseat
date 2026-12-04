@@ -1,0 +1,40 @@
+# The configuration of openseat-pam, the root program that checks
+# host-account passwords for the Hub. It says who may sign in; the Hub
+# cannot change it. Install as /etc/openseat/pam.toml, root:root 0644:
+# the program refuses a file, or a directory, that another user may write.
+# Each connection reads it again; a change needs no restart.
+#
+# Whatever this file says, these never sign in: root, names beginning
+# `openseat-`, ids below 1000, the ids 61184 to 65519 (systemd's dynamic
+# users and the Hub's unit users), 65534, 65535 and 4294967295, and an
+# empty password.
+
+# The PAM service: the file /etc/pam.d/<service>.
+#service = "openseat"
+
+# The only user that may call: the Hub's. Never root.
+#hub_user = "openseat"
+
+# Accounts with a lower numeric id cannot sign in. At least 1000.
+#min_uid = 1000
+
+# Accounts with a higher numeric id cannot sign in. At most 2147483647. A
+# host whose people come from a directory (SSSD with Active Directory
+# gives ids from about 200000 up) sets 2147483647 and relies on
+# allowed_groups.
+#max_uid = 60000
+
+# Whether the ids 60001 to 60513 (systemd-homed) may sign in, where
+# max_uid reaches them.
+#allow_homed = false
+
+# Unix groups whose members, primary or supplementary, may sign in. Empty:
+# any account in range. Recommended: only the groups of the Hub's people.
+#allowed_groups = ["analysts"]
+
+# The only groups reported to the Hub, for its group_map. Empty: every
+# group of the account (sudo and docker among them).
+#report_groups = ["analysts"]
+
+# Whether an account whose shell is nologin or false may sign in.
+#allow_nologin_shell = false

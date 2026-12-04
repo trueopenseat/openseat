@@ -32,6 +32,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: lint
+      # openseat-pam links the host's libpam (S3C-11); it alone needs it.
+      - name: Install libpam's development files
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpam0g-dev
       - name: Format
         run: cargo fmt --all --check
       - name: Lint
@@ -69,6 +74,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: test
+      # openseat-pam links the host's libpam (S3C-11); it alone needs it.
+      - name: Install libpam's development files
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpam0g-dev
       - name: Install uv
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -207,10 +217,11 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       # A unit runs under an account that systemd's name service provides;
       # an instance with network access reaches it through pasta.
-      - name: Install libnss-systemd, pasta and R
+      # openseat-pam links the host's libpam.
+      - name: Install libnss-systemd, pasta, R and libpam's development files
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libnss-systemd passt \
+          sudo apt-get install -y --no-install-recommends libnss-systemd passt libpam0g-dev \
             r-base-core r-base-dev libuv1-dev zlib1g-dev libsodium-dev libicu-dev libcurl4-openssl-dev
       # Quarto and pandoc render the document fixtures. Each is pinned by
       # version and checksum and unpacked under /opt, where a run's unit can
@@ -246,8 +257,11 @@ jobs:
       # programs in the checkout.
       - name: Let other users into the checkout
         run: chmod o+rx "$HOME" "$HOME/work" "$HOME/work/openseat" "$GITHUB_WORKSPACE"
+      # OPENSEAT_TEST_SHADOW_MODE: one test of openseat-pam makes
+      # /etc/shadow mode 0000 for one attempt, as on Rocky; the script puts
+      # the mode back on any exit. On this throwaway machine only.
       - name: Host tests
-        run: sudo --preserve-env=OPENSEAT_TEST_QUARTO,OPENSEAT_TEST_PANDOC,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" OPENSEAT_TEST_PYTHON=/opt/openseat-python/cpython-3.13-linux-x86_64-gnu/bin/python3.13 scripts/host-tests.sh --on-host
+        run: sudo --preserve-env=OPENSEAT_TEST_QUARTO,OPENSEAT_TEST_PANDOC,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" OPENSEAT_TEST_PYTHON=/opt/openseat-python/cpython-3.13-linux-x86_64-gnu/bin/python3.13 OPENSEAT_TEST_SHADOW_MODE=1 scripts/host-tests.sh --on-host
       # Whether AppArmor confined pasta while the tests above ran.
       - name: AppArmor and pasta
         if: always()
@@ -258,6 +272,9 @@ jobs:
       - name: Helper logs
         if: failure()
         run: sudo sh -c 'tail -n 200 target/host-tests/run-*/*.log' || true
+      - name: Journal of openseat-pam
+        if: failure()
+        run: sudo journalctl --no-pager -o cat -u 'openseat-test-pam@*' | tail -n 200 || true
       - name: Give the build files back to the runner's user
         if: always()
         run: sudo chown -R "$(id -u):$(id -g)" target "$HOME/.cargo" || true
@@ -312,6 +329,11 @@ jobs:
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      # openseat-pam links the host's libpam (S3C-11); it alone needs it.
+      - name: Install libpam's development files
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpam0g-dev
       - name: Build the package
         run: scripts/build-release.sh
       # With a throwaway key: signing and verifying work, and a changed

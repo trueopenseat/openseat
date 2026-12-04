@@ -31,10 +31,11 @@ jobs:
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Install libnss-systemd and pasta
+      # openseat-pam links the host's libpam.
+      - name: Install libnss-systemd, pasta and libpam's development files
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libnss-systemd passt
+          sudo apt-get install -y --no-install-recommends libnss-systemd passt libpam0g-dev
       - name: Install Python 3.13
         run: sudo env UV_PYTHON_INSTALL_DIR=/opt/openseat-python "$HOME/.local/bin/uv" python install 3.13
       - name: Let other users into the checkout
@@ -70,12 +71,14 @@ jobs:
             setup: |
               apt-get update
               apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
-                systemd systemd-sysv dbus libnss-systemd passt util-linux procps iproute2 python3 sudo
+                systemd systemd-sysv dbus libnss-systemd passt util-linux procps iproute2 python3 sudo \
+                libpam0g-dev libpam-modules passwd
           - name: rocky-9
             image: rockylinux:9
             setup: |
               dnf install -y --allowerasing ca-certificates curl git gcc gcc-c++ make \
-                systemd dbus passt util-linux procps-ng iproute python3 sudo shadow-utils findutils
+                systemd dbus passt util-linux procps-ng iproute python3 sudo shadow-utils findutils \
+                pam-devel
     runs-on: ubuntu-24.04
     container:
       image: ${{ matrix.image }}

@@ -232,6 +232,20 @@ verified=$(sudo systemd-analyze verify "${units[@]/#//usr/lib/systemd/system/}" 
 # It also speaks of other units of the machine; only ours matter here.
 if grep openseat <<<"$verified"; then fail "systemd-analyze verify complains about the units"; fi
 
+say "openseat-pam is installed, and its socket is not enabled: host-account sign-in is optional"
+expect_path /usr/lib/openseat/openseat-pam root:root 755
+expect_path /usr/lib/systemd/system/openseat-pam.socket root:root 644
+expect_path /usr/lib/systemd/system/openseat-pam@.service root:root 644
+expect_path /etc/pam.d/openseat root:root 644
+expect_path /etc/openseat/pam.toml root:root 644
+expect_path /run/openseat-pam root:openseat 750
+verified=$(sudo systemd-analyze verify /usr/lib/systemd/system/openseat-pam.socket \
+    /usr/lib/systemd/system/openseat-pam@.service 2>&1) ||
+    fail "systemd-analyze verify refuses the units of openseat-pam: $verified"
+if grep openseat-pam <<<"$verified"; then fail "systemd-analyze verify complains about the units of openseat-pam"; fi
+[ "$(systemctl is-enabled openseat-pam.socket)" = disabled ] || fail "the package enabled openseat-pam.socket"
+if systemctl is-active --quiet openseat-pam.socket; then fail "the package started openseat-pam.socket"; fi
+
 say "the package enabled both units, started the helper's socket, and left the Hub stopped"
 [ "$(systemctl is-enabled openseat-helper.socket)" = enabled ] || fail "openseat-helper.socket is not enabled"
 [ "$(systemctl is-enabled openseat-hub.service)" = enabled ] || fail "openseat-hub.service is not enabled"

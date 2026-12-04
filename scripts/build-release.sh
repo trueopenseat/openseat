@@ -3,8 +3,9 @@
 #
 #   openseat-hub_<version>_amd64.deb
 #       The Debian package for Ubuntu 24.04, x86_64: the Hub, the helper,
-#       the client, the units, the sysusers and tmpfiles entries, the
-#       example configuration, and a pinned uv binary.
+#       the client, openseat-pam (host-account sign-in), the units, the
+#       sysusers and tmpfiles entries, the PAM service file, the example
+#       configurations, and a pinned uv binary.
 #   openseat-<version>-x86_64-unknown-linux-gnu.tar.gz
 #       The client alone.
 #
@@ -32,7 +33,8 @@
 #
 # Run it on Ubuntu 24.04, x86_64: the binaries link the C library of the
 # machine that builds them. Needs cargo, dpkg-deb, curl, sha256sum, tar,
-# gzip and strip; with --sign also gpg and gpgv.
+# gzip and strip, and libpam's development files (`libpam0g-dev`), which
+# openseat-pam links; with --sign also gpg and gpgv.
 set -euo pipefail
 
 # The uv the Hub was tested with. The checksum is the one published with
@@ -125,10 +127,10 @@ epoch="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || date +%s)}"
 
 # --- 1. binaries -----------------------------------------------------------
 if [ "$skip_build" -eq 0 ]; then
-    cargo build --release --locked -p openseat-hub -p openseat-helper -p openseat-cli
+    cargo build --release --locked -p openseat-hub -p openseat-helper -p openseat-cli -p openseat-pam
 fi
 bin="$root/target/release"
-for name in openseat-hub openseat-helper openseat; do
+for name in openseat-hub openseat-helper openseat openseat-pam; do
     [ -x "$bin/$name" ] || die "$bin/$name is missing; build without --skip-build"
 done
 reported="$("$bin/openseat" --version | awk '{print $NF}')"
@@ -140,7 +142,7 @@ reported="$("$bin/openseat-hub" --version | awk '{print $NF}')"
 # Test-only hooks (openseat-auth's `testing` feature, which fixes SAML
 # request ids) compile in this marker. A release build refuses the feature;
 # this is the check that it did.
-for name in openseat-hub openseat-helper openseat; do
+for name in openseat-hub openseat-helper openseat openseat-pam; do
     if grep -qa 'OPENSEAT-TESTING-HOOKS-PRESENT' "$bin/$name"; then
         die "$bin/$name contains test-only hooks (the marker OPENSEAT-TESTING-HOOKS-PRESENT)"
     fi
@@ -173,11 +175,18 @@ put 0755 "$bin/openseat" usr/bin/openseat
 # unit name it there.
 put 0755 "$bin/openseat-helper" usr/lib/openseat/openseat-helper
 put 0755 "$work/uv/uv" usr/lib/openseat/uv
+# The program that checks host-account passwords; its unit names it here.
+put 0755 "$bin/openseat-pam" usr/lib/openseat/openseat-pam
 strip --strip-unneeded "$pkg/usr/bin/openseat-hub" "$pkg/usr/bin/openseat" \
-    "$pkg/usr/lib/openseat/openseat-helper"
+    "$pkg/usr/lib/openseat/openseat-helper" "$pkg/usr/lib/openseat/openseat-pam"
 put 0644 packaging/openseat-hub.service usr/lib/systemd/system/openseat-hub.service
 put 0644 packaging/openseat-helper.service usr/lib/systemd/system/openseat-helper.service
 put 0644 packaging/openseat-helper.socket usr/lib/systemd/system/openseat-helper.socket
+# Not enabled by postinst: host-account sign-in is optional.
+put 0644 packaging/openseat-pam.socket usr/lib/systemd/system/openseat-pam.socket
+put 0644 packaging/openseat-pam@.service usr/lib/systemd/system/openseat-pam@.service
+# The PAM service file of openseat-pam; a configuration file (deb/conffiles).
+put 0644 packaging/pam.d/openseat etc/pam.d/openseat
 put 0644 packaging/openseat.sysusers usr/lib/sysusers.d/openseat.conf
 put 0644 packaging/openseat.tmpfiles usr/lib/tmpfiles.d/openseat.conf
 # pasta's AppArmor profile in the network units; a configuration file
@@ -187,6 +196,10 @@ doc="usr/share/doc/openseat-hub"
 # Not under /usr/share/doc: the post-installation script copies it, and
 # an installation may be set to leave documentation out.
 put 0644 packaging/hub.toml.example usr/share/openseat/hub.toml.example
+put 0644 packaging/pam.toml.example usr/share/openseat/pam.toml.example
+# A drop-in to copy, for hosts that use the include variant of the PAM
+# service file (docs/install.md).
+put 0644 packaging/openseat-pam-include.conf usr/share/openseat/openseat-pam-include.conf
 put 0644 NOTICE "$doc/NOTICE"
 gzip -9 -n -c CHANGELOG.md >"$work/changelog.gz"
 put 0644 "$work/changelog.gz" "$doc/changelog.gz"

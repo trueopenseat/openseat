@@ -79,7 +79,8 @@ fn an_upgrade_restarts_the_helper_and_the_hub_in_that_order_and_stops_no_unit() 
         .find(|line| line.starts_with("upgrade"))
         .expect("prerm has a branch for an upgrade");
     assert_eq!(upgrade.trim(), "upgrade | failed-upgrade) ;;");
-    // The new package's postinst restarts the two services, and those only.
+    // The new package's postinst restarts the two services, and those only;
+    // and openseat-pam's socket where the operator enabled it.
     let postinst = packaged("deb/postinst");
     let restarts: Vec<&str> = postinst
         .lines()
@@ -88,7 +89,10 @@ fn an_upgrade_restarts_the_helper_and_the_hub_in_that_order_and_stops_no_unit() 
         .collect();
     assert_eq!(
         restarts,
-        ["systemctl try-restart openseat-helper.service openseat-hub.service"]
+        [
+            "systemctl try-restart openseat-helper.service openseat-hub.service",
+            "systemctl restart openseat-pam.socket ||"
+        ]
     );
     for script in [&prerm, &postinst] {
         let before_removal = script.split("remove | deconfigure)").next().unwrap();
@@ -209,9 +213,10 @@ fn the_package_brings_the_apparmor_profile_the_network_units_ask_for() {
         "scripts/build-release.sh does not install the profile"
     );
     assert!(build.contains("packaging/deb/conffiles \"$pkg/DEBIAN/conffiles\""));
-    assert_eq!(
-        packaged("deb/conffiles"),
-        format!("{PASTA_APPARMOR_FILE}\n")
+    assert!(
+        packaged("deb/conffiles")
+            .lines()
+            .any(|line| line == PASTA_APPARMOR_FILE)
     );
     let postinst = packaged("deb/postinst");
     assert!(

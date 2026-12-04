@@ -9,7 +9,7 @@
 #                                      booted TEST host (see below)
 #   scripts/host-tests.sh ... NAME     only the test programs whose name
 #                                      contains NAME (host_systemd, conformance, g3,
-#                                      e2e)
+#                                      e2e, host_pam)
 #   scripts/host-tests.sh ... NAME TEST  and of those only the tests whose
 #                                      name contains TEST
 #
@@ -36,14 +36,25 @@
 #      directory, and starts two helpers from the build directory as
 #      transient units: the ordinary one, and one whose `tools.uv` is the
 #      hostile build step of acceptance test G-3;
-#   4. runs the helper's host tests as root and the others as `openseat`;
-#   5. stops the helpers and the units they started.
+#   4. sets up openseat-pam: the test accounts (tests/e2e/host/pam-accounts.sh),
+#      the PAM services openseat-test (a copy of packaging/pam.d/openseat)
+#      and openseat-test-hang, a configuration in /etc/openseat-test-pam,
+#      the program in /usr/local/lib/openseat-test-pam, and the packaged
+#      units as openseat-test-pam.socket and openseat-test-pam@.service,
+#      listening on /run/openseat-pam/test.sock;
+#   5. runs the host tests of the helper and of openseat-pam as root and the
+#      others as `openseat`;
+#   6. stops the helpers and the units they started, and removes what step 4
+#      made.
 #
 # On a normally booted host (--on-host): use a test machine, not one in
-# service. The script uses the real /run/openseat, /run/openseat-helper and
-# /run/userdb, so the packaged openseat-helper.socket and openseat-hub.service
-# must be stopped first; it refuses to run while they are active. Nothing is
-# installed: the helper runs from the build directory.
+# service. The script uses the real /run/openseat, /run/openseat-helper,
+# /run/openseat-pam and /run/userdb, so the packaged openseat-helper.socket,
+# openseat-pam.socket and openseat-hub.service must be stopped first; it
+# refuses to run while they are active. The helper runs from the build
+# directory. For openseat-pam it adds host accounts named ostest-*, the
+# group ostest-analysts and two files under /etc/pam.d, and removes them at
+# the end.
 #
 # Environment:
 #   OPENSEAT_HOST_WORK   where state is kept (default: target/host-tests).
@@ -69,6 +80,9 @@
 #                        say so.
 #   SSL_CERT_FILE, UV_NATIVE_TLS, UV_SYSTEM_CERTS   given to the helper, and by
 #                        it to builds, as at a site whose network inspects TLS.
+#   OPENSEAT_TEST_SHADOW_MODE=1  one test of openseat-pam makes /etc/shadow mode
+#                        0000 for one attempt, as on Rocky. The script puts the
+#                        mode back on any exit. Set in CI only.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -113,7 +127,7 @@ if [ -n "$inner" ]; then
     say "         status 217 until libnss-systemd is installed (apt install libnss-systemd)"
   fi
 
-  for unit in openseat-helper.socket openseat-helper.service openseat-hub.service; do
+  for unit in openseat-helper.socket openseat-helper.service openseat-hub.service openseat-pam.socket; do
     if systemctl is-active --quiet "$unit"; then
       die "$unit is active; stop the packaged services before running host tests on this machine"
     fi
@@ -241,7 +255,26 @@ TOML
   config "$state/hub.toml" "$state/data" "$state/bin/uv" 61184 63999
   config "$state/hostile-build.toml" "$state/hostile-data" "$state/bin/hostile-build-step" 64000 65519
 
+  # openseat-pam: the test units, the program, its configuration, the PAM
+  # services and the accounts.
+  pam_conf=/etc/openseat-test-pam
+  pam_bin=/usr/local/lib/openseat-test-pam
+  stop_pam() {
+    systemctl stop openseat-test-pam.socket 2>/dev/null || true
+    systemctl stop 'openseat-test-pam@*.service' 2>/dev/null || true
+    rm -f /run/systemd/system/openseat-test-pam.socket /run/systemd/system/openseat-test-pam@.service
+    systemctl daemon-reload 2>/dev/null || true
+    rm -rf "$pam_conf" "$pam_bin"
+    rm -f /etc/pam.d/openseat-test /etc/pam.d/openseat-test-hang
+    "$repo/tests/e2e/host/pam-accounts.sh" remove || true
+  }
+  # The mode of /etc/shadow, which one test changes for one attempt.
+  shadow_mode=$(stat -c %a /etc/shadow)
+  # Both are put back on any exit, also when a step below fails.
+  trap 'chmod "$shadow_mode" /etc/shadow; stop_pam' EXIT
+
   stop_all() {
+    stop_pam
     systemctl stop openseat-test-helper.service openseat-test-hostile-helper.service 2>/dev/null || true
     systemctl stop 'openseat-i-*.service' 'openseat-b-*.service' 'openseat-p-*.service' 'openseat-r-*.service' 2>/dev/null || true
     # The network units of instances; each removes its namespace as it stops.
@@ -278,6 +311,32 @@ TOML
     for i in $(seq 50); do [ -S "/run/openseat-helper/$socket" ] && break; sleep 0.1; done
     [ -S "/run/openseat-helper/$socket" ] || { tail -5 "$state"/*helper.log; stop_all; die "the helper did not start"; }
   done
+
+  say "setting up openseat-pam: accounts, PAM services, units"
+  "$repo/tests/e2e/host/pam-accounts.sh" create
+  install -m 0644 "$repo/packaging/pam.d/openseat" /etc/pam.d/openseat-test
+  install -m 0644 "$repo/tests/e2e/host/pam.d/openseat-test-hang" /etc/pam.d/openseat-test-hang
+  # Not under the checkout: the unit has ProtectHome=yes, and the checkout
+  # may be under /home. Root's, as the program requires.
+  install -d -o root -g root -m 0755 "$pam_conf" "$pam_bin"
+  install -o root -g root -m 0755 "$target/debug/openseat-pam" "$pam_bin/openseat-pam"
+  printf '# Written by scripts/host-tests.sh for one test run.\nservice = "openseat-test"\nallowed_groups = ["ostest-analysts"]\n' \
+    > "$pam_conf/pam.toml"
+  chown root:root "$pam_conf/pam.toml"; chmod 0644 "$pam_conf/pam.toml"
+  install -d -o root -g openseat -m 0750 /run/openseat-pam
+  sed -e 's|^ListenStream=/run/openseat-pam/pam.sock$|ListenStream=/run/openseat-pam/test.sock|' \
+    "$repo/packaging/openseat-pam.socket" > /run/systemd/system/openseat-test-pam.socket
+  sed -e "s|^ExecStart=/usr/lib/openseat/openseat-pam --config /etc/openseat/pam.toml\$|ExecStart=$pam_bin/openseat-pam --config $pam_conf/pam.toml|" \
+    "$repo/packaging/openseat-pam@.service" > /run/systemd/system/openseat-test-pam@.service
+  grep -q '^ListenStream=/run/openseat-pam/test.sock$' /run/systemd/system/openseat-test-pam.socket \
+    || die "the socket path of openseat-pam.socket was not rewritten"
+  grep -q "^ExecStart=$pam_bin/openseat-pam " /run/systemd/system/openseat-test-pam@.service \
+    || die "the program's path in openseat-pam@.service was not rewritten"
+  systemctl daemon-reload
+  systemctl start openseat-test-pam.socket
+  export OPENSEAT_PAM_HOST_SOCKET=/run/openseat-pam/test.sock
+  export OPENSEAT_PAM_HOST_CONFIG="$pam_conf/pam.toml"
+  export OPENSEAT_PAM_HOST_UNIT=openseat-test-pam
 
   controllers=$(cat /sys/fs/cgroup/system.slice/cgroup.controllers 2>/dev/null || cat /sys/fs/cgroup/cgroup.controllers)
   say "systemd $(systemctl --version | head -1 | cut -d' ' -f2), control-group controllers for units: ${controllers:-none}"
@@ -319,7 +378,7 @@ fi
 # Outside: build, find or boot a systemd, go inside.
 cd "$repo"
 say "building"
-cargo build -q -p openseat-helper -p openseat-hub -p openseat-cli
+cargo build -q -p openseat-helper -p openseat-hub -p openseat-cli -p openseat-pam
 state=$work/run-$(date +%Y%m%d-%H%M%S)-$$
 mkdir -p "$state"
 chmod 0755 "$work" "$state"
@@ -337,10 +396,11 @@ for line in sys.stdin:
         print(sys.argv[1], m["executable"])' "$who" >> "$list"
 }
 programs root -p openseat-helper --test host_systemd \
+  && programs root -p openseat-pam --test host_pam \
   && programs openseat -p openseat-exec --test systemd_conformance --test g3_isolation \
   && programs openseat -p openseat-hub --test e2e_systemd \
   || { cat "$state/build.err" >&2; die "a test program did not build"; }
-[ "$(wc -l < "$list")" = 4 ] || die "expected four test programs, built: $(cat "$list")"
+[ "$(wc -l < "$list")" = 5 ] || die "expected five test programs, built: $(cat "$list")"
 
 if [ "$mode" = host ]; then
   [ -d /run/systemd/system ] || die "--on-host needs systemd as this machine's service manager"
