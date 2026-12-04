@@ -9,6 +9,7 @@ pub mod crud;
 pub mod integrations;
 pub mod mail;
 pub mod runs;
+pub mod saml;
 pub mod schedules;
 
 use crate::model::{
@@ -102,6 +103,10 @@ where
     concurrency::two_schedulers_one_firing(&open().await).await;
     concurrency::one_external_name_claimed_by_many(&open().await).await;
     concurrency::one_held_bundle_under_many_uploads(&open().await).await;
+    saml::waiting_requests_and_their_caps(&open().await).await;
+    saml::a_finished_sign_in_is_one_transaction(&open().await).await;
+    saml::one_request_and_one_assertion_finished_by_many(&open().await).await;
+    saml::starts_at_one_moment_stay_within_the_caps(&open().await).await;
 }
 
 pub(crate) const T0: i64 = 1_800_000_000_000;
@@ -205,6 +210,7 @@ pub(crate) fn session(owner: &User, value_hash: &str) -> Session {
         expires_at: T0 + 1000,
         last_seen_at: T0,
         signed_in_at: Some(T0),
+        not_after: None,
     }
 }
 

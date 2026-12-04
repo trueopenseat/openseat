@@ -53,6 +53,8 @@ flate2.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 httparse.workspace = true
+# For the trackers of the stored SAML responses' request.
+openseat-auth = { workspace = true, features = ["testing"] }
 # For the test provider, which signs ID tokens. The Hub itself validates
 # tokens in `openseat-auth` only.
 jsonwebtoken.workspace = true

@@ -8,6 +8,7 @@ pub mod connect_tokens;
 pub mod consent;
 pub mod device;
 pub mod provider;
+pub mod saml;
 pub mod signin;
 pub mod space;
 
@@ -46,6 +47,11 @@ pub fn routes() -> Router<Arc<App>> {
         .route(AUTHORIZE_PATH, get(authorize::authorize))
         .route(PROVIDER_SIGNIN_ROUTE, get(provider::begin))
         .route(PROVIDER_CALLBACK_ROUTE, get(provider::callback))
+        .route(
+            saml::ACS_ROUTE,
+            post(saml::acs).layer(axum::extract::DefaultBodyLimit::max(saml::MAX_ACS_BODY)),
+        )
+        .route(saml::METADATA_ROUTE, get(saml::metadata))
         .route(DEVICE_PATH, get(device::show).post(device::submit))
         .route(STYLE_PATH, get(style))
         .route(account::ACCOUNT_ROUTE, get(account::show))

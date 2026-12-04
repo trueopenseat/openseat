@@ -1315,6 +1315,37 @@ Departures from the design, where it was silent or simpler was safer:
 - The research's 61-case attack set is a permanent test, with the
   generator and test-only keys in `crates/openseat-auth/tests/fixtures/saml/`.
 
+### Stage 3c, piece 3c.1-B: sign-in through a SAML provider
+
+- A provider of `type = "saml"` in `[[auth.providers]]`, with
+  `idp_metadata_file`, `subject` (the persistent name id by default) and
+  the attributes for the user name, e-mail, display name and groups. It
+  needs a Hub served over HTTPS. `check` warns about a subject that can
+  change, and prints the Hub's metadata and assertion consumer addresses.
+- The addresses `GET /auth/saml/<id>/metadata` (the Hub's metadata, and
+  its entity id) and `POST /auth/saml/<id>/acs`, the only POST the
+  origin rule lets in from another site. A post is bound to the browser
+  that started the sign-in: its `RelayState` names a waiting sign-in of
+  the table `saml_requests`, and the cookie
+  `__Host-openseat_saml_<key>` holds its nonce. A refused post ends
+  nothing; the page says only that the sign-in failed, the log why.
+- One transaction finishes a sign-in: it takes the waiting sign-in,
+  records the assertion's id until it expires (a response posted again is
+  refused), and stores the session. A session made from an assertion
+  ends at its `SessionNotOnOrAfter` (`sessions.not_after`).
+- `ForceAuthn` for the `admin` scope of the device flow and for actions
+  that need a recent sign-in. A SAML device approval takes the user from
+  the waiting sign-in, since the provider's post carries no session
+  cookie.
+- Limits: ten waiting sign-ins per client address and 10,000 in all,
+  30 posts a minute per address, bodies of at most 256 KiB, and at most
+  ten refusal events per provider a minute, the rest counted in one.
+- Metrics `openseat.sign_in.attempts` and `openseat.saml.refusals`.
+- Migration 14: the tables `saml_requests` and `saml_assertions`, and the
+  column `sessions.not_after`.
+- Tests: `crates/openseat-hub/tests/sign_in_saml.rs` runs the stored
+  signed responses through the Hub in process.
+
 ### Stage 3a, milestone 3: following a branch
 
 - A space can follow its Git source: `openseat source set ... --follow`

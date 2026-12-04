@@ -19,6 +19,7 @@ fn session_from(row: &SqliteRow) -> StoreResult<Session> {
         expires_at: get(row, "expires_at")?,
         last_seen_at: get(row, "last_seen_at")?,
         signed_in_at: get(row, "signed_in_at")?,
+        not_after: get(row, "not_after")?,
     })
 }
 
@@ -55,6 +56,26 @@ fn auth_code_from(row: &SqliteRow) -> StoreResult<AuthCode> {
         expires_at: get(row, "expires_at")?,
         used_at: get(row, "used_at")?,
     })
+}
+
+/// The statement that inserts a session, unless its id is taken.
+pub(super) fn insert_session(session: &Session) -> Query<'_> {
+    sqlx::query(
+        "INSERT INTO sessions (id, created_at, updated_at, revision, user_id, value_hash,
+            expires_at, last_seen_at, signed_in_at, not_after)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(session.id.to_string())
+    .bind(session.created_at)
+    .bind(session.updated_at)
+    .bind(session.revision)
+    .bind(session.user_id.to_string())
+    .bind(&session.value_hash)
+    .bind(session.expires_at)
+    .bind(session.last_seen_at)
+    .bind(session.signed_in_at)
+    .bind(session.not_after)
 }
 
 /// Which sessions a delete removes.
@@ -120,25 +141,7 @@ impl SqliteStore {
 
 impl SessionRepo for SqliteStore {
     async fn insert_session(&self, session: &Session) -> StoreResult<()> {
-        let changed = execute(
-            sqlx::query(
-                "INSERT INTO sessions (id, created_at, updated_at, revision, user_id, value_hash,
-                    expires_at, last_seen_at, signed_in_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT (id) DO NOTHING",
-            )
-            .bind(session.id.to_string())
-            .bind(session.created_at)
-            .bind(session.updated_at)
-            .bind(session.revision)
-            .bind(session.user_id.to_string())
-            .bind(&session.value_hash)
-            .bind(session.expires_at)
-            .bind(session.last_seen_at)
-            .bind(session.signed_in_at),
-            &self.writer,
-        )
-        .await?;
+        let changed = execute(insert_session(session), &self.writer).await?;
         if changed == 0 {
             return repeated_insert(self.session_on(&self.writer, session.id).await?, session);
         }

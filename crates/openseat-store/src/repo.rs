@@ -18,8 +18,8 @@ use crate::model::{
     DeviceCode, DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit, EndWrites, EndedRun,
     Environment, EnvironmentState, Firing, ForeignBundle, Grant, Group, Identity, IdentityId,
     Integration, Lease, LoginAttempt, LoginReservation, MailCount, Millis, OutboxRow, Output,
-    Principal, ProviderRecord, Run, ScheduleRow, SealedTokens, Secret, SecretChange, Session,
-    Source, Space, SpaceHub, SpaceMail, StrayUnit, Token, User, Version,
+    Principal, ProviderRecord, Run, SamlFinish, SamlRequest, ScheduleRow, SealedTokens, Secret,
+    SecretChange, Session, Source, Space, SpaceHub, SpaceMail, StrayUnit, Token, User, Version,
 };
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::runs::RunState;
@@ -1390,6 +1390,43 @@ pub trait MailRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<User>> + Send;
 }
 
+/// Sign-ins through SAML providers (stage 3c, §1.4, §1.6 check 11).
+pub trait SamlRepo: Send + Sync {
+    /// Inserts a waiting sign-in, unless `per_net_max` unexpired ones wait
+    /// for its `client_net` or `total_max` in all, at its `created_at`.
+    /// `false` when full; nothing is inserted then.
+    fn insert_saml_request(
+        &self,
+        request: &SamlRequest,
+        per_net_max: u32,
+        total_max: u32,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// The waiting sign-in with this key, expired or not.
+    fn saml_request(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = StoreResult<Option<SamlRequest>>> + Send;
+    /// In one transaction: deletes the request, which must still wait at
+    /// `now` for `provider_id`; records the assertion's id for the provider
+    /// until `replay_until`, which must be new; and inserts `session`, if
+    /// given. On anything but [`SamlFinish::Done`], nothing changes.
+    fn finish_saml_sign_in(
+        &self,
+        key: &str,
+        provider_id: &str,
+        assertion_id: &str,
+        replay_until: Millis,
+        session: Option<&Session>,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<SamlFinish>> + Send;
+    /// Deletes waiting sign-ins and assertion records that expired at or
+    /// before `now`. Returns how many rows.
+    fn delete_expired_saml_rows(
+        &self,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+}
+
 /// Everything a database implementation provides.
 pub trait Store:
     UserRepo
@@ -1409,6 +1446,7 @@ pub trait Store:
     + IntegrationRepo
     + ScheduleRepo
     + MailRepo
+    + SamlRepo
 {
 }
 
@@ -1430,5 +1468,6 @@ impl<T> Store for T where
         + IntegrationRepo
         + ScheduleRepo
         + MailRepo
+        + SamlRepo
 {
 }

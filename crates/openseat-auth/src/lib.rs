@@ -18,6 +18,7 @@ pub mod oidc;
 pub mod provider;
 pub mod recipients;
 pub mod saml;
+pub mod saml_flow;
 pub mod session;
 pub mod token;
 
@@ -355,6 +356,10 @@ pub(crate) struct Inner<S> {
     pub(crate) providers: Vec<Arc<External>>,
     /// Counts the sign-ins each client address starts at a provider.
     pub(crate) starts: limit::StartLimiter,
+    /// Counts the SAML responses each client address posts.
+    pub(crate) acs_posts: limit::StartLimiter,
+    /// Caps the events of refused SAML responses.
+    pub(crate) refusal_events: limit::EventCap,
     /// What the cap on waiting device codes did.
     pub(crate) evictions: device::Evictions,
 }
@@ -393,7 +398,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
         )
         .with_session_max(config.session_max)
         .with_host_wide_sessions(config.space_origins.host_wide_sessions());
-        let providers = External::build(std::mem::take(&mut config.providers));
+        let providers = External::build(
+            std::mem::take(&mut config.providers),
+            &config.hub_origin,
+            clock.now(),
+        );
         Ok(Self {
             inner: Arc::new(Inner {
                 store,
@@ -407,6 +416,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 sealer,
                 providers,
                 starts: limit::StartLimiter::default(),
+                acs_posts: limit::StartLimiter::default(),
+                refusal_events: limit::EventCap::default(),
                 evictions: device::Evictions::default(),
                 config,
             }),
@@ -541,8 +552,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
         i64::try_from(self.inner.config.token_max_lifetime.as_millis()).unwrap_or(Millis::MAX)
     }
 
-    /// Removes what has expired: sessions, content sessions, codes, tokens
-    /// and counts of failed sign-ins. The hub calls it now and then.
+    /// Removes what has expired: sessions, content sessions, codes, tokens,
+    /// counts of failed sign-ins, and waiting SAML sign-ins with their
+    /// replay records. The hub calls it now and then.
     pub async fn sweep(&self) -> Result<()> {
         let now = self.now();
         let store = &self.inner.store;
@@ -565,6 +577,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .delete_passed_login_attempts(now - local::ATTEMPT_MEMORY)
             .await
             .map_err(db)?;
+        store.delete_expired_saml_rows(now).await.map_err(db)?;
+        self.record_passed_refusal_counts();
         Ok(())
     }
 

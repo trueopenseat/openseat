@@ -350,7 +350,7 @@ impl Server {
         let refusal = if let Some(violation) = conn.framing.as_ref().and_then(|w| w.violation()) {
             Some(Error::new(ErrorCode::RequestInvalid, violation.message()))
         } else {
-            origin::check(&method, request.headers(), &own).err()
+            origin::check(&method, request.uri().path(), request.headers(), &own).err()
         };
         let mut response = match refusal {
             Some(error) => error_response(error.into(), None),

@@ -13,6 +13,7 @@ mod leases;
 mod mail;
 mod providers;
 mod runs;
+mod saml;
 mod schedules;
 mod sessions;
 mod spaces;
@@ -72,6 +73,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         13,
         include_str!("../../migrations/sqlite/0013_connect_tokens.sql"),
     ),
+    (14, include_str!("../../migrations/sqlite/0014_saml.sql")),
 ];
 
 /// A store over one SQLite file.

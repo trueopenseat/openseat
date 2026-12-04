@@ -190,7 +190,7 @@ pub fn r_repository_problem(config: &HubConfig) -> Option<String> {
 async fn check_sign_in(out: &mut String, config: &HubConfig, problems: &mut u32) {
     use openseat_auth::accounts::conflict_with_database;
     use openseat_store::sqlite::SqliteStore;
-    use openseat_types::config::LocalSignIn;
+    use openseat_types::config::{LocalSignIn, ProviderKind};
 
     let _ = writeln!(out, "sign-in:");
     let _ = writeln!(
@@ -227,12 +227,22 @@ async fn check_sign_in(out: &mut String, config: &HubConfig, problems: &mut u32)
             provider.kind.as_str(),
             provider.name
         );
-        let _ = writeln!(
-            out,
-            "    register this redirect address at the provider: {}/auth/callback/{}",
-            config::hub_origin(config),
-            provider.id
-        );
+        let origin = config::hub_origin(config);
+        if provider.kind == ProviderKind::Saml {
+            let _ = writeln!(
+                out,
+                "    register the Hub at the provider with its metadata: \
+                 {origin}/auth/saml/{0}/metadata (entity id; assertion consumer address \
+                 {origin}/auth/saml/{0}/acs)",
+                provider.id
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "    register this redirect address at the provider: {origin}/auth/callback/{}",
+                provider.id
+            );
+        }
         let recorded = records
             .iter()
             .find(|r| r.provider_id == provider.id)
@@ -243,7 +253,16 @@ async fn check_sign_in(out: &mut String, config: &HubConfig, problems: &mut u32)
             *problems += 1;
             let _ = writeln!(out, "    NOT USED: {why}");
         }
-        if let Some(why) = conflict_with_database(&provider, recorded, &groups) {
+        let configured =
+            openseat_auth::provider::configured_issuer(&setup, &origin, crate::state::now_ms());
+        if let Err(why) = &configured {
+            usable = false;
+            *problems += 1;
+            let _ = writeln!(out, "    NOT USED (auth.provider_misconfigured): {why}");
+        }
+        if let Some(why) =
+            conflict_with_database(&provider, configured.as_deref().ok(), recorded, &groups)
+        {
             usable = false;
             *problems += 1;
             let _ = writeln!(out, "    NOT USED (auth.provider_misconfigured): {why}");
@@ -251,7 +270,7 @@ async fn check_sign_in(out: &mut String, config: &HubConfig, problems: &mut u32)
         if !usable {
             continue;
         }
-        match openseat_auth::provider::probe(setup, crate::state::now_ms()).await {
+        match openseat_auth::provider::probe(setup, &origin, crate::state::now_ms()).await {
             Ok(found) => {
                 let _ = writeln!(out, "    usable: {found}");
             }

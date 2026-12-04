@@ -299,6 +299,20 @@ token_max_lifetime = "365d"
 #   scopes = ["read:user"]
 #   subject_claim = "id"
 #   username_claim = "login"
+#
+# A SAML identity provider: its metadata is a file, read at start. The
+# Hub must be reached over https. Register the Hub at the provider with
+# the metadata it serves at https://<hub_host>/auth/saml/<id>/metadata.
+#   [[auth.providers]]
+#   id = "idp"
+#   name = "Single sign-on"
+#   type = "saml"
+#   idp_metadata_file = "/etc/openseat/saml/idp.xml"
+#   subject = "name_id"              # or an attribute that never changes
+#   username_attribute = "username"
+#   email_attribute = "email"
+#   groups_attribute = "groups"
+#   trust_email = false
 
 [extensions.connect]
 # Lets Posit Connect's publishing clients (RStudio, Positron, rsconnect,

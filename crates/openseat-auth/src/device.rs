@@ -6,7 +6,7 @@
 //! Approve grants anything, and the `admin` scope needs a fresh sign-in by
 //! a user who holds the `admin` role.
 
-use crate::accounts::{Callback, ProviderStart};
+use crate::accounts::ProviderStart;
 use crate::flow::Reauthentication;
 use crate::limit::{client_net, client_prefix, counted_addr};
 use crate::local::{FREE_FAILURES, POLICY, delay_after, throttled};
@@ -480,7 +480,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             AdminGrant::Provider(_) => {
                 let back = format!("{VERIFICATION_PATH}?user_code={user_code}");
                 let start = self
-                    .begin_reauthentication(&actor.user, row.id.to_string(), &back)
+                    .begin_reauthentication(&actor.user, row.id.to_string(), &back, client_addr)
                     .await?;
                 return Ok(DeviceDecision::SignInAgain(start));
             }
@@ -523,16 +523,25 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// The end of a sign-in again at the provider: approves the device
     /// code if the provider says the person signed in within the last five
-    /// minutes, as the account whose session asked.
+    /// minutes, as the account that asked. `signed_in` is that account:
+    /// the user of the browser's session for `oidc`, whose callback is a
+    /// navigation that carries the session cookie; for `saml`, whose post
+    /// from the provider's site does not carry it (`SameSite=Lax`), the
+    /// user the waiting sign-in names, which only this browser's nonce
+    /// cookie could select.
     pub(crate) async fn approve_after_reauthentication(
         &self,
         provider: &External,
         identity: &ExternalIdentity,
         reauth: &Reauthentication,
-        callback: Callback<'_>,
+        signed_in: Option<User>,
+        client_addr: IpAddr,
     ) -> Result<Approved> {
         let refused = |why: &str| Error::new(ErrorCode::AuthForbidden, why.to_owned());
-        if provider.config.kind != ProviderKind::Oidc {
+        if !matches!(
+            provider.config.kind,
+            ProviderKind::Oidc | ProviderKind::Saml
+        ) {
             return Err(refused(
                 "This provider cannot say when you signed in, so the `admin` scope cannot be \
                  granted through it.",
@@ -545,11 +554,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                  granted. Start again from the code page and sign in at the provider when asked.",
             ));
         }
-        let session = match callback.session {
-            Some(value) => self.live_session(value).await?,
-            None => None,
-        };
-        let Some((_, user)) = session else {
+        let Some(user) = signed_in.filter(|u| !u.disabled) else {
             return Err(refused(
                 "You are not signed in. Sign in and type the code again.",
             ));
@@ -574,7 +579,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Some(row) = row else {
             return Err(gone());
         };
-        self.approve_device_code(&row, user.id, &user.name, callback.client_addr)
+        self.approve_device_code(&row, user.id, &user.name, client_addr)
             .await?
             .ok_or_else(gone)
     }

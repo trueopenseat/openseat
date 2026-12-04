@@ -86,6 +86,16 @@ pub enum Reason {
     NotFresh,
     /// The library panicked.
     LibraryPanic,
+    /// The Hub's checks before the response is read (§1.5): the
+    /// `RelayState` is not a key of the Hub's.
+    RelayState,
+    /// No waiting sign-in of this provider has that key: none, expired,
+    /// another provider's, or used already.
+    NoRequest,
+    /// The browser's cookie of that sign-in is missing or does not match.
+    Cookie,
+    /// The assertion was used before (check 11).
+    Replayed,
     /// A request could not be made: an error of the Hub's.
     Internal,
     /// Another refusal of the library.
@@ -119,6 +129,10 @@ impl Reason {
             Reason::SessionEnded => "session_ended",
             Reason::NotFresh => "not_fresh",
             Reason::LibraryPanic => "library_panic",
+            Reason::RelayState => "relay_state",
+            Reason::NoRequest => "no_request",
+            Reason::Cookie => "cookie",
+            Reason::Replayed => "replayed",
             Reason::Internal => "internal",
             Reason::Other => "other",
         }
@@ -141,7 +155,7 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    fn new(reason: Reason, detail: &'static str) -> Refusal {
+    pub fn new(reason: Reason, detail: &'static str) -> Refusal {
         Refusal { reason, detail }
     }
 

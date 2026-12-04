@@ -2214,6 +2214,7 @@ mod browser_sign_in {
             providers: vec![ProviderInfo {
                 id: "corp".into(),
                 name: "Example Corp".into(),
+                kind: None,
             }],
             ..meta()
         }

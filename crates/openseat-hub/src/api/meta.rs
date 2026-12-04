@@ -39,6 +39,7 @@ pub fn meta_of(app: &App) -> Meta {
             .map(|p| ProviderInfo {
                 id: p.id,
                 name: p.name,
+                kind: Some(p.kind),
             })
             .collect(),
     }

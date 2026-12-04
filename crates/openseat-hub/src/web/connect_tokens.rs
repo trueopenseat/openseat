@@ -16,7 +16,6 @@ use axum::extract::{Form, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use openseat_auth::Principal;
-use openseat_auth::session::CookieKind;
 use openseat_auth::token::NewToken;
 use openseat_store::model::Token;
 use openseat_types::api::encode_segment;
@@ -146,11 +145,7 @@ async fn sign_in_again_as(app: &App, ctx: &Ctx, p: &Principal) -> Response {
         Ok(None) => return sign_in_again(),
         Err(e) => return error_page(app, ctx, &e),
     };
-    let Some(cookie) = app
-        .auth
-        .cookies()
-        .set(CookieKind::Flow, &start.flow_cookie, ctx.https)
-    else {
+    let Some(cookie) = app.auth.cookies().start(&start, ctx.https) else {
         let error = Error::new(
             ErrorCode::RequestInvalid,
             "This Hub was reached over plain HTTP, where it sets no cookies. Use its https \

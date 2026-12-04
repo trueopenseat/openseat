@@ -131,6 +131,10 @@ pub struct ProviderInfo {
     pub id: String,
     /// The name shown to people.
     pub name: String,
+    /// The kind of provider (stage 3c). Absent from a Hub of an earlier
+    /// stage; a client that does not know a kind ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<crate::config::ProviderKind>,
 }
 
 /// The limits a client can check for itself.
@@ -166,6 +170,7 @@ mod tests {
                 providers: vec![ProviderInfo {
                     id: "corp".into(),
                     name: "Example Corp".into(),
+                    kind: Some(crate::config::ProviderKind::Saml),
                 }],
             },
             json!({
@@ -173,7 +178,7 @@ mod tests {
                 "project_schema_versions": [1], "content_mode": "subdomain",
                 "content_domain": "example-apps.com", "features": [],
                 "limits": { "bundle_bytes": 1_073_741_824u64, "bundle_files": 50_000 },
-                "providers": [ { "id": "corp", "name": "Example Corp" } ]
+                "providers": [ { "id": "corp", "name": "Example Corp", "kind": "saml" } ]
             }),
         );
         round_trip(&ContentMode::SameOrigin, json!("same-origin"));

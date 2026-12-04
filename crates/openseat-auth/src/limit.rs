@@ -198,6 +198,67 @@ impl StartLimiter {
     }
 }
 
+/// Caps the events of refused responses of each provider: at most `max`
+/// in a window; the others are counted, and the count is given once the
+/// window has passed, to be recorded as one event (stage 3c, §1.5). Kept
+/// per provider id, of which there are only the configured ones.
+#[derive(Default)]
+pub(crate) struct EventCap {
+    /// By provider: when its window started, the events let through in
+    /// it, and the ones held back.
+    by_provider: Mutex<HashMap<String, (Millis, u32, u64)>>,
+}
+
+/// What to record for one refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Allowed {
+    /// Whether to record the refusal's own event.
+    pub record: bool,
+    /// The count of a window that passed, to record first.
+    pub held_back: Option<u64>,
+}
+
+impl EventCap {
+    /// Counts one refusal of `provider` at `now`.
+    pub(crate) fn note(&self, provider: &str, now: Millis, window: Millis, max: u32) -> Allowed {
+        let mut table = self
+            .by_provider
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = table.entry(provider.to_owned()).or_insert((now, 0, 0));
+        let mut held_back = None;
+        if now < entry.0 || now.saturating_sub(entry.0) >= window {
+            held_back = (entry.2 > 0).then_some(entry.2);
+            *entry = (now, 0, 0);
+        }
+        let record = entry.1 < max;
+        if record {
+            entry.1 += 1;
+        } else {
+            entry.2 += 1;
+        }
+        Allowed { record, held_back }
+    }
+
+    /// The counts of the windows that have passed by `now`, which are
+    /// forgotten.
+    pub(crate) fn passed(&self, now: Millis, window: Millis) -> Vec<(String, u64)> {
+        let mut table = self
+            .by_provider
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::new();
+        table.retain(|provider, (started, _, held)| {
+            let over = now < *started || now.saturating_sub(*started) >= window;
+            if over && *held > 0 {
+                out.push((provider.clone(), *held));
+            }
+            !over
+        });
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,5 +481,40 @@ mod tests {
         let counts = limiter.counts.lock().unwrap();
         assert_eq!(counts.by_net.len(), MAX_ENTRIES);
         assert_eq!(counts.by_prefix.len(), MAX_PREFIXES);
+    }
+
+    #[test]
+    fn refusal_events_are_capped_and_the_rest_counted() {
+        let cap = EventCap::default();
+        let (window, max) = (60_000, 10);
+        let mut recorded = 0;
+        for n in 0..50 {
+            let allowed = cap.note("corp", 1_000 + n, window, max);
+            assert_eq!(allowed.held_back, None);
+            recorded += u32::from(allowed.record);
+        }
+        assert_eq!(recorded, 10);
+        // Another provider has a cap of its own.
+        assert!(cap.note("other", 1_000, window, max).record);
+        // Within the window nothing is given; after it, the count once.
+        assert!(cap.passed(1_000 + window - 1, window).is_empty());
+        let next = cap.note("corp", 1_000 + window, window, max);
+        assert_eq!(
+            next,
+            Allowed {
+                record: true,
+                held_back: Some(40)
+            }
+        );
+        assert!(cap.passed(1_000 + window, window).is_empty());
+        // The clean-up gives a count that no later refusal collected.
+        for n in 0..12 {
+            cap.note("corp", 1_000 + window + n, window, max);
+        }
+        assert_eq!(
+            cap.passed(1_000 + 2 * window, window),
+            [("corp".to_owned(), 3)]
+        );
+        assert!(cap.passed(1_000 + 3 * window, window).is_empty());
     }
 }

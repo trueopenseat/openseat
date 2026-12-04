@@ -2,11 +2,13 @@
 //!
 //! A provider turns a credential or a callback into an external identity.
 //! The Hub then finds the account linked to that identity. The local
-//! password is one provider; the configured `oidc` and `oauth2` providers
-//! are [`External`], which also signs a person in again on request
-//! (`prompt=login`), for the `admin` scope of the device flow.
+//! password is one provider; the configured `oidc`, `oauth2` and `saml`
+//! providers are [`External`], which also signs a person in again on
+//! request (`prompt=login`, or `ForceAuthn` for SAML), for the `admin`
+//! scope of the device flow.
 
 use crate::oidc::{DiscoveryCache, KeyCache};
+use crate::saml::{Mapping, ServiceProviderAddresses, Setup as SamlSetup, SubjectSource};
 use crate::{Auth, db};
 use openseat_store::model::{Identity, IdentityId, Millis, User};
 use openseat_store::repo::{Store, StoreResult};
@@ -169,12 +171,16 @@ impl<S: Store + Clone + 'static> Provider for LocalProvider<S> {
     }
 }
 
-/// One configured provider and its client secret, as the hub read them.
+/// One configured provider and the files it names, as the hub read them.
 #[derive(Clone)]
 pub struct ProviderSetup {
     pub config: ProviderConfig,
     /// The content of `client_secret_file`, or why it could not be read.
+    /// Empty for a `saml` provider, which has none.
     pub client_secret: std::result::Result<String, String>,
+    /// The content of a `saml` provider's `idp_metadata_file`, or why it
+    /// could not be read. `None` for any other kind.
+    pub metadata: Option<std::result::Result<Vec<u8>, String>>,
 }
 
 // The secret must not reach a log.
@@ -198,13 +204,33 @@ pub struct ProviderStatus {
 
 /// Asks an `oidc` provider for its published configuration, as a sign-in
 /// would, and says what was found. For `openseat-hub check`. An `oauth2`
-/// provider publishes nothing to ask for.
-pub async fn probe(setup: ProviderSetup, now: Millis) -> std::result::Result<String, Error> {
+/// provider publishes nothing to ask for; a `saml` provider's metadata is
+/// read and checked as at the Hub's start.
+pub async fn probe(
+    setup: ProviderSetup,
+    hub_origin: &str,
+    now: Millis,
+) -> std::result::Result<String, Error> {
     let kind = setup.config.kind;
-    let provider = External::build(vec![setup])
+    let provider = External::build(vec![setup], hub_origin, now)
         .pop()
         .ok_or_else(|| crate::internal("no provider was built"))?;
     match kind {
+        ProviderKind::Saml => {
+            let setup = provider.saml_setup()?;
+            let mut found = format!(
+                "its metadata was read: the identity provider `{}`, {} signing certificate(s)",
+                setup.idp_entity_id(),
+                setup.signing_certificates()
+            );
+            if setup.idp_wants_signed_requests() {
+                found.push_str(
+                    "; its metadata asks for signed requests, which the Hub does not send: \
+                     configure the provider to accept unsigned ones",
+                );
+            }
+            Ok(found)
+        }
         ProviderKind::Oidc => {
             let found = provider.discovered(now, true).await?;
             Ok(format!(
@@ -221,10 +247,73 @@ const MAX_BODY: usize = 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A configured `oidc` or `oauth2` provider.
+/// The Hub's addresses as the service provider of the SAML provider `id`
+/// (stage 3c, §1.1): its entity id and its assertion consumer address.
+pub fn saml_addresses(hub_origin: &str, id: &str) -> ServiceProviderAddresses {
+    ServiceProviderAddresses {
+        entity_id: format!("{hub_origin}/auth/saml/{id}/metadata"),
+        acs: format!("{hub_origin}/auth/saml/{id}/acs"),
+    }
+}
+
+/// How a `saml` provider's assertions become identities, from its keys.
+pub fn saml_mapping(config: &ProviderConfig) -> Mapping {
+    Mapping {
+        subject: if config.subject_is_name_id() {
+            SubjectSource::NameId
+        } else {
+            SubjectSource::Attribute(config.subject.clone().unwrap_or_default())
+        },
+        username_attribute: config.username_attribute.clone(),
+        email_attribute: config.email_attribute.clone(),
+        display_name_attribute: config.display_name_attribute.clone(),
+        groups_attribute: config.groups_attribute.clone(),
+        trust_email: config.trust_email,
+    }
+}
+
+/// A `saml` provider's setup from its metadata, or why it cannot be used.
+fn saml_setup(
+    config: &ProviderConfig,
+    metadata: Option<std::result::Result<Vec<u8>, String>>,
+    hub_origin: &str,
+    now: Millis,
+) -> std::result::Result<Arc<SamlSetup>, String> {
+    let bytes = metadata.unwrap_or_else(|| Err("its metadata file was not read".to_owned()))?;
+    SamlSetup::from_metadata(
+        &config.id,
+        &bytes,
+        &saml_addresses(hub_origin, &config.id),
+        saml_mapping(config),
+        now,
+    )
+    .map(Arc::new)
+    .map_err(|e| format!("its `idp_metadata_file` cannot be used: {e}"))
+}
+
+/// The issuer a provider's configuration gives now, as the Hub records it
+/// at the first sign-in: [`ProviderConfig::recorded_issuer`], or for a
+/// `saml` provider the entity id of its metadata. `Err` says why the
+/// metadata cannot be used. For `openseat-hub check`.
+pub fn configured_issuer(
+    setup: &ProviderSetup,
+    hub_origin: &str,
+    now: Millis,
+) -> std::result::Result<String, String> {
+    if setup.config.kind != ProviderKind::Saml {
+        return Ok(setup.config.recorded_issuer());
+    }
+    saml_setup(&setup.config, setup.metadata.clone(), hub_origin, now)
+        .map(|setup| setup.idp_entity_id().to_owned())
+}
+
+/// A configured `oidc`, `oauth2` or `saml` provider.
 pub(crate) struct External {
     pub(crate) config: ProviderConfig,
     secret: std::result::Result<String, String>,
+    /// A `saml` provider's setup, or why its metadata cannot be used.
+    /// `None` for the other kinds.
+    saml: Option<std::result::Result<Arc<SamlSetup>, String>>,
     http: std::result::Result<reqwest::Client, String>,
     pub(crate) discovery: DiscoveryCache,
     pub(crate) keys: tokio::sync::Mutex<KeyCache>,
@@ -234,7 +323,13 @@ pub(crate) struct External {
 }
 
 impl External {
-    pub(crate) fn build(setups: Vec<ProviderSetup>) -> Vec<Arc<External>> {
+    /// The providers of the configuration. A `saml` provider's metadata
+    /// is read here, with the Hub's origin, at `now`.
+    pub(crate) fn build(
+        setups: Vec<ProviderSetup>,
+        hub_origin: &str,
+        now: Millis,
+    ) -> Vec<Arc<External>> {
         if setups.is_empty() {
             return Vec::new();
         }
@@ -253,9 +348,12 @@ impl External {
         setups
             .into_iter()
             .map(|setup| {
+                let saml = (setup.config.kind == ProviderKind::Saml)
+                    .then(|| saml_setup(&setup.config, setup.metadata, hub_origin, now));
                 Arc::new(External {
                     config: setup.config,
                     secret: setup.client_secret,
+                    saml,
                     http: http.clone(),
                     discovery: DiscoveryCache::default(),
                     keys: tokio::sync::Mutex::new(KeyCache::default()),
@@ -274,10 +372,39 @@ impl External {
     }
 
     pub(crate) fn fault(&self) -> Option<String> {
-        if let Err(why) = &self.secret {
-            return Some(why.clone());
+        match &self.saml {
+            Some(Err(why)) => return Some(why.clone()),
+            Some(Ok(_)) => {}
+            None => {
+                if let Err(why) = &self.secret {
+                    return Some(why.clone());
+                }
+            }
         }
         self.fault.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// A `saml` provider's setup; `auth.provider_misconfigured` when its
+    /// metadata cannot be used or the provider is not of that kind.
+    pub(crate) fn saml_setup(&self) -> Result<&Arc<SamlSetup>> {
+        match &self.saml {
+            Some(Ok(setup)) => Ok(setup),
+            Some(Err(why)) => Err(self.misconfigured(why)),
+            None => Err(self.misconfigured("it is not a SAML provider")),
+        }
+    }
+
+    /// The issuer recorded for the provider at its first sign-in: the
+    /// configured one for `oidc` and `oauth2`, the entity id of the
+    /// metadata for `saml`. `None` when the metadata cannot be read.
+    pub(crate) fn recorded_issuer(&self) -> Option<String> {
+        match &self.saml {
+            Some(setup) => setup
+                .as_ref()
+                .ok()
+                .map(|setup| setup.idp_entity_id().to_owned()),
+            None => Some(self.config.recorded_issuer()),
+        }
     }
 
     pub(crate) fn status(&self) -> ProviderStatus {
@@ -295,6 +422,12 @@ impl External {
             Some(why) => Err(self.misconfigured(&why)),
             None => Ok(()),
         }
+    }
+
+    /// The `client_id` of an `oidc` or `oauth2` provider, which the
+    /// configuration requires of those kinds.
+    pub(crate) fn client_id(&self) -> &str {
+        self.config.client_id.as_deref().unwrap_or_default()
     }
 
     pub(crate) fn secret(&self) -> Result<&str> {
