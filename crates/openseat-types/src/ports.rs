@@ -394,7 +394,7 @@ pub trait Recipients: Send + Sync {
     ) -> PortFuture<'a, Result<Vec<crate::mail::Recipient>>>;
 
     /// Whether a listed address may get mail: false when an account with
-    /// that address switched mail off.
+    /// that address switched mail off or is disabled.
     fn wants_mail<'a>(&'a self, address: &'a crate::mail::Address) -> PortFuture<'a, Result<bool>>;
 }
 

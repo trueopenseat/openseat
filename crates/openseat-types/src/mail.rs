@@ -2,10 +2,11 @@
 //! entries of a space's two lists, and what a mail is made from.
 //!
 //! An address here is always a single plain address: a local part of
-//! letters, digits and `._%+-`, an `@` and a domain. No display name,
+//! letters, digits and `._+-`, an `@` and a domain. No display name,
 //! quotes, comments, address literals or line breaks, so that nothing a
 //! space's owner types can reach a header or an SMTP command as anything
-//! but one address.
+//! but one address. Nor `%` or `!`, with which some servers relay a mail
+//! on to another address (`a%b@relay`, `b!a@relay`).
 
 use crate::error::{Error, ErrorCode, Result};
 use crate::id::{RunId, UserId};
@@ -40,7 +41,7 @@ fn invalid(text: &str, why: &str) -> Error {
 }
 
 fn local_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-')
 }
 
 /// Whether `domain` is a domain name: labels of letters, digits and
@@ -76,7 +77,7 @@ impl Address {
         if local.is_empty() || local.len() > 64 || !local.bytes().all(local_char) {
             return Err(invalid(
                 text,
-                "the part before `@` must be 1 to 64 letters, digits and `._%+-`",
+                "the part before `@` must be 1 to 64 letters, digits and `._+-`",
             ));
         }
         if local.starts_with('.') || local.ends_with('.') || local.contains("..") {
@@ -112,6 +113,14 @@ impl Address {
     /// person's.
     pub fn key(&self) -> String {
         self.0.to_ascii_lowercase()
+    }
+
+    /// Whether `text`, an address as an account stores it, is this one:
+    /// the same once letters are put in lower case, in the local part as
+    /// in the domain. Only ASCII letters are folded; any other character
+    /// must be equal.
+    pub fn same_as(&self, text: &str) -> bool {
+        text.eq_ignore_ascii_case(&self.0)
     }
 
     /// Whether the domain is one of `allowed`, compared in lower case and

@@ -232,6 +232,10 @@ encryption = "starttls"
 # exactly: a subdomain must be listed too. Users' own addresses do not
 # need to be in them.
 allowed_domains = []
+# Whether users are mailed at addresses their sign-in provider did not
+# say it verified (`email_verified`). Some providers never send it; their
+# users get no mail unless this is true.
+unverified_addresses = false
 
 [sources]
 # Whether a space may follow its Git source: deploy, with the account of

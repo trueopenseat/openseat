@@ -71,6 +71,9 @@ pub struct User {
     pub disabled: bool,
     /// The user switched off all mail from the Hub.
     pub mail_off: bool,
+    /// Whether `email` is known to be the person's: the provider said so
+    /// (`email_verified`), or an administrator set it.
+    pub email_verified: bool,
 }
 
 /// A space.
@@ -762,6 +765,31 @@ impl SpaceMail {
     }
 }
 
+/// The most outbox rows one space may have waiting. The end of a run that
+/// would go beyond it writes none.
+pub const OUTBOX_PER_SPACE: i64 = 500;
+
+/// What the update that records the end of a run writes besides the run.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EndWrites {
+    /// The list whose outbox rows are written, unless `retry` is stored.
+    pub mail: Option<MailKind>,
+    /// A run that tries this one again, inserted in the same transaction.
+    /// When it cannot be stored, the rows of `mail` are written instead.
+    pub retry: Option<Run>,
+}
+
+/// What the update that recorded the end of a run wrote.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndedRun {
+    pub run: Run,
+    /// The retry, when it was stored.
+    pub retry: Option<Run>,
+    /// Outbox rows not written because the space had
+    /// [`OUTBOX_PER_SPACE`] waiting.
+    pub unwritten: usize,
+}
+
 /// One row of the outbox: one entry of a list, for one run; or, of the
 /// kind `follow_failed`, the source owner, for one commit (stage 3a).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -797,8 +825,13 @@ pub struct OutboxRow {
 /// What became of the mails of one space, or of the Hub, in one hour.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MailCount {
+    /// Mails sent that count against the limit: for a space, all but the
+    /// owner's failure mails.
     pub sent: i64,
     pub dropped: i64,
+    /// For a space: the owner's failure mails sent, which are exempt from
+    /// the space's limit and bounded on their own.
+    pub exempt: i64,
 }
 
 /// A run's unit the Hub stopped looking after while it may still be

@@ -29,6 +29,7 @@ fn user_from(row: &SqliteRow) -> StoreResult<User> {
         otp_expires_at: get(row, "otp_expires_at")?,
         disabled: get(row, "disabled")?,
         mail_off: get(row, "mail_off")?,
+        email_verified: get(row, "email_verified")?,
     })
 }
 
@@ -36,8 +37,9 @@ impl UserRepo for SqliteStore {
     async fn insert_user(&self, user: &User) -> StoreResult<()> {
         let done = sqlx::query(
             "INSERT INTO users (id, created_at, updated_at, revision, name, email, role,
-                password_hash, must_change_password, otp_expires_at, disabled, mail_off)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                password_hash, must_change_password, otp_expires_at, disabled, mail_off,
+                email_verified)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(user.id.to_string())
@@ -52,6 +54,7 @@ impl UserRepo for SqliteStore {
         .bind(user.otp_expires_at)
         .bind(user.disabled)
         .bind(user.mail_off)
+        .bind(user.email_verified)
         .execute(&self.writer)
         .await
         .map_err(map_error)?;
@@ -90,7 +93,7 @@ impl UserRepo for SqliteStore {
         let done = sqlx::query(
             "UPDATE users SET updated_at = ?, revision = revision + 1, name = ?, email = ?,
                 role = ?, password_hash = ?, must_change_password = ?, otp_expires_at = ?,
-                disabled = ?, mail_off = ?
+                disabled = ?, mail_off = ?, email_verified = ?
              WHERE id = ? AND revision = ?",
         )
         .bind(user.updated_at)
@@ -102,6 +105,7 @@ impl UserRepo for SqliteStore {
         .bind(user.otp_expires_at)
         .bind(user.disabled)
         .bind(user.mail_off)
+        .bind(user.email_verified)
         .bind(user.id.to_string())
         .bind(user.revision)
         .execute(&self.writer)

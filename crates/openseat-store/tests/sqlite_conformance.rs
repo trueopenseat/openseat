@@ -140,6 +140,7 @@ fn conformance_user() -> openseat_store::model::User {
         otp_expires_at: None,
         disabled: false,
         mail_off: false,
+        email_verified: true,
     }
 }
 
@@ -578,6 +579,7 @@ async fn a_device_code_that_waits_through_the_fifth_migration_gets_its_network_a
         "DROP TABLE mail_counts",
         "DROP TABLE mail_outbox",
         "DROP TABLE space_mail",
+        "ALTER TABLE users DROP COLUMN email_verified",
         "ALTER TABLE users DROP COLUMN mail_off",
         "DELETE FROM schema_migrations WHERE number = 10",
         "DROP TABLE schedules",
@@ -659,6 +661,7 @@ async fn a_database_of_stage_2a_takes_custom_domains_after_the_sixth_migration()
         "DROP TABLE mail_counts",
         "DROP TABLE mail_outbox",
         "DROP TABLE space_mail",
+        "ALTER TABLE users DROP COLUMN email_verified",
         "ALTER TABLE users DROP COLUMN mail_off",
         "DELETE FROM schema_migrations WHERE number = 10",
         "DROP TABLE schedules",
@@ -785,6 +788,7 @@ async fn a_database_of_milestone_2b2_takes_the_hub_socket_tables_after_the_eight
         "DROP TABLE mail_counts",
         "DROP TABLE mail_outbox",
         "DROP TABLE space_mail",
+        "ALTER TABLE users DROP COLUMN email_verified",
         "ALTER TABLE users DROP COLUMN mail_off",
         "DELETE FROM schema_migrations WHERE number = 10",
         "DROP TABLE schedules",
@@ -838,6 +842,7 @@ async fn a_database_of_stage_2b_takes_the_schedules_after_the_ninth_migration() 
         "DROP TABLE mail_counts",
         "DROP TABLE mail_outbox",
         "DROP TABLE space_mail",
+        "ALTER TABLE users DROP COLUMN email_verified",
         "ALTER TABLE users DROP COLUMN mail_off",
         "DELETE FROM schema_migrations WHERE number = 10",
         "DROP TABLE schedules",
@@ -889,8 +894,14 @@ async fn a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration() {
         "DROP TABLE mail_counts",
         "DROP TABLE mail_outbox",
         "DROP TABLE space_mail",
+        "ALTER TABLE users DROP COLUMN email_verified",
         "ALTER TABLE users DROP COLUMN mail_off",
         "DELETE FROM schema_migrations WHERE number = 10",
+        // Bob's account came from a provider, with an address.
+        "UPDATE users SET email = 'bob@example.com' WHERE name = 'bob'",
+        "INSERT INTO identities (id, created_at, user_id, provider, subject)
+         VALUES ('018f0000-0000-7000-8000-0000000000e1', 30,
+             '018f0000-0000-7000-8000-000000000002', 'corp', 'sub-bob')",
     ] {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
@@ -900,6 +911,11 @@ async fn a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration() {
     // Every user gets mail, and no space has settings.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
     assert!(!ada.mail_off);
+    // An address an administrator set is verified; one a provider gave,
+    // which was not asked, is not.
+    assert!(ada.email_verified);
+    let bob = store.user_by_name("bob").await.unwrap().unwrap();
+    assert!(!bob.email_verified);
     for space in openseat_store::repo::SpaceRepo::list_spaces(&store)
         .await
         .unwrap()

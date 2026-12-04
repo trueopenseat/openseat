@@ -4,7 +4,7 @@
 
 use super::{Ctx, space_name};
 use crate::client::Client;
-use crate::output::{self, Failure, Result};
+use crate::output::{self, EXIT_FAILED, Failure, Result};
 use openseat_types::api::Method;
 use openseat_types::api::mail::{
     self, MailSettings, SetMailOff, SetMailSettings, TestMail, TestMailResult, mail_path,
@@ -74,24 +74,21 @@ pub fn mail(ctx: &Ctx, args: MailArgs) -> Result<()> {
     let path = mail_path(&space);
     let changing = args.clear || args.on_success.is_some() || args.on_failure.is_some();
     let shown: MailSettings = if changing {
-        // A list not given keeps what it was.
-        let current: MailSettings = if args.clear {
-            MailSettings::default()
+        // A list not given keeps what it was. The revision read goes with
+        // the change: a change made meanwhile by someone else is not
+        // undone, the Hub answers `conflict.revision`.
+        let current: MailSettings = client.get(&path).map_err(|e| older_hub(&client, e))?;
+        let (success, failure) = if args.clear {
+            (Vec::new(), Vec::new())
         } else {
-            client.get(&path).map_err(|e| older_hub(&client, e))?
+            (current.on_success, current.on_failure)
         };
         let body = SetMailSettings {
-            on_success: args
-                .on_success
-                .as_deref()
-                .map_or(current.on_success, entries),
-            on_failure: args
-                .on_failure
-                .as_deref()
-                .map_or(current.on_failure, entries),
+            on_success: args.on_success.as_deref().map_or(success, entries),
+            on_failure: args.on_failure.as_deref().map_or(failure, entries),
         };
         client
-            .call(Method::Put, &path, &body, None)
+            .call(Method::Put, &path, &body, Some(current.revision))
             .map_err(|e| older_hub(&client, e))?
     } else {
         client.get(&path).map_err(|e| older_hub(&client, e))?
@@ -167,9 +164,12 @@ pub fn admin(ctx: &Ctx, command: AdminMailCommand) -> Result<()> {
             if result.accepted {
                 Ok(())
             } else {
-                Err(Failure::unreachable(
-                    "the mail server did not take the mail",
-                ))
+                // The Hub answered: the operation failed, exit code 1, not
+                // the 4 of a Hub that cannot be reached.
+                Err(Failure::RunEnded {
+                    code: EXIT_FAILED,
+                    message: "error: the mail server did not take the mail".to_owned(),
+                })
             }
         }
     }

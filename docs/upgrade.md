@@ -199,9 +199,15 @@ What happens, and what the test checks:
     does not know `[job] schedule`, `timezone` or `missed`.
     The tenth migration, `0010_mail.sql`, adds the tables `space_mail` (a
     space's mail settings), `mail_outbox` (mail still to be sent) and
-    `mail_counts` (mails sent and dropped per clock hour), and the column
-    `users.mail_off`. It only adds: no space mails anybody until its owner
-    sets its mail settings, and no user has switched mail off. The store's
+    `mail_counts` (mails sent and dropped per clock hour), and the columns
+    `users.mail_off` and `users.email_verified`. It only adds: no space
+    mails anybody until its owner sets its mail settings, and no user has
+    switched mail off. The address of an existing account linked to no
+    provider, which an administrator set, counts as verified; that of an
+    account linked to a provider does not, since the provider was not
+    asked, so such users get no mail until an administrator sets their
+    address again or the operator sets `email.unverified_addresses`. The
+    store's
     tests apply it to a database of milestone 3a.1
     (`a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration`).
     The way back is the backup taken before the upgrade: a Hub of an

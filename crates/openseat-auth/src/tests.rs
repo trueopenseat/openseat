@@ -2192,6 +2192,7 @@ async fn the_local_provider_names_the_account_and_other_identities_are_found_by_
         subject: "alice".into(),
         display_name: None,
         email: None,
+        email_verified: false,
         username: None,
         groups: None,
         auth_time: None,

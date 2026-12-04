@@ -258,6 +258,7 @@ async fn a_fastapi_bundle_is_deployed_served_and_replaced_by_real_processes() {
         otp_expires_at: None,
         disabled: false,
         mail_off: false,
+        email_verified: true,
     };
     store.insert_user(&user).await.unwrap();
     let keys = Keys::load_or_create(&dir.path().join("keys")).unwrap();

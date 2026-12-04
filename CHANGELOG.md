@@ -1102,6 +1102,51 @@ Departures from the specification:
 - A Hub whose mail settings cannot be used starts with mail off and says
   why in its log.
 
+### Stage 3a, milestone 2: changed after its review
+
+- An address may no longer hold `%` or `!` before its `@`: some servers
+  relay a mail on to another address with them (`mail.invalid`).
+- `openseat admin mail test` ends with exit code 1, not 4, when the mail
+  was not sent: 4 means that the Hub cannot be reached.
+- A space's mail settings have a `revision`, `0` when none are set.
+  `PUT /api/v1/spaces/{name}/mail` takes it in `If-Match` and answers
+  `409` `conflict.revision` when it is no longer the stored one;
+  `openseat mail` sends the revision it read.
+- The retry of a failed run is stored in the update that records the
+  run's end; if it cannot be stored, the run's failure mail is written
+  there instead. Before, a crash between the two left neither.
+- A space has at most 500 outbox rows waiting; the end of a run beyond
+  that writes none and records `mail.rate_limited` (with `outbox_full`)
+  once per space and hour.
+- A Hub whose mail settings cannot be used still writes outbox rows;
+  they fail as with a server that cannot be reached and are given up
+  after 24 hours with `mail.send_failed`. Without `email.host` no row is
+  written.
+- The Hub's limit no longer drops the owner's failure mail: it waits for
+  the next hour, without counting as a failed try, and is still given up
+  after 24 hours. These mails are bounded on their own instead: at most
+  12 per space and hour (`mail_counts.exempt`), the rest dropped with
+  `mail.rate_limited`.
+- The addresses already mailed for a run are written after each mail, on
+  every row of the run, and a look at the outbox stops between two mails
+  once its 10 seconds or the lease run out: a stop mails nobody twice but
+  the mail being sent, and one large run no longer holds other runs' mail.
+- A row whose recipients cannot be worked out is tried again and given
+  up after 24 hours with `mail.send_failed`.
+- `mail.rate_limited` names the hour in which the mails were dropped, the
+  one they were counted in.
+- Migration 10 gains an index on `mail_outbox.run_id`.
+- A user is mailed at their own address only when it is verified: their
+  sign-in provider sent `email_verified: true` with it when the account
+  was made, or an administrator set it (`users.email_verified`, in
+  migration 10; an existing account linked to a provider counts as not
+  verified). The new key `email.unverified_addresses` (default `false`)
+  mails the others too. `openseat-hub check` says how many enabled
+  accounts have an address that is not verified.
+- A listed address that is the address of a disabled account gets no
+  mail, as one of an account that switched mail off. The two are compared
+  with ASCII letters in lower case, in the local part and the domain.
+
 ### Stage 3a, milestone 1: the scheduler
 
 - A script or a document can run on a schedule: `schedule`, `timezone`

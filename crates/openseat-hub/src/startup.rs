@@ -440,21 +440,31 @@ pub async fn build_with_clocks(
     if let Some(warning) = crate::check::outbound_proxy_warning(&config) {
         tracing::warn!("{warning}");
     }
-    // Mail that cannot be set up is off, and the Hub starts all the same.
-    let mail = match config::mail_sender(&config) {
-        Some(Ok(sender)) => Some(Arc::new(sender)),
-        Some(Err(why)) => {
-            tracing::warn!("mail is off: {why}");
-            None
-        }
-        None => None,
-    };
-    if let Some(sender) = &mail {
+    // Mail whose settings cannot be used is off, and the Hub starts all
+    // the same. Runs still write their rows, which wait and are given up
+    // after a day, with `mail.send_failed`: the settings are fixed with a
+    // restart, and mail written meanwhile is not lost before then.
+    let (mail, sender): (_, Option<Arc<dyn openseat_types::ports::MailSender>>) =
+        match config::mail_sender(&config) {
+            Some(Ok(sender)) => {
+                let sender = Arc::new(sender);
+                (Some(sender.clone()), Some(sender))
+            }
+            Some(Err(why)) => {
+                tracing::warn!(
+                    "no mail can be sent: {why}; the outbox keeps its rows for 24 hours"
+                );
+                (None, Some(Arc::new(Unusable(why))))
+            }
+            None => (None, None),
+        };
+    if let Some(sender) = sender {
         deployer.set_mail(openseat_deploy::MailParts {
-            sender: sender.clone(),
-            recipients: Arc::new(openseat_auth::recipients::StoreRecipients::new(Arc::new(
-                store.clone(),
-            ))),
+            sender,
+            recipients: Arc::new(
+                openseat_auth::recipients::StoreRecipients::new(Arc::new(store.clone()))
+                    .with_unverified(config.email.unverified_addresses),
+            ),
             compose: Arc::new(openseat_mail::compose),
             compose_follow: Arc::new(openseat_mail::compose_follow_failed),
             hub_host: config.server.hub_host.clone(),
@@ -932,6 +942,27 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     let _ = tokio::task::spawn_blocking(move || telemetry.shutdown(limit)).await;
     app.store.close().await;
     Ok(())
+}
+
+/// The sender of a Hub whose mail settings cannot be used: every mail
+/// fails as a server that cannot be reached would, so that the outbox
+/// keeps its rows and gives them up after a day.
+struct Unusable(String);
+
+impl openseat_types::ports::MailSender for Unusable {
+    fn send<'a>(
+        &'a self,
+        _message: &'a openseat_types::mail::MailMessage,
+    ) -> openseat_types::ports::PortFuture<'a, Result<String, openseat_types::mail::SendError>>
+    {
+        Box::pin(async move {
+            Err(openseat_types::mail::SendError {
+                for_good: false,
+                server: true,
+                message: format!("the mail settings cannot be used: {}", self.0),
+            })
+        })
+    }
 }
 
 #[cfg(test)]

@@ -67,6 +67,7 @@ where
     schedules::a_look_reads_only_the_schedules_that_are_due(&open().await).await;
     mail::settings_and_the_outbox_written_with_a_run_s_end(&open().await).await;
     mail::a_follow_mail_has_no_run(&open().await).await;
+    mail::a_space_with_a_full_outbox_gets_no_more_rows(&open().await).await;
     mail::hourly_counts_and_the_switch_of_a_user(&open().await).await;
     crud::environments(&open().await).await;
     integrations::integrations_and_connections(&open().await).await;
@@ -111,6 +112,7 @@ pub(crate) fn user(name: &str) -> User {
         otp_expires_at: None,
         disabled: false,
         mail_off: false,
+        email_verified: true,
     }
 }
 

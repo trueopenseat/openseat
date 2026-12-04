@@ -974,6 +974,10 @@ pub struct EmailConfig {
     pub from: Option<String>,
     /// Domains to which mail may go at addresses a space lists.
     pub allowed_domains: Vec<String>,
+    /// Whether users' addresses that their sign-in provider did not say
+    /// it verified are mailed too. Off by default: some providers never
+    /// send `email_verified`, and their users then get no mail.
+    pub unverified_addresses: bool,
 }
 
 impl EmailConfig {

@@ -515,7 +515,7 @@ Administration. Needs the admin role and a token from `openseat login
 | `admin tokens create --label <LABEL> --scope <SCOPE> [--user <NAME>] [--expires <TIME>]` | Create a token, for yourself or another user. The scope is `read`, `deploy`, `deploy:<space>`, `run`, `run:<space>` or `admin`, and may be repeated. The value is printed once. |
 | `admin tokens revoke <ID>` | Revoke a token by its id. |
 | `admin status` | The node, backend, protections, database, versions and host budget. |
-| `admin mail test <ADDRESS>` | Send one mail to the address now, without the outbox, and print the server's answer or the error. Ends with exit code 4 when the mail was not sent. See [mail.md](./mail.md). |
+| `admin mail test <ADDRESS>` | Send one mail to the address now, without the outbox, and print the server's answer or the error. Ends with exit code 1 when the mail was not sent. See [mail.md](./mail.md). |
 | `admin integrations list` | The integrations, with how many users are connected. |
 | `admin integrations show <NAME>` | One integration and the redirect address to register at the service. |
 | `admin integrations create <NAME> --template <github\|gitlab\|oauth2> --client-id <ID> --client-secret-file <FILE> [--scope <SCOPE>]...` | Register an integration; prints the redirect address. Also `--kind service` (oauth2 only), `--display-name`, `--base-url` (gitlab), `--authorize-url`, `--token-url`, `--userinfo-url`, `--revoke-url`, `--account-id-field`, `--account-name-field` (oauth2). `-` as the file reads standard input. See [integrations.md](./integrations.md). |

@@ -11,7 +11,7 @@ fn a_plain_address_is_accepted_with_its_domain_in_lower_case() {
     assert_eq!(a.domain(), "example.com");
     assert_eq!(a.local(), "Finance.Team+q4");
     assert_eq!(a.key(), "finance.team+q4@example.com");
-    for ok in ["a@b", "x_y%z-1@mail.example.co.uk", "1@2.example"] {
+    for ok in ["a@b", "x_y.z-1@mail.example.co.uk", "1@2.example"] {
         Address::parse(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
     }
 }
@@ -42,6 +42,12 @@ fn anything_but_one_plain_address_is_invalid() {
         "fïnance@example.com",
         "finance@exämple.com",
         "finance@example.com\0",
+        // Relayed on by some servers to the address before `%` or after
+        // `!`.
+        "finance%other.example@example.com",
+        "other.example!finance@example.com",
+        "%@example.com",
+        "!@example.com",
     ] {
         assert_eq!(code(bad), ErrorCode::MailInvalid, "{bad:?}");
     }
@@ -53,6 +59,16 @@ fn anything_but_one_plain_address_is_invalid() {
 fn a_message_about_an_invalid_address_shows_no_line_break() {
     let e = Address::parse("x@example.com\r\nBcc: y@evil.example").unwrap_err();
     assert!(!e.message.contains('\n') && !e.message.contains('\r'));
+}
+
+#[test]
+fn an_account_s_address_is_the_same_whatever_the_case_of_its_letters() {
+    let listed = Address::parse("Finance.Team@Example.COM").unwrap();
+    assert!(listed.same_as("finance.team@example.com"));
+    assert!(listed.same_as("FINANCE.TEAM@EXAMPLE.COM"));
+    assert!(!listed.same_as("finance.team@example.com.evil"));
+    assert!(!listed.same_as("finance.team2@example.com"));
+    assert!(!listed.same_as(" finance.team@example.com"));
 }
 
 #[test]

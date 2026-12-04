@@ -30,6 +30,7 @@ allowed_domains = ["example.com"]
 | `username`, `password_file` | unset | Signing in, if the server needs it. The two go together. |
 | `from` | required with `host` | The sender: `hub@example.com` or `Name <hub@example.com>`. |
 | `allowed_domains` | `[]` | Domains to which mail may go at addresses a space lists. |
+| `unverified_addresses` | `false` | Whether users are mailed at addresses their sign-in provider did not say it verified. |
 
 *   With `tls` and `starttls` the server's certificate and name are always
     checked, against the system's certificates or, with `ca_file`, against
@@ -60,10 +61,19 @@ openseat admin mail test ops@example.com
 ```
 
 It sends one mail at once, without the outbox and its limits, and prints
-the server's answer or the error. Any single plain address may be used.
+the server's answer or the error. When the mail was not sent it ends with
+exit code 1. Any single plain address may be used.
+
+Without `host`, mail is off: a run's end writes nothing to the outbox, and
+nothing waits to be sent later.
 
 A Hub whose mail settings cannot be used (the password file is missing,
-for example) starts all the same, with mail off, and says why in its log.
+for example) starts all the same and says why in its log. It sends no
+mail, test mails included, but runs still write their rows into the
+outbox. Every try fails as with a server that cannot be reached, and a
+row is given up 24 hours after its run ended, with `mail.send_failed`.
+Fix the settings and restart the Hub within a day; failure mail of runs
+that ended more than a day before is lost.
 
 ## For owners: whom a space mails
 
@@ -77,6 +87,10 @@ openseat mail sales-report             # show them
 openseat mail sales-report --clear     # mail nobody
 ```
 
+The CLI reads the settings and sends their revision with the change, so a
+change someone made meanwhile is not undone: the command fails with
+`conflict.revision`, and is run again.
+
 Each list holds entries:
 
 | Entry | Who |
@@ -88,9 +102,11 @@ Each list holds entries:
 
 *   `on_success` is used for a run that `succeeded`; `on_failure` for one
     that `failed`, `timed_out` or was `lost`.
-*   An address is one plain address: letters, digits and `._%+-`, an `@`,
-    and a domain. No name, quotes, comments or line breaks
-    (`mail.invalid`). Its domain must be in `email.allowed_domains`,
+*   An address is one plain address: letters, digits and `._+-`, an `@`,
+    and a domain. No name, quotes, comments or line breaks, and no `%` or
+    `!`, with which some servers pass a mail on to another address
+    (`mail.invalid`). An account's own address that breaks this rule gets
+    no mail. Its domain must be in `email.allowed_domains`,
     exactly: a subdomain is not allowed unless it is listed
     (`mail.recipient_not_allowed`). At most 20 addresses per list.
 *   A space visible to all users, or public, does not make every user a
@@ -125,29 +141,51 @@ is.
 ## Who receives it
 
 The run's end writes one row per entry into an outbox, in the same update
-that records the end: a run's result never waits on mail. A task of the Hub
+that records the end: a run's result never waits on mail. A run that will
+be tried again writes its retry in that update instead, so a Hub that
+stops at any moment leaves either the retry or the mail. A space has at
+most 500 rows waiting: the end of a run whose rows would go beyond that
+writes none, and `mail.rate_limited` says so, once per space and hour,
+with `outbox_full`. Those rows count as dropped. A task of the Hub
 sends the outbox's mail and works out who each entry names when it sends,
 not when the run ended. A person removed from the space in between gets
 nothing.
 
-*   Only enabled accounts that have an email address and have not switched
-    mail off are mailed.
+*   Only enabled accounts that have a verified email address and have not
+    switched mail off are mailed. An address is verified when the sign-in
+    provider sent `email_verified: true` with it when the account was made,
+    or when an administrator set it. Some providers never send that claim;
+    their users get no mail unless the operator sets
+    `email.unverified_addresses = true`. `openseat-hub check` says how many
+    enabled accounts have an address that is not verified.
 *   A person gets one mail per run, whichever entries name them.
 *   A listed address is checked against `email.allowed_domains` again: an
     address whose domain the operator removed gets nothing. A listed
-    address of an account that switched mail off gets nothing either.
+    address of an account that switched mail off, or that is disabled,
+    gets nothing either. A listed address is an account's when the two
+    are the same once letters are put in lower case, in the part before
+    `@` as in the domain.
 
 ## Limits
 
-Each mail counts against the space's clock hour and the Hub's. Within a run
-the recipients are served in this order: the owner, collaborators, listed
-addresses, viewers. When a limit is reached, the rest of that hour's mails
-are dropped, and one event per space and hour, `mail.rate_limited`, says
-how many the look that reached it dropped.
+Each mail counts against the space's clock hour and the Hub's, the hour
+in which it is sent. Within a run the recipients are served in this order:
+the owner, collaborators, listed addresses, viewers. When a limit is
+reached, the rest of that hour's mails are dropped, and one event per
+space and hour, `mail.rate_limited`, says how many the look that reached
+it dropped, and which hour.
 
 A mail to the owner about a failure is exempt from the space's limit, and
 does not count against it, so a group of viewers that grows can never
-silence it. The Hub's limit applies to it all the same.
+silence it. It is bounded on its own: at most 12 per space and clock hour.
+Beyond that they are dropped, with `mail.rate_limited`: the owner has
+heard of twelve failures that hour already.
+
+Nor is it dropped for the Hub's limit, which one busy space could
+otherwise use up for every other: when the Hub's hour is full, it waits
+for the next hour. That wait is not a failed try, and the mail is still
+given up 24 hours after its run ended. It counts against the Hub's hour
+when it is sent.
 
 ## Sending
 
@@ -162,8 +200,16 @@ silence it. The Hub's limit applies to it all the same.
 *   A row older than 24 hours is given up.
 *   When mails of a run were given up, one event `mail.send_failed` names
     the space, the run and how many. It names no address.
-*   Rows are deleted when sent or given up. A person mailed before a
-    failure is not mailed again when the rest is tried.
+*   Rows are deleted when sent or given up. Each mail sent is recorded
+    at once, before the next is sent, so a person mailed before a failure,
+    or before the Hub stopped, is not mailed again when the rest is tried.
+    Only the one mail being sent at the moment the Hub stops can go twice.
+*   A row whose recipients cannot be worked out (the database cannot be
+    read, for example) is tried again like a mail refused for now, and is
+    given up after 24 hours as one mail.
+*   A look at the outbox sends for at most 10 seconds, and never once the
+    lease may have lapsed. It stops between two mails, even within one
+    run; what is left is sent by the next look.
 
 The task runs under the lease `scheduler`, beside the scheduler, and looks
 every five seconds.
@@ -215,8 +261,8 @@ the Hub would send you, from every space.
 
 | Request | Who | Body and answer |
 | --- | --- | --- |
-| `GET /api/v1/spaces/{name}/mail` | collaborator, scope `read` | `{on_success, on_failure, set_by}`, empty lists when none are set |
-| `PUT /api/v1/spaces/{name}/mail` | owner, scope `deploy` | `{on_success, on_failure}`; two empty lists remove them |
+| `GET /api/v1/spaces/{name}/mail` | collaborator, scope `read` | `{on_success, on_failure, set_by, revision}`, empty lists and revision `0` when none are set |
+| `PUT /api/v1/spaces/{name}/mail` | owner, scope `deploy` | `If-Match` with the `revision` read; `{on_success, on_failure}`; two empty lists remove them. A revision that is no longer the stored one is refused with `409` `conflict.revision` |
 | `PUT /api/v1/users/me/mail` | any user, scope `deploy` | `{off}`; answers the user, with `mail_off` |
 | `POST /api/v1/admin/mail/test` | admin | `{to}`; answers `{accepted, answer}` or `{accepted, error}`, or `409` `mail.not_configured` |
 
@@ -225,5 +271,5 @@ the Hub would send you, from every space.
 | Event | When |
 | --- | --- |
 | `space.mail_changed` | The owner set the space's mail settings. |
-| `mail.rate_limited` | A limit dropped mails of the space in an hour; once per space and hour, with the run and the number dropped. |
+| `mail.rate_limited` | A limit dropped mails of the space in an hour, or its outbox was full; once per space and hour, with the run and the number dropped. |
 | `mail.send_failed` | Mails of a run were given up; with the run and how many. |

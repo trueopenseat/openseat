@@ -7,15 +7,16 @@ mod common;
 use common::*;
 use openseat_deploy::outbox::backoff;
 use openseat_deploy::{Compose, MailParts};
+use openseat_dispatch::FakeClock;
 use openseat_exec::fake::{FakeOutput, RunBehaviour};
-use openseat_store::model::{OutboxRow, Run, Space};
+use openseat_store::model::{MailCount, OutboxRow, Run, Space};
 use openseat_store::repo::{MailRepo, RunRepo, SpaceRepo};
 use openseat_types::api::mail::SetMailSettings;
-use openseat_types::api::runs::RunState;
+use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::error::ErrorCode;
 use openseat_types::id::{RunId, SpaceId, UserId};
 use openseat_types::mail::{
-    Address, MailFacts, MailMessage, MailReason, MailRole, Recipient, SendError,
+    Address, MailFacts, MailMessage, MailReason, MailResult, MailRole, Recipient, SendError,
 };
 use openseat_types::ports::{MailSender, PortFuture, Recipients};
 use openseat_types::spec::RunEnd;
@@ -32,6 +33,8 @@ enum Answer {
     ForNow,
     ForGood,
     Down,
+    /// Never answers, as a Hub that stops while it sends.
+    Hang,
 }
 
 #[derive(Default)]
@@ -40,6 +43,9 @@ struct FakeSender {
     tries: Mutex<Vec<String>>,
     answers: Mutex<BTreeMap<String, Answer>>,
     all: Mutex<Option<Answer>>,
+    /// Moves the clock by this much on each mail, as a slow server takes
+    /// time.
+    slow: Mutex<Option<(FakeClock, Duration)>>,
 }
 
 impl FakeSender {
@@ -62,6 +68,9 @@ impl MailSender for FakeSender {
         Box::pin(async move {
             let to = message.to.as_str().to_owned();
             self.tries.lock().unwrap().push(to.clone());
+            if let Some((clock, by)) = self.slow.lock().unwrap().clone() {
+                clock.advance(by);
+            }
             let answer = (*self.all.lock().unwrap())
                 .or_else(|| self.answers.lock().unwrap().get(&to).copied())
                 .unwrap_or(Answer::Accept);
@@ -78,6 +87,7 @@ impl MailSender for FakeSender {
                 Answer::ForNow => Err(error(false, false)),
                 Answer::ForGood => Err(error(true, false)),
                 Answer::Down => Err(error(false, true)),
+                Answer::Hang => std::future::pending().await,
             }
         })
     }
@@ -87,6 +97,8 @@ impl MailSender for FakeSender {
 struct FakeRecipients {
     roles: Mutex<BTreeMap<MailRole, Vec<String>>>,
     off: Mutex<BTreeSet<String>>,
+    /// Every look-up fails, as with a database that cannot be read.
+    broken: Mutex<bool>,
 }
 
 impl FakeRecipients {
@@ -111,7 +123,14 @@ impl Recipients for FakeRecipients {
             .get(&role)
             .cloned()
             .unwrap_or_default();
+        let broken = *self.broken.lock().unwrap();
         Box::pin(async move {
+            if broken {
+                return Err(openseat_types::Error::new(
+                    ErrorCode::StorageDatabaseUnavailable,
+                    "the database cannot be read",
+                ));
+            }
             Ok(found
                 .iter()
                 .map(|a| Recipient {
@@ -199,6 +218,18 @@ async fn script(hub: &Hub, name: &str, more: &str) -> Space {
     hub.reload(space.id).await
 }
 
+/// Sets the lists with the revision just read.
+async fn set_lists(
+    hub: &Hub,
+    space: SpaceId,
+    wanted: &SetMailSettings,
+) -> openseat_types::Result<openseat_types::api::mail::MailSettings> {
+    let revision = hub.deployer.mail_settings(space).await?.revision;
+    hub.deployer
+        .set_mail_settings(space, hub.user, revision, wanted)
+        .await
+}
+
 fn lists(success: &[&str], failure: &[&str]) -> SetMailSettings {
     SetMailSettings {
         on_success: success.iter().map(|s| (*s).to_owned()).collect(),
@@ -236,9 +267,7 @@ async fn outbox(hub: &Hub, run: RunId) -> Vec<OutboxRow> {
 async fn settings_need_mail_on_a_job_and_allowed_addresses() {
     let hub = Hub::new().await;
     let space = script(&hub, "nightly", "").await;
-    let refused = hub
-        .deployer
-        .set_mail_settings(space.id, hub.user, &lists(&["owner"], &[]))
+    let refused = set_lists(&hub, space.id, &lists(&["owner"], &[]))
         .await
         .unwrap_err();
     assert_eq!(refused.code, ErrorCode::MailNotConfigured);
@@ -246,11 +275,7 @@ async fn settings_need_mail_on_a_job_and_allowed_addresses() {
     let mail = with_mail(200, 2000).await;
     let hub = &mail.hub;
     let space = script(hub, "nightly", "").await;
-    let set = |l: SetMailSettings| {
-        let deployer = hub.deployer.clone();
-        let user = hub.user;
-        async move { deployer.set_mail_settings(space.id, user, &l).await }
-    };
+    let set = |l: SetMailSettings| async move { set_lists(hub, space.id, &l).await };
     for (list, code) in [
         (vec!["x@other.org"], ErrorCode::MailRecipientNotAllowed),
         (
@@ -295,16 +320,34 @@ async fn settings_need_mail_on_a_job_and_allowed_addresses() {
         .await
         .unwrap()
         .0;
-    let error = hub
-        .deployer
-        .set_mail_settings(service.id, hub.user, &lists(&["owner"], &[]))
+    let error = set_lists(hub, service.id, &lists(&["owner"], &[]))
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::MailNotJob);
 
+    // A change made with a revision read before another change is
+    // refused, and changes nothing.
+    let stale = view.revision;
+    set(lists(&["owner"], &["owner"])).await.unwrap();
+    let error = hub
+        .deployer
+        .set_mail_settings(space.id, hub.user, stale, &lists(&[], &["viewers"]))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ConflictRevision);
+    assert_eq!(
+        hub.deployer
+            .mail_settings(space.id)
+            .await
+            .unwrap()
+            .on_failure,
+        ["owner"]
+    );
+
     // Two empty lists remove them.
     let view = set(lists(&[], &[])).await.unwrap();
     assert!(view.on_success.is_empty() && view.set_by.is_none());
+    assert_eq!(view.revision, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -312,8 +355,7 @@ async fn the_outbox_is_written_with_the_last_end_of_a_run_only() {
     let mail = with_mail(200, 2000).await;
     let hub = &mail.hub;
     let space = script(hub, "nightly", "[job]\nretries = 1\n").await;
-    hub.deployer
-        .set_mail_settings(space.id, hub.user, &lists(&["viewers"], &["owner"]))
+    set_lists(hub, space.id, &lists(&["viewers"], &["owner"]))
         .await
         .unwrap();
 
@@ -383,8 +425,7 @@ async fn mailed_run(mail: &Mail, success: &[&str], failure: &[&str], ok: bool) -
         Ok(Some(space)) => space,
         _ => script(hub, "nightly", "").await,
     };
-    hub.deployer
-        .set_mail_settings(space.id, hub.user, &lists(success, failure))
+    set_lists(hub, space.id, &lists(success, failure))
         .await
         .unwrap();
     let behaviour = if ok {
@@ -667,4 +708,384 @@ async fn a_person_mailed_before_a_failure_is_not_mailed_again() {
         mail.sender.sent_to(),
         ["olga@example.com", "v1@example.com"]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_outbox_takes_no_more_rows_and_says_so_once_an_hour() {
+    let mail = with_mail(200, 2000).await;
+    let hub = &mail.hub;
+    let mut list: Vec<String> = (0..20).map(|i| format!("p{i}@example.com")).collect();
+    list.extend(["owner", "collaborators", "viewers"].map(str::to_owned));
+    let list: Vec<&str> = list.iter().map(String::as_str).collect();
+    let space = script(hub, "nightly", "").await;
+    set_lists(hub, space.id, &lists(&list, &[])).await.unwrap();
+    let fit = usize::try_from(openseat_store::model::OUTBOX_PER_SPACE).unwrap() / list.len();
+    for _ in 0..fit {
+        let run = run_once(hub, space.id, RunBehaviour::succeeds(&[])).await;
+        assert_eq!(outbox(hub, run.id).await.len(), list.len());
+    }
+    assert!(hub.events.kinds("mail.rate_limited").is_empty());
+    let full = run_once(hub, space.id, RunBehaviour::succeeds(&[])).await;
+    assert_eq!(full.state, RunState::Succeeded);
+    assert!(outbox(hub, full.id).await.is_empty());
+    let event = hub.events.last("mail.rate_limited").unwrap();
+    assert_eq!(event.space_id, Some(space.id));
+    assert_eq!(event.detail["run"], full.id.to_string());
+    assert_eq!(event.detail["dropped"], list.len());
+    // Once per space and hour.
+    let again = run_once(hub, space.id, RunBehaviour::succeeds(&[])).await;
+    assert!(outbox(hub, again.id).await.is_empty());
+    assert_eq!(hub.events.kinds("mail.rate_limited").len(), 1);
+}
+
+/// The start of the next clock hour, and a second.
+fn to_next_hour(hub: &Hub) {
+    let hour = 3_600_000;
+    let next = (hub.now() / hour + 1) * hour + 1_000;
+    hub.clock.advance(Duration::from_millis(
+        u64::try_from(next - hub.now()).unwrap(),
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hub_s_limit_postpones_the_owner_s_failure_mail_to_the_next_hour() {
+    let mail = with_mail(200, 1).await;
+    let hub = &mail.hub;
+    to_next_hour(hub);
+    mail.recipients.set(MailRole::Owner, &["olga@example.com"]);
+    mail.recipients.set(MailRole::Viewers, &["v1@example.com"]);
+    // Another space's mail uses up the Hub's hour.
+    let (space, _) = mailed_run(&mail, &["viewers"], &["owner"], true).await;
+    hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(mail.sender.sent_to(), ["v1@example.com"]);
+
+    let failed = run_once(hub, space.id, RunBehaviour::fails(1)).await;
+    let report = hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!((report.sent, report.dropped, report.postponed), (0, 0, 1));
+    let rows = outbox(hub, failed.id).await;
+    assert_eq!(rows.len(), 1);
+    // Not a failed try: it is due at the start of the next hour.
+    assert_eq!(rows[0].attempts, 0);
+    assert_eq!(rows[0].next_attempt_at % 3_600_000, 0);
+    assert!(hub.events.kinds("mail.rate_limited").is_empty());
+    hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(mail.sender.tries(), 1);
+
+    to_next_hour(hub);
+    let report = hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(report.sent, 1, "{report:?}");
+    assert_eq!(mail.sender.sent_to().last().unwrap(), "olga@example.com");
+    assert!(outbox(hub, failed.id).await.is_empty());
+
+    // Held back hour after hour, it is still given up after a day.
+    let failed = run_once(hub, space.id, RunBehaviour::fails(1)).await;
+    let failures = hub.events.kinds("mail.send_failed").len();
+    for _ in 0..30 {
+        // The hour's one mail went elsewhere already.
+        to_next_hour(hub);
+        let hour = hub.now() - hub.now() % 3_600_000;
+        hub.store
+            .add_mail_count(
+                None,
+                hour,
+                MailCount {
+                    sent: 1,
+                    ..MailCount::default()
+                },
+            )
+            .await
+            .unwrap();
+        hub.deployer.tick_outbox().await.unwrap();
+        if outbox(hub, failed.id).await.is_empty() {
+            break;
+        }
+    }
+    assert!(outbox(hub, failed.id).await.is_empty());
+    assert_eq!(hub.events.kinds("mail.send_failed").len(), failures + 1);
+    assert_eq!(
+        hub.events.last("mail.send_failed").unwrap().detail["run"],
+        failed.id.to_string()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_owner_hears_of_failures_twelve_times_an_hour_at_most() {
+    let mail = with_mail(3, 2000).await;
+    let hub = &mail.hub;
+    to_next_hour(hub);
+    mail.recipients.set(MailRole::Owner, &["olga@example.com"]);
+    let (space, _) = mailed_run(&mail, &[], &["owner"], false).await;
+    hub.deployer.tick_outbox().await.unwrap();
+    for _ in 1..13 {
+        run_once(hub, space.id, RunBehaviour::fails(1)).await;
+        hub.deployer.tick_outbox().await.unwrap();
+    }
+    let owner_mails = |mail: &Mail| {
+        mail.sender
+            .sent_to()
+            .iter()
+            .filter(|a| *a == "olga@example.com")
+            .count()
+    };
+    // Twelve, though the space's limit is three: the owner's failure
+    // mail is exempt from it, and bounded on its own.
+    assert_eq!(owner_mails(&mail), 12);
+    let limited = hub.events.last("mail.rate_limited").unwrap();
+    assert_eq!(limited.space_id, Some(space.id));
+    assert_eq!(limited.detail["dropped"], 1);
+    run_once(hub, space.id, RunBehaviour::fails(1)).await;
+    let report = hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!((report.sent, report.dropped), (0, 1));
+    assert_eq!(hub.events.kinds("mail.rate_limited").len(), 1);
+    // The next hour, again.
+    to_next_hour(hub);
+    run_once(hub, space.id, RunBehaviour::fails(1)).await;
+    hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(owner_mails(&mail), 13);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_mail_sent_is_recorded_at_once_so_a_stop_mails_nobody_twice() {
+    let mail = with_mail(200, 2000).await;
+    let hub = &mail.hub;
+    mail.recipients.set(
+        MailRole::Viewers,
+        &["v1@example.com", "v2@example.com", "v3@example.com"],
+    );
+    mail.sender
+        .answers
+        .lock()
+        .unwrap()
+        .insert("v2@example.com".into(), Answer::Hang);
+    let (_, run) = mailed_run(&mail, &["viewers"], &[], true).await;
+    // The Hub stops while it sends the second mail.
+    let look = tokio::time::timeout(Duration::from_millis(300), hub.deployer.tick_outbox()).await;
+    assert!(look.is_err());
+    assert_eq!(mail.sender.sent_to(), ["v1@example.com"]);
+    let rows = outbox(hub, run.id).await;
+    assert_eq!(rows[0].done, ["v1@example.com"]);
+    assert_eq!(rows[0].attempts, 0);
+    // The next look goes on where it stopped.
+    mail.sender.answers.lock().unwrap().clear();
+    hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(
+        mail.sender.sent_to(),
+        ["v1@example.com", "v2@example.com", "v3@example.com"]
+    );
+    assert!(outbox(hub, run.id).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_look_stops_within_its_time_even_inside_one_run() {
+    let mail = with_mail(200, 2000).await;
+    let hub = &mail.hub;
+    let viewers: Vec<String> = (1..=5).map(|i| format!("v{i}@example.com")).collect();
+    let viewers: Vec<&str> = viewers.iter().map(String::as_str).collect();
+    mail.recipients.set(MailRole::Viewers, &viewers);
+    let (_, run) = mailed_run(&mail, &["viewers"], &[], true).await;
+    // Each mail takes six seconds; a look takes ten at most.
+    *mail.sender.slow.lock().unwrap() = Some((hub.clock.clone(), Duration::from_secs(6)));
+    let report = hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(report.sent, 2, "{report:?}");
+    let rows = outbox(hub, run.id).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].attempts, 0);
+    assert_eq!(rows[0].done.len(), 2);
+    hub.deployer.tick_outbox().await.unwrap();
+    hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(mail.sender.sent_to(), viewers);
+    assert!(outbox(hub, run.id).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_whose_recipients_cannot_be_worked_out_is_given_up_after_a_day() {
+    let mail = with_mail(200, 2000).await;
+    let hub = &mail.hub;
+    mail.recipients.set(MailRole::Owner, &["olga@example.com"]);
+    *mail.recipients.broken.lock().unwrap() = true;
+    let (space, run) = mailed_run(&mail, &[], &["owner"], false).await;
+    let report = hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(report.postponed, 1, "{report:?}");
+    assert_eq!(outbox(hub, run.id).await[0].attempts, 1);
+    for _ in 0..14 {
+        hub.clock.advance(MINUTE * 120);
+        hub.deployer.tick_outbox().await.unwrap();
+    }
+    assert!(outbox(hub, run.id).await.is_empty());
+    let event = hub.events.last("mail.send_failed").unwrap();
+    assert_eq!(event.space_id, Some(space.id));
+    assert_eq!(event.detail["given_up"], 1);
+    assert!(mail.sender.sent_to().is_empty());
+}
+
+// ----- G-3: which runs are mailed -----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_run_mails_the_owner() {
+    let mail = with_mail(200, 2000).await;
+    let hub = &mail.hub;
+    mail.recipients.set(MailRole::Owner, &["olga@example.com"]);
+    mail.recipients.set(MailRole::Viewers, &["v1@example.com"]);
+    let space = script(hub, "nightly", "").await;
+    set_lists(hub, space.id, &lists(&["viewers"], &["owner"]))
+        .await
+        .unwrap();
+    let run = run_once(hub, space.id, RunBehaviour::Lost).await;
+    assert_eq!(run.state, RunState::Lost);
+    let report = hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(report.sent, 1, "{report:?}");
+    assert_eq!(mail.sender.sent_to(), ["olga@example.com"]);
+    let facts = mail.facts.lock().unwrap().clone();
+    assert_eq!(facts[0].result, MailResult::Lost);
+    assert_eq!(facts[0].run, run.id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_render_of_a_deployment_or_a_rollback_mails_nobody() {
+    let mail = with_mail(200, 2000).await;
+    let hub = &mail.hub;
+    mail.recipients.set(MailRole::Owner, &["olga@example.com"]);
+    mail.recipients.set(MailRole::Viewers, &["v1@example.com"]);
+    hub.deployer.start_runner();
+    let space = hub
+        .deployer
+        .ensure_space(&"report".parse().unwrap(), "quarto", None, None, hub.user)
+        .await
+        .unwrap()
+        .0;
+    let project = "schema_version = 1\n\n[space]\nname = \"report\"\ntype = \"quarto\"\n\n\
+                   [retention]\noutputs_kept = 1\n";
+    let files = |text| vec![("openseat.toml", project), ("report.qmd", text)];
+    // Both lists name everyone, before the first render.
+    let everyone = ["owner", "collaborators", "viewers", "finance@example.com"];
+    set_lists(hub, space.id, &lists(&everyone, &everyone))
+        .await
+        .unwrap();
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    hub.deploy(space.id, &files("# One\n")).await;
+    let first = hub.active_version(space.id).await;
+    for text in ["two", "three"] {
+        hub.fake
+            .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", text)]));
+        hub.deploy(space.id, &files(text)).await;
+    }
+    // A render that fails fails its deployment, and mails nobody either.
+    hub.fake.push_run_behaviour(RunBehaviour::fails(1));
+    let begun = hub.begin(space.id, &files("# Bad\n")).await;
+    let failed = hub.finish_as_time_passes(begun.id).await;
+    assert_eq!(
+        hub.deployer
+            .run(failed.run_id.unwrap())
+            .await
+            .unwrap()
+            .state,
+        RunState::Failed
+    );
+    // The first version's output is pruned, so a rollback to it renders.
+    hub.clock.advance(Duration::from_secs(11 * 60));
+    hub.deployer.run_once(hub.now()).await;
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one again")]));
+    let change = hub
+        .deployer
+        .activate_version(
+            space.id,
+            hub.user,
+            u32::try_from(first.number).unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    hub.succeeded(&change).await;
+    let runs = hub.store.list_runs(space.id, None, 10).await.unwrap();
+    let triggers: Vec<RunTrigger> = runs.iter().map(|r| r.trigger).collect();
+    assert!(triggers.contains(&RunTrigger::Rollback), "{triggers:?}");
+    assert!(
+        triggers
+            .iter()
+            .all(|t| matches!(t, RunTrigger::Deploy | RunTrigger::Rollback))
+    );
+    assert!(hub.store.due_mail(i64::MAX, 100).await.unwrap().is_empty());
+    hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(mail.sender.tries(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_the_space_asked_for_through_its_hub_socket_mails_once() {
+    let mail = with_mail(200, 2000).await;
+    let hub = &mail.hub;
+    mail.recipients.set(MailRole::Owner, &["olga@example.com"]);
+    let space = script(hub, "nightly", "").await;
+    set_lists(hub, space.id, &lists(&["owner"], &["owner"]))
+        .await
+        .unwrap();
+    hub.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
+    // What the Hub socket's request to start a run does.
+    let run = hub
+        .deployer
+        .request_run_by(space.id, Some(hub.user), RunTrigger::SelfAccess)
+        .await
+        .unwrap();
+    let run = ended(hub, run.id).await;
+    assert_eq!(run.trigger, RunTrigger::SelfAccess);
+    assert_eq!(outbox(hub, run.id).await.len(), 1);
+    hub.deployer.tick_outbox().await.unwrap();
+    hub.clock.advance(MINUTE);
+    hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(mail.sender.sent_to(), ["olga@example.com"]);
+}
+
+fn at(text: &str) -> i64 {
+    text.parse::<openseat_types::api::Timestamp>()
+        .unwrap()
+        .as_millis()
+}
+
+/// Lets time pass to `to` without the scheduler looking.
+fn pass_to(hub: &Hub, to: i64) {
+    hub.clock.advance(Duration::from_millis(
+        u64::try_from(to - hub.now()).unwrap(),
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scheduled_run_mails_and_a_refused_firing_does_not() {
+    let mail = with_mail(200, 2000).await;
+    let hub = &mail.hub;
+    mail.recipients.set(MailRole::Owner, &["olga@example.com"]);
+    hub.clock.move_wall(at("2026-12-01T06:59:00Z") - hub.now());
+    let space = script(hub, "nightly", "[job]\nschedule = \"0 7 * * *\"\n").await;
+    set_lists(hub, space.id, &lists(&["owner"], &["owner"]))
+        .await
+        .unwrap();
+    hub.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
+    pass_to(hub, at("2026-12-01T07:00:01Z"));
+    let started = hub.deployer.tick_schedules().await.unwrap().started;
+    assert_eq!(started.len(), 1);
+    let run = ended(hub, started[0]).await;
+    assert_eq!(run.trigger, RunTrigger::Schedule);
+    hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(mail.sender.sent_to(), ["olga@example.com"]);
+
+    // A run that is still going: the next firing is refused, and mails
+    // nobody. The run itself is cancelled, which mails nobody either.
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    pass_to(hub, at("2026-12-02T07:00:01Z"));
+    let report = hub.deployer.tick_schedules().await.unwrap();
+    assert_eq!((report.started.len(), report.refused), (0, 1));
+    assert!(hub.events.last("schedule.firing_refused").is_some());
+    hub.deployer
+        .cancel_run(going.id, Some(hub.user))
+        .await
+        .unwrap();
+    assert_eq!(ended(hub, going.id).await.state, RunState::Cancelled);
+    assert!(hub.store.due_mail(i64::MAX, 100).await.unwrap().is_empty());
+    hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(mail.sender.tries(), 1);
 }

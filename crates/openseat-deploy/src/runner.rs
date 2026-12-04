@@ -18,7 +18,9 @@ use crate::util::internal;
 use crate::{Deployer, locked};
 use openseat_dispatch::RunReservation;
 use openseat_exec::RunRef;
-use openseat_store::model::{Firing, Millis, Output, Run, Space, SpaceKind, StrayUnit, Version};
+use openseat_store::model::{
+    EndWrites, EndedRun, Firing, Millis, Output, Run, Space, SpaceKind, StrayUnit, Version,
+};
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::LogStream;
 use openseat_types::api::runs::{RunState, RunTrigger};
@@ -1589,7 +1591,10 @@ impl<S: Store + 'static> Deployer<S> {
     /// Stores how a run ended. Returns the stored row, or `None` if the
     /// run was over already.
     async fn record_end(&self, id: RunId, ending: Ending) -> Result<Option<Run>> {
-        self.record_end_of(id, ending, false, None).await
+        Ok(self
+            .record_end_of(id, ending, false, None)
+            .await?
+            .map(|ended| ended.run))
     }
 
     /// As [`Deployer::record_end`]; `published` says whether the run's
@@ -1599,16 +1604,17 @@ impl<S: Store + 'static> Deployer<S> {
     /// published is too late, and the run keeps its end.
     ///
     /// `retries` is the space's `retries` when the caller tries a failed
-    /// run again, `None` when it never does. A run that will not be tried
-    /// again and causes mail has its outbox rows written in the same
-    /// update as its end, when mail is on.
+    /// run again, `None` when it never does. The update that records the
+    /// end also stores the retry, when there is one, or else, when mail is
+    /// on and the end causes mail, the run's outbox rows: a crash can never
+    /// leave a failed run with neither.
     async fn record_end_of(
         &self,
         id: RunId,
         ending: Ending,
         published: bool,
         retries: Option<u32>,
-    ) -> Result<Option<Run>> {
+    ) -> Result<Option<EndedRun>> {
         let inner = &self.inner;
         for _ in 0..CAS_ATTEMPTS {
             let Some(row) = inner.store.run(id).await? else {
@@ -1632,14 +1638,17 @@ impl<S: Store + 'static> Deployer<S> {
             last.exit_code = ending.exit_code;
             last.updated_at = self.now();
             last.finished_at = Some(last.updated_at);
-            let retried = will_retry(&last, ending.given_up, retries);
-            let mail = if self.mail_on() {
-                crate::outbox::mail_kind(last.trigger, last.state, retried)
-            } else {
-                None
+            let writes = EndWrites {
+                mail: if self.mail_on() {
+                    crate::outbox::mail_kind(last.trigger, last.state)
+                } else {
+                    None
+                },
+                retry: will_retry(&last, ending.given_up, retries).then(|| self.retry_of(&last)),
             };
-            match inner.store.end_run(&last, row.state, mail).await {
-                Ok(stored) => {
+            match inner.store.end_run(&last, row.state, &writes).await {
+                Ok(ended) => {
+                    let stored = &ended.run;
                     self.event(
                         &format!("run.{}", stored.state.as_str()),
                         stored.space_id,
@@ -1654,13 +1663,67 @@ impl<S: Store + 'static> Deployer<S> {
                         }),
                     );
                     self.run_done(id);
-                    return Ok(Some(stored));
+                    if let Some(retry) = &ended.retry {
+                        let _ = self.track(retry.id);
+                        self.event(
+                            "run.queued",
+                            retry.space_id,
+                            None,
+                            None,
+                            json!({
+                                "run": retry.id.to_string(),
+                                "retry_of": stored.id.to_string(),
+                                "attempt": retry.attempt,
+                                "trigger": "retry",
+                            }),
+                        );
+                    }
+                    if ended.unwritten > 0 {
+                        self.outbox_full(stored, ended.unwritten).await;
+                    }
+                    return Ok(Some(ended));
                 }
                 Err(StoreError::Conflict) => {}
                 Err(e) => return Err(e.into()),
             }
         }
         Err(StoreError::Conflict.into())
+    }
+
+    /// The run that tries `last` again: 30 seconds after its end, then
+    /// twice as long each time.
+    fn retry_of(&self, last: &Run) -> Run {
+        let doublings = u32::try_from(last.attempt - 1).unwrap_or(0).min(20);
+        let wait = self
+            .inner
+            .config
+            .runs
+            .retry_backoff
+            .saturating_mul(1u32 << doublings);
+        let now = self.now();
+        Run {
+            id: RunId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            trigger: RunTrigger::Retry,
+            retry_of: Some(last.id),
+            attempt: last.attempt + 1,
+            state: RunState::Queued,
+            not_before: Some(
+                now.saturating_add(Millis::try_from(wait.as_millis()).unwrap_or(Millis::MAX)),
+            ),
+            exit_code: None,
+            reason: None,
+            message: None,
+            started_at: None,
+            finished_at: None,
+            instance_id: None,
+            time_limit: None,
+            // A retry is a run of its own, not the firing's.
+            scheduled_for: None,
+            ..last.clone()
+        }
     }
 
     /// The end of a run that this process carried: published if it may
@@ -1673,7 +1736,6 @@ impl<S: Store + 'static> Deployer<S> {
         mut ending: Ending,
         output: Option<Output>,
     ) {
-        let inner = &self.inner;
         let mut published = false;
         if let Some(output) = &output
             && matches!(
@@ -1703,69 +1765,11 @@ impl<S: Store + 'static> Deployer<S> {
                 }
             }
         }
-        let given_up = ending.given_up;
         let retries = Some(context.settings.retries);
         let stored = match self.record_end_of(run.id, ending, published, retries).await {
-            Ok(Some(stored)) => stored,
+            Ok(Some(ended)) => ended.run,
             _ => return,
         };
-        if will_retry(&stored, given_up, retries) {
-            // 30 seconds, then twice as long each time.
-            let doublings = u32::try_from(stored.attempt - 1).unwrap_or(0).min(20);
-            let wait = inner
-                .config
-                .runs
-                .retry_backoff
-                .saturating_mul(1u32 << doublings);
-            let now = self.now();
-            let retry = Run {
-                id: RunId::new(),
-                created_at: now,
-                updated_at: now,
-                revision: 1,
-                trigger: RunTrigger::Retry,
-                retry_of: Some(stored.id),
-                attempt: stored.attempt + 1,
-                state: RunState::Queued,
-                not_before: Some(
-                    now.saturating_add(Millis::try_from(wait.as_millis()).unwrap_or(Millis::MAX)),
-                ),
-                exit_code: None,
-                reason: None,
-                message: None,
-                started_at: None,
-                finished_at: None,
-                instance_id: None,
-                time_limit: None,
-                // A retry is a run of its own, not the firing's.
-                scheduled_for: None,
-                ..stored.clone()
-            };
-            let inserted = inner.store.insert_run(&retry).await.is_ok();
-            if !inserted
-                && self.mail_on()
-                && let Some(kind) = crate::outbox::mail_kind(stored.trigger, stored.state, false)
-            {
-                // No retry after all: this attempt was the last, and its
-                // mail goes now.
-                let _ = inner.store.enqueue_mail(&stored, kind, now).await;
-            }
-            if inserted {
-                let _ = self.track(retry.id);
-                self.event(
-                    "run.queued",
-                    retry.space_id,
-                    None,
-                    None,
-                    json!({
-                        "run": retry.id.to_string(),
-                        "retry_of": stored.id.to_string(),
-                        "attempt": retry.attempt,
-                        "trigger": "retry",
-                    }),
-                );
-            }
-        }
         let _ = self
             .prune_job(
                 stored.space_id,

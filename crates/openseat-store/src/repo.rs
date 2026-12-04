@@ -15,11 +15,11 @@
 use crate::model::{
     AccessRule, Address, AddressAdded, Approved, Attachment, AttemptPolicy, AuthCode, Bundle,
     Change, ChangeState, Connection, ContentSession, Deployment, DeploymentSource, DeploymentState,
-    DeviceCode, DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit, Environment,
-    EnvironmentState, Firing, Grant, Group, Identity, IdentityId, Integration, Lease, LoginAttempt,
-    LoginReservation, MailCount, MailKind, Millis, OutboxRow, Output, Principal, ProviderRecord,
-    Run, ScheduleRow, SealedTokens, Secret, SecretChange, Session, Source, Space, SpaceHub,
-    SpaceMail, StrayUnit, Token, User, Version,
+    DeviceCode, DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit, EndWrites, EndedRun,
+    Environment, EnvironmentState, Firing, Grant, Group, Identity, IdentityId, Integration, Lease,
+    LoginAttempt, LoginReservation, MailCount, Millis, OutboxRow, Output, Principal,
+    ProviderRecord, Run, ScheduleRow, SealedTokens, Secret, SecretChange, Session, Source, Space,
+    SpaceHub, SpaceMail, StrayUnit, Token, User, Version,
 };
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::runs::RunState;
@@ -1203,32 +1203,28 @@ pub trait MailRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Option<SpaceMail>>> + Send;
 
     /// Stores a space's settings, replacing those it had; with two empty
-    /// lists, removes them. `NotFound` if the space is gone. Returns the
-    /// stored row, or `None` when they were removed.
+    /// lists, removes them. `expected` is the revision the caller read, 0
+    /// for none: `Conflict` when the stored one is another. `NotFound` if
+    /// the space is gone. Returns the stored row, or `None` when they were
+    /// removed.
     fn put_mail_settings(
         &self,
         settings: &SpaceMail,
+        expected: i64,
     ) -> impl Future<Output = StoreResult<Option<SpaceMail>>> + Send;
 
     /// Writes the end of a run as `update_run` does and, in the same
-    /// transaction, with `mail`, one outbox row per entry of that list of
-    /// the space's settings, due at once. Nothing is written to the outbox
-    /// when the space has no such list. Returns the stored run.
+    /// transaction, what `writes` asks: the retry, or else, with a list,
+    /// one outbox row per entry of that list of the space's settings, due
+    /// at once. Nothing is written to the outbox when the space has no
+    /// such list, nor when the rows would take the space beyond
+    /// [`crate::model::OUTBOX_PER_SPACE`] waiting.
     fn end_run(
         &self,
         run: &Run,
         expected: RunState,
-        mail: Option<MailKind>,
-    ) -> impl Future<Output = StoreResult<Run>> + Send;
-
-    /// Writes outbox rows for a run that ended already, as `end_run` would
-    /// have: for a run whose retry could not be stored after all.
-    fn enqueue_mail(
-        &self,
-        run: &Run,
-        kind: MailKind,
-        now: Millis,
-    ) -> impl Future<Output = StoreResult<()>> + Send;
+        writes: &EndWrites,
+    ) -> impl Future<Output = StoreResult<EndedRun>> + Send;
 
     /// Writes one outbox row of the kind `follow_failed`, due at once: to
     /// the source owner `owner`, about `commit`, which following will not
@@ -1253,6 +1249,15 @@ pub trait MailRepo: Send + Sync {
     /// The outbox rows of a run, oldest first.
     fn mail_of_run(&self, run: RunId) -> impl Future<Output = StoreResult<Vec<OutboxRow>>> + Send;
 
+    /// Writes the run's `done` and `given_up` on every outbox row of the
+    /// run that is left.
+    fn mark_mail_done(
+        &self,
+        run: RunId,
+        done: &[String],
+        given_up: i64,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+
     /// Deletes outbox rows: sent, or given up.
     fn delete_mail(&self, ids: &[MailId]) -> impl Future<Output = StoreResult<()>> + Send;
 
@@ -1276,14 +1281,13 @@ pub trait MailRepo: Send + Sync {
         hour: Millis,
     ) -> impl Future<Output = StoreResult<MailCount>> + Send;
 
-    /// Adds to the counts of a space, or of the Hub, for an hour, and
-    /// returns them as they were before.
+    /// Adds `add` to the counts of a space, or of the Hub, for an hour,
+    /// and returns them as they were before.
     fn add_mail_count(
         &self,
         space: Option<SpaceId>,
         hour: Millis,
-        sent: i64,
-        dropped: i64,
+        add: MailCount,
     ) -> impl Future<Output = StoreResult<MailCount>> + Send;
 
     /// Deletes the counts of hours that start before `hour`. Returns how

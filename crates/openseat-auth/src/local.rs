@@ -525,6 +525,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             otp_expires_at: Some(now + ONE_TIME_PASSWORD_LIFE),
             disabled: false,
             mail_off: false,
+            // Set by an administrator.
+            email_verified: email.is_some(),
         };
         self.inner.store.insert_user(&user).await.map_err(db)?;
         Ok(OneTimePassword {

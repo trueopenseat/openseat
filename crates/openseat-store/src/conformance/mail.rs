@@ -4,7 +4,7 @@
 use super::runs::run;
 use super::schedules::stored_version;
 use super::{T0, space, user};
-use crate::model::{MailCount, MailKind, Run, SpaceMail};
+use crate::model::{EndWrites, MailCount, MailKind, OUTBOX_PER_SPACE, Run, SpaceMail};
 use crate::repo::{Store, StoreError};
 use openseat_types::api::runs::RunState;
 use openseat_types::error::ErrorCode;
@@ -25,6 +25,21 @@ fn settings(space: SpaceId, by: UserId, success: &[&str], failure: &[&str]) -> S
 }
 
 /// A run that went and ends as `state` at `at`.
+fn counted(sent: i64, dropped: i64, exempt: i64) -> MailCount {
+    MailCount {
+        sent,
+        dropped,
+        exempt,
+    }
+}
+
+fn mailing(kind: MailKind) -> EndWrites {
+    EndWrites {
+        mail: Some(kind),
+        retry: None,
+    }
+}
+
 fn ended(mut run: Run, state: RunState, at: i64) -> Run {
     run.state = state;
     run.started_at = Some(T0);
@@ -45,7 +60,7 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
     assert_eq!(store.mail_settings(report.id).await.unwrap(), None);
     let gone = settings(SpaceId::new(), alice.id, &["owner"], &[]);
     assert_eq!(
-        store.put_mail_settings(&gone).await.unwrap_err(),
+        store.put_mail_settings(&gone, 0).await.unwrap_err(),
         StoreError::NotFound
     );
 
@@ -55,13 +70,20 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
         &["viewers", "finance@example.com"],
         &["owner"],
     );
-    let stored = store.put_mail_settings(&first).await.unwrap().unwrap();
+    let stored = store.put_mail_settings(&first, 0).await.unwrap().unwrap();
     assert_eq!(stored.on_success, first.on_success);
     assert_eq!(stored.revision, 1);
+    // A change made with a revision that is not the stored one is refused.
+    for stale in [0, 2] {
+        assert_eq!(
+            store.put_mail_settings(&first, stale).await.unwrap_err(),
+            StoreError::Conflict
+        );
+    }
     let mut second = first.clone();
     second.on_failure = vec!["owner".into(), "collaborators".into()];
     second.updated_at = T0 + 1;
-    let stored = store.put_mail_settings(&second).await.unwrap().unwrap();
+    let stored = store.put_mail_settings(&second, 1).await.unwrap().unwrap();
     assert_eq!(stored.revision, 2);
     assert_eq!(stored.created_at, T0);
     assert_eq!(stored.on_failure, second.on_failure);
@@ -72,9 +94,11 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
     store.insert_run(&queued).await.unwrap();
     let failed = ended(queued.clone(), RunState::Failed, T0 + 5);
     let stored = store
-        .end_run(&failed, RunState::Queued, Some(MailKind::Failure))
+        .end_run(&failed, RunState::Queued, &mailing(MailKind::Failure))
         .await
         .unwrap();
+    assert_eq!((stored.retry, stored.unwritten), (None, 0));
+    let stored = stored.run;
     assert_eq!(stored.state, RunState::Failed);
     assert_eq!(stored.revision, 2);
     let rows = store.mail_of_run(queued.id).await.unwrap();
@@ -94,7 +118,7 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
 
     // An end that loses the race writes nothing, not even mail.
     let again = store
-        .end_run(&failed, RunState::Queued, Some(MailKind::Failure))
+        .end_run(&failed, RunState::Queued, &mailing(MailKind::Failure))
         .await
         .unwrap_err();
     assert_eq!(again, StoreError::Conflict);
@@ -107,7 +131,7 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
         .end_run(
             &ended(quiet.clone(), RunState::Cancelled, T0 + 6),
             RunState::Queued,
-            None,
+            &EndWrites::default(),
         )
         .await
         .unwrap();
@@ -129,31 +153,76 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
     assert_eq!(later[0].attempts, 1);
     assert_eq!(later[0].done, ["a@example.com"]);
     assert_eq!(later[1].given_up, 2);
+    // What the run has dealt with goes on every row of the run.
+    store
+        .mark_mail_done(queued.id, &["b@example.com".to_owned()], 3)
+        .await
+        .unwrap();
+    for row in store.mail_of_run(queued.id).await.unwrap() {
+        assert_eq!(
+            (row.done.as_slice(), row.given_up),
+            (&["b@example.com".to_owned()][..], 3)
+        );
+        assert_eq!(row.attempts, 1);
+    }
     store.delete_mail(&ids[..1]).await.unwrap();
     assert_eq!(store.mail_of_run(queued.id).await.unwrap().len(), 1);
 
-    // Rows for a run whose end is already stored.
-    let succeeded = ended(run(&version, &alice), RunState::Succeeded, T0 + 7);
-    store.insert_run(&succeeded).await.unwrap();
-    store
-        .enqueue_mail(&succeeded, MailKind::Success, T0 + 8)
+    // A run tried again: the retry is stored with the end, and no mail
+    // is written. A retry that cannot be stored (here: one that exists
+    // already) leaves the end, with its mail.
+    let first_try = run(&version, &alice);
+    store.insert_run(&first_try).await.unwrap();
+    let mut retry = run(&version, &alice);
+    retry.retry_of = Some(first_try.id);
+    let ended_once = store
+        .end_run(
+            &ended(first_try.clone(), RunState::Failed, T0 + 7),
+            RunState::Queued,
+            &EndWrites {
+                mail: Some(MailKind::Failure),
+                retry: Some(retry.clone()),
+            },
+        )
         .await
         .unwrap();
+    assert_eq!(ended_once.retry.as_ref().map(|r| r.id), Some(retry.id));
+    assert_eq!(
+        store.run(retry.id).await.unwrap().unwrap().retry_of,
+        Some(first_try.id)
+    );
+    assert!(store.mail_of_run(first_try.id).await.unwrap().is_empty());
+    let queued = run(&version, &alice);
+    store.insert_run(&queued).await.unwrap();
+    let succeeded = ended(queued, RunState::Succeeded, T0 + 7);
+    let ended_once = store
+        .end_run(
+            &succeeded,
+            RunState::Queued,
+            &EndWrites {
+                mail: Some(MailKind::Success),
+                retry: Some(retry.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ended_once.retry, None);
+    assert_eq!(ended_once.run.state, RunState::Succeeded);
     let rows = store.mail_of_run(succeeded.id).await.unwrap();
     let entries: Vec<&str> = rows.iter().map(|r| r.entry.as_str()).collect();
     assert_eq!(entries, ["viewers", "finance@example.com"]);
-    assert_eq!(rows[0].next_attempt_at, T0 + 8);
+    assert_eq!(rows[0].next_attempt_at, T0 + 7);
 
     // Two empty lists remove the settings; the outbox stays.
     let none = settings(report.id, alice.id, &[], &[]);
-    assert_eq!(store.put_mail_settings(&none).await.unwrap(), None);
+    assert_eq!(store.put_mail_settings(&none, 2).await.unwrap(), None);
     assert_eq!(store.mail_settings(report.id).await.unwrap(), None);
     assert_eq!(store.mail_of_run(succeeded.id).await.unwrap().len(), 2);
 
     // Deleting the space takes its settings, outbox and counts.
-    store.put_mail_settings(&first).await.unwrap();
+    store.put_mail_settings(&first, 0).await.unwrap();
     store
-        .add_mail_count(Some(report.id), T0, 1, 0)
+        .add_mail_count(Some(report.id), T0, counted(1, 0, 0))
         .await
         .unwrap();
     let current = store.space(report.id).await.unwrap().unwrap();
@@ -170,6 +239,44 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
     );
 }
 
+pub async fn a_space_with_a_full_outbox_gets_no_more_rows<S: Store>(store: &S) {
+    let alice = user("alice");
+    store.insert_user(&alice).await.unwrap();
+    let report = space("report", &alice);
+    store.insert_space(&report).await.unwrap();
+    let version = stored_version(store, &report).await;
+    let mut list: Vec<String> = (0..20).map(|i| format!("p{i}@example.com")).collect();
+    list.extend(["owner", "collaborators", "viewers"].map(str::to_owned));
+    let list: Vec<&str> = list.iter().map(String::as_str).collect();
+    store
+        .put_mail_settings(&settings(report.id, alice.id, &list, &[]), 0)
+        .await
+        .unwrap();
+    let per_run = list.len();
+    let fit = usize::try_from(OUTBOX_PER_SPACE).unwrap() / per_run;
+    for i in 0..=fit {
+        let queued = run(&version, &alice);
+        store.insert_run(&queued).await.unwrap();
+        let at = T0 + 1 + i64::try_from(i).unwrap();
+        let ended_now = store
+            .end_run(
+                &ended(queued.clone(), RunState::Succeeded, at),
+                RunState::Queued,
+                &mailing(MailKind::Success),
+            )
+            .await
+            .unwrap();
+        let rows = store.mail_of_run(queued.id).await.unwrap().len();
+        if i < fit {
+            assert_eq!((rows, ended_now.unwritten), (per_run, 0), "run {i}");
+        } else {
+            // One more run's rows would go beyond the cap: none is written.
+            assert_eq!((rows, ended_now.unwritten), (0, per_run));
+            assert_eq!(ended_now.run.state, RunState::Succeeded);
+        }
+    }
+}
+
 pub async fn hourly_counts_and_the_switch_of_a_user<S: Store>(store: &S) {
     let alice = user("alice");
     store.insert_user(&alice).await.unwrap();
@@ -182,41 +289,45 @@ pub async fn hourly_counts_and_the_switch_of_a_user<S: Store>(store: &S) {
         MailCount::default()
     );
     let before = store
-        .add_mail_count(Some(report.id), hour, 2, 0)
+        .add_mail_count(Some(report.id), hour, counted(2, 0, 0))
         .await
         .unwrap();
     assert_eq!(before, MailCount::default());
     let before = store
-        .add_mail_count(Some(report.id), hour, 1, 3)
+        .add_mail_count(Some(report.id), hour, counted(1, 3, 0))
         .await
         .unwrap();
-    assert_eq!(
-        before,
-        MailCount {
-            sent: 2,
-            dropped: 0
-        }
-    );
+    assert_eq!(before, counted(2, 0, 0));
     // The Hub's count is apart from the space's, and so is the next hour.
-    store.add_mail_count(None, hour, 5, 0).await.unwrap();
-    store.add_mail_count(None, hour, 1, 0).await.unwrap();
     store
-        .add_mail_count(Some(report.id), hour + HOUR, 1, 0)
+        .add_mail_count(None, hour, counted(5, 0, 0))
+        .await
+        .unwrap();
+    store
+        .add_mail_count(None, hour, counted(1, 0, 0))
+        .await
+        .unwrap();
+    store
+        .add_mail_count(Some(report.id), hour + HOUR, counted(1, 0, 0))
         .await
         .unwrap();
     assert_eq!(
         store.mail_count(Some(report.id), hour).await.unwrap(),
-        MailCount {
-            sent: 3,
-            dropped: 3
-        }
+        counted(3, 3, 0)
     );
     assert_eq!(
         store.mail_count(None, hour).await.unwrap(),
-        MailCount {
-            sent: 6,
-            dropped: 0
-        }
+        counted(6, 0, 0)
+    );
+    // The owner's failure mails are counted apart.
+    let before = store
+        .add_mail_count(Some(report.id), hour, counted(0, 0, 2))
+        .await
+        .unwrap();
+    assert_eq!(before, counted(3, 3, 0));
+    assert_eq!(
+        store.mail_count(Some(report.id), hour).await.unwrap(),
+        counted(3, 3, 2)
     );
     assert_eq!(
         store.delete_mail_counts_before(hour + HOUR).await.unwrap(),
@@ -231,10 +342,7 @@ pub async fn hourly_counts_and_the_switch_of_a_user<S: Store>(store: &S) {
             .mail_count(Some(report.id), hour + HOUR)
             .await
             .unwrap(),
-        MailCount {
-            sent: 1,
-            dropped: 0
-        }
+        counted(1, 0, 0)
     );
 
     // A user's switch.

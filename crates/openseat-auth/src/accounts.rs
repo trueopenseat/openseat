@@ -524,6 +524,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             otp_expires_at: None,
             disabled: false,
             mail_off: false,
+            // Mailed only when the provider says it checked the address.
+            email_verified: email.is_some() && identity.email_verified,
         };
         match store.insert_user(&user).await {
             Ok(()) => {}

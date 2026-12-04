@@ -529,6 +529,119 @@ fn a_user_in_an_allowed_group_gets_an_account_with_the_default_role_and_the_mapp
 }
 
 #[test]
+fn an_address_is_verified_only_when_the_provider_says_so() {
+    let world = World::start();
+    world.idp.person(ada());
+    let mut checked = Person::new("sub-cleo", 1002, "cleo", &["data-team"]);
+    checked.email_verified = Some(true);
+    world.idp.person(checked);
+    let mut denied = Person::new("sub-dan", 1003, "dan", &["data-team"]);
+    denied.email_verified = Some(false);
+    world.idp.person(denied);
+    for sub in ["sub-ada", "sub-cleo", "sub-dan"] {
+        assert_eq!(world.browser().sign_in("corp", sub).status, 303);
+    }
+    let verified = |name: &str| {
+        world.runtime.block_on(async {
+            let user = world.app.store.user_by_name(name).await.unwrap().unwrap();
+            (user.email.is_some(), user.email_verified)
+        })
+    };
+    // No claim, or a false one: the address is kept but not verified.
+    assert_eq!(verified("ada"), (true, false));
+    assert_eq!(verified("cleo"), (true, true));
+    assert_eq!(verified("dan"), (true, false));
+    // An administrator who sets the address vouches for it.
+    let revision = world.user("ada").json()["revision"].to_string();
+    let bearer = format!("Bearer {}", world.admin);
+    let reply = http(
+        world.port,
+        "PATCH",
+        &world.host(),
+        "/api/v1/users/ada",
+        &[
+            ("Authorization", bearer.as_str()),
+            ("Content-Type", "application/json"),
+            ("If-Match", revision.as_str()),
+        ],
+        Some(br#"{"email": "ada@example.com"}"#),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(verified("ada"), (true, true));
+}
+
+#[test]
+fn the_account_page_switches_mail_off_and_on_for_the_one_signed_in() {
+    use openseat_auth::recipients::StoreRecipients;
+    use openseat_types::ports::Recipients;
+    let world = World::start();
+    world.idp.person(ada());
+    let mut browser = world.browser();
+    assert_eq!(browser.sign_in("corp", "sub-ada").status, 303);
+    let mail_off = || {
+        world.runtime.block_on(async {
+            let ada = world.app.store.user_by_name("ada").await.unwrap().unwrap();
+            let address = openseat_types::mail::Address::parse("ADA@example.com").unwrap();
+            let recipients = StoreRecipients::new(Arc::new(world.app.store.clone()));
+            let wanted = recipients.wants_mail(&address).await.unwrap();
+            // The switch, and what the recipients make of it.
+            assert_eq!(ada.mail_off, !wanted);
+            ada.mail_off
+        })
+    };
+    let page = browser.get("/auth/account");
+    assert_eq!(page.status, 200, "{}", page.text());
+    assert!(
+        page.text().contains("action=\"/auth/account/mail/off\""),
+        "{}",
+        page.text()
+    );
+    assert!(!mail_off());
+
+    // From another origin: refused, nothing changes.
+    for origin in ["https://evil.example", "null"] {
+        let reply = browser.request("POST", "/auth/account/mail/off", Some(origin), Some(""));
+        assert_eq!(reply.status, 403, "{origin}: {}", reply.text());
+        assert_eq!(reply.json()["code"], "auth.origin_refused");
+    }
+    assert!(!mail_off());
+
+    // Not signed in: to the sign-in page, nothing changes.
+    let mut stranger = world.browser();
+    let origin = world.origin();
+    let reply = stranger.request("POST", "/auth/account/mail/off", Some(&origin), Some(""));
+    assert_eq!(reply.status, 303, "{}", reply.text());
+    assert!(
+        reply
+            .header("location")
+            .unwrap()
+            .starts_with("/auth/signin"),
+        "{:?}",
+        reply.header("location")
+    );
+    assert!(!mail_off());
+
+    // Off, then on, from the page itself.
+    let reply = browser.post("/auth/account/mail/off", &[]);
+    assert_eq!(reply.status, 303, "{}", reply.text());
+    assert_eq!(reply.header("location"), Some("/auth/account"));
+    assert!(mail_off());
+    let page = browser.get("/auth/account");
+    assert!(
+        page.text().contains("The Hub sends you no mail."),
+        "{}",
+        page.text()
+    );
+    let reply = browser.post("/auth/account/mail/on", &[]);
+    assert_eq!(reply.status, 303, "{}", reply.text());
+    assert!(!mail_off());
+    // Any other word is no page.
+    let reply = browser.post("/auth/account/mail/maybe", &[]);
+    assert_eq!(reply.status, 404, "{}", reply.text());
+    assert!(!mail_off());
+}
+
+#[test]
 fn a_user_outside_the_allowed_groups_gets_no_account() {
     let world = World::start();
     world

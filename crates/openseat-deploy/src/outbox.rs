@@ -12,25 +12,36 @@
 //! addresses and viewers; when a limit is reached the rest are dropped,
 //! and one `mail.rate_limited` event per space and hour says how many. A
 //! mail to the owner about a failure is exempt from the space's limit and
-//! does not count against it.
+//! counted apart, at most [`OWNER_FAILURES_PER_HOUR`] per space and hour;
+//! the Hub's limit never drops it but holds it to the next hour.
+//!
+//! Each mail sent is written to the run's rows at once, and a look stops
+//! between two mails when its time is up, so that a stop mails nobody
+//! twice but the one being sent, and one large run holds the others back
+//! for one look at most.
 //!
 //! A mail the server refuses for good is given up at once. One it refuses
 //! for now, or a server that cannot be reached, is tried again after 1, 5
 //! and 30 minutes and then every 2 hours; a row older than 24 hours is
-//! given up. When mails of a run were given up, one `mail.send_failed`
-//! event names the space, the run and how many, and no address.
+//! given up, also when its recipients cannot be worked out. When mails of
+//! a run were given up, one `mail.send_failed` event names the space, the
+//! run and how many, and no address.
 //!
 //! A mail to a source owner about a commit that following gave up on
 //! (`follow_failed`, stage 3a) is one row with no run. It goes only to a
 //! person who is still the owner or a collaborator of the space and has
-//! not switched mail off. It is exempt from the space's limit, counts
-//! against the Hub's, and is tried again as a mail about a run is.
+//! not switched mail off. Like the owner's failure mail it is exempt from
+//! the space's limit, counted with those mails against
+//! [`OWNER_FAILURES_PER_HOUR`], and held to the next hour by the Hub's
+//! limit; it is tried again and given up as a mail about a run is.
 //!
 //! The Hub hands the deployer the sender, the recipients and the text of a
 //! mail ([`MailParts`]); this crate depends on none of their crates.
 
 use crate::{Deployer, PrimaryAddress};
-use openseat_store::model::{MailKind, Millis, OutboxRow, SpaceKind, SpaceMail};
+use openseat_store::model::{
+    MailCount, MailKind, Millis, OUTBOX_PER_SPACE, OutboxRow, Run, SpaceKind, SpaceMail,
+};
 use openseat_store::repo::Store;
 use openseat_types::api::mail::{MailSettings, SetMailSettings};
 use openseat_types::api::runs::{RunState, RunTrigger};
@@ -93,18 +104,17 @@ pub fn backoff(attempts: i64) -> Millis {
     }
 }
 
-/// Which list a run's end uses, if any: none while the run will be tried
-/// again, for a cancelled run, and for a run of a deployment or a
-/// rollback (the person doing it is watching). A retry only follows a run
-/// started by a schedule, the API or the space itself, so its own trigger
-/// says enough.
-pub fn mail_kind(trigger: RunTrigger, state: RunState, retried: bool) -> Option<MailKind> {
-    if retried
-        || !matches!(
-            trigger,
-            RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess | RunTrigger::Schedule
-        )
-    {
+/// Which list a run's end uses, if any: none for a cancelled run, and
+/// none for a run of a deployment or a rollback (the person doing it is
+/// watching). A retry only follows a run started by a schedule, the API
+/// or the space itself, so its own trigger says enough. A run that will
+/// be tried again writes no rows either: the store writes its retry
+/// instead.
+pub fn mail_kind(trigger: RunTrigger, state: RunState) -> Option<MailKind> {
+    if !matches!(
+        trigger,
+        RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess | RunTrigger::Schedule
+    ) {
         return None;
     }
     match state {
@@ -129,6 +139,33 @@ pub struct OutboxReport {
     pub given_up: usize,
     /// Left to be tried again.
     pub postponed: usize,
+}
+
+/// The owner's failure mails one space may cause in a clock hour. They
+/// are exempt from the space's limit and counted on their own; beyond
+/// this many the owner has heard enough for the hour, and the rest are
+/// dropped.
+pub const OWNER_FAILURES_PER_HOUR: i64 = 12;
+
+/// What one look at the outbox carries from run to run.
+struct Look {
+    /// No mail is sent after this.
+    until: Millis,
+    /// Set once the server could not be reached: the rest wait.
+    server_down: bool,
+    /// Set once `until` passed while a run was dealt with.
+    out_of_time: bool,
+    /// Mails dropped, per space and hour, with the first run concerned
+    /// (none for a mail about following).
+    dropped: BTreeMap<(SpaceId, Millis), (Option<RunId>, i64)>,
+    /// The spaces and hours whose limit was reached in this look.
+    limited: HashSet<(SpaceId, Millis)>,
+}
+
+fn sorted(done: &HashSet<String>) -> Vec<String> {
+    let mut list: Vec<String> = done.iter().cloned().collect();
+    list.sort();
+    list
 }
 
 /// One person a row names.
@@ -161,15 +198,17 @@ impl<S: Store + 'static> Deployer<S> {
         self.settings_view(stored).await
     }
 
-    /// Sets the space's mail settings. The caller has checked that `actor`
-    /// owns the space.
+    /// Sets the space's mail settings, if their revision is still
+    /// `revision` (0 when none are set). The caller has checked that
+    /// `actor` owns the space.
     ///
     /// Errors: `mail.not_configured`, `mail.not_job`, `mail.invalid`,
-    /// `mail.recipient_not_allowed`.
+    /// `mail.recipient_not_allowed`, `conflict.revision`.
     pub async fn set_mail_settings(
         &self,
         space: SpaceId,
         actor: UserId,
+        revision: i64,
         wanted: &SetMailSettings,
     ) -> Result<MailSettings> {
         let Some(mail) = self.mail() else {
@@ -203,15 +242,18 @@ impl<S: Store + 'static> Deployer<S> {
         let stored = self
             .inner
             .store
-            .put_mail_settings(&SpaceMail {
-                space_id: space.id,
-                created_at: now,
-                updated_at: now,
-                revision: 1,
-                on_success,
-                on_failure,
-                set_by: Some(actor),
-            })
+            .put_mail_settings(
+                &SpaceMail {
+                    space_id: space.id,
+                    created_at: now,
+                    updated_at: now,
+                    revision: 1,
+                    on_success,
+                    on_failure,
+                    set_by: Some(actor),
+                },
+                revision,
+            )
             .await?;
         let view = self.settings_view(stored).await?;
         self.event(
@@ -236,7 +278,44 @@ impl<S: Store + 'static> Deployer<S> {
             on_success: stored.on_success,
             on_failure: stored.on_failure,
             set_by,
+            revision: stored.revision,
         })
+    }
+
+    /// Says that the end of `run` wrote no outbox rows, `unwritten` of
+    /// them, because its space had [`OUTBOX_PER_SPACE`] waiting: counted
+    /// as dropped, with one `mail.rate_limited` per space and hour.
+    pub(crate) async fn outbox_full(&self, run: &Run, unwritten: usize) {
+        let hour = hour_of(self.now());
+        let count = i64::try_from(unwritten).unwrap_or(i64::MAX);
+        match self
+            .inner
+            .store
+            .add_mail_count(
+                Some(run.space_id),
+                hour,
+                MailCount {
+                    dropped: count,
+                    ..MailCount::default()
+                },
+            )
+            .await
+        {
+            Ok(before) if before.dropped == 0 => self.event(
+                "mail.rate_limited",
+                run.space_id,
+                None,
+                None,
+                json!({
+                    "run": run.id.to_string(),
+                    "dropped": count,
+                    "hour": hour,
+                    "outbox_full": OUTBOX_PER_SPACE,
+                }),
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(run = %run.id, "a full outbox could not be counted: {e}"),
+        }
     }
 
     /// Starts the task that sends the outbox's mail, under the `scheduler`
@@ -259,10 +338,12 @@ impl<S: Store + 'static> Deployer<S> {
                 if !fresh {
                     held_since = deployer.hold_scheduler_lease().await.then_some(now);
                 }
-                if held_since.is_some()
-                    && let Err(e) = deployer.tick_outbox().await
-                {
-                    tracing::warn!("the outbox could not be looked at: {e}");
+                if let Some(held) = held_since {
+                    // No mail is sent once the lease may have lapsed.
+                    let until = (now + LOOK_BUDGET).min(held + crate::scheduler::LEASE_TTL);
+                    if let Err(e) = deployer.tick_outbox_until(until).await {
+                        tracing::warn!("the outbox could not be looked at: {e}");
+                    }
                 }
                 deployer
                     .inner
@@ -273,14 +354,20 @@ impl<S: Store + 'static> Deployer<S> {
         });
     }
 
-    /// One look at the outbox: the rows that are due, run by run.
+    /// One look at the outbox: the rows that are due, run by run, for at
+    /// most [`LOOK_BUDGET`].
     pub async fn tick_outbox(&self) -> Result<OutboxReport> {
+        self.tick_outbox_until(self.now() + LOOK_BUDGET).await
+    }
+
+    /// One look at the outbox that sends no mail after `until`: what is
+    /// left then waits for the next look, as it is.
+    async fn tick_outbox_until(&self, until: Millis) -> Result<OutboxReport> {
         let mut report = OutboxReport::default();
         let Some(mail) = self.mail() else {
             return Ok(report);
         };
-        let started = self.now();
-        let rows = self.inner.store.due_mail(started, BATCH).await?;
+        let rows = self.inner.store.due_mail(self.now(), BATCH).await?;
         // The rows of each run, in the order the runs came.
         let mut runs: Vec<(RunId, Vec<OutboxRow>)> = Vec::new();
         // The rows about commits that following gave up on.
@@ -295,46 +382,47 @@ impl<S: Store + 'static> Deployer<S> {
                 None => runs.push((run, vec![row])),
             }
         }
-        // Set once the server could not be reached: the rest wait.
-        let mut server_down = false;
-        let mut dropped: BTreeMap<SpaceId, (Option<RunId>, i64)> = BTreeMap::new();
+        let mut look = Look {
+            until,
+            server_down: false,
+            out_of_time: false,
+            dropped: BTreeMap::new(),
+            limited: HashSet::new(),
+        };
         for (run, rows) in runs {
-            if self.now() - started > LOOK_BUDGET {
+            if look.out_of_time || self.now() >= until {
                 break;
             }
             if let Err(e) = self
-                .mail_run(
-                    &mail,
-                    run,
-                    rows,
-                    &mut server_down,
-                    &mut dropped,
-                    &mut report,
-                )
+                .mail_run(&mail, run, rows, &mut look, &mut report)
                 .await
             {
                 tracing::warn!(%run, "the mail of a run could not be dealt with: {e}");
             }
         }
         for row in follows {
-            if self.now() - started > LOOK_BUDGET {
+            if look.out_of_time || self.now() >= until {
                 break;
             }
             let space = row.space_id;
-            if let Err(e) = self
-                .mail_follow(&mail, row, &mut server_down, &mut dropped, &mut report)
-                .await
-            {
+            if let Err(e) = self.mail_follow(&mail, row, &mut look, &mut report).await {
                 tracing::warn!(%space, "a mail about a followed commit could not be dealt with: {e}");
             }
         }
-        // One event per space and hour, from the look that first dropped.
-        let hour = hour_of(started);
-        for (space, (run, count)) in dropped {
+        // One event per space and hour: the hour in which the mails were
+        // dropped, as they were counted.
+        for ((space, hour), (run, count)) in look.dropped {
             let before = self
                 .inner
                 .store
-                .add_mail_count(Some(space), hour, 0, count)
+                .add_mail_count(
+                    Some(space),
+                    hour,
+                    MailCount {
+                        dropped: count,
+                        ..MailCount::default()
+                    },
+                )
                 .await?;
             if before.dropped == 0 {
                 self.event(
@@ -359,8 +447,7 @@ impl<S: Store + 'static> Deployer<S> {
         mail: &MailParts,
         run: RunId,
         mut rows: Vec<OutboxRow>,
-        server_down: &mut bool,
-        dropped: &mut BTreeMap<SpaceId, (Option<RunId>, i64)>,
+        look: &mut Look,
         report: &mut OutboxReport,
     ) -> Result<()> {
         let store = &self.inner.store;
@@ -371,9 +458,15 @@ impl<S: Store + 'static> Deployer<S> {
             let ids: Vec<_> = rows.iter().map(|r| r.id).collect();
             return Ok(store.delete_mail(&ids).await?);
         };
-        // Who has been dealt with already, by an earlier look.
-        let mut done: HashSet<String> = rows.iter().flat_map(|r| r.done.clone()).collect();
-        let mut given_up = rows.iter().map(|r| r.given_up).max().unwrap_or(0);
+        // Who has been dealt with already: kept on every row of the run,
+        // and written there after each mail.
+        let all = store.mail_of_run(run).await?;
+        let mut done: HashSet<String> = all.iter().flat_map(|r| r.done.clone()).collect();
+        let mut given_up = all.iter().map(|r| r.given_up).max().unwrap_or(0);
+        let save = |done: &HashSet<String>, given_up: i64| {
+            let list = sorted(done);
+            async move { store.mark_mail_done(run, &list, given_up).await }
+        };
         let rank = |row: &OutboxRow| Entry::parse(&row.entry).map_or(u8::MAX, |e| e.rank());
         rows.sort_by_key(rank);
         let url = self
@@ -382,10 +475,42 @@ impl<S: Store + 'static> Deployer<S> {
             .space_address(&PrimaryAddress::generated(space.name.as_str()))
             .url;
         for row in &rows {
-            let now = self.now();
-            let expired = now - row.created_at >= GIVE_UP_AFTER;
-            let targets = self.targets(mail, &space, row).await?;
+            let expired = self.now() - row.created_at >= GIVE_UP_AFTER;
+            let targets = match self.targets(mail, &space, row).await {
+                Ok(targets) => targets,
+                Err(e) => {
+                    tracing::warn!(
+                        space = %space.name, %run,
+                        "the recipients of a mail of a run could not be worked out: {e}"
+                    );
+                    if expired {
+                        // Too old: given up as one mail, since who it
+                        // names is not known.
+                        given_up += 1;
+                        report.given_up += 1;
+                        save(&done, given_up).await?;
+                        store.delete_mail(&[row.id]).await?;
+                    } else {
+                        let attempts = row.attempts + 1;
+                        let list = sorted(&done);
+                        store
+                            .postpone_mail(
+                                &[row.id],
+                                attempts,
+                                self.now() + backoff(attempts),
+                                &list,
+                                given_up,
+                            )
+                            .await?;
+                        report.postponed += 1;
+                    }
+                    continue;
+                }
+            };
             let mut pending = false;
+            // Set when the Hub's limit holds back the owner's failure mail
+            // until the next hour.
+            let mut next_hour: Option<Millis> = None;
             for target in targets {
                 let key = target.address.key();
                 if done.contains(&key) {
@@ -397,23 +522,44 @@ impl<S: Store + 'static> Deployer<S> {
                     report.given_up += 1;
                     continue;
                 }
-                if *server_down {
+                if look.server_down {
                     pending = true;
                     continue;
                 }
+                if self.now() >= look.until {
+                    look.out_of_time = true;
+                    break;
+                }
+                let now = self.now();
                 let hour = hour_of(now);
                 let hub = store.mail_count(None, hour).await?;
                 let here = store.mail_count(Some(space.id), hour).await?;
-                // A drop in this look means a limit was reached; it stays
-                // reached for the hour.
                 let over_hub = hub.sent >= i64::from(mail.per_hour);
-                let over_space = !target.exempt
-                    && (here.sent >= i64::from(mail.per_space_per_hour)
-                        || dropped.contains_key(&space.id));
-                if over_hub || over_space {
+                let drop = if target.exempt {
+                    // The owner already heard this many times this hour.
+                    here.exempt >= OWNER_FAILURES_PER_HOUR
+                } else {
+                    // A drop in this look means a limit was reached; it
+                    // stays reached for the hour.
+                    over_hub
+                        || here.sent >= i64::from(mail.per_space_per_hour)
+                        || look.limited.contains(&(space.id, hour))
+                };
+                if drop {
+                    if !target.exempt {
+                        look.limited.insert((space.id, hour));
+                    }
                     done.insert(key);
-                    dropped.entry(space.id).or_insert((Some(run), 0)).1 += 1;
+                    look.dropped
+                        .entry((space.id, hour))
+                        .or_insert((Some(run), 0))
+                        .1 += 1;
                     report.dropped += 1;
+                    continue;
+                }
+                if over_hub {
+                    // Never dropped for the Hub's limit: it waits.
+                    next_hour = Some(hour + HOUR);
                     continue;
                 }
                 let facts = MailFacts {
@@ -440,10 +586,23 @@ impl<S: Store + 'static> Deployer<S> {
                     Ok(_) => {
                         done.insert(key);
                         report.sent += 1;
-                        store.add_mail_count(None, hour, 1, 0).await?;
-                        if !target.exempt {
-                            store.add_mail_count(Some(space.id), hour, 1, 0).await?;
-                        }
+                        // Written at once: a Hub that stops now mails
+                        // nobody twice.
+                        save(&done, given_up).await?;
+                        let one = MailCount {
+                            sent: 1,
+                            ..MailCount::default()
+                        };
+                        store.add_mail_count(None, hour, one).await?;
+                        let here = if target.exempt {
+                            MailCount {
+                                exempt: 1,
+                                ..MailCount::default()
+                            }
+                        } else {
+                            one
+                        };
+                        store.add_mail_count(Some(space.id), hour, here).await?;
                     }
                     Err(error) if error.for_good => {
                         tracing::warn!(
@@ -453,29 +612,38 @@ impl<S: Store + 'static> Deployer<S> {
                         done.insert(key);
                         given_up += 1;
                         report.given_up += 1;
+                        save(&done, given_up).await?;
                     }
                     Err(error) => {
                         tracing::warn!(
                             space = %space.name, %run,
                             "a mail of a run could not be sent now: {}", error.message
                         );
-                        *server_down |= error.server;
+                        look.server_down |= error.server;
                         pending = true;
                     }
                 }
             }
+            if look.out_of_time {
+                // The row stays due as it is; the next look goes on.
+                break;
+            }
             if pending {
                 let attempts = row.attempts + 1;
-                let mut list: Vec<String> = done.iter().cloned().collect();
-                list.sort();
                 store
                     .postpone_mail(
                         &[row.id],
                         attempts,
                         self.now() + backoff(attempts),
-                        &list,
+                        &sorted(&done),
                         given_up,
                     )
+                    .await?;
+                report.postponed += 1;
+            } else if let Some(at) = next_hour {
+                // Not a failed try: the count of attempts stays.
+                store
+                    .postpone_mail(&[row.id], row.attempts, at, &sorted(&done), given_up)
                     .await?;
                 report.postponed += 1;
             } else {
@@ -483,22 +651,8 @@ impl<S: Store + 'static> Deployer<S> {
             }
         }
         // What the rows of the run that are left must know.
+        save(&done, given_up).await?;
         let left = store.mail_of_run(run).await?;
-        let mut list: Vec<String> = done.iter().cloned().collect();
-        list.sort();
-        for row in &left {
-            if row.done != list || row.given_up != given_up {
-                store
-                    .postpone_mail(
-                        &[row.id],
-                        row.attempts,
-                        row.next_attempt_at,
-                        &list,
-                        given_up,
-                    )
-                    .await?;
-            }
-        }
         if left.is_empty() && given_up > 0 {
             self.event(
                 "mail.send_failed",
@@ -516,30 +670,14 @@ impl<S: Store + 'static> Deployer<S> {
         &self,
         mail: &MailParts,
         row: OutboxRow,
-        server_down: &mut bool,
-        dropped: &mut BTreeMap<SpaceId, (Option<RunId>, i64)>,
+        look: &mut Look,
         report: &mut OutboxReport,
     ) -> Result<()> {
         let store = &self.inner.store;
         let Some(space) = store.space(row.space_id).await? else {
             return Ok(store.delete_mail(&[row.id]).await?);
         };
-        // The source owner, if they are still the space's owner or one of
-        // its collaborators, and want mail.
-        let owner: Option<UserId> = row.entry.parse().ok();
-        let mut to = None;
-        for role in [MailRole::Owner, MailRole::Collaborators] {
-            let found = mail.recipients.resolve(space.id, role).await?;
-            if let Some(found) = found.into_iter().find(|r| Some(r.user) == owner) {
-                to = Some(found.address);
-                break;
-            }
-        }
-        let Some(to) = to else {
-            return Ok(store.delete_mail(&[row.id]).await?);
-        };
         let commit = row.commit.clone().unwrap_or_default();
-        let now = self.now();
         let given_up = |report: &mut OutboxReport| {
             report.given_up += 1;
             self.event(
@@ -550,19 +688,62 @@ impl<S: Store + 'static> Deployer<S> {
                 json!({ "run": null, "commit": commit, "given_up": 1 }),
             );
         };
-        if now - row.created_at >= GIVE_UP_AFTER {
+        let expired = self.now() - row.created_at >= GIVE_UP_AFTER;
+        // The source owner, if they are still the space's owner or one of
+        // its collaborators, and want mail.
+        let owner: Option<UserId> = row.entry.parse().ok();
+        let mut to = None;
+        for role in [MailRole::Owner, MailRole::Collaborators] {
+            let found = match mail.recipients.resolve(space.id, role).await {
+                Ok(found) => found,
+                Err(e) => {
+                    tracing::warn!(
+                        space = %space.name,
+                        "the recipient of a mail about a followed commit could not be worked out: {e}"
+                    );
+                    if expired {
+                        given_up(report);
+                        return Ok(store.delete_mail(&[row.id]).await?);
+                    }
+                    let attempts = row.attempts + 1;
+                    store
+                        .postpone_mail(&[row.id], attempts, self.now() + backoff(attempts), &[], 0)
+                        .await?;
+                    report.postponed += 1;
+                    return Ok(());
+                }
+            };
+            if let Some(found) = found.into_iter().find(|r| Some(r.user) == owner) {
+                to = Some(found.address);
+                break;
+            }
+        }
+        let Some(to) = to else {
+            return Ok(store.delete_mail(&[row.id]).await?);
+        };
+        if expired {
             given_up(report);
             return Ok(store.delete_mail(&[row.id]).await?);
         }
-        if *server_down {
+        if look.server_down {
             report.postponed += 1;
             return Ok(());
         }
+        let now = self.now();
         let hour = hour_of(now);
-        if store.mail_count(None, hour).await?.sent >= i64::from(mail.per_hour) {
-            dropped.entry(space.id).or_insert((None, 0)).1 += 1;
+        let here = store.mail_count(Some(space.id), hour).await?;
+        if here.exempt >= OWNER_FAILURES_PER_HOUR {
+            look.dropped.entry((space.id, hour)).or_insert((None, 0)).1 += 1;
             report.dropped += 1;
             return Ok(store.delete_mail(&[row.id]).await?);
+        }
+        if store.mail_count(None, hour).await?.sent >= i64::from(mail.per_hour) {
+            // Never dropped for the Hub's limit: it waits.
+            store
+                .postpone_mail(&[row.id], row.attempts, hour + HOUR, &[], 0)
+                .await?;
+            report.postponed += 1;
+            return Ok(());
         }
         // What the deployment fetched, or else the source as it is.
         let fetched = match row.deployment_id {
@@ -594,8 +775,18 @@ impl<S: Store + 'static> Deployer<S> {
         match mail.sender.send(&message).await {
             Ok(_) => {
                 report.sent += 1;
-                store.add_mail_count(None, hour, 1, 0).await?;
+                // Deleted at once: a Hub that stops now mails nobody twice.
                 store.delete_mail(&[row.id]).await?;
+                let one = MailCount {
+                    sent: 1,
+                    ..MailCount::default()
+                };
+                store.add_mail_count(None, hour, one).await?;
+                let exempt = MailCount {
+                    exempt: 1,
+                    ..MailCount::default()
+                };
+                store.add_mail_count(Some(space.id), hour, exempt).await?;
             }
             Err(error) if error.for_good => {
                 tracing::warn!(
@@ -611,7 +802,7 @@ impl<S: Store + 'static> Deployer<S> {
                     space = %space.name,
                     "a mail about a followed commit could not be sent now: {}", error.message
                 );
-                *server_down |= error.server;
+                look.server_down |= error.server;
                 let attempts = row.attempts + 1;
                 store
                     .postpone_mail(&[row.id], attempts, now + backoff(attempts), &[], 0)
@@ -675,21 +866,17 @@ mod tests {
             RunTrigger::SelfAccess,
             RunTrigger::Retry,
         ] {
-            assert_eq!(
-                mail_kind(trigger, Succeeded, false),
-                Some(MailKind::Success)
-            );
+            assert_eq!(mail_kind(trigger, Succeeded), Some(MailKind::Success));
             for state in [Failed, TimedOut, Lost] {
-                assert_eq!(mail_kind(trigger, state, false), Some(MailKind::Failure));
-                assert_eq!(mail_kind(trigger, state, true), None);
+                assert_eq!(mail_kind(trigger, state), Some(MailKind::Failure));
             }
-            assert_eq!(mail_kind(trigger, Cancelled, false), None);
+            assert_eq!(mail_kind(trigger, Cancelled), None);
         }
         // The render of a deployment, or of a rollback: the person doing
         // it is watching.
         for trigger in [RunTrigger::Deploy, RunTrigger::Rollback] {
             for state in RunState::ALL {
-                assert_eq!(mail_kind(trigger, state, false), None);
+                assert_eq!(mail_kind(trigger, state), None);
             }
         }
     }
