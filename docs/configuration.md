@@ -158,6 +158,7 @@ The most a space may ask for, and the budget of the host.
 | `runs_per_space` | integer | `2` | Runs of one space at once, for a space with `concurrency = "allow"`. |
 | `run_queue` | integer | `10` | Runs of one space that may wait. A request beyond it is refused with `run.queue_full`. |
 | `run_timeout` | duration | `"6h"` | The longest `[job] run_timeout` a space may set. |
+| `schedule_firings_per_day` | integer | `288` | The most firings a schedule may have on any local day of the coming year. More is refused with `schedule.too_frequent`. From 1 to 1440. See [schedules.md](./schedules.md). |
 | `output_size` | size | `"1GiB"` | The largest output of a run that is published. Beyond it: `run.output_too_large`. |
 | `output_files` | integer | `50000` | The most files and directories in an output. |
 | `aliases_per_space` | integer | `5` | The most aliases one space may have. One more is refused with `conflict.address_limit`. See [addresses.md](./addresses.md). |

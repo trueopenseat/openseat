@@ -160,6 +160,9 @@ run runs.
 | `run_timeout` | duration | `"1h"` | The longest a run may take. Not more than the operator's `limits.run_timeout`. |
 | `concurrency` | `"skip"`, `"queue"` or `"allow"` | `"skip"` | What happens to a request while a run of the space is queued or running. |
 | `retries` | integer | `0` | How often a run that failed or was lost is tried again. At most 10. |
+| `schedule` | five cron fields | none | When the Hub starts a run by itself. See [schedules.md](./schedules.md). |
+| `timezone` | IANA zone name | `"UTC"` | The zone of `schedule`. |
+| `missed` | `"skip"` or `"run_once"` | `"skip"` | What happens to firings the Hub missed. |
 
 `concurrency`:
 
@@ -191,7 +194,8 @@ database, before it ended, and the retry does it again from the start.
 Check first whether the work is already done, or leave `retries` at `0`.
 
 These settings can be changed without a deployment, with
-`openseat settings set`. No render follows a change of settings.
+`openseat settings set`; the schedule with `openseat schedule`. No render
+follows a change of settings.
 
 ### The time limit and the Hub
 
@@ -437,7 +441,8 @@ an instance.
 
 ## Tokens for a scheduler
 
-A token with the scope `run:<space>` may start and cancel runs of that
+The Hub has a scheduler of its own: see [schedules.md](./schedules.md). An
+outside scheduler can start runs with a token instead. A token with the scope `run:<space>` may start and cancel runs of that
 space and read them. It may not deploy and may not change settings. It may
 not cancel the run of a deployment or a rollback; see above.
 

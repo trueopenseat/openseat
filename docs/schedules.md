@@ -1,0 +1,163 @@
+# Schedules
+
+A script or a document can run at set times. The schedule is a setting of
+the space, in the `[job]` table of the project file, and the Hub starts the
+runs itself. See [jobs.md](./jobs.md) for runs, and
+[project-file.md](./project-file.md#job) for the table.
+
+```toml
+[job]
+schedule = "0 7 * * 1-5"
+timezone = "Europe/Warsaw"
+missed = "skip"
+```
+
+This space runs at 07:00 Warsaw time from Monday to Friday.
+
+## The settings
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `schedule` | five cron fields | none | When the space runs: minute, hour, day of month, month, day of week. |
+| `timezone` | IANA zone name | `"UTC"` | The zone the fields are read in, such as `"Europe/Warsaw"` or `"America/New_York"`. |
+| `missed` | `"skip"` or `"run_once"` | `"skip"` | What happens to firings the Hub could not deal with in time. See [Missed firings](#missed-firings). |
+
+`timezone` and `missed` without `schedule` are refused with
+`schedule.invalid`. A service with a schedule is refused with
+`schedule.not_job`.
+
+## The fields
+
+| Field | Values |
+| --- | --- |
+| minute | `0`–`59` |
+| hour | `0`–`23` |
+| day of month | `1`–`31` |
+| month | `1`–`12`, or `jan`–`dec` |
+| day of week | `0`–`7` (`0` and `7` are Sunday), or `sun`–`sat` |
+
+*   A field is `*`, a number, a range `a-b`, a list of those separated by
+    commas, or `*` or a range with a step `/n`: `*/15`, `9-17/2`.
+*   Names are three English letters in any letter case, and only in their
+    own field.
+*   There is no seconds field and no year. `@daily` and the other `@`
+    words, `?`, `L`, `W` and `#` are refused with `schedule.invalid`.
+*   When both the day of month and the day of week are given, the space
+    runs on a day that matches either, as in cron. `0 7 */2 * 1` runs at
+    07:00 on odd days of the month and on every Monday.
+*   A schedule that never fires, such as `0 7 31 2 *`, is refused with
+    `schedule.invalid`.
+
+## How often
+
+A schedule may fire at most `limits.schedule_firings_per_day` times on any
+local day of the coming year: 288 by default, one every five minutes. `* * *
+* *` is refused with `schedule.too_frequent`; `*/5 * * * *` and `*/7 * * *
+*` are accepted. The operator sets the limit in
+[`hub.toml`](./configuration.md#limits). A schedule already set is not
+checked again when the operator lowers it.
+
+## Clocks that change
+
+Firing times are worked out on the local clock of the zone. The zone data is
+built into the Hub and is updated with its releases.
+
+| The local time | Hour field is a number or a list | Hour field is `*` or `*/n` |
+| --- | --- | --- |
+| does not exist that day (clocks went forward) | One firing, at the first instant after the skipped hour | No firing for the skipped times |
+| happens twice (clocks went back) | One firing, at the first time | A firing each time |
+
+So `30 2 * * *` in `Europe/Warsaw` runs once on both change days, and
+`*/15 * * * *` runs four times in every real hour.
+
+## Missed firings
+
+A firing that is more than 60 seconds old when the Hub looks at it is
+missed: the Hub was stopped, stalled, or its clock was set forward.
+
+*   With `missed = "skip"` none of them starts a run.
+*   With `missed = "run_once"` the newest of them starts one run.
+
+In both cases the event `schedule.firings_missed` says how many were missed
+and why: `late`, or `no_version` when the space had no active version.
+A firing is never started twice: not after a restart, and not when the
+clock is set back. If the clock is set back by more than an hour, the Hub
+records `schedule.clock_reset` and goes on from the new time.
+
+## Runs of a firing
+
+A firing starts a run with the trigger `schedule`, the firing time in
+`scheduled_for`, and the version active at that moment. `[job]
+concurrency` applies as to a request:
+
+*   `skip`: while a run of the space is queued or running, the firing
+    starts nothing and records `schedule.firing_refused` with the reason
+    `run.already_active`.
+*   `queue`: the run waits; with `limits.run_queue` runs waiting, the
+    firing starts nothing and records the reason `run.queue_full`.
+*   `allow`: the run starts, or waits for `limits.runs_per_space`.
+
+A scheduled run that fails is retried as `[job] retries` says. The retry has
+the trigger `retry` and no `scheduled_for`.
+
+A space without an active version starts nothing; its schedule shows the
+state `waiting`.
+
+## Changing it between deployments
+
+```bash
+openseat schedule "0 7 * * 1-5" --timezone Europe/Warsaw -s sales-report
+openseat schedule -s sales-report             # show it
+openseat schedule --pause -s sales-report
+openseat schedule --resume -s sales-report
+openseat schedule --clear -s sales-report
+```
+
+A schedule set with the command lasts until the next deployment, which takes
+the schedule from the project file, as with every setting. The command says
+so. A deployment that changes or removes the schedule writes a line in its
+log, and a rollback that does prints one. Both record the event
+`schedule.changed` with the old and the new schedule. To keep a schedule,
+put it in `openseat.toml`.
+
+Changing the fields or the zone starts the schedule afresh from that moment:
+no earlier firing is made up.
+
+`--pause` stops firings until `--resume`. Firings while paused are not made
+up afterwards and leave no event. A deployment keeps a pause.
+
+`openseat schedule` shows the fields, the zone, `missed`, the state
+(`active`, `paused` or `waiting`), the next five firing times with their
+offset from UTC, and the last firing that started a run. `openseat status`
+shows the schedule in one line, and `openseat runs show` the firing time of
+a scheduled run.
+
+## The API
+
+| Request | Scope | Answer |
+| --- | --- | --- |
+| `GET /api/v1/spaces/{name}/schedule` | `read` | `200` with the schedule, or `404` `schedule.not_set` |
+| `PUT /api/v1/spaces/{name}/schedule` | `deploy` | `200` with the schedule; `400` `schedule.invalid` or `schedule.too_frequent`; `409` `schedule.not_job` |
+| `DELETE /api/v1/spaces/{name}/schedule` | `deploy` | `204`, or `404` `schedule.not_set` |
+| `POST /api/v1/spaces/{name}/schedule/pause` | `deploy` | `200` with the schedule, or `404` `schedule.not_set` |
+| `POST /api/v1/spaces/{name}/schedule/resume` | `deploy` | as `pause` |
+
+Each needs the `collaborator` role on the space. The body of `PUT` is
+`{"schedule": "0 7 * * 1-5", "timezone": "Europe/Warsaw", "missed":
+"skip"}`; `timezone` and `missed` may be left out.
+
+## One Hub
+
+The scheduler runs in the Hub under the lease `scheduler`. A second Hub
+process on the same database does not start a firing a second time: dealing
+with a firing is one database update that succeeds only once.
+
+## What was tested
+
+The rules on this page are tested in
+`crates/openseat-types/src/schedule/tests.rs`,
+`crates/openseat-deploy/tests/scheduler.rs` (with a clock the tests move:
+a Hub stopped across firings, a clock set forward and back, two schedulers
+on one database), the store's conformance tests, and
+`crates/openseat-hub/tests/e2e_scheduler.rs` (the API and the CLI against a
+Hub whose clock is set to just before a firing).

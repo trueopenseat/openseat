@@ -184,6 +184,13 @@ For scripts and documents only; see [jobs.md](./jobs.md). A service with a
 | `run_timeout` | duration | `"1h"` | The longest a run may take. Greater than zero, and not more than the operator's `limits.run_timeout`. |
 | `concurrency` | `"skip"`, `"queue"` or `"allow"` | `"skip"` | What happens to a request for a run while one is queued or running: refuse it, let it wait, or run both. |
 | `retries` | integer | `0` | How often a run that failed or was lost is tried again. At most 10. |
+| `schedule` | five cron fields | none | When the Hub starts a run by itself, such as `"0 7 * * 1-5"`. See [schedules.md](./schedules.md). |
+| `timezone` | IANA zone name | `"UTC"` | The zone `schedule` is read in. Only with `schedule`. |
+| `missed` | `"skip"` or `"run_once"` | `"skip"` | Whether the newest of the firings the Hub missed starts a run. Only with `schedule`. |
+
+A service with `schedule`, `timezone` or `missed` is refused with
+`schedule.not_job`. A schedule set with `openseat schedule` lasts until the
+next deployment, which takes it from this table.
 
 A job does not use `[capacity]` or `[session]`. `[launch] command` is
 refused for a job. `[launch] env` and `[resources]` apply to its runs.

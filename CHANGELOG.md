@@ -941,6 +941,45 @@ the events and every answer the tests recorded).
   before any release: a development database already at version 8 does
   not match it and must be made again.
 
+### Stage 3a, milestone 1: the scheduler
+
+- A script or a document can run on a schedule: `schedule`, `timezone`
+  and `missed` in the `[job]` table. Five cron fields read in an IANA zone
+  (UTC by default); a step only on `*` or a range; three-letter month and
+  day names; `0` and `7` are Sunday; with both day fields restricted,
+  either matching fires. `@` words, `?`, `L`, `W`, `#` and a seconds field
+  are refused. See `docs/schedules.md`.
+- Clock changes: a fixed time that does not exist fires once at the first
+  instant after the gap, and one that happens twice fires once; `*` and
+  `*/n` in the hour field fire in real time. Zone data is built in.
+- New error codes `schedule.invalid`, `schedule.too_frequent` (`400`),
+  `schedule.not_job` (`409`) and `schedule.not_set` (`404`), from the plan
+  phase of a deployment and from the API alike.
+- `limits.schedule_firings_per_day` in `hub.toml` (default 288, from 1 to
+  1440): the most firings on any local day of the coming year.
+- Migration 9 (`0009_scheduler.sql`): the `schedules` table with each
+  schedule's mark and pause, and `runs.scheduled_for`. A firing moves the
+  mark and creates its run in one transaction, on the condition that the
+  mark is still earlier, so a restart or a second Hub process on the same
+  database does not start it twice.
+- The Hub's scheduler looks at every schedule each second under the lease
+  `scheduler`. A firing starts a run with the trigger `schedule` and
+  `scheduled_for`, under `[job] concurrency` as a request does; a refused
+  firing records `schedule.firing_refused`. Missed firings are skipped or,
+  with `missed = "run_once"`, the newest one runs; both record
+  `schedule.firings_missed`. A mark more than an hour ahead of the clock
+  records `schedule.clock_reset`. A failed scheduled run is retried as
+  `retries` says.
+- API: `GET`, `PUT` and `DELETE /api/v1/spaces/{name}/schedule`, and
+  `POST .../schedule/pause` and `.../schedule/resume`. Runs carry
+  `scheduled_for`.
+- CLI: `openseat schedule` shows, sets, clears, pauses and resumes a
+  schedule and says that the project file is the lasting place. `status`
+  shows the schedule, `runs show` the firing time, and `rollback` prints a
+  line when it changes the schedule. A deployment that changes or removes
+  a schedule writes a notice in its log; deployments, rollbacks and the
+  API record `schedule.changed`.
+
 ### Not in this state
 
 - Anything after the third milestone of stage 2b: schedules.

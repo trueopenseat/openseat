@@ -265,6 +265,9 @@ fn print_run(run: &Run) {
     println!("state:     {}", word(&run.state));
     println!("version:   {}", opt(run.version.as_ref()));
     println!("trigger:   {}", word(&run.trigger));
+    if let Some(at) = &run.scheduled_for {
+        println!("firing:    {at}");
+    }
     println!("attempt:   {}", run.attempt);
     if let Some(of) = run.retry_of {
         println!("retry of:  {of}");
