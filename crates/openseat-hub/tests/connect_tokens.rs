@@ -20,7 +20,7 @@ use openseat_hub::ext::{CONNECT, InnerClient};
 use openseat_hub::state::App;
 use openseat_hub::{api, listener, startup};
 use openseat_store::model::ServerRole;
-use openseat_store::repo::EventRepo;
+use openseat_store::repo::{EventRepo, UserRepo};
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
 use openseat_types::config::HubConfig;
 use std::collections::BTreeMap;
@@ -61,6 +61,8 @@ struct World {
     _stop: tokio::sync::watch::Sender<bool>,
     /// A token from a sign-in of `pat`, a publisher, just now.
     pat: String,
+    /// A token of the administrator.
+    admin: String,
 }
 
 /// A password exchanged for a token, replacing the one-time password.
@@ -127,20 +129,20 @@ impl World {
         );
         listener::install_crypto_provider();
         let clock = Arc::new(MovedClock::default());
-        let (app, pat) = runtime.block_on(async {
+        let (app, pat, admin) = runtime.block_on(async {
             let app = startup::build_with_clock(config, Some(metrics), clock.clone())
                 .await
                 .unwrap();
             let otp = app.auth.init_admin("admin", None).await.unwrap().password;
-            let admin = token_for(&app, "admin", &otp, true).await;
-            let admin = app.auth.authenticate_bearer(&admin, None).await.unwrap();
+            let admin_token = token_for(&app, "admin", &otp, true).await;
+            let admin = app.auth.authenticate_bearer(&admin_token, None).await.unwrap();
             let made = app
                 .auth
                 .create_user(&admin, "pat", None, ServerRole::Publisher)
                 .await
                 .unwrap();
             let pat = token_for(&app, "pat", &made.password, false).await;
-            (app, pat)
+            (app, pat, admin_token)
         });
         let (stop, stopping) = tokio::sync::watch::channel(false);
         let server = startup::server(&app);
@@ -158,6 +160,7 @@ impl World {
             meters,
             _stop: stop,
             pat,
+            admin,
         }
     }
 
@@ -498,6 +501,13 @@ fn registering_answers_as_connect_s_clients_expect() {
     // operation it became and the token, never the token's value.
     let records = w.events("extension.request");
     assert!(!records.is_empty());
+    // A wrong key's `401` is counted above, and not recorded.
+    assert!(
+        records
+            .iter()
+            .all(|e| e.detail["status"] != 401 && e.actor_id.is_some()),
+        "{records:?}"
+    );
     let text = serde_json::to_string(&records).unwrap();
     assert!(!text.contains(&key));
     let one = records.iter().find(|e| e.detail["status"] == 200).unwrap();
@@ -556,6 +566,12 @@ fn a_marked_request_reaches_only_the_inner_routes_whatever_its_token() {
         }
         let (status, _) = inner(&client, publisher, "GET", "/api/v1/users/me", &w.pat).await;
         assert_eq!(status, 200);
+        // A token that names nobody: on an inner route, `401` and no
+        // record; on another, the gate's `403`, recorded.
+        let (status, _) = inner(&client, publisher, "GET", "/api/v1/users/me", "ost_wrong").await;
+        assert_eq!(status, 401);
+        let (status, _) = inner(&client, publisher, "GET", "/api/v1/tokens", "ost_wrong").await;
+        assert_eq!(status, 403);
     });
     // The same token without the mark is served.
     for (method, path) in refused_paths {
@@ -571,7 +587,8 @@ fn a_marked_request_reaches_only_the_inner_routes_whatever_its_token() {
     // The audit record of an inner request has the publisher's address,
     // not the Hub's.
     let records = w.events("extension.request");
-    assert_eq!(records.len(), refused_paths.len() + 1);
+    assert_eq!(records.len(), refused_paths.len() + 2);
+    assert!(records.iter().all(|e| e.detail["status"] != 401));
     assert!(records.iter().all(|e| e.source_addr == Some(publisher)));
     assert!(
         records
@@ -579,7 +596,9 @@ fn a_marked_request_reaches_only_the_inner_routes_whatever_its_token() {
             .all(|e| e.detail["request_id"] == "outer-request")
     );
     let refusals = records.iter().filter(|e| e.detail["status"] == 403).count();
-    assert_eq!(refusals, refused_paths.len());
+    assert_eq!(refusals, refused_paths.len() + 1);
+    let anonymous = records.iter().find(|e| e.actor_id.is_none()).unwrap();
+    assert_eq!(anonymous.detail["status"], 403);
 }
 
 /// A browser's request: the cookies of `jar`, and for a form the Hub's own
@@ -900,4 +919,268 @@ fn rsconnect_add_registers_the_hub_where_rsconnect_python_is_installed() {
     assert!(!said.contains(&key), "{said}");
     let refused = run("aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09");
     assert!(!refused.status.success());
+}
+
+/// A Connect-form key for `pat`, made with `pat`'s recent sign-in.
+fn connect_key(w: &World, label: &str) -> String {
+    let made = w.api(
+        "POST",
+        "/api/v1/tokens",
+        &w.pat,
+        &format!(r#"{{"label":"{label}","form":"connect"}}"#),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    made.json()["value"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn publisher_s_preflight_requests_are_answered() {
+    let w = World::start(true);
+    let key = connect_key(&w, "publisher");
+    let json_type = |reply: &Reply| {
+        assert!(
+            reply
+                .header("content-type")
+                .is_some_and(|t| t.starts_with("application/json")),
+            "{:?}",
+            reply.headers
+        );
+    };
+    let applications = w.connect("GET", "/__api__/server_settings/applications", Some(&key));
+    assert_eq!(applications.status, 200, "{}", applications.text());
+    json_type(&applications);
+    // Public spaces are allowed by default.
+    assert_eq!(
+        applications.json()["access_types"],
+        serde_json::json!(["acl", "logged_in", "all"])
+    );
+    for path in [
+        "/__api__/server_settings/scheduler",
+        "/__api__/server_settings/scheduler/python-shiny",
+    ] {
+        let reply = w.connect("GET", path, Some(&key));
+        assert_eq!(reply.status, 200, "{path}: {}", reply.text());
+        json_type(&reply);
+        assert_eq!(reply.json()["max_processes"], 0, "{path}");
+    }
+    let python = w.connect("GET", "/__api__/v1/server_settings/python", Some(&key));
+    assert_eq!(python.status, 200, "{}", python.text());
+    json_type(&python);
+    assert_eq!(python.json()["installations"][0]["version"], "3.13");
+    assert_eq!(python.json()["api_enabled"], true);
+    for runtime in ["r", "quarto"] {
+        let reply = w.connect(
+            "GET",
+            &format!("/__api__/v1/server_settings/{runtime}"),
+            Some(&key),
+        );
+        assert_eq!(reply.status, 200, "{runtime}: {}", reply.text());
+        assert_eq!(reply.json()["installations"], serde_json::json!([]));
+        assert_eq!(reply.json()["status"]["usable"], false, "{runtime}");
+    }
+    // Publisher takes only a `404` of Connect's form for Node.js.
+    let nodejs = w.connect("GET", "/__api__/v1/server_settings/nodejs", Some(&key));
+    assert_eq!(nodejs.status, 404, "{}", nodejs.text());
+    assert_eq!(nodejs.json()["code"], 4);
+    json_type(&nodejs);
+    let integrations = w.connect("GET", "/__api__/v1/oauth/integrations", Some(&key));
+    assert_eq!(integrations.status, 200, "{}", integrations.text());
+    assert_eq!(integrations.json(), serde_json::json!([]));
+    // Each needs a key.
+    for path in [
+        "/__api__/server_settings/applications",
+        "/__api__/server_settings/scheduler",
+        "/__api__/v1/server_settings/python",
+        "/__api__/v1/server_settings/nodejs",
+        "/__api__/v1/oauth/integrations",
+    ] {
+        let reply = w.connect("GET", path, None);
+        assert_eq!(reply.status, 401, "{path}");
+        assert_eq!(reply.json()["code"], 30, "{path}");
+    }
+    // The account as the clients read it.
+    let user = w.connect("GET", "/__api__/v1/user", Some(&key));
+    json_type(&user);
+    assert_eq!(user.json()["confirmed"], true);
+    assert_eq!(user.json()["locked"], false);
+}
+
+#[test]
+fn a_hub_token_is_taken_as_a_key_under_the_extension() {
+    let w = World::start(true);
+    // `rsconnect` and `rsconnect-python` take any key: an `ost_` token
+    // works in `Authorization: Key` under `/__api__`.
+    assert!(w.pat.starts_with("ost_"));
+    let user = w.connect("GET", "/__api__/v1/user", Some(&w.pat));
+    assert_eq!(user.status, 200, "{}", user.text());
+    assert_eq!(user.json()["username"], "pat");
+    let current = w.connect("GET", "/__api__/users/current", Some(&w.pat));
+    assert_eq!(current.status, 200, "{}", current.text());
+    assert!(current.json()["id"].is_i64());
+}
+
+#[test]
+fn a_connect_key_is_refused_at_a_space() {
+    let w = World::start(true);
+    let key = connect_key(&w, "laptop");
+    let made = w.api(
+        "POST",
+        "/api/v1/spaces",
+        &w.pat,
+        r#"{"name":"demo","type":"fastapi"}"#,
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    // A private space, called as Connect's content is: the key is not
+    // looked up, so the space is not opened and its application is not
+    // reached.
+    let host = format!("demo.apps.test:{}", w.port);
+    for authorization in [format!("Bearer {key}"), format!("Key {key}")] {
+        let reply = http(
+            w.port,
+            "GET",
+            &host,
+            "/",
+            &[
+                ("Authorization", authorization.as_str()),
+                ("Accept", "application/json"),
+            ],
+            None,
+        );
+        assert_eq!(reply.status, 401, "{authorization}: {}", reply.text());
+        assert!(!reply.text().contains(&key));
+    }
+}
+
+#[test]
+fn a_disabled_account_s_key_and_an_expired_key_get_the_same_401() {
+    let w = World::start(true);
+    let wrong = w.connect(
+        "GET",
+        "/__api__/v1/user",
+        Some("aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09"),
+    );
+    assert_eq!(wrong.status, 401);
+    // A key of an account that is then disabled.
+    let dee_key = w.runtime.block_on(async {
+        let admin = w.app.auth.authenticate_bearer(&w.admin, None).await.unwrap();
+        let made = w
+            .app
+            .auth
+            .create_user(&admin, "dee", None, ServerRole::Publisher)
+            .await
+            .unwrap();
+        token_for(&w.app, "dee", &made.password, false).await
+    });
+    let made = w.api(
+        "POST",
+        "/api/v1/tokens",
+        &dee_key,
+        r#"{"label":"dee","form":"connect"}"#,
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    let dee_connect = made.json()["value"].as_str().unwrap().to_owned();
+    assert_eq!(
+        w.connect("GET", "/__api__/v1/user", Some(&dee_connect))
+            .status,
+        200
+    );
+    w.runtime.block_on(async {
+        let admin = w.app.auth.authenticate_bearer(&w.admin, None).await.unwrap();
+        let dee = w.app.store.user_by_name("dee").await.unwrap().unwrap();
+        w.app
+            .auth
+            .update_user(
+                &admin,
+                dee.id,
+                dee.revision,
+                openseat_auth::admin::UserChange {
+                    email: None,
+                    role: None,
+                    disabled: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+    });
+    let disabled = w.connect("GET", "/__api__/v1/user", Some(&dee_connect));
+    assert_eq!(disabled.status, 401, "{}", disabled.text());
+    assert_eq!(disabled.json(), wrong.json());
+
+    // A key past its expiry.
+    let made = w.api(
+        "POST",
+        "/api/v1/tokens",
+        &w.pat,
+        r#"{"label":"short","form":"connect","expires_at":"2000-01-01T00:00:00Z"}"#,
+    );
+    assert_eq!(made.status, 400, "an expiry in the past is refused");
+    let key = connect_key(&w, "ninety");
+    assert_eq!(
+        w.connect("GET", "/__api__/v1/user", Some(&key)).status,
+        200
+    );
+    w.advance(91 * DAY);
+    let expired = w.connect("GET", "/__api__/v1/user", Some(&key));
+    assert_eq!(expired.status, 401, "{}", expired.text());
+    assert_eq!(expired.json(), wrong.json());
+    // Neither left an audit record of its refusal.
+    assert!(
+        w.events("extension.request")
+            .iter()
+            .all(|e| e.detail["status"] != 401)
+    );
+}
+
+#[test]
+fn the_account_page_offers_lifetimes_within_the_maximum_and_shows_last_use() {
+    let w = World::start(true);
+    let mut jar = sign_in(&w, "/auth/account");
+    let form = browse(
+        &w,
+        &mut jar,
+        "GET",
+        "/auth/account/connect-tokens/new",
+        None,
+    )
+    .text();
+    assert!(form.contains("<option value=\"90\" selected>"), "{form}");
+    assert!(form.contains("<option value=\"365\">"), "{form}");
+    assert!(form.contains("200 bytes"), "{form}");
+    // Only the lifetimes offered are taken.
+    let refused = browse(
+        &w,
+        &mut jar,
+        "POST",
+        "/auth/account/connect-tokens",
+        Some("label=x&expires=400&space="),
+    );
+    assert_eq!(refused.status, 400, "{}", refused.text());
+    // A label of more than 200 bytes, though of fewer characters.
+    let long = "%C3%A9".repeat(101);
+    let refused = browse(
+        &w,
+        &mut jar,
+        "POST",
+        "/auth/account/connect-tokens",
+        Some(&format!("label={long}&expires=30&space=")),
+    );
+    assert_eq!(refused.status, 400, "{}", refused.text());
+    assert!(refused.text().contains("200 bytes"), "{}", refused.text());
+    // Unused, then used.
+    let key = connect_key(&w, "desk");
+    let page = browse(&w, &mut jar, "GET", "/auth/account", None).text();
+    assert!(page.contains("<dt>Last used</dt><dd>Never</dd>"), "{page}");
+    assert_eq!(
+        w.connect("GET", "/__api__/v1/user", Some(&key)).status,
+        200
+    );
+    let page = browse(&w, &mut jar, "GET", "/auth/account", None).text();
+    assert!(page.contains("desk"), "{page}");
+    assert!(!page.contains("<dd>Never</dd>"), "{page}");
+    // An expired one is not listed.
+    w.advance(91 * DAY);
+    let mut jar = sign_in(&w, "/auth/account");
+    let page = browse(&w, &mut jar, "GET", "/auth/account", None).text();
+    assert!(!page.contains("desk"), "{page}");
+    assert!(page.contains("You have none"), "{page}");
 }

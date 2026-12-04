@@ -3147,6 +3147,18 @@ pub async fn user_numbers_token_forms_and_sign_in_times<S: Store>(store: &S) {
     let second = store.user_number(bob.id).await.unwrap().unwrap();
     assert!(first >= 1 && second > first, "{first} {second}");
     assert_eq!(store.user_number(UserId::new()).await.unwrap(), None);
+    // The list gives each user with its number.
+    let listed: Vec<(String, Option<i64>)> = store
+        .list_users_numbered()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(u, n)| (u.name, n))
+        .collect();
+    assert_eq!(
+        listed,
+        [("ada".to_owned(), Some(first)), ("bob".to_owned(), Some(second))]
+    );
     // A number is never given again, even after its user is gone.
     let stored = store.user(bob.id).await.unwrap().unwrap();
     store.delete_user(bob.id, stored.revision).await.unwrap();

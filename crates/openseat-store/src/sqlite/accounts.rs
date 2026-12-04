@@ -99,6 +99,16 @@ impl UserRepo for SqliteStore {
             .collect()
     }
 
+    async fn list_users_numbered(&self) -> StoreResult<Vec<(User, Option<i64>)>> {
+        sqlx::query("SELECT * FROM users ORDER BY name")
+            .fetch_all(&self.readers)
+            .await
+            .map_err(map_error)?
+            .iter()
+            .map(|row| Ok((user_from(row)?, get(row, "number")?)))
+            .collect()
+    }
+
     async fn update_user(&self, user: &User) -> StoreResult<User> {
         let done = sqlx::query(
             "UPDATE users SET updated_at = ?, revision = revision + 1, name = ?, email = ?,

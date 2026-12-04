@@ -17,6 +17,10 @@ use std::net::IpAddr;
 pub const DEFAULT_TOKEN_LIFE: Millis = 30 * DAY;
 /// How long a token of Posit Connect's form lives when no expiry is given.
 pub const DEFAULT_CONNECT_TOKEN_LIFE: Millis = 90 * DAY;
+/// How far beyond `auth.token_max_lifetime` an asked expiry may lie and
+/// still be clamped to the maximum rather than refused: the client that
+/// turns `--expires 365d` into a time reads its own clock.
+pub const EXPIRY_SLACK: Millis = 5 * 60_000;
 pub(crate) const MAX_LABEL_BYTES: usize = 200;
 /// The most characters of a label that the requester of a sign-in gives.
 pub(crate) const MAX_GIVEN_LABEL_CHARS: usize = MAX_LABEL_BYTES / 4;
@@ -204,7 +208,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if label.is_empty() || label.len() > MAX_LABEL_BYTES || label.chars().any(is_invisible) {
             return Err(Error::new(
                 ErrorCode::RequestInvalid,
-                "Give the token a label of 1 to 200 characters that says what it is for.",
+                "Give the token a label of 1 to 200 bytes (as many letters of plain ASCII, fewer \
+                 of others) that says what it is for.",
             ));
         }
         if new.scopes.is_empty() {
@@ -214,11 +219,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
             ));
         }
         // A default beyond `auth.token_max_lifetime` is cut to it; a time
-        // the person gave is refused.
+        // the person gave is refused, unless it is within the slack.
         let expires_at = new
             .expires_at
             .unwrap_or(now + DEFAULT_TOKEN_LIFE.min(self.max_token_life()));
-        self.check_expiry(expires_at)?;
+        let expires_at = self.check_expiry(expires_at)?;
         let owner = match new.user {
             Some(other) if other != actor.user.id => {
                 if !is_admin(actor) {
@@ -269,8 +274,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(issued)
     }
 
-    /// Refuses an expiry in the past or beyond `auth.token_max_lifetime`.
-    fn check_expiry(&self, expires_at: Millis) -> Result<()> {
+    /// The expiry a new token gets: an expiry in the past is refused; one
+    /// beyond `auth.token_max_lifetime` by at most [`EXPIRY_SLACK`] is
+    /// clamped to the maximum, since a client computes `--expires 365d` on
+    /// its own clock; one further ahead is refused.
+    fn check_expiry(&self, expires_at: Millis) -> Result<Millis> {
         let now = self.now();
         if expires_at <= now {
             return Err(invalid(
@@ -278,14 +286,18 @@ impl<S: Store + Clone + 'static> Auth<S> {
             ));
         }
         let max = self.max_token_life();
-        if expires_at - now > max {
-            return Err(invalid(&format!(
-                "The expiry is too far ahead: this Hub's tokens live at most {} days \
-                 (`auth.token_max_lifetime`). Give an earlier one.",
-                max / DAY
-            )));
+        let latest = now.saturating_add(max);
+        if expires_at <= latest {
+            return Ok(expires_at);
         }
-        Ok(())
+        if expires_at - latest <= EXPIRY_SLACK {
+            return Ok(latest);
+        }
+        Err(invalid(&format!(
+            "The expiry is too far ahead: this Hub's tokens live at most {} days \
+             (`auth.token_max_lifetime`). Give an earlier one.",
+            max / DAY
+        )))
     }
 
     /// Creates a token of Posit Connect's form for the actor (§7). Its
@@ -313,7 +325,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let label = new.label.trim();
         if label.is_empty() || label.len() > MAX_LABEL_BYTES || label.chars().any(is_invisible) {
             return Err(invalid(
-                "Give the token a label of 1 to 200 characters that says what it is for.",
+                "Give the token a label of 1 to 200 bytes (as many letters of plain ASCII, fewer \
+                 of others) that says what it is for.",
             ));
         }
         if new.user.is_some_and(|other| other != actor.user.id) {
@@ -342,7 +355,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let expires_at = new
             .expires_at
             .unwrap_or(now + DEFAULT_CONNECT_TOKEN_LIFE.min(self.max_token_life()));
-        self.check_expiry(expires_at)?;
+        let expires_at = self.check_expiry(expires_at)?;
         recent_sign_in(actor, now)?;
         for scope in &scopes {
             let (needed, space) = match scope {

@@ -1251,6 +1251,39 @@ async fn an_expired_token_is_refused_as_expired() {
 }
 
 #[tokio::test]
+async fn an_expiry_just_beyond_the_maximum_is_clamped_and_one_further_is_refused() {
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let alice = hub.principal(&alice).await;
+    let new = |expires_at| NewToken {
+        label: "ci".into(),
+        scopes: vec![TokenScope::Read],
+        expires_at: Some(expires_at),
+        user: None,
+    };
+    // `auth.token_max_lifetime` is a year by default. A client whose clock
+    // runs a few minutes ahead asks for a little more.
+    let max = hub.now() + 365 * DAY;
+    for asked in [max, max + 1, max + crate::token::EXPIRY_SLACK] {
+        let issued = hub.auth.create_token(&alice, new(asked)).await.unwrap();
+        assert_eq!(issued.token.expires_at, max, "{asked}");
+    }
+    let err = hub
+        .auth
+        .create_token(&alice, new(max + crate::token::EXPIRY_SLACK + 1))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RequestInvalid);
+    // An earlier expiry is kept as it was asked.
+    let issued = hub
+        .auth
+        .create_token(&alice, new(hub.now() + 10 * DAY))
+        .await
+        .unwrap();
+    assert_eq!(issued.token.expires_at, hub.now() + 10 * DAY);
+}
+
+#[tokio::test]
 async fn a_token_cannot_grant_what_it_or_its_user_lacks() {
     let hub = hub().await;
     let root = hub.user("root", ServerRole::Admin).await;

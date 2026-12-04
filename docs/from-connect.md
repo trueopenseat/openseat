@@ -163,8 +163,8 @@ openseat tokens create --connect --label rstudio-laptop
 | | |
 | --- | --- |
 | Scopes | `deploy` by default; or `read` and `deploy:<space>` with `--space <name>` or the page's space field. Nothing else. |
-| Expiry | 90 days by default; at most the operator's `auth.token_max_lifetime`, a year by default. |
-| Made by | Its user only, after a sign-in within the last 15 minutes: `openseat login` for the CLI, a sign-in in the browser for the page. |
+| Expiry | 90 days by default; at most the operator's `auth.token_max_lifetime`, a year by default. The account page offers 30, 90 and 365 days within that maximum, and the maximum itself. |
+| Made by | Its user only, after a sign-in within the last 15 minutes: `openseat login` for the CLI, a sign-in in the browser for the page. An account linked to an OpenID Connect provider signs in again there, and the provider is asked to ask for the password again (`prompt=login`, `max_age=0`). |
 | Works | Only under `/__api__`, and only while the extension is on. Anywhere else, at `/api/v1`, on the Hub's pages or at a space, it is refused with `401 auth.invalid_credentials`. |
 | Revoked | `openseat tokens revoke <id>`, or the Revoke button on the account page. |
 | Shown | Once, when it is made. |
@@ -210,6 +210,7 @@ session is never read under `/__api__`.
 | `GET /__api__/server_settings` | The same with a key and without: a Connect version of `2025.05.0`. |
 | `GET /__api__/v1/user`, `/__api__/users/current`, `/__api__/me` | Your account. `users/current` and `me` give your account's number as `id`; it never changes. |
 | `GET /__api__/server_settings/applications`, `/scheduler`, `/v1/server_settings/python`, `/r`, `/quarto`, `/v1/oauth/integrations` | What Publisher reads before a deployment: fixed values, and the operator's interpreters. |
+| `GET /__api__/v1/server_settings/nodejs` | `404` in Connect's form (code `4`): the Hub runs no Node.js content, and Publisher takes only this answer for that. |
 | `POST /__api__/tokens` | `501`, with the steps to register a token. |
 | Anything else | `501` in Connect's form, naming the request. |
 
@@ -217,5 +218,6 @@ A key that is missing, wrong, revoked or expired gets the same `401`, and
 a thing that does not exist or that you may not see gets the same `404`.
 The Hub counts the requests by route in the metric
 `openseat.connect.requests`, and records each request the extension makes
-of the Hub's API in the event `extension.request`, with the token's id and
-your address.
+of the Hub's API for a known caller, or that the Hub refuses to the
+extension, in the event `extension.request`, with the token's id and your
+address. A wrong, revoked or expired key is counted in the metric only.

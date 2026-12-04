@@ -81,9 +81,10 @@ pub fn inner_route(method: &http::Method, path: &str) -> Option<&'static Route> 
 }
 
 /// The gate of the Hub's API: a marked request reaches only the inner
-/// routes; any other is `403` `auth.forbidden`. Each marked request leaves
-/// an audit record with the extension, the operation, the client's
-/// address, the request id and the token's id.
+/// routes; any other is `403` `auth.forbidden`. A marked request whose
+/// caller was resolved, and one the gate refused, leaves an audit record
+/// with the extension, the operation, the client's address, the request
+/// id and the token's id.
 pub async fn gate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response<Body> {
     let Some(mark) = request.extensions().get::<InnerMark>().cloned() else {
         return next.run(request).await;
@@ -103,6 +104,12 @@ pub async fn gate(State(app): State<Arc<App>>, request: Request, next: Next) -> 
         ),
     };
     let caller = mark.caller.lock().map(|c| *c).unwrap_or(None);
+    // A request whose token resolved to nobody, a wrong or expired key, is
+    // counted in the extension's metric only: recording each would let
+    // anyone fill the event log.
+    if caller.is_none() && route.is_some() {
+        return response;
+    }
     let operation = match route {
         Some(r) => format!("{} {}", r.method, r.path),
         None => format!("{method} (not an inner route)"),

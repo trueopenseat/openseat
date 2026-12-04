@@ -6,7 +6,7 @@
 //! Approve grants anything, and the `admin` scope needs a fresh sign-in by
 //! a user who holds the `admin` role.
 
-use crate::accounts::{Callback, ProviderStart, seconds};
+use crate::accounts::{Callback, ProviderStart};
 use crate::flow::Reauthentication;
 use crate::limit::{client_net, client_prefix, counted_addr};
 use crate::local::{FREE_FAILURES, POLICY, delay_after, throttled};
@@ -539,13 +539,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             ));
         }
         let now = self.now();
-        let fresh = identity.auth_time.is_some_and(|at| {
-            // A time no clock can show is not a recent one.
-            seconds(now).checked_sub(at).is_some_and(|age| {
-                (-(crate::oidc::CLOCK_LEEWAY / SECOND)..=FRESH_SIGN_IN / SECOND).contains(&age)
-            })
-        });
-        if !fresh {
+        if !crate::accounts::signed_in_just_now(identity.auth_time, now) {
             return Err(refused(
                 "The provider did not sign you in again just now, so the `admin` scope was not \
                  granted. Start again from the code page and sign in at the provider when asked.",

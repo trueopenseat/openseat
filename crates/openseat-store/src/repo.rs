@@ -106,6 +106,11 @@ pub trait UserRepo: Send + Sync {
     fn user_number(&self, id: UserId) -> impl Future<Output = StoreResult<Option<i64>>> + Send;
     /// All accounts, ordered by name.
     fn list_users(&self) -> impl Future<Output = StoreResult<Vec<User>>> + Send;
+    /// All accounts, ordered by name, each with its number, read in one
+    /// query.
+    fn list_users_numbered(
+        &self,
+    ) -> impl Future<Output = StoreResult<Vec<(User, Option<i64>)>>> + Send;
     /// Stores `user` if its `revision` is the stored one. Returns the row as
     /// stored, with the next revision.
     fn update_user(&self, user: &User) -> impl Future<Output = StoreResult<User>> + Send;
