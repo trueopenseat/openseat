@@ -499,8 +499,23 @@ fn a_space_without_a_type_takes_one_from_its_first_deployment() {
     );
     assert_eq!(refused.status, 409, "{}", refused.text());
     assert_eq!(code(&refused), "space.no_type");
+    // A run waits for a type too, and does not say "a service".
+    let refused = w.api(&alice, "POST", "/api/v1/spaces/report/runs", None);
+    assert_eq!(refused.status, 409, "{}", refused.text());
+    assert_eq!(code(&refused), "space.no_type");
+    assert!(!refused.text().contains("service"), "{}", refused.text());
     let titled = w.patch(&alice, "report", r#"{"title": "The report"}"#);
     assert_eq!(titled.status, 200, "{}", titled.text());
+
+    // Its page says it has no type yet, and that nothing was deployed.
+    let id = created["id"].as_str().unwrap().to_owned();
+    let jar = w.browser_sign_in("alice");
+    let shown = w.page("GET", &format!("/auth/spaces/{id}"), Some(&jar));
+    assert_eq!(shown.status, 200, "{}", shown.text());
+    let text = shown.text();
+    assert!(text.contains("none yet"), "{text}");
+    assert!(text.contains("None yet."), "{text}");
+    assert!(!text.contains("service"), "{text}");
 
     // The first deployment, from a held archive, gives it its type.
     let reply = w.upload(&alice, "report", "test", &script_archive());
@@ -830,6 +845,27 @@ fn several_secrets_change_in_one_change_or_not_at_all() {
     assert_eq!(ended["state"], "succeeded", "{ended}");
     assert_eq!(names(), ["API_KEY", "TOKEN"]);
     assert_eq!(revision(), before + 1);
+
+    // One name that is not set, to remove: the change succeeds and
+    // changes nothing.
+    let reply = w.api(
+        &alice,
+        "PUT",
+        "/api/v1/spaces/report/secrets",
+        Some(r#"{"unset": ["NOT_SET"]}"#),
+    );
+    assert_eq!(reply.status, 202, "{}", reply.text());
+    let id = reply.json()["id"].as_str().unwrap().to_owned();
+    let ended = w.until_over(&alice, &format!("/api/v1/changes/{id}"), "change");
+    assert_eq!(ended["state"], "succeeded", "{ended}");
+    assert_eq!(revision(), before + 1);
+
+    // At most 100 names.
+    let many: Vec<String> = (0..101).map(|n| format!("S{n}")).collect();
+    let body = serde_json::json!({ "unset": many }).to_string();
+    let refused = w.api(&alice, "PUT", "/api/v1/spaces/report/secrets", Some(&body));
+    assert_eq!(refused.status, 400, "{}", refused.text());
+    assert_eq!(code(&refused), "request.invalid");
 }
 
 #[test]

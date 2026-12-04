@@ -234,8 +234,6 @@ async fn events_are_read_forward_from_an_id_and_a_time() {
     assert_eq!(kinds(since), ["e3", "e4"]);
 }
 
-/// A database as stage 1 left it: migration 1 only, with rows in the
-/// tables migration 2 rebuilds and in tables that refer to them.
 /// Undoes the twelfth migration as far as the upgrade tests need: the
 /// columns and tables it added go; `deployments.bundle_id` stays nullable.
 /// What migration 13 added, removed again.
@@ -260,6 +258,8 @@ const UNDO_12: [&str; 9] = [
     "DELETE FROM schema_migrations WHERE number = 12",
 ];
 
+/// A database as stage 1 left it: migration 1 only, with rows in the
+/// tables migration 2 rebuilds and in tables that refer to them.
 async fn stage_1_database(path: &std::path::Path) {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
@@ -1038,6 +1038,33 @@ async fn a_database_of_stage_3a_keeps_its_deployments_through_the_twelfth_migrat
     for sql in UNDO_13.into_iter().chain(UNDO_12) {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
+    // A deployment of a run's document, and one that following started
+    // from a Git source: the columns of later stages are carried over.
+    let (space_id, newest): (String, String) =
+        sqlx::query_as("SELECT space_id, id FROM deployments ORDER BY id DESC LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let run = openseat_types::id::RunId::new().to_string();
+    sqlx::query(
+        "INSERT INTO runs (id, created_at, updated_at, revision, space_id, version_id,
+            version_number, trigger, attempt, state, node_id)
+         VALUES (?, 1, 1, 1, ?, 'v', 1, 'request', 1, 'succeeded', 'node')",
+    )
+    .bind(&run)
+    .bind(&space_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE deployments SET run_id = ?, source_repository = 'https://git.test/a.git',
+            source_ref = 'main', source_commit = 'abc123', trigger = 'follow' WHERE id = ?",
+    )
+    .bind(&run)
+    .bind(&newest)
+    .execute(&pool)
+    .await
+    .unwrap();
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
@@ -1045,10 +1072,23 @@ async fn a_database_of_stage_3a_keeps_its_deployments_through_the_twelfth_migrat
     assert_eq!(sales.external, None);
     let deployments = store.list_deployments(sales.id, None, 10).await.unwrap();
     assert!(!deployments.is_empty());
-    for d in deployments {
+    for d in &deployments {
         assert!(d.bundle_id.is_some());
         assert_eq!(d.foreign_bundle_id, None);
         assert!(!d.keep_settings);
     }
+    let followed = deployments
+        .iter()
+        .find(|d| d.id.to_string() == newest)
+        .expect("the newest deployment");
+    assert_eq!(followed.run_id.map(|r| r.to_string()), Some(run));
+    assert_eq!(
+        followed.trigger,
+        openseat_types::api::deployments::DeploymentTrigger::Follow
+    );
+    let source = followed.source.as_ref().expect("its source");
+    assert_eq!(source.repository, "https://git.test/a.git");
+    assert_eq!(source.git_ref, "main");
+    assert_eq!(source.commit, "abc123");
     assert!(store.list_foreign_bundles().await.unwrap().is_empty());
 }

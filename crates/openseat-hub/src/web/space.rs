@@ -188,7 +188,9 @@ async fn details(app: &App, space: &model::Space) -> String {
         let lines: Vec<String> = app
             .deployer
             .logs()
-            .read(newest.id, 0)
+            // Phases and the result are a few records more than the lines
+            // shown; only the end of the file is read.
+            .tail(newest.id, LOG_LINES_SHOWN + 64)
             .into_iter()
             .filter_map(|record| match record.event {
                 DeploymentLogEvent::Line(line) => Some(line.text),

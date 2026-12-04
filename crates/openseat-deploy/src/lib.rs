@@ -249,6 +249,16 @@ pub(crate) struct Inner<S> {
     pub(crate) follow_working: watch::Sender<usize>,
     /// The converters of foreign bundles, one per format (stage 3b).
     pub(crate) converters: Mutex<Vec<Arc<dyn openseat_types::foreign::ForeignConverter>>>,
+    /// Held while held archives are stored, claimed, expired, dropped or
+    /// swept, while a deployment takes its space's lock, and while the
+    /// clean-up deletes a space without a type (stage 3b). Never taken
+    /// before a space's gate.
+    pub(crate) holding: tokio::sync::Mutex<()>,
+    /// The held archives that deployments waiting for their space's lock
+    /// name, with how many wait for each (stage 3b).
+    pub(crate) claimed: foreign::Counts<openseat_types::id::ForeignBundleId>,
+    /// The uploads of foreign bundles in progress, per space (stage 3b).
+    pub(crate) held_uploads: foreign::Counts<SpaceId>,
 }
 
 /// Deployments, changes and retention for one Hub. Cheap to clone.
@@ -262,6 +272,18 @@ impl<S> Clone for Deployer<S> {
             inner: Arc::clone(&self.inner),
         }
     }
+}
+
+/// `space.no_type`: the space has no type yet, so it is neither a service
+/// nor a job; its kind is only a placeholder (stage 3b).
+pub fn no_type_yet(space: &Space) -> Error {
+    Error::new(
+        ErrorCode::SpaceNoType,
+        format!(
+            "Space `{}` has no type yet. Deploy to it first; its first deployment gives it a type.",
+            space.name
+        ),
+    )
 }
 
 pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -305,6 +327,9 @@ impl<S: Store + 'static> Deployer<S> {
                 follow_look: tokio::sync::Mutex::new(()),
                 follow_working: watch::channel(0).0,
                 converters: Mutex::new(Vec::new()),
+                holding: tokio::sync::Mutex::new(()),
+                claimed: foreign::Counts::default(),
+                held_uploads: foreign::Counts::default(),
             }),
         }
     }

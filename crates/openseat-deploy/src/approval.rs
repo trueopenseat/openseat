@@ -71,9 +71,15 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A digest of the space's own settings.
+/// A digest of the space's own settings. `[compat]` is left out: it
+/// changes what the proxy tells the application, not what the owner's
+/// token may reach, and a deployment from a foreign bundle sets it with
+/// the version (stage 3b). Without it the digest is what it was before
+/// `[compat]` existed.
 pub fn settings_digest(settings: &SpaceSettings) -> String {
-    let text = serde_json::to_string(settings).expect("settings serialise to JSON");
+    let mut settings = settings.clone();
+    settings.compat = Default::default();
+    let text = serde_json::to_string(&settings).expect("settings serialise to JSON");
     hex(&Sha256::digest(text.as_bytes()))
 }
 
@@ -321,6 +327,17 @@ mod tests {
     use openseat_store::model::SpaceKind;
     use openseat_types::id::{SpaceId, UserId};
     use openseat_types::project::Visibility;
+
+    #[test]
+    fn the_compat_table_is_no_part_of_the_approved_settings() {
+        let plain = SpaceSettings::default();
+        let mut identity = plain.clone();
+        identity.compat.connect_identity = Some(true);
+        assert_eq!(settings_digest(&plain), settings_digest(&identity));
+        let mut more = plain.clone();
+        more.capacity.max_instances = Some(3);
+        assert_ne!(settings_digest(&plain), settings_digest(&more));
+    }
 
     fn space(owner: UserId) -> Space {
         Space {

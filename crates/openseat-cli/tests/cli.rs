@@ -1484,6 +1484,16 @@ fn a_secret_is_read_from_standard_input_and_never_shown_or_passed_as_an_argument
     )
     .expect(1);
     assert!(ran.stderr.contains("settings.reserved_name"), "{ran:#?}");
+    // One malformed name is the Hub's error, as before the batch.
+    let before = mock.requests().len();
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["secrets", "set", "1BAD", "-s", "demo"]),
+        "v\n",
+    )
+    .expect(1);
+    assert!(ran.stderr.contains("settings.invalid"), "{ran:#?}");
+    assert_eq!(mock.requests().len(), before);
 }
 
 #[test]

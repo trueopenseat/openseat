@@ -2956,32 +2956,87 @@ pub async fn foreign_bundles<S: Store>(store: &S) {
         uploaded_by: ada.id,
         expires_at: T0 + n + 3_600_000,
     };
+    const MAX: usize = 3;
     let one = held(1);
-    assert_eq!(store.put_foreign_bundle(&one).await.unwrap(), None);
+    assert_eq!(store.put_foreign_bundle(&one, &[], MAX).await.unwrap(), []);
     // A repeat replaces nothing.
-    assert_eq!(store.put_foreign_bundle(&one).await.unwrap(), None);
+    assert_eq!(store.put_foreign_bundle(&one, &[], MAX).await.unwrap(), []);
     assert_eq!(
         store.foreign_bundle(one.id).await.unwrap(),
         Some(one.clone())
     );
+    // The same person's next upload replaces the first.
     let two = held(2);
     assert_eq!(
-        store.put_foreign_bundle(&two).await.unwrap(),
-        Some(one.clone())
+        store.put_foreign_bundle(&two, &[], MAX).await.unwrap(),
+        std::slice::from_ref(&one)
     );
     assert_eq!(store.foreign_bundle(one.id).await.unwrap(), None);
     assert_eq!(
-        store.held_foreign_bundle(sales.id).await.unwrap(),
-        Some(two.clone())
+        store.held_foreign_bundles(sales.id).await.unwrap(),
+        std::slice::from_ref(&two)
     );
     assert_eq!(
         store.list_foreign_bundles().await.unwrap(),
         std::slice::from_ref(&two)
     );
+    // Another person's upload replaces none of them.
+    let bea = user("bea");
+    store.insert_user(&bea).await.unwrap();
+    let theirs = ForeignBundle {
+        uploaded_by: bea.id,
+        ..held(5)
+    };
+    assert_eq!(
+        store.put_foreign_bundle(&theirs, &[], MAX).await.unwrap(),
+        []
+    );
+    // One that a deployment needs is kept beside the next.
+    let next = held(6);
+    assert_eq!(
+        store
+            .put_foreign_bundle(&next, &[two.id], MAX)
+            .await
+            .unwrap(),
+        []
+    );
+    assert_eq!(
+        store.held_foreign_bundles(sales.id).await.unwrap(),
+        [two.clone(), theirs.clone(), next.clone()]
+    );
+    // Full: a third person cannot add one, and nothing changes.
+    let cleo = user("cleo");
+    store.insert_user(&cleo).await.unwrap();
+    let full = ForeignBundle {
+        uploaded_by: cleo.id,
+        ..held(7)
+    };
+    assert_eq!(
+        store.put_foreign_bundle(&full, &[], MAX).await,
+        Err(StoreError::InProgress)
+    );
+    assert_eq!(store.held_foreign_bundles(sales.id).await.unwrap().len(), 3);
+    // The same person replaces every one of theirs that is not kept.
+    let last = held(8);
+    assert_eq!(
+        store.put_foreign_bundle(&last, &[], MAX).await.unwrap(),
+        [two.clone(), next.clone()]
+    );
+    assert_eq!(
+        store.held_foreign_bundles(sales.id).await.unwrap(),
+        [theirs.clone(), last.clone()]
+    );
+    // `two` is put back for the deployment below.
+    store
+        .put_foreign_bundle(&two, &[last.id], MAX)
+        .await
+        .unwrap();
+    assert!(store.delete_foreign_bundle(last.id).await.unwrap());
+    assert!(store.delete_foreign_bundle(theirs.id).await.unwrap());
     let mut nowhere = held(3);
     nowhere.space_id = SpaceId::new();
     assert_eq!(
-        store.put_foreign_bundle(&nowhere).await,
+        store.put_foreign_bundle(&nowhere, &[], MAX).await,
         Err(StoreError::NotFound)
     );
 
@@ -3022,7 +3077,7 @@ pub async fn foreign_bundles<S: Store>(store: &S) {
         expires_at: T0 + 90_000_000,
         ..held(4)
     };
-    store.put_foreign_bundle(&late).await.unwrap();
+    store.put_foreign_bundle(&late, &[], MAX).await.unwrap();
     // The space remembers its last upload, without a new revision.
     let stored = store.space(sales.id).await.unwrap().unwrap();
     assert_eq!(stored.updated_at, late.created_at);

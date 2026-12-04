@@ -1103,6 +1103,58 @@ Departures from the design, where it was silent or simpler was safer:
 - `/__api__/content/{guid}/` and the content requests are left to the next
   piece.
 
+#### Changed after the review
+
+- `openseat secrets set` with one malformed name fails with
+  `settings.invalid` again, as before the batch. With several names, a
+  malformed one is a usage error (exit 2), since it is most likely a value
+  given as an argument.
+- A space without a type answers `409 space.no_type` to a run, a schedule,
+  mail and attaching an integration as its owner, instead of calling
+  itself a service. A deployment that fails before a typeless space has a
+  type is counted with the content type `none` in the metrics.
+- `/auth/spaces/<id>` reads only the end of the newest deployment's log.
+- The `convert` phase: a path in the archive's description that cannot be
+  in a bundle, and a link named among the files kept, refuse the archive
+  with `deploy.bundle_rejected` and a message for the publisher, instead of
+  `deploy.interrupted` or an internal error. A conversion that takes too
+  long fails with the new code `foreign.convert_timeout`, not
+  `plan.script_limit`.
+- The batch secret request goes through the batch's own rules whatever the
+  number of names: `{"unset": ["X"]}` with `X` not set succeeds instead of
+  replacing the instances and then failing with `request.not_found`. A
+  batch that only removes secrets that are not set changes nothing,
+  replaces no instance and approves nothing. One request names at most 100
+  secrets (`400 request.invalid`). The single-secret routes keep their
+  strict answers.
+- `[compat]` describes the bundle, not the owner's choice: a deployment
+  from a foreign bundle takes it from the generated project file even with
+  `keep_settings`, so a Connect publish to a space first deployed with the
+  Hub's CLI turns `connect_identity` on. An ordinary deployment with
+  `keep_settings` keeps it. `[compat]` is no part of the settings the
+  owner approves: it changes only what the proxy tells the application.
+- Held archives: a space holds one per uploader, so a collaborator's upload
+  no longer replaces the archive another person's deployment is about to
+  use. A person's new upload replaces only their own, and never one that a
+  deployment not yet over names, nor one that a deployment waiting for the
+  space's lock (`--wait`) names. A space holds at most 8; the next upload
+  is refused with `409 deploy.in_progress`. The clean-up keeps an expired
+  archive while a deployment needs it. Migration 0012 no longer makes
+  `foreign_bundles.space_id` unique.
+- The `convert` phase records the stored bundle on the deployment before it
+  deletes the held archive, so a restart at any moment leaves either the
+  archive or a deployment that names its bundle. Files under `held/` that
+  no row names (left by a crash) are deleted at start, and by the clean-up
+  once five minutes old; unfinished uploads and conversions there an hour
+  old go too.
+- The clean-up of spaces without a type looks at each space again under
+  its lock, keeps one with a deployment not over, an unexpired or claimed
+  archive, or an upload under way, and reports a space it cannot delete
+  and goes on with the others.
+- `docs/upgrade.md` says that a client of an earlier release cannot read a
+  space without a type (`kind` empty) or a deployment without a bundle
+  (`bundle_id` null, state `converting`): upgrade the client with the Hub.
+
 ### Stage 3a, milestone 3: following a branch
 
 - A space can follow its Git source: `openseat source set ... --follow`

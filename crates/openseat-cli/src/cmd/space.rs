@@ -847,7 +847,7 @@ enum SecretsCommand {
     /// change; from standard input, one line holds each value, in order.
     Set {
         /// The variables' names.
-        #[arg(required = true, value_name = "NAME", value_parser = secret_name)]
+        #[arg(required = true, value_name = "NAME")]
         names: Vec<String>,
         #[command(flatten)]
         space: SpaceArg,
@@ -870,21 +870,23 @@ enum SecretsCommand {
     },
 }
 
-/// A name that is no variable name is a usage error, so that a value given
-/// by mistake as an argument is refused before anything is sent.
-fn secret_name(name: &str) -> std::result::Result<String, String> {
+/// With several names, one that is no variable name is a usage error,
+/// so that a value given by mistake as an argument is refused before
+/// anything is read or sent. A single name is checked as before, with
+/// `settings.invalid`.
+fn check_several_names(names: &[String]) -> Result<()> {
     // Only the shape: the Hub's other rules, such as reserved names, are
     // checked later with their own error.
-    let well_formed = name.bytes().next().is_some_and(|b| !b.is_ascii_digit())
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    if well_formed {
-        Ok(name.to_owned())
-    } else {
-        Err(
-            "not a variable name: use letters, digits and `_`, not starting with a digit; \
-             a value is never an argument"
-                .to_owned(),
-        )
+    let malformed = names.iter().find(|name| {
+        !(name.bytes().next().is_some_and(|b| !b.is_ascii_digit())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    });
+    match malformed {
+        Some(_) => Err(Failure::usage(
+            "not a variable name among the names: use letters, digits and `_`, not starting \
+             with a digit; a value is never an argument",
+        )),
+        None => Ok(()),
     }
 }
 
@@ -1016,6 +1018,7 @@ pub fn secrets(ctx: &Ctx, args: SecretsArgs) -> Result<()> {
         } => {
             let name = space.name()?;
             if names.len() > 1 {
+                check_several_names(&names)?;
                 return set_secrets(ctx, &name, &names, force.force, &wait);
             }
             let secret = names[0].clone();

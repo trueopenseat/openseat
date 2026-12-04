@@ -297,6 +297,23 @@ stage 1 and runs those commands against the Hub of the checkout, with the
 only that run shows it for a given commit. A client of stage 1 cannot read
 a Hub in `host` mode (see [host-mode.md](./host-mode.md)).
 
+Upgrade the `openseat` client together with a Hub of stage 3b. A client
+of an earlier release cannot read two answers of it, and stops with "the
+server's answer could not be read ... the server and this CLI may be of
+different releases":
+
+- A list of spaces, or a space, that has no type yet (one made by a
+  Connect client before its first deployment, or with `POST /spaces`
+  without a type): its `kind` is the empty text, which the older client
+  does not know. One such space makes `openseat list` fail as a whole.
+- A deployment from a foreign bundle that has no bundle yet: its
+  `bundle_id` is `null` while it converts, and stays `null` when its
+  conversion failed; its state `converting` and phase `convert` are new
+  too. The older client reads a deployment it did not start itself only
+  with `openseat deploy --follow <id>`, which fails on such a deployment.
+
+The Hub's answers keep this form; only a client of this release reads them.
+
 ## If the upgrade fails
 
 The Hub refuses to start on a data directory written by a newer release: the

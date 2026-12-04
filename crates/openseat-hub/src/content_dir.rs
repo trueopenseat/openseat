@@ -335,6 +335,8 @@ pub async fn space_kinds(app: &App) -> Result<BTreeMap<String, String>, String> 
         .map_err(|e| format!("the spaces cannot be read from the database: {e}"))?;
     Ok(spaces
         .into_iter()
+        // A space without a type has only a placeholder kind.
+        .filter(|space| space.has_type())
         .map(|space| {
             let kind = match space.kind {
                 SpaceKind::Job => "job",

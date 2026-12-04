@@ -18,7 +18,9 @@ pub const PUT: Route = Route::new(Method::Put, "/api/v1/spaces/{name}/secrets/{s
 /// `PUT /spaces/{name}/secrets`. `collaborator`, scope `deploy`. Body
 /// [`SecretBatch`]: several secrets set and removed as one change. Answers
 /// `202` with a [`super::changes::Change`] of kind `secrets`. A name that
-/// may not be set refuses the whole request.
+/// may not be set refuses the whole request, as do more than 100 names.
+/// Removing a secret that is not set is no error, also as the only name;
+/// a change that only does that replaces no instance.
 pub const BATCH: Route = Route::new(Method::Put, "/api/v1/spaces/{name}/secrets");
 
 /// `DELETE /spaces/{name}/secrets/{secret}`. `collaborator`, scope

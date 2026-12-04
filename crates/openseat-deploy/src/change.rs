@@ -35,6 +35,8 @@ use tokio::sync::watch;
 /// How many finished changes are remembered with their full error.
 const KNOWN_CHANGES: usize = 2048;
 const CAS_ATTEMPTS: usize = 8;
+/// The most secrets one batch request may name, set and removed together.
+pub const MAX_BATCH_SECRETS: usize = 100;
 
 /// The answer to a settings change.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,6 +70,9 @@ enum Work {
     Secret {
         changes: Vec<(SecretChange, Option<String>)>,
         force: bool,
+        /// The batch of stage 3b: removing a secret that is not set is no
+        /// error, whatever the number of names.
+        batch: bool,
     },
     Rollback {
         version: Box<Version>,
@@ -285,8 +290,18 @@ impl<S: Store + 'static> Deployer<S> {
                     Work::Rollback { .. } => Some(crate::approval::Part::Version),
                     _ => None,
                 };
-                let outcome = self.apply(&change, work).await;
+                // A batch that only removes secrets that are not set
+                // changes nothing: no instance is replaced, and nothing is
+                // approved.
+                let work = self.without_absent_removals(change.space_id, work).await;
+                let nothing = matches!(&work, Work::Secret { changes, .. } if changes.is_empty());
+                let outcome = if nothing {
+                    Ok(())
+                } else {
+                    self.apply(&change, work).await
+                };
                 if outcome.is_ok()
+                    && !nothing
                     && let Some(part) = part
                 {
                     self.record_change_approval(&change, part).await;
@@ -403,16 +418,20 @@ impl<S: Store + 'static> Deployer<S> {
                 )
                 .await
             }
-            Work::Secret { changes, force } => {
+            Work::Secret {
+                changes,
+                force,
+                batch,
+            } => {
                 let Some(version) = version else {
-                    self.store_secrets(space.id, &changes).await?;
+                    self.store_secrets(space.id, &changes, batch).await?;
                     return Ok(());
                 };
                 let startup = self.startup_timeout(&space.settings, &version)?;
                 if force {
                     // Revoking a leaked secret: the stored value changes
                     // whatever becomes of the instances.
-                    self.store_secrets(space.id, &changes).await?;
+                    self.store_secrets(space.id, &changes, batch).await?;
                     let Some(spec) = self.wanted_spec(space.id).await? else {
                         return Ok(());
                     };
@@ -434,7 +453,7 @@ impl<S: Store + 'static> Deployer<S> {
                     .await?;
                 let handle = inner.dispatcher.set_spec(space.id, spec, Gate::ReadyFirst);
                 self.rollout(space.id, handle, startup).await?;
-                let stored = self.store_secrets(space.id, &changes).await;
+                let stored = self.store_secrets(space.id, &changes, batch).await;
                 match stored {
                     Ok(revision) if revision == next_revision => Ok(()),
                     // Stored under another revision than the instances
@@ -535,8 +554,8 @@ impl<S: Store + 'static> Deployer<S> {
                     .await?;
                 Ok(())
             }
-            Work::Secret { changes, .. } => {
-                self.store_secrets(space.id, &changes).await?;
+            Work::Secret { changes, batch, .. } => {
+                self.store_secrets(space.id, &changes, batch).await?;
                 Ok(())
             }
             // The next run is told the new address.
@@ -925,6 +944,7 @@ impl<S: Store + 'static> Deployer<S> {
                     Some(value.to_owned()),
                 )],
                 force,
+                batch: false,
             },
         )
         .await
@@ -946,6 +966,16 @@ impl<S: Store + 'static> Deployer<S> {
             return Err(Error::new(
                 ErrorCode::RequestInvalid,
                 "name at least one secret to set or to remove",
+            ));
+        }
+        if set.len().saturating_add(unset.len()) > MAX_BATCH_SECRETS {
+            return Err(Error::new(
+                ErrorCode::RequestInvalid,
+                format!(
+                    "the request names {} secrets; one request may name at most \
+                     {MAX_BATCH_SECRETS}. Send the rest in another request",
+                    set.len().saturating_add(unset.len())
+                ),
             ));
         }
         for (name, value) in set {
@@ -999,26 +1029,66 @@ impl<S: Store + 'static> Deployer<S> {
             space_id,
             user,
             ChangeKind::Secrets,
-            Work::Secret { changes, force },
+            Work::Secret {
+                changes,
+                force,
+                batch: true,
+            },
         )
         .await
     }
 
-    /// Stores the secret changes of one change: one as it always was, and
-    /// several together.
+    /// Stores the secret changes of one change: one of the single-secret
+    /// routes as it always was, strictly, and a batch together, where
+    /// removing a secret that is not set is no error.
     async fn store_secrets(
         &self,
         space: SpaceId,
         changes: &[(SecretChange, Option<String>)],
+        batch: bool,
     ) -> std::result::Result<i64, StoreError> {
         let store = &self.inner.store;
         match changes {
-            [(change, _)] => store.change_secret(space, change, self.now()).await,
+            [(change, _)] if !batch => store.change_secret(space, change, self.now()).await,
             _ => {
                 let rows: Vec<SecretChange> =
                     changes.iter().map(|(change, _)| change.clone()).collect();
                 store.change_secrets(space, &rows, self.now()).await
             }
+        }
+    }
+
+    /// A batch without its removals of secrets that are not set. Read
+    /// under the space's gate, so that nothing changes the secrets in
+    /// between. Any other work is returned as it is.
+    async fn without_absent_removals(&self, space: SpaceId, work: Work) -> Work {
+        let Work::Secret {
+            changes,
+            force,
+            batch: true,
+        } = work
+        else {
+            return work;
+        };
+        // When the secrets cannot be read, the store decides as before.
+        let Ok(stored) = self.inner.store.list_secrets(space).await else {
+            return Work::Secret {
+                changes,
+                force,
+                batch: true,
+            };
+        };
+        let changes = changes
+            .into_iter()
+            .filter(|(change, _)| match change {
+                SecretChange::Delete { name } => stored.iter().any(|s| &s.name == name),
+                SecretChange::Set { .. } => true,
+            })
+            .collect();
+        Work::Secret {
+            changes,
+            force,
+            batch: true,
         }
     }
 
@@ -1048,6 +1118,7 @@ impl<S: Store + 'static> Deployer<S> {
                     None,
                 )],
                 force,
+                batch: false,
             },
         )
         .await
@@ -1425,14 +1496,14 @@ impl<S: Store + 'static> Deployer<S> {
     }
 }
 
-/// One instance per user needs a user: a public space is open to visitors
-/// who are not signed in, and there is nobody to start their instance for.
 fn secret_name(change: &SecretChange) -> &str {
     match change {
         SecretChange::Set { name, .. } | SecretChange::Delete { name } => name,
     }
 }
 
+/// One instance per user needs a user: a public space is open to visitors
+/// who are not signed in, and there is nobody to start their instance for.
 pub(crate) fn per_user_needs_sign_in(identity: Identity, visibility: Visibility) -> Result<()> {
     if identity == Identity::Start && visibility == Visibility::Public {
         return Err(Error::new(

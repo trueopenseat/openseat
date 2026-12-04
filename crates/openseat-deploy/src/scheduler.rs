@@ -130,6 +130,9 @@ fn not_set(space: &Space) -> Error {
 }
 
 fn not_job(space: &Space) -> Error {
+    if !space.has_type() {
+        return crate::no_type_yet(space);
+    }
     Error::new(
         ErrorCode::ScheduleNotJob,
         format!(

@@ -1449,6 +1449,40 @@ async fn a_run_given_up_while_its_unit_may_still_run_is_not_retried_and_publishe
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_without_a_type_becomes_a_document_rendered_by_its_first_deployment() {
+    let hub = Hub::new().await;
+    hub.deployer.start_runner();
+    let space = hub
+        .deployer
+        .ensure_space_with(
+            &"report".parse().unwrap(),
+            "",
+            None,
+            None,
+            hub.user,
+            Some("Report".to_owned()),
+        )
+        .await
+        .unwrap()
+        .0;
+    assert!(!space.has_type());
+    let project = job_project("report", "quarto", "");
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("report.html", "<p>one</p>")]));
+    let deployment = hub
+        .deploy(space.id, &document_files(&project, "# One\n"))
+        .await;
+    let space = hub.reload(space.id).await;
+    assert_eq!(space.content_type, "quarto");
+    assert_eq!(space.kind, openseat_store::model::SpaceKind::Job);
+    let run = hub.deployer.run(deployment.run_id.unwrap()).await.unwrap();
+    assert_eq!(run.trigger, RunTrigger::Deploy);
+    assert_eq!(run.state, RunState::Succeeded);
+    assert_eq!(page(&hub, space.id, "report.html"), "<p>one</p>");
+    assert_eq!(state(&hub, space.id).await, SpaceState::Ready);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_document_is_rendered_by_its_deployment_and_served_when_it_succeeds() {
     let hub = Hub::new().await;
     let space = job_space(&hub, "report", "quarto").await;

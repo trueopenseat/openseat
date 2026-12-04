@@ -617,13 +617,15 @@ pub async fn one_external_name_claimed_by_many<S: Store + Clone + 'static>(store
     assert_eq!(ids.len(), 1 + WRITERS / 2, "the numbers are distinct");
 }
 
-/// Many uploads to one space at once: it holds exactly one, and each
-/// replaced one is reported once (stage 3b).
+/// Many uploads to one space at once by two people: it holds exactly one
+/// of each, and each replaced one is reported once (stage 3b).
 pub async fn one_held_bundle_under_many_uploads<S: Store + Clone + 'static>(store: &S) {
     use crate::model::ForeignBundle;
     use openseat_types::id::ForeignBundleId;
     let owner = user("owner");
     store.insert_user(&owner).await.unwrap();
+    let other = user("other");
+    store.insert_user(&other).await.unwrap();
     let sales = space("sales", &owner);
     store.insert_space(&sales).await.unwrap();
     let mut uploads = Vec::new();
@@ -635,12 +637,12 @@ pub async fn one_held_bundle_under_many_uploads<S: Store + Clone + 'static>(stor
             space_id: sales.id,
             format: "connect".to_owned(),
             size: 1,
-            uploaded_by: owner.id,
+            uploaded_by: if n % 2 == 0 { owner.id } else { other.id },
             expires_at: T0 + 3_600_000,
         };
         uploads.push(tokio::spawn(async move {
             store
-                .put_foreign_bundle(&held)
+                .put_foreign_bundle(&held, &[], 8)
                 .await
                 .map(|old| (held.id, old))
         }));
@@ -650,12 +652,13 @@ pub async fn one_held_bundle_under_many_uploads<S: Store + Clone + 'static>(stor
     for upload in uploads {
         let (id, old) = upload.await.unwrap().unwrap();
         put.push(id);
-        replaced.extend(old.map(|o| o.id));
+        replaced.extend(old.into_iter().map(|o| o.id));
     }
     let held = store.list_foreign_bundles().await.unwrap();
-    assert_eq!(held.len(), 1);
-    // Every upload but the one held was replaced, once.
-    replaced.push(held[0].id);
+    assert_eq!(held.len(), 2);
+    assert_ne!(held[0].uploaded_by, held[1].uploaded_by);
+    // Every upload but the ones held was replaced, once.
+    replaced.extend(held.iter().map(|h| h.id));
     replaced.sort_unstable();
     put.sort_unstable();
     assert_eq!(replaced, put);

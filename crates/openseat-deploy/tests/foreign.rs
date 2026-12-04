@@ -77,11 +77,23 @@ impl ForeignConverter for TestConverter {
                 "there is no manifest.json",
             ));
         }
+        // An archive with a file `identity` asks for the viewer's identity
+        // in the project file the converter writes.
+        let add_files = if files.iter().any(|f| f.path == "identity") {
+            vec![(
+                "openseat.toml".to_owned(),
+                b"schema_version = 1\n[space]\nname = \"x\"\ntype = \"fastapi\"\n\
+                  [compat]\nconnect_identity = true\n"
+                    .to_vec(),
+            )]
+        } else {
+            Vec::new()
+        };
         Ok(Conversion {
             content_type: "fastapi".into(),
             type_settings: BTreeMap::new(),
             interpreter: None,
-            add_files: Vec::new(),
+            add_files,
             keep_files: files
                 .iter()
                 .map(|f| f.path.clone())
@@ -165,13 +177,17 @@ fn phases(hub: &Hub, id: DeploymentId) -> Vec<Phase> {
 }
 
 async fn other_user(hub: &Hub) -> UserId {
+    named_user(hub, "bob").await
+}
+
+async fn named_user(hub: &Hub, name: &str) -> UserId {
     let now = hub.now();
     let user = User {
         id: UserId::new(),
         created_at: now,
         updated_at: now,
         revision: 1,
-        name: "bob".into(),
+        name: name.into(),
         email: None,
         role: ServerRole::Publisher,
         password_hash: Some("x".into()),
@@ -485,4 +501,298 @@ async fn a_typeless_space_with_a_deployment_in_progress_is_kept() {
     assert!(hub.store.space(space.id).await.unwrap().is_some());
     let deployments = hub.store.list_deployments(space.id, None, 5).await.unwrap();
     assert_eq!(deployments.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_bundle_brings_its_compat_table_even_with_kept_settings() {
+    let hub = with_converter(None).await;
+    let space = hub.space("sales").await;
+    // First deployed with the Hub's own CLI, without `[compat]`, and a
+    // setting changed since.
+    let first = project("sales", "[capacity]\nmax_instances = 2\n");
+    hub.deploy(space.id, &fastapi_files(&first, MAIN_PY)).await;
+    let mut space = hub.reload(space.id).await;
+    assert_eq!(space.settings.compat.connect_identity, None);
+    space.settings.capacity.max_instances = Some(3);
+    hub.store.update_space(&space).await.unwrap();
+
+    // A Connect publish keeps the settings and takes `[compat]`.
+    let held = hub
+        .deployer
+        .hold_archive(
+            space.id,
+            FORMAT,
+            &connect_archive(&[("./identity", "")]),
+            hub.user,
+        )
+        .await
+        .unwrap();
+    let begun = hub
+        .deployer
+        .create_deployment_of(
+            space.id,
+            DeployFrom::Foreign(held.id),
+            hub.user,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(
+        ended.state,
+        DeploymentState::Succeeded,
+        "{:?}",
+        hub.deployer.deployment_error(&ended)
+    );
+    let space = hub.reload(space.id).await;
+    assert_eq!(space.settings.compat.connect_identity, Some(true));
+    assert_eq!(space.settings.capacity.max_instances, Some(3));
+
+    // An ordinary deployment with kept settings keeps `[compat]` as well.
+    let bundle = hub.upload(space.id, &fastapi_files(&first, MAIN_PY)).await;
+    let begun = hub
+        .deployer
+        .create_deployment_of(space.id, DeployFrom::Bundle(bundle), hub.user, false, true)
+        .await
+        .unwrap();
+    assert_eq!(hub.finish(begun.id).await.state, DeploymentState::Succeeded);
+    let space = hub.reload(space.id).await;
+    assert_eq!(space.settings.compat.connect_identity, Some(true));
+    assert_eq!(space.settings.capacity.max_instances, Some(3));
+
+    // Without kept settings the project file's tables win, `[compat]`
+    // among them.
+    hub.deploy(space.id, &fastapi_files(&first, MAIN_PY)).await;
+    let space = hub.reload(space.id).await;
+    assert_eq!(space.settings.compat.connect_identity, None);
+    assert_eq!(space.settings.capacity.max_instances, Some(2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_uploader_holds_one_archive_and_one_a_deployment_needs_is_kept() {
+    let door = Door::closed();
+    let hub = with_converter(Some(door.clone())).await;
+    let space = typeless(&hub, "sales", Some("Sales")).await;
+    let archive = connect_archive(&[]);
+    let mine = hub
+        .deployer
+        .hold_archive(space.id, FORMAT, &archive, hub.user)
+        .await
+        .unwrap();
+    // A collaborator's upload replaces only their own.
+    let bob = other_user(&hub).await;
+    let theirs = hub
+        .deployer
+        .hold_archive(space.id, FORMAT, &archive, bob)
+        .await
+        .unwrap();
+    hub.deployer
+        .held_for(space.id, mine.id, hub.user)
+        .await
+        .unwrap();
+    let begun = hub
+        .deployer
+        .create_deployment_of(
+            space.id,
+            DeployFrom::Foreign(mine.id),
+            hub.user,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    hub.until("the conversion to begin", || async { door.entered() == 1 })
+        .await;
+    // While it is converted, its uploader's next upload keeps it.
+    let next = hub
+        .deployer
+        .hold_archive(space.id, FORMAT, &archive, hub.user)
+        .await
+        .unwrap();
+    assert!(hub.layout.held(space.id, mine.id).exists());
+    assert_eq!(
+        hub.store
+            .held_foreign_bundles(space.id)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // The space holds at most eight; the ninth person is told so.
+    for n in 0..5 {
+        let user = named_user(&hub, &format!("user{n}")).await;
+        hub.deployer
+            .hold_archive(space.id, FORMAT, &archive, user)
+            .await
+            .unwrap();
+    }
+    let late = named_user(&hub, "late").await;
+    let full = hub
+        .deployer
+        .hold_archive(space.id, FORMAT, &archive, late)
+        .await
+        .unwrap_err();
+    assert_eq!(full.code, ErrorCode::DeployInProgress, "{full:?}");
+    assert!(full.message.contains("8"), "{full:?}");
+    // An uploader with one already replaces it even then.
+    hub.deployer
+        .hold_archive(space.id, FORMAT, &archive, bob)
+        .await
+        .unwrap();
+    assert!(!hub.layout.held(space.id, theirs.id).exists());
+
+    door.open();
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(
+        ended.state,
+        DeploymentState::Succeeded,
+        "{:?}",
+        hub.deployer.deployment_error(&ended)
+    );
+    // Used, the archive is gone; the next one is still held.
+    assert!(!hub.layout.held(space.id, mine.id).exists());
+    hub.deployer
+        .held_for(space.id, next.id, hub.user)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_waiting_for_the_space_keeps_its_archive_past_its_hour() {
+    let door = Door::closed();
+    let hub = with_converter(Some(door.clone())).await;
+    let space = typeless(&hub, "sales", Some("Sales")).await;
+    let first = hub
+        .deployer
+        .hold_archive(space.id, FORMAT, &connect_archive(&[]), hub.user)
+        .await
+        .unwrap();
+    let begun = hub
+        .deployer
+        .create_deployment_of(
+            space.id,
+            DeployFrom::Foreign(first.id),
+            hub.user,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    hub.until("the conversion to begin", || async { door.entered() == 1 })
+        .await;
+    let bob = other_user(&hub).await;
+    let second = hub
+        .deployer
+        .hold_archive(space.id, FORMAT, &connect_archive(&[]), bob)
+        .await
+        .unwrap();
+    let waiting = {
+        let deployer = hub.deployer.clone();
+        let space = space.id;
+        let id = second.id;
+        tokio::spawn(async move {
+            deployer
+                .create_deployment_of(space, DeployFrom::Foreign(id), bob, true, false)
+                .await
+        })
+    };
+    hub.until("the second deployment to wait", || async {
+        hub.deployer.held_claimed(second.id)
+    })
+    .await;
+    // Two hours on, the clean-up keeps both archives: one is converted,
+    // the other is waited for.
+    let later = hub.now() + 2 * 3_600_000;
+    let report = hub.deployer.run_once(later).await;
+    assert_eq!(report.held, 0, "{report:?}");
+    assert!(hub.layout.held(space.id, second.id).exists());
+
+    door.open();
+    assert_eq!(hub.finish(begun.id).await.state, DeploymentState::Succeeded);
+    let second_run = waiting.await.unwrap().unwrap();
+    let ended = hub.finish(second_run.id).await;
+    assert_eq!(
+        ended.state,
+        DeploymentState::Succeeded,
+        "{:?}",
+        hub.deployer.deployment_error(&ended)
+    );
+    assert!(!hub.deployer.held_claimed(second.id));
+    assert!(ended.bundle_id.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_files_that_no_row_names_are_swept() {
+    let hub = with_converter(None).await;
+    let space = typeless(&hub, "sales", None).await;
+    let held = hub
+        .deployer
+        .hold_archive(space.id, FORMAT, &connect_archive(&[]), hub.user)
+        .await
+        .unwrap();
+    let dir = hub.layout.held_dir(space.id);
+    let orphan = hub
+        .layout
+        .held(space.id, openseat_types::id::ForeignBundleId::new());
+    std::fs::write(&orphan, b"left by a crash").unwrap();
+    // The clean-up leaves a fresh one: an upload names its file a moment
+    // after writing it.
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert_eq!(report.held_files, 0, "{report:?}");
+    assert!(orphan.exists());
+    let old = std::time::SystemTime::now() - Duration::from_secs(600);
+    std::fs::File::options()
+        .write(true)
+        .open(&orphan)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert_eq!(report.held_files, 1, "{report:?}");
+    assert!(!orphan.exists());
+    assert!(hub.layout.held(space.id, held.id).exists());
+
+    // At start, any file no row names goes, however new; so does an
+    // unfinished upload.
+    std::fs::write(&orphan, b"left by a crash").unwrap();
+    let unfinished = dir.join(".tmp-left");
+    std::fs::write(&unfinished, b"half").unwrap();
+    let next = Hub::on(hub.host.clone(), config());
+    let report = next.deployer.recover().await.unwrap();
+    assert_eq!(report.held_files, 1, "{report:?}");
+    assert!(!orphan.exists());
+    assert!(!unfinished.exists());
+    assert!(next.layout.held(space.id, held.id).exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_typeless_space_with_an_upload_under_way_is_kept() {
+    let hub = with_converter(None).await;
+    let space = typeless(&hub, "sales", Some("Sales")).await;
+    let mut upload = hub.deployer.begin_held(space.id);
+    upload.write(&connect_archive(&[])[..10]).await.unwrap();
+    let later = hub.now() + 30 * 3_600_000;
+    let report = hub.deployer.run_once(later).await;
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.typeless_spaces, 0, "{report:?}");
+    drop(upload);
+    let report = hub.deployer.run_once(later).await;
+    assert_eq!(report.typeless_spaces, 1, "{report:?}");
+    assert!(hub.store.space(space.id).await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_without_a_type_becomes_a_service_by_an_ordinary_bundle() {
+    let hub = with_converter(None).await;
+    let space = typeless(&hub, "sales", Some("Sales")).await;
+    let project = project("sales", "");
+    hub.deploy(space.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    let space = hub.reload(space.id).await;
+    assert_eq!(space.content_type, "fastapi");
+    assert_eq!(space.kind, openseat_store::model::SpaceKind::Service);
+    let version = hub.active_version(space.id).await;
+    hub.assert_serving(space.id, &version).await;
 }

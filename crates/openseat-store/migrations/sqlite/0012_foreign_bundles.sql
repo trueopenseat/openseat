@@ -24,17 +24,19 @@ CREATE TABLE external_ids (
 INSERT INTO external_ids (only, last) VALUES (1, 0);
 
 -- A foreign bundle a space holds until a deployment converts it or it
--- expires; at most one per space. The archive is the file
--- `<data-dir>/held/<space_id>/<id>.tar.gz`.
+-- expires. A space holds one per uploader, and besides those the ones
+-- that deployments not yet over name; the Hub bounds their number. The
+-- archive is the file `<data-dir>/held/<space_id>/<id>.tar.gz`.
 CREATE TABLE foreign_bundles (
     id TEXT PRIMARY KEY NOT NULL,
     created_at INTEGER NOT NULL,
-    space_id TEXT NOT NULL UNIQUE REFERENCES spaces (id),
+    space_id TEXT NOT NULL REFERENCES spaces (id),
     format TEXT NOT NULL,
     size INTEGER NOT NULL,
     uploaded_by TEXT NOT NULL REFERENCES users (id),
     expires_at INTEGER NOT NULL
 ) STRICT;
+CREATE INDEX foreign_bundles_space_id ON foreign_bundles (space_id);
 CREATE INDEX foreign_bundles_uploaded_by ON foreign_bundles (uploaded_by);
 CREATE INDEX foreign_bundles_expires_at ON foreign_bundles (expires_at);
 

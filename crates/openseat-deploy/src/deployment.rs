@@ -62,6 +62,8 @@ pub struct RecoveryReport {
     pub environments: usize,
     /// Temporary directories removed.
     pub temp_dirs: usize,
+    /// Held archives that no row named, left by a crash (stage 3b).
+    pub held_files: u64,
 }
 
 /// What every deployed space should run, for the dispatcher's `adopt`.
@@ -147,6 +149,10 @@ struct Planned {
     /// and the space has an active version (stage 3b). The project file's
     /// space settings are then replaced by the space's own.
     kept: bool,
+    /// Whether `[compat]` comes from the project file even when the
+    /// settings are kept: the deployment is of a foreign bundle, and
+    /// `[compat]` describes the bundle (stage 3b).
+    compat_of_bundle: bool,
 }
 
 impl Planned {
@@ -406,6 +412,10 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> Result<Deployment> {
         let inner = &self.inner;
         let space = self.space(space_id).await?;
+        // A held archive is kept for this deployment from its check until
+        // the deployment's row names it, also while it waits for the
+        // space's lock.
+        let mut _claim = None;
         let (bundle_id, foreign_bundle_id) = match from {
             DeployFrom::Bundle(bundle_id) => {
                 let bundle = inner
@@ -435,7 +445,7 @@ impl<S: Store + 'static> Deployer<S> {
                 (Some(bundle_id), None)
             }
             DeployFrom::Foreign(id) => {
-                self.held_for(space_id, id, user).await?;
+                _claim = Some(self.claim_held(space_id, id, user).await?);
                 (None, Some(id))
             }
         };
@@ -466,7 +476,13 @@ impl<S: Store + 'static> Deployer<S> {
                 source: source.clone(),
                 trigger,
             };
-            match inner.store.lock_space(&row).await {
+            // Under `holding`, so that the clean-up does not delete a space
+            // without a type in between its last look and the deletion.
+            let taken = {
+                let _holding = inner.holding.lock().await;
+                inner.store.lock_space(&row).await
+            };
+            match taken {
                 Ok(()) => break inner.store.deployment(row.id).await?.unwrap_or(row),
                 Err(StoreError::InProgress) if wait && inner.clock.now() < deadline => {
                     self.wait_for_space(space_id).await;
@@ -659,6 +675,26 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Moves the deployment to its next state: stored, logged and written
     /// to the event log.
+    /// Records the bundle a conversion stored on the deployment, in the
+    /// state it is in.
+    async fn record_bundle(&self, run: &mut Run, bundle: BundleId) -> Result<()> {
+        let mut next = run.row.clone();
+        next.bundle_id = Some(bundle);
+        next.updated_at = self.now();
+        run.row = self
+            .inner
+            .store
+            .update_deployment(&next, run.row.state)
+            .await
+            .map_err(|e| match e {
+                StoreError::Conflict => {
+                    internal("the deployment was changed by another process and cannot continue")
+                }
+                other => other.into(),
+            })?;
+        Ok(())
+    }
+
     async fn enter(&self, run: &mut Run, to: DeploymentState) -> Result<()> {
         let now_ms = self.inner.clock.now();
         if let Some(phase) = run.phase.take() {
@@ -777,8 +813,14 @@ impl<S: Store + 'static> Deployer<S> {
             }
         };
         if let Some(metrics) = &inner.metrics {
+            // A space's first deployment that failed before its plan
+            // has no type yet.
+            let content_type = match run.content_type.as_str() {
+                "" => "none",
+                other => other,
+            };
             metrics.deployment(
-                &run.content_type,
+                content_type,
                 result,
                 error.as_ref().map(|e| e.code.as_str()),
             );
@@ -812,22 +854,29 @@ impl<S: Store + 'static> Deployer<S> {
                 return Err(internal("the deployment has no bundle"));
             };
             self.enter(run, DeploymentState::Converting).await?;
-            let bundle = step(
+            let (bundle, held) = step(
                 clock,
                 &run.cancel,
                 timeouts.plan,
                 || {
                     Error::new(
-                        ErrorCode::PlanScriptLimit,
-                        "converting the archive took too long and was given up; deploy again, \
-                         and tell the operator if it happens every time",
+                        ErrorCode::ForeignConvertTimeout,
+                        format!(
+                            "converting the archive took longer than {} seconds and was given \
+                             up; the archive is still held. Leave out files the content does \
+                             not need and publish again; if a small archive takes this long, \
+                             tell the operator",
+                            timeouts.plan.as_secs()
+                        ),
                     )
                 },
                 self.convert(&space, held, &run.log),
             )
             .await?;
-            // Stored with the next state.
-            run.row.bundle_id = Some(bundle);
+            // The bundle is recorded before the archive goes: a restart
+            // in between leaves a deployment that names its bundle.
+            self.record_bundle(run, bundle).await?;
+            self.drop_held(&held).await;
         }
         let Some(bundle_id) = run.row.bundle_id else {
             return Err(internal("the deployment has no bundle"));
@@ -846,7 +895,13 @@ impl<S: Store + 'static> Deployer<S> {
                      operator if it happens every time",
                 )
             },
-            self.plan(&space, &bundle_dir, &run.log, run.row.keep_settings),
+            self.plan(
+                &space,
+                &bundle_dir,
+                &run.log,
+                run.row.keep_settings,
+                run.row.foreign_bundle_id.is_some(),
+            ),
         )
         .await?;
         let space = planned.typed(space);
@@ -949,6 +1004,7 @@ impl<S: Store + 'static> Deployer<S> {
         bundle_dir: &std::path::Path,
         log: &DeployLog,
         keep_settings: bool,
+        from_foreign: bool,
     ) -> Result<Planned> {
         let inner = &self.inner;
         let text = std::fs::read_to_string(bundle_dir.join(project::FILE_NAME)).map_err(|e| {
@@ -992,15 +1048,22 @@ impl<S: Store + 'static> Deployer<S> {
             &typed
         };
         // Kept settings replace the project file's, which are ignored.
+        // `[compat]` describes a converted bundle, not the owner's choice:
+        // a deployment from a foreign bundle takes it from the generated
+        // project file even then.
         let kept = keep_settings && space.active_version_id.is_some();
         if kept {
-            if project.settings() != space.settings {
+            let mut settings = space.settings.clone();
+            if from_foreign {
+                settings.compat = project.compat.clone();
+            }
+            if project.settings() != settings {
                 log.hub(
                     "notice: the space keeps its current settings; the settings of the \
                      project file are ignored",
                 );
             }
-            replace_settings(&mut project, &space.settings);
+            replace_settings(&mut project, &settings);
         } else if keep_settings {
             log.hub(
                 "notice: the space has no active version, so there are no settings to keep; \
@@ -1145,6 +1208,7 @@ impl<S: Store + 'static> Deployer<S> {
             content_type: space.content_type.clone(),
             kind: space.kind,
             kept,
+            compat_of_bundle: from_foreign,
         })
     }
 
@@ -1351,7 +1415,11 @@ impl<S: Store + 'static> Deployer<S> {
         // Kept settings are read here, under the space's gate, so that
         // a change that ended meanwhile is kept and not undone.
         let settings = if planned.kept {
-            space.settings.clone()
+            let mut kept = space.settings.clone();
+            if planned.compat_of_bundle {
+                kept.compat = planned.project.compat.clone();
+            }
+            kept
         } else {
             own_settings(planned)
         };
@@ -1796,6 +1864,9 @@ impl<S: Store + 'static> Deployer<S> {
         })
         .await
         .unwrap_or(0);
+        // No upload is under way at start: any archive no row names was
+        // left by a crash.
+        report.held_files = self.sweep_held(Duration::ZERO).await?;
         Ok(report)
     }
 

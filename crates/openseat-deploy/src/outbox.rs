@@ -224,6 +224,9 @@ impl<S: Store + 'static> Deployer<S> {
             ));
         };
         let space = self.space(space).await?;
+        if !space.has_type() {
+            return Err(crate::no_type_yet(&space));
+        }
         if space.kind == SpaceKind::Service {
             return Err(Error::new(
                 ErrorCode::MailNotJob,

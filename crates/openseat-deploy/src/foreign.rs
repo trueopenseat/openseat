@@ -3,13 +3,17 @@
 //!
 //! An upload is checked as it arrives with the rules of a bundle upload:
 //! sizes, file count, no links leading outside and no special files. The
-//! archive is kept as it came, at `<data-dir>/held/<space>/<id>.tar.gz`; a
-//! space holds one, and a new upload replaces it. A deployment's `convert`
-//! phase unpacks it again, asks the converter of its format for a
-//! description of the bundle to make, checks the description, assembles
+//! archive is kept as it came, at `<data-dir>/held/<space>/<id>.tar.gz`. A
+//! space holds one per uploader: a person's new upload replaces their own,
+//! except one that a deployment not yet over names, which is kept beside
+//! it. A space holds at most [`MAX_HELD_PER_SPACE`]. A deployment's
+//! `convert` phase unpacks it again, asks the converter of its format for
+//! a description of the bundle to make, checks the description, assembles
 //! the bundle and stores it like an upload. The held archive is deleted
-//! once a deployment has used it, and by the clean-up an hour after its
-//! upload.
+//! once a deployment has used it and recorded the bundle it made, and by
+//! the clean-up an hour after its upload unless a deployment still needs
+//! it. Files that no row names, left by a crash, are swept at start and by
+//! the clean-up.
 
 use crate::bundle::{
     BundleLimits, ChunkReader, TEMP_PREFIX, UnpackedBundle, components, extract_foreign,
@@ -18,26 +22,87 @@ use crate::deploy_log::DeployLog;
 use crate::util::{internal, io_error, remove_tree};
 use crate::{Deployer, locked};
 use openseat_store::model::{ForeignBundle, Millis, Space};
-use openseat_store::repo::Store;
+use openseat_store::repo::{Store, StoreError};
 use openseat_types::error::{BundleRejection, Error, ErrorCode, Result};
 use openseat_types::foreign::{Conversion, ForeignConverter, Lock};
 use openseat_types::id::{BundleId, ForeignBundleId, SpaceId, UserId};
 use openseat_types::ports::BundleFacts;
 use openseat_types::project::{self, ProjectFile, SpaceTable};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::hash::Hash;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 /// How long a held archive is kept for a deployment: one hour.
 pub const HELD_FOR_MS: Millis = 60 * 60 * 1000;
 
+/// The most held archives a space holds at once, of all its uploaders.
+pub const MAX_HELD_PER_SPACE: usize = 8;
+
+/// How old a file under `held/` that no row names must be before the
+/// clean-up's sweep deletes it: an upload names its file a moment after
+/// writing it.
+pub(crate) const UNNAMED_KEPT: Duration = Duration::from_secs(5 * 60);
+
+/// How old an unfinished upload or conversion under `held/` must be before
+/// the sweep deletes it.
+const TEMP_KEPT: Duration = Duration::from_secs(60 * 60);
+
 /// The most a converter may add, in bytes, all files together.
 const MAX_ADDED_BYTES: usize = 16 * 1024 * 1024;
+
+/// How many of something are under way, by key. Cheap to clone.
+pub(crate) struct Counts<K>(Arc<Mutex<HashMap<K, usize>>>);
+
+impl<K> Default for Counts<K> {
+    fn default() -> Self {
+        Self(Arc::default())
+    }
+}
+
+impl<K: Hash + Eq + Copy> Counts<K> {
+    /// Counts one more for `key` until the returned value is dropped.
+    pub(crate) fn add(&self, key: K) -> Counted<K> {
+        *locked(&self.0).entry(key).or_default() += 1;
+        Counted {
+            counts: Arc::clone(&self.0),
+            key,
+        }
+    }
+
+    pub(crate) fn contains(&self, key: &K) -> bool {
+        locked(&self.0).contains_key(key)
+    }
+
+    pub(crate) fn keys(&self) -> Vec<K> {
+        locked(&self.0).keys().copied().collect()
+    }
+}
+
+/// One counted by [`Counts::add`], for as long as it lives.
+pub(crate) struct Counted<K: Hash + Eq + Copy> {
+    counts: Arc<Mutex<HashMap<K, usize>>>,
+    key: K,
+}
+
+impl<K: Hash + Eq + Copy> Drop for Counted<K> {
+    fn drop(&mut self) {
+        let mut counts = locked(&self.counts);
+        if let Some(n) = counts.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                counts.remove(&self.key);
+            }
+        }
+    }
+}
 
 /// A file removed when this value is dropped, unless it was renamed into
 /// place first.
@@ -99,8 +164,19 @@ pub(crate) fn not_held(id: ForeignBundleId) -> Error {
         ErrorCode::ForeignNotHeld,
         format!(
             "the space holds no foreign bundle `{id}` that you uploaded. A held archive is \
-             deleted when a deployment used it, when another replaced it, and an hour after \
-             its upload; upload it again"
+             deleted when a deployment used it, when your next upload to the space replaced \
+             it, and an hour after its upload; upload it again"
+        ),
+    )
+}
+
+fn held_full(space: SpaceId) -> Error {
+    Error::new(
+        ErrorCode::DeployInProgress,
+        format!(
+            "space `{space}` holds {MAX_HELD_PER_SPACE} uploaded archives already, of other \
+             people or waited for by deployments. Wait for those deployments to end, or for \
+             the archives to expire an hour after their upload, and upload again"
         ),
     )
 }
@@ -130,6 +206,8 @@ pub struct HeldUpload<'a, S> {
     task: Option<Checked>,
     received: u64,
     failed: Option<Error>,
+    /// The upload counts as in progress for the clean-up while this lives.
+    _uploading: Counted<SpaceId>,
 }
 
 impl<S: Store + 'static> HeldUpload<'_, S> {
@@ -170,8 +248,11 @@ impl<S: Store + 'static> HeldUpload<'_, S> {
         Err(error)
     }
 
-    /// Ends the upload: the archive is held in place of the one the space
-    /// held, which is deleted.
+    /// Ends the upload: the archive is held in place of the one the same
+    /// person held in the space, which is deleted unless a deployment not
+    /// yet over names it. `deploy.in_progress` when the space holds
+    /// [`MAX_HELD_PER_SPACE`] archives that are not the uploader's to
+    /// replace.
     pub async fn finish(mut self, format: &str, uploaded_by: UserId) -> Result<ForeignBundle> {
         if let Some(error) = self.failed.take() {
             return Err(error);
@@ -192,16 +273,29 @@ impl<S: Store + 'static> HeldUpload<'_, S> {
         let path = inner.layout.held(self.space, held.id);
         file.keep_as(&path)
             .map_err(|e| io_error("cannot put the archive in place", &e))?;
-        match inner.store.put_foreign_bundle(&held).await {
+        let _holding = inner.holding.lock().await;
+        let put = match self.deployer.needed_held().await {
+            Ok(keep) => {
+                inner
+                    .store
+                    .put_foreign_bundle(&held, &keep, MAX_HELD_PER_SPACE)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        match put {
             Ok(replaced) => {
-                if let Some(old) = replaced {
+                for old in replaced {
                     let _ = fs::remove_file(inner.layout.held(old.space_id, old.id));
                 }
                 Ok(held)
             }
             Err(e) => {
                 let _ = fs::remove_file(&path);
-                Err(e.into())
+                Err(match e {
+                    StoreError::InProgress => held_full(self.space),
+                    other => other.into(),
+                })
             }
         }
     }
@@ -272,6 +366,7 @@ impl<S: Store + 'static> Deployer<S> {
             task: Some(task),
             received: 0,
             failed: None,
+            _uploading: self.inner.held_uploads.add(space),
         }
     }
 
@@ -312,8 +407,53 @@ impl<S: Store + 'static> Deployer<S> {
         held.ok_or_else(|| not_held(id))
     }
 
+    /// Whether a deployment waiting for its space's lock keeps this held
+    /// archive.
+    pub fn held_claimed(&self, id: ForeignBundleId) -> bool {
+        self.inner.claimed.contains(&id)
+    }
+
+    /// [`Deployer::held_for`], and the archive is kept for the deployment
+    /// while the returned value lives: neither the clean-up nor another
+    /// upload deletes it. The caller keeps it until the deployment's row,
+    /// which names the archive, is stored.
+    pub(crate) async fn claim_held(
+        &self,
+        space: SpaceId,
+        id: ForeignBundleId,
+        user: UserId,
+    ) -> Result<Counted<ForeignBundleId>> {
+        let _holding = self.inner.holding.lock().await;
+        self.held_for(space, id, user).await?;
+        Ok(self.inner.claimed.add(id))
+    }
+
+    /// The held archives that must stay: those a deployment not yet over
+    /// names, and those a deployment waiting for its space's lock claimed.
+    /// Read under `holding`.
+    pub(crate) async fn needed_held(
+        &self,
+    ) -> std::result::Result<Vec<ForeignBundleId>, StoreError> {
+        let mut needed: HashSet<ForeignBundleId> = self
+            .inner
+            .store
+            .list_unfinished_deployments()
+            .await?
+            .into_iter()
+            .filter_map(|d| d.foreign_bundle_id)
+            .collect();
+        needed.extend(self.inner.claimed.keys());
+        Ok(needed.into_iter().collect())
+    }
+
     /// Deletes a held archive: its row, then its file.
     pub(crate) async fn drop_held(&self, held: &ForeignBundle) {
+        let _holding = self.inner.holding.lock().await;
+        self.drop_held_holding(held).await;
+    }
+
+    /// [`Deployer::drop_held`], with `holding` held by the caller.
+    async fn drop_held_holding(&self, held: &ForeignBundle) {
         if let Err(e) = self.inner.store.delete_foreign_bundle(held.id).await {
             tracing::warn!(space = %held.space_id, "a held archive was not deleted: {e}");
             return;
@@ -321,40 +461,61 @@ impl<S: Store + 'static> Deployer<S> {
         let _ = fs::remove_file(self.inner.layout.held(held.space_id, held.id));
     }
 
-    /// Deletes the held archives whose time is over. Returns how many.
+    /// Deletes the held archives whose time is over, except those a
+    /// deployment still needs; that deployment deletes it when done with
+    /// it. Returns how many.
     pub(crate) async fn expire_held(&self, now: Millis) -> Result<usize> {
+        let _holding = self.inner.holding.lock().await;
+        let needed = self.needed_held().await?;
         let mut gone = 0;
         for held in self.inner.store.list_foreign_bundles().await? {
-            if held.expires_at <= now {
-                // A deployment that is converting it keeps it; the
-                // deployment deletes it when done with it.
-                let newest = self
-                    .inner
-                    .store
-                    .list_deployments(held.space_id, None, 1)
-                    .await?;
-                if newest
-                    .iter()
-                    .any(|d| !d.state.is_terminal() && d.foreign_bundle_id == Some(held.id))
-                {
-                    continue;
-                }
-                self.drop_held(&held).await;
+            if held.expires_at <= now && !needed.contains(&held.id) {
+                self.drop_held_holding(&held).await;
                 gone += 1;
             }
         }
         Ok(gone)
     }
 
+    /// Deletes what a crash left under `held/`: archives that no row
+    /// names, once older than `unnamed_age` (an upload names its file a
+    /// moment after writing it), and unfinished uploads and conversions an
+    /// hour old. Returns how many.
+    pub(crate) async fn sweep_held(&self, unnamed_age: Duration) -> Result<u64> {
+        let _holding = self.inner.holding.lock().await;
+        let named: HashSet<(String, String)> = self
+            .inner
+            .store
+            .list_foreign_bundles()
+            .await?
+            .into_iter()
+            .map(|h| (h.space_id.to_string(), format!("{}.tar.gz", h.id)))
+            .collect();
+        let Some(root) = self
+            .inner
+            .layout
+            .held_dir(SpaceId::new())
+            .parent()
+            .map(Path::to_path_buf)
+        else {
+            return Ok(0);
+        };
+        tokio::task::spawn_blocking(move || sweep(&root, &named, SystemTime::now(), unnamed_age))
+            .await
+            .map_err(|e| internal(format!("the sweep of held archives failed: {e}")))
+    }
+
     /// The `convert` phase: the held archive becomes a bundle of the
-    /// space, which is returned. The archive is deleted once the bundle is
-    /// stored.
+    /// space, which is returned with the archive. The caller records the
+    /// bundle on the deployment, then deletes the archive with
+    /// [`Deployer::drop_held`], so that a restart at any moment leaves
+    /// either the archive or a deployment that names the bundle.
     pub(crate) async fn convert(
         &self,
         space: &Space,
         id: ForeignBundleId,
         log: &DeployLog,
-    ) -> Result<BundleId> {
+    ) -> Result<(BundleId, ForeignBundle)> {
         let inner = &self.inner;
         let held = inner
             .store
@@ -390,8 +551,7 @@ impl<S: Store + 'static> Deployer<S> {
             "the converted bundle is stored as `{}`",
             stored.bundle.id
         ));
-        self.drop_held(&held).await;
-        Ok(stored.bundle.id)
+        Ok((stored.bundle.id, held))
     }
 
     /// Stores an archive on disk as an upload of the space.
@@ -447,18 +607,74 @@ impl<S: Store + 'static> Deployer<S> {
     }
 }
 
+/// The work of [`Deployer::sweep_held`] under `root`. Blocking.
+fn sweep(
+    root: &Path,
+    named: &HashSet<(String, String)>,
+    now: SystemTime,
+    unnamed_age: Duration,
+) -> u64 {
+    let older_than = |meta: &fs::Metadata, age: Duration| {
+        meta.modified()
+            .ok()
+            .and_then(|at| now.duration_since(at).ok())
+            .is_some_and(|passed| passed > age)
+    };
+    let Ok(spaces) = fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for space in spaces.flatten() {
+        let space_name = space.file_name().to_string_lossy().into_owned();
+        let Ok(entries) = fs::read_dir(space.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            let gone = if name.starts_with(TEMP_PREFIX) {
+                older_than(&meta, TEMP_KEPT) && remove_tree(&entry.path()).is_ok()
+            } else {
+                meta.is_file()
+                    && !named.contains(&(space_name.clone(), name))
+                    && (unnamed_age.is_zero() || older_than(&meta, unnamed_age))
+                    && fs::remove_file(entry.path()).is_ok()
+            };
+            if gone {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// The refusal of a path a converter named that cannot be in a bundle.
+/// Such a path comes from the archive's own description of its files.
+fn unusable_path(path: &str, detail: Option<serde_json::Value>) -> Error {
+    let error = Error::new(
+        ErrorCode::DeployBundleRejected,
+        format!(
+            "the archive's list of files (for Connect, `files` in manifest.json) names `{}`, \
+             which cannot be in a bundle: name only files inside the content's directory, \
+             without `..` or a leading `/`, and publish again",
+            path.escape_default()
+        ),
+    );
+    match detail {
+        Some(detail) => error.with_detail(detail),
+        None => error.with_detail(BundleRejection::PathTraversal),
+    }
+}
+
 /// A path a converter named: relative, without `..`, written as the
 /// bundle writes it.
 fn checked_path(path: &str) -> Result<String> {
-    let parts = components(path.as_bytes()).map_err(|e| {
-        Error::new(
-            ErrorCode::DeployInterrupted,
-            format!("the converter named an unusable path: {}", e.message),
-        )
-    })?;
+    let parts = components(path.as_bytes()).map_err(|e| unusable_path(path, e.detail))?;
     let joined = parts.join("/");
     if joined.is_empty() {
-        return Err(internal("the converter named an empty path"));
+        return Err(unusable_path(path, None));
     }
     Ok(joined)
 }
@@ -588,6 +804,20 @@ fn assemble(
             continue;
         }
         let Some(entry) = facts.files().iter().find(|f| f.path == path) else {
+            // Links are not kept in a converted bundle (nor anything else
+            // that is no plain file); naming one refuses the archive.
+            let is_link =
+                fs::symlink_metadata(source.join(&path)).is_ok_and(|m| m.file_type().is_symlink());
+            if is_link {
+                return Err(Error::new(
+                    ErrorCode::DeployBundleRejected,
+                    format!(
+                        "the archive's `{}` is a link, and a converted bundle keeps no links. \
+                         Put the file itself in its place and publish again",
+                        path.escape_default()
+                    ),
+                ));
+            }
             return Err(internal(format!(
                 "the converter kept `{}`, which is not a file of the archive",
                 path.escape_default()
@@ -757,6 +987,32 @@ mod tests {
     }
 
     #[test]
+    fn keeping_a_link_refuses_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = crate::bundle::testing::Tar::new()
+            .file_mode("run.sh", 0o755, b"echo hi\n")
+            .file("data.csv", b"1,2\n")
+            .link("latest.csv", "data.csv")
+            .gz();
+        let held = dir.path().join("held.tar.gz");
+        fs::write(&held, bytes).unwrap();
+        let mut keeps_link = conversion();
+        keeps_link.add_files = Vec::new();
+        keeps_link.keep_files = vec!["run.sh".into(), "latest.csv".into()];
+        let error = assemble(
+            &held,
+            &dir.path().join("work"),
+            &limits(),
+            "sales",
+            &Fixed(keeps_link),
+            |_| true,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::DeployBundleRejected, "{error:?}");
+        assert!(error.message.contains("latest.csv"), "{error:?}");
+    }
+
+    #[test]
     fn a_description_that_reaches_outside_or_needs_a_resolution_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let held = archive(dir.path());
@@ -775,7 +1031,12 @@ mod tests {
         };
         let mut outside = conversion();
         outside.keep_files = vec!["../etc/passwd".into()];
-        assert!(refused(outside).message.contains(".."));
+        let error = refused(outside);
+        assert_eq!(error.code, ErrorCode::DeployBundleRejected, "{error:?}");
+        assert!(error.message.contains(".."));
+        let mut empty = conversion();
+        empty.add_files = vec![("./".into(), b"x".to_vec())];
+        assert_eq!(refused(empty).code, ErrorCode::DeployBundleRejected);
         let mut absent = conversion();
         absent.keep_files = vec!["nowhere.txt".into()];
         assert!(refused(absent).message.contains("nowhere.txt"));

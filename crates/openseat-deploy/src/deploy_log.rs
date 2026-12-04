@@ -17,7 +17,7 @@ use openseat_types::paths::Layout;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::broadcast;
@@ -151,6 +151,12 @@ impl DeployLogs {
         read_file(&self.path(deployment), after)
     }
 
+    /// At most the last `n` events, read from the end of the file, so that
+    /// a long log is not read whole.
+    pub fn tail(&self, deployment: DeploymentId, n: usize) -> Vec<LogRecord> {
+        read_tail(&self.path(deployment), n)
+    }
+
     /// The error of a deployment that has ended, as its log records it.
     pub fn result(&self, deployment: DeploymentId) -> Option<ResultEvent> {
         self.read(deployment, 0)
@@ -199,6 +205,51 @@ fn read_file(path: &Path, after: u64) -> Vec<LogRecord> {
         .filter_map(|line| decode(&line))
         .filter(|record| record.id > after)
         .collect()
+}
+
+/// The last `n` records of the file: it is read backwards a block at a
+/// time until `n` whole lines are found, then forwards from there.
+fn read_tail(path: &Path, n: usize) -> Vec<LogRecord> {
+    const BLOCK: u64 = 64 * 1024;
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(len) = file.seek(SeekFrom::End(0)) else {
+        return Vec::new();
+    };
+    let mut start = len;
+    let mut newlines = 0usize;
+    let mut block = vec![0u8; BLOCK as usize];
+    // The file ends with a newline; the one before the first line wanted
+    // is number `n + 1` counted from the end.
+    'search: while start > 0 {
+        let from = start.saturating_sub(BLOCK);
+        let size = usize::try_from(start - from).unwrap_or(0);
+        if file.seek(SeekFrom::Start(from)).is_err() || file.read_exact(&mut block[..size]).is_err()
+        {
+            return Vec::new();
+        }
+        for (i, byte) in block[..size].iter().enumerate().rev() {
+            if *byte == b'\n' {
+                newlines += 1;
+                if newlines > n {
+                    start = from + i as u64 + 1;
+                    break 'search;
+                }
+            }
+        }
+        start = from;
+    }
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let records: Vec<LogRecord> = BufReader::new(file)
+        .lines()
+        .map_while(|line| line.ok())
+        .filter_map(|line| decode(&line))
+        .collect();
+    let skip = records.len().saturating_sub(n);
+    records.into_iter().skip(skip).collect()
 }
 
 /// The writer of one deployment's log. Cheap to clone.
@@ -506,6 +557,28 @@ mod tests {
         assert_eq!(tail.len(), TAIL_LINES);
         assert_eq!(tail.last().unwrap(), "out 29");
         assert!(log.take_tail().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_tail_is_the_end_of_what_a_whole_read_gives() {
+        let (_dir, logs) = logs();
+        let id = DeploymentId::new();
+        assert!(logs.tail(id, 5).is_empty(), "no file, no records");
+        let log = logs.open(id).unwrap();
+        // Several blocks, with lines longer than a block's remainder.
+        for n in 0..3000 {
+            let long = if n % 7 == 0 {
+                "x".repeat(5000)
+            } else {
+                String::new()
+            };
+            log.line(LogStream::Stdout, &format!("out {n} {long}"));
+        }
+        let all = logs.read(id, 0);
+        for n in [0, 1, 7, 200, 2999, 3000, 5000] {
+            let tail = logs.tail(id, n);
+            assert_eq!(tail, all[all.len().saturating_sub(n)..], "{n}");
+        }
     }
 
     #[tokio::test]
