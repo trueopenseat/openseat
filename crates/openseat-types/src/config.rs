@@ -252,6 +252,9 @@ pub struct LimitsConfig {
     pub run_queue: u32,
     /// The longest `[job] run_timeout` a space may set.
     pub run_timeout: Duration,
+    /// The most firings a schedule may have on one local day. Checked when
+    /// a schedule is set; a lower value does not refuse one already set.
+    pub schedule_firings_per_day: u32,
     /// The largest output of a run that is accepted.
     pub output_size: ByteSize,
     /// The most files in the output of a run.
@@ -288,6 +291,7 @@ impl Default for LimitsConfig {
             runs_per_space: 2,
             run_queue: 10,
             run_timeout: limits.run_timeout,
+            schedule_firings_per_day: limits.schedule_firings_per_day,
             output_size: ByteSize::from_gib(1),
             output_files: 50_000,
             aliases_per_space: 5,
@@ -1393,6 +1397,11 @@ impl HubConfig {
             "must be at least 1s",
         )?;
         ensure(
+            (1..=1440).contains(&l.schedule_firings_per_day),
+            "limits.schedule_firings_per_day",
+            "must be from 1 to 1440, one a minute",
+        )?;
+        ensure(
             l.output_size.as_bytes() > 0,
             "limits.output_size",
             "must be greater than 0",
@@ -2021,6 +2030,7 @@ impl HubConfig {
             pids: self.limits.pids,
             allow_launch_override: self.limits.allow_launch_override,
             run_timeout: self.limits.run_timeout,
+            schedule_firings_per_day: self.limits.schedule_firings_per_day,
         }
     }
 
@@ -3398,6 +3408,7 @@ path = "/usr/bin/python3.12"
                 pids: 300,
                 allow_launch_override: false,
                 run_timeout: Duration::from_mins(360),
+                schedule_firings_per_day: 288,
             }
         );
         assert_eq!(

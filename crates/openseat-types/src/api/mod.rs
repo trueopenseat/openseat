@@ -22,6 +22,7 @@ pub mod integrations;
 pub mod logs;
 pub mod meta;
 pub mod runs;
+pub mod schedules;
 pub mod secrets;
 pub mod sources;
 pub mod spaces;
@@ -807,6 +808,12 @@ pub const ROUTES: &[Route] = &[
     sources::GET,
     sources::PUT,
     sources::DELETE,
+    // Stage 3a.1.
+    schedules::GET,
+    schedules::PUT,
+    schedules::DELETE,
+    schedules::PAUSE,
+    schedules::RESUME,
 ];
 
 #[cfg(test)]
@@ -852,7 +859,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 71);
+        assert_eq!(ROUTES.len(), 76);
     }
 
     #[test]
