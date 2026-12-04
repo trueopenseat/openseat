@@ -216,6 +216,15 @@ fn only_a_hub_token_is_taken_from_the_authorization_header() {
         "bearer ost_x",
         "BEARER   ost_x",
         "Bearer osc_change",
+        // Under any scheme, or none (C31).
+        "Key ost_x",
+        "Token ost_x",
+        "Basic ost_x",
+        "osc_change",
+        "  ost_x  ",
+        // A token of Posit Connect's form, the way its clients send it.
+        "Key aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
+        "key  aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09 ",
     ] {
         let out = rewritten(&[("authorization", hub)], None, true, false);
         assert!(!out.contains_key("authorization"), "{hub}");
@@ -224,6 +233,13 @@ fn only_a_hub_token_is_taken_from_the_authorization_header() {
         "Basic dXNlcjpwYXNz",
         "Bearer eyJhbGciOi.app.token",
         "Digest username=\"ost_\"",
+        // `Key` with any other shape is the application's.
+        "Key abc",
+        "Key aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ0",
+        "Key aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09-",
+        // 32 letters and digits under another scheme is not Connect's.
+        "Bearer aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
+        "aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
     ] {
         let out = rewritten(&[("authorization", own)], None, true, false);
         assert_eq!(get(&out, "authorization"), Some(own));

@@ -14,6 +14,7 @@ use http::header::{
 };
 use http::{HeaderMap, header};
 use openseat_types::api::auth::{CHANGE_TOKEN_PREFIX, TOKEN_PREFIX};
+use openseat_types::api::tokens::is_connect_token_shape;
 use openseat_types::id::SpaceId;
 use openseat_types::ports::{SignPurpose, Signer, Viewer};
 
@@ -105,11 +106,25 @@ pub fn strip_hub_cookies<'a>(values: impl Iterator<Item = &'a [u8]>) -> Option<V
     (!kept.is_empty()).then_some(kept)
 }
 
-/// Whether an `Authorization` value holds, or looks like, a Hub token.
+/// Whether an `Authorization` value holds, or looks like, a Hub token:
+/// a credential that begins with `ost_` or `osc_` under any scheme or none
+/// (C31), or a `Key` credential of the shape of a token of Posit Connect's
+/// form, 32 letters and digits (§6). The credential is the value after the
+/// scheme, or the whole value when there is no scheme. A value that is not
+/// text is not the Hub's: the Hub never issues one.
 fn is_hub_token(value: &[u8]) -> bool {
-    bearer(value).is_some_and(|token| {
-        token.starts_with(TOKEN_PREFIX) || token.starts_with(CHANGE_TOKEN_PREFIX)
-    })
+    let Ok(text) = std::str::from_utf8(value) else {
+        return false;
+    };
+    let text = text.trim();
+    let (scheme, credential) = match text.split_once(' ') {
+        Some((scheme, rest)) => (Some(scheme), rest.trim()),
+        None => (None, text),
+    };
+    credential.starts_with(TOKEN_PREFIX)
+        || credential.starts_with(CHANGE_TOKEN_PREFIX)
+        || scheme.is_some_and(|s| s.eq_ignore_ascii_case("key"))
+            && is_connect_token_shape(credential)
 }
 
 /// The token of an `Authorization: Bearer` value.

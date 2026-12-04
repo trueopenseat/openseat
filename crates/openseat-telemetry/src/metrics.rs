@@ -23,6 +23,7 @@ pub mod names {
     pub const ENVIRONMENT_REUSED: &str = "openseat.environment.reused";
     pub const TELEMETRY_DROPPED: &str = "openseat.telemetry.dropped";
     pub const INTEGRATION_TOKEN_REQUESTS: &str = "openseat.integration.token_requests";
+    pub const CONNECT_REQUESTS: &str = "openseat.connect.requests";
 
     /// Every metric name.
     pub const ALL: &[&str] = &[
@@ -39,6 +40,7 @@ pub mod names {
         ENVIRONMENT_REUSED,
         TELEMETRY_DROPPED,
         INTEGRATION_TOKEN_REQUESTS,
+        CONNECT_REQUESTS,
     ];
 }
 
@@ -59,6 +61,8 @@ pub mod attr {
     pub const SIGNAL: &str = "signal";
     pub const STREAM: &str = "stream";
     pub const INTEGRATION: &str = "openseat.integration";
+    pub const ROUTE: &str = "route";
+    pub const STATUS: &str = "status";
 }
 
 /// The span names.
@@ -134,6 +138,7 @@ pub struct Metrics {
     pub build_duration: Histogram<f64>,
     pub environment_reused: Counter<u64>,
     pub integration_token_requests: Counter<u64>,
+    pub connect_requests: Counter<u64>,
     /// `openseat.telemetry.dropped` is observed from these counts.
     pub telemetry_dropped: Arc<DropCounts>,
 }
@@ -225,6 +230,10 @@ impl Metrics {
             integration_token_requests: counter(
                 names::INTEGRATION_TOKEN_REQUESTS,
                 "Token requests on Hub sockets, by space, integration and result.",
+            ),
+            connect_requests: counter(
+                names::CONNECT_REQUESTS,
+                "Requests to the Connect extension, by route and status class.",
             ),
             telemetry_dropped: dropped,
         }
@@ -336,9 +345,33 @@ impl Metrics {
         );
     }
 
+    /// A request to the Connect extension was answered. `route` is one of
+    /// the extension's fixed labels, or `other`, so that a client cannot
+    /// make labels; `status` is the HTTP status.
+    pub fn connect_request(&self, route: &'static str, status: u16) {
+        self.connect_requests.add(
+            1,
+            &[
+                KeyValue::new(attr::ROUTE, route),
+                KeyValue::new(attr::STATUS, status_class(status)),
+            ],
+        );
+    }
+
     /// Telemetry was dropped.
     pub fn dropped(&self, signal: Signal, n: u64) {
         self.telemetry_dropped.add(signal, n);
+    }
+}
+
+/// An HTTP status as its class: `2xx`, `4xx`, ...
+pub fn status_class(status: u16) -> &'static str {
+    match status / 100 {
+        1 => "1xx",
+        2 => "2xx",
+        3 => "3xx",
+        4 => "4xx",
+        _ => "5xx",
     }
 }
 
@@ -437,6 +470,8 @@ mod tests {
             "",
             &["openseat.space", "openseat.integration", "result"],
         ),
+        // Stage 3b, the Connect extension.
+        ("openseat.connect.requests", "counter", "", &["route", "status"]),
     ];
 
     struct Seen {
@@ -458,6 +493,7 @@ mod tests {
         m.environment_reuse("python");
         m.dropped(Signal::Logs, 7);
         m.token_request("team", "github", "ok");
+        m.connect_request("server_settings", 200);
     }
 
     fn collect(exporter: &InMemoryMetricExporter) -> BTreeMap<String, Seen> {
