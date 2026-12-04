@@ -6,8 +6,8 @@ use crate::client::Client;
 use crate::output::{self, Failure, Result, opt, table, word};
 use openseat_types::api::deployments::DeploymentLogQuery;
 use openseat_types::api::runs::{
-    CreateRun, Output, Run, RunLogEvent, RunResultEvent, RunState, cancel_path, cli_exit_code,
-    log_path, outputs_path, run_path, runs_path,
+    CreateRun, Output, OutputsQuery, Run, RunLogEvent, RunResultEvent, RunState, cancel_path,
+    cli_exit_code, log_path, outputs_path, run_path, runs_path,
 };
 use openseat_types::api::{Method, Page, PageQuery};
 use openseat_types::id::{RunId, SpaceName};
@@ -36,6 +36,10 @@ pub struct RunArgs {
     /// and visible to the space's collaborators. Never pass a secret.
     #[arg(long = "param", value_name = "NAME=VALUE")]
     params: Vec<String>,
+    /// Render one of the space's variants, with the values its
+    /// `[variants.<name>]` gives; `openseat variants` lists them.
+    #[arg(long, value_name = "NAME", conflicts_with = "params")]
+    variant: Option<String>,
 }
 
 /// The values of `--param`: the first `=` separates the name from the
@@ -106,6 +110,9 @@ pub enum RunsCommand {
         /// The space; by default the one of openseat.toml in this directory.
         #[arg(value_name = "SPACE")]
         space: Option<String>,
+        /// Only the outputs of this variant.
+        #[arg(long, value_name = "NAME")]
+        variant: Option<String>,
     },
 }
 
@@ -247,15 +254,45 @@ fn taken_values(answer: Json) -> Result<Run> {
     Ok(run)
 }
 
+/// The run a request for a variant started. A Hub older than variants
+/// does not render the variant: the command fails and names the run it
+/// started instead, which the user may cancel.
+fn of_variant(answer: Json, variant: &str) -> Result<Run> {
+    let run: Run = serde_json::from_value(answer)
+        .map_err(|e| Failure::unreachable(format!("The server's answer is not a run: {e}.")))?;
+    if run.variant.as_deref() != Some(variant) {
+        return Err(Failure::unreachable(format!(
+            "The Hub is older than variants and did not take `--variant`: run {id} of \
+             `{space}` renders the default. Cancel it with `openseat runs cancel {id}` if it is \
+             not wanted.",
+            id = run.id,
+            space = run.space,
+        )));
+    }
+    Ok(run)
+}
+
 pub fn run(ctx: &Ctx, args: RunArgs) -> Result<()> {
     let name = space_name(args.space.as_deref())?;
     let params = given_values(&args.params)?;
     let client = ctx.client()?;
-    // Without values the request has no body, as before parameters, so an
-    // earlier Hub still takes it.
-    let run: Run = match params {
-        None => client.call_empty(Method::Post, &runs_path(&name))?,
-        Some(params) => {
+    // Without values or a variant the request has no body, as before
+    // parameters, so an earlier Hub still takes it.
+    let run: Run = match (params, args.variant) {
+        (_, Some(variant)) => {
+            let answer: Json = client.call(
+                Method::Post,
+                &runs_path(&name),
+                &CreateRun {
+                    params: None,
+                    variant: Some(variant.clone()),
+                },
+                None,
+            )?;
+            of_variant(answer, &variant)?
+        }
+        (None, None) => client.call_empty(Method::Post, &runs_path(&name))?,
+        (Some(params), None) => {
             let answer: Json = client.call(
                 Method::Post,
                 &runs_path(&name),
@@ -270,10 +307,13 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> Result<()> {
     };
     if !args.follow && !args.wait {
         ctx.out.emit(&run, || {
+            let of = match &run.variant {
+                Some(variant) => format!("variant `{}` of `{}`", output::clean(variant), run.space),
+                None => format!("`{}`", run.space),
+            };
             println!(
-                "Run {} of `{}` is {}. Follow it with `openseat runs log {} --follow`.",
+                "Run {} of {of} is {}. Follow it with `openseat runs log {} --follow`.",
                 run.id,
-                run.space,
                 word(&run.state),
                 run.id
             );
@@ -338,6 +378,9 @@ fn print_run(run: &Run) {
     println!("state:     {}", word(&run.state));
     println!("version:   {}", opt(run.version.as_ref()));
     println!("trigger:   {}", word(&run.trigger));
+    if let Some(variant) = &run.variant {
+        println!("variant:   {}", output::clean(variant));
+    }
     if let Some(at) = &run.scheduled_for {
         println!("firing:    {at}");
     }
@@ -406,6 +449,7 @@ fn list(ctx: &Ctx, name: &SpaceName, limit: Option<u32>) -> Result<()> {
                     word(&run.state),
                     opt(run.version.as_ref()),
                     word(&run.trigger),
+                    variant_shown(run.variant.as_deref()),
                     run.attempt.to_string(),
                     opt(run.exit_code.as_ref()),
                     run.reason.map(|r| r.to_string()).unwrap_or_default(),
@@ -415,7 +459,8 @@ fn list(ctx: &Ctx, name: &SpaceName, limit: Option<u32>) -> Result<()> {
             .collect();
         table(
             &[
-                "RUN", "STATE", "VERSION", "TRIGGER", "ATTEMPT", "EXIT", "REASON", "CREATED",
+                "RUN", "STATE", "VERSION", "TRIGGER", "VARIANT", "ATTEMPT", "EXIT", "REASON",
+                "CREATED",
             ],
             &rows,
         );
@@ -426,15 +471,21 @@ fn list(ctx: &Ctx, name: &SpaceName, limit: Option<u32>) -> Result<()> {
     Ok(())
 }
 
-fn outputs(ctx: &Ctx, name: &SpaceName) -> Result<()> {
+/// A variant in a table: `-` for the default rendering.
+fn variant_shown(variant: Option<&str>) -> String {
+    variant.map_or_else(|| "-".to_owned(), output::clean)
+}
+
+fn outputs(ctx: &Ctx, name: &SpaceName, variant: Option<String>) -> Result<()> {
     let client = ctx.client()?;
     let page: Page<Output> = client.list_all(|after| {
         format!(
             "{}{}",
             outputs_path(name),
-            PageQuery {
+            OutputsQuery {
                 limit: Some(200),
-                after
+                after,
+                variant: variant.clone(),
             }
             .to_query()
         )
@@ -450,6 +501,7 @@ fn outputs(ctx: &Ctx, name: &SpaceName) -> Result<()> {
             .map(|o| {
                 vec![
                     o.run_id.to_string(),
+                    variant_shown(o.variant.as_deref()),
                     o.version.to_string(),
                     if o.current { "yes" } else { "no" }.to_owned(),
                     o.file_count.to_string(),
@@ -461,7 +513,7 @@ fn outputs(ctx: &Ctx, name: &SpaceName) -> Result<()> {
             .collect();
         table(
             &[
-                "RUN", "VERSION", "SERVED", "FILES", "SIZE", "INDEX", "CREATED",
+                "RUN", "VARIANT", "VERSION", "SERVED", "FILES", "SIZE", "INDEX", "CREATED",
             ],
             &rows,
         );
@@ -514,9 +566,9 @@ pub fn runs(ctx: &Ctx, args: RunsArgs) -> Result<()> {
             }
             Ok(())
         }
-        RunsCommand::Outputs { space } => {
+        RunsCommand::Outputs { space, variant } => {
             let name = space_name(space.as_deref())?;
-            outputs(ctx, &name)
+            outputs(ctx, &name, variant)
         }
     }
 }

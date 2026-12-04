@@ -188,6 +188,36 @@ Each needs the `collaborator` role on the space. The body of `PUT` is
 `{"schedule": "0 7 * * 1-5", "timezone": "Europe/Warsaw", "missed":
 "skip"}`; `timezone` and `missed` may be left out.
 
+## Schedules of variants
+
+Each variant of a document may have a schedule of its own, in its
+`[variants.<name>]` table, with the same keys as `[job]` (see
+[reports.md](./reports.md#schedules)). It fires by the rules of this page,
+with a mark and a pause of its own, and each event it records names the
+variant. The default's schedule stays in `[job]`.
+
+```bash
+openseat schedule -s sales-report --variant apac           # show it
+openseat schedule -s sales-report --variant apac --pause
+openseat schedule -s sales-report --variant apac --resume
+```
+
+*   A variant's schedule is set in the project file only. `PUT` and
+    `DELETE` with `?variant=<name>` are refused with `request.invalid`;
+    `openseat schedule --variant` neither sets nor clears one.
+*   `GET`, `pause` and `resume` take `?variant=<name>`; without it they
+    are the default's.
+*   The space's schedules share one budget: the firings per day of the
+    default and of every variant together may not exceed
+    `limits.schedule_firings_per_day`. A deployment, or a `PUT` of the
+    default's schedule, over it is refused with `schedule.too_frequent`,
+    though each schedule alone would pass.
+*   A deployment that removes a variant deletes its schedule. One that
+    brings it back starts it afresh, not paused.
+*   A firing of a variant that finds a run of the same variant queued or
+    running is refused by `concurrency = "skip"` and records
+    `schedule.firing_refused`, as the default's does.
+
 ## One Hub
 
 The scheduler runs in the Hub under the lease `scheduler`. It looks every
@@ -204,4 +234,5 @@ The rules on this page are tested in
 a Hub stopped across firings, a clock set forward and back, two schedulers
 on one database), the store's conformance tests, and
 `crates/openseat-hub/tests/e2e_scheduler.rs` (the API and the CLI against a
-Hub whose clock is set to just before a firing).
+Hub whose clock is set to just before a firing). The refusal of `PUT` with
+`?variant=` is tested in `crates/openseat-hub/tests/e2e_variants.rs`.

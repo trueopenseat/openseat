@@ -1472,3 +1472,92 @@ async fn an_unapproved_part_shows_who_changed_it_after_a_later_approval_of_anoth
     assert_eq!(shown.changed[0].by.as_deref(), Some("other"));
     assert_eq!(shown.changed[0].names, ["API_KEY"]);
 }
+
+/// A variant's values are settings, and the owner's approval covers them
+/// (G-3, C23): a deployment by a collaborator that adds a variant keeps the
+/// owner's token from the next run; so does an owner's deployment with
+/// `keep_settings` after it, which approves the version alone. The
+/// owner's approval of the whole state gives the token again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_variant_added_by_a_collaborator_needs_the_owners_approval() {
+    use openseat_deploy::approval::{self, Part};
+    use openseat_store::repo::SpaceRepo;
+    let f = fixture().await;
+    connect(&f, &f.app.integrations, f.admin, "s1").await;
+    let (space, _, _) = owner_job(&f, 0).await;
+    let ask = |socket: std::path::PathBuf| async move {
+        on_socket(&socket, "/v1/integrations/o2/token", "{}").await
+    };
+    let needed = (409, Some("integration.owner_approval_needed".to_owned()));
+    let code =
+        |answer: (u16, serde_json::Value)| (answer.0, answer.1["code"].as_str().map(str::to_owned));
+    let dir = f.dir.path().join("variant-units");
+    std::fs::create_dir_all(&dir).unwrap();
+    let place = openseat_exec::HubSocketPlace {
+        peer_uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap()),
+        dir,
+    };
+    // The next run's unit, made from the space as it is now.
+    let next_run = |space: model::Space| {
+        let unit = openseat_types::id::InstanceId::new();
+        let version = space.active_version_id.unwrap();
+        let socket = f
+            .app
+            .hub_sockets
+            .bind(
+                &place,
+                &unit,
+                space.id,
+                version,
+                Some(approval::unit_digest(&space, version)),
+            )
+            .unwrap();
+        (unit, socket)
+    };
+
+    // A collaborator's deployment: a new version whose project file adds
+    // a variant. The deployer records nothing for someone who is not the
+    // owner.
+    let (unit, socket) = next_run(space.clone());
+    assert_eq!(ask(socket).await.0, 200);
+    f.app.hub_sockets.release(&unit);
+    let mut deployed = f.app.store.space(space.id).await.unwrap().unwrap();
+    deployed.active_version_id = Some(openseat_types::id::VersionId::new());
+    deployed.settings.variants.insert(
+        openseat_types::params::VariantName::parse("apac").unwrap(),
+        openseat_types::settings::VariantSettings {
+            params: [("region".to_owned(), serde_json::json!("APAC"))].into(),
+            ..Default::default()
+        },
+    );
+    deployed.updated_at = now();
+    let deployed = f.app.store.update_space(&deployed).await.unwrap();
+    approval::record(&f.app.store, &deployed, f.other, Part::Version, now())
+        .await
+        .unwrap();
+    let (unit, socket) = next_run(deployed.clone());
+    assert_eq!(code(ask(socket).await), needed);
+    f.app.hub_sockets.release(&unit);
+
+    // The owner deploys with `keep_settings`: the version is approved,
+    // the collaborator's variant is not.
+    let mut kept = deployed.clone();
+    kept.active_version_id = Some(openseat_types::id::VersionId::new());
+    kept.updated_at = now();
+    let kept = f.app.store.update_space(&kept).await.unwrap();
+    approval::record(&f.app.store, &kept, f.admin, Part::VersionAlone, now())
+        .await
+        .unwrap();
+    let (unit, socket) = next_run(kept.clone());
+    assert_eq!(code(ask(socket.clone()).await), needed);
+
+    // The owner approves the whole state, variant included.
+    let approved = approval::everything(&kept, f.admin, now());
+    f.app
+        .store
+        .set_approved(space.id, &approved, now())
+        .await
+        .unwrap();
+    assert_eq!(ask(socket).await.0, 200);
+    f.app.hub_sockets.release(&unit);
+}

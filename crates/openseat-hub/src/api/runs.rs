@@ -14,10 +14,14 @@ use openseat_exec::runs::run_log;
 use openseat_store::model;
 use openseat_store::repo::{DeploymentRepo, RunRepo};
 use openseat_types::api::deployments::{DeploymentLogQuery, LineEvent};
-use openseat_types::api::runs::{CreateRun, Output, Run, RunLogEvent, RunResultEvent, RunTrigger};
+use openseat_types::api::runs::{
+    CreateRun, Output, OutputsQuery, Run, RunLogEvent, RunResultEvent, RunTrigger,
+};
 use openseat_types::api::tokens::Needed;
 use openseat_types::api::{LogStream, Page, PageQuery, Timestamp, page_limit};
 use openseat_types::id::{OutputId, RunId, SpaceName};
+use openseat_types::{Error, ErrorCode};
+use std::collections::BTreeMap;
 use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -246,23 +250,54 @@ pub async fn cancel(
     Ok(accepted(&run_out(&app, run, &space).await?))
 }
 
+/// `GET /spaces/{name}/outputs`: the outputs the space keeps, of the
+/// default and of every variant in its settings, or of the one
+/// `?variant=` names (`""` for the default).
 pub async fn outputs(
     State(app): State<Arc<App>>,
     caller: Caller,
     Path(name): Path<String>,
-    Query(query): Query<PageQuery>,
+    Query(query): Query<OutputsQuery>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
-    let current = app
-        .store
-        .current_output(granted.space.id, "")
-        .await?
-        .map(|output| output.id);
-    // Newest first, as the store lists them.
-    let items: Vec<Output> = app
-        .store
-        .list_outputs(granted.space.id)
-        .await?
+    let space = &granted.space;
+    // Newest first, as the store lists them. The outputs kept for a
+    // variant that left the settings are not shown (L2): they come back
+    // only with the variant.
+    let mut stored = app.store.list_outputs(space.id).await?;
+    stored.retain(|output| {
+        output.variant.is_empty()
+            || super::variants::known_variant(space, &output.variant).is_some()
+    });
+    if let Some(only) = query.variant.as_deref() {
+        if !only.is_empty() && super::variants::known_variant(space, only).is_none() {
+            return Err(Error::new(
+                ErrorCode::VariantsUnknown,
+                format!(
+                    "Space `{}` has no variant `{}`. `openseat variants {}` lists its variants.",
+                    space.name,
+                    openseat_types::params::shown_name(only),
+                    space.name
+                ),
+            )
+            .into());
+        }
+        stored.retain(|output| output.variant == only);
+    }
+    // What the default and each variant serve.
+    let mut current: BTreeMap<String, Option<OutputId>> = BTreeMap::new();
+    for output in &stored {
+        if current.contains_key(&output.variant) {
+            continue;
+        }
+        let id = app
+            .store
+            .current_output(space.id, &output.variant)
+            .await?
+            .map(|output| output.id);
+        current.insert(output.variant.clone(), id);
+    }
+    let items: Vec<Output> = stored
         .into_iter()
         .map(|output| Output {
             id: output.id,
@@ -271,8 +306,9 @@ pub async fn outputs(
             size: u64::try_from(output.size).unwrap_or(0),
             file_count: u64::try_from(output.file_count).unwrap_or(0),
             index_file: output.index_file,
-            current: Some(output.id) == current,
+            current: current.get(&output.variant).copied().flatten() == Some(output.id),
             created_at: Timestamp::from_millis(output.created_at),
+            variant: (!output.variant.is_empty()).then_some(output.variant),
         })
         .collect();
     Ok(ok(&super::page(

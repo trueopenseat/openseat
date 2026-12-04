@@ -31,8 +31,11 @@ pub const CANCEL: Route = Route::new(Method::Post, "/api/v1/runs/{id}/cancel");
 /// with an event stream of [`RunLogEvent`].
 pub const LOG: Route = Route::new(Method::Get, "/api/v1/runs/{id}/log");
 
-/// `GET /spaces/{name}/outputs`. `collaborator`, scope `read`. Answers
-/// `200` with a page of [`Output`], newest first.
+/// `GET /spaces/{name}/outputs`. `collaborator`, scope `read`. Query
+/// [`OutputsQuery`]; answers `200` with a page of [`Output`], newest
+/// first, or `404` `variants.unknown` for a variant not in the space's
+/// settings. The outputs kept for a variant that left the settings are not
+/// listed.
 pub const OUTPUTS: Route = Route::new(Method::Get, "/api/v1/spaces/{name}/outputs");
 
 pub fn runs_path(space: &SpaceName) -> String {
@@ -53,6 +56,31 @@ pub fn log_path(id: RunId) -> String {
 
 pub fn outputs_path(space: &SpaceName) -> String {
     path(&OUTPUTS, &[space.as_str()])
+}
+
+/// The query of [`OUTPUTS`]: a page, and the outputs of one variant only
+/// (stage 3d). Without `variant`, the outputs of the default and of every
+/// variant in the settings; `variant=` with an empty value, the default's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputsQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// The `next` of the page before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+}
+
+impl OutputsQuery {
+    pub fn to_query(&self) -> String {
+        super::QueryBuilder::new()
+            .opt("limit", self.limit.as_ref())
+            .opt("after", self.after.as_ref())
+            .opt("variant", self.variant.as_ref())
+            .finish()
+    }
 }
 
 /// The states of a run (core §4).
@@ -275,9 +303,14 @@ pub struct Output {
     pub size: u64,
     pub file_count: u64,
     pub index_file: String,
-    /// Whether it is what the space serves.
+    /// Whether it is what the space serves: for an output of a variant,
+    /// what the variant serves.
     pub current: bool,
     pub created_at: Timestamp,
+    /// The variant it was rendered for (stage 3d); `None` for the default
+    /// rendering.
+    #[serde(default)]
+    pub variant: Option<String>,
 }
 
 /// The data of a `result` event, the last of a run's log stream.

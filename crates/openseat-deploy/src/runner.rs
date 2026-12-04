@@ -103,7 +103,7 @@ impl Jobs {
 pub struct JobStatus {
     pub state: SpaceState,
     pub current_output: Option<Output>,
-    /// The most recent run, whatever its state.
+    /// The most recent run of the default rendering, whatever its state.
     pub last_run: Option<Run>,
 }
 
@@ -148,6 +148,11 @@ struct Context {
 /// How long after a run's time limit and the grace of its stop the Hub
 /// still waits for the backend to say how the run ended.
 const UNIT_END_MARGIN: Millis = 60_000;
+
+/// The runs a space's status looks through, a page at a time, for the
+/// newest run of the default rendering.
+const JOB_STATUS_PAGE: u32 = 64;
+const JOB_STATUS_PAGES: usize = 16;
 
 /// How long after a failed start a unit may still be made: more than
 /// the helper's own limit for one call.
@@ -800,19 +805,33 @@ impl<S: Store + 'static> Deployer<S> {
         Err(StoreError::Conflict.into())
     }
 
-    /// What a job-kind space is doing. `None` for a service.
+    /// What a job-kind space is doing. `None` for a service. It describes
+    /// the default rendering only: the runs and outputs of variants are in
+    /// the list of variants (stage 3d).
     pub async fn job_status(&self, space: &Space) -> Result<Option<JobStatus>> {
         if space.kind != SpaceKind::Job {
             return Ok(None);
         }
         let store = &self.inner.store;
         let current_output = store.current_output(space.id, "").await?;
-        let last_run = store.list_runs(space.id, None, 1).await?.into_iter().next();
+        // The newest run of the default, found among the newest runs of
+        // the space a page at a time.
+        let mut last_run = None;
+        let mut before = None;
+        for _ in 0..JOB_STATUS_PAGES {
+            let page = store.list_runs(space.id, before, JOB_STATUS_PAGE).await?;
+            before = page.last().map(|run| run.id);
+            let full = page.len() == JOB_STATUS_PAGE as usize;
+            last_run = page.into_iter().find(|run| run.variant.is_empty());
+            if last_run.is_some() || !full {
+                break;
+            }
+        }
         let going = store
             .list_unfinished_runs()
             .await?
             .iter()
-            .any(|run| run.space_id == space.id);
+            .any(|run| run.space_id == space.id && run.variant.is_empty());
         let state = if going {
             SpaceState::Running
         } else if space.active_version_id.is_none() {

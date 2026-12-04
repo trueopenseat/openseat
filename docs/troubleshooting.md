@@ -1374,11 +1374,39 @@ together. A variant's values are in the project file.
 
 HTTP 404. Fault: caller.
 
-A run of a variant was asked for, and the space's settings have no
-variant of that name. The variants are those of the project file of the
-active version, or the settings it kept.
+A run of a variant, or the outputs of one, were asked for, and the
+space's settings have no variant of that name. The variants are those of
+the project file of the active version, or the settings it kept.
+`openseat variants` lists them. A variant that a deployment removed is
+unknown, though the Hub keeps its outputs for seven days.
 
 ## Problems without a code
+
+### A variant's address answers `404`
+
+`<address>/.openseat/variants/<name>/` answers `404` when:
+
+*   the page says the variant has **no output yet**: no run with the
+    variant's present values has succeeded. A deployment that changes its
+    values, or a default it takes, starts it afresh. Render it with
+    `openseat run <space> --variant <name>`, or wait for the refresh that
+    follows each activation; `openseat runs` shows whether that run
+    failed;
+*   the name is not a variant of the space, or a deployment removed it.
+    `openseat variants` lists the variants;
+*   the space is a service. Services have no variants, and nothing under
+    `/.openseat/` reaches an application.
+
+A user without access to the space gets the space's own refusal instead.
+See [reports.md](./reports.md#addresses).
+
+### A variant's page has no styles or scripts
+
+The page refers to its files with addresses that begin with `/`. Those
+load from the root of the space's address, which serves the default
+rendering, or from the host's root under a path prefix. Use relative
+addresses, as Quarto and R Markdown write them by default. See
+[reports.md](./reports.md#links-in-a-page).
 
 ### The CLI says the Hub does not know Git sources
 

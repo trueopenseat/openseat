@@ -59,7 +59,7 @@ impl OutputLocator for OutputIndex {
             .variants
             .get(variant)
             .cloned()
-            .unwrap_or(StaticContent::NotAJob)
+            .unwrap_or(StaticContent::NoSuchVariant)
     }
 }
 

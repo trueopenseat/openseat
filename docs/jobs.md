@@ -149,8 +149,8 @@ A run has the sandbox of an instance, with these differences:
 *   A document type gets an output directory, named by
     `OPENSEAT_OUTPUT_DIR`.
 *   `OPENSEAT_RUN` holds the run's id. `OPENSEAT_INSTANCE` is not set.
-*   `OPENSEAT_VARIANT` holds the name of the variant the run renders. It
-    is empty for every run until variants exist.
+*   `OPENSEAT_VARIANT` holds the name of the variant the run renders,
+    and is empty for the default rendering. See [reports.md](./reports.md).
 *   `network` of `[resources]` applies as for instances. Quarto with
     Python chunks also gets a loopback interface of its own, which Jupyter
     needs.

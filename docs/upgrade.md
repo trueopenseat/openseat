@@ -237,6 +237,19 @@ What happens, and what the test checks:
     (`a_database_before_the_fifteenth_migration_keeps_its_versions_and_runs`).
     The way back is the backup taken before the upgrade: a Hub of an
     earlier release refuses a schema with the fifteenth migration.
+    The sixteenth migration, `0016_variants.sql`, adds the variants of
+    documents: `runs.variant`, `outputs.variant` and
+    `mail_outbox.variant` (empty, the default rendering, for every row
+    made before it), the tables `variant_outputs` and `variants_gone`,
+    and a variant in the keys of `schedules` and `space_mail`. Each
+    existing schedule and each space's mail settings become the
+    default's, unchanged: the same fields, mark and pause, the same lists
+    and revision, and the same output served. The store's tests apply it
+    to a database at the migration before it, with a published output, a
+    schedule and mail settings in place
+    (`a_database_before_the_sixteenth_migration_keeps_its_output_schedule_and_mail`).
+    The way back is the backup taken before the upgrade: a Hub of an
+    earlier release refuses a schema with the sixteenth migration.
 *   **The helper's protocol.** The Hub of stage 2b, milestone 3, speaks
     version 2 of the helper's protocol, which names each unit's Hub socket
     directory. The new helper answers a request of version 1 in version 1,

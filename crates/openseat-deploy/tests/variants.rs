@@ -154,7 +154,7 @@ async fn a_variant_is_rendered_with_its_values_and_published_to_itself() {
     assert_eq!(page(&hub, space.id, ""), "default");
     // In the settings, no output yet; not a variant: nothing.
     assert_eq!(served(&hub, space.id, "apac"), StaticContent::NoOutput);
-    assert_eq!(served(&hub, space.id, "emea"), StaticContent::NotAJob);
+    assert_eq!(served(&hub, space.id, "emea"), StaticContent::NoSuchVariant);
 
     hub.fake
         .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "apac")]));
@@ -515,5 +515,5 @@ async fn a_rollback_that_keeps_variants_the_version_cannot_take_is_refused() {
     assert!(hub.reload(space.id).await.settings.variants.is_empty());
     let changed = hub.events.last("variants.changed").unwrap();
     assert_eq!(changed.detail["removed"], serde_json::json!(["apac"]));
-    assert_eq!(served(&hub, space.id, "apac"), StaticContent::NotAJob);
+    assert_eq!(served(&hub, space.id, "apac"), StaticContent::NoSuchVariant);
 }

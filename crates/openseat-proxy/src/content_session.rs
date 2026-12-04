@@ -50,10 +50,73 @@ pub const POSTED_LIMIT: usize = 8 * 1024;
 /// Seconds a flow may take: the life of the state cookie.
 const STATE_LIFE_S: u64 = 600;
 
-/// Whether a path is reserved for the Hub.
+/// Where the output of a variant of a document is served, under each
+/// address of its space (stage 3d, C17). Unlike the rest of the reserved
+/// path, it is answered after the origin and access checks, and it is
+/// never forwarded to an instance either (C29).
+pub const VARIANTS_PREFIX: &str = "/.openseat/variants";
+
+/// Whether a path is reserved for the Hub. The first segment counts also
+/// when it is written with escapes (`/%2Eopenseat/`): an application that
+/// decodes its path must not receive what the Hub keeps for itself.
 pub fn is_reserved(path: &str) -> bool {
-    path.strip_prefix(RESERVED_PREFIX)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    let plain = path
+        .strip_prefix(RESERVED_PREFIX)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    plain || first_segment_decoded(path).is_some_and(|first| first == &RESERVED_PREFIX[1..])
+}
+
+/// The first segment of `path`, with its escapes decoded and cut at a
+/// decoded `/` or `\`; `None` when it holds no escape or a broken one.
+fn first_segment_decoded(path: &str) -> Option<String> {
+    let rest = path.strip_prefix('/')?;
+    let raw = rest.split('/').next().unwrap_or("");
+    if !raw.contains('%') {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = if bytes[at] == b'%' {
+            let hex = raw
+                .get(at + 1..at + 3)
+                .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))?;
+            at += 3;
+            u8::from_str_radix(hex, 16).ok()?
+        } else {
+            at += 1;
+            bytes[at - 1]
+        };
+        if matches!(byte, b'/' | b'\\') {
+            break;
+        }
+        out.push(byte);
+    }
+    String::from_utf8(out).ok()
+}
+
+/// A path under [`VARIANTS_PREFIX`], as it was sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VariantPath<'a> {
+    /// The segment that names the variant, not decoded; empty when there
+    /// is none. Only a valid variant name is ever looked up.
+    pub name: &'a str,
+    /// The path inside the variant's output, beginning with `/`; empty
+    /// when the name ends the path.
+    pub rest: &'a str,
+}
+
+/// The variant a path asks for, if it is under [`VARIANTS_PREFIX`] as
+/// written there, without escapes.
+pub fn variant_path(path: &str) -> Option<VariantPath<'_>> {
+    let after = path.strip_prefix(VARIANTS_PREFIX)?;
+    if after.is_empty() {
+        return Some(VariantPath { name: "", rest: "" });
+    }
+    let after = after.strip_prefix('/')?;
+    let (name, rest) = after.split_at(after.find('/').unwrap_or(after.len()));
+    Some(VariantPath { name, rest })
 }
 
 /// The Hub's cookies on a space's host.
@@ -510,8 +573,48 @@ mod tests {
             "/a/.openseat/callback",
             "/.open",
             "/openseat/",
+            "/%2eopenseatx/",
+            "/%zz",
+            "/a%2f.openseat",
         ] {
             assert!(!is_reserved(path), "{path}");
+        }
+        // The same segment written with escapes is the Hub's too.
+        for path in [
+            "/%2eopenseat",
+            "/%2Eopenseat/variants/a/",
+            "/.%6Fpenseat/callback",
+            "/.openseat%2fvariants/a/",
+            "/.openseat%5Cx",
+        ] {
+            assert!(is_reserved(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_variant_path_is_only_the_plain_one() {
+        let path = |name, rest| Some(VariantPath { name, rest });
+        assert_eq!(variant_path("/.openseat/variants/apac/"), path("apac", "/"));
+        assert_eq!(variant_path("/.openseat/variants/apac"), path("apac", ""));
+        assert_eq!(
+            variant_path("/.openseat/variants/apac/site_libs/a.js"),
+            path("apac", "/site_libs/a.js")
+        );
+        assert_eq!(variant_path("/.openseat/variants"), path("", ""));
+        assert_eq!(variant_path("/.openseat/variants/"), path("", ""));
+        assert_eq!(variant_path("/.openseat/variants//x"), path("", "/x"));
+        assert_eq!(
+            variant_path("/.openseat/variants/ap%2Fac/"),
+            path("ap%2Fac", "/")
+        );
+        for other in [
+            "/.openseat/variantsx/a/",
+            "/.openseat/callback",
+            "/%2eopenseat/variants/a/",
+            "/.openseat%2fvariants/a/",
+            "/a/.openseat/variants/a/",
+        ] {
+            assert_eq!(variant_path(other), None, "{other}");
         }
     }
 

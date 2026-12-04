@@ -29,6 +29,15 @@ pub const PAUSE: Route = Route::new(Method::Post, "/api/v1/spaces/{name}/schedul
 /// `POST /spaces/{name}/schedule/resume`. As [`PAUSE`].
 pub const RESUME: Route = Route::new(Method::Post, "/api/v1/spaces/{name}/schedule/resume");
 
+/// The query of the schedule's routes (stage 3d): the variant whose
+/// schedule is meant. A variant's schedule is in the project file only, so
+/// [`PUT`] and [`DELETE`] refuse it with `400` `request.invalid`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+}
+
 pub fn schedule_path(space: &SpaceName) -> String {
     path(&GET, &[space.as_str()])
 }

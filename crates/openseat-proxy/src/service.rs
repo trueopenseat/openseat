@@ -30,6 +30,7 @@ use openseat_types::api::meta::ContentMode;
 use openseat_types::api::tokens::is_connect_token_shape;
 use openseat_types::config::HubConfig;
 use openseat_types::error::{Error, ErrorCode};
+use openseat_types::params::VariantName;
 use openseat_types::ports::{
     AccessDecider, AccessDecision, ContentSessionValue, Credential, OutputLocator, SessionScope,
     Signer, StaticContent, TokenValue, Viewer, Visitor,
@@ -621,8 +622,11 @@ impl ProxyService {
         };
         let at = route.place();
 
-        // 4. The reserved path is the Hub's and is never forwarded.
-        if content_session::is_reserved(&path) {
+        // 4. The reserved path is the Hub's and is never forwarded. A
+        // variant's output is under it, and is served after the origin
+        // and access checks, like the space's own output (C17).
+        let variant = content_session::variant_path(&path);
+        if variant.is_none() && content_session::is_reserved(&path) {
             return self
                 .reserved(&request, rq, &route, &path, cookies, https)
                 .await
@@ -738,7 +742,15 @@ impl ProxyService {
 
         // 8. A script or a document has no instance: its published
         // output is served as files. Access was checked just above, also
-        // for a request that is answered with `304`.
+        // for a request that is answered with `304`. A variant's path is
+        // answered here whatever the space is: it never reaches an
+        // instance (C29).
+        if let Some(variant) = variant {
+            return self
+                .variant_output(&request, rq, &route, &base, variant, viewer.is_none())
+                .await
+                .into();
+        }
         if let Some(outputs) = inner.outputs.get() {
             let content = outputs.current(route.space_id, "");
             if content != StaticContent::NotAJob {
@@ -1036,7 +1048,7 @@ impl ProxyService {
     ) -> Response<ProxyBody> {
         let output = match content {
             StaticContent::Output(output) => output,
-            StaticContent::NotAJob | StaticContent::NoOutput => {
+            StaticContent::NotAJob | StaticContent::NoOutput | StaticContent::NoSuchVariant => {
                 return self.fail_code(
                     rq,
                     Page::Error,
@@ -1094,6 +1106,73 @@ impl ProxyService {
                 )
             }
         }
+    }
+
+    /// A request under `/.openseat/variants/` of a space the caller may
+    /// open: a file of the variant's output, or why not. A name that is
+    /// not a variant's, a variant the space does not have, and every
+    /// variant of a service, are `404`; nothing is asked of the file system
+    /// for a name that is not a valid variant name.
+    async fn variant_output<B>(
+        &self,
+        request: &Request<B>,
+        rq: &Rq,
+        route: &SpaceRoute,
+        base: &str,
+        variant: content_session::VariantPath<'_>,
+        anonymous: bool,
+    ) -> Response<ProxyBody> {
+        let inner = &*self.inner;
+        let Ok(name) = VariantName::parse(variant.name) else {
+            return self.nothing_here(rq);
+        };
+        let content = match inner.outputs.get() {
+            Some(outputs) => outputs.current(route.space_id, name.as_str()),
+            None => StaticContent::NotAJob,
+        };
+        // A service, a variant the space does not have, and anything else
+        // that is not the variant's own content: nothing is here.
+        if !matches!(content, StaticContent::Output(_) | StaticContent::NoOutput) {
+            return self.nothing_here(rq);
+        }
+        // Open to everyone: a shared cache may keep the answer.
+        let public = anonymous
+            || inner
+                .access
+                .may_open(Visitor::Anonymous, route.place())
+                .await
+                == AccessDecision::Allow;
+        let own_base = format!("{base}{}/{name}", content_session::VARIANTS_PREFIX);
+        if variant.rest.is_empty() {
+            // The variant's page resolves its relative links against
+            // `<name>/`, not against the directory of all variants.
+            let mut target = format!("{own_base}/");
+            if let Some(query) = request.uri().query() {
+                target.push('?');
+                target.push_str(query);
+            }
+            let Ok(location) = HeaderValue::from_str(&target) else {
+                return self.nothing_here(rq);
+            };
+            let mut response = Response::new(pages::empty_body());
+            *response.status_mut() = StatusCode::TEMPORARY_REDIRECT;
+            response.headers_mut().insert(LOCATION, location);
+            static_output::cache_headers(response.headers_mut(), public);
+            return response;
+        }
+        if content == StaticContent::NoOutput {
+            return self.fail_code(
+                rq,
+                Page::Error,
+                ErrorCode::RequestNotFound,
+                &format!(
+                    "The variant `{name}` of this space has no output yet. It shows a page once \
+                     a run of it with its present values has succeeded."
+                ),
+            );
+        }
+        self.static_output(request, rq, &content, &own_base, variant.rest, public)
+            .await
     }
 
     fn no_space(&self, rq: &Rq) -> Response<ProxyBody> {

@@ -238,6 +238,39 @@ default = 2026-11-28
     Connect's clients keeps those of the active version; see
     [jobs.md](./jobs.md#parameters).
 
+## `[variants.<name>]`
+
+Variants of a document: named sets of values of its parameters, each
+rendered and published by itself at an address of its own.
+
+```toml
+[variants.apac]
+params = { region = "APAC" }
+schedule = "0 6 * * 1"
+timezone = "Asia/Singapore"
+```
+
+| Key | Meaning | Default |
+| --- | --- | --- |
+| `params` | Values for some or all of the parameters of `[params]`. The others take their defaults. | none |
+| `schedule`, `timezone`, `missed` | The variant's own schedule, as in `[job]`. | no schedule |
+
+*   A name is a lower-case letter, then lower-case letters, digits and
+    `-`, at most 40 characters, with no `--` and no `-` at the end.
+*   Only a type that publishes output and takes parameters has variants.
+    Any other type, a value that fails its parameter's check, or a
+    parameter the version does not declare fails the `plan` phase with
+    `variants.invalid`. The message never repeats a value.
+*   A space has at most `limits.run_queue` − 1 variants, and never more
+    than 32.
+*   Variants are settings: they are stored with each version and kept by
+    `keep_settings`, and only a deployment or a rollback changes them.
+    Whoever may read the space's settings sees their values. Never put a
+    secret in a variant.
+
+See [reports.md](./reports.md) for how variants are rendered, served at
+`<address>/.openseat/variants/<name>/`, scheduled and mailed.
+
 ## `[compat]`
 
 For content moved from another program (stage 3b), stored with the

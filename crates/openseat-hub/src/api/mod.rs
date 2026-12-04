@@ -32,6 +32,7 @@ pub mod sse;
 pub mod tokens;
 pub mod uploads;
 pub mod users;
+pub mod variants;
 pub mod versions;
 
 use crate::state::App;
@@ -638,7 +639,7 @@ pub fn router(app: Arc<App>) -> Router {
         instances as t_instances, integrations as t_integrations, interpreters as t_interpreters,
         logs as t_logs, mail as t_mail, meta as t_meta, params as t_params, runs as t_runs,
         schedules as t_schedules, secrets as t_secrets, sources as t_sources, spaces as t_spaces,
-        tokens as t_tokens, users as t_users, versions as t_versions,
+        tokens as t_tokens, users as t_users, variants as t_variants, versions as t_versions,
     };
     let detect_limit = t_types::MAX_DETECT_CONTENT_BYTES * 2 + t_types::MAX_DETECT_FILES * 512;
     let api = Router::new()
@@ -654,6 +655,7 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_spaces::UPDATE, spaces::update)
         .mount(&t_spaces::DELETE, spaces::delete)
         .mount(&t_params::GET, spaces::params)
+        .mount(&t_variants::LIST, variants::list)
         .mount(&t_bundles::UPLOAD, bundles::upload)
         .mount(&t_deployments::CREATE, deployments::create)
         .mount(&t_deployments::LIST, deployments::list)

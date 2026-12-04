@@ -2,11 +2,11 @@
 //! settings: what is set here lasts until the next deployment, which takes
 //! the schedule from the project file.
 
-use super::{ApiResult, Caller, Json, Role, no_content, ok, space_for};
+use super::{ApiResult, Caller, Json, Query, Role, invalid, no_content, ok, space_for};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
-use openseat_types::api::schedules::SetSchedule;
+use openseat_types::api::schedules::{ScheduleQuery, SetSchedule};
 use openseat_types::api::tokens::Needed;
 use std::sync::Arc;
 
@@ -19,13 +19,27 @@ pub async fn get(
     Ok(ok(&app.deployer.schedule_of(granted.space.id).await?))
 }
 
+/// A variant's schedule is in the project file: it is set and cleared by
+/// a deployment, never through the API (stage 3d).
+fn refuse_variant(query: &ScheduleQuery) -> ApiResult<()> {
+    if query.variant.is_some() {
+        return Err(invalid(
+            "A variant's schedule is set in `[variants.<name>]` of the project file and \
+             changes with a deployment; it cannot be set or cleared through the API.",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn put(
     State(app): State<Arc<App>>,
     caller: Caller,
     Path(name): Path<String>,
+    Query(query): Query<ScheduleQuery>,
     Json(body): Json<SetSchedule>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    refuse_variant(&query)?;
     super::spaces::refuse_without_type(&granted.space)?;
     let shown = app
         .deployer
@@ -43,8 +57,10 @@ pub async fn delete(
     State(app): State<Arc<App>>,
     caller: Caller,
     Path(name): Path<String>,
+    Query(query): Query<ScheduleQuery>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    refuse_variant(&query)?;
     app.deployer
         .clear_schedule(
             granted.space.id,

@@ -921,22 +921,48 @@ impl SpaceResolver for Resolver {
 #[derive(Default)]
 pub struct Outputs {
     pub by_space: Mutex<HashMap<SpaceId, StaticContent>>,
+    /// What each variant of a job serves; a job's variant that is not
+    /// here is not in its settings.
+    pub variants: Mutex<HashMap<(SpaceId, String), StaticContent>>,
+    /// Every variant name the proxy asked for.
+    pub asked: Mutex<Vec<String>>,
 }
 
 impl Outputs {
     pub fn set(&self, space: SpaceId, content: StaticContent) {
         self.by_space.lock().unwrap().insert(space, content);
     }
+
+    pub fn set_variant(&self, space: SpaceId, variant: &str, content: StaticContent) {
+        self.variants
+            .lock()
+            .unwrap()
+            .insert((space, variant.to_owned()), content);
+    }
 }
 
 impl OutputLocator for Outputs {
-    fn current(&self, space: SpaceId, _variant: &str) -> StaticContent {
-        self.by_space
+    fn current(&self, space: SpaceId, variant: &str) -> StaticContent {
+        let default = self
+            .by_space
             .lock()
             .unwrap()
             .get(&space)
             .cloned()
-            .unwrap_or(StaticContent::NotAJob)
+            .unwrap_or(StaticContent::NotAJob);
+        if variant.is_empty() {
+            return default;
+        }
+        self.asked.lock().unwrap().push(variant.to_owned());
+        if default == StaticContent::NotAJob {
+            return StaticContent::NotAJob;
+        }
+        self.variants
+            .lock()
+            .unwrap()
+            .get(&(space, variant.to_owned()))
+            .cloned()
+            .unwrap_or(StaticContent::NoSuchVariant)
     }
 }
 

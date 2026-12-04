@@ -168,6 +168,7 @@ openseat run --follow
 | `-f`, `--follow` | Print what the run writes until it ends. |
 | `--wait` | Wait until the run ends, without its log. |
 | `--param NAME=VALUE` | A value for one of the space's parameters; repeat it for more. The first `=` separates the name from the value. Parameters left out take their defaults. Scripts only. |
+| `--variant <NAME>` | Render one of a document's variants, with the values of its `[variants.<name>]`. Not with `--param`. See [reports.md](./reports.md). |
 
 Values are stored with the run and visible to the space's collaborators.
 Never pass a secret. A value is sent as text and checked by the Hub
@@ -186,7 +187,31 @@ with 1 for every other end. A connection that breaks is taken up again
 where it stopped. Ctrl-C stops the following, not the run.
 
 A request is refused with `run.already_active` or `run.queue_full`
-according to the space's `[job] concurrency`.
+according to the space's `[job] concurrency`, which applies to each
+variant on its own. A name the space's settings do not have is refused
+with `variants.unknown`. Against a Hub older than variants, which would
+render the default instead, the command fails and names the run it
+started.
+
+### `openseat variants`
+
+List the variants of a document: name, schedule, what each shows and
+its address. See [reports.md](./reports.md).
+
+```text
+$ openseat variants sales-report
+NAME  SCHEDULE                    SHOWS                  ADDRESS
+amer  -                           no output yet          https://sales-report.apps.example.com/.openseat/variants/amer/
+apac  0 6 * * 1 (Asia/Singapore)  version 14, run 0193…  https://sales-report.apps.example.com/.openseat/variants/apac/
+```
+
+| Argument or option | Meaning |
+| --- | --- |
+| `[SPACE]` | The space. Default: the one of `openseat.toml` in the current directory. |
+| `--values` | Also print each variant's complete values, given and defaulted. |
+
+Needs the `viewer` role. A variant's values are visible to whoever may
+read the space's settings.
 
 ### `openseat params`
 
@@ -212,11 +237,11 @@ List the runs of a space, newest first, or act on one run.
 
 | Command | Meaning |
 | --- | --- |
-| `openseat runs [SPACE]` | List runs. `-n`, `--limit <N>` sets how many. |
+| `openseat runs [SPACE]` | List runs, with the variant of each. `-n`, `--limit <N>` sets how many. |
 | `openseat runs show <ID>` | One run: state, version, trigger, attempt, its parameters' values, exit code, reason, times, and the firing time of a run its schedule started. |
 | `openseat runs log <ID>` | What the run wrote. With `-f`, `--follow`: until it ends, and exit as `run --follow` does. |
 | `openseat runs cancel <ID>` | End a queued or running run. A run that has ended stays as it is. The run of a deployment or a rollback needs the `deploy` scope. |
-| `openseat runs outputs [SPACE]` | The outputs a document space keeps, and which one is served. |
+| `openseat runs outputs [SPACE]` | The outputs a document space keeps, of the default and of each variant, and which one each serves. `--variant <NAME>`: one variant's only. |
 
 ### `openseat schedule`
 
@@ -236,6 +261,7 @@ openseat schedule "0 7 * * 1-5" --timezone Europe/Warsaw
 | `--clear` | Remove the schedule. |
 | `--pause` | Stop firing until `--resume`. Firings while paused are not made up. |
 | `--resume` | Fire again from the next firing time. |
+| `--variant <NAME>` | A variant's schedule: shown, paused or resumed. It is set in the project file only, so not with fields or `--clear`. |
 
 It shows the fields, the zone, `missed`, the state (`active`, `paused` or
 `waiting`), the next five firing times and the last firing that started a
@@ -259,6 +285,7 @@ openseat mail sales-report --on-success viewers,finance@example.com --on-failure
 | `--on-success <LIST>` | Whom a run that succeeded is mailed to: entries separated by commas, each `owner`, `collaborators`, `viewers` or an address. An empty list mails nobody. |
 | `--on-failure <LIST>` | Whom a run that failed, timed out or was lost is mailed to. |
 | `--clear` | Mail nobody about the space's runs. |
+| `--variant <NAME>` | A variant's own settings. A variant without them mails its failures to the default's `on_failure` list. |
 
 Without options it shows both lists and who set them. A list not given
 keeps what it was.

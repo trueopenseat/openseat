@@ -32,6 +32,7 @@ pub mod sources;
 pub mod spaces;
 pub mod tokens;
 pub mod users;
+pub mod variants;
 pub mod versions;
 
 use crate::error::{Error, ErrorCode, Fault};
@@ -832,6 +833,8 @@ pub const ROUTES: &[Route] = &[
     interpreters::LIST,
     // Stage 3d.1.
     params::GET,
+    // Stage 3d.2.
+    variants::LIST,
 ];
 
 #[cfg(test)]
@@ -877,7 +880,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 84);
+        assert_eq!(ROUTES.len(), 85);
     }
 
     #[test]

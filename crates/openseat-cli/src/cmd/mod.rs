@@ -12,6 +12,7 @@ pub mod params;
 pub mod runs;
 pub mod schedule;
 pub mod space;
+pub mod variants;
 
 use crate::client::Client;
 use crate::config::Overrides;

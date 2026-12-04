@@ -117,6 +117,32 @@ Each list holds entries:
     mail server, and with `mail.not_job` for a service. A collaborator may
     read them (`GET`), only the owner may set them.
 
+### Mail of variants
+
+Each variant of a document has mail settings of its own, set by the
+owner as above with `--variant`, or with `?variant=<name>` in the API
+(see [reports.md](./reports.md#mail)):
+
+```bash
+openseat mail sales-report --variant apac --on-success apac-sales@example.com
+openseat mail sales-report --variant apac             # show them
+```
+
+*   A run of a variant mails the variant's lists. The space's own lists
+    get nothing about it.
+*   A variant without settings of its own mails its failures to the
+    default's `on_failure` list, and sends nothing when a run succeeds:
+    readers of the default report are not sent the other variants.
+*   The mail names the space and the variant and links to the variant's
+    address. It never holds a parameter's value.
+*   The limits below are the space's, shared by the default and every
+    variant. A space whose many variants fail at once can reach them.
+*   The runs that refresh the variants after each activation mail
+    nobody, as a deployment's run does not.
+*   A variant that a deployment removes keeps its settings for seven
+    days; if it comes back with the same values within them, it has them
+    again. Otherwise they are deleted.
+
 ## Which runs are mailed
 
 A run is mailed when it reaches its end and will not be tried again. A run
@@ -269,8 +295,8 @@ the Hub would send you, from every space.
 
 | Request | Who | Body and answer |
 | --- | --- | --- |
-| `GET /api/v1/spaces/{name}/mail` | collaborator, scope `read` | `{on_success, on_failure, set_by, revision}`, empty lists and revision `0` when none are set |
-| `PUT /api/v1/spaces/{name}/mail` | owner, scope `deploy` | `If-Match` with the `revision` read; `{on_success, on_failure}`; two empty lists remove them. A revision that is no longer the stored one is refused with `409` `conflict.revision` |
+| `GET /api/v1/spaces/{name}/mail` | collaborator, scope `read` | `{on_success, on_failure, set_by, revision}`, empty lists and revision `0` when none are set. `?variant=<name>`: a variant's own |
+| `PUT /api/v1/spaces/{name}/mail` | owner, scope `deploy` | `If-Match` with the `revision` read; `{on_success, on_failure}`; two empty lists remove them. A revision that is no longer the stored one is refused with `409` `conflict.revision`. `?variant=<name>`: a variant's own; `404` `variants.unknown` for a name the settings do not have |
 | `PUT /api/v1/users/me/mail` | any user, scope `deploy` | `{off}`; answers the user, with `mail_off` |
 | `POST /api/v1/admin/mail/test` | admin | `{to}`; answers `{accepted, answer}` or `{accepted, error}`, or `409` `mail.not_configured` |
 

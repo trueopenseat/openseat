@@ -44,6 +44,9 @@ enum Command {
     Runs(cmd::runs::RunsArgs),
     /// Show the parameters a script or a document declares.
     Params(cmd::params::ParamsArgs),
+    /// List the variants of a document, with their addresses and what each
+    /// shows.
+    Variants(cmd::variants::VariantsArgs),
     /// Show, set, clear, pause or resume the schedule of a script or a
     /// document.
     Schedule(cmd::schedule::ScheduleArgs),
@@ -103,6 +106,7 @@ fn main() -> ExitCode {
         Command::Run(args) => cmd::runs::run(&ctx, args),
         Command::Runs(args) => cmd::runs::runs(&ctx, args),
         Command::Params(args) => cmd::params::params(&ctx, args),
+        Command::Variants(args) => cmd::variants::variants(&ctx, args),
         Command::Schedule(args) => cmd::schedule::schedule(&ctx, args),
         Command::Mail(args) => cmd::mail::mail(&ctx, args),
         Command::Account(args) => cmd::mail::account(&ctx, args),

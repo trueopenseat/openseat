@@ -3096,3 +3096,170 @@ fn params_lists_the_declarations_and_runs_show_their_values() {
     assert!(ran.stdout.contains("param:     day=2026-11-28"), "{ran:#?}");
     assert!(ran.stdout.contains("param:     year=2026"), "{ran:#?}");
 }
+
+// ---- variants (stage 3d) ----
+
+#[test]
+fn run_with_a_variant_sends_its_name_alone() {
+    let mut answer = queued_run();
+    answer["variant"] = serde_json::json!("apac");
+    let mock = Mock::start(move |r| {
+        r.is("POST", "/api/v1/spaces/nightly/runs")
+            .then(|| Some(Reply::Json(202, answer.clone())))
+            .flatten()
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["run", "nightly", "--variant", "apac"]),
+        "",
+    )
+    .expect(0);
+    assert!(
+        ran.stdout.contains("variant `apac` of `nightly`"),
+        "{ran:#?}"
+    );
+    let calls = mock.calls("POST", "/api/v1/spaces/nightly/runs");
+    assert_eq!(calls.len(), 1);
+    let sent: serde_json::Value = calls[0].json();
+    assert_eq!(sent, serde_json::json!({ "variant": "apac" }));
+
+    // Values and a variant together are refused before anything is sent.
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["run", "nightly", "--variant", "apac", "--param", "a=b"]),
+        "",
+    )
+    .expect(2);
+    assert!(ran.stderr.contains("--variant"), "{ran:#?}");
+    assert_eq!(mock.calls("POST", "/api/v1/spaces/nightly/runs").len(), 1);
+}
+
+/// A Hub older than variants starts a run of the default; the command
+/// fails and names that run.
+#[test]
+fn a_variant_a_hub_did_not_take_fails_the_command_and_names_the_run() {
+    let older = queued_run();
+    let id = older["id"].as_str().unwrap().to_owned();
+    let mock = Mock::start(move |r| {
+        r.is("POST", "/api/v1/spaces/nightly/runs")
+            .then(|| Some(Reply::Json(202, older.clone())))
+            .flatten()
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["run", "nightly", "--variant", "apac", "--follow"]),
+        "",
+    );
+    assert_ne!(ran.code, 0, "{ran:#?}");
+    assert!(ran.stderr.contains("older than variants"), "{ran:#?}");
+    assert!(ran.stderr.contains(&id), "{ran:#?}");
+    assert!(
+        mock.calls("GET", &format!("/api/v1/runs/{id}/log"))
+            .is_empty()
+    );
+}
+
+#[test]
+fn variants_lists_names_schedules_what_each_shows_and_addresses() {
+    let run_id = openseat_types::id::RunId::new();
+    let listed = serde_json::json!([
+        { "name": "apac", "params": { "region": "APAC", "year": 2026 },
+          "schedule": { "schedule": "0 6 * * 1", "timezone": "Asia/Singapore",
+                        "state": "active" },
+          "address": "https://sales.apps.example.com/.openseat/variants/apac/",
+          "output": { "run_id": run_id.to_string(), "version": 14,
+                      "published_at": "2026-11-30T22:00:04Z" } },
+        { "name": "emea", "params": { "region": "EMEA", "year": 2026 },
+          "schedule": null,
+          "address": "https://sales.apps.example.com/.openseat/variants/emea/",
+          "output": null },
+    ]);
+    let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/spaces/sales/variants") {
+            return Some(Reply::Json(200, listed.clone()));
+        }
+        if r.is("GET", "/api/v1/spaces/plain/variants") {
+            return Some(Reply::Json(200, serde_json::json!([])));
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).args(["variants", "sales"]), "").expect(0);
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    assert!(lines[0].starts_with("NAME"), "{ran:#?}");
+    for header in ["SCHEDULE", "SHOWS", "ADDRESS"] {
+        assert!(lines[0].contains(header), "{ran:#?}");
+    }
+    assert!(
+        lines[1].starts_with("apac")
+            && lines[1].contains("0 6 * * 1 (Asia/Singapore)")
+            && lines[1].contains(&format!("version 14, run {run_id}"))
+            && lines[1].contains("/.openseat/variants/apac/"),
+        "{ran:#?}"
+    );
+    assert!(
+        lines[2].starts_with("emea") && lines[2].contains("no output yet"),
+        "{ran:#?}"
+    );
+    // Values only when asked for.
+    assert!(!ran.stdout.contains("region="), "{ran:#?}");
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["variants", "sales", "--values"]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("apac: region=APAC"), "{ran:#?}");
+    let json = run(
+        home.signed_in(&mock).args(["--json", "variants", "sales"]),
+        "",
+    )
+    .expect(0);
+    let shown: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+    assert_eq!(shown[0]["output"]["version"], 14);
+    let ran = run(home.signed_in(&mock).args(["variants", "plain"]), "").expect(0);
+    assert!(ran.stdout.contains("has no variants"), "{ran:#?}");
+}
+
+#[test]
+fn outputs_of_one_variant_are_asked_for_by_name_and_show_it() {
+    let output = |variant: serde_json::Value| {
+        serde_json::json!({
+            "id": openseat_types::id::RunId::new().to_string(),
+            "run_id": openseat_types::id::RunId::new().to_string(),
+            "version": 3, "size": 2048, "file_count": 4, "index_file": "index.html",
+            "current": true, "created_at": "2026-11-30T10:00:00.000Z", "variant": variant,
+        })
+    };
+    let page = serde_json::json!({
+        "items": [output(serde_json::json!("apac")), output(serde_json::Value::Null)],
+        "next": null,
+    });
+    let mock = Mock::start(move |r| {
+        r.is("GET", "/api/v1/spaces/sales/outputs")
+            .then(|| Some(Reply::Json(200, page.clone())))
+            .flatten()
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["runs", "outputs", "sales", "--variant", "apac"]),
+        "",
+    )
+    .expect(0);
+    let calls = mock.calls("GET", "/api/v1/spaces/sales/outputs");
+    assert!(
+        calls[0].query.contains("variant=apac"),
+        "{:?}",
+        calls[0].query
+    );
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    assert!(lines[0].contains("VARIANT"), "{ran:#?}");
+    assert!(lines[1].contains(" apac "), "{ran:#?}");
+    assert!(lines[2].contains(" - "), "{ran:#?}");
+    run(home.signed_in(&mock).args(["runs", "outputs", "sales"]), "").expect(0);
+    let calls = mock.calls("GET", "/api/v1/spaces/sales/outputs");
+    assert!(!calls[1].query.contains("variant"), "{:?}", calls[1].query);
+}

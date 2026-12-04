@@ -375,9 +375,13 @@ pub struct OutputDir {
 pub enum StaticContent {
     /// The space is a service: there is nothing static about it.
     NotAJob,
-    /// A job-kind space with no published output.
+    /// A job-kind space with no published output; for a variant, none
+    /// rendered with its present values.
     NoOutput,
     Output(OutputDir),
+    /// A job-kind space whose settings have no variant of the name asked
+    /// for (stage 3d).
+    NoSuchVariant,
 }
 
 /// Finds the current output of a job-kind space. Implemented by
@@ -385,10 +389,12 @@ pub enum StaticContent {
 /// request to such a space and must answer from memory.
 pub trait OutputLocator: Send + Sync {
     /// What the space serves for `variant`; `""` is the default rendering.
-    /// For a variant that is not in the space's settings, and for every
-    /// variant of a service, `NotAJob`: nothing is served under that name.
-    /// A variant in the settings without output rendered with its present
-    /// values is `NoOutput`.
+    /// For a variant that is not in a job's settings, `NoSuchVariant`; for
+    /// a service, `NotAJob` whatever the variant. A variant in the
+    /// settings without output rendered with its present values is
+    /// `NoOutput`. On a variant's path the proxy serves `Output` and
+    /// answers every other answer with `404` after the access check: such
+    /// a path is never forwarded to an instance (C29).
     fn current(&self, space: SpaceId, variant: &str) -> StaticContent;
 }
 

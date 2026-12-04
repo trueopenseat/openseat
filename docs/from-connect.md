@@ -207,6 +207,12 @@ space the client created is removed a day later.
     declares some, every publish fails with `params.invalid`. A
     deployment with the CLI whose project file has no `[params]` clears
     the declarations, and the publish then succeeds.
+*   Variants are declared in `[variants.<name>]` of the project file and
+    deployed with the Hub's CLI too ([reports.md](./reports.md)). A
+    publish from Connect's clients keeps the space's settings, and with
+    them its variants: each is still served at its address, and is
+    rendered again with its values under the new version. Connect's
+    `variants` and `schedules` endpoints stay unanswered (`501`).
 
 The extension is an optional part of the Hub, off by default; a Hub
 built without it (the Cargo feature `connect`) refuses to start with it

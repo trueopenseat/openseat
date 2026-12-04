@@ -1566,6 +1566,48 @@ Departures from the design, where it was silent or simpler was safer:
   `crates/openseat-store/tests/sqlite_conformance.rs` (the upgrade),
   `crates/openseat-deploy/tests/variants.rs`.
 
+### Stage 3d, piece 3d.2-C: serving, API, CLI and documents for variants
+
+- A variant is served at `<address>/.openseat/variants/<name>/`, under
+  each of the space's addresses and in every content mode, after the
+  space's own access check and with its rules. Files come from the
+  variant's current output only, with the headers of the default's and
+  an `ETag` of their own output. The address without its final `/`
+  redirects. A variant without output shows a "no output yet" page
+  (`404`). A name that is not a valid variant name is `404` without any
+  lookup; so is an unknown variant, a removed one, and every name on a
+  service.
+- Nothing under `/.openseat/` reaches an application, also when the
+  first segment is written with escapes such as `/%2Eopenseat/`.
+- `OutputLocator::current` answers `NoSuchVariant` for a name the space
+  does not have, apart from `NoOutput` (M2 of the review); on a variant
+  path every answer but an output is `404` after the access check.
+- `GET /api/v1/spaces/{name}/variants` (`viewer`, `read`) lists each
+  variant with its complete values, schedule, address and what it
+  shows. `openseat variants [SPACE] [--values]` prints it.
+- `openseat run --variant <NAME>`. Against a Hub older than variants the
+  command fails and names the run that Hub started.
+- `GET .../outputs` has `variant` in each output and takes `?variant=`
+  (`""` for the default); `current` says what the default or its variant
+  serves. Outputs of a variant not in the settings are not shown (L2,
+  L3). `openseat runs` and `openseat runs outputs [--variant]` show the
+  variant.
+- `openseat status` and `GET /spaces/{name}` describe the default
+  rendering only: a run of a variant is not the space's last run (L3).
+- `PUT` and `DELETE /spaces/{name}/schedule?variant=<name>` are refused
+  with `request.invalid`: a variant's schedule is set in the project
+  file.
+- Documents: `docs/reports.md` (new), and variants in
+  `docs/project-file.md`, `docs/schedules.md`, `docs/mail.md`,
+  `docs/cli.md`, `docs/jobs.md`, `docs/from-connect.md`,
+  `docs/upgrade.md` (the sixteenth migration) and
+  `docs/troubleshooting.md`.
+- Tests: `crates/openseat-proxy/tests/variants.rs`,
+  `crates/openseat-deploy/tests/variants_status.rs`,
+  `crates/openseat-hub/tests/e2e_variants.rs`, the owner's approval in
+  `crates/openseat-hub/tests/integrations.rs`, and the CLI in
+  `crates/openseat-cli/tests/cli.rs`.
+
 ### Stage 3c, piece 3c.2-A: `openseat-pam`, the host-account check
 
 - `openseat-pam`, a new root program, not yet used by the Hub: started by
