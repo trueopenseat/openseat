@@ -108,6 +108,31 @@ impl DeploymentState {
     }
 }
 
+/// What started a deployment (stage 3a): a request of a person, or
+/// following the space's source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeploymentTrigger {
+    #[default]
+    Request,
+    Follow,
+}
+
+impl DeploymentTrigger {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DeploymentTrigger::Request => "request",
+            DeploymentTrigger::Follow => "follow",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<DeploymentTrigger> {
+        [DeploymentTrigger::Request, DeploymentTrigger::Follow]
+            .into_iter()
+            .find(|t| t.as_str() == text)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Deployment {
     pub id: DeploymentId,
@@ -124,8 +149,11 @@ pub struct Deployment {
     /// The repository, ref and commit of a deployment from a source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<DeployedSource>,
+    /// `request`, or `follow` for a deployment that following started.
+    #[serde(default)]
+    pub trigger: DeploymentTrigger,
     pub error: Option<ErrorBody>,
-    /// The name of the user who started it.
+    /// The name of the user who started it: for `follow`, the source owner.
     pub user: String,
     pub created_at: Timestamp,
     pub finished_at: Option<Timestamp>,
@@ -262,6 +290,7 @@ mod tests {
                 version: None,
                 run_id: None,
                 source: None,
+                trigger: DeploymentTrigger::Request,
                 error: None,
                 user: "alice".into(),
                 created_at: ts("2026-11-29T12:00:00Z"),
@@ -270,7 +299,7 @@ mod tests {
             json!({
                 "id": ID, "space": "sales-dashboard", "bundle_id": BUNDLE,
                 "state": "restoring", "phase": "restore", "version": null,
-                "error": null, "user": "alice",
+                "trigger": "request", "error": null, "user": "alice",
                 "created_at": "2026-11-29T12:00:00.000Z", "finished_at": null
             }),
         );
@@ -294,6 +323,7 @@ mod tests {
                 version: None,
                 run_id: None,
                 source: None,
+                trigger: DeploymentTrigger::Follow,
                 error: Some(error),
                 user: "alice".into(),
                 created_at: ts("2026-11-29T12:00:00Z"),
@@ -302,6 +332,7 @@ mod tests {
             json!({
                 "id": ID, "space": "sales-dashboard", "bundle_id": BUNDLE,
                 "state": "failed", "phase": "restore", "version": null,
+                "trigger": "follow",
                 "error": {
                     "code": "restore.package_build_failed",
                     "message": "Building package 'xyz' failed.", "fault": "bundle",

@@ -988,6 +988,33 @@ impl EmailConfig {
     }
 }
 
+/// The `[sources]` table (stage 3a): following a space's Git source.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SourcesConfig {
+    /// Whether spaces may follow their source. While false, nothing is
+    /// polled and nothing is stopped.
+    pub follow: bool,
+    /// How often each followed source is polled. At least a minute.
+    pub poll_interval: Duration,
+    /// How long the person who set up following may go without signing
+    /// in, in person, before following stops.
+    pub follow_max_idle: Duration,
+}
+
+/// The shortest `sources.poll_interval`.
+pub const MIN_POLL_INTERVAL: Duration = Duration::from_mins(1);
+
+impl Default for SourcesConfig {
+    fn default() -> Self {
+        Self {
+            follow: true,
+            poll_interval: Duration::from_mins(5),
+            follow_max_idle: Duration::from_mins(90 * DAY),
+        }
+    }
+}
+
 /// Whether `host` names this machine: `localhost` or a loopback address.
 pub fn is_loopback_host(host: &str) -> bool {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
@@ -1015,6 +1042,7 @@ pub struct HubConfig {
     pub auth: AuthSection,
     pub integrations: IntegrationsConfig,
     pub email: EmailConfig,
+    pub sources: SourcesConfig,
     /// Without the table: one backend named `default` of kind `systemd`.
     pub backends: Vec<BackendConfig>,
 }
@@ -1041,6 +1069,7 @@ impl Default for HubConfig {
             auth: AuthSection::default(),
             integrations: IntegrationsConfig::default(),
             email: EmailConfig::default(),
+            sources: SourcesConfig::default(),
             backends: one_systemd_backend(),
         }
     }
@@ -1177,7 +1206,21 @@ impl HubConfig {
         self.validate_auth()?;
         self.validate_integrations()?;
         self.validate_email()?;
+        self.validate_sources()?;
         self.validate_backends()
+    }
+
+    fn validate_sources(&self) -> Check {
+        ensure(
+            self.sources.poll_interval >= MIN_POLL_INTERVAL,
+            "sources.poll_interval",
+            "must be at least 1m: each poll is a request to the service with a person's account",
+        )?;
+        ensure(
+            self.sources.follow_max_idle.as_millis() > 0,
+            "sources.follow_max_idle",
+            "must be longer than 0s",
+        )
     }
 
     fn validate_email(&self) -> Check {
@@ -3329,6 +3372,31 @@ path = "/usr/bin/python3.12"
             &with("limits", "memory = \"1GiB\""),
             "defaults.resources.memory",
             "limits.memory",
+        );
+    }
+
+    #[test]
+    fn following_is_on_every_five_minutes_and_polls_at_most_once_a_minute() {
+        let config = HubConfig::parse(MINIMAL).unwrap();
+        assert!(config.sources.follow);
+        assert_eq!(config.sources.poll_interval, Duration::from_mins(5));
+        assert_eq!(config.sources.follow_max_idle, "90d".parse().unwrap());
+        let config = HubConfig::parse(&with(
+            "sources",
+            "follow = false\npoll_interval = \"1m\"\nfollow_max_idle = \"7d\"",
+        ))
+        .unwrap();
+        assert!(!config.sources.follow);
+        assert_eq!(config.sources.poll_interval, MIN_POLL_INTERVAL);
+        refused(
+            &with("sources", "poll_interval = \"59s\""),
+            "sources.poll_interval",
+            "at least 1m",
+        );
+        refused(
+            &with("sources", "follow_max_idle = \"0s\""),
+            "sources.follow_max_idle",
+            "longer",
         );
     }
 

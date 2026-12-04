@@ -398,6 +398,82 @@ pub trait Recipients: Send + Sync {
     fn wants_mail<'a>(&'a self, address: &'a crate::mail::Address) -> PortFuture<'a, Result<bool>>;
 }
 
+/// The source a space follows, as polling and fetching need it (stage
+/// 3a). `owner` is the person who set it up, whose connection is used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FollowedSource {
+    pub space: SpaceId,
+    pub owner: UserId,
+    pub integration: crate::id::IntegrationId,
+    pub repository: String,
+    pub git_ref: String,
+    pub path: String,
+}
+
+/// Why a poll did not say where the ref points.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PollError {
+    /// The service answered "too many requests" or "forbidden". Nothing
+    /// is asked with the connection again before `wait_ms` has passed, or
+    /// an hour without it.
+    Refused { wait_ms: Option<i64>, message: String },
+    /// The service could not be reached, or answered in a way the Hub
+    /// does not understand.
+    Unreachable(String),
+    /// The service says the repository or the ref does not exist, or the
+    /// account cannot see it.
+    NotFound(String),
+    /// The source owner's connection cannot be used any more: its token
+    /// was refused when it was refreshed.
+    ConnectionMissing,
+}
+
+/// A bundle fetched for a followed deployment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedBundle {
+    pub bundle: crate::id::BundleId,
+    /// Whether the space had this bundle already; one that was made for
+    /// this deployment alone is removed if no deployment is made of it.
+    pub existing: bool,
+}
+
+/// Asks the Git service where a followed ref points and fetches a commit,
+/// with the source owner's connection, through the Hub's outbound rules.
+/// Implemented by `openseat-hub` over `openseat-integrations`, used by the
+/// follower of `openseat-deploy`.
+pub trait SourcePoller: Send + Sync {
+    /// The commit the ref points at.
+    fn head<'a>(
+        &'a self,
+        source: &'a FollowedSource,
+    ) -> PortFuture<'a, std::result::Result<String, PollError>>;
+
+    /// Fetches `commit` of the source's repository and stores it as a
+    /// bundle of the space. Errors carry the codes of a deployment from a
+    /// source: `source.not_found`, `too_large`, `rejected` (the commit
+    /// cannot be deployed) and `unavailable` (it may work later).
+    fn fetch<'a>(
+        &'a self,
+        source: &'a FollowedSource,
+        commit: &'a str,
+    ) -> PortFuture<'a, Result<FetchedBundle>>;
+}
+
+/// Says whether the person who set up following may still deploy with
+/// it (C13): an enabled account with the `collaborator` or `owner` role
+/// on the space, a connection in state `ok` to the integration, and a
+/// sign-in in person within `sources.follow_max_idle`. Implemented by
+/// `openseat-auth`, used by the follower of `openseat-deploy` before every
+/// poll.
+pub trait FollowGuard: Send + Sync {
+    /// `None` when they may; otherwise why following must stop.
+    fn owner_can_deploy<'a>(
+        &'a self,
+        source: &'a FollowedSource,
+        now: i64,
+    ) -> PortFuture<'a, Result<Option<crate::api::sources::FollowStop>>>;
+}
+
 #[cfg(test)]
 mod access_tests {
     use super::*;

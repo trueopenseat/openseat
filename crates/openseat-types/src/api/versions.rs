@@ -40,6 +40,9 @@ pub struct Version {
     /// The repository, ref and commit of a version deployed from a source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<super::sources::DeployedSource>,
+    /// What started the deployment that made it (stage 3a).
+    #[serde(default)]
+    pub trigger: super::deployments::DeploymentTrigger,
     pub created_at: Timestamp,
 }
 
@@ -68,12 +71,13 @@ mod tests {
                 active: true,
                 interpreter_version: Some("4.4.1".into()),
                 source: None,
+                trigger: super::super::deployments::DeploymentTrigger::Follow,
                 created_at: ts("2026-11-29T12:00:00Z"),
             },
             json!({
                 "id": "0193a5b0-0000-7000-8000-000000000060", "number": 4,
                 "bundle_id": "0193a5b0-0000-7000-8000-000000000030", "active": true,
-                "interpreter_version": "4.4.1", "created_at": "2026-11-29T12:00:00.000Z"
+                "interpreter_version": "4.4.1", "trigger": "follow", "created_at": "2026-11-29T12:00:00.000Z"
             }),
         );
     }

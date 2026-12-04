@@ -330,6 +330,25 @@ pub struct MailFacts {
     pub why: MailReason,
 }
 
+/// Everything the mail to a source owner about a commit that following
+/// will not try again is made from (stage 3a, C15). Every text but
+/// `title` is the Hub's own; the repository, ref and commit passed the
+/// rules of a source when they were stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FollowMailFacts {
+    pub hub_host: String,
+    pub space: String,
+    pub title: Option<String>,
+    pub repository: String,
+    pub git_ref: String,
+    pub commit: String,
+    /// The code of the failure.
+    pub reason: String,
+    /// The deployment that failed, if one was made.
+    pub deployment: Option<crate::id::DeploymentId>,
+    pub to: Address,
+}
+
 /// One mail as it goes to the server: one recipient, a subject and a
 /// plain-text body. The headers are written by the sender.
 #[derive(Clone, PartialEq, Eq)]

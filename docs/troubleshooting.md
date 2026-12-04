@@ -912,6 +912,26 @@ message says which. The operator checks the Hub's network,
 `server.outbound_proxy`, `integrations.download_hosts`,
 `integrations.allow_private_hosts` and `limits.source_download_time`.
 
+### `source.follow_disabled`
+
+HTTP 409. Fault: operator.
+
+The source was set with `--follow`, and the operator does not let spaces
+follow their source: `sources.follow` is `false`. Set the source without
+`--follow` and deploy with `openseat deploy --from-source`, or ask the
+operator. See [deploy-from-git.md](deploy-from-git.md#following-a-branch).
+
+### `source.follow_owner_integration`
+
+HTTP 409. Fault: caller.
+
+A space cannot both follow its source and have an integration attached as
+`owner`: every push would either be approved for the owner's token or stop
+the job until the owner approves it. Either the source was set with
+`--follow` on a space with such an integration, or an integration was
+attached as `owner` to a space that follows its source. Detach the
+integration, or turn following off with `openseat source unfollow`, first.
+
 ## The Hub socket, consent and approval
 
 These codes are answers on a unit's Hub socket (see

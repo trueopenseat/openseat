@@ -233,6 +233,18 @@ encryption = "starttls"
 # need to be in them.
 allowed_domains = []
 
+[sources]
+# Whether a space may follow its Git source: deploy, with the account of
+# the person who set it up, whenever the branch moves. See
+# docs/deploy-from-git.md.
+follow = true
+# How often each followed source is asked where its branch points. At
+# least 1m.
+poll_interval = "5m"
+# Following stops when the person who set it up has not signed in, in
+# person, for this long.
+follow_max_idle = "90d"
+
 [retention]
 env_unused = "30d"
 logs = "14d"

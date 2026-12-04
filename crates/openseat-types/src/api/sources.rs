@@ -13,8 +13,15 @@ pub const GET: Route = Route::new(Method::Get, "/api/v1/spaces/{name}/source");
 /// from a sign-in in person within the last 15 minutes. Body [`SetSource`];
 /// answers `200` with [`Source`]. Refused with `400` `source.invalid`, `400`
 /// `integration.kind_mismatch`, `409` `source.connection_missing` or `403`
-/// `auth.recent_signin_required`.
+/// `auth.recent_signin_required`; with `follow`, also `409`
+/// `source.follow_disabled` and `source.follow_owner_integration` (stage
+/// 3a).
 pub const PUT: Route = Route::new(Method::Put, "/api/v1/spaces/{name}/source");
+
+/// `DELETE /spaces/{name}/source/follow`. `collaborator`, scope `deploy`.
+/// Turns following off; answers `200` with [`Source`], or `409`
+/// `source.not_set`.
+pub const UNFOLLOW: Route = Route::new(Method::Delete, "/api/v1/spaces/{name}/source/follow");
 
 /// `DELETE /spaces/{name}/source`. `collaborator`, scope `deploy`. Answers
 /// `204`.
@@ -34,9 +41,26 @@ pub struct Source {
     #[serde(rename = "ref")]
     pub git_ref: String,
     pub path: String,
-    /// The name of the user who set it last.
+    /// The name of the user who set it last: with `follow`, the person
+    /// whose account polls and deploys.
     pub set_by: String,
     pub set_at: Timestamp,
+    /// Whether the space follows the source: deploys when the ref moves
+    /// (stage 3a).
+    #[serde(default)]
+    pub follow: bool,
+    /// The commit last tried, by following or by a person.
+    #[serde(default)]
+    pub tried_commit: Option<String>,
+    /// How often it was tried.
+    #[serde(default)]
+    pub tries: u32,
+    /// Whether it will not be tried again by following.
+    #[serde(default)]
+    pub tried_given_up: bool,
+    /// Why following stopped, while it is off because it stopped.
+    #[serde(default)]
+    pub stopped_reason: Option<FollowStop>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +72,70 @@ pub struct SetSource {
     pub git_ref: String,
     #[serde(default = "root")]
     pub path: String,
+    /// Follow the ref: deploy, with the caller's account, whenever it
+    /// moves. Setting a source without it turns following off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow: bool,
+}
+
+/// Why following stopped (stage 3a, C13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowStop {
+    /// The source owner's account is disabled, or has neither the
+    /// `collaborator` nor the `owner` role on the space.
+    OwnerLostAccess,
+    /// The source owner has no connection in state `ok` to the source's
+    /// integration.
+    ConnectionMissing,
+    /// The source owner did not sign in, in person, within
+    /// `sources.follow_max_idle`.
+    OwnerInactive,
+    /// A person rolled the space back or deployed an uploaded bundle.
+    Superseded,
+    /// A person turned it off with `openseat source unfollow`.
+    Unfollowed,
+}
+
+impl FollowStop {
+    pub const ALL: [FollowStop; 5] = [
+        FollowStop::OwnerLostAccess,
+        FollowStop::ConnectionMissing,
+        FollowStop::OwnerInactive,
+        FollowStop::Superseded,
+        FollowStop::Unfollowed,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            FollowStop::OwnerLostAccess => "owner_lost_access",
+            FollowStop::ConnectionMissing => "connection_missing",
+            FollowStop::OwnerInactive => "owner_inactive",
+            FollowStop::Superseded => "superseded",
+            FollowStop::Unfollowed => "unfollowed",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<FollowStop> {
+        Self::ALL.into_iter().find(|r| r.as_str() == text)
+    }
+
+    /// What `openseat source show` says about it.
+    pub const fn explain(self) -> &'static str {
+        match self {
+            FollowStop::OwnerLostAccess => {
+                "the person who set it up is disabled or can no longer deploy to the space"
+            }
+            FollowStop::ConnectionMissing => {
+                "the person who set it up has no working connection to the integration"
+            }
+            FollowStop::OwnerInactive => {
+                "the person who set it up has not signed in for longer than the Hub allows"
+            }
+            FollowStop::Superseded => "a person rolled the space back or deployed a bundle",
+            FollowStop::Unfollowed => "a person turned it off",
+        }
+    }
 }
 
 fn root() -> String {
@@ -278,6 +366,23 @@ mod tests {
         ] {
             assert!(path_problem(bad).is_some(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn follow_is_off_unless_asked_and_stop_reasons_round_trip() {
+        let set: SetSource =
+            serde_json::from_str(r#"{"integration":"github","repository":"a/b","ref":"main"}"#)
+                .unwrap();
+        assert!(!set.follow);
+        assert!(!serde_json::to_string(&set).unwrap().contains("follow"));
+        for reason in FollowStop::ALL {
+            assert_eq!(FollowStop::parse(reason.as_str()), Some(reason));
+            assert_eq!(
+                serde_json::to_string(&reason).unwrap(),
+                format!("\"{}\"", reason.as_str())
+            );
+        }
+        assert_eq!(FollowStop::parse("left"), None);
     }
 
     #[test]

@@ -140,6 +140,8 @@ codes! {
     SourceTooLarge => "source.too_large", Some(413), Bundle;
     SourceRejected => "source.rejected", Some(422), Bundle;
     SourceUnavailable => "source.unavailable", Some(502), Operator;
+    SourceFollowDisabled => "source.follow_disabled", Some(409), Operator;
+    SourceFollowOwnerIntegration => "source.follow_owner_integration", Some(409), Caller;
     // Stage 2b, the Hub socket.
     IntegrationAttachRefused => "integration.attach_refused", Some(409), Caller;
     IntegrationNotAttached => "integration.not_attached", Some(403), Caller;
@@ -244,7 +246,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 95);
+        assert_eq!(seen.len(), 97);
     }
 
     #[test]
