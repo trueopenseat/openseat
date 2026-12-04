@@ -3157,7 +3157,10 @@ pub async fn user_numbers_token_forms_and_sign_in_times<S: Store>(store: &S) {
         .collect();
     assert_eq!(
         listed,
-        [("ada".to_owned(), Some(first)), ("bob".to_owned(), Some(second))]
+        [
+            ("ada".to_owned(), Some(first)),
+            ("bob".to_owned(), Some(second))
+        ]
     );
     // A number is never given again, even after its user is gone.
     let stored = store.user(bob.id).await.unwrap().unwrap();
@@ -3183,6 +3186,30 @@ pub async fn user_numbers_token_forms_and_sign_in_times<S: Store>(store: &S) {
         store.token(hub.id).await.unwrap().map(|t| t.form),
         Some(TokenForm::Hub)
     );
+    // A Connect key is known while it is stored, and after it is gone by
+    // any way: revoked, purged after its expiry, deleted with its user. A
+    // Hub token never is.
+    assert!(store.connect_key_known("hash-connect").await.unwrap());
+    assert!(!store.connect_key_known("hash-hub").await.unwrap());
+    assert!(!store.connect_key_known("hash-never").await.unwrap());
+    store.delete_token(connect.id).await.unwrap();
+    store.delete_token(hub.id).await.unwrap();
+    assert!(store.connect_key_known("hash-connect").await.unwrap());
+    assert!(!store.connect_key_known("hash-hub").await.unwrap());
+    let mut expiring = token(&ada, "hash-expiring");
+    expiring.form = TokenForm::Connect;
+    store.insert_token(&expiring).await.unwrap();
+    store
+        .delete_expired_tokens(expiring.expires_at)
+        .await
+        .unwrap();
+    assert_eq!(store.token(expiring.id).await.unwrap(), None);
+    assert!(store.connect_key_known("hash-expiring").await.unwrap());
+    let mut of_cy = token(&cy, "hash-of-cy");
+    of_cy.form = TokenForm::Connect;
+    store.insert_token(&of_cy).await.unwrap();
+    store.delete_tokens_of_user(cy.id).await.unwrap();
+    assert!(store.connect_key_known("hash-of-cy").await.unwrap());
 
     let mut signed_in = session(&ada, "s-ada");
     signed_in.signed_in_at = Some(T0 - 5);

@@ -413,13 +413,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
         };
         self.check_issuer(provider).await?;
         match &flow.reauth {
-            None if flow.fresh && !signed_in_just_now(identity.auth_time, now) => {
-                Err(Error::new(
-                    ErrorCode::AuthForbidden,
-                    "The provider did not sign you in again just now. Start again from the \
+            None if flow.fresh && !signed_in_just_now(identity.auth_time, now) => Err(Error::new(
+                ErrorCode::AuthForbidden,
+                "The provider did not sign you in again just now. Start again from the \
                      account page and sign in at the provider when asked.",
-                ))
-            }
+            )),
             None => {
                 let user = self
                     .account_of(provider, &identity, callback.client_addr)
@@ -874,7 +872,8 @@ pub(crate) fn seconds(at: Millis) -> i64 {
 pub(crate) fn signed_in_just_now(auth_time: Option<i64>, now: Millis) -> bool {
     auth_time.is_some_and(|at| {
         seconds(now).checked_sub(at).is_some_and(|age| {
-            (-(crate::oidc::CLOCK_LEEWAY / crate::SECOND)..=crate::device::FRESH_SIGN_IN / crate::SECOND)
+            (-(crate::oidc::CLOCK_LEEWAY / crate::SECOND)
+                ..=crate::device::FRESH_SIGN_IN / crate::SECOND)
                 .contains(&age)
         })
     })

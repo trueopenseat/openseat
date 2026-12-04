@@ -236,7 +236,9 @@ async fn events_are_read_forward_from_an_id_and_a_time() {
 
 /// Undoes the thirteenth migration: the columns, tables and index it
 /// added go.
-const UNDO_13: [&str; 6] = [
+const UNDO_13: [&str; 8] = [
+    "DROP TRIGGER tokens_retire_connect",
+    "DROP TABLE retired_connect_keys",
     "ALTER TABLE sessions DROP COLUMN signed_in_at",
     "DROP TABLE user_numbers",
     "DROP INDEX users_number",

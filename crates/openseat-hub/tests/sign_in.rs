@@ -2188,10 +2188,7 @@ fn a_connect_token_from_the_account_page_needs_a_new_provider_sign_in() {
     world.idp.person(ada());
     let mut browser = world.browser();
     // Signed in 16 minutes ago, by the Hub's clock.
-    world
-        .clock
-        .0
-        .fetch_add(-16 * 60_000, Ordering::Relaxed);
+    world.clock.0.fetch_add(-16 * 60_000, Ordering::Relaxed);
     assert_eq!(browser.sign_in("corp", "sub-ada").status, 303);
     world.clock.0.fetch_add(16 * 60_000, Ordering::Relaxed);
 

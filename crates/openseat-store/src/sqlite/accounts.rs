@@ -626,6 +626,17 @@ impl TokenRepo for SqliteStore {
         .await
     }
 
+    async fn connect_key_known(&self, hash: &str) -> StoreResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM tokens WHERE hash = ?1 AND form = 'connect')
+                 OR EXISTS (SELECT 1 FROM retired_connect_keys WHERE hash = ?1)",
+        )
+        .bind(hash)
+        .fetch_one(&self.readers)
+        .await
+        .map_err(map_error)
+    }
+
     async fn delete_expired_tokens(&self, now: Millis) -> StoreResult<u64> {
         execute(
             sqlx::query("DELETE FROM tokens WHERE expires_at <= ?").bind(now),

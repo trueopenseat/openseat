@@ -135,7 +135,11 @@ impl World {
                 .unwrap();
             let otp = app.auth.init_admin("admin", None).await.unwrap().password;
             let admin_token = token_for(&app, "admin", &otp, true).await;
-            let admin = app.auth.authenticate_bearer(&admin_token, None).await.unwrap();
+            let admin = app
+                .auth
+                .authenticate_bearer(&admin_token, None)
+                .await
+                .unwrap();
             let made = app
                 .auth
                 .create_user(&admin, "pat", None, ServerRole::Publisher)
@@ -1062,7 +1066,12 @@ fn a_disabled_account_s_key_and_an_expired_key_get_the_same_401() {
     assert_eq!(wrong.status, 401);
     // A key of an account that is then disabled.
     let dee_key = w.runtime.block_on(async {
-        let admin = w.app.auth.authenticate_bearer(&w.admin, None).await.unwrap();
+        let admin = w
+            .app
+            .auth
+            .authenticate_bearer(&w.admin, None)
+            .await
+            .unwrap();
         let made = w
             .app
             .auth
@@ -1085,7 +1094,12 @@ fn a_disabled_account_s_key_and_an_expired_key_get_the_same_401() {
         200
     );
     w.runtime.block_on(async {
-        let admin = w.app.auth.authenticate_bearer(&w.admin, None).await.unwrap();
+        let admin = w
+            .app
+            .auth
+            .authenticate_bearer(&w.admin, None)
+            .await
+            .unwrap();
         let dee = w.app.store.user_by_name("dee").await.unwrap().unwrap();
         w.app
             .auth
@@ -1115,10 +1129,7 @@ fn a_disabled_account_s_key_and_an_expired_key_get_the_same_401() {
     );
     assert_eq!(made.status, 400, "an expiry in the past is refused");
     let key = connect_key(&w, "ninety");
-    assert_eq!(
-        w.connect("GET", "/__api__/v1/user", Some(&key)).status,
-        200
-    );
+    assert_eq!(w.connect("GET", "/__api__/v1/user", Some(&key)).status, 200);
     w.advance(91 * DAY);
     let expired = w.connect("GET", "/__api__/v1/user", Some(&key));
     assert_eq!(expired.status, 401, "{}", expired.text());
@@ -1170,10 +1181,7 @@ fn the_account_page_offers_lifetimes_within_the_maximum_and_shows_last_use() {
     let key = connect_key(&w, "desk");
     let page = browse(&w, &mut jar, "GET", "/auth/account", None).text();
     assert!(page.contains("<dt>Last used</dt><dd>Never</dd>"), "{page}");
-    assert_eq!(
-        w.connect("GET", "/__api__/v1/user", Some(&key)).status,
-        200
-    );
+    assert_eq!(w.connect("GET", "/__api__/v1/user", Some(&key)).status, 200);
     let page = browse(&w, &mut jar, "GET", "/auth/account", None).text();
     assert!(page.contains("desk"), "{page}");
     assert!(!page.contains("<dd>Never</dd>"), "{page}");

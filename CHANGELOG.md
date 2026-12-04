@@ -1155,6 +1155,39 @@ Departures from the design, where it was silent or simpler was safer:
   space without a type (`kind` empty) or a deployment without a bundle
   (`bundle_id` null, state `converting`): upgrade the client with the Hub.
 
+#### Changed after the second review
+
+- The proxy removes `Authorization` when any piece of it, split at spaces,
+  tabs and commas, begins with `ost_` or `osc_` or is 32 letters and
+  digits, whatever the scheme. An application whose own credentials have
+  that shape loses them unless the caller uses `X-OpenSeat-Auth` or the
+  space sets `pass_authorization`.
+- `X-OpenSeat-Auth: Bearer <token>` (or the bare token) carries the
+  caller's Hub token to a space instead of `Authorization`, which then
+  reaches the application unchanged, except one with an `ost_` or `osc_`
+  piece. It comes before a Hub token in `Authorization` and before the
+  session cookie; one that is sent twice, malformed, unknown, expired or of
+  Connect's form is `401 auth.invalid_credentials`, also on a public space.
+  It is never passed on. It is read for content only, not by the Hub's API.
+- `[session] pass_authorization = true` passes a client's `Authorization`
+  to the application without `X-OpenSeat-Auth`, for public spaces whose
+  callers have no Hub token. A value with an `ost_` or `osc_` piece, or a
+  piece that is a Connect key the Hub issued (also revoked or expired, or
+  when that cannot be checked), is still removed. Authentication is as
+  before. Migration 0013 keeps the hashes of Connect keys that are gone.
+- The event `extension.request` is recorded for a resolved caller and for
+  the gate's own refusals; a wrong key's `401` is counted in the metric
+  only.
+- An asked expiry up to five minutes beyond `auth.token_max_lifetime` is
+  cut to the maximum instead of refused, since `--expires 365d` is counted
+  on the client's clock.
+- The account page offers lifetimes within the maximum, lists only tokens
+  that have not expired, with their last use, says when its list could not
+  be read, and states the label limit in bytes. An account linked to an
+  OpenID Connect provider signs in again there, with `prompt=login` and
+  `max_age=0`, before the page makes a token.
+- `GET /users` reads each user's number with the user rows.
+
 ### Stage 3a, milestone 3: following a branch
 
 - A space can follow its Git source: `openseat source set ... --follow`

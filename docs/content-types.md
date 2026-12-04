@@ -383,3 +383,40 @@ default, each request carries the viewer in `X-Openseat-User` and
 `X-Openseat-Groups`. The Hub removes every `X-Openseat-*` header that a
 client sent, and removes its own cookies and the viewer's token, before a
 request reaches the application.
+
+### Calling a space with a token
+
+A program calls a private space with a Hub token, in `Authorization:
+Bearer <token>` or in `X-OpenSeat-Auth`:
+
+```bash
+curl -H "X-OpenSeat-Auth: Bearer $TOKEN" \
+     -H "Authorization: Bearer the-application-s-own-key" \
+     https://sales.apps.example.com/data
+```
+
+`X-OpenSeat-Auth` takes `Bearer <token>` or the token alone, and leaves
+`Authorization` to the application. When it is sent:
+
+*   it names the caller, before a token in `Authorization` and before the
+    browser's session, with the same scopes and checks;
+*   a token that is unknown, expired, of Connect's form, malformed or sent
+    in two headers is refused with `401 auth.invalid_credentials`, also on
+    a public space, and the request goes no further;
+*   it never reaches the application;
+*   `Authorization` reaches the application as it was sent, unless a piece
+    of it begins with `ost_` or `osc_`.
+
+Without it, the Hub removes every `Authorization` header when any piece of
+one, split at spaces, tabs and commas, begins with `ost_` or `osc_` or is
+32 letters and digits, whatever the scheme (`Bearer`, `Basic`, `Key` or
+none): such a value is, or looks like, a token of the Hub or a token for
+Posit Connect's clients. An application whose own credentials have that
+shape loses them; its callers send their Hub token in `X-OpenSeat-Auth`,
+or the space sets [`[session] pass_authorization`](./project-file.md#session),
+under which only a value with an `ost_` or `osc_` piece, or a token for
+Posit Connect's clients that the Hub issued, is removed. Any other
+`Authorization` reaches the application.
+
+`X-OpenSeat-Auth` is read only on a space's addresses, not by the Hub's API
+(`/api/v1`) or under `/__api__`.

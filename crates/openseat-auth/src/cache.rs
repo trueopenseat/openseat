@@ -794,4 +794,14 @@ impl<S: Store + Clone + 'static> AccessDecider for Decider<S> {
     ) -> PortFuture<'a, Option<bool>> {
         Box::pin(self.auth.inner.cache.user_may_open(user, space_id))
     }
+
+    fn connect_key_known<'a>(&'a self, value: &'a str) -> PortFuture<'a, Option<bool>> {
+        Box::pin(async move {
+            if !is_connect_token_shape(value) {
+                return Some(false);
+            }
+            let hash = openseat_secrets::token_hash(value);
+            self.auth.inner.store.connect_key_known(&hash).await.ok()
+        })
+    }
 }

@@ -176,6 +176,9 @@ them, split at spaces, tabs and commas, begins with `ost_` or `osc_` or is
 none). An application whose own credentials are 32 letters and digits, sent
 as `Bearer` or `Basic`, loses them too: a Connect-form key reaching
 application code would be worse. Credentials of any other shape pass on.
+Its callers can send their Hub token in `X-OpenSeat-Auth` instead, or the
+space can set `[session] pass_authorization`; see
+[content-types.md](./content-types.md#calling-a-space-with-a-token).
 
 A scanner of leaked secrets that looks for `ost_` does not find a token of
 this form. It can do little: through the extension it reads your account

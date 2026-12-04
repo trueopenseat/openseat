@@ -4066,3 +4066,30 @@ async fn a_session_knows_when_its_person_signed_in() {
     let err = fresh.require_recent_session_sign_in(hub.now()).unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
 }
+
+#[tokio::test]
+async fn a_connect_key_is_known_while_stored_and_after_it_is_revoked() {
+    let hub = hub_with(with_connect()).await;
+    hub.user("alice", ServerRole::Publisher).await;
+    let fresh = logged_in(&hub, "alice").await;
+    let issued = hub
+        .auth
+        .create_connect_token(&fresh, connect_new(vec![], None), recent)
+        .await
+        .unwrap();
+    let decider = hub.auth.decider();
+    assert_eq!(decider.connect_key_known(&issued.value).await, Some(true));
+    // Of the shape, but never issued; and not of the shape at all.
+    assert_eq!(
+        decider
+            .connect_key_known("aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09")
+            .await,
+        Some(false)
+    );
+    assert_eq!(decider.connect_key_known("ost_abc").await, Some(false));
+    hub.auth
+        .revoke_token(&fresh, issued.token.id)
+        .await
+        .unwrap();
+    assert_eq!(decider.connect_key_known(&issued.value).await, Some(true));
+}
