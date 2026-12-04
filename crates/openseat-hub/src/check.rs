@@ -614,14 +614,23 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
             if !list.is_empty() {
                 let _ = writeln!(out, "{title}");
             }
+            // A reason many share (a network that could not be made) is
+            // given once, at the first of them.
+            let mut said: Vec<&str> = Vec::new();
             for check in list {
+                let detail = if said.contains(&check.detail.as_str()) {
+                    "the same reason as above"
+                } else {
+                    said.push(&check.detail);
+                    &check.detail
+                };
                 let _ = writeln!(
                     out,
                     "  {} ({}, {:?}): {}",
                     check.name,
                     check.protection.as_str(),
                     check.scope,
-                    check.detail
+                    detail
                 );
             }
         }
@@ -840,6 +849,45 @@ mod tests {
         assert!(limits.contains("instances PARTIAL"), "{limits}");
         assert!(limits.contains("`memory` was not attempted"), "{limits}");
         assert!(line("fs_isolation").contains("instances present (tested)"));
+    }
+
+    #[tokio::test]
+    async fn a_reason_many_attempts_share_is_given_once() {
+        use openseat_types::helper_protocol::ProbeScope;
+        let dir = tempfile::tempdir().unwrap();
+        let why = "not attempted: the network namespace of `openseat-p-x-first.service` could \
+                   not be made: pasta said: \"Couldn't open network namespace\"";
+        let mut answer = probe_answer(ProbeOutcome::Refused);
+        for name in ["connect-loopback", "listen-tcp"] {
+            answer.push(ProbeCheck {
+                name: name.to_owned(),
+                protection: Protection::NetworkPolicy,
+                scope: ProbeScope::Instances,
+                outcome: ProbeOutcome::NotAttempted,
+                detail: why.to_owned(),
+            });
+        }
+        let (config, handle) = backend_with_probe_answer(dir.path(), answer);
+        let (text, ok) = report_with(&config, &handle).await;
+        assert!(!ok, "{text}");
+        // Once where the protection is judged, once in the list.
+        assert_eq!(text.matches(why).count(), 2, "{text}");
+        assert!(
+            text.contains(&format!(
+                "`connect-loopback`, `listen-tcp` were not attempted: {why}"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "connect-loopback (network_policy, Instances): {why}"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("listen-tcp (network_policy, Instances): the same reason as above"),
+            "{text}"
+        );
     }
 
     #[tokio::test]

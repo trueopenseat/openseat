@@ -158,18 +158,33 @@ fn established(protection: Protection, scope: ProbeScope, checks: &[ProbeCheck])
     if mine.is_empty() {
         return Established::missing("the helper made no attempt that tests it");
     }
-    let open: Vec<String> = mine
+    // Attempts with the same outcome and reason are named together, so
+    // that a long reason many share (a network namespace that could not
+    // be made) is given once.
+    let mut groups: Vec<(ProbeOutcome, &str, Vec<&str>)> = Vec::new();
+    for c in mine.iter().filter(|c| c.outcome != ProbeOutcome::Refused) {
+        match groups
+            .iter_mut()
+            .find(|(outcome, detail, _)| *outcome == c.outcome && *detail == c.detail)
+        {
+            Some((_, _, names)) => names.push(&c.name),
+            None => groups.push((c.outcome, &c.detail, vec![&c.name])),
+        }
+    }
+    let open: Vec<String> = groups
         .iter()
-        .filter(|c| c.outcome != ProbeOutcome::Refused)
-        .map(|c| {
-            let how = match c.outcome {
-                ProbeOutcome::Allowed => "succeeded",
-                ProbeOutcome::NotAttempted => "was not attempted",
-                _ => "could not be judged",
+        .map(|(outcome, detail, names)| {
+            let (one, many) = match outcome {
+                ProbeOutcome::Allowed => ("succeeded", "succeeded"),
+                ProbeOutcome::NotAttempted => ("was not attempted", "were not attempted"),
+                _ => ("could not be judged", "could not be judged"),
             };
-            format!("`{}` {how}: {}", c.name, c.detail)
+            let named: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+            let how = if names.len() == 1 { one } else { many };
+            format!("{} {how}: {detail}", named.join(", "))
         })
         .collect();
+    let open_count: usize = groups.iter().map(|(_, _, names)| names.len()).sum();
     if open.is_empty() {
         return if protection == Protection::SurvivesHubRestart {
             // Not attempted by ending the Hub; it follows from where
@@ -182,7 +197,7 @@ fn established(protection: Protection, scope: ProbeScope, checks: &[ProbeCheck])
         };
     }
     let text = open.join("; ");
-    if open.len() == mine.len() {
+    if open_count == mine.len() {
         Established::Missing { reason: text }
     } else {
         Established::Partial { limit: text }
@@ -967,6 +982,59 @@ mod tests {
         ] {
             assert!(err.message.contains(name), "{}", err.message);
         }
+    }
+
+    #[test]
+    fn attempts_not_made_for_the_same_reason_are_named_together_with_it_once() {
+        use openseat_types::config::Protection as P;
+        let shared = |name: &str| ProbeCheck {
+            detail: "not attempted: the network namespace could not be made".to_owned(),
+            ..check(
+                name,
+                P::NetworkPolicy,
+                ProbeScope::Instances,
+                ProbeOutcome::NotAttempted,
+            )
+        };
+        let checks = vec![
+            shared("connect-loopback"),
+            check(
+                "abstract-socket-host",
+                P::NetworkPolicy,
+                ProbeScope::Instances,
+                ProbeOutcome::Refused,
+            ),
+            shared("listen-tcp"),
+            check(
+                "connect-host-address",
+                P::NetworkPolicy,
+                ProbeScope::Instances,
+                ProbeOutcome::NotAttempted,
+            ),
+        ];
+        let report = protections_from(&checks)
+            .into_iter()
+            .find(|r| r.protection == Protection::NetworkPolicy)
+            .unwrap();
+        match report.instances {
+            Established::Partial { limit } => assert_eq!(
+                limit,
+                "`connect-loopback`, `listen-tcp` were not attempted: not attempted: the network \
+                 namespace could not be made; `connect-host-address` was not attempted: detail \
+                 of connect-host-address"
+            ),
+            other => panic!("{other:?}"),
+        }
+        // None of them refused: missing, however they are named.
+        let report = protections_from(&[shared("a"), shared("b")])
+            .into_iter()
+            .find(|r| r.protection == Protection::NetworkPolicy)
+            .unwrap();
+        assert!(
+            matches!(report.instances, Established::Missing { .. }),
+            "{:?}",
+            report.instances
+        );
     }
 
     #[test]
