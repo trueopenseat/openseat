@@ -1120,9 +1120,11 @@ units ask systemd to run `pasta` under it. The message says which applies:
     namespaces under `/run/openseat*-netns/` only; a helper started with
     another `--run-dir` binds them elsewhere.
 
-On Ubuntu 26.04 the line added by hand to `usr.bin.pasta` was tried and
-made every attempt of `check` refused. The package's own profile has not
-been tried on any host with AppArmor yet.
+On one Ubuntu 26.04 host both were tried: the line added by hand to
+`usr.bin.pasta`, and then, with that line removed, the package's own
+profile. Each made every attempt of `check` refused. With the package's
+profile unloaded there, `check` gave the message above and named the
+command; after that command it reported `result: ready` again.
 
 Where `pasta` fails for another reason, the message quotes what `pasta`
 said instead; see the entry above.

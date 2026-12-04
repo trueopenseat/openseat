@@ -698,9 +698,9 @@ application (its WebSocket through Caddy) were deployed and worked.
 The package now does the first step without changing the file of
 `passt`: it installs its own profile, `/etc/apparmor.d/openseat-pasta`
 (the rules of `pasta`'s profile and the namespace directory), loads it,
-and the network units run `pasta` under it. **This was not tried on
-Ubuntu 26.04 or on any host with AppArmor**; only the edit by hand above
-was. Where `pasta` is still refused, `check` says that the network
+and the network units run `pasta` under it. This was tried on one Ubuntu
+26.04 host, after the edit by hand above was taken out again: `check`
+reported `result: ready` and deployments worked. Where `pasta` is still refused, `check` says that the network
 namespace could not be made, quotes `pasta`'s line and names the fix; see
 [troubleshooting.md](./troubleshooting.md#pasta-cannot-open-the-network-namespace).
 To try the new package on such a host:

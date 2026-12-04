@@ -953,6 +953,10 @@ the events and every answer the tests recorded).
   reported all six protections present, and FastAPI, a Python script job
   and Shiny for Python (its WebSocket through Caddy) were deployed and
   worked (`docs/platforms.md`).
+- The package's own profile was tried on that Ubuntu 26.04 host with
+  Ubuntu's file restored: `pasta` ran under `openseat-pasta`, `check`
+  reported 40 attempts refused, and with the profile unloaded `check`
+  named the network unit, quoted `pasta` and gave the command to load it.
 - The package ships an AppArmor profile for `pasta` of its own,
   `/etc/apparmor.d/openseat-pasta` (a configuration file), loads it at
   installation where AppArmor is enabled and unloads it on removal; the

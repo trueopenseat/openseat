@@ -81,8 +81,9 @@ start and in `admin status`. Where all six hold, it says no such thing.
     26.04's `passt`, and with one line added to that profile by hand
     `check` reported all six protections present, and FastAPI, a Python
     script job and Shiny for Python ran (`docs/platforms.md`). The
-    package's own profile, which replaces that edit, has not been run
-    there or anywhere: this build machine has no AppArmor.
+    package's own profile, which replaces that edit, was then installed
+    on that host with Ubuntu's file restored: `check` reported all six
+    protections again. It was run on that one host only.
 *   Hosts with AppArmor profiles for instances. (Ubuntu 24.04 ships a
     profile for `passt` but none that applies to `/usr/bin/pasta`. The
     CI host job confirms it: AppArmor is enforcing there with the `passt`

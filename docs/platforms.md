@@ -158,8 +158,11 @@ package as it is now, with its own AppArmor profile (see below).
     network units ask systemd to run `pasta` under it
     (`AppArmorProfile=`, with systemd going on without it where AppArmor or
     the profile is absent). No configuration file of `passt` is changed.
-    This was not run on any host with AppArmor, Ubuntu 26.04 included:
-    only the line added by hand to Ubuntu's profile was. Whatever the
+    It was then run on that one Ubuntu 26.04 host, with Ubuntu's own
+    profile restored: `pasta` ran under `openseat-pasta`, `check`
+    reported 40 attempts refused and nothing denied in the kernel log, a
+    second version of the FastAPI application was deployed and the script
+    ran again. Whatever the
     cause, a network unit that fails is now named: `check` and the
     helper's log say that the network namespace of the probe unit could
     not be made, quote what `pasta` wrote to the journal, and, where
