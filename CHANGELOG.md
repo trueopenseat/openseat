@@ -982,6 +982,62 @@ the events and every answer the tests recorded).
   names under the content domain. `docs/troubleshooting.md` has an entry
   for `pasta` refused its namespace.
 
+### Stage 3a, milestone 2: mail
+
+- The Hub mails people when a run of a script or a document ends. The
+  operator names an SMTP server in the new `[email]` table of `hub.toml`
+  (`host`, `port`, `encryption` = `tls`, `starttls` or `none`, `ca_file`,
+  `username`, `password_file`, `from`, `allowed_domains`); without `host`
+  mail is off. The certificate and its name are always checked; `none` is
+  accepted only for a loopback host; the password is read from its file
+  and appears in no log. Connecting and sending one mail each time out
+  after 30 seconds. See `docs/mail.md`.
+- `limits.mail_per_space_per_hour` (default 200) and
+  `limits.mail_per_hour` (default 2000).
+- A space's owner sets whom its runs are mailed to: `on_success` and
+  `on_failure`, lists of `owner`, `collaborators`, `viewers` and
+  addresses in the allowed domains, at most 20 addresses per list.
+- A run that ends and will not be retried, started by a schedule, the API
+  or the space itself, writes one outbox row per entry in the update that
+  records its end. A task under the lease `scheduler` works out the
+  recipients when it sends, mails each person once per run, serves the
+  owner, collaborators, addresses and viewers in that order, drops the
+  rest at a limit (`mail.rate_limited`, once per space and hour), never
+  drops the owner's failure mail for the space's limit, tries again after
+  1, 5 and 30 minutes and then every 2 hours, gives up after 24 hours and
+  records `mail.send_failed` without an address.
+- Users switch all mail off and on with `openseat account mail off|on` or
+  on the account page. The user of the API gains `mail_off`.
+- New error codes `mail.invalid`, `mail.recipient_not_allowed` (`400`),
+  `mail.not_configured` and `mail.not_job` (`409`).
+- Migration 10 (`0010_mail.sql`): `space_mail`, `mail_outbox`,
+  `mail_counts` and `users.mail_off`.
+- API: `GET` and `PUT /api/v1/spaces/{name}/mail`,
+  `PUT /api/v1/users/me/mail`, `POST /api/v1/admin/mail/test`.
+- CLI: `openseat mail`, `openseat account mail on|off`,
+  `openseat admin mail test <address>`.
+- `openseat-hub check` reports the mail settings and refuses a password
+  or certificate file it cannot use.
+- New crate `openseat-mail`, on `openseat-types` only, sends with
+  `lettre` over rustls. `deny.toml` allows the `0BSD` licence, of
+  `quoted_printable`, which `lettre` uses.
+
+Departures from the specification:
+
+- The migration is the tenth, not the seventh: the numbers of the
+  specification are three behind those of the implementation.
+- An outbox row keeps what its mail tells of the run (version, result,
+  reason, start and end), so that a run pruned by retention is still
+  mailed, and the addresses already dealt with for the run, so that a
+  mail tried again never goes twice to one person.
+- The owner's failure mail does not count against the space's hour,
+  besides being exempt from its limit; it counts against the Hub's.
+- A listed address whose account switched mail off gets no mail.
+- The test mail goes to any single plain address, not only to one in the
+  allowed domains: only an administrator can send it.
+- A Hub whose mail settings cannot be used starts with mail off and says
+  why in its log.
+
 ### Stage 3a, milestone 1: the scheduler
 
 - A script or a document can run on a schedule: `schedule`, `timezone`

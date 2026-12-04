@@ -1,0 +1,220 @@
+# Mail
+
+The Hub can mail people when a run of a script or a document ends: its
+readers when it succeeded, its owner when it failed. Mail is off until the
+operator names a mail server. A space mails nobody until its owner says
+whom. See [jobs.md](./jobs.md) for runs and [schedules.md](./schedules.md)
+for runs at set times.
+
+## For operators: the mail server
+
+The `[email]` table of `hub.toml` names the SMTP server. Without `host`,
+mail is off.
+
+```toml
+[email]
+host = "mail.example.com"
+encryption = "starttls"
+username = "openseat-hub"
+password_file = "/etc/openseat/smtp-password"
+from = "Open Seat Hub <hub@example.com>"
+allowed_domains = ["example.com"]
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `host` | unset | The SMTP server: a host name or an IP address. Mail is off without it. |
+| `port` | 465 with `tls`, 587 with `starttls`, 25 with `none` | Its port. |
+| `encryption` | `"starttls"` | `"tls"` (TLS from the first byte), `"starttls"` (required, never optional) or `"none"`. |
+| `ca_file` | unset | Certificates, in one PEM file, trusted for the server instead of the system's. |
+| `username`, `password_file` | unset | Signing in, if the server needs it. The two go together. |
+| `from` | required with `host` | The sender: `hub@example.com` or `Name <hub@example.com>`. |
+| `allowed_domains` | `[]` | Domains to which mail may go at addresses a space lists. |
+
+*   With `tls` and `starttls` the server's certificate and name are always
+    checked, against the system's certificates or, with `ca_file`, against
+    that file's alone. There is no key to switch that off. A server that
+    does not offer STARTTLS gets no mail with `starttls`.
+*   `none` sends in plain text and is accepted only for a loopback
+    address, such as a relay on the same machine.
+*   The password file holds the password on one line and must be readable
+    by its owner alone, the Hub's user or root (`chmod 600`). The password
+    appears in no log, no event and no answer.
+*   Connecting (up to the end of signing in) and sending one mail each time
+    out after 30 seconds.
+*   The Hub greets the server with `server.hub_host`.
+
+Two keys of `[limits]` bound how much mail the Hub sends:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `mail_per_space_per_hour` | `200` | Mails one space may cause in a clock hour. |
+| `mail_per_hour` | `2000` | Mails the Hub may send in a clock hour. |
+
+`openseat-hub check` reports the mail settings and refuses a password file
+or a certificate file it cannot use. It does not contact the server; to do
+that, an administrator sends a test mail:
+
+```bash
+openseat admin mail test ops@example.com
+```
+
+It sends one mail at once, without the outbox and its limits, and prints
+the server's answer or the error. Any single plain address may be used.
+
+A Hub whose mail settings cannot be used (the password file is missing,
+for example) starts all the same, with mail off, and says why in its log.
+
+## For owners: whom a space mails
+
+A space's mail settings are set through the API or the CLI by its owner.
+They are a property of the space, never read from a bundle, and a
+deployment does not change them.
+
+```bash
+openseat mail sales-report --on-success viewers,finance@example.com --on-failure owner
+openseat mail sales-report             # show them
+openseat mail sales-report --clear     # mail nobody
+```
+
+Each list holds entries:
+
+| Entry | Who |
+| --- | --- |
+| `owner` | The space's owner. |
+| `collaborators` | Users the space's access rules make collaborators, directly or through a group. |
+| `viewers` | Users the space's access rules name as viewers, directly or through a group. |
+| An address | That address. |
+
+*   `on_success` is used for a run that `succeeded`; `on_failure` for one
+    that `failed`, `timed_out` or was `lost`.
+*   An address is one plain address: letters, digits and `._%+-`, an `@`,
+    and a domain. No name, quotes, comments or line breaks
+    (`mail.invalid`). Its domain must be in `email.allowed_domains`,
+    exactly: a subdomain is not allowed unless it is listed
+    (`mail.recipient_not_allowed`). At most 20 addresses per list.
+*   A space visible to all users, or public, does not make every user a
+    viewer: only the rules count. Being an administrator does not either.
+    A user whose server role is `viewer` counts as a viewer whatever a rule
+    says.
+*   Setting them is refused with `mail.not_configured` when the Hub has no
+    mail server, and with `mail.not_job` for a service. A collaborator may
+    read them (`GET`), only the owner may set them.
+
+## Which runs are mailed
+
+A run is mailed when it reaches its end and will not be tried again. A run
+that will be retried mails nobody; its last attempt does.
+
+| Started by | Mail |
+| --- | --- |
+| A schedule, a request through the API or the CLI, or the space itself through its Hub socket, and their retries | Yes |
+| A deployment or a rollback | No: the person doing it is watching |
+
+A cancelled run mails nobody, nor does a firing that started no run.
+
+## Who receives it
+
+The run's end writes one row per entry into an outbox, in the same update
+that records the end: a run's result never waits on mail. A task of the Hub
+sends the outbox's mail and works out who each entry names when it sends,
+not when the run ended. A person removed from the space in between gets
+nothing.
+
+*   Only enabled accounts that have an email address and have not switched
+    mail off are mailed.
+*   A person gets one mail per run, whichever entries name them.
+*   A listed address is checked against `email.allowed_domains` again: an
+    address whose domain the operator removed gets nothing. A listed
+    address of an account that switched mail off gets nothing either.
+
+## Limits
+
+Each mail counts against the space's clock hour and the Hub's. Within a run
+the recipients are served in this order: the owner, collaborators, listed
+addresses, viewers. When a limit is reached, the rest of that hour's mails
+are dropped, and one event per space and hour, `mail.rate_limited`, says
+how many the look that reached it dropped.
+
+A mail to the owner about a failure is exempt from the space's limit, and
+does not count against it, so a group of viewers that grows can never
+silence it. The Hub's limit applies to it all the same.
+
+## Sending
+
+*   One mail at a time, each on a connection of its own.
+*   A mail the server refuses for good (a `5xx` answer to the sender, a
+    recipient or the end of the data) is given up at once.
+*   A mail refused for now (a `4xx` answer), or a server that cannot be
+    reached, refuses the connection, TLS or signing in, or does not answer
+    in time, is tried again after 1, 5 and 30 minutes and then every 2
+    hours. While the server cannot be reached, the other mails due wait as
+    well.
+*   A row older than 24 hours is given up.
+*   When mails of a run were given up, one event `mail.send_failed` names
+    the space, the run and how many. It names no address.
+*   Rows are deleted when sent or given up. A person mailed before a
+    failure is not mailed again when the rest is tried.
+
+The task runs under the lease `scheduler`, beside the scheduler, and looks
+every five seconds.
+
+## The mail
+
+```text
+From: Open Seat Hub <hub@example.com>
+To: <one recipient>
+Subject: [hub.example.com] sales-report: run succeeded
+Auto-Submitted: auto-generated
+
+Space:    sales-report
+Title:    Weekly sales
+Version:  4
+Run:      <run id>, started 2026-12-04 07:00:03 UTC, took 2 min 5 s
+Result:   succeeded
+
+Open: https://sales-report.apps.example.com/
+
+You get this mail because you are a viewer of sales-report. To stop all mail from this Hub:
+openseat account mail off
+```
+
+*   For a failure the subject ends `run failed`, `run timed out` or `run
+    lost`, the result line adds the reason code, and `Open:` is replaced by
+    `Log: openseat runs log <run id>`.
+*   `Date` and `Message-ID` are set by the Hub.
+*   The address is the one the Hub made from the space's name, never an
+    alias or a custom domain. The mail holds nothing the run printed or
+    published.
+*   The title is the publisher's, the one free text: it appears only in the
+    body, on one line, cut to 200 characters, with line breaks and other
+    control characters removed. The subject holds only the Hub's host, the
+    space's name and the result.
+*   The reason is the role, or "the owner of <space> listed this address".
+
+## For recipients: switching mail off
+
+```bash
+openseat account mail off
+openseat account mail on
+```
+
+or the button on the account page (`/account`). It applies to every mail
+the Hub would send you, from every space.
+
+## API
+
+| Request | Who | Body and answer |
+| --- | --- | --- |
+| `GET /api/v1/spaces/{name}/mail` | collaborator, scope `read` | `{on_success, on_failure, set_by}`, empty lists when none are set |
+| `PUT /api/v1/spaces/{name}/mail` | owner, scope `deploy` | `{on_success, on_failure}`; two empty lists remove them |
+| `PUT /api/v1/users/me/mail` | any user, scope `deploy` | `{off}`; answers the user, with `mail_off` |
+| `POST /api/v1/admin/mail/test` | admin | `{to}`; answers `{accepted, answer}` or `{accepted, error}`, or `409` `mail.not_configured` |
+
+## Events
+
+| Event | When |
+| --- | --- |
+| `space.mail_changed` | The owner set the space's mail settings. |
+| `mail.rate_limited` | A limit dropped mails of the space in an hour; once per space and hour, with the run and the number dropped. |
+| `mail.send_failed` | Mails of a run were given up; with the run and how many. |
