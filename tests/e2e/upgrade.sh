@@ -130,12 +130,32 @@ case " $new_migrations " in
 *" $old_migrations "*) ;;
 *) fail "the new source does not have every migration of the old one" ;;
 esac
+# openseat-pam (stage 3c): in the new package always; in the old one only
+# if it was built from a source that has it. A package from before it is
+# installed without the checks of openseat-pam (install.sh says so), and
+# the upgrade must bring its files.
+has_pam() { # has_pam PACKAGE: prints 1 if the package has the program, else 0
+    if dpkg-deb -c "$1" | awk '$NF == "./usr/lib/openseat/openseat-pam" { found = 1 } END { exit !found }'; then
+        echo 1
+    else
+        echo 0
+    fi
+}
+old_has_pam=$(has_pam "$old_package")
+[ "$(has_pam "$new_package")" = 1 ] || fail "$new_package has no /usr/lib/openseat/openseat-pam"
+if [ -d "$old_source/crates/openseat-pam" ]; then source_has_pam=1; else source_has_pam=0; fi
+[ "$old_has_pam" = "$source_has_pam" ] ||
+    fail "$old_package does not match its source $old_source: openseat-pam in the package: $old_has_pam, in the source: $source_has_pam"
+if [ "$old_has_pam" = 0 ]; then
+    say "$old_version has no openseat-pam: the upgrade must bring it, with its socket neither enabled nor started"
+fi
 work=$(mktemp -d)
 
 # ---------------------------------------------------------------------------
 step "1. Install $old_version, start it, deploy (tests/e2e/install.sh --keep)"
 
-OPENSEAT_E2E_WORK=$work/install "$repo/tests/e2e/install.sh" --keep "$old_dist"
+OPENSEAT_E2E_WORK=$work/install OPENSEAT_E2E_WITHOUT_PAM=$((1 - old_has_pam)) \
+    "$repo/tests/e2e/install.sh" --keep "$old_dist"
 # Assigned here, so that every name used below is known to be set.
 port='' hub_url='' content_domain='' space='' project='' instance='' token='' python_path='' client_dir='' admin_password=''
 # shellcheck disable=SC1091
@@ -265,6 +285,27 @@ for pid in "$hub_pid" "$helper_pid"; do
     esac
 done
 
+# expect_path PATH OWNER:GROUP MODE, as in install.sh.
+expect_path() {
+    local found
+    found=$(sudo stat -c '%U:%G %a' "$1") || fail "$1 does not exist"
+    [ "$found" = "$2 $3" ] || fail "$1 is \"$found\"; it must be \"$2 $3\""
+}
+if [ "$old_has_pam" = 0 ]; then
+    say "the upgrade brought openseat-pam, and neither enabled nor started its socket"
+else
+    say "openseat-pam is still installed, and its socket is neither enabled nor started"
+fi
+expect_path /usr/lib/openseat/openseat-pam root:root 755
+expect_path /usr/lib/systemd/system/openseat-pam.socket root:root 644
+expect_path /usr/lib/systemd/system/openseat-pam@.service root:root 644
+expect_path /etc/pam.d/openseat root:root 644
+expect_path /etc/openseat/pam.toml root:root 644
+expect_path /run/openseat-pam root:openseat 750
+expect_path /run/openseat-pam/u root:root 700
+[ "$(systemctl is-enabled openseat-pam.socket)" = disabled ] || fail "the upgrade enabled openseat-pam.socket"
+if systemctl is-active --quiet openseat-pam.socket; then fail "the upgrade started openseat-pam.socket"; fi
+
 say "the instance kept running: the same unit, the same process, never restarted"
 [ "$(unit_facts "$instance_unit")" = "$instance_before" ] ||
     fail "the instance's unit changed: before \"$instance_before\", after \"$(unit_facts "$instance_unit")\""
@@ -301,12 +342,29 @@ operator_files >"$work/operator-files.after"
 # /etc/openseat/content-types for the operator's content types of stage 2a.
 made_by_package=$(awk '$1 == "d" && $2 ~ "^/etc/openseat/" { print $2 " " $4 ":" $5 " " $3 }' \
     /usr/lib/tmpfiles.d/openseat.conf | sed 's/ 0\([0-7]\{3\}\)$/ \1/')
+# And, on an upgrade from a release without openseat-pam, its
+# configuration: the new package's postinst writes /etc/openseat/pam.toml
+# from its example where there is none, root's, mode 0644. Its content
+# and owner are checked; the time of change is the installation's.
+pam_example_sum=$(sha256sum /usr/share/openseat/pam.toml.example | awk '{print $1}')
+added_pam_config() { # added_pam_config LINE: whether the line is that file's
+    [ "$old_has_pam" = 0 ] || return 1
+    case "$1" in
+    "$pam_example_sum  /etc/openseat/pam.toml") return 0 ;;
+    "/etc/openseat/pam.toml root:root 644 "*) [[ "${1##* }" =~ ^[0-9]+$ ]] ;;
+    *) return 1 ;;
+    esac
+}
 changed=$(diff "$work/operator-files.before" "$work/operator-files.after" | grep '^[<>]' || true)
 while IFS= read -r line; do
     [ -n "$line" ] || continue
     case "$line" in
     "> "*) if grep -qxF "${line#> }" <<<"$made_by_package"; then
         say "  added by the new package's tmpfiles.d entry: ${line#> }"
+        continue
+    fi
+    if added_pam_config "${line#> }"; then
+        say "  added by the new package's postinst, from its example: ${line#> }"
         continue
     fi ;;
     esac
@@ -431,6 +489,16 @@ echo "$status"
 restored_instance=$(field "$answer" instance)
 grep -q "$restored_instance" <<<"$status" || fail "\`openseat status\` does not list the instance that answers"
 operator_files | file_contents >"$work/operator-files.restored"
+if [ "$old_has_pam" = 0 ]; then
+    # /etc/openseat/pam.toml, which the new package's postinst wrote, is
+    # the operator's file now: no package removes it. It stays, unchanged.
+    grep -qxF "$pam_example_sum  /etc/openseat/pam.toml" "$work/operator-files.restored" ||
+        fail "/etc/openseat/pam.toml is not what the new package wrote"
+    say "  /etc/openseat/pam.toml, written by the new package, stays after the way back"
+    grep -vxF "$pam_example_sum  /etc/openseat/pam.toml" "$work/operator-files.restored" \
+        >"$work/operator-files.restored-without-pam" || true
+    mv "$work/operator-files.restored-without-pam" "$work/operator-files.restored"
+fi
 file_contents "$work/operator-files.before" | diff - "$work/operator-files.restored" ||
     fail "the restored configuration or keys differ from those before the upgrade"
 
