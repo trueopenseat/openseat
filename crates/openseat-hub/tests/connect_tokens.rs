@@ -853,18 +853,15 @@ fn the_recorded_registrations_of_connect_s_clients_get_connect_s_statuses() {
     }
 }
 
-/// `rsconnect add` of rsconnect-python, run for real where it is
-/// installed: `OPENSEAT_RSCONNECT`, or the evaluation's environment.
-/// Skipped where it is not.
+/// `rsconnect add` of rsconnect-python, run for real where
+/// `OPENSEAT_RSCONNECT` names the program. Skipped where it is not set.
 #[test]
 fn rsconnect_add_registers_the_hub_where_rsconnect_python_is_installed() {
-    let program = std::env::var_os("OPENSEAT_RSCONNECT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| "/home/user/.openseat-work/q22/venv/bin/rsconnect".into());
-    if !program.is_file() {
-        eprintln!("skipped: no rsconnect at {}", program.display());
+    let Some(program) = std::env::var_os("OPENSEAT_RSCONNECT").map(std::path::PathBuf::from) else {
+        eprintln!("skipped: OPENSEAT_RSCONNECT is not set");
         return;
-    }
+    };
+    assert!(program.is_file(), "no rsconnect at {}", program.display());
     let w = World::start(true);
     let key = w
         .api(
