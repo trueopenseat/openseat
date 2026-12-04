@@ -1,3 +1,4 @@
+#![cfg(feature = "connect")]
 //! Content items through the Connect extension: creating, reading,
 //! listing, finding by name and updating them, the names they get, their
 //! environment variables, the content check, and the inner requests they

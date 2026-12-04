@@ -2178,6 +2178,7 @@ fn each_action_of_b14_refuses_a_sign_in_older_than_15_minutes() {
 }
 
 #[test]
+#[cfg(feature = "connect")]
 fn a_connect_token_from_the_account_page_needs_a_new_provider_sign_in() {
     let world = World::start_with("", |issuer, secret| {
         format!(

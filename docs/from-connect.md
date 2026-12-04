@@ -149,6 +149,28 @@ environment variables, as the clients do before an upload. Uploading and
 deploying a bundle through these clients is a later piece of this stage;
 until then, publish with `openseat deploy`.
 
+The extension is an optional part of the Hub, off by default; a Hub
+built without it (the Cargo feature `connect`) refuses to start with it
+turned on ([configuration.md](./configuration.md#extensionsconnect)).
+
+**A Python bundle without a lockfile.** Connect's clients send
+`requirements.txt`, not a lockfile. When such a bundle is deployed, the
+Hub chooses the package versions in its `convert` phase: `uv pip compile`
+runs in the sandbox of a build, with its network rule, limits and time
+limit, and the operator's package index, and writes `pylock.toml` into the
+converted bundle. Nothing of the bundle is built or run, and a package
+that needs a build to be resolved is refused. The package file may hold
+only requirement lines such as `fastapi==0.115.0` and comments: an option
+line (`-r`, `-e`, `--index-url` and the rest), an option on a line such
+as `--hash`, a path, an address or a version-control reference is
+refused with `connect.requirements_unsupported` and the line. The
+deployment's log says that the versions were chosen that day and lists
+them; a failure is `connect.resolve_failed` with uv's message. When the
+package file and the Python version are those of the space's active
+version, its `pylock.toml` is used again; change the package file, by a
+comment if nothing else, to have versions chosen anew. A `uv.lock` or
+`pylock.toml` inside the bundle is not kept.
+
 ### A token for Connect's clients
 
 Connect's clients send their API key as `Authorization: Key <key>`, and

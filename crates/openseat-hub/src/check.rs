@@ -502,12 +502,17 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
     let _ = writeln!(
         out,
         "  Posit Connect extension: {}",
-        if config.extensions.connect.enabled {
-            "on, under /__api__"
-        } else {
-            "off"
+        match (config.extensions.connect.enabled, config::HAS_CONNECT) {
+            (true, true) => "on, under /__api__",
+            (true, false) => "on, but not in this build",
+            (false, true) => "off",
+            (false, false) => "off, and not in this build",
         }
     );
+    if let Some(problem) = config::extension_problem(config) {
+        problems += 1;
+        let _ = writeln!(out, "  PROBLEM: {problem}");
+    }
 
     let _ = writeln!(out, "listener:");
     let listed = std::sync::Arc::new(crate::certs::Certificates::read(config));

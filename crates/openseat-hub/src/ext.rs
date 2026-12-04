@@ -15,6 +15,7 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{self, Response};
 use axum::middleware::Next;
+#[cfg(feature = "connect")]
 use openseat_ext_connect::{InnerApi, InnerFuture, ServerInfo};
 use openseat_types::api::{self as types, Route};
 use openseat_types::event::{Event, EventSink};
@@ -205,6 +206,7 @@ impl InnerClient {
     }
 }
 
+#[cfg(feature = "connect")]
 impl InnerApi for InnerClient {
     fn call<'a>(
         &'a self,
@@ -235,6 +237,19 @@ pub fn mount(app: &App, api: Router) -> Router {
     if !app.config.extensions.connect.enabled {
         return api;
     }
+    mount_connect(app, api)
+}
+
+/// Without the extension in this build there is nothing to mount; start-up
+/// refuses a configuration that turns it on (`config::extension_problem`).
+#[cfg(not(feature = "connect"))]
+fn mount_connect(_app: &App, api: Router) -> Router {
+    api
+}
+
+/// The Posit Connect extension's routes, beside the Hub's.
+#[cfg(feature = "connect")]
+fn mount_connect(app: &App, api: Router) -> Router {
     let client = Arc::new(InnerClient::new(api.clone(), CONNECT));
     let info = ServerInfo {
         hub_version: env!("CARGO_PKG_VERSION").to_owned(),
