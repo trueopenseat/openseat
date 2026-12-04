@@ -860,10 +860,12 @@ pub trait RunRepo: Send + Sync {
     fn list_outputs(&self, space: SpaceId)
     -> impl Future<Output = StoreResult<Vec<Output>>> + Send;
 
-    /// The output the space serves.
+    /// The output the space serves for `variant`; `""` is the default
+    /// rendering (stage 3d).
     fn current_output(
         &self,
         space: SpaceId,
+        variant: &str,
     ) -> impl Future<Output = StoreResult<Option<Output>>> + Send;
 
     /// Makes a stored output the space's current one, in one update, if
@@ -871,6 +873,10 @@ pub trait RunRepo: Send + Sync {
     /// output, if there is one, is of an earlier run, and the output's run
     /// is not marked cancelled. Returns whether it was made current. An
     /// old run that finishes late never replaces newer output.
+    ///
+    /// An output of a variant becomes that variant's current output, by
+    /// the same rule and one more: the variant is in the space's settings
+    /// with the complete values the run used (C8, C30).
     fn publish_output(
         &self,
         output: OutputId,
@@ -879,7 +885,8 @@ pub trait RunRepo: Send + Sync {
 
     /// Writes a job-kind space as `update_space` does, the active
     /// version included, and in the same update sets what the space
-    /// serves: `output`, or nothing. For a deployment and a rollback,
+    /// serves: `output`, or nothing. A variant whose complete values the
+    /// update changes loses its current output in the same update (C30). For a deployment and a rollback,
     /// which make a version active and its output current at once.
     fn activate_job_version(
         &self,

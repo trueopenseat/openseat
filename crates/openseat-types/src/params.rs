@@ -154,6 +154,69 @@ impl<'de> Deserialize<'de> for ParamName {
     }
 }
 
+/// The longest name of a variant, in characters.
+pub const MAX_VARIANT_NAME: usize = 40;
+
+/// The name of a variant (stage 3d): a lower-case letter, then lower-case
+/// letters, digits and `-`; at most 40 characters; no `--`, and no `-` at
+/// the end. It becomes one segment of an address, like a space's name.
+/// The empty name is the default rendering wherever a variant is stored.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VariantName(String);
+
+impl VariantName {
+    /// Why `name` cannot be the name of a variant, or `None` if it can.
+    pub fn refused(name: &str) -> Option<&'static str> {
+        let formed = name.len() <= MAX_VARIANT_NAME
+            && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !name.contains("--")
+            && !name.ends_with('-');
+        (!formed).then_some(
+            "is not a variant name: a lower-case letter, then lower-case letters, digits and \
+             `-`, at most 40 characters, without `--` and not ending with `-`",
+        )
+    }
+
+    /// Errors: `variants.invalid`.
+    pub fn parse(name: &str) -> Result<VariantName> {
+        match Self::refused(name) {
+            Some(why) => Err(Error::new(
+                ErrorCode::VariantsInvalid,
+                format!("`{}` {why}", shown_name(name)),
+            )),
+            None => Ok(VariantName(name.to_owned())),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for VariantName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Serialize for VariantName {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+/// Reads a name as it is. Its rules are checked by
+/// [`crate::settings::check_variants`] where settings come in, so that a
+/// rule added later leaves stored settings readable.
+impl<'de> Deserialize<'de> for VariantName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        String::deserialize(deserializer).map(VariantName)
+    }
+}
+
 /// The type of a parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

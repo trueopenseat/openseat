@@ -69,7 +69,7 @@ pub async fn run_out(app: &App, run: model::Run, space: &SpaceName) -> ApiResult
         finished_at: run.finished_at.map(Timestamp::from_millis),
         scheduled_for: run.scheduled_for.map(Timestamp::from_millis),
         params: run.params,
-        variant: None,
+        variant: (!run.variant.is_empty()).then_some(run.variant),
     })
 }
 
@@ -98,6 +98,7 @@ pub async fn create(
     }
     let request = openseat_deploy::RunRequest {
         params: body.params.unwrap_or_default(),
+        variant: body.variant,
     };
     let run = app
         .deployer
@@ -220,7 +221,7 @@ pub async fn outputs(
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
     let current = app
         .store
-        .current_output(granted.space.id)
+        .current_output(granted.space.id, "")
         .await?
         .map(|output| output.id);
     // Newest first, as the store lists them.

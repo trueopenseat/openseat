@@ -920,7 +920,7 @@ impl Outputs {
 }
 
 impl OutputLocator for Outputs {
-    fn current(&self, space: SpaceId) -> StaticContent {
+    fn current(&self, space: SpaceId, _variant: &str) -> StaticContent {
         self.by_space
             .lock()
             .unwrap()

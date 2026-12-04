@@ -378,7 +378,12 @@ pub enum StaticContent {
 /// `openseat-deploy`, used by `openseat-proxy`. It is asked on every
 /// request to such a space and must answer from memory.
 pub trait OutputLocator: Send + Sync {
-    fn current(&self, space: SpaceId) -> StaticContent;
+    /// What the space serves for `variant`; `""` is the default rendering.
+    /// For a variant that is not in the space's settings, and for every
+    /// variant of a service, `NotAJob`: nothing is served under that name.
+    /// A variant in the settings without output rendered with its present
+    /// values is `NoOutput`.
+    fn current(&self, space: SpaceId, variant: &str) -> StaticContent;
 }
 
 /// Sends one mail through the operator's server. Implemented by

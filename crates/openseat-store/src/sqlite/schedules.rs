@@ -38,7 +38,7 @@ pub(super) async fn sync_schedule(
     match space.settings.job.schedule_key() {
         None => {
             execute(
-                sqlx::query("DELETE FROM schedules WHERE space_id = ?").bind(id),
+                sqlx::query("DELETE FROM schedules WHERE space_id = ? AND variant = ''").bind(id),
                 &mut *tx,
             )
             .await?;
@@ -49,7 +49,7 @@ pub(super) async fn sync_schedule(
                     "INSERT INTO schedules (space_id, created_at, updated_at, revision, key,
                         mark, paused)
                      VALUES (?, ?, ?, 1, ?, ?, 0)
-                     ON CONFLICT (space_id) DO UPDATE SET
+                     ON CONFLICT (space_id, variant) DO UPDATE SET
                         mark = MAX(schedules.mark, excluded.mark), key = excluded.key,
                         next_at = NULL,
                         updated_at = excluded.updated_at, revision = revision + 1
@@ -71,7 +71,8 @@ pub(super) async fn sync_schedule(
 impl ScheduleRepo for SqliteStore {
     async fn schedule(&self, space: SpaceId) -> StoreResult<Option<ScheduleRow>> {
         fetch_opt(
-            sqlx::query("SELECT * FROM schedules WHERE space_id = ?").bind(space.to_string()),
+            sqlx::query("SELECT * FROM schedules WHERE space_id = ? AND variant = ''")
+                .bind(space.to_string()),
             &self.readers,
             schedule_from,
         )
@@ -122,7 +123,7 @@ impl ScheduleRepo for SqliteStore {
         next_at: Millis,
     ) -> StoreResult<bool> {
         let changed = execute(
-            sqlx::query("UPDATE schedules SET next_at = ? WHERE space_id = ? AND revision = ?")
+            sqlx::query("UPDATE schedules SET next_at = ? WHERE space_id = ? AND variant = '' AND revision = ?")
                 .bind(next_at)
                 .bind(space.to_string())
                 .bind(revision),
@@ -143,7 +144,7 @@ impl ScheduleRepo for SqliteStore {
                 "UPDATE schedules SET paused = ?, updated_at = ?, revision = revision + 1,
                     mark = CASE WHEN ? THEN mark ELSE MAX(mark, ?) END,
                     next_at = CASE WHEN ? THEN next_at ELSE NULL END
-                 WHERE space_id = ? AND paused <> ?",
+                 WHERE space_id = ? AND variant = '' AND paused <> ?",
             )
             .bind(i64::from(paused))
             .bind(now)
@@ -156,7 +157,8 @@ impl ScheduleRepo for SqliteStore {
         )
         .await?;
         fetch_opt(
-            sqlx::query("SELECT * FROM schedules WHERE space_id = ?").bind(space.to_string()),
+            sqlx::query("SELECT * FROM schedules WHERE space_id = ? AND variant = ''")
+                .bind(space.to_string()),
             &self.writer,
             schedule_from,
         )
@@ -177,7 +179,7 @@ impl ScheduleRepo for SqliteStore {
                     revision = revision + 1,
                     last_fired_at = CASE WHEN ? THEN ? ELSE last_fired_at END,
                     last_run_id = CASE WHEN ? THEN ? ELSE last_run_id END
-                 WHERE space_id = ? AND key = ? AND mark < ? AND (? OR paused = 0)",
+                 WHERE space_id = ? AND variant = '' AND key = ? AND mark < ? AND (? OR paused = 0)",
             )
             .bind(firing.at)
             .bind(firing.next_at)
@@ -217,7 +219,7 @@ impl ScheduleRepo for SqliteStore {
             sqlx::query(
                 "UPDATE schedules SET mark = ?, next_at = NULL, updated_at = ?,
                     revision = revision + 1
-                 WHERE space_id = ? AND mark = ?",
+                 WHERE space_id = ? AND variant = '' AND mark = ?",
             )
             .bind(now)
             .bind(now)

@@ -240,6 +240,7 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> Result<()> {
             &runs_path(&name),
             &CreateRun {
                 params: Some(params),
+                variant: None,
             },
             None,
         )?,

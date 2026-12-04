@@ -65,9 +65,7 @@ async fn a_database_of_a_newer_release_is_refused() {
     drop(store);
 
     let newer = SqliteStore::schema_version() + 1;
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
-        .await
-        .unwrap();
+    let pool = one_connection(&path).await.unwrap();
     sqlx::query("INSERT INTO schema_migrations (number, applied_at) VALUES (?, ?)")
         .bind(newer)
         .bind(NOW)
@@ -250,6 +248,59 @@ const UNDO_15: [&str; 4] = [
     "DELETE FROM schema_migrations WHERE number = 15",
 ];
 
+/// A pool of one connection to the database at `path`. The undoing of a
+/// migration drops a table and makes another of its name; a second
+/// connection could still read the name as taken.
+async fn one_connection(path: &std::path::Path) -> Result<sqlx::SqlitePool, sqlx::Error> {
+    sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", path.display()))
+        .await
+}
+
+/// Undoes the sixteenth migration: the columns and tables of variants go,
+/// and `schedules` and `space_mail` are rebuilt keyed by the space alone.
+const UNDO_16: [&str; 17] = [
+    "DROP TABLE variants_gone",
+    "DROP TABLE variant_outputs",
+    "DROP INDEX runs_space_id_variant",
+    "ALTER TABLE runs DROP COLUMN variant",
+    "ALTER TABLE outputs DROP COLUMN variant",
+    "ALTER TABLE mail_outbox DROP COLUMN variant",
+    "CREATE TABLE schedules_old (
+        space_id TEXT PRIMARY KEY NOT NULL REFERENCES spaces (id),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        revision INTEGER NOT NULL,
+        key TEXT NOT NULL,
+        mark INTEGER NOT NULL,
+        paused INTEGER NOT NULL DEFAULT 0,
+        last_fired_at INTEGER,
+        last_run_id TEXT,
+        next_at INTEGER
+    ) STRICT",
+    "INSERT INTO schedules_old SELECT space_id, created_at, updated_at, revision, key, mark,
+        paused, last_fired_at, last_run_id, next_at FROM schedules WHERE variant = ''",
+    "DROP TABLE schedules",
+    "ALTER TABLE schedules_old RENAME TO schedules",
+    "CREATE INDEX schedules_next_at ON schedules (next_at)",
+    "CREATE INDEX schedules_mark ON schedules (mark)",
+    "CREATE TABLE space_mail_old (
+        space_id TEXT PRIMARY KEY NOT NULL REFERENCES spaces (id),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        revision INTEGER NOT NULL,
+        on_success TEXT NOT NULL,
+        on_failure TEXT NOT NULL,
+        set_by TEXT
+    ) STRICT",
+    "INSERT INTO space_mail_old SELECT space_id, created_at, updated_at, revision, on_success,
+        on_failure, set_by FROM space_mail WHERE variant = ''",
+    "DROP TABLE space_mail",
+    "ALTER TABLE space_mail_old RENAME TO space_mail",
+    "DELETE FROM schema_migrations WHERE number = 16",
+];
+
 /// Undoes the thirteenth migration: the columns, tables and index it
 /// added go.
 const UNDO_13: [&str; 8] = [
@@ -378,7 +429,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     stage_1_database(&path).await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 15);
+    assert_eq!(SqliteStore::schema_version(), 16);
 
     // Every row is as it was.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
@@ -436,7 +487,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
         assert_eq!(deployments[0].state, DeploymentState::Succeeded);
         assert_eq!(deployments[0].revision, 6);
         assert_eq!(deployments[0].run_id, None);
-        assert_eq!(store.current_output(sales.id).await.unwrap(), None);
+        assert_eq!(store.current_output(sales.id, "").await.unwrap(), None);
         assert_eq!(store.list_runs(sales.id, None, 10).await.unwrap(), []);
         assert_eq!(store.list_outputs(sales.id).await.unwrap(), []);
         assert_eq!(store.list_unfinished_runs().await.unwrap(), []);
@@ -548,15 +599,16 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     drop(store);
 
     // The upgrade is recorded: a second start applies nothing.
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
-        .await
-        .unwrap();
+    let pool = one_connection(&path).await.unwrap();
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT number FROM schema_migrations ORDER BY number")
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(applied, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    assert_eq!(
+        applied,
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    );
     let broken = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&pool)
         .await
@@ -594,9 +646,7 @@ async fn a_migration_that_would_break_a_reference_changes_nothing() {
         Err(StoreError::Unavailable(why)) => assert!(why.contains("refer to nothing"), "{why}"),
         other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
     }
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
-        .await
-        .unwrap();
+    let pool = one_connection(&path).await.unwrap();
     let applied: i64 = sqlx::query_scalar("SELECT MAX(number) FROM schema_migrations")
         .fetch_one(&pool)
         .await
@@ -617,11 +667,10 @@ async fn a_device_code_that_waits_through_the_fifth_migration_gets_its_network_a
     let path = dir.path().join("hub.db");
     SqliteStore::open(&path, NOW).await.unwrap().close().await;
     // The database as the fourth migration left it, with a code waiting.
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
-        .await
-        .unwrap();
-    for sql in UNDO_15
+    let pool = one_connection(&path).await.unwrap();
+    for sql in UNDO_16
         .into_iter()
+        .chain(UNDO_15)
         .chain(UNDO_14)
         .chain(UNDO_13)
         .chain(UNDO_12)
@@ -706,11 +755,10 @@ async fn a_database_of_stage_2a_takes_custom_domains_after_the_sixth_migration()
         store.insert_address(&alias, 5).await.unwrap();
         store.close().await;
     }
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
-        .await
-        .unwrap();
-    for sql in UNDO_15
+    let pool = one_connection(&path).await.unwrap();
+    for sql in UNDO_16
         .into_iter()
+        .chain(UNDO_15)
         .chain(UNDO_14)
         .chain(UNDO_13)
         .chain(UNDO_12)
@@ -840,11 +888,10 @@ async fn a_database_of_milestone_2b2_takes_the_hub_socket_tables_after_the_eight
         let store = SqliteStore::open(&path, NOW).await.unwrap();
         store.close().await;
     }
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
-        .await
-        .unwrap();
-    for sql in UNDO_15
+    let pool = one_connection(&path).await.unwrap();
+    for sql in UNDO_16
         .into_iter()
+        .chain(UNDO_15)
         .chain(UNDO_14)
         .chain(UNDO_13)
         .chain(UNDO_12)
@@ -901,11 +948,10 @@ async fn a_database_of_stage_2b_takes_the_schedules_after_the_ninth_migration() 
         let store = SqliteStore::open(&path, NOW).await.unwrap();
         store.close().await;
     }
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
-        .await
-        .unwrap();
-    for sql in UNDO_15
+    let pool = one_connection(&path).await.unwrap();
+    for sql in UNDO_16
         .into_iter()
+        .chain(UNDO_15)
         .chain(UNDO_14)
         .chain(UNDO_13)
         .chain(UNDO_12)
@@ -936,7 +982,7 @@ async fn a_database_of_stage_2b_takes_the_schedules_after_the_ninth_migration() 
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 15);
+    assert_eq!(SqliteStore::schema_version(), 16);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     // No space has a schedule, and every run has no firing.
     assert!(store.list_schedules().await.unwrap().is_empty());
@@ -960,11 +1006,10 @@ async fn a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration() {
         let store = SqliteStore::open(&path, NOW).await.unwrap();
         store.close().await;
     }
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
-        .await
-        .unwrap();
-    for sql in UNDO_15
+    let pool = one_connection(&path).await.unwrap();
+    for sql in UNDO_16
         .into_iter()
+        .chain(UNDO_15)
         .chain(UNDO_14)
         .chain(UNDO_13)
         .chain(UNDO_12)
@@ -997,7 +1042,7 @@ async fn a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration() {
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 15);
+    assert_eq!(SqliteStore::schema_version(), 16);
     // Every user gets mail, and no space has settings.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
     assert!(!ada.mail_off);
@@ -1033,11 +1078,10 @@ async fn a_database_of_milestone_3a2_follows_nothing_after_the_eleventh_migratio
         let store = SqliteStore::open(&path, NOW).await.unwrap();
         store.close().await;
     }
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
-        .await
-        .unwrap();
-    for sql in UNDO_15
+    let pool = one_connection(&path).await.unwrap();
+    for sql in UNDO_16
         .into_iter()
+        .chain(UNDO_15)
         .chain(UNDO_14)
         .chain(UNDO_13)
         .chain(UNDO_12)
@@ -1087,11 +1131,10 @@ async fn a_database_of_stage_3a_keeps_its_deployments_through_the_twelfth_migrat
         let store = SqliteStore::open(&path, NOW).await.unwrap();
         store.close().await;
     }
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
-        .await
-        .unwrap();
-    for sql in UNDO_15
+    let pool = one_connection(&path).await.unwrap();
+    for sql in UNDO_16
         .into_iter()
+        .chain(UNDO_15)
         .chain(UNDO_14)
         .chain(UNDO_13)
         .chain(UNDO_12)
@@ -1164,10 +1207,8 @@ async fn a_database_before_the_fifteenth_migration_keeps_its_versions_and_runs()
         let store = SqliteStore::open(&path, NOW).await.unwrap();
         store.close().await;
     }
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
-        .await
-        .unwrap();
-    for sql in UNDO_15 {
+    let pool = one_connection(&path).await.unwrap();
+    for sql in UNDO_16.into_iter().chain(UNDO_15) {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
     let (space_id, version_id): (String, String) =
@@ -1210,10 +1251,8 @@ async fn a_database_of_stage_3b_keeps_its_sessions_through_the_fourteenth_migrat
         let store = SqliteStore::open(&path, NOW).await.unwrap();
         store.close().await;
     }
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
-        .await
-        .unwrap();
-    for sql in UNDO_15.into_iter().chain(UNDO_14) {
+    let pool = one_connection(&path).await.unwrap();
+    for sql in UNDO_16.into_iter().chain(UNDO_15).chain(UNDO_14) {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
     pool.close().await;
@@ -1226,4 +1265,100 @@ async fn a_database_of_stage_3b_keeps_its_sessions_through_the_fourteenth_migrat
     assert_eq!(session.not_after, None);
     assert_eq!(store.saml_request("any").await.unwrap(), None);
     assert_eq!(store.delete_expired_saml_rows(NOW).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_database_before_the_sixteenth_migration_keeps_its_output_schedule_and_mail() {
+    use openseat_store::repo::{MailRepo, RunRepo, ScheduleRepo, SpaceRepo};
+    use openseat_types::id::RunId;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    stage_1_database(&path).await;
+    {
+        let store = SqliteStore::open(&path, NOW).await.unwrap();
+        store.close().await;
+    }
+    let pool = one_connection(&path).await.unwrap();
+    for sql in UNDO_16 {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    // A published output, a schedule and mail settings, as the fifteenth
+    // migration left them.
+    let (space_id, version_id): (String, String) = sqlx::query_as(
+        "SELECT versions.space_id, versions.id FROM versions
+         JOIN spaces ON spaces.active_version_id = versions.id
+         WHERE spaces.name = 'sales'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let run = RunId::new();
+    for sql in [
+        "INSERT INTO runs (id, created_at, updated_at, revision, space_id, version_id,
+            version_number, trigger, attempt, state, node_id, params, params_given)
+         VALUES (?1, 1, 2, 2, ?2, ?3, 1, 'api', 1, 'succeeded', 'node', '{\"year\":2026}', 0)",
+        "INSERT INTO outputs (id, created_at, space_id, run_id, version_id, version_number,
+            size, file_count, index_file)
+         VALUES (?1, 3, ?2, ?1, ?3, 1, 10, 1, 'index.html')",
+        "UPDATE spaces SET current_output_id = ?1 WHERE id = ?2 AND ?3 IS NOT NULL",
+        "INSERT INTO schedules (space_id, created_at, updated_at, revision, key, mark, paused,
+            last_fired_at, last_run_id, next_at)
+         VALUES (?2, 4, 5, 3, 'old key', 70, 1, 60, ?1, 80 + 0 * length(?3))",
+        "INSERT INTO space_mail (space_id, created_at, updated_at, revision, on_success,
+            on_failure, set_by)
+         VALUES (?2, 6, 7, 2, '[\"owner\"]', '[\"collaborators\"]', CASE WHEN ?1 = ?3 THEN ?1 END)",
+    ] {
+        sqlx::query(sql)
+            .bind(run.to_string())
+            .bind(&space_id)
+            .bind(&version_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    pool.close().await;
+
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    assert_eq!(SqliteStore::schema_version(), 16);
+    let sales = store.space_by_name("sales").await.unwrap().unwrap();
+    let kept = store.run(run).await.unwrap().expect("the run");
+    assert_eq!(kept.variant, "");
+    assert_eq!(kept.revision, 2);
+    let output = store
+        .current_output(sales.id, "")
+        .await
+        .unwrap()
+        .expect("the default's output");
+    assert_eq!(output.run_id, run);
+    assert_eq!((output.variant.as_str(), output.size), ("", 10));
+    assert_eq!(store.current_output(sales.id, "apac").await.unwrap(), None);
+    let schedule = store
+        .schedule(sales.id)
+        .await
+        .unwrap()
+        .expect("the schedule");
+    assert_eq!(
+        (schedule.created_at, schedule.updated_at, schedule.revision),
+        (4, 5, 3)
+    );
+    assert_eq!((schedule.mark, schedule.paused), (70, true));
+    assert_eq!(schedule.last_fired_at, Some(60));
+    assert_eq!(schedule.last_run_id, Some(run));
+    assert_eq!(schedule.next_at, Some(80));
+    let mail = store
+        .mail_settings(sales.id)
+        .await
+        .unwrap()
+        .expect("the mail settings");
+    assert_eq!(mail.revision, 2);
+    assert_eq!(mail.on_success, ["owner"]);
+    assert_eq!(mail.on_failure, ["collaborators"]);
+    // The rebuilt tables are written as before.
+    let mut next = sales.clone();
+    next.settings.job.schedule = Some("0 8 * * *".to_owned());
+    next.updated_at = NOW + 1;
+    store.update_space(&next).await.unwrap();
+    let moved = store.schedule(sales.id).await.unwrap().unwrap();
+    assert_ne!(moved.key, "old key");
+    assert!(moved.paused);
 }

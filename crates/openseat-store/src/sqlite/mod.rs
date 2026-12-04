@@ -76,6 +76,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (14, include_str!("../../migrations/sqlite/0014_saml.sql")),
     (15, include_str!("../../migrations/sqlite/0015_params.sql")),
+    (
+        16,
+        include_str!("../../migrations/sqlite/0016_variants.sql"),
+    ),
 ];
 
 /// A store over one SQLite file.

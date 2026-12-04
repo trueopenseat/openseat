@@ -740,7 +740,7 @@ impl ProxyService {
         // output is served as files. Access was checked just above, also
         // for a request that is answered with `304`.
         if let Some(outputs) = inner.outputs.get() {
-            let content = outputs.current(route.space_id);
+            let content = outputs.current(route.space_id, "");
             if content != StaticContent::NotAJob {
                 // Open to everyone: a shared cache may keep the answer.
                 let public = viewer.is_none()

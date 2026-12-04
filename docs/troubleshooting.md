@@ -1337,6 +1337,30 @@ Values were given for a run of a document. A document's runs publish its
 output, which has one set of values; values for one run are for scripts
 only. A document is rendered with other values by declaring a variant.
 
+### `variants.invalid`
+
+HTTP 400. Fault: caller.
+
+A document's variants break a rule. As the error of a deployment's plan
+phase or of a rollback, `[variants]` in the project file, or the settings
+kept, is at fault: a name, a value that fails its parameter's check, a
+parameter the version does not declare, variants on a type that publishes
+no output or takes no parameters, or more variants than the server
+allows (`limits.run_queue` less one, and at most 32). A space that has
+more variants than a lowered limit allows keeps them, but may not add
+one. The message names the variant and the parameter, never the value.
+
+As the answer to a request for a run, `variant` and `params` were given
+together. A variant's values are in the project file.
+
+### `variants.unknown`
+
+HTTP 404. Fault: caller.
+
+A run of a variant was asked for, and the space's settings have no
+variant of that name. The variants are those of the project file of the
+active version, or the settings it kept.
+
 ## Problems without a code
 
 ### The CLI says the Hub does not know Git sources

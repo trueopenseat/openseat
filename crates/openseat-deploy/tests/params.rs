@@ -375,6 +375,7 @@ async fn named_user(hub: &Hub, name: &str) -> UserId {
 fn values(json: serde_json::Value) -> RunRequest {
     RunRequest {
         params: json.as_object().unwrap().clone(),
+        variant: None,
     }
 }
 

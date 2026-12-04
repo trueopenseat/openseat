@@ -811,6 +811,9 @@ pub struct Run {
     /// no owner's token unless its requester is the space's current owner
     /// (C27). A retry keeps it.
     pub params_given: bool,
+    /// The variant the run renders (stage 3d); empty for the default
+    /// rendering. A retry keeps it.
+    pub variant: String,
 }
 
 /// What a space's schedule holds beside its settings.
@@ -980,6 +983,9 @@ pub struct Output {
     pub index_file: String,
     /// When it stopped being current.
     pub superseded_at: Option<Millis>,
+    /// The variant it was rendered for (stage 3d); empty for the default
+    /// rendering. The run's.
+    pub variant: String,
 }
 
 /// An integration: an OAuth 2.0 client of one external service (stage 2b).

@@ -9,6 +9,7 @@ use crate::repo::{RunRepo, StoreError, StoreResult};
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::error::ErrorCode;
 use openseat_types::id::{DeploymentId, OutputId, RunId, SpaceId};
+use openseat_types::params::ParamDecls;
 use sqlx::sqlite::SqliteRow;
 
 /// The condition on `runs` that selects those that are over: the states
@@ -44,6 +45,7 @@ pub(super) fn run_from(row: &SqliteRow) -> StoreResult<Run> {
         scheduled_for: get(row, "scheduled_for")?,
         params: values(row)?,
         params_given: get(row, "params_given")?,
+        variant: get(row, "variant")?,
     })
 }
 
@@ -70,6 +72,7 @@ fn output_from(row: &SqliteRow) -> StoreResult<Output> {
         file_count: get(row, "file_count")?,
         index_file: get(row, "index_file")?,
         superseded_at: get(row, "superseded_at")?,
+        variant: get(row, "variant")?,
     })
 }
 
@@ -80,8 +83,8 @@ pub(super) fn insert_query(run: &Run) -> super::Query<'static> {
         "INSERT INTO runs (id, created_at, updated_at, revision, space_id, version_id,
             version_number, trigger, retry_of, attempt, requested_by, state, not_before,
             exit_code, reason, message, started_at, finished_at, instance_id, time_limit,
-            node_id, scheduled_for, params, params_given)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            node_id, scheduled_for, params, params_given, variant)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(run.id.to_string())
@@ -112,6 +115,7 @@ pub(super) fn insert_query(run: &Run) -> super::Query<'static> {
             .map(|values| serde_json::to_string(values).expect("values serialise to JSON")),
     )
     .bind(run.params_given)
+    .bind(run.variant.clone())
 }
 
 /// The compare-and-set write of a run: its revision and its state.
@@ -280,8 +284,8 @@ impl RunRepo for SqliteStore {
         let changed = execute(
             sqlx::query(
                 "INSERT INTO outputs (id, created_at, space_id, run_id, version_id,
-                    version_number, size, file_count, index_file, superseded_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    version_number, size, file_count, index_file, superseded_at, variant)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT (id) DO NOTHING",
             )
             .bind(output.id.to_string())
@@ -293,7 +297,8 @@ impl RunRepo for SqliteStore {
             .bind(output.size)
             .bind(output.file_count)
             .bind(&output.index_file)
-            .bind(output.superseded_at),
+            .bind(output.superseded_at)
+            .bind(&output.variant),
             &self.writer,
         )
         .await?;
@@ -325,18 +330,24 @@ impl RunRepo for SqliteStore {
         .await
     }
 
-    async fn current_output(&self, space: SpaceId) -> StoreResult<Option<Output>> {
-        fetch_opt(
+    async fn current_output(&self, space: SpaceId, variant: &str) -> StoreResult<Option<Output>> {
+        let query = if variant.is_empty() {
             sqlx::query(
                 "SELECT outputs.* FROM outputs
                  JOIN spaces ON spaces.current_output_id = outputs.id
                  WHERE spaces.id = ?",
             )
-            .bind(space.to_string()),
-            &self.readers,
-            output_from,
-        )
-        .await
+            .bind(space.to_string())
+        } else {
+            sqlx::query(
+                "SELECT outputs.* FROM outputs
+                 JOIN variant_outputs ON variant_outputs.output_id = outputs.id
+                 WHERE variant_outputs.space_id = ? AND variant_outputs.variant = ?",
+            )
+            .bind(space.to_string())
+            .bind(variant.to_owned())
+        };
+        fetch_opt(query, &self.readers, output_from).await
     }
 
     async fn publish_output(&self, output: OutputId, now: Millis) -> StoreResult<bool> {
@@ -351,6 +362,13 @@ impl RunRepo for SqliteStore {
         else {
             return Err(StoreError::NotFound);
         };
+        if !stored.variant.is_empty() {
+            let published = publish_variant_output(&mut tx, &stored, now).await?;
+            if published {
+                tx.commit().await.map_err(map_error)?;
+            }
+            return Ok(published);
+        }
         let space = stored.space_id.to_string();
         let previous: Option<Option<String>> =
             sqlx::query_scalar("SELECT current_output_id FROM spaces WHERE id = ?")
@@ -429,6 +447,7 @@ impl RunRepo for SqliteStore {
         )
         .await?;
         super::schedules::sync_schedule(&mut tx, space).await?;
+        drop_changed_variants(&mut tx, space, space.updated_at).await?;
         if previous != output {
             switch_marks(
                 &mut tx,
@@ -450,12 +469,14 @@ impl RunRepo for SqliteStore {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         // `spaces.current_output_id` is not a declared reference, so the
         // database would not refuse this by itself.
-        let current: Option<i64> =
-            sqlx::query_scalar("SELECT 1 FROM spaces WHERE current_output_id = ?")
-                .bind(&id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_error)?;
+        let current: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM spaces WHERE current_output_id = ?1
+             UNION ALL SELECT 1 FROM variant_outputs WHERE output_id = ?1",
+        )
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_error)?;
         if current.is_some() {
             return Err(StoreError::InUse);
         }
@@ -523,9 +544,174 @@ impl RunRepo for SqliteStore {
     }
 }
 
+/// The complete values a variant has now, as JSON: its values in the
+/// space's settings, the rest at the defaults of the space's active
+/// version. `None` when the space has no such variant, or its values do
+/// not fit the version.
+async fn present_values(
+    conn: &mut sqlx::SqliteConnection,
+    settings: &openseat_types::settings::SpaceSettings,
+    active: Option<&str>,
+    variant: &str,
+) -> StoreResult<Option<serde_json::Value>> {
+    let Some(entry) = settings
+        .variants
+        .iter()
+        .find(|(name, _)| name.as_str() == variant)
+        .map(|(_, entry)| entry)
+    else {
+        return Ok(None);
+    };
+    let Some(active) = active else {
+        return Ok(None);
+    };
+    let text: Option<String> = sqlx::query_scalar("SELECT params FROM versions WHERE id = ?")
+        .bind(active)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_error)?;
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let decls: ParamDecls =
+        serde_json::from_str(&text).map_err(|_| corrupt("params", "(not declarations)"))?;
+    Ok(decls
+        .complete(&entry.given())
+        .ok()
+        .map(|values| values.to_json_value()))
+}
+
+/// Makes a variant's output what the variant serves, if: its version is
+/// still the space's active version; no later run of the variant has
+/// published; its run was not cancelled; and the variant is in the
+/// space's settings with the complete values the run used (C8, C30).
+async fn publish_variant_output(
+    tx: &mut sqlx::SqliteConnection,
+    output: &Output,
+    now: Millis,
+) -> StoreResult<bool> {
+    let id = output.id.to_string();
+    let Some(space) = fetch_opt(
+        sqlx::query("SELECT * FROM spaces WHERE id = ?").bind(output.space_id.to_string()),
+        &mut *tx,
+        super::spaces::space_from,
+    )
+    .await?
+    else {
+        return Err(StoreError::NotFound);
+    };
+    if space.active_version_id != Some(output.version_id) {
+        return Ok(false);
+    }
+    let Some(run) = fetch_opt(
+        sqlx::query("SELECT * FROM runs WHERE id = ?").bind(output.run_id.to_string()),
+        &mut *tx,
+        run_from,
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    if run.reason == Some(ErrorCode::RunCancelled) || run.variant != output.variant {
+        return Ok(false);
+    }
+    let active = output.version_id.to_string();
+    let present = present_values(&mut *tx, &space.settings, Some(&active), &output.variant).await?;
+    let used = run.params.map(serde_json::Value::Object);
+    if present.is_none() || present != used {
+        return Ok(false);
+    }
+    let previous: Option<(String, String)> = sqlx::query_as(
+        "SELECT variant_outputs.output_id, outputs.run_id FROM variant_outputs
+         JOIN outputs ON outputs.id = variant_outputs.output_id
+         WHERE variant_outputs.space_id = ? AND variant_outputs.variant = ?",
+    )
+    .bind(output.space_id.to_string())
+    .bind(&output.variant)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(map_error)?;
+    if let Some((previous, of_run)) = &previous {
+        if *previous == id {
+            return Ok(true);
+        }
+        if *of_run >= output.run_id.to_string() {
+            return Ok(false);
+        }
+    }
+    execute(
+        sqlx::query(
+            "INSERT INTO variant_outputs (space_id, variant, output_id) VALUES (?, ?, ?)
+             ON CONFLICT (space_id, variant) DO UPDATE SET output_id = excluded.output_id",
+        )
+        .bind(output.space_id.to_string())
+        .bind(&output.variant)
+        .bind(&id),
+        &mut *tx,
+    )
+    .await?;
+    switch_marks(
+        tx,
+        previous.as_ref().map(|(previous, _)| previous.as_str()),
+        Some(&id),
+        now,
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Removes the current output of every variant in the space's settings
+/// whose complete values are no longer those its output was rendered
+/// with: its own values or a default changed (C30). The output stays in
+/// the history. Variants no longer in the settings are left as they are.
+/// In the update that writes the space's settings or active version.
+pub(super) async fn drop_changed_variants(
+    tx: &mut sqlx::SqliteConnection,
+    space: &Space,
+    now: Millis,
+) -> StoreResult<()> {
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT variant_outputs.variant, variant_outputs.output_id, runs.params
+         FROM variant_outputs
+         JOIN outputs ON outputs.id = variant_outputs.output_id
+         LEFT JOIN runs ON runs.id = outputs.run_id
+         WHERE variant_outputs.space_id = ?",
+    )
+    .bind(space.id.to_string())
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(map_error)?;
+    let active = space.active_version_id.map(|v| v.to_string());
+    for (variant, output, used) in rows {
+        if !space
+            .settings
+            .variants
+            .keys()
+            .any(|name| name.as_str() == variant)
+        {
+            continue;
+        }
+        let present =
+            present_values(&mut *tx, &space.settings, active.as_deref(), &variant).await?;
+        let used = used.and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+        if present.is_some() && present == used {
+            continue;
+        }
+        execute(
+            sqlx::query("DELETE FROM variant_outputs WHERE space_id = ? AND variant = ?")
+                .bind(space.id.to_string())
+                .bind(&variant),
+            &mut *tx,
+        )
+        .await?;
+        switch_marks(tx, Some(&output), None, now).await?;
+    }
+    Ok(())
+}
+
 /// Records that the pointer went from one output to another.
 async fn switch_marks(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::SqliteConnection,
     previous: Option<&str>,
     current: Option<&str>,
     now: Millis,
@@ -535,14 +721,14 @@ async fn switch_marks(
             sqlx::query("UPDATE outputs SET superseded_at = ? WHERE id = ?")
                 .bind(now)
                 .bind(previous),
-            &mut **tx,
+            &mut *tx,
         )
         .await?;
     }
     if let Some(current) = current {
         execute(
             sqlx::query("UPDATE outputs SET superseded_at = NULL WHERE id = ?").bind(current),
-            &mut **tx,
+            &mut *tx,
         )
         .await?;
     }

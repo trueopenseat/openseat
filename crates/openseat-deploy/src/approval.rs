@@ -339,6 +339,25 @@ mod tests {
         assert_ne!(settings_digest(&plain), settings_digest(&more));
     }
 
+    #[test]
+    fn a_space_without_variants_keeps_its_digest() {
+        // The digest of these settings before variants existed (C28): an
+        // approval given then still holds.
+        let mut plain = SpaceSettings::default();
+        plain.job.retries = Some(2);
+        assert_eq!(
+            settings_digest(&plain),
+            "363631ab7f1efdf68907d7d7fa53cf2babd7f9c0887bc664f1d549613be8f5a9"
+        );
+        // A variant is part of what the owner approves.
+        let mut more = plain.clone();
+        more.variants.insert(
+            openseat_types::params::VariantName::parse("apac").unwrap(),
+            Default::default(),
+        );
+        assert_ne!(settings_digest(&plain), settings_digest(&more));
+    }
+
     fn space(owner: UserId) -> Space {
         Space {
             id: SpaceId::new(),

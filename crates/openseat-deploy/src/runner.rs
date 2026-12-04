@@ -19,7 +19,8 @@ use crate::{Deployer, locked};
 use openseat_dispatch::RunReservation;
 use openseat_exec::RunRef;
 use openseat_store::model::{
-    EndWrites, EndedRun, Firing, Millis, Output, Run, Space, SpaceKind, StrayUnit, Version,
+    EndWrites, EndedRun, Firing, MailKind, Millis, Output, Run, Space, SpaceKind, StrayUnit,
+    Version,
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::LogStream;
@@ -260,6 +261,9 @@ pub type Values = serde_json::Map<String, serde_json::Value>;
 pub struct RunRequest {
     /// Values for some of the space's parameters. Empty: the defaults.
     pub params: Values,
+    /// The variant to render, by name. Its values are the settings'; with
+    /// `params` as well, the request is refused (`params.invalid`).
+    pub variant: Option<String>,
 }
 
 /// The object of a run's complete values.
@@ -268,6 +272,50 @@ fn object(json: serde_json::Value) -> Values {
         serde_json::Value::Object(map) => map,
         _ => Values::new(),
     }
+}
+
+/// The complete values of a run of the variant `name`: its values in the
+/// space's settings, checked against the version, the rest at their
+/// defaults.
+///
+/// Errors: `params.invalid` for values given as well; `variants.unknown`
+/// for a name the settings do not have; `variants.invalid` for values that
+/// no longer fit, which a deployment refuses before they are set.
+fn variant_values(
+    space: &Space,
+    version: &Version,
+    name: &str,
+    given: &Values,
+) -> Result<ParamValues> {
+    if !given.is_empty() {
+        return Err(Error::new(
+            ErrorCode::ParamsInvalid,
+            "a run takes either `variant` or `params`, not both: a variant's values are those \
+             of the project file",
+        ));
+    }
+    let Some(variant) = space
+        .settings
+        .variants
+        .iter()
+        .find(|(known, _)| known.as_str() == name)
+        .map(|(_, variant)| variant)
+    else {
+        return Err(Error::new(
+            ErrorCode::VariantsUnknown,
+            format!(
+                "space `{}` has no variant `{}`; the variants are those of its project file",
+                space.name,
+                openseat_types::params::shown_name(name)
+            ),
+        ));
+    };
+    version.params.complete(&variant.given()).map_err(|e| {
+        Error::new(
+            ErrorCode::VariantsInvalid,
+            format!("`[variants.{name}]`: {}", e.message),
+        )
+    })
 }
 
 fn no_run(id: RunId) -> Error {
@@ -411,6 +459,7 @@ impl<S: Store + 'static> Deployer<S> {
             params: (!version.params.is_empty())
                 .then(|| object(version.params.defaults().to_json_value())),
             params_given: false,
+            variant: String::new(),
         }
     }
 
@@ -452,7 +501,7 @@ impl<S: Store + 'static> Deployer<S> {
         request: &RunRequest,
         trigger: RunTrigger,
     ) -> Result<Run> {
-        self.enqueue_run_with(space_id, user, trigger, None, &request.params)
+        self.enqueue_run_with(space_id, user, trigger, None, request)
             .await?
             .ok_or_else(|| internal("a requested run was not stored"))
     }
@@ -472,19 +521,24 @@ impl<S: Store + 'static> Deployer<S> {
         trigger: RunTrigger,
         firing: Option<&Firing>,
     ) -> Result<Option<Run>> {
-        self.enqueue_run_with(space_id, user, trigger, firing, &Values::new())
+        self.enqueue_run_with(space_id, user, trigger, firing, &RunRequest::default())
             .await
     }
 
-    /// As [`Self::enqueue_run`], with the values a request gave.
+    /// As [`Self::enqueue_run`], with the values or the variant a request
+    /// gave.
+    ///
+    /// `concurrency` applies to each variant by itself, the default
+    /// rendering counting as one (C6); `limits.run_queue` to the space.
     async fn enqueue_run_with(
         &self,
         space_id: SpaceId,
         user: Option<UserId>,
         trigger: RunTrigger,
         firing: Option<&Firing>,
-        given: &Values,
+        request: &RunRequest,
     ) -> Result<Option<Run>> {
+        let given = &request.params;
         let inner = &self.inner;
         let space = self.space(space_id).await?;
         if space.kind != SpaceKind::Job {
@@ -509,7 +563,11 @@ impl<S: Store + 'static> Deployer<S> {
             .cloned()
             .ok_or_else(|| not_a_job(&space))?;
         let settings = self.job_settings(&space, &version, &job)?;
-        let values = self.values_of(&space, &version, &job, user, given).await?;
+        let variant = request.variant.clone().unwrap_or_default();
+        let values = match &request.variant {
+            None => self.values_of(&space, &version, &job, user, given).await?,
+            Some(name) => variant_values(&space, &version, name, given)?,
+        };
 
         let admitted = inner.jobs.admit.lock().await;
         let unfinished: Vec<Run> = inner
@@ -520,7 +578,7 @@ impl<S: Store + 'static> Deployer<S> {
             .filter(|run| run.space_id == space_id)
             .collect();
         if settings.concurrency == Concurrency::Skip
-            && let Some(active) = unfinished.first()
+            && let Some(active) = unfinished.iter().find(|run| run.variant == variant)
         {
             return Err(Error::new(
                 ErrorCode::RunAlreadyActive,
@@ -554,6 +612,12 @@ impl<S: Store + 'static> Deployer<S> {
             run.params = Some(object(values.to_json_value()));
             run.params_given = true;
         }
+        if !variant.is_empty() {
+            // A variant's values are in the settings the owner's approval
+            // covers (C10, C23): the run is not marked.
+            run.params = Some(object(values.to_json_value()));
+            run.variant.clone_from(&variant);
+        }
         match firing {
             None => inner.store.insert_run(&run).await?,
             Some(firing) => {
@@ -579,6 +643,9 @@ impl<S: Store + 'static> Deployer<S> {
         if !given.is_empty() {
             // The names given, never the values (C16).
             detail["params"] = json!(given.keys().collect::<Vec<_>>());
+        }
+        if !variant.is_empty() {
+            detail["variant"] = json!(variant);
         }
         self.event("run.queued", space_id, user, None, detail);
         inner.jobs.wake.notify_one();
@@ -738,7 +805,7 @@ impl<S: Store + 'static> Deployer<S> {
             return Ok(None);
         }
         let store = &self.inner.store;
-        let current_output = store.current_output(space.id).await?;
+        let current_output = store.current_output(space.id, "").await?;
         let last_run = store.list_runs(space.id, None, 1).await?.into_iter().next();
         let going = store
             .list_unfinished_runs()
@@ -978,8 +1045,13 @@ impl<S: Store + 'static> Deployer<S> {
             .filter(|run| run.state == RunState::Running)
             .count();
         let mut going: HashMap<SpaceId, usize> = HashMap::new();
+        // Runs going of each variant; `concurrency` applies to each.
+        let mut going_of: HashMap<(SpaceId, String), usize> = HashMap::new();
         for run in unfinished.iter().filter(|r| r.state == RunState::Running) {
             *going.entry(run.space_id).or_default() += 1;
+            *going_of
+                .entry((run.space_id, run.variant.clone()))
+                .or_default() += 1;
         }
         // Oldest first within a space; the list is in the order of ids.
         let mut waiting: Vec<Run> = unfinished
@@ -1005,49 +1077,73 @@ impl<S: Store + 'static> Deployer<S> {
                 if total >= usize::try_from(limits.concurrent).unwrap_or(usize::MAX) {
                     return;
                 }
-                let Some(at) = waiting.iter().position(|run| run.space_id == space) else {
+                // The oldest waiting run of the space that has room: a run
+                // of one variant does not hold up another's (C6).
+                let mut chosen = None;
+                let mut held: HashSet<String> = HashSet::new();
+                let mut gone = false;
+                for at in 0..waiting.len() {
+                    let run = &waiting[at];
+                    if run.space_id != space || held.contains(&run.variant) {
+                        continue;
+                    }
+                    let context = match contexts.get(&run.id) {
+                        Some(known) => known.clone(),
+                        None => {
+                            let context = match self.context(run).await {
+                                Ok(context) => Some(context),
+                                Err(error) => {
+                                    // It can never start: say why and move on.
+                                    let reason = if error.code == ErrorCode::RunLost {
+                                        ErrorCode::RunLost
+                                    } else {
+                                        ErrorCode::RunFailed
+                                    };
+                                    let _ = self
+                                        .record_end(run.id, Ending::failed(reason, error.message))
+                                        .await;
+                                    None
+                                }
+                            };
+                            contexts.insert(run.id, context.clone());
+                            context
+                        }
+                    };
+                    let Some(context) = context else {
+                        waiting.remove(at);
+                        gone = true;
+                        break;
+                    };
+                    let here = going.get(&space).copied().unwrap_or(0);
+                    let of_variant = going_of
+                        .get(&(space, run.variant.clone()))
+                        .copied()
+                        .unwrap_or(0);
+                    let per_space = usize::try_from(limits.per_space).unwrap_or(usize::MAX);
+                    let room = match run.trigger {
+                        // It belongs to its deployment, not to `concurrency`.
+                        RunTrigger::Deploy | RunTrigger::Rollback => true,
+                        _ if context.settings.concurrency == Concurrency::Allow => here < per_space,
+                        // `skip` and `queue`: one run of each variant at a
+                        // time, and the space's runs together within
+                        // `limits.runs_per_space`.
+                        _ => of_variant == 0 && here < per_space,
+                    };
+                    if room {
+                        chosen = Some((at, context));
+                        break;
+                    }
+                    // Later runs of the variant wait behind this one.
+                    held.insert(run.variant.clone());
+                }
+                if gone {
+                    started = true;
+                    continue;
+                }
+                let Some((at, context)) = chosen else {
                     continue;
                 };
                 let run = waiting[at].clone();
-                let context = match contexts.get(&run.id) {
-                    Some(known) => known.clone(),
-                    None => {
-                        let context = match self.context(&run).await {
-                            Ok(context) => Some(context),
-                            Err(error) => {
-                                // It can never start: say why and move on.
-                                let reason = if error.code == ErrorCode::RunLost {
-                                    ErrorCode::RunLost
-                                } else {
-                                    ErrorCode::RunFailed
-                                };
-                                let _ = self
-                                    .record_end(run.id, Ending::failed(reason, error.message))
-                                    .await;
-                                None
-                            }
-                        };
-                        contexts.insert(run.id, context.clone());
-                        context
-                    }
-                };
-                let Some(context) = context else {
-                    waiting.remove(at);
-                    started = true;
-                    continue;
-                };
-                let here = going.get(&space).copied().unwrap_or(0);
-                let room = match run.trigger {
-                    // It belongs to its deployment, not to `concurrency`.
-                    RunTrigger::Deploy | RunTrigger::Rollback => true,
-                    _ if context.settings.concurrency == Concurrency::Allow => {
-                        here < usize::try_from(limits.per_space).unwrap_or(usize::MAX)
-                    }
-                    _ => here == 0,
-                };
-                if !room {
-                    continue;
-                }
                 // A run counts as one instance against the host budget.
                 let Some(reservation) = inner
                     .dispatcher
@@ -1066,6 +1162,7 @@ impl<S: Store + 'static> Deployer<S> {
                     Ok(stored) => {
                         total += 1;
                         *going.entry(space).or_default() += 1;
+                        *going_of.entry((space, stored.variant.clone())).or_default() += 1;
                         *locked(&inner.jobs.turn) = Some(space);
                         started = true;
                         self.event(
@@ -1553,6 +1650,7 @@ impl<S: Store + 'static> Deployer<S> {
                     .map(std::path::PathBuf::from),
                 secrets,
                 params,
+                variant: run.variant.clone(),
             },
             &inner.config,
             &inner.layout,
@@ -1776,7 +1874,11 @@ impl<S: Store + 'static> Deployer<S> {
             last.finished_at = Some(last.updated_at);
             let writes = EndWrites {
                 mail: if self.mail_on() {
+                    // A variant's run mails only failures, to the default's
+                    // list, until variants have mail settings of their own
+                    // (C24).
                     crate::outbox::mail_kind(last.trigger, last.state)
+                        .filter(|kind| last.variant.is_empty() || *kind != MailKind::Success)
                 } else {
                     None
                 },
@@ -1886,11 +1988,16 @@ impl<S: Store + 'static> Deployer<S> {
             match self.publish(output).await {
                 Ok(true) => published = true,
                 Ok(false) => {
-                    ending.message = Some(
+                    ending.message = Some(if run.variant.is_empty() {
                         "the run succeeded, but its output was not published: a newer \
                          version is active, or a later run has published already"
-                            .to_owned(),
-                    );
+                            .to_owned()
+                    } else {
+                        "the run succeeded, but its output was not published: a newer \
+                         version is active, a later run has published already, or the \
+                         variant's values changed or it was removed"
+                            .to_owned()
+                    });
                 }
                 Err(error) => {
                     ending = Ending {

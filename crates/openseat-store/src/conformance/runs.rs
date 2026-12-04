@@ -51,6 +51,7 @@ pub(crate) fn run(of: &Version, by: &User) -> Run {
         scheduled_for: None,
         params: None,
         params_given: false,
+        variant: String::new(),
     }
 }
 
@@ -66,6 +67,7 @@ fn output(of: &Run) -> Output {
         file_count: 3,
         index_file: "index.html".to_owned(),
         superseded_at: None,
+        variant: of.variant.clone(),
     }
 }
 
@@ -254,7 +256,7 @@ pub async fn a_runs_values_are_kept<S: Store>(store: &S) {
 
 pub async fn outputs_and_the_pointer<S: Store>(store: &S) {
     let w = world(store).await;
-    assert_eq!(store.current_output(w.report.id).await.unwrap(), None);
+    assert_eq!(store.current_output(w.report.id, "").await.unwrap(), None);
 
     // A deployment of a document: the version becomes active and its
     // output current in one update.
@@ -273,7 +275,7 @@ pub async fn outputs_and_the_pointer<S: Store>(store: &S) {
         store.activate_job_version(&stale, Some(first.id)).await,
         Err(StoreError::Conflict)
     );
-    assert_eq!(store.current_output(w.report.id).await.unwrap(), None);
+    assert_eq!(store.current_output(w.report.id, "").await.unwrap(), None);
     let activated = store
         .activate_job_version(&next, Some(first.id))
         .await
@@ -284,7 +286,7 @@ pub async fn outputs_and_the_pointer<S: Store>(store: &S) {
     assert_eq!(now.active_version_id, Some(w.one.id));
     assert_eq!(now.title.as_deref(), Some("Quarterly"));
     assert_eq!(
-        store.current_output(w.report.id).await.unwrap(),
+        store.current_output(w.report.id, "").await.unwrap(),
         Some(first.clone())
     );
 
@@ -293,7 +295,7 @@ pub async fn outputs_and_the_pointer<S: Store>(store: &S) {
     renamed.title = Some("Report".to_owned());
     let now = store.update_space(&renamed).await.unwrap();
     assert_eq!(
-        store.current_output(w.report.id).await.unwrap(),
+        store.current_output(w.report.id, "").await.unwrap(),
         Some(first.clone())
     );
 
@@ -308,7 +310,7 @@ pub async fn outputs_and_the_pointer<S: Store>(store: &S) {
         "asking again is fine"
     );
     assert_eq!(
-        store.current_output(w.report.id).await.unwrap(),
+        store.current_output(w.report.id, "").await.unwrap(),
         Some(second.clone())
     );
     assert_eq!(
@@ -340,7 +342,7 @@ pub async fn outputs_and_the_pointer<S: Store>(store: &S) {
     next.active_version_id = Some(two.id);
     next.updated_at = T0 + 30;
     let after = store.activate_job_version(&next, None).await.unwrap();
-    assert_eq!(store.current_output(w.report.id).await.unwrap(), None);
+    assert_eq!(store.current_output(w.report.id, "").await.unwrap(), None);
     assert_eq!(
         store
             .output(second.id)
@@ -360,7 +362,7 @@ pub async fn outputs_and_the_pointer<S: Store>(store: &S) {
         .await
         .unwrap();
     assert_eq!(
-        store.current_output(w.report.id).await.unwrap(),
+        store.current_output(w.report.id, "").await.unwrap(),
         Some(first.clone()),
         "current again, so no longer marked as superseded"
     );
@@ -412,7 +414,7 @@ pub async fn an_old_run_never_replaces_newer_output<S: Store>(store: &S) {
     store.insert_output(&of_early).await.unwrap();
     assert!(!store.publish_output(of_early.id, T0 + 2).await.unwrap());
     assert_eq!(
-        store.current_output(w.report.id).await.unwrap(),
+        store.current_output(w.report.id, "").await.unwrap(),
         Some(of_late.clone())
     );
     assert_eq!(
@@ -440,7 +442,7 @@ pub async fn an_old_run_never_replaces_newer_output<S: Store>(store: &S) {
     store.insert_output(&of_straggler).await.unwrap();
     assert!(!store.publish_output(of_straggler.id, T0 + 4).await.unwrap());
     assert_eq!(
-        store.current_output(w.report.id).await.unwrap(),
+        store.current_output(w.report.id, "").await.unwrap(),
         Some(of_late)
     );
 
@@ -463,7 +465,12 @@ pub async fn an_old_run_never_replaces_newer_output<S: Store>(store: &S) {
     ];
     assert!(results.iter().all(Result::is_ok));
     assert_eq!(
-        store.current_output(w.report.id).await.unwrap().unwrap().id,
+        store
+            .current_output(w.report.id, "")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
         newest
     );
 }
@@ -487,7 +494,7 @@ pub async fn a_cancelled_runs_output_is_not_published<S: Store>(store: &S) {
     let of_cancelled = output(&going);
     store.insert_output(&of_cancelled).await.unwrap();
     assert!(!store.publish_output(of_cancelled.id, T0 + 2).await.unwrap());
-    assert_eq!(store.current_output(w.report.id).await.unwrap(), None);
+    assert_eq!(store.current_output(w.report.id, "").await.unwrap(), None);
 
     // Another run's output is published.
     let done = finished(store, &w.one, &w.ada).await;
@@ -582,4 +589,204 @@ pub async fn stray_units<S: Store>(store: &S) {
     );
     store.delete_stray_unit(longer.run_id).await.unwrap();
     assert!(store.stray_units(w.report.id, T0).await.unwrap().is_empty());
+}
+
+/// A variant's output (stage 3d): published by the rule of the default's,
+/// and only while the variant has the complete values the run used (C8,
+/// C30). The default's pointer is not touched.
+pub async fn a_variant_publishes_only_with_its_present_values<S: Store>(store: &S) {
+    use openseat_types::params::{ParamDecls, VariantName};
+    use openseat_types::settings::VariantSettings;
+    let w = world(store).await;
+    let decls: ParamDecls = serde_json::from_value(serde_json::json!({
+        "region": { "type": "string", "default": "EMEA" },
+        "year": { "type": "integer", "default": 2026 }
+    }))
+    .unwrap();
+    let mut one = version(&w.files);
+    one.plan = job_plan();
+    one.params = decls.clone();
+    let one = store.insert_version(&one).await.unwrap();
+    let apac = VariantName::parse("apac").unwrap();
+    let with_region = |region: &str| VariantSettings {
+        params: [("region".to_owned(), serde_json::json!(region))].into(),
+        ..VariantSettings::default()
+    };
+    let mut next = w.report.clone();
+    next.active_version_id = Some(one.id);
+    next.settings
+        .variants
+        .insert(apac.clone(), with_region("APAC"));
+    let report = store.activate_job_version(&next, None).await.unwrap();
+    assert_eq!(
+        store.current_output(w.report.id, "apac").await.unwrap(),
+        None
+    );
+
+    let values = |region: &str, year: i64| {
+        serde_json::json!({ "region": region, "year": year })
+            .as_object()
+            .cloned()
+    };
+    let variant_run = |region: &str, year: i64| {
+        let mut row = run(&one, &w.ada);
+        row.variant = "apac".to_owned();
+        row.params = values(region, year);
+        row
+    };
+    let end = |mut row: Run| async move {
+        store.insert_run(&row).await.unwrap();
+        row.state = RunState::Succeeded;
+        row.finished_at = Some(T0 + 5);
+        let row = store.update_run(&row, RunState::Queued).await.unwrap();
+        let out = output(&row);
+        store.insert_output(&out).await.unwrap();
+        (row, out)
+    };
+
+    // Run with the present values: published to the variant only. The
+    // first run made is the earliest.
+    let early = variant_run("APAC", 2026);
+    let (_, of_first) = end(variant_run("APAC", 2026)).await;
+    assert_eq!(of_first.variant, "apac");
+    assert_eq!(
+        store.output(of_first.id).await.unwrap(),
+        Some(of_first.clone())
+    );
+    assert!(store.publish_output(of_first.id, T0 + 6).await.unwrap());
+    assert_eq!(
+        store.current_output(w.report.id, "apac").await.unwrap(),
+        Some(of_first.clone())
+    );
+    assert_eq!(store.current_output(w.report.id, "").await.unwrap(), None);
+    assert_eq!(
+        store.current_output(w.report.id, "emea").await.unwrap(),
+        None
+    );
+    // A current output of a variant is in use.
+    assert_eq!(
+        store.delete_output(of_first.id).await,
+        Err(StoreError::InUse)
+    );
+
+    // Other values than the variant's: not published.
+    let (_, of_other) = end(variant_run("AMER", 2026)).await;
+    assert!(!store.publish_output(of_other.id, T0 + 7).await.unwrap());
+    // An earlier run, finishing late: not published.
+    let (_, of_early) = end(early).await;
+    assert!(!store.publish_output(of_early.id, T0 + 7).await.unwrap());
+    // A cancelled run: not published.
+    let mut cancelled = variant_run("APAC", 2026);
+    store.insert_run(&cancelled).await.unwrap();
+    cancelled.state = RunState::Cancelled;
+    cancelled.reason = Some(ErrorCode::RunCancelled);
+    let cancelled = store
+        .update_run(&cancelled, RunState::Queued)
+        .await
+        .unwrap();
+    let of_cancelled = output(&cancelled);
+    store.insert_output(&of_cancelled).await.unwrap();
+    assert!(!store.publish_output(of_cancelled.id, T0 + 7).await.unwrap());
+    // A later run with the same values replaces the first.
+    let (_, of_second) = end(variant_run("APAC", 2026)).await;
+    assert!(store.publish_output(of_second.id, T0 + 8).await.unwrap());
+    let current = store.current_output(w.report.id, "apac").await.unwrap();
+    assert_eq!(current.map(|o| o.id), Some(of_second.id));
+    assert_eq!(
+        store
+            .output(of_first.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .superseded_at,
+        Some(T0 + 8)
+    );
+    store.delete_output(of_first.id).await.unwrap();
+
+    // An activation that keeps the values keeps the output.
+    let mut same = store.space(report.id).await.unwrap().unwrap();
+    same.updated_at = T0 + 9;
+    let same = store.update_space(&same).await.unwrap();
+    assert!(
+        store
+            .current_output(w.report.id, "apac")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // A default that changes changes the variant's complete values: the
+    // variant has no output until a run with the new values publishes.
+    let mut two = version(&w.files);
+    two.plan = job_plan();
+    two.params = serde_json::from_value(serde_json::json!({
+        "region": { "type": "string", "default": "EMEA" },
+        "year": { "type": "integer", "default": 2027 }
+    }))
+    .unwrap();
+    let two = store.insert_version(&two).await.unwrap();
+    let mut moved = same.clone();
+    moved.active_version_id = Some(two.id);
+    moved.updated_at = T0 + 10;
+    let moved = store.activate_job_version(&moved, None).await.unwrap();
+    assert_eq!(
+        store.current_output(w.report.id, "apac").await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .output(of_second.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .superseded_at,
+        Some(T0 + 10),
+        "kept in the history"
+    );
+    // A run of the earlier version with the earlier values never
+    // publishes, nor does one of the new version with the old values.
+    let (_, of_straggler) = end(variant_run("APAC", 2026)).await;
+    assert!(
+        !store
+            .publish_output(of_straggler.id, T0 + 11)
+            .await
+            .unwrap()
+    );
+    let mut stale = run(&two, &w.ada);
+    stale.variant = "apac".to_owned();
+    stale.params = values("APAC", 2026);
+    let (_, of_stale) = end(stale).await;
+    assert!(!store.publish_output(of_stale.id, T0 + 11).await.unwrap());
+    let mut fresh = run(&two, &w.ada);
+    fresh.variant = "apac".to_owned();
+    fresh.params = values("APAC", 2027);
+    let (_, of_fresh) = end(fresh).await;
+    assert!(store.publish_output(of_fresh.id, T0 + 12).await.unwrap());
+
+    // The variant's own values change, by a write of the settings.
+    let mut changed = store.space(moved.id).await.unwrap().unwrap();
+    changed
+        .settings
+        .variants
+        .insert(apac.clone(), with_region("AMER"));
+    changed.updated_at = T0 + 13;
+    let changed = store.update_space(&changed).await.unwrap();
+    assert_eq!(
+        store.current_output(w.report.id, "apac").await.unwrap(),
+        None
+    );
+    // A variant that left the settings is not published to.
+    let mut gone = changed.clone();
+    gone.settings.variants.clear();
+    gone.updated_at = T0 + 14;
+    store.update_space(&gone).await.unwrap();
+    let mut amer = run(&two, &w.ada);
+    amer.variant = "apac".to_owned();
+    amer.params = values("AMER", 2027);
+    let (_, of_amer) = end(amer).await;
+    assert!(!store.publish_output(of_amer.id, T0 + 15).await.unwrap());
+    assert_eq!(
+        store.current_output(w.report.id, "apac").await.unwrap(),
+        None
+    );
 }

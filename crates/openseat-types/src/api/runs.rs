@@ -10,8 +10,8 @@ use serde_json::{Map, Value as Json};
 /// `POST /spaces/{name}/runs`. `collaborator`, scope `run`. An optional
 /// body [`CreateRun`]; no body starts a run with the defaults. Answers
 /// `202` with [`Run`], `400` `params.invalid`, `403` `params.owner_only`,
-/// `409` `run.already_active` or `params.use_variant`, or `429`
-/// `run.queue_full`.
+/// `404` `variants.unknown`, `409` `run.already_active` or
+/// `params.use_variant`, or `429` `run.queue_full`.
 pub const CREATE: Route = Route::new(Method::Post, "/api/v1/spaces/{name}/runs");
 
 /// `GET /spaces/{name}/runs`. `collaborator`, scope `read`. Query
@@ -157,6 +157,11 @@ pub struct CreateRun {
         skip_serializing_if = "Option::is_none"
     )]
     pub params: Option<Map<String, Json>>,
+    /// The variant to render, by name (stage 3d). Its values are those of
+    /// the space's settings; with `params` as well, the request is
+    /// refused with `params.invalid`. Absent: the default rendering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
 }
 
 /// Reads `params` as an object. The message of a refusal never repeats
@@ -210,7 +215,6 @@ pub struct Run {
     #[serde(default)]
     pub params: Option<Map<String, Json>>,
     /// The variant the run renders; `None` for the default rendering.
-    /// Always `None` until variants exist.
     #[serde(default)]
     pub variant: Option<String>,
 }
@@ -340,8 +344,11 @@ mod tests {
         let given: CreateRun =
             serde_json::from_value(json!({ "params": { "day": "2026-11-28", "year": 7 } }))
                 .unwrap();
+        assert_eq!(given.variant, None);
         let params = given.params.unwrap();
         assert_eq!(params["day"], "2026-11-28");
+        let variant: CreateRun = serde_json::from_value(json!({ "variant": "apac" })).unwrap();
+        assert_eq!(variant.variant.as_deref(), Some("apac"));
         assert_eq!(params["year"], 7);
         refuses_unknown::<CreateRun>(json!({ "params": {} }));
         // What is not an object is refused without being repeated.
