@@ -62,6 +62,8 @@ pub struct RecoveryReport {
     pub environments: usize,
     /// Temporary directories removed.
     pub temp_dirs: usize,
+    /// Held archives that no row named, left by a crash (stage 3b).
+    pub held_files: u64,
 }
 
 /// What every deployed space should run, for the dispatcher's `adopt`.
@@ -410,6 +412,10 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> Result<Deployment> {
         let inner = &self.inner;
         let space = self.space(space_id).await?;
+        // A held archive is kept for this deployment from its check until
+        // the deployment's row names it, also while it waits for the
+        // space's lock.
+        let mut _claim = None;
         let (bundle_id, foreign_bundle_id) = match from {
             DeployFrom::Bundle(bundle_id) => {
                 let bundle = inner
@@ -439,7 +445,7 @@ impl<S: Store + 'static> Deployer<S> {
                 (Some(bundle_id), None)
             }
             DeployFrom::Foreign(id) => {
-                self.held_for(space_id, id, user).await?;
+                _claim = Some(self.claim_held(space_id, id, user).await?);
                 (None, Some(id))
             }
         };
@@ -470,7 +476,13 @@ impl<S: Store + 'static> Deployer<S> {
                 source: source.clone(),
                 trigger,
             };
-            match inner.store.lock_space(&row).await {
+            // Under `holding`, so that the clean-up does not delete a space
+            // without a type in between its last look and the deletion.
+            let taken = {
+                let _holding = inner.holding.lock().await;
+                inner.store.lock_space(&row).await
+            };
+            match taken {
                 Ok(()) => break inner.store.deployment(row.id).await?.unwrap_or(row),
                 Err(StoreError::InProgress) if wait && inner.clock.now() < deadline => {
                     self.wait_for_space(space_id).await;
@@ -663,6 +675,26 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Moves the deployment to its next state: stored, logged and written
     /// to the event log.
+    /// Records the bundle a conversion stored on the deployment, in the
+    /// state it is in.
+    async fn record_bundle(&self, run: &mut Run, bundle: BundleId) -> Result<()> {
+        let mut next = run.row.clone();
+        next.bundle_id = Some(bundle);
+        next.updated_at = self.now();
+        run.row = self
+            .inner
+            .store
+            .update_deployment(&next, run.row.state)
+            .await
+            .map_err(|e| match e {
+                StoreError::Conflict => {
+                    internal("the deployment was changed by another process and cannot continue")
+                }
+                other => other.into(),
+            })?;
+        Ok(())
+    }
+
     async fn enter(&self, run: &mut Run, to: DeploymentState) -> Result<()> {
         let now_ms = self.inner.clock.now();
         if let Some(phase) = run.phase.take() {
@@ -822,7 +854,7 @@ impl<S: Store + 'static> Deployer<S> {
                 return Err(internal("the deployment has no bundle"));
             };
             self.enter(run, DeploymentState::Converting).await?;
-            let bundle = step(
+            let (bundle, held) = step(
                 clock,
                 &run.cancel,
                 timeouts.plan,
@@ -841,8 +873,10 @@ impl<S: Store + 'static> Deployer<S> {
                 self.convert(&space, held, &run.log),
             )
             .await?;
-            // Stored with the next state.
-            run.row.bundle_id = Some(bundle);
+            // The bundle is recorded before the archive goes: a restart
+            // in between leaves a deployment that names its bundle.
+            self.record_bundle(run, bundle).await?;
+            self.drop_held(&held).await;
         }
         let Some(bundle_id) = run.row.bundle_id else {
             return Err(internal("the deployment has no bundle"));
@@ -1830,6 +1864,9 @@ impl<S: Store + 'static> Deployer<S> {
         })
         .await
         .unwrap_or(0);
+        // No upload is under way at start: any archive no row names was
+        // left by a crash.
+        report.held_files = self.sweep_held(Duration::ZERO).await?;
         Ok(report)
     }
 

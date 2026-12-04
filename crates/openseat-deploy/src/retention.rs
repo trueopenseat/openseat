@@ -32,6 +32,8 @@ pub struct RetentionReport {
     pub mail_counts: u64,
     /// Held foreign bundles an hour old (stage 3b).
     pub held: u64,
+    /// Files under `held/` that no row named, left by a crash (stage 3b).
+    pub held_files: u64,
     /// Spaces without a type, made by another program, that nothing was
     /// uploaded or deployed to for a day (stage 3b).
     pub typeless_spaces: u64,
@@ -194,42 +196,84 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Deletes the spaces without a type that another program made (they
     /// have an external number) and that nothing was uploaded or deployed
-    /// to for a day, unless a deployment of theirs is in progress. A space
-    /// without a type that a person made, without an external number, is
-    /// kept (stage 3b).
-    async fn prune_typeless_spaces(&self, now: Millis) -> Result<u64> {
-        let store = &self.inner.store;
+    /// to for a day. A space without a type that a person made, without an
+    /// external number, is kept (stage 3b). Each space is looked at again
+    /// under its gate and `holding`, and kept while a deployment of it is
+    /// not over, an archive it holds has not expired or is claimed, or an
+    /// upload to it is under way. A space that fails is reported, and the
+    /// others are still looked at. Returns how many were deleted and the
+    /// errors.
+    async fn prune_typeless_spaces(&self, now: Millis) -> (u64, Vec<String>) {
         let cutoff = now.saturating_sub(TYPELESS_KEPT_MS);
+        let spaces = match self.inner.store.list_spaces().await {
+            Ok(spaces) => spaces,
+            Err(e) => return (0, vec![format!("spaces without a type: {e}")]),
+        };
         let mut deleted = 0;
-        for space in store.list_spaces().await? {
+        let mut errors = Vec::new();
+        for space in spaces {
             if space.has_type() || space.external.is_none() {
                 continue;
             }
-            let newest = store.list_deployments(space.id, None, 1).await?;
-            if newest.iter().any(|d| !d.state.is_terminal()) {
-                continue;
+            match self.prune_typeless_space(space.id, cutoff, now).await {
+                Ok(true) => {
+                    tracing::info!(
+                        space = %space.name,
+                        "deleted a space without a type that nothing was deployed to for a day"
+                    );
+                    deleted += 1;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(space = %space.name, "a space without a type was not deleted: {e}");
+                    errors.push(format!("space without a type `{}`: {e}", space.name));
+                }
             }
-            // The space's `updated_at` is at least the time of its last
-            // upload of a foreign bundle, which outlives the bundle.
-            let mut last = space.created_at.max(space.updated_at);
-            last = last.max(newest.first().map_or(last, |d| d.created_at));
-            if let Some(bundle) = store.list_bundles(space.id).await?.first() {
-                last = last.max(bundle.created_at);
-            }
-            if let Some(held) = store.held_foreign_bundle(space.id).await? {
-                last = last.max(held.created_at);
-            }
-            if last > cutoff {
-                continue;
-            }
-            self.delete_space(space.id, None).await?;
-            tracing::info!(
-                space = %space.name,
-                "deleted a space without a type that nothing was deployed to for a day"
-            );
-            deleted += 1;
         }
-        Ok(deleted)
+        (deleted, errors)
+    }
+
+    /// Deletes one space without a type if it is still unused. Returns
+    /// whether it was deleted.
+    async fn prune_typeless_space(&self, id: SpaceId, cutoff: Millis, now: Millis) -> Result<bool> {
+        let inner = &self.inner;
+        let store = &inner.store;
+        let gate = self.gate(id).lock_owned().await;
+        let holding = inner.holding.lock().await;
+        let Some(space) = store.space(id).await? else {
+            return Ok(false);
+        };
+        if space.has_type() || space.external.is_none() || inner.held_uploads.contains(&id) {
+            return Ok(false);
+        }
+        let newest = store.list_deployments(id, None, 1).await?;
+        if store
+            .list_unfinished_deployments()
+            .await?
+            .iter()
+            .any(|d| d.space_id == id)
+        {
+            return Ok(false);
+        }
+        // The space's `updated_at` is at least the time of its last upload
+        // of a foreign bundle, which outlives the bundle.
+        let mut last = space.created_at.max(space.updated_at);
+        last = last.max(newest.first().map_or(last, |d| d.created_at));
+        if let Some(bundle) = store.list_bundles(id).await?.first() {
+            last = last.max(bundle.created_at);
+        }
+        for held in store.held_foreign_bundles(id).await? {
+            if held.expires_at > now || inner.claimed.contains(&held.id) {
+                return Ok(false);
+            }
+            last = last.max(held.created_at);
+        }
+        if last > cutoff {
+            return Ok(false);
+        }
+        self.delete_space_locked(space, None, gate, Some(holding))
+            .await?;
+        Ok(true)
     }
 
     /// Deletes the environments that no version refers to and that have
@@ -358,10 +402,13 @@ impl<S: Store + 'static> Deployer<S> {
             self.expire_held(now).await.map(|n| n as u64)
         );
         part!(
-            typeless_spaces,
-            "spaces without a type",
-            self.prune_typeless_spaces(now).await
+            held_files,
+            "files under held/",
+            self.sweep_held(crate::foreign::UNNAMED_KEPT).await
         );
+        let (typeless, errors) = self.prune_typeless_spaces(now).await;
+        report.typeless_spaces += typeless;
+        report.errors.extend(errors);
         part!(
             environments,
             "environments",
@@ -429,8 +476,21 @@ impl<S: Store + 'static> Deployer<S> {
         }
         // Its runs are ended, and nothing of it is served any more.
         self.end_runs_of(space_id).await?;
-        let gate = self.gate(space_id);
-        let held = gate.lock().await;
+        let gate = self.gate(space_id).lock_owned().await;
+        self.delete_space_locked(space, actor, gate, None).await
+    }
+
+    /// The rest of [`Deployer::delete_space`], under the space's gate.
+    /// `holding`, when given, is let go once the records are deleted.
+    async fn delete_space_locked(
+        &self,
+        space: Space,
+        actor: Option<UserId>,
+        gate: tokio::sync::OwnedMutexGuard<()>,
+        holding: Option<tokio::sync::MutexGuard<'_, ()>>,
+    ) -> Result<()> {
+        let inner = &self.inner;
+        let space_id = space.id;
         inner.dispatcher.remove_space(space_id).await;
 
         // What the records name is collected before they go.
@@ -492,7 +552,8 @@ impl<S: Store + 'static> Deployer<S> {
         if !deleted {
             return Err(StoreError::Conflict.into());
         }
-        drop(held);
+        drop(holding);
+        drop(gate);
         self.forget_gate(space_id);
 
         inner.backend.remove_space(space_id).await?;

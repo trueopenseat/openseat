@@ -320,6 +320,11 @@ HTTP 409. Fault: caller.
 The space has a deployment or change in progress. Wait for it to end, or run
 `openseat deploy --wait` to queue behind it.
 
+An upload of a foreign bundle gets this code when the space already holds
+8 uploaded archives: one per person who uploaded, and those that
+deployments still wait for. Wait for those deployments to end, or for the
+archives to expire an hour after their upload, and upload again.
+
 ### `deploy.type_mismatch`
 
 HTTP 409. Fault: caller.
@@ -1149,8 +1154,9 @@ spelling, or upload a bundle of this Hub instead.
 HTTP 404. Fault: caller.
 
 The space does not hold this foreign bundle. A held archive is deleted
-when a deployment has used it, when another is uploaded in its place, and
-an hour after its upload. Only the person who uploaded it may deploy it.
+when a deployment has used it, when the same person uploads another to the
+space (unless a deployment still needs the first), and an hour after its
+upload, unless a deployment still needs it. Only the person who uploaded it may deploy it.
 Upload the archive again and deploy the new one.
 
 ### `foreign.convert_timeout`

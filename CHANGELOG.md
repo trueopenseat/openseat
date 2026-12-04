@@ -1077,6 +1077,24 @@ Departures from the design, where it was silent or simpler was safer:
   Hub's CLI turns `connect_identity` on. An ordinary deployment with
   `keep_settings` keeps it. `[compat]` is no part of the settings the
   owner approves: it changes only what the proxy tells the application.
+- Held archives: a space holds one per uploader, so a collaborator's upload
+  no longer replaces the archive another person's deployment is about to
+  use. A person's new upload replaces only their own, and never one that a
+  deployment not yet over names, nor one that a deployment waiting for the
+  space's lock (`--wait`) names. A space holds at most 8; the next upload
+  is refused with `409 deploy.in_progress`. The clean-up keeps an expired
+  archive while a deployment needs it. Migration 0012 no longer makes
+  `foreign_bundles.space_id` unique.
+- The `convert` phase records the stored bundle on the deployment before it
+  deletes the held archive, so a restart at any moment leaves either the
+  archive or a deployment that names its bundle. Files under `held/` that
+  no row names (left by a crash) are deleted at start, and by the clean-up
+  once five minutes old; unfinished uploads and conversions there an hour
+  old go too.
+- The clean-up of spaces without a type looks at each space again under
+  its lock, keeps one with a deployment not over, an unexpired or claimed
+  archive, or an upload under way, and reports a space it cannot delete
+  and goes on with the others.
 
 ### Stage 3a, milestone 3: following a branch
 

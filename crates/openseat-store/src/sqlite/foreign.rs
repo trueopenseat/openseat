@@ -22,7 +22,9 @@ impl ForeignBundleRepo for SqliteStore {
     async fn put_foreign_bundle(
         &self,
         bundle: &ForeignBundle,
-    ) -> StoreResult<Option<ForeignBundle>> {
+        keep: &[ForeignBundleId],
+        max: usize,
+    ) -> StoreResult<Vec<ForeignBundle>> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM spaces WHERE id = ?")
             .bind(bundle.space_id.to_string())
@@ -32,18 +34,24 @@ impl ForeignBundleRepo for SqliteStore {
         if exists.is_none() {
             return Err(StoreError::NotFound);
         }
-        let replaced = fetch_opt(
-            sqlx::query("SELECT * FROM foreign_bundles WHERE space_id = ?")
+        let held = fetch_list(
+            sqlx::query("SELECT * FROM foreign_bundles WHERE space_id = ? ORDER BY created_at, id")
                 .bind(bundle.space_id.to_string()),
             &mut *tx,
             foreign_bundle_from,
         )
         .await?;
-        if let Some(old) = &replaced {
-            if old == bundle {
-                // A repeat of the same put.
-                return Ok(None);
-            }
+        if held.iter().any(|old| old == bundle) {
+            // A repeat of the same put.
+            return Ok(Vec::new());
+        }
+        let (replaced, staying): (Vec<ForeignBundle>, Vec<ForeignBundle>) = held
+            .into_iter()
+            .partition(|old| old.uploaded_by == bundle.uploaded_by && !keep.contains(&old.id));
+        if staying.len() >= max {
+            return Err(StoreError::InProgress);
+        }
+        for old in &replaced {
             execute(
                 sqlx::query("DELETE FROM foreign_bundles WHERE id = ?").bind(old.id.to_string()),
                 &mut *tx,
@@ -86,9 +94,10 @@ impl ForeignBundleRepo for SqliteStore {
         .await
     }
 
-    async fn held_foreign_bundle(&self, space: SpaceId) -> StoreResult<Option<ForeignBundle>> {
-        fetch_opt(
-            sqlx::query("SELECT * FROM foreign_bundles WHERE space_id = ?").bind(space.to_string()),
+    async fn held_foreign_bundles(&self, space: SpaceId) -> StoreResult<Vec<ForeignBundle>> {
+        fetch_list(
+            sqlx::query("SELECT * FROM foreign_bundles WHERE space_id = ? ORDER BY created_at, id")
+                .bind(space.to_string()),
             &self.readers,
             foreign_bundle_from,
         )

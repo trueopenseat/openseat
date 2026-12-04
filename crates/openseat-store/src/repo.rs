@@ -424,25 +424,32 @@ pub trait SessionRepo: Send + Sync {
 /// Foreign bundles a space holds (stage 3b). The files are the caller's;
 /// these are their rows.
 pub trait ForeignBundleRepo: Send + Sync {
-    /// Stores the space's held bundle in place of the one it held, in one
-    /// step, and returns the one replaced, whose file the caller deletes.
-    /// The space's `updated_at` becomes the upload's time if that is later,
-    /// so that the space remembers its last upload after the bundle is
-    /// gone; its revision stays.
-    /// [`StoreError::NotFound`] if the space does not exist.
+    /// Stores a held bundle of the space, in one step. It replaces the
+    /// bundles of the space that the same person uploaded, except those
+    /// named in `keep` (which a deployment not yet over needs); the
+    /// bundles of others stay. Returns the ones replaced, oldest first,
+    /// whose files the caller deletes. A repeat of the same put replaces
+    /// nothing. The space's `updated_at` becomes the upload's time if that
+    /// is later, so that the space remembers its last upload after the
+    /// bundle is gone; its revision stays.
+    /// [`StoreError::NotFound`] if the space does not exist;
+    /// [`StoreError::InProgress`] if the space would then hold more than
+    /// `max` bundles, and nothing is changed.
     fn put_foreign_bundle(
         &self,
         bundle: &ForeignBundle,
-    ) -> impl Future<Output = StoreResult<Option<ForeignBundle>>> + Send;
+        keep: &[ForeignBundleId],
+        max: usize,
+    ) -> impl Future<Output = StoreResult<Vec<ForeignBundle>>> + Send;
     fn foreign_bundle(
         &self,
         id: ForeignBundleId,
     ) -> impl Future<Output = StoreResult<Option<ForeignBundle>>> + Send;
-    /// The bundle the space holds.
-    fn held_foreign_bundle(
+    /// The bundles the space holds, oldest first.
+    fn held_foreign_bundles(
         &self,
         space: SpaceId,
-    ) -> impl Future<Output = StoreResult<Option<ForeignBundle>>> + Send;
+    ) -> impl Future<Output = StoreResult<Vec<ForeignBundle>>> + Send;
     /// Every held bundle, by id.
     fn list_foreign_bundles(&self) -> impl Future<Output = StoreResult<Vec<ForeignBundle>>> + Send;
     /// Removes the row. Returns whether it existed.
