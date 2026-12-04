@@ -231,6 +231,86 @@ async fn a_secret_of_a_space_that_was_never_deployed_is_stored_and_used_by_its_f
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_title_and_self_access_go_with_settings_in_one_transaction() {
+    use openseat_deploy::WithSettings;
+    use openseat_store::repo::IntegrationRepo;
+    let hub = Hub::new().await;
+    let (space, _) = deployed(&hub, "[capacity]\nmax_instances = 2\n").await;
+    let with = WithSettings {
+        title: Some(Some("Titled".to_owned())),
+        self_access: Some(true),
+    };
+    // Settings that restart the instances are refused with them, and
+    // nothing is stored or started (M2 of the fourth review).
+    let read = hub.reload(space.id).await;
+    let mut restarting = read.settings.clone();
+    restarting
+        .launch
+        .env
+        .insert("MODE".to_owned(), "x".to_owned());
+    let error = hub
+        .deployer
+        .change_settings_with(
+            space.id,
+            hub.user,
+            restarting,
+            Some(read.revision),
+            false,
+            Some(&with),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RequestInvalid, "{error:?}");
+    assert_eq!(hub.reload(space.id).await, read);
+    assert!(!hub.store.space_hub(space.id).await.unwrap().self_access);
+    assert!(
+        hub.store
+            .list_changes(space.id, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // A stale revision stores none of them.
+    let mut settings = read.settings.clone();
+    settings.capacity.max_instances = Some(3);
+    let error = hub
+        .deployer
+        .change_settings_with(
+            space.id,
+            hub.user,
+            settings.clone(),
+            Some(read.revision - 1),
+            false,
+            Some(&with),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ConflictRevision);
+    assert_eq!(hub.reload(space.id).await, read);
+    // Settings that apply at once are stored with them.
+    let outcome = hub
+        .deployer
+        .change_settings_with(
+            space.id,
+            hub.user,
+            settings.clone(),
+            Some(read.revision),
+            false,
+            Some(&with),
+        )
+        .await
+        .unwrap();
+    let SettingsOutcome::Applied(stored) = outcome else {
+        panic!("a dispatch-only change is applied at once: {outcome:?}");
+    };
+    assert_eq!(stored.revision, read.revision + 1);
+    let now = hub.reload(space.id).await;
+    assert_eq!(now.settings, settings);
+    assert_eq!(now.title.as_deref(), Some("Titled"));
+    assert!(hub.store.space_hub(space.id).await.unwrap().self_access);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dispatch_settings_apply_at_once_and_restart_nothing() {
     let hub = Hub::new().await;
     let (space, version) = deployed(&hub, "[capacity]\nmax_instances = 2\n").await;

@@ -47,7 +47,7 @@ fn space_from(row: &SqliteRow) -> StoreResult<Space> {
     })
 }
 
-fn settings_json(space: &Space) -> String {
+pub(super) fn settings_json(space: &Space) -> String {
     serde_json::to_string(&space.settings).expect("settings serialise to JSON")
 }
 

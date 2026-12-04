@@ -610,12 +610,12 @@ impl IntegrationRepo for SqliteStore {
     async fn set_self_access(&self, space: SpaceId, on: bool, now: Millis) -> StoreResult<()> {
         self.hub_set_self_access(space, on, now).await
     }
-    async fn update_title_and_self_access(
+    async fn update_title_settings_and_self_access(
         &self,
         space: &Space,
         self_access: Option<bool>,
     ) -> StoreResult<Space> {
-        self.hub_update_title_and_self_access(space, self_access)
+        self.hub_update_title_settings_and_self_access(space, self_access)
             .await
     }
     async fn set_approved(

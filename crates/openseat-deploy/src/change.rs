@@ -46,6 +46,17 @@ pub enum SettingsOutcome {
     Change(Change),
 }
 
+/// What a request stores together with settings, in the same transaction
+/// and on the revision the caller read: a title and the self-access
+/// permission. Taken only with settings that take effect at once, so that
+/// the request is all or nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WithSettings {
+    /// The new title, when it changes.
+    pub title: Option<Option<String>>,
+    pub self_access: Option<bool>,
+}
+
 /// What a change does once it holds the space's gate.
 enum Work {
     Settings {
@@ -634,6 +645,32 @@ impl<S: Store + 'static> Deployer<S> {
         .as_std())
     }
 
+    /// Stores `settings` on the space: with `with`, together with it and
+    /// on the revision of `read`; without, whoever else writes to it.
+    async fn store_settings(
+        &self,
+        read: &Space,
+        settings: &SpaceSettings,
+        with: Option<&WithSettings>,
+    ) -> Result<Space> {
+        let Some(with) = with else {
+            return self
+                .store_space(read.id, |s| s.settings = settings.clone())
+                .await;
+        };
+        let mut next = read.clone();
+        next.settings = settings.clone();
+        if let Some(title) = &with.title {
+            next.title = title.clone();
+        }
+        next.updated_at = self.now();
+        Ok(self
+            .inner
+            .store
+            .update_title_settings_and_self_access(&next, with.self_access)
+            .await?)
+    }
+
     /// Changes the stored space, whoever else writes to it.
     async fn store_space(&self, id: SpaceId, change: impl Fn(&mut Space)) -> Result<Space> {
         for _ in 0..CAS_ATTEMPTS {
@@ -695,6 +732,26 @@ impl<S: Store + 'static> Deployer<S> {
         if_revision: Option<i64>,
         force: bool,
     ) -> Result<SettingsOutcome> {
+        self.change_settings_with(space_id, user, settings, if_revision, force, None)
+            .await
+    }
+
+    /// [`Deployer::change_settings`], storing `with` in the same
+    /// transaction as the settings, on the revision read first (the one
+    /// the caller read when `if_revision` is given): `conflict.revision`
+    /// and nothing stored when the space changed meanwhile. Settings that
+    /// need a change replacing the instances, which can still fail after
+    /// it started, are refused with `request.invalid` while `with` is
+    /// given, and nothing is started.
+    pub async fn change_settings_with(
+        &self,
+        space_id: SpaceId,
+        user: UserId,
+        settings: SpaceSettings,
+        if_revision: Option<i64>,
+        force: bool,
+        with: Option<&WithSettings>,
+    ) -> Result<SettingsOutcome> {
         let inner = &self.inner;
         let space = self.space(space_id).await?;
         if if_revision.is_some_and(|revision| revision != space.revision) {
@@ -711,9 +768,7 @@ impl<S: Store + 'static> Deployer<S> {
             let names = crate::approval::changed_settings(&space.settings, &settings);
             let gate = self.gate(space_id);
             let _held = gate.lock().await;
-            let stored = self
-                .store_space(space_id, |s| s.settings = settings.clone())
-                .await?;
+            let stored = self.store_settings(&space, &settings, with).await?;
             self.event(
                 "space.settings_changed",
                 space_id,
@@ -734,9 +789,7 @@ impl<S: Store + 'static> Deployer<S> {
                 &inner.config,
             )?;
             per_user_needs_sign_in(effective.identity, space.visibility)?;
-            let stored = self
-                .store_space(space_id, |s| s.settings = settings.clone())
-                .await?;
+            let stored = self.store_settings(&space, &settings, with).await?;
             self.record_settings_approval(&stored, user).await;
             return Ok(SettingsOutcome::Applied(Box::new(stored)));
         };
@@ -750,6 +803,9 @@ impl<S: Store + 'static> Deployer<S> {
             .await?;
         per_user_needs_sign_in(wanted.settings.identity, space.visibility)?;
         if current.spec_hash != wanted.spec_hash {
+            if with.is_some() {
+                return Err(mixed_with_a_change(&space.name));
+            }
             let change = self
                 .begin_change(
                     space_id,
@@ -767,9 +823,7 @@ impl<S: Store + 'static> Deployer<S> {
         let names = crate::approval::changed_settings(&space.settings, &settings);
         let gate = self.gate(space_id);
         let _held = gate.lock().await;
-        let stored = self
-            .store_space(space_id, |s| s.settings = settings.clone())
-            .await?;
+        let stored = self.store_settings(&space, &settings, with).await?;
         if let Some(spec) = self.wanted_spec(space_id).await? {
             // The same hash: the dispatcher takes the new settings at once.
             let _ = inner
@@ -1268,6 +1322,19 @@ pub(crate) fn per_user_needs_sign_in(identity: Identity, visibility: Visibility)
         ));
     }
     Ok(())
+}
+
+/// The refusal of settings that restart the space's instances, asked for
+/// together with a title or the self-access permission.
+pub fn mixed_with_a_change(name: &SpaceName) -> Error {
+    Error::new(
+        ErrorCode::RequestInvalid,
+        format!(
+            "These settings of space `{name}` restart its instances, which can still fail after \
+             the request is answered; nothing was changed. Change them in a request without a \
+             title or `self_access`, and those in a request of their own."
+        ),
+    )
 }
 
 fn not_deployed(space: &Space) -> Error {

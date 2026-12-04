@@ -909,6 +909,14 @@ the events and every answer the tests recorded).
   of `space_hub`, in place of `approved_at`), and the owner is shown every
   change to an unapproved part since that part's own approval: a later
   approval of another part no longer hides who changed it and what.
+- `PATCH /api/v1/spaces/{name}` stores the title and the self-access in
+  the same transaction as settings that apply at once, on the revision the
+  caller read: a conflict stores nothing, so the CLI's one retry sends the
+  whole request again safely. Settings that restart the instances are
+  refused with `400` `request.invalid` while a title or a self-access is
+  given, also when a deployment in between makes them need a restart,
+  before any change starts; the request no longer answers `409` after
+  starting the change.
 
 ### Not in this state
 

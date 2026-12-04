@@ -319,7 +319,7 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub(super) async fn hub_update_title_and_self_access(
+    pub(super) async fn hub_update_title_settings_and_self_access(
         &self,
         space: &Space,
         self_access: Option<bool>,
@@ -327,11 +327,13 @@ impl SqliteStore {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let changed = execute(
             sqlx::query(
-                "UPDATE spaces SET updated_at = ?, revision = revision + 1, title = ?
+                "UPDATE spaces SET updated_at = ?, revision = revision + 1, title = ?,
+                    settings = ?
                  WHERE id = ? AND revision = ?",
             )
             .bind(space.updated_at)
             .bind(&space.title)
+            .bind(super::spaces::settings_json(space))
             .bind(space.id.to_string())
             .bind(space.revision),
             &mut *tx,

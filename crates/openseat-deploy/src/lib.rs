@@ -33,7 +33,7 @@ pub mod spec_builder;
 mod util;
 
 pub use bundle::{BundleLimits, Bundles, StoredBundle, UnpackedBundle, Upload};
-pub use change::SettingsOutcome;
+pub use change::{SettingsOutcome, WithSettings};
 pub use config::{
     AddressRule, DeployConfig, PrimaryAddress, RetentionPeriods, RunLimits, SpaceAddress,
     StepTimeouts,

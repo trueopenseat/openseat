@@ -1319,6 +1319,55 @@ fn g6_g7_service_and_owner_tokens_and_the_spaces_own_state() {
         "{}",
         patched.text()
     );
+    // All or nothing (M2 of the fourth review): settings that restart the
+    // instances are not taken with a title, and a stale revision stores
+    // neither; nothing is stored or started.
+    let patch = |if_match: &str, body: &[u8]| {
+        http(
+            w.hub.port,
+            "PATCH",
+            &w.hub.hub_host(),
+            "/api/v1/spaces/viewer-token",
+            &[
+                ("Authorization", bearer.as_str()),
+                ("If-Match", if_match),
+                ("Content-Type", "application/json"),
+            ],
+            Some(body),
+        )
+    };
+    let mixed = patch(
+        &revision,
+        br#"{"title":"mixed","settings":{"launch":{"env":{"MIXED":"1"}}}}"#,
+    );
+    assert_eq!(
+        (mixed.status, mixed.json()["code"].as_str()),
+        (400, Some("request.invalid")),
+        "{}",
+        mixed.text()
+    );
+    assert!(
+        mixed.text().contains("nothing was changed"),
+        "{}",
+        mixed.text()
+    );
+    let stale_revision = (shown["revision"].as_i64().unwrap() - 1).to_string();
+    let stale = patch(
+        &stale_revision,
+        br#"{"title":"stale","settings":{"capacity":{"max_instances":3}}}"#,
+    );
+    assert_eq!(
+        (stale.status, stale.json()["code"].as_str()),
+        (409, Some("conflict.revision")),
+        "{}",
+        stale.text()
+    );
+    let after = w
+        .api("GET", "/api/v1/spaces/viewer-token", &owner_token, None)
+        .json();
+    assert_eq!(after["revision"], shown["revision"], "{after}");
+    assert_eq!(after["title"], shown["title"], "{after}");
+    assert_eq!(after["settings"], shown["settings"], "{after}");
     let answer = fixture(&w, "viewer-token", &alice_space, "/own");
     assert_eq!(
         (answer["status"].as_u64(), code_of(&answer).as_str()),
