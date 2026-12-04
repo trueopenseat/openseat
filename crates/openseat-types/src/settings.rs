@@ -413,6 +413,65 @@ pub fn check_variants(
     Ok(())
 }
 
+/// Checks that a space's schedules together, the default's and those of
+/// its variants, fire at most `limits.schedule_firings_per_day` times a
+/// day, each counted as one schedule is counted (C7). A schedule that does
+/// not parse counts nothing here; its own check refuses it.
+///
+/// Errors: `schedule.too_frequent`.
+pub fn check_schedule_budget(settings: &SpaceSettings, limits: &OperatorLimits) -> Result<()> {
+    let job = std::iter::once(settings.job.clone());
+    let variants = settings.variants.values().map(VariantSettings::as_job);
+    let total = job
+        .chain(variants)
+        .filter_map(|job| job.parsed_schedule().ok().flatten())
+        .fold(0u32, |sum, schedule| sum.saturating_add(schedule.per_day()));
+    crate::schedule::check_total(total, limits.schedule_firings_per_day)
+}
+
+/// [`check_schedule_budget`] for settings being set over `before`, the
+/// space's settings now: when every schedule, the default's and the
+/// variants', stays as it was, nothing is checked again, so that a space
+/// over a lowered limit keeps its schedules (stage 3a), as it keeps its
+/// variants (C31).
+///
+/// Errors: `schedule.too_frequent`.
+pub fn check_schedule_budget_over(
+    settings: &SpaceSettings,
+    before: &SpaceSettings,
+    limits: &OperatorLimits,
+) -> Result<()> {
+    let keys = |s: &SpaceSettings| {
+        std::iter::once((String::new(), s.job.schedule_key()))
+            .chain(
+                s.variants
+                    .iter()
+                    .map(|(name, v)| (name.as_str().to_owned(), v.as_job().schedule_key())),
+            )
+            .filter(|(_, key)| key.is_some())
+            .collect::<Vec<_>>()
+    };
+    if keys(settings) == keys(before) {
+        return Ok(());
+    }
+    check_schedule_budget(settings, limits)
+}
+
+/// The part of a space's address under which a variant's output is
+/// served: `<space address>/.openseat/variants/<name>/` (C17).
+pub const VARIANTS_PATH: &str = ".openseat/variants/";
+
+/// The address of the variant `name`'s output under the space's address
+/// `space_url`, with or without its final `/`. The default rendering, the
+/// empty name, is at the space's address itself.
+pub fn variant_url(space_url: &str, name: &str) -> String {
+    let base = space_url.trim_end_matches('/');
+    if name.is_empty() {
+        return format!("{base}/");
+    }
+    format!("{base}/{VARIANTS_PATH}{name}/")
+}
+
 macro_rules! fill {
     ($this:expr, $lower:expr; $( $field:ident ),* $(,)?) => {
         $( if $this.$field.is_none() { $this.$field = $lower.$field.clone(); } )*
@@ -1438,6 +1497,72 @@ day = { type = "date", default = 2026-01-01 }
         )
         .unwrap_err();
         assert_eq!(e.code, ErrorCode::ScheduleTooFrequent);
+    }
+
+    #[test]
+    fn a_spaces_schedules_share_one_daily_budget() {
+        let limits = OperatorLimits {
+            schedule_firings_per_day: 48,
+            ..OperatorLimits::default()
+        };
+        // Every hour: 24 firings a day, each schedule alone within 48.
+        let hourly = |name: &str| {
+            (
+                serde_json::from_value::<VariantName>(serde_json::json!(name)).unwrap(),
+                serde_json::from_value::<VariantSettings>(
+                    serde_json::json!({ "schedule": "0 * * * *" }),
+                )
+                .unwrap(),
+            )
+        };
+        let mut s = SpaceSettings::default();
+        s.job.schedule = Some("30 * * * *".into());
+        check_schedule_budget(&s, &limits).unwrap();
+        s.variants.extend([hourly("apac")]);
+        check_schedule_budget(&s, &limits).unwrap();
+        s.variants.extend([hourly("emea")]);
+        let e = check_schedule_budget(&s, &limits).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ScheduleTooFrequent);
+        assert!(e.message.contains("72 times a day"), "{e}");
+        assert!(e.message.contains("at most 48"), "{e}");
+        // Kept as they are, over the limit, they are not checked again;
+        // a change of one of them is.
+        check_schedule_budget_over(&s, &s.clone(), &limits).unwrap();
+        let mut other = s.clone();
+        other.job.schedule = Some("15 * * * *".into());
+        assert_eq!(
+            check_schedule_budget_over(&other, &s, &limits)
+                .unwrap_err()
+                .code,
+            ErrorCode::ScheduleTooFrequent
+        );
+        // Without the default's schedule the two variants fit.
+        s.job.schedule = None;
+        check_schedule_budget(&s, &limits).unwrap();
+        // A variant without a schedule counts nothing.
+        s.variants.extend([(
+            serde_json::from_value::<VariantName>(serde_json::json!("amer")).unwrap(),
+            VariantSettings::default(),
+        )]);
+        check_schedule_budget(&s, &limits).unwrap();
+    }
+
+    #[test]
+    fn a_variants_address_is_under_the_spaces() {
+        for base in [
+            "https://sales.apps.example.test/",
+            "https://sales.apps.example.test",
+        ] {
+            assert_eq!(
+                variant_url(base, "apac"),
+                "https://sales.apps.example.test/.openseat/variants/apac/"
+            );
+            assert_eq!(variant_url(base, ""), "https://sales.apps.example.test/");
+        }
+        assert_eq!(
+            variant_url("https://hub.example.test/s/sales/", "apac"),
+            "https://hub.example.test/s/sales/.openseat/variants/apac/"
+        );
     }
 
     #[test]

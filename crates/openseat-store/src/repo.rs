@@ -1216,19 +1216,40 @@ pub trait IntegrationRepo: Send + Sync {
 
 /// The marks and pauses of schedules. A row is written and deleted with
 /// the space's settings, by every write of them; these are the writes of
-/// its own.
+/// its own. A space has a row for the schedule of `[job]` (the variant
+/// `""`) and one for each variant whose settings hold a schedule (stage
+/// 3d); a variant that leaves the settings, or whose schedule is removed,
+/// loses its row.
 pub trait ScheduleRepo: Send + Sync {
+    /// The row of the default rendering's schedule.
     fn schedule(
         &self,
         space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Option<ScheduleRow>>> + Send {
+        self.variant_schedule(space, "")
+    }
+
+    /// The row of the schedule of `variant`; `""` is the default's.
+    fn variant_schedule(
+        &self,
+        space: SpaceId,
+        variant: &str,
     ) -> impl Future<Output = StoreResult<Option<ScheduleRow>>> + Send;
 
-    /// Every schedule, in the order of their spaces' ids.
+    /// The rows of one space, the default's first, then its variants' by
+    /// name.
+    fn space_schedules(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Vec<ScheduleRow>>> + Send;
+
+    /// Every schedule, in the order of their spaces' ids and variants.
     fn list_schedules(&self) -> impl Future<Output = StoreResult<Vec<ScheduleRow>>> + Send;
 
     /// The schedules a look at `now` has to deal with, in the order of
-    /// their spaces' ids: those whose `next_at` is not worked out or is
-    /// at or before `now`, and those whose mark is after `mark_above`.
+    /// their spaces' ids and variants: those whose `next_at` is not
+    /// worked out or is at or before `now`, and those whose mark is after
+    /// `mark_above`.
     fn due_schedules(
         &self,
         now: Millis,
@@ -1241,6 +1262,7 @@ pub trait ScheduleRepo: Send + Sync {
     fn set_schedule_next(
         &self,
         space: SpaceId,
+        variant: &str,
         revision: i64,
         next_at: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
@@ -1257,13 +1279,15 @@ pub trait ScheduleRepo: Send + Sync {
     fn set_schedule_paused(
         &self,
         space: SpaceId,
+        variant: &str,
         paused: bool,
         now: Millis,
     ) -> impl Future<Output = StoreResult<Option<ScheduleRow>>> + Send;
 
-    /// Deals with `firing`, in one update: moves `mark` to it and
-    /// `next_at` to the firing after it, on the condition that `mark` is
-    /// still earlier and the schedule's key is the firing's, and with
+    /// Deals with `firing`, in one update: moves `mark` of the schedule of
+    /// `firing.variant` to it and `next_at` to the firing after it, on the
+    /// condition that `mark` is still earlier and the schedule's key is
+    /// the firing's, and with
     /// `run` inserts the run and records it as the last firing that
     /// started one. Returns whether the mark moved. `false` means the
     /// firing was dealt with already, by this holder or another, or the
@@ -1281,6 +1305,7 @@ pub trait ScheduleRepo: Send + Sync {
     fn reset_schedule_mark(
         &self,
         space: SpaceId,
+        variant: &str,
         expected: Millis,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
@@ -1288,12 +1313,25 @@ pub trait ScheduleRepo: Send + Sync {
 
 /// Mail (stage 3a): a space's settings, the outbox and the hourly counts.
 pub trait MailRepo: Send + Sync {
+    /// The settings of the space's default rendering.
     fn mail_settings(
         &self,
         space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Option<SpaceMail>>> + Send {
+        self.variant_mail_settings(space, "")
+    }
+
+    /// The settings of `variant` itself (stage 3d), `""` for the
+    /// default's: `None` when it has none of its own, whatever its runs
+    /// fall back on (see [`MailRepo::end_run`]).
+    fn variant_mail_settings(
+        &self,
+        space: SpaceId,
+        variant: &str,
     ) -> impl Future<Output = StoreResult<Option<SpaceMail>>> + Send;
 
-    /// Stores a space's settings, replacing those it had; with two empty
+    /// Stores the settings of a space, or of one of its variants
+    /// (`settings.variant`), replacing those it had; with two empty
     /// lists, removes them. `expected` is the revision the caller read, 0
     /// for none: `Conflict` when the stored one is another. `NotFound` if
     /// the space is gone. Returns the stored row, or `None` when they were
@@ -1310,6 +1348,11 @@ pub trait MailRepo: Send + Sync {
     /// at once. Nothing is written to the outbox when the space has no
     /// such list, nor when the rows would take the space beyond
     /// [`crate::model::OUTBOX_PER_SPACE`] waiting.
+    ///
+    /// The run of a variant uses the variant's own settings. A variant
+    /// without settings of its own uses the `on_failure` list of the
+    /// default's for a failure, and sends nothing on success (C24). The
+    /// rows name the run's variant.
     fn end_run(
         &self,
         run: &Run,

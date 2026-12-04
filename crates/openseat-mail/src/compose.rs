@@ -9,14 +9,28 @@ use openseat_types::mail::{
 /// The mail about one run, to one recipient.
 pub fn compose(facts: &MailFacts) -> MailMessage {
     let space = &facts.space;
-    let subject = format!(
-        "[{}] {}: run {}",
-        facts.hub_host,
-        space,
-        facts.result.as_str()
-    );
+    // A variant's name follows the rules of a space's name: lower-case
+    // letters, digits and `-`. Its values are never in a mail (C16).
+    let subject = match &facts.variant {
+        Some(variant) => format!(
+            "[{}] {}, variant {}: run {}",
+            facts.hub_host,
+            space,
+            variant,
+            facts.result.as_str()
+        ),
+        None => format!(
+            "[{}] {}: run {}",
+            facts.hub_host,
+            space,
+            facts.result.as_str()
+        ),
+    };
     let mut body = String::new();
     body.push_str(&format!("Space:    {space}\n"));
+    if let Some(variant) = &facts.variant {
+        body.push_str(&format!("Variant:  {}\n", one_line(variant)));
+    }
     if let Some(title) = facts.title.as_deref().map(clean_title)
         && !title.is_empty()
     {
@@ -183,6 +197,7 @@ mod tests {
         MailFacts {
             hub_host: "hub.example.com".into(),
             space: "sales-report".into(),
+            variant: None,
             title: Some("Weekly sales".into()),
             version: 4,
             run: RunId::new(),
@@ -265,6 +280,47 @@ mod tests {
         assert!(!compose(&f).body.contains("Title:"));
         f.title = None;
         assert!(!compose(&f).body.contains("Title:"));
+    }
+
+    #[test]
+    fn a_mail_about_a_variants_run_names_it_and_links_to_it() {
+        let mut f = facts(MailResult::Succeeded);
+        f.variant = Some("apac".into());
+        f.url = "https://sales-report.apps.example.test/.openseat/variants/apac/".into();
+        f.to = Address::parse("apac-sales@example.test").unwrap();
+        f.why = MailReason::Listed;
+        let mail = compose(&f);
+        assert_eq!(
+            mail.subject,
+            "[hub.example.com] sales-report, variant apac: run succeeded"
+        );
+        let expected = format!(
+            "Space:    sales-report\n\
+             Variant:  apac\n\
+             Title:    Weekly sales\n\
+             Version:  4\n\
+             Run:      {}, started 2026-12-04 07:00:03 UTC, took 2 min 5 s\n\
+             Result:   succeeded\n\
+             \n\
+             Open: https://sales-report.apps.example.test/.openseat/variants/apac/\n\
+             \n\
+             You get this mail because the owner of sales-report listed this address. To stop all mail from this Hub:\n\
+             openseat account mail off\n",
+            f.run
+        );
+        assert_eq!(mail.body, expected);
+        f.result = MailResult::Failed;
+        f.reason = Some("run.failed".into());
+        let mail = compose(&f);
+        assert_eq!(
+            mail.subject,
+            "[hub.example.com] sales-report, variant apac: run failed"
+        );
+        assert!(mail.body.contains("Variant:  apac\n"));
+        assert!(
+            mail.body
+                .contains(&format!("Log: openseat runs log {}\n", f.run))
+        );
     }
 
     #[test]

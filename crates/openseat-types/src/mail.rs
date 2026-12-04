@@ -324,6 +324,9 @@ pub struct MailFacts {
     /// `server.hub_host`.
     pub hub_host: String,
     pub space: String,
+    /// The variant the run rendered (stage 3d); `None` for the default.
+    /// Its name only, never its values (C16).
+    pub variant: Option<String>,
     pub title: Option<String>,
     pub version: i64,
     pub run: RunId,
@@ -333,7 +336,8 @@ pub struct MailFacts {
     pub result: MailResult,
     /// The code of a failure.
     pub reason: Option<String>,
-    /// The space's generated address, never an alias or a custom domain.
+    /// The space's generated address, never an alias or a custom domain;
+    /// for a variant, the variant's address under it.
     pub url: String,
     pub to: Address,
     pub why: MailReason,

@@ -19,6 +19,13 @@
 //! be worked out after a change, and those whose mark is ahead of the
 //! clock. A schedule that does not fire or does not parse is worked out
 //! once per change of its row, and then never read until it changes.
+//!
+//! A variant of a document (stage 3d) may have a schedule of its own, in
+//! `[variants.<name>]`: a row of its own with its own mark and pause,
+//! dealt with as the default's, whose firings start runs of that variant.
+//! Their events name the variant. The firings a day of all of a space's
+//! schedules share one budget
+//! ([`openseat_types::settings::check_schedule_budget`]).
 
 use crate::Deployer;
 use crate::deploy_log::DeployLog;
@@ -31,7 +38,9 @@ use openseat_types::api::schedules::{
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{RunId, SpaceId, UserId};
 use openseat_types::schedule::{Missed, SHOWN_FIRINGS, Schedule};
-use openseat_types::settings::{JobSettings, SettingsFor, check_schedule};
+use openseat_types::settings::{
+    JobSettings, SettingsFor, SpaceSettings, check_schedule, check_schedule_budget_over,
+};
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -115,6 +124,57 @@ fn is_refusal(code: ErrorCode) -> bool {
     matches!(
         code,
         ErrorCode::RunAlreadyActive | ErrorCode::RunQueueFull | ErrorCode::SpaceNotDeployed
+    )
+}
+
+/// The settings of the schedule of `variant`: `[job]` for the default,
+/// `""`, and the variant's own keys otherwise. `None` for a variant the
+/// settings do not have.
+fn job_of(settings: &SpaceSettings, variant: &str) -> Option<JobSettings> {
+    if variant.is_empty() {
+        return Some(settings.job.clone());
+    }
+    settings
+        .variants
+        .iter()
+        .find(|(name, _)| name.as_str() == variant)
+        .map(|(_, settings)| settings.as_job())
+}
+
+/// `detail` with the variant's name in it, unless it is the default.
+fn with_variant(mut detail: serde_json::Value, variant: &str) -> serde_json::Value {
+    if !variant.is_empty() {
+        detail["variant"] = json!(variant);
+    }
+    detail
+}
+
+fn unknown_variant(space: &Space, variant: &str) -> Error {
+    Error::new(
+        ErrorCode::VariantsUnknown,
+        format!(
+            "space `{}` has no variant `{}`; the variants are those of its project file",
+            space.name,
+            openseat_types::params::shown_name(variant)
+        ),
+    )
+}
+
+/// The settings of the schedule of `variant`, which the space must have.
+///
+/// Errors: `variants.unknown`.
+fn job_of_known(space: &Space, variant: &str) -> Result<JobSettings> {
+    job_of(&space.settings, variant).ok_or_else(|| unknown_variant(space, variant))
+}
+
+fn variant_not_set(space: &Space, variant: &str) -> Error {
+    Error::new(
+        ErrorCode::ScheduleNotSet,
+        format!(
+            "variant `{variant}` of space `{}` has no schedule; give it one in \
+             `[variants.{variant}]` of the project file",
+            space.name
+        ),
     )
 }
 
@@ -230,7 +290,13 @@ impl<S: Store + 'static> Deployer<S> {
             return Ok(());
         };
         report.looked_at += 1;
-        if space.settings.job.schedule_key().as_deref() != Some(row.key.as_str()) {
+        let variant = row.variant.as_str();
+        let Some(job) = job_of(&space.settings, variant) else {
+            // The variant left the settings after the row was read; the
+            // write that removed it removed its row.
+            return Ok(());
+        };
+        if job.schedule_key().as_deref() != Some(row.key.as_str()) {
             // The settings changed after the row was read; the next look
             // reads the row they wrote.
             return Ok(());
@@ -238,7 +304,7 @@ impl<S: Store + 'static> Deployer<S> {
         if row.mark > now.saturating_add(CLOCK_AHEAD) {
             return self.reset_mark(&space, &row, now, report).await;
         }
-        let schedule = match space.settings.job.parsed_schedule() {
+        let schedule = match job.parsed_schedule() {
             Ok(Some(schedule)) => schedule,
             Ok(None) => return Ok(()),
             Err(e) => {
@@ -248,12 +314,12 @@ impl<S: Store + 'static> Deployer<S> {
                 // changes.
                 if row.next_at != Some(NEVER) {
                     tracing::warn!(
-                        space = %space.name,
+                        space = %space.name, variant,
                         "the stored schedule is not valid and does not fire: {e}"
                     );
                     inner
                         .store
-                        .set_schedule_next(space.id, row.revision, NEVER)
+                        .set_schedule_next(space.id, variant, row.revision, NEVER)
                         .await?;
                 }
                 return Ok(());
@@ -265,7 +331,7 @@ impl<S: Store + 'static> Deployer<S> {
             let next = next_of(row.mark);
             inner
                 .store
-                .set_schedule_next(space.id, row.revision, next)
+                .set_schedule_next(space.id, variant, row.revision, next)
                 .await?;
             if next > now {
                 return Ok(());
@@ -277,11 +343,12 @@ impl<S: Store + 'static> Deployer<S> {
             // back.
             inner
                 .store
-                .set_schedule_next(space.id, row.revision, next_of(row.mark))
+                .set_schedule_next(space.id, variant, row.revision, next_of(row.mark))
                 .await?;
             return Ok(());
         };
         let firing = Firing {
+            variant: row.variant.clone(),
             key: row.key.clone(),
             at: newest,
             next_at: next_of(newest),
@@ -290,7 +357,10 @@ impl<S: Store + 'static> Deployer<S> {
             Some(id) => inner.store.version(id).await?,
             None => None,
         };
-        let missed_rule = space.settings.job.missed.unwrap_or_default();
+        let missed_rule = job.missed.unwrap_or_default();
+        let missed = |count: u64, why: &str, report: &mut TickReport| {
+            self.missed(&space, variant, &schedule, count, newest, why, report);
+        };
         if row.paused {
             // Firings while paused do not happen, and leave no event.
             inner
@@ -305,7 +375,7 @@ impl<S: Store + 'static> Deployer<S> {
                 .fire_schedule(space.id, &firing, None, now)
                 .await?
             {
-                self.missed(&space, &schedule, due.count, newest, "no_version", report);
+                missed(due.count, "no_version", report);
             }
             return Ok(());
         }
@@ -316,11 +386,12 @@ impl<S: Store + 'static> Deployer<S> {
                 .fire_schedule(space.id, &firing, None, now)
                 .await?
             {
-                self.missed(&space, &schedule, due.count, newest, "late", report);
+                missed(due.count, "late", report);
             }
             return Ok(());
         }
-        // The newest firing starts, by the path of every request.
+        // The newest firing starts, by the path of every request; a
+        // variant's firing starts a run of that variant.
         match self
             .enqueue_run(space.id, None, RunTrigger::Schedule, Some(&firing))
             .await
@@ -328,7 +399,7 @@ impl<S: Store + 'static> Deployer<S> {
             Ok(Some(run)) => {
                 report.started.push(run.id);
                 if due.count > 1 {
-                    self.missed(&space, &schedule, due.count - 1, newest, "late", report);
+                    missed(due.count - 1, "late", report);
                 }
             }
             // Another scheduler dealt with the firing.
@@ -356,13 +427,16 @@ impl<S: Store + 'static> Deployer<S> {
                         space.id,
                         None,
                         Some(refusal.code),
-                        json!({
-                            "scheduled_for": schedule.local_text(newest),
-                            "message": refusal.message,
-                        }),
+                        with_variant(
+                            json!({
+                                "scheduled_for": schedule.local_text(newest),
+                                "message": refusal.message,
+                            }),
+                            variant,
+                        ),
                     );
                     if due.count > 1 {
-                        self.missed(&space, &schedule, due.count - 1, newest, "late", report);
+                        missed(due.count - 1, "late", report);
                     }
                 }
             }
@@ -382,7 +456,7 @@ impl<S: Store + 'static> Deployer<S> {
         if self
             .inner
             .store
-            .reset_schedule_mark(space.id, row.mark, now)
+            .reset_schedule_mark(space.id, &row.variant, row.mark, now)
             .await?
         {
             report.reset += 1;
@@ -391,15 +465,17 @@ impl<S: Store + 'static> Deployer<S> {
                 space.id,
                 None,
                 None,
-                json!({ "mark": row.mark, "now": now }),
+                with_variant(json!({ "mark": row.mark, "now": now }), &row.variant),
             );
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn missed(
         &self,
         space: &Space,
+        variant: &str,
         schedule: &Schedule,
         count: u64,
         newest: Millis,
@@ -412,11 +488,14 @@ impl<S: Store + 'static> Deployer<S> {
             space.id,
             None,
             None,
-            json!({
-                "count": count,
-                "reason": why,
-                "newest": schedule.local_text(newest),
-            }),
+            with_variant(
+                json!({
+                    "count": count,
+                    "reason": why,
+                    "newest": schedule.local_text(newest),
+                }),
+                variant,
+            ),
         );
     }
 
@@ -464,16 +543,115 @@ impl<S: Store + 'static> Deployer<S> {
         );
     }
 
+    /// Reports the changes of the variants' schedules made by a
+    /// deployment or a rollback, as [`Self::report_schedule_change`] does
+    /// for the default's: a line in the deployment's log when there is
+    /// one, and one `schedule.changed` per variant whose schedule changed,
+    /// with its name. A variant added with a schedule, or removed with
+    /// one, counts as a change. `by` is `deployment` or `rollback`.
+    pub(crate) fn report_variant_schedule_changes(
+        &self,
+        space: SpaceId,
+        before: &SpaceSettings,
+        after: &SpaceSettings,
+        actor: Option<UserId>,
+        by: &str,
+        log: Option<&DeployLog>,
+    ) {
+        let mut names: Vec<&str> = before
+            .variants
+            .keys()
+            .chain(after.variants.keys())
+            .map(|name| name.as_str())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        for name in names {
+            let of = |settings: &SpaceSettings| job_of(settings, name).and_then(|job| shown(&job));
+            let (old, new) = (of(before), of(after));
+            if old == new {
+                continue;
+            }
+            if let Some(log) = log {
+                log.hub(&format!(
+                    "notice: this deployment changes the schedule of variant `{name}` from {} to \
+                     {}",
+                    describe(old.as_ref()),
+                    describe(new.as_ref()),
+                ));
+            }
+            self.event(
+                "schedule.changed",
+                space,
+                actor,
+                None,
+                json!({
+                    "old": as_json(old.as_ref()),
+                    "new": as_json(new.as_ref()),
+                    "by": by,
+                    "variant": name,
+                }),
+            );
+        }
+    }
+
     /// The space's schedule as shown: the settings, the state, the next
     /// firings and the last firing that started a run.
     ///
     /// Errors: `schedule.not_set`.
     pub async fn schedule_of(&self, space_id: SpaceId) -> Result<ScheduleView> {
+        self.variant_schedule_of(space_id, "").await
+    }
+
+    /// The schedule of the space's variant `variant` as shown, as
+    /// [`Self::schedule_of`] shows the default's (`""`).
+    ///
+    /// Errors: `variants.unknown` for a variant the space's settings do
+    /// not have; `schedule.not_set` for one without a schedule.
+    pub async fn variant_schedule_of(
+        &self,
+        space_id: SpaceId,
+        variant: &str,
+    ) -> Result<ScheduleView> {
         let space = self.space(space_id).await?;
-        let Some(schedule) = space.settings.job.parsed_schedule()? else {
-            return Err(not_set(&space));
+        let job = job_of_known(&space, variant)?;
+        self.view_of(&space, variant, &job).await
+    }
+
+    /// The schedules of the space's variants that have one, by name, as
+    /// [`Self::variant_schedule_of`] shows each. The default's is not
+    /// among them.
+    pub async fn variant_schedules(
+        &self,
+        space_id: SpaceId,
+    ) -> Result<std::collections::BTreeMap<String, ScheduleView>> {
+        let space = self.space(space_id).await?;
+        let mut views = std::collections::BTreeMap::new();
+        for (name, settings) in &space.settings.variants {
+            let job = settings.as_job();
+            if job.schedule.is_none() {
+                continue;
+            }
+            let view = self.view_of(&space, name.as_str(), &job).await?;
+            views.insert(name.as_str().to_owned(), view);
+        }
+        Ok(views)
+    }
+
+    async fn view_of(
+        &self,
+        space: &Space,
+        variant: &str,
+        job: &JobSettings,
+    ) -> Result<ScheduleView> {
+        let Some(schedule) = job.parsed_schedule()? else {
+            return Err(if variant.is_empty() {
+                not_set(space)
+            } else {
+                variant_not_set(space, variant)
+            });
         };
-        let row = self.inner.store.schedule(space.id).await?;
+        let row = self.inner.store.variant_schedule(space.id, variant).await?;
         let paused = row.as_ref().is_some_and(|r| r.paused);
         let version = match space.active_version_id {
             Some(id) => self.inner.store.version(id).await?,
@@ -499,7 +677,7 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(ScheduleView {
             schedule: schedule.fields().to_owned(),
             timezone: schedule.zone_name().to_owned(),
-            missed: space.settings.job.missed.unwrap_or_default(),
+            missed: job.missed.unwrap_or_default(),
             state,
             next,
             last,
@@ -535,6 +713,12 @@ impl<S: Store + 'static> Deployer<S> {
         check_schedule(
             SettingsFor::Job,
             &settings.job,
+            &self.inner.config.operator_limits,
+        )?;
+        // With its variants' schedules, within the space's one budget.
+        check_schedule_budget_over(
+            &settings,
+            &space.settings,
             &self.inner.config.operator_limits,
         )?;
         settings.job = settings.job.with_canonical_schedule();
@@ -615,20 +799,44 @@ impl<S: Store + 'static> Deployer<S> {
         user: UserId,
         paused: bool,
     ) -> Result<ScheduleView> {
+        self.pause_variant_schedule(space_id, "", user, paused)
+            .await
+    }
+
+    /// Pauses or resumes the schedule of the variant `variant`, as
+    /// [`Self::pause_schedule`] does the default's (`""`). The events
+    /// name the variant.
+    ///
+    /// Errors: `variants.unknown`, `schedule.not_set`.
+    pub async fn pause_variant_schedule(
+        &self,
+        space_id: SpaceId,
+        variant: &str,
+        user: UserId,
+        paused: bool,
+    ) -> Result<ScheduleView> {
         let space = self.space(space_id).await?;
+        let job = job_of_known(&space, variant)?;
+        let not_set = || {
+            if variant.is_empty() {
+                not_set(&space)
+            } else {
+                variant_not_set(&space, variant)
+            }
+        };
         let store = &self.inner.store;
-        let before = match space.settings.job.schedule {
-            Some(_) => store.schedule(space_id).await?,
+        let before = match job.schedule {
+            Some(_) => store.variant_schedule(space_id, variant).await?,
             None => None,
         };
         let Some(before) = before else {
-            return Err(not_set(&space));
+            return Err(not_set());
         };
         let Some(after) = store
-            .set_schedule_paused(space_id, paused, self.now())
+            .set_schedule_paused(space_id, variant, paused, self.now())
             .await?
         else {
-            return Err(not_set(&space));
+            return Err(not_set());
         };
         if before.paused != paused && after.revision != before.revision {
             let kind = if paused {
@@ -636,8 +844,14 @@ impl<S: Store + 'static> Deployer<S> {
             } else {
                 "schedule.resumed"
             };
-            self.event(kind, space_id, Some(user), None, json!({}));
+            self.event(
+                kind,
+                space_id,
+                Some(user),
+                None,
+                with_variant(json!({}), variant),
+            );
         }
-        self.schedule_of(space_id).await
+        self.variant_schedule_of(space_id, variant).await
     }
 }
