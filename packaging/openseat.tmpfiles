@@ -28,6 +28,8 @@ d     /var/lib/openseat/outputs          0700 openseat openseat -
 # not for its directory), and the Hub's user could not enter it. Made here
 # first, it is kept as it is: entered by root and the group `openseat` only.
 d     /run/openseat-helper               0750 root     openseat -
+# The directory of the socket of openseat-pam, likewise (stage 3c).
+d     /run/openseat-pam                  0750 root     openseat -
 # Runtime directories of instances. Entered by instance users on the way
 # to their own directory, read by nobody but the Hub.
 d     /run/openseat                      0711 openseat openseat -

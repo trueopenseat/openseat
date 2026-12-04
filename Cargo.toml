@@ -96,6 +96,12 @@ lettre = { version = "0.11.25", default-features = false, features = ["smtp-tran
 # logout, no SHA-1. Only `openseat-auth` may depend on it (xtask).
 saml = { version = "=0.1.0-alpha.5", default-features = false, features = ["rsa-sha", "ecdsa-sha", "xsd-validate", "metadata-emit"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+# Host-account sign-in (S3C-11): PAM through `nonstick`, pinned exactly.
+# It links the host's libpam, so building `openseat-pam` needs its
+# development files (`libpam0g-dev`, `pam-devel` on Rocky). Only
+# `openseat-pam` may depend on it (xtask).
+nonstick = { version = "=0.1.2", default-features = false, features = ["link"] }
+nix = { version = "0.32", default-features = false, features = ["user"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

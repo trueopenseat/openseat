@@ -12,6 +12,9 @@ case "$1" in
 remove | deconfigure)
     if [ -d /run/systemd/system ]; then
         systemctl disable --now openseat-hub.service openseat-helper.socket || true
+        # openseat-pam: its socket, and any check still running.
+        systemctl disable --now openseat-pam.socket || true
+        systemctl stop 'openseat-pam@*.service' || true
         systemctl stop openseat-helper.service || true
         # Nothing is left to supervise them: instances, builds, probes and runs.
         systemctl stop 'openseat-i-*.service' 'openseat-b-*.service' 'openseat-p-*.service' 'openseat-r-*.service' || true

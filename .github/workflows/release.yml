@@ -29,6 +29,11 @@ jobs:
             echo "The tag $GITHUB_REF_NAME does not match version $version of Cargo.toml." >&2
             exit 1
           }
+      # openseat-pam links the host's libpam (S3C-11); it alone needs it.
+      - name: Install libpam's development files
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpam0g-dev
       # Not signed: the project has no release key yet. docs/install.md,
       # "Checking a download", says how the maintainer makes one and signs
       # with it. To sign here instead: import the secret key from a secret,

@@ -22,6 +22,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ),
     ("openseat-exec", &["openseat-types", "openseat-telemetry"]),
     ("openseat-helper", &["openseat-types"]),
+    // The root program of host-account sign-in (S3C-11).
+    ("openseat-pam", &["openseat-types"]),
     (
         "openseat-dispatch",
         &["openseat-types", "openseat-telemetry", "openseat-exec"],
@@ -99,6 +101,9 @@ const RESTRICTED: &[(&str, &[&str])] = &[
     // SAML (S3C-9): an alpha, pinned; the Hub reaches it through
     // `openseat_auth::saml` only.
     ("saml", &["openseat-auth"]),
+    // PAM (S3C-11): links the host's libpam; only the root program
+    // `openseat-pam` calls it.
+    ("nonstick", &["openseat-pam"]),
 ];
 
 /// Features that are for tests only: (crate, feature). A dev-dependency may
@@ -313,6 +318,18 @@ mod tests {
         assert_eq!(
             outside_violations(&g),
             ["crate `openseat-hub` may not depend on `saml`"]
+        );
+    }
+
+    #[test]
+    fn only_the_pam_program_may_use_nonstick() {
+        let mut g = BTreeMap::new();
+        g.insert("openseat-pam".to_owned(), vec![dep("nonstick", None, &[])]);
+        assert!(outside_violations(&g).is_empty());
+        g.insert("openseat-auth".to_owned(), vec![dep("nonstick", None, &[])]);
+        assert_eq!(
+            outside_violations(&g),
+            ["crate `openseat-auth` may not depend on `nonstick`"]
         );
     }
 

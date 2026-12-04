@@ -19,6 +19,12 @@ configure)
         install -o root -g openseat -m 0640 \
             /usr/share/openseat/hub.toml.example /etc/openseat/hub.toml
     fi
+    # The configuration of openseat-pam: root's alone, readable by all.
+    # The program refuses it if anyone else may write it.
+    if [ ! -e /etc/openseat/pam.toml ]; then
+        install -o root -g root -m 0644 \
+            /usr/share/openseat/pam.toml.example /etc/openseat/pam.toml
+    fi
 
     # The AppArmor profile pasta runs under in the network units of
     # instances (see /etc/apparmor.d/openseat-pasta). Where AppArmor is
@@ -36,6 +42,14 @@ configure)
         if [ -n "$2" ]; then
             # An upgrade. Instances are units of their own and keep running.
             systemctl try-restart openseat-helper.service openseat-hub.service
+            # openseat-pam's socket is the operator's choice and is not
+            # enabled here (host-account sign-in is optional). Where it is
+            # active, it is started again so that a changed unit applies;
+            # each connection runs the new program anyway.
+            if systemctl is-active --quiet openseat-pam.socket; then
+                systemctl restart openseat-pam.socket ||
+                    echo "openseat-hub: openseat-pam.socket did not start again; see 'systemctl status openseat-pam.socket'" >&2
+            fi
         else
             echo "openseat-hub: edit /etc/openseat/hub.toml, run 'openseat-hub check'," >&2
             echo "openseat-hub: then 'systemctl start openseat-hub'." >&2

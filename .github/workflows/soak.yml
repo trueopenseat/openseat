@@ -56,6 +56,11 @@ jobs:
       # The Streamlit fixture needs Python 3.13, in a place a unit can see.
       - name: Install Python 3.13
         run: sudo env UV_PYTHON_INSTALL_DIR=/opt/openseat-python "$HOME/.local/bin/uv" python install 3.13
+      # openseat-pam links the host's libpam (S3C-11); it alone needs it.
+      - name: Install libpam's development files
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpam0g-dev
       - name: Build the package
         run: scripts/build-release.sh
       # Everything of the installation test up to its backup; the package

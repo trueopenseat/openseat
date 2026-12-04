@@ -1,0 +1,59 @@
+# openseat-pam, once per connection of openseat-pam.socket: checks one
+# host-account password through PAM for the Hub, answers, and exits. It
+# runs as root to read /etc/shadow, with two capabilities, no network and
+# a read-only view of the system.
+#
+# What each option is for, and how far it was verified, is in §2.7 of the
+# design of stage 3c and in packaging/README.md. The host tests run this
+# unit under another name (scripts/host-tests.sh); until they have passed
+# on a host, the documentation calls it "restricted", not "hardened".
+#
+# A host whose accounts come from a directory (SSSD), or whose PAM stack
+# has pam_faillock, needs the drop-in
+# /usr/share/openseat/openseat-pam-include.conf.
+
+[Unit]
+Description=True Open Seat host-account check (root)
+Documentation=https://github.com/trueopenseat/openseat
+
+[Service]
+ExecStart=/usr/lib/openseat/openseat-pam --config /etc/openseat/pam.toml
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+User=root
+# A watchdog in the program ends it 20 seconds after the request; this ends
+# what remains, the children of a PAM module that hangs included.
+RuntimeMaxSec=25s
+KillMode=control-group
+TimeoutStopSec=2s
+# No core dump may hold a password.
+LimitCORE=0
+UMask=0077
+
+# /etc/shadow is mode 0000 on Rocky: reading it needs CAP_DAC_READ_SEARCH.
+# Linux-PAM writes audit records, over netlink, with CAP_AUDIT_WRITE.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_AUDIT_WRITE
+# pam_unix needs no network; pam_sss talks to sssd over a Unix socket.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+IPAddressDeny=any
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

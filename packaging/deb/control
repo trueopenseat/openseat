@@ -5,7 +5,7 @@ Priority: optional
 Architecture: amd64
 Maintainer: trueseat <packages@trueopenseat.invalid>
 Homepage: https://github.com/trueopenseat/openseat
-Depends: systemd (>= 255), libnss-systemd, passt, util-linux, libc6 (>= 2.39), ca-certificates, adduser
+Depends: systemd (>= 255), libnss-systemd, passt, util-linux, libc6 (>= 2.39), ca-certificates, adduser, libpam0g
 Recommends: acl
 Description: True Open Seat Hub: a server for data applications
  Runs R Shiny, Python Shiny, FastAPI and Streamlit applications on one
@@ -15,5 +15,9 @@ Description: True Open Seat Hub: a server for data applications
  The package holds the server (openseat-hub), its privileged helper
  (openseat-helper), the command-line client (openseat) and a pinned uv
  binary in /usr/lib/openseat/uv, used to build Python environments.
+ .
+ It also holds openseat-pam, which checks host-account passwords through
+ PAM for the Hub. Its socket is not enabled: host-account sign-in is
+ optional (systemctl enable --now openseat-pam.socket).
  .
  Supported platform: Ubuntu 24.04, x86_64.

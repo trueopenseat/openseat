@@ -1,0 +1,38 @@
+# The socket of openseat-pam, the root program that checks host-account
+# passwords for the Hub (stage 3c, piece 3c.2). systemd starts one
+# openseat-pam@.service per connection, with the connection as its
+# standard input and output, and at most 16 at once. A connection beyond
+# the limit is closed by systemd, not queued: the Hub never opens more.
+#
+# Only the user `openseat` can connect: the socket belongs to it with mode
+# 0600, and its directory can be entered by root and the group `openseat`
+# only. The program checks the caller's user id again (`hub_user` of
+# /etc/openseat/pam.toml).
+#
+# The directory is made by tmpfiles (openseat.tmpfiles) as root:openseat
+# 0750 before this unit starts; DirectoryMode= is for a host where it was
+# not.
+#
+# Not enabled by the package: host-account sign-in is optional (C23). An
+# operator who adds a provider of type `pam` runs
+#   systemctl enable --now openseat-pam.socket
+#
+# Started by the host tests (scripts/host-tests.sh, tests/host_pam.rs of
+# crates/openseat-pam) under another name and socket path; not yet
+# installed by apt on any host.
+
+[Unit]
+Description=True Open Seat host-account check socket
+
+[Socket]
+ListenStream=/run/openseat-pam/pam.sock
+SocketUser=openseat
+SocketGroup=openseat
+SocketMode=0600
+DirectoryMode=0750
+Accept=yes
+MaxConnections=16
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
