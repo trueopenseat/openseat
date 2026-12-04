@@ -1307,18 +1307,14 @@ async fn a_run_given_up_while_its_unit_may_still_run_is_not_retried_and_publishe
         "{stray:?}"
     );
     assert_eq!(Some(&stray[0].instance_id), run.instance_id.as_ref());
-    let bound = run.started_at.unwrap()
-        + i64::try_from(
-            openseat_types::settings::OperatorLimits::default()
-                .run_timeout
-                .as_millis(),
-        )
-        .unwrap();
-    assert!(
-        stray[0].until > run.started_at.unwrap() + 60_000,
+    // Exactly its start, its own time limit (the default hour), the
+    // grace of a stop (10 seconds) and a minute.
+    assert_eq!(run.time_limit, Some(3_600_000));
+    assert_eq!(
+        stray[0].until,
+        run.started_at.unwrap() + 3_600_000 + 10_000 + 60_000,
         "{stray:?}"
     );
-    assert!(stray[0].until <= bound + 3_600_000, "{stray:?}");
     assert!(
         hub.store
             .stray_units(space.id, stray[0].until)
