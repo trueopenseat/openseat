@@ -78,6 +78,30 @@ pub fn space_role(subject: &Subject, space: &SpaceAccess<'_>) -> Option<SpaceRol
     })
 }
 
+/// The role the rules of a space give a user by name, directly or
+/// through one of `groups`, ignoring ownership and the `admin` role: what
+/// a list of recipients means by a role (C10). An account with the server
+/// role `viewer` is never more than a viewer.
+pub fn named_role(
+    user: UserId,
+    role: ServerRole,
+    groups: &[GroupId],
+    rules: &[AccessRule],
+) -> Option<SpaceRole> {
+    let best = rules
+        .iter()
+        .filter(|rule| match rule.principal {
+            Principal::User(id) => id == user,
+            Principal::Group(id) => groups.contains(&id),
+        })
+        .map(|rule| rule.role)
+        .max_by_key(|r| rank(*r))?;
+    Some(match role {
+        ServerRole::Viewer => SpaceRole::Viewer,
+        _ => best,
+    })
+}
+
 fn at_least(subject: &Subject, space: &SpaceAccess<'_>, needed: SpaceRole) -> bool {
     space_role(subject, space).is_some_and(|role| rank(role) >= rank(needed))
 }

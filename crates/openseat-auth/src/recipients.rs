@@ -1,0 +1,270 @@
+//! Who the entries of a space's mail lists name, worked out when a mail is
+//! sent (C10), not when the run ended.
+//!
+//! `owner` is the space's owner. `collaborators` and `viewers` are the
+//! users the space's access rules name with that role, directly or through
+//! a group, by [`named_role`]. Being an `admin`, or a space visible to all
+//! users or public, makes nobody a recipient. Only enabled accounts with a
+//! valid address that have not switched mail off are named.
+
+use crate::access::named_role;
+use crate::db;
+use openseat_store::model::{Principal, SpaceRole, User};
+use openseat_store::repo::Store;
+use openseat_types::Result;
+use openseat_types::id::{GroupId, SpaceId, UserId};
+use openseat_types::mail::{Address, MailRole, Recipient};
+use openseat_types::ports::{PortFuture, Recipients};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// [`Recipients`] over the Hub's database.
+pub struct StoreRecipients<S> {
+    store: Arc<S>,
+}
+
+impl<S: Store> StoreRecipients<S> {
+    pub fn new(store: Arc<S>) -> Self {
+        Self { store }
+    }
+
+    async fn resolve_now(&self, space: SpaceId, role: MailRole) -> Result<Vec<Recipient>> {
+        let Some(space) = self.store.space(space).await.map_err(db)? else {
+            return Ok(Vec::new());
+        };
+        if role == MailRole::Owner {
+            let owner = self.store.user(space.owner_id).await.map_err(db)?;
+            return Ok(owner.as_ref().and_then(recipient).into_iter().collect());
+        }
+        let rules = self.store.list_access_rules(space.id).await.map_err(db)?;
+        // Every user a rule names, with the groups through which it does.
+        let mut named: BTreeMap<UserId, (User, Vec<GroupId>)> = BTreeMap::new();
+        for rule in &rules {
+            match rule.principal {
+                Principal::User(id) => {
+                    if !named.contains_key(&id)
+                        && let Some(user) = self.store.user(id).await.map_err(db)?
+                    {
+                        named.insert(id, (user, Vec::new()));
+                    }
+                }
+                Principal::Group(group) => {
+                    for member in self.store.list_group_members(group).await.map_err(db)? {
+                        named
+                            .entry(member.id)
+                            .or_insert_with(|| (member, Vec::new()))
+                            .1
+                            .push(group);
+                    }
+                }
+            }
+        }
+        let wanted = |r: SpaceRole| match role {
+            MailRole::Collaborators => matches!(r, SpaceRole::Collaborator | SpaceRole::Owner),
+            MailRole::Viewers => r == SpaceRole::Viewer,
+            MailRole::Owner => false,
+        };
+        let mut found: Vec<(String, Recipient)> = named
+            .values()
+            // The owner is the entry `owner`, not one of the others.
+            .filter(|(user, _)| user.id != space.owner_id)
+            .filter(|(user, groups)| {
+                named_role(user.id, user.role, groups, &rules).is_some_and(wanted)
+            })
+            .filter_map(|(user, _)| recipient(user).map(|r| (user.name.clone(), r)))
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(found.into_iter().map(|(_, r)| r).collect())
+    }
+
+    async fn wants_mail_now(&self, address: &Address) -> Result<bool> {
+        let key = address.key();
+        let users = self.store.list_users().await.map_err(db)?;
+        Ok(!users.iter().any(|user| {
+            user.mail_off
+                && user
+                    .email
+                    .as_deref()
+                    .is_some_and(|email| email.to_lowercase() == key)
+        }))
+    }
+}
+
+/// The user as a recipient, if they may get mail.
+fn recipient(user: &User) -> Option<Recipient> {
+    if user.disabled || user.mail_off {
+        return None;
+    }
+    let address = Address::parse(user.email.as_deref()?).ok()?;
+    Some(Recipient {
+        user: user.id,
+        address,
+    })
+}
+
+impl<S: Store> Recipients for StoreRecipients<S> {
+    fn resolve<'a>(
+        &'a self,
+        space: SpaceId,
+        role: MailRole,
+    ) -> PortFuture<'a, Result<Vec<Recipient>>> {
+        Box::pin(self.resolve_now(space, role))
+    }
+
+    fn wants_mail<'a>(&'a self, address: &'a Address) -> PortFuture<'a, Result<bool>> {
+        Box::pin(self.wants_mail_now(address))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::*;
+    use openseat_store::model::{Principal as RulePrincipal, ServerRole};
+    use openseat_store::repo::{MailRepo, UserRepo};
+    use openseat_types::project::Visibility;
+
+    async fn with_address(hub: &Hub, name: &str, role: ServerRole) -> User {
+        let mut user = hub.user(name, role).await;
+        user.email = Some(format!("{name}@example.com"));
+        hub.store.update_user(&user).await.unwrap()
+    }
+
+    fn names(found: &[Recipient]) -> Vec<String> {
+        found.iter().map(|r| r.address.local().to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn roles_name_the_users_of_the_rules_and_only_those_who_take_mail() {
+        let hub = hub().await;
+        let owner = with_address(&hub, "olga", ServerRole::Publisher).await;
+        let carl = with_address(&hub, "carl", ServerRole::Publisher).await;
+        let vera = with_address(&hub, "vera", ServerRole::Publisher).await;
+        let gina = with_address(&hub, "gina", ServerRole::Publisher).await;
+        let gus = with_address(&hub, "gus", ServerRole::Publisher).await;
+        // A collaborator by rule whose server role is viewer is a viewer.
+        let rita = with_address(&hub, "rita", ServerRole::Viewer).await;
+        let admin = with_address(&hub, "ada", ServerRole::Admin).await;
+        let nobody = hub.user("noel", ServerRole::Publisher).await;
+        let mut off = with_address(&hub, "otto", ServerRole::Publisher).await;
+        off = hub
+            .store
+            .set_mail_off(off.id, true, hub.now())
+            .await
+            .unwrap();
+        let mut gone = with_address(&hub, "dora", ServerRole::Publisher).await;
+        gone.disabled = true;
+        hub.store.update_user(&gone).await.unwrap();
+        let mut bad = with_address(&hub, "bea", ServerRole::Publisher).await;
+        bad.email = Some("bea@@example.com".into());
+        hub.store.update_user(&bad).await.unwrap();
+
+        let space = hub.space("report", &owner, Visibility::AllUsers).await;
+        let group = hub.group("readers", &[&gina, &gus, &off, &gone]).await;
+        hub.grant(
+            &space,
+            RulePrincipal::User(carl.id),
+            SpaceRole::Collaborator,
+        )
+        .await;
+        hub.grant(
+            &space,
+            RulePrincipal::User(rita.id),
+            SpaceRole::Collaborator,
+        )
+        .await;
+        hub.grant(&space, RulePrincipal::User(vera.id), SpaceRole::Viewer)
+            .await;
+        hub.grant(&space, RulePrincipal::User(nobody.id), SpaceRole::Viewer)
+            .await;
+        hub.grant(&space, RulePrincipal::User(bad.id), SpaceRole::Viewer)
+            .await;
+        hub.grant(&space, RulePrincipal::Group(group.id), SpaceRole::Viewer)
+            .await;
+        // The owner named as a viewer is still only the owner.
+        hub.grant(&space, RulePrincipal::User(owner.id), SpaceRole::Viewer)
+            .await;
+        // Gus is a viewer through the group and a collaborator by name.
+        hub.grant(&space, RulePrincipal::User(gus.id), SpaceRole::Collaborator)
+            .await;
+        let _ = admin;
+
+        let recipients = StoreRecipients::new(Arc::new(hub.store.clone()));
+        let of = |role| recipients.resolve(space.id, role);
+        assert_eq!(names(&of(MailRole::Owner).await.unwrap()), ["olga"]);
+        assert_eq!(
+            names(&of(MailRole::Collaborators).await.unwrap()),
+            ["carl", "gus"]
+        );
+        assert_eq!(
+            names(&of(MailRole::Viewers).await.unwrap()),
+            ["gina", "rita", "vera"]
+        );
+
+        // An owner who switched mail off gets none; a space that is gone
+        // names nobody.
+        hub.store
+            .set_mail_off(owner.id, true, hub.now())
+            .await
+            .unwrap();
+        assert!(of(MailRole::Owner).await.unwrap().is_empty());
+        assert!(
+            recipients
+                .resolve(SpaceId::new(), MailRole::Viewers)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // A listed address of a user who switched mail off gets none.
+        let listed = |a: &str| Address::parse(a).unwrap();
+        assert!(
+            !recipients
+                .wants_mail(&listed("Otto@Example.com"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            recipients
+                .wants_mail(&listed("carl@example.com"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            recipients
+                .wants_mail(&listed("x@example.com"))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_named_role_ignores_ownership_and_the_admin_role() {
+        use openseat_store::model::AccessRule;
+        let user = UserId::new();
+        let group = GroupId::new();
+        let rule = |principal, role| AccessRule {
+            created_at: 0,
+            space_id: SpaceId::new(),
+            principal,
+            role,
+        };
+        let rules = [
+            rule(RulePrincipal::Group(group), SpaceRole::Viewer),
+            rule(RulePrincipal::User(user), SpaceRole::Collaborator),
+        ];
+        assert_eq!(named_role(user, ServerRole::Admin, &[], &[]), None);
+        assert_eq!(
+            named_role(user, ServerRole::Publisher, &[group], &rules),
+            Some(SpaceRole::Collaborator)
+        );
+        assert_eq!(
+            named_role(user, ServerRole::Viewer, &[group], &rules),
+            Some(SpaceRole::Viewer)
+        );
+        assert_eq!(
+            named_role(UserId::new(), ServerRole::Publisher, &[group], &rules),
+            Some(SpaceRole::Viewer)
+        );
+    }
+}

@@ -15,6 +15,7 @@ pub mod local;
 pub mod oauth2;
 pub mod oidc;
 pub mod provider;
+pub mod recipients;
 pub mod session;
 pub mod token;
 
