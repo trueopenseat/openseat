@@ -13,7 +13,8 @@
 // cross-site.
 //
 // Input: the environment variable OPENSEAT_BROWSER_TEST, a JSON object:
-//   part       "sign_in", "again", "attacks", "device" or "visit"
+//   part       "sign_in", "again", "attacks", "device", "token_form" or
+//              "visit"
 //   hub        the Hub's origin, e.g. "https://localhost:5590"
 //   provider   the id of the SAML provider, e.g. "keycloak"
 //   name       the name the sign-in page shows for it
@@ -308,6 +309,36 @@ const parts = {
     out.approved_text = await page.evaluate(() => document.body.innerText);
     out.request_address = requestAddress(visited);
     step('approved after signing in again');
+  },
+
+  // The form that creates a token of Posit Connect's form, which needs a
+  // recent sign-in: the page that sends the person to sign in again, if
+  // the Hub shows it, Keycloak, and the form.
+  async token_form(context, page, out, step) {
+    const form = `${input.hub}/auth/account/connect-tokens/new`;
+    const visited = watchNavigations(page);
+    await page.goto(form);
+    out.first_text = await page.evaluate(() => document.body.innerText);
+    const again = page.getByRole('link', { name: 'Continue to sign in again' });
+    if (!(await again.isVisible())) {
+      step('the form opened at once');
+      return;
+    }
+    step('asked to sign in again');
+    out.acs = await (async () => {
+      const posted = later(page.waitForResponse((r) => r.url() === ACS && r.request().method() === 'POST'));
+      await again.click();
+      const asked = later(page.locator('#password').waitFor({ state: 'visible' }).then(() => 'form'));
+      const answered = later(posted.then(() => 'answered'));
+      if (await Promise.race([asked, answered]) === 'form') {
+        await keycloakForm(page, out);
+      }
+      return acsSeen(await posted);
+    })();
+    await page.waitForURL(form, { waitUntil: 'load' });
+    out.form_text = await page.evaluate(() => document.body.innerText);
+    out.request_address = requestAddress(visited);
+    step('back at the form after signing in again');
   },
 
   // The Hub's home page with the cookies of the earlier parts.

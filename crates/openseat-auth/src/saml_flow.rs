@@ -395,6 +395,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Ok(Ok(turn)) = turn else {
             return Err(Failure::Error(busy()));
         };
+        // Whether the request asked for `ForceAuthn`: only then can the
+        // response show a recent sign-in.
+        let forced = tracker.force_authn();
         let response = post.saml_response.to_vec();
         let assertion = tokio::task::spawn_blocking(move || {
             let _turn = turn;
@@ -454,7 +457,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 .map(CallbackOutcome::DeviceApproved)
                 .map_err(Failure::Error);
         }
-        let proved_now = signed_in_just_now(identity.auth_time, now);
+        // A recent sign-in only from a request with `ForceAuthn`. A
+        // provider may set `AuthnInstant` to the time of each response,
+        // also when it answers from its own session without asking for a
+        // password (Keycloak does), so without `ForceAuthn` the time
+        // proves nothing. The flows that need a recent sign-in then send
+        // the person through one with `ForceAuthn`, whose answer the check
+        // of the response refused (`not_fresh`) unless its `AuthnInstant`
+        // is recent.
+        let proved_now = forced && signed_in_just_now(identity.auth_time, now);
         if row.fresh && !proved_now {
             return Err(Failure::Error(Error::new(
                 ErrorCode::AuthForbidden,
