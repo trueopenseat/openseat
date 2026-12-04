@@ -21,13 +21,17 @@ use crate::bundle::{
 use crate::deploy_log::DeployLog;
 use crate::util::{internal, io_error, remove_tree};
 use crate::{Deployer, locked};
+use openseat_exec::LogSink;
+use openseat_exec::env::ResolveRequest;
 use openseat_store::model::{ForeignBundle, Millis, Space};
 use openseat_store::repo::{Store, StoreError};
+use openseat_types::api::LogStream;
 use openseat_types::error::{BundleRejection, Error, ErrorCode, Result};
 use openseat_types::foreign::{Conversion, ForeignConverter, Lock};
-use openseat_types::id::{BundleId, ForeignBundleId, SpaceId, UserId};
+use openseat_types::id::{BuildId, BundleId, DeploymentId, ForeignBundleId, SpaceId, UserId};
 use openseat_types::ports::BundleFacts;
 use openseat_types::project::{self, ProjectFile, SpaceTable};
+use openseat_types::requirements;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::hash::Hash;
@@ -168,6 +172,76 @@ pub(crate) fn not_held(id: ForeignBundleId) -> Error {
              it, and an hour after its upload; upload it again"
         ),
     )
+}
+
+/// The name of the Python lockfile a resolution writes.
+const PYLOCK: &str = "pylock.toml";
+
+/// The largest `pylock.toml` reused from the active version.
+const MAX_PYLOCK_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The most packages the log lists one by one after a resolution.
+const MAX_LISTED: usize = 300;
+
+/// The id of a deployment's resolution: the deployment's own, so that a
+/// restart finds what a resolution left (`Deployer::recover`).
+pub(crate) fn resolution_id(deployment: DeploymentId) -> BuildId {
+    BuildId::from_uuid(deployment.as_uuid())
+}
+
+/// A failed resolution as the publisher is told: `connect.resolve_failed`
+/// with uv's message. Faults of the server keep their codes.
+fn resolve_failed(error: Error) -> Error {
+    match error.code {
+        ErrorCode::RestoreTimeout
+        | ErrorCode::RestoreRepositoryDenied
+        | ErrorCode::RestoreRepositoryUnreachable
+        | ErrorCode::RestorePackageBuildFailed
+        | ErrorCode::RequestInvalid
+        | ErrorCode::PlanLockfileMissing => {
+            let mut failed = Error::new(
+                ErrorCode::ConnectResolveFailed,
+                format!(
+                    "choosing package versions for the bundle failed: {}",
+                    error.message
+                ),
+            );
+            failed.detail = error.detail;
+            failed
+        }
+        _ => error,
+    }
+}
+
+/// The packages a `pylock.toml` lists, one line each, for the log.
+fn chosen(lockfile: &str) -> Vec<String> {
+    let Ok(root) = lockfile.parse::<toml::Table>() else {
+        return Vec::new();
+    };
+    let packages = root
+        .get("packages")
+        .and_then(toml::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let text = |p: &toml::Value, key: &str| {
+        p.get(key)
+            .and_then(toml::Value::as_str)
+            .unwrap_or("?")
+            .chars()
+            .take(100)
+            .collect::<String>()
+            .escape_default()
+            .to_string()
+    };
+    let mut lines: Vec<String> = packages
+        .iter()
+        .take(MAX_LISTED)
+        .map(|p| format!("  {} {}", text(p, "name"), text(p, "version")))
+        .collect();
+    if packages.len() > MAX_LISTED {
+        lines.push(format!("  and {} more", packages.len() - MAX_LISTED));
+    }
+    lines
 }
 
 fn held_full(space: SpaceId) -> Error {
@@ -510,10 +584,15 @@ impl<S: Store + 'static> Deployer<S> {
     /// bundle on the deployment, then deletes the archive with
     /// [`Deployer::drop_held`], so that a restart at any moment leaves
     /// either the archive or a deployment that names the bundle.
+    ///
+    /// A description that asks for a Python lockfile gets the active
+    /// version's `pylock.toml` when it fits, else a resolution in a build
+    /// sandbox named by the deployment's id ([`resolution_id`]).
     pub(crate) async fn convert(
         &self,
         space: &Space,
         id: ForeignBundleId,
+        deployment: DeploymentId,
         log: &DeployLog,
     ) -> Result<(BundleId, ForeignBundle)> {
         let inner = &self.inner;
@@ -530,12 +609,33 @@ impl<S: Store + 'static> Deployer<S> {
         let archive = inner.layout.held(space.id, held.id);
         let work = TempDir(inner.layout.held_dir(space.id).join(temp_name("")));
         let limits = inner.config.bundle_limits;
-        let name = space.name.to_string();
         let registry = inner.registry.clone();
-        let (assembled, work) = tokio::task::spawn_blocking(move || {
-            let assembled = assemble(&archive, &work.0, &limits, &name, &*converter, |t| {
+        let (described, work) = tokio::task::spawn_blocking(move || {
+            let described = describe(&archive, &work.0, &limits, &*converter, |t| {
                 registry.get(t).is_some()
             });
+            (described, work)
+        })
+        .await
+        .map_err(|e| internal(format!("the conversion failed: {e}")))?;
+        let mut described = described?;
+        if let Lock::ReusePythonOrResolve {
+            package_file,
+            python,
+        } = described.conversion.lock.clone()
+        {
+            let lockfile = self
+                .python_lock(space, &described, &package_file, &python, deployment, log)
+                .await?;
+            described
+                .conversion
+                .add_files
+                .push((PYLOCK.to_owned(), lockfile.into_bytes()));
+            described.conversion.lock = Lock::Generated;
+        }
+        let name = space.name.to_string();
+        let (assembled, work) = tokio::task::spawn_blocking(move || {
+            let assembled = write_bundle(&work.0, &described, &name);
             (assembled, work)
         })
         .await
@@ -552,6 +652,123 @@ impl<S: Store + 'static> Deployer<S> {
             stored.bundle.id
         ));
         Ok((stored.bundle.id, held))
+    }
+
+    /// The `pylock.toml` of a converted Python bundle: the active
+    /// version's when the package file's bytes and the Python version are
+    /// those it was made from, else one resolved now. The package file is
+    /// checked here before anything reads it: requirement lines and
+    /// comments only.
+    async fn python_lock(
+        &self,
+        space: &Space,
+        described: &Described,
+        package_file: &str,
+        python: &str,
+        deployment: DeploymentId,
+        log: &DeployLog,
+    ) -> Result<String> {
+        let package_file = checked_path(package_file)?;
+        let unsupported =
+            |message: String| Error::new(ErrorCode::ConnectRequirementsUnsupported, message);
+        let bytes = described
+            .facts
+            .read(&package_file, requirements::MAX_FILE_BYTES)
+            .ok_or_else(|| {
+                unsupported(format!(
+                    "the bundle's package file `{}` is missing, or larger than 256 KiB",
+                    package_file.escape_default()
+                ))
+            })?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| unsupported(format!("`{package_file}` is not UTF-8 text")))?;
+        if let Err((number, line, why)) = requirements::check(&text) {
+            let shown: String = line.chars().take(100).collect();
+            return Err(unsupported(format!(
+                "{package_file} line {number} {why}: `{}`. Only requirement lines such as \
+                 `fastapi==0.115.0`, and comments, are accepted; the package index is the \
+                 server's",
+                shown.escape_default()
+            ))
+            .with_detail(serde_json::json!({ "line": number })));
+        }
+
+        if let Some(lockfile) = self
+            .active_python_lock(space, &package_file, text.as_bytes(), python)
+            .await
+        {
+            log.hub(&format!(
+                "the bundle carries no lockfile; {package_file} and Python {python} are those \
+                 of the active version, so its {PYLOCK} is used again. Change {package_file}, by \
+                 a comment if nothing else, to have versions chosen anew"
+            ));
+            return Ok(lockfile);
+        }
+
+        let today = openseat_types::api::Timestamp::from_millis(self.now()).to_string();
+        log.hub(&format!(
+            "the bundle carries no lockfile: package versions for {package_file} are chosen \
+             today ({}) for Python {python}, in the sandbox of a build",
+            today.get(..10).unwrap_or(&today)
+        ));
+        let sink = {
+            let log = log.clone();
+            LogSink::new(move |line| log.line(LogStream::Stdout, line))
+        };
+        let request = ResolveRequest {
+            id: resolution_id(deployment),
+            requirements: text,
+            python: python.to_owned(),
+        };
+        let resolved = self
+            .inner
+            .environments
+            .resolve(request, sink)
+            .await
+            .map_err(resolve_failed)?;
+        log.hub(&format!(
+            "versions chosen for {} {}:",
+            resolved.interpreter.path.display(),
+            resolved.interpreter.version
+        ));
+        for line in chosen(&resolved.lockfile) {
+            log.hub(&line);
+        }
+        Ok(resolved.lockfile)
+    }
+
+    /// The active version's `pylock.toml`, if the version was made from a
+    /// package file of these bytes for this Python version.
+    async fn active_python_lock(
+        &self,
+        space: &Space,
+        package_file: &str,
+        package_bytes: &[u8],
+        python: &str,
+    ) -> Option<String> {
+        let version_id = space.active_version_id?;
+        let version = self.inner.store.version(version_id).await.ok()??;
+        let dir = self.inner.layout.bundle(space.id, version.bundle_id);
+        let (package_file, package_bytes, python) = (
+            package_file.to_owned(),
+            package_bytes.to_vec(),
+            python.to_owned(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let bundle = UnpackedBundle::open(&dir).ok()?;
+            if bundle.read(&package_file, requirements::MAX_FILE_BYTES)? != package_bytes {
+                return None;
+            }
+            let project = bundle.read(project::FILE_NAME, 1024 * 1024)?;
+            let project = ProjectFile::parse(std::str::from_utf8(&project).ok()?).ok()?;
+            if project.runtime.get("python").map(String::as_str) != Some(python.as_str()) {
+                return None;
+            }
+            let lockfile = bundle.read(PYLOCK, MAX_PYLOCK_BYTES)?;
+            String::from_utf8(lockfile).ok()
+        })
+        .await
+        .ok()?
     }
 
     /// Stores an archive on disk as an upload of the space.
@@ -728,17 +945,22 @@ fn project_text(name: &str, conversion: &Conversion) -> Result<String> {
     Ok(text)
 }
 
-/// Unpacks the archive under `work`, describes it with the converter,
-/// checks the description and writes the new bundle as a `tar.gz` under
-/// `work`. Returns its path and the converter's notes. Blocking.
-fn assemble(
+/// The archive unpacked and described: what [`write_bundle`] needs.
+pub(crate) struct Described {
+    conversion: Conversion,
+    facts: UnpackedBundle,
+    source: PathBuf,
+}
+
+/// Unpacks the archive under `work` and describes it with the converter.
+/// The content type must be one this server has. Blocking.
+fn describe(
     archive: &Path,
     work: &Path,
     limits: &BundleLimits,
-    name: &str,
     converter: &dyn ForeignConverter,
     type_exists: impl Fn(&str) -> bool,
-) -> Result<(PathBuf, Vec<String>)> {
+) -> Result<Described> {
     fs::DirBuilder::new()
         .mode(0o700)
         .create(work)
@@ -766,11 +988,43 @@ fn assemble(
             ),
         ));
     }
+    Ok(Described {
+        conversion,
+        facts,
+        source,
+    })
+}
+
+/// Unpacks the archive under `work`, describes it with the converter,
+/// checks the description and writes the new bundle as a `tar.gz` under
+/// `work`. Returns its path and the converter's notes. Blocking. A
+/// description that still needs a Python lockfile is refused: the
+/// deployment gets one first ([`Deployer::convert`]).
+#[cfg(test)]
+fn assemble(
+    archive: &Path,
+    work: &Path,
+    limits: &BundleLimits,
+    name: &str,
+    converter: &dyn ForeignConverter,
+    type_exists: impl Fn(&str) -> bool,
+) -> Result<(PathBuf, Vec<String>)> {
+    let described = describe(archive, work, limits, converter, type_exists)?;
+    write_bundle(work, &described, name)
+}
+
+/// Checks the description and writes the new bundle as a `tar.gz` under
+/// `work`. Returns its path and the notes for the log. Blocking.
+fn write_bundle(work: &Path, described: &Described, name: &str) -> Result<(PathBuf, Vec<String>)> {
+    let Described {
+        conversion,
+        facts,
+        source,
+    } = described;
     if let Lock::ReusePythonOrResolve { .. } = &conversion.lock {
         return Err(Error::new(
             ErrorCode::ConnectResolveFailed,
-            "the archive has no lockfile, and choosing package versions for it is not \
-             available in this release. Publish the content with its lockfile",
+            "the archive has no lockfile, and none was chosen for it",
         ));
     }
 

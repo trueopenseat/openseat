@@ -57,9 +57,10 @@ pub use scheduler::TickReport;
 use openseat_content::Registry;
 use openseat_dispatch::{Clock, Dispatcher, WantedSpec};
 use openseat_exec::env::EnvBuilder;
+use openseat_exec::env::{ResolveRequest, Resolved};
 use openseat_exec::process::ProcessBackend;
 use openseat_exec::systemd::SystemdBackend;
-use openseat_exec::{DynBackend, EnvironmentSpec};
+use openseat_exec::{BoxFuture, DynBackend, EnvironmentSpec, LogSink};
 use openseat_secrets::{Sealer, secret_binding};
 use openseat_store::model::{Millis, Space, Version};
 use openseat_store::repo::Store;
@@ -67,7 +68,7 @@ use openseat_telemetry::Metrics;
 use openseat_types::api::ErrorBody;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::event::{Event, EventSink};
-use openseat_types::id::{ChangeId, DeploymentId, SpaceId, UserId};
+use openseat_types::id::{BuildId, ChangeId, DeploymentId, SpaceId, UserId};
 use openseat_types::paths::Layout;
 use openseat_types::plan::EnvironmentPlan;
 use openseat_types::settings::SpaceSettings;
@@ -115,9 +116,41 @@ pub trait Environments: Send + Sync + 'static {
 
     /// Removes an environment's files. Succeeds when there are none.
     fn remove(&self, key: &str) -> Result<()>;
+
+    /// Chooses package versions for a Python package file in the sandbox
+    /// of a build (stage 3b): the resolution of a converted bundle that
+    /// came without a lockfile. Without an implementation it is refused.
+    fn resolve(&self, request: ResolveRequest, log: LogSink) -> BoxFuture<'_, Result<Resolved>> {
+        let _ = (request, log);
+        Box::pin(async {
+            Err(Error::new(
+                ErrorCode::ConnectResolveFailed,
+                "this server cannot choose package versions",
+            ))
+        })
+    }
+
+    /// Removes what a resolution of this id left when the Hub stopped
+    /// during it. Succeeds when there is nothing.
+    fn discard_resolution(&self, id: BuildId) -> BoxFuture<'_, Result<()>> {
+        let _ = id;
+        Box::pin(async { Ok(()) })
+    }
 }
 
 impl Environments for EnvBuilder {
+    /// The `process` backend's way: a child process of the Hub. Tests
+    /// that give the deployer a bare builder get this.
+    fn resolve(&self, request: ResolveRequest, log: LogSink) -> BoxFuture<'_, Result<Resolved>> {
+        Box::pin(async move {
+            EnvBuilder::resolve(self, &request, log, &openseat_exec::env::LocalRunner).await
+        })
+    }
+
+    fn discard_resolution(&self, id: BuildId) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move { EnvBuilder::discard_resolution(self, id) })
+    }
+
     fn plan(
         &self,
         plan: &EnvironmentPlan,
@@ -154,6 +187,18 @@ macro_rules! environments_of_backend {
 
             fn remove(&self, key: &str) -> Result<()> {
                 self.env_builder().remove(key)
+            }
+
+            fn resolve(
+                &self,
+                request: ResolveRequest,
+                log: LogSink,
+            ) -> BoxFuture<'_, Result<Resolved>> {
+                Box::pin(async move { <$backend>::resolve(self, &request, log).await })
+            }
+
+            fn discard_resolution(&self, id: BuildId) -> BoxFuture<'_, Result<()>> {
+                Box::pin(async move { <$backend>::discard_resolution(self, id).await })
             }
         }
     };
