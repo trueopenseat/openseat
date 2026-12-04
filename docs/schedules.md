@@ -90,9 +90,15 @@ missed: the Hub was stopped, stalled, or its clock was set forward.
 
 In both cases the event `schedule.firings_missed` says how many were missed
 and why: `late`, or `no_version` when the space had no active version.
-A firing is never started twice: not after a restart, and not when the
-clock is set back. If the clock is set back by more than an hour, the Hub
-records `schedule.clock_reset` and goes on from the new time.
+A firing is not started twice: not after a restart, and not when the
+clock is set back by up to an hour. If the clock is set back by more than
+an hour, the Hub records `schedule.clock_reset` and goes on from the new
+time, as the specification asks, so that the schedule is not silent until
+the wrong time comes round. That is the known exception to "at most
+once": a firing between the new time and the wrong one that was already
+dealt with comes round again and can start again. The same holds for a
+second Hub process on the same database whose clock differs by more than
+an hour from the one that wrote the mark.
 
 ## Runs of a firing
 
@@ -117,7 +123,15 @@ A scheduled run that fails is retried as `[job] retries` says. The retry has
 the trigger `retry` and no `scheduled_for`.
 
 A space without an active version starts nothing; its schedule shows the
-state `waiting`.
+state `waiting`. Each of its firings is still dealt with, and records one
+`schedule.firings_missed` event with the reason `no_version`: an hourly
+schedule on a space that was never deployed records one event an hour
+until it is deployed, paused or cleared.
+
+A schedule keeps firing when its owner's account is disabled. The runs
+start as before; what a disabled owner loses is their own external
+account: the owner's token is not given to the runs. Pause or clear the
+schedule to stop it.
 
 ## Changing it between deployments
 
