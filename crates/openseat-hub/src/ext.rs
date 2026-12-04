@@ -127,6 +127,13 @@ pub struct InnerClient {
     extension: &'static str,
 }
 
+impl InnerClient {
+    /// The client of the extension `extension` over the Hub's `router`.
+    pub fn new(router: Router, extension: &'static str) -> Self {
+        Self { router, extension }
+    }
+}
+
 impl InnerApi for InnerClient {
     fn call<'a>(
         &'a self,
@@ -157,10 +164,7 @@ pub fn mount(app: &App, api: Router) -> Router {
     if !app.config.extensions.connect.enabled {
         return api;
     }
-    let client = Arc::new(InnerClient {
-        router: api.clone(),
-        extension: CONNECT,
-    });
+    let client = Arc::new(InnerClient::new(api.clone(), CONNECT));
     let info = ServerInfo {
         hub_version: env!("CARGO_PKG_VERSION").to_owned(),
         public_spaces: true,

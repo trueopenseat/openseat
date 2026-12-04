@@ -1,9 +1,10 @@
 # Coming from Posit Connect
 
 True Open Seat Hub does the same kind of work as Posit Connect: it hosts data
-applications and APIs. It is not compatible with Connect's bundles, its API
-or `rsconnect`. This page maps the terms and settings, and says what
-`openseat init` reads from a project that was published to Connect.
+applications and APIs. This page maps the terms and settings, says what
+`openseat init` reads from a project that was published to Connect, and how
+Connect's own clients register this Hub once the operator has turned on the
+Connect extension.
 
 ## What is available today
 
@@ -33,7 +34,7 @@ release is for evaluation, not for production.
 | Publisher, viewer, administrator | The roles `publisher`, `viewer`, `admin` | |
 | Collaborator, owner, viewer of a content item | The space roles `collaborator`, `owner`, `viewer` | Set with `openseat access grant`. |
 | Access: "Anyone - no login required", "All users - login required", "Specific users or groups" | Visibility `public`, `all_users`, `private` with rules | Set with `openseat access visibility` and `openseat access grant`. |
-| API key | Token | Created with `openseat tokens create`. A token has scopes and expires. |
+| API key | Token | Created with `openseat tokens create`. A token has scopes and expires. For Connect's clients, a token of Connect's form (below). |
 | Environment variables (the "Vars" pane) | `[launch] env` for plain values, `openseat secrets set` for secrets | |
 | Server administrator, the person who edits `rstudio-connect.gcfg` | Operator, who edits `hub.toml` | |
 | `rsconnect deploy`, `rsconnect::deployApp()` | `openseat deploy` | |
@@ -132,3 +133,81 @@ openseat deploy
 
 `manifest.json` may stay in the directory. It is uploaded with the bundle
 and is not used by the Hub.
+
+## Publishing with Connect's clients
+
+The operator turns the Connect extension on in `hub.toml`
+(`[extensions.connect] enabled = true`, see
+[configuration.md](./configuration.md#extensionsconnect)). The Hub then
+answers a part of Connect's API under `/__api__` on its own host, so that
+RStudio, Positron or VS Code with Posit Publisher, and `rsconnect-python`
+can register it as a Connect server.
+
+**What works in this release:** registering the server and checking the
+key. Publishing content through these clients is a later piece of this
+stage; until then, publish with `openseat deploy`.
+
+### A token for Connect's clients
+
+Connect's clients send their API key as `Authorization: Key <key>`, and
+some check that it looks like Connect's: 32 letters and digits. The Hub's
+own tokens start with `ost_`, so Connect's clients need a token of the
+second form. Make one on your account page (`/auth/account`, "Tokens for
+Posit Connect's clients"), or with the CLI:
+
+```bash
+openseat login
+openseat tokens create --connect --label rstudio-laptop
+```
+
+| | |
+| --- | --- |
+| Scopes | `deploy` by default; or `read` and `deploy:<space>` with `--space <name>` or the page's space field. Nothing else. |
+| Expiry | 90 days by default; at most the operator's `auth.token_max_lifetime`, a year by default. |
+| Made by | Its user only, after a sign-in within the last 15 minutes: `openseat login` for the CLI, a sign-in in the browser for the page. |
+| Works | Only under `/__api__`, and only while the extension is on. Anywhere else, at `/api/v1`, on the Hub's pages or at a space, it is refused with `401 auth.invalid_credentials`. |
+| Revoked | `openseat tokens revoke <id>`, or the Revoke button on the account page. |
+| Shown | Once, when it is made. |
+
+A scanner of leaked secrets that looks for `ost_` does not find a token of
+this form. It can do little: through the extension it reads your account
+and deploys, nothing else; it cannot make tokens, change access, start
+runs or administer.
+
+### Registering
+
+In R:
+
+```r
+rsconnect::addServer("https://hub.example.com", name = "hub")
+rsconnect::connectApiUser(server = "hub", apiKey = "<the token>")
+```
+
+In Positron or VS Code, add a credential in Posit Publisher with the Hub's
+address and the token as its API key. With `rsconnect-python`:
+
+```bash
+rsconnect add --server https://hub.example.com --name hub --api-key <the token>
+```
+
+RStudio's own sign-in dialog ("Posit Connect" in "Publishing Accounts")
+does not work: it asks for a token of RStudio's own flow, which this Hub
+does not make. It answers with the steps above. A browser's sign-in
+session is never read under `/__api__`.
+
+### What is answered
+
+| Request | Answer |
+| --- | --- |
+| `GET /__api__/server_settings` | The same with a key and without: a Connect version of `2025.05.0`. |
+| `GET /__api__/v1/user`, `/__api__/users/current`, `/__api__/me` | Your account. `users/current` and `me` give your account's number as `id`; it never changes. |
+| `GET /__api__/server_settings/applications`, `/scheduler`, `/v1/server_settings/python`, `/r`, `/quarto`, `/v1/oauth/integrations` | What Publisher reads before a deployment: fixed values, and the operator's interpreters. |
+| `POST /__api__/tokens` | `501`, with the steps to register a token. |
+| Anything else | `501` in Connect's form, naming the request. |
+
+A key that is missing, wrong, revoked or expired gets the same `401`, and
+a thing that does not exist or that you may not see gets the same `404`.
+The Hub counts the requests by route in the metric
+`openseat.connect.requests`, and records each request the extension makes
+of the Hub's API in the event `extension.request`, with the token's id and
+your address.

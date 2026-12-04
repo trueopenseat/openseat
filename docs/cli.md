@@ -434,6 +434,7 @@ Your own tokens.
 | --- | --- |
 | `tokens list` | List your tokens. |
 | `tokens create --label <LABEL> --scope <SCOPE>` | Create a token. Its value is printed once. |
+| `tokens create --connect --label <LABEL> [--expires <TIME>] [--space <NAME>]` | Create a token for Posit Connect's clients ([from-connect.md](./from-connect.md#publishing-with-connect-s-clients)). Its value is printed once. |
 | `tokens revoke <ID>` | Revoke a token by its id. |
 
 `--scope` is `read`, `deploy`, `deploy:<space>`, `run` or `run:<space>`, and
@@ -443,8 +444,19 @@ its user may read, in the spaces the scope names, and does not deploy. A
 token whose scopes are only `run` or `run:<space>` cannot list, create or
 revoke tokens; for that a token needs `read`, `deploy` for every space, or
 `admin`, as before.
-`--expires <TIME>` sets when the token expires, like `2027-01-31T00:00:00Z`;
-by default in 30 days.
+`--expires <TIME>` sets when the token expires: a time like
+`2027-01-31T00:00:00Z`, or a duration from now like `90d`; by default in
+30 days. No token may live longer than the operator's
+`auth.token_max_lifetime`, a year by default.
+
+`--connect` makes a token of Posit Connect's form: 32 letters and digits,
+which Connect's clients take as an API key. It works only under the Hub's
+`/__api__` path, and only while the operator has the extension on. It
+needs a sign-in with `openseat login` within the last 15 minutes. Without
+`--space` its scope is `deploy`; with `--space <NAME>` it is `read` and
+`deploy:<NAME>`. `--scope` may also give `read` with one `deploy:<space>`,
+or `deploy`; nothing else. It expires in 90 days unless `--expires` says
+otherwise. `tokens list` shows each token's form, `hub` or `connect`.
 
 ```bash
 openseat tokens create --label ci --scope deploy:sales-dashboard
@@ -515,7 +527,7 @@ Administration. Needs the admin role and a token from `openseat login
 | `admin groups remove <NAME> <USER>...` | Remove users from a group. |
 | `admin groups delete <NAME>` | Delete a group. |
 | `admin tokens list [--user <NAME>]` | List tokens: your own, or another user's. |
-| `admin tokens create --label <LABEL> --scope <SCOPE> [--user <NAME>] [--expires <TIME>]` | Create a token, for yourself or another user. The scope is `read`, `deploy`, `deploy:<space>`, `run`, `run:<space>` or `admin`, and may be repeated. The value is printed once. |
+| `admin tokens create --label <LABEL> --scope <SCOPE> [--user <NAME>] [--expires <TIME>]` | Create a token, for yourself or another user. The scope is `read`, `deploy`, `deploy:<space>`, `run`, `run:<space>` or `admin`, and may be repeated. `--expires` is a time or a duration from now. The value is printed once. A token for Posit Connect's clients is made only by its user, with `openseat tokens create --connect`. |
 | `admin tokens revoke <ID>` | Revoke a token by its id. |
 | `admin status` | The node, backend, protections, database, versions and host budget. |
 | `admin mail test <ADDRESS>` | Send one mail to the address now, without the outbox, and print the server's answer or the error. Ends with exit code 1 when the mail was not sent. See [mail.md](./mail.md). |

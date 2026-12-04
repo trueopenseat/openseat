@@ -337,6 +337,22 @@ tokens revoke <ID>` removes one. The events `device.approved`,
 `device.denied` and `device.wrong_code` record who did what from which
 address.
 
+## When a sign-in must be recent
+
+Some actions need a sign-in in person within the last 15 minutes. In the
+CLI that is a token from `openseat login` made in that time; a token made
+with `openseat tokens create` never counts, and a browser's sign-in
+session never counts for the API.
+
+A sign-in session records when its person signed in, through a provider or
+with a password; renewing the session does not change it. The account
+page's form that creates a token for Posit Connect's clients, and only it,
+takes a session signed in within the last 15 minutes. With an older one the
+page sends the person to sign in again and comes back to the form. Sessions
+made before this release do not know when their person signed in, so their
+person signs in again first. The form, like every form of the Hub's pages,
+is refused when it is posted from another site.
+
 ## When the provider is down
 
 A sign-in through the provider fails with `auth.provider_unavailable` and a

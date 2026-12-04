@@ -132,7 +132,7 @@ pub async fn new(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap) -> R
     if !app.config.extensions.connect.enabled {
         return disabled(&app, &ctx);
     }
-    if p.require_recent_session_sign_in(app.now()).is_err() {
+    if p.require_recent_session_sign_in(app.auth.now()).is_err() {
         return sign_in_again();
     }
     page(
@@ -186,7 +186,7 @@ pub async fn create(
             NewToken {
                 label: form.label.trim().to_owned(),
                 scopes,
-                expires_at: Some(app.now() + i64::from(form.expires) * DAY_MS),
+                expires_at: Some(app.auth.now() + i64::from(form.expires) * DAY_MS),
                 user: None,
             },
             |p, now| p.require_recent_session_sign_in(now),

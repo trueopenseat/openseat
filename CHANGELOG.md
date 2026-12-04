@@ -1047,6 +1047,62 @@ Departures from the design, where it was silent or simpler was safer:
 - A held upload marks the space as used (`updated_at`), so that the
   clean-up counts from the last upload after the archive is gone.
 
+### Stage 3b, milestone 1, piece A: the Connect extension, tokens and registering
+
+- `[extensions.connect] enabled` (off by default) mounts the Posit Connect
+  extension under `/__api__` on the Hub's host. It acts only through the
+  Hub's own API, inside the process, with the caller's token. The Hub
+  admits the extension's requests only to eleven of its routes
+  (`users/me`, `interpreters`, listing, creating and changing spaces,
+  secrets, foreign bundles, and starting and reading deployments); any
+  other is `403 auth.forbidden`, whatever the token. Each such request is
+  recorded in the event `extension.request`, with the token's id, the
+  operation and the publisher's address.
+- A second form of token, `connect`: 32 letters and digits, stored as a
+  hash like any token. It is taken only under `/__api__` while the
+  extension is on; elsewhere it is `401 auth.invalid_credentials` without
+  a lookup. Scopes `deploy`, or `read` with one `deploy:<space>`; 90 days
+  by default; only for oneself; needs a sign-in within the last 15
+  minutes. With the extension off, `409 connect.disabled`. `GET /tokens`
+  and `POST /tokens` gain `form`.
+- `auth.token_max_lifetime` (default `365d`, at least a day) bounds every
+  token created from now on.
+- Sign-in sessions record when their person signed in. The account page
+  gains "Tokens for Posit Connect's clients": the list, a revoke button
+  each, and a form that needs a session signed in within 15 minutes and
+  otherwise sends the person to sign in again and back.
+- Registering: `server_settings` (Connect `2025.05.0`), `v1/user`,
+  `users/current` and `me` (with the account's number as `id`), the
+  settings Publisher reads, and `POST /tokens` answered `501` with the
+  steps. Anything else is `501` in Connect's form. The metric
+  `openseat.connect.requests` counts by route, with `other` for the rest.
+- Users have a number, never given again (`number` in `GET /users/me`).
+- The proxy removes from requests to spaces an `Authorization` header that
+  carries a Hub token of either form.
+- CLI: `openseat tokens create --connect --label <text> [--expires
+  <duration>] [--space <name>]`; `--expires` also takes a duration; `tokens
+  list` shows the form.
+- `openseat-hub check` says whether the extension is on.
+- Migration 0013: `tokens.form`, `users.number` with the counter
+  `user_numbers`, `sessions.signed_in_at`.
+
+Departures from the design, where it was silent or simpler was safer:
+
+- A default expiry (30 or 90 days, and the tokens of `openseat login` and
+  of the device sign-in) is cut to `auth.token_max_lifetime`; only an
+  expiry asked for is refused.
+- A Connect-form token cannot be made for another user, even by an
+  administrator.
+- A Hub token (`ost_`) is also taken as a key under `/__api__`.
+- The audit record of an extension request is an event, `extension.request`,
+  one per inner request, refusals included.
+- The `server_settings` endpoints that need a key check it by reading the
+  caller's account.
+- Every `401` of a key, and every `404`, has one fixed text, so that an
+  answer does not tell which keys or items exist.
+- `/__api__/content/{guid}/` and the content requests are left to the next
+  piece.
+
 ### Stage 3a, milestone 3: following a branch
 
 - A space can follow its Git source: `openseat source set ... --follow`

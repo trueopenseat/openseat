@@ -323,6 +323,7 @@ Who may sign in, and how. The guide is [sign-in.md](./sign-in.md).
 | --- | --- | --- | --- |
 | `local` | text | `"all"` | Who may sign in with a local password. `"all"`: every account that has one. `"admin_only"`: accounts with the `admin` role only; for others a password is refused with `auth.invalid_credentials`. |
 | `session_max` | duration | `"7d"` | The longest a sign-in session lasts, counted from the sign-in. Between 5 minutes and 30 days. A session also ends after 12 hours without use, as before. |
+| `token_max_lifetime` | duration | `"365d"` | The longest a token created from now on may live, at least one day. A token asked for with a later expiry is refused with `request.invalid`; a default expiry, and the tokens of `openseat login`, are cut to it. Tokens that exist already keep their expiry. |
 
 ### `[[auth.providers]]`
 
@@ -461,6 +462,21 @@ How many versions of a space are kept is a space setting,
 `[retention] versions_kept`. So are the run records and outputs of a job,
 `runs_kept` and `outputs_kept`. The log of a run is removed with its record,
 or after `logs`, whichever comes first.
+
+## `[extensions.connect]`
+
+The Posit Connect extension: Connect's own clients (RStudio and the
+`rsconnect` package, Positron and VS Code with Posit Publisher, and
+`rsconnect-python`) register this Hub as a Connect server. The guide is
+[from-connect.md](./from-connect.md#publishing-with-connect-s-clients).
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | Serve Connect's API under `/__api__` on the Hub's host, and let users create tokens for Connect's clients. Off: nothing is served there, and creating such a token is refused with `409 connect.disabled`; tokens made before stop working until it is on again. |
+
+The extension acts only through the Hub's own API, with the caller's
+token, and only on a fixed list of its routes. `openseat-hub check`
+prints whether it is on.
 
 ## `[telemetry]`
 

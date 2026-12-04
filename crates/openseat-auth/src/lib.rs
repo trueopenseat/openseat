@@ -560,7 +560,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(())
     }
 
-    pub(crate) fn now(&self) -> Millis {
+    /// The time by the clock that sign-in goes by.
+    pub fn now(&self) -> Millis {
         self.inner.clock.now()
     }
 
