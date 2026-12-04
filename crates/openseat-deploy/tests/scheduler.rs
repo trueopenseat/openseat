@@ -1024,6 +1024,45 @@ async fn an_error_that_is_not_a_refusal_keeps_the_firing_for_the_next_look() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_that_stays_is_given_up_once_the_firing_is_late_even_with_run_once() {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-12-01T05:59:00Z"));
+    let space = script(
+        &hub,
+        "nightly",
+        "schedule = \"0 6 * * *\"\nmissed = \"run_once\"\n",
+    )
+    .await;
+    tick(&hub).await;
+    let mut broken = hub.reload(space.id).await;
+    broken.settings.job.retries = Some(99);
+    hub.store.update_space(&broken).await.unwrap();
+    // On time: kept for the next look.
+    pass_to(&hub, ms("2026-12-01T06:00:02Z"));
+    assert!(hub.deployer.tick_schedules().await.is_ok());
+    let row = hub.store.schedule(space.id).await.unwrap().unwrap();
+    assert!(row.mark < ms("2026-12-01T06:00:00Z"), "the mark moved");
+    // Late: dealt with as refused, with the error's code, and not tried
+    // again.
+    pass_to(&hub, ms("2026-12-01T06:01:05Z"));
+    let report = tick(&hub).await;
+    assert_eq!((report.started.len(), report.refused), (0, 1));
+    let row = hub.store.schedule(space.id).await.unwrap().unwrap();
+    assert_eq!(row.mark, ms("2026-12-01T06:00:00Z"));
+    let refused: Vec<_> = hub
+        .events
+        .all()
+        .into_iter()
+        .filter(|e| e.kind == "schedule.firing_refused")
+        .collect();
+    assert_eq!(refused.len(), 1);
+    pass_to(&hub, ms("2026-12-01T06:01:10Z"));
+    let report = tick(&hub).await;
+    assert_eq!((report.looked_at, report.refused), (0, 0));
+    assert!(runs(&hub, space.id).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resuming_without_a_look_during_the_pause_starts_no_firing_of_it() {
     let hub = Hub::new().await;
     set_wall(&hub, ms("2026-12-01T06:50:00Z"));

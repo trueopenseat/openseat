@@ -60,7 +60,7 @@ accepted, in every zone. The operator sets the limit in
 [`hub.toml`](./configuration.md#limits). A schedule already set is not
 checked again when the operator lowers it.
 
-The day the clocks go back has an hour more. A schedule whose minute or
+The day the clocks go back has an hour more (two in a few zones). A schedule whose minute or
 hour field holds `*` or a step fires in that hour too, so `*/5 * * * *` in
 `Europe/Warsaw` fires 300 times on that day. The limit does not count it:
 the specification counts every local day of the coming year, which would
@@ -116,8 +116,9 @@ concurrency` applies as to a request:
 Only these refusals, and a space without an active version, deal with a
 firing without a run. When the run cannot be started for another reason,
 such as a failure of the database, the firing is kept and the next look,
-five seconds later, tries again; once it is more than 60 seconds late it
-is a missed firing.
+five seconds later, tries again. Once the firing is more than 60 seconds
+late it is tried no more: it starts nothing and records the event
+`schedule.firing_refused` with the error's code, whatever `missed` says.
 
 A scheduled run that fails is retried as `[job] retries` says. The retry has
 the trigger `retry` and no `scheduled_for`.

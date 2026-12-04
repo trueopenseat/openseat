@@ -1088,6 +1088,11 @@ pub trait ScheduleRepo: Send + Sync {
         next_at: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 
+    /// Forgets every stored `next_at`, so that each is worked out again.
+    /// For the start of a process: a new release can read a schedule or a
+    /// time zone differently from the one that stored the value.
+    fn forget_schedule_nexts(&self) -> impl Future<Output = StoreResult<()>> + Send;
+
     /// Pauses or resumes the schedule. Resuming moves `mark` to `now`
     /// when it is earlier, in the same update, so that no firing of the
     /// paused time starts, whether or not a look came during the pause.

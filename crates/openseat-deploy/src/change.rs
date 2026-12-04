@@ -679,6 +679,17 @@ impl<S: Store + 'static> Deployer<S> {
             .await?)
     }
 
+    /// Refuses with `conflict.revision` when the space changed after
+    /// `read`. For a writer of whole settings that waited for the space's
+    /// gate: a deployment that held it stored its own settings, which the
+    /// ones worked out from `read` would replace.
+    async fn unchanged_since(&self, read: &Space) -> Result<()> {
+        if self.space(read.id).await?.revision != read.revision {
+            return Err(StoreError::Conflict.into());
+        }
+        Ok(())
+    }
+
     /// Changes the stored space, whoever else writes to it.
     async fn store_space(&self, id: SpaceId, change: impl Fn(&mut Space)) -> Result<Space> {
         for _ in 0..CAS_ATTEMPTS {
@@ -776,6 +787,7 @@ impl<S: Store + 'static> Deployer<S> {
             let names = crate::approval::changed_settings(&space.settings, &settings);
             let gate = self.gate(space_id);
             let _held = gate.lock().await;
+            self.unchanged_since(&space).await?;
             let stored = self.store_settings(&space, &settings, with).await?;
             self.event(
                 "space.settings_changed",
@@ -831,6 +843,7 @@ impl<S: Store + 'static> Deployer<S> {
         let names = crate::approval::changed_settings(&space.settings, &settings);
         let gate = self.gate(space_id);
         let _held = gate.lock().await;
+        self.unchanged_since(&space).await?;
         let stored = self.store_settings(&space, &settings, with).await?;
         if let Some(spec) = self.wanted_spec(space_id).await? {
             // The same hash: the dispatcher takes the new settings at once.

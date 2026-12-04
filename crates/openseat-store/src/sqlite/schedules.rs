@@ -106,6 +106,15 @@ impl ScheduleRepo for SqliteStore {
         .await
     }
 
+    async fn forget_schedule_nexts(&self) -> StoreResult<()> {
+        execute(
+            sqlx::query("UPDATE schedules SET next_at = NULL WHERE next_at IS NOT NULL"),
+            &self.writer,
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn set_schedule_next(
         &self,
         space: SpaceId,
@@ -168,7 +177,7 @@ impl ScheduleRepo for SqliteStore {
                     revision = revision + 1,
                     last_fired_at = CASE WHEN ? THEN ? ELSE last_fired_at END,
                     last_run_id = CASE WHEN ? THEN ? ELSE last_run_id END
-                 WHERE space_id = ? AND key = ? AND mark < ?",
+                 WHERE space_id = ? AND key = ? AND mark < ? AND (? OR paused = 0)",
             )
             .bind(firing.at)
             .bind(firing.next_at)
@@ -179,7 +188,10 @@ impl ScheduleRepo for SqliteStore {
             .bind(run.map(|r| r.id.to_string()))
             .bind(space.to_string())
             .bind(&firing.key)
-            .bind(firing.at),
+            .bind(firing.at)
+            // A run does not start for a schedule paused since the look
+            // read it; the next look moves the mark without one.
+            .bind(run.is_none()),
             &mut *tx,
         )
         .await?;

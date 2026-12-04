@@ -31,6 +31,8 @@ CREATE TABLE schedules (
 ) STRICT;
 
 CREATE INDEX schedules_next_at ON schedules (next_at);
+-- For the look's search for marks written while the clock was ahead.
+CREATE INDEX schedules_mark ON schedules (mark);
 
 -- The firing a run of the schedule was started for. Information only.
 ALTER TABLE runs ADD COLUMN scheduled_for INTEGER;

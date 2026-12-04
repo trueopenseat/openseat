@@ -252,6 +252,36 @@ pub async fn a_firing_moves_the_mark_once<S: Store>(store: &S) {
     );
     assert_eq!(row(store, &nightly).await.unwrap().mark, T0);
     // Without a schedule nothing is dealt with.
+    // A schedule paused since the look read it starts no run; the firing
+    // without a run still moves the mark.
+    let at = T0 + 3 * MINUTE;
+    store
+        .set_schedule_paused(nightly.id, true, at - 1)
+        .await
+        .unwrap();
+    let paused = fired(&v1, at);
+    assert!(
+        !store
+            .fire_schedule(
+                nightly.id,
+                &self::firing(EVERY_MINUTE, at),
+                Some(&paused),
+                at
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.run(paused.id).await.unwrap(), None);
+    assert!(
+        store
+            .fire_schedule(nightly.id, &self::firing(EVERY_MINUTE, at), None, at)
+            .await
+            .unwrap()
+    );
+    store
+        .set_schedule_paused(nightly.id, false, at)
+        .await
+        .unwrap();
     let mut none = store.space(nightly.id).await.unwrap().unwrap();
     none.settings.job = JobSettings::default();
     none.updated_at = T0 + 3 * MINUTE;
@@ -328,6 +358,11 @@ pub async fn a_look_reads_only_the_schedules_that_are_due<S: Store>(store: &S) {
     );
     // A mark ahead of `mark_above` is read whatever `next_at` says.
     assert_eq!(ids(store.due_schedules(T0, T0 - 1).await.unwrap()), both);
+    // Forgetting makes every one to be worked out again.
+    store.forget_schedule_nexts().await.unwrap();
+    let due = store.due_schedules(T0, T0 + 60 * MINUTE).await.unwrap();
+    assert!(due.iter().all(|r| r.next_at.is_none()));
+    assert_eq!(ids(due), both);
     // A change of the fields makes it to be worked out again.
     let changed = with_schedule(nightly.clone(), Some("0 3 * * *"), None);
     write(store, &changed, T0 + MINUTE).await;

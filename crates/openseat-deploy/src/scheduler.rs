@@ -151,6 +151,9 @@ impl<S: Store + 'static> Deployer<S> {
         tokio::spawn(async move {
             // When this process last took or renewed the lease.
             let mut held_since: Option<Millis> = None;
+            // A `next_at` stored by another release may be wrong for this
+            // one's grammar or zone data: each is worked out again once.
+            let mut forgotten = false;
             loop {
                 if deployer.inner.jobs.released() {
                     return;
@@ -161,7 +164,14 @@ impl<S: Store + 'static> Deployer<S> {
                 if !fresh {
                     held_since = deployer.hold_scheduler_lease().await.then_some(now);
                 }
+                if held_since.is_some() && !forgotten {
+                    match deployer.inner.store.forget_schedule_nexts().await {
+                        Ok(()) => forgotten = true,
+                        Err(e) => tracing::warn!("the schedules could not be read again: {e}"),
+                    }
+                }
                 if held_since.is_some()
+                    && forgotten
                     && let Err(e) = deployer.tick_schedules().await
                 {
                     tracing::warn!("the schedules could not be looked at: {e}");
@@ -320,10 +330,12 @@ impl<S: Store + 'static> Deployer<S> {
             }
             // Another scheduler dealt with the firing.
             Ok(None) => {}
-            Err(error) if !is_refusal(error.code) => {
+            Err(error) if !is_refusal(error.code) && on_time => {
                 // Not an answer about the firing: the store or the Hub
-                // failed. The mark stays, and the next look tries again;
-                // once the firing is late, `missed` decides.
+                // failed. The mark stays, and the next look tries again
+                // while the firing is on time. After that it is dealt
+                // with as refused, whatever `missed` says: an error that
+                // does not go away would be tried for ever.
                 return Err(error);
             }
             Err(refusal) => {
