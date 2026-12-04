@@ -39,6 +39,7 @@ pub async fn user_out(app: &App, user: model::User, otp: Option<String>) -> ApiR
         email: user.email,
         role: role_out(user.role),
         disabled: user.disabled,
+        mail_off: user.mail_off,
         must_change_password: user.must_change_password,
         groups,
         revision: user.revision,

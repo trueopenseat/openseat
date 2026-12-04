@@ -18,6 +18,7 @@ pub mod identities;
 pub mod instances;
 pub mod integrations;
 pub mod logs;
+pub mod mail;
 pub mod meta;
 pub mod operator_types;
 pub mod runs;
@@ -523,7 +524,7 @@ pub fn router(app: Arc<App>) -> Router {
         bundles as t_bundles, changes as t_changes, content_types as t_types,
         deployments as t_deployments, device as t_device, groups as t_groups, hub_socket as t_hub,
         identities as t_identities, instances as t_instances, integrations as t_integrations,
-        logs as t_logs, meta as t_meta, runs as t_runs, schedules as t_schedules,
+        logs as t_logs, mail as t_mail, meta as t_meta, runs as t_runs, schedules as t_schedules,
         secrets as t_secrets, sources as t_sources, spaces as t_spaces, tokens as t_tokens,
         users as t_users, versions as t_versions,
     };
@@ -622,6 +623,10 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_hub::MY_GRANTS, attachments::my_grants)
         .mount(&t_hub::WITHDRAW_GRANT, attachments::withdraw_grant)
         .mount(&t_admin::STATUS, admin::status)
+        .mount(&t_mail::GET, mail::get)
+        .mount(&t_mail::PUT, mail::put)
+        .mount(&t_mail::ME, mail::me)
+        .mount(&t_mail::TEST, mail::test)
         .mount(&t_types::RELOAD, operator_types::reload)
         .route(
             t_types::CHECK.path,

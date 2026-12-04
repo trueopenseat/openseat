@@ -30,6 +30,8 @@ pub const CALLBACK_ROUTE: &str = "/auth/integrations/{name}/callback";
 pub const CONFIRM_ROUTE: &str = "/auth/integrations/{name}/confirm";
 pub const DECLINE_ROUTE: &str = "/auth/integrations/{name}/decline";
 pub const DISCONNECT_ROUTE: &str = "/auth/integrations/{name}/disconnect";
+/// Switching all mail from the Hub off or on (stage 3a, C11).
+pub const MAIL_ROUTE: &str = "/auth/account/mail/{switch}";
 
 fn action(name: &str, what: &str) -> String {
     format!("/auth/integrations/{}/{what}", encode_segment(name))
@@ -159,6 +161,7 @@ pub async fn show(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap) -> 
         body.push_str("<p>This Hub has no integrations to connect to.</p>");
     }
     body.push_str(&super::consent::grants_section(&app, p.user.id).await);
+    body.push_str(&mail_section(&p.user));
     body.push_str(
         "<p class=\"or\">Passwords and command-line tokens are managed with the \
          <code>openseat</code> command.</p>",
@@ -174,6 +177,49 @@ pub async fn show(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap) -> 
         &body,
         &targets,
     )
+}
+
+/// The user's own switch for all mail from the Hub.
+fn mail_section(user: &model::User) -> String {
+    let (state, switch, label) = if user.mail_off {
+        ("The Hub sends you no mail.", "on", "Turn mail on")
+    } else {
+        (
+            "The Hub mails you about the runs of spaces whose mail settings name you.",
+            "off",
+            "Turn all mail off",
+        )
+    };
+    format!(
+        "<section><h2>Mail</h2><p class=\"state\">{state}</p>\
+         <form method=\"post\" action=\"/auth/account/mail/{switch}\">\
+         <button type=\"submit\">{label}</button></form></section>"
+    )
+}
+
+/// Sets the switch. Also `openseat account mail off|on`.
+pub async fn mail(
+    State(app): State<Arc<App>>,
+    ctx: Ctx,
+    headers: HeaderMap,
+    Path(switch): Path<String>,
+) -> Response {
+    use openseat_store::repo::MailRepo;
+    let Some(p) = signed_in(&app, &ctx, &headers).await else {
+        return to_sign_in();
+    };
+    let off = match switch.as_str() {
+        "off" => true,
+        "on" => false,
+        _ => {
+            let error = Error::new(ErrorCode::RequestNotFound, "There is no such page.");
+            return error_page(&app, &ctx, &error);
+        }
+    };
+    match app.store.set_mail_off(p.user.id, off, app.now()).await {
+        Ok(_) => redirect(StatusCode::SEE_OTHER, ACCOUNT_PAGE_PATH),
+        Err(e) => error_page(&app, &ctx, &e.into()),
+    }
 }
 
 fn connect_form(name: &str, label: &str) -> String {

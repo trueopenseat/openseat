@@ -92,6 +92,8 @@ pub struct App {
     pub socket_backend: Arc<crate::hub_socket::SocketBackend>,
     /// Integrations with external services, and users' connections.
     pub integrations: Arc<openseat_integrations::Integrations<SqliteStore>>,
+    /// The mail server, when `[email]` sets one that can be used.
+    pub mail: Option<Arc<openseat_mail::Smtp>>,
 }
 
 impl App {

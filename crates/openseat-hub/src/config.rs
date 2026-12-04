@@ -164,13 +164,18 @@ fn owner_may_hold_secret(owner: u32, hub: u32) -> bool {
 /// A failure makes the one provider unusable; the Hub starts all the same,
 /// so that the local administrator can sign in.
 pub fn read_client_secret(path: &Path) -> Result<String, String> {
+    read_secret_file(path, "its `client_secret_file`", "a client secret")
+}
+
+/// Reads a secret from a file that only its owner can read, on one line.
+/// `key` names the file in messages, `what` the secret. What the file
+/// holds is never part of a message.
+fn read_secret_file(path: &Path, key: &str, what: &str) -> Result<String, String> {
     let shown = path.display();
-    let meta = std::fs::metadata(path)
-        .map_err(|e| format!("its `client_secret_file` {shown} cannot be read ({e})"))?;
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("{key} {shown} cannot be read ({e})"))?;
     if !meta.is_file() || meta.len() > MAX_SECRET_BYTES {
-        return Err(format!(
-            "its `client_secret_file` {shown} is not a file that holds a client secret"
-        ));
+        return Err(format!("{key} {shown} is not a file that holds {what}"));
     }
     #[cfg(unix)]
     {
@@ -178,27 +183,53 @@ pub fn read_client_secret(path: &Path) -> Result<String, String> {
         use std::os::unix::fs::PermissionsExt;
         if !owner_may_hold_secret(meta.uid(), rustix::process::geteuid().as_raw()) {
             return Err(format!(
-                "its `client_secret_file` {shown} belongs to another user (uid {}), who can \
-                 change it; make the Hub's user its owner with `chown`",
+                "{key} {shown} belongs to another user (uid {}), who can change it; make the \
+                 Hub's user its owner with `chown`",
                 meta.uid()
             ));
         }
         if meta.permissions().mode() & 0o077 != 0 {
             return Err(format!(
-                "its `client_secret_file` {shown} can be read by other users of the host; \
-                 run `chmod 600 {shown}` and make the Hub's user its owner"
+                "{key} {shown} can be read by other users of the host; run `chmod 600 \
+                 {shown}` and make the Hub's user its owner"
             ));
         }
     }
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("its `client_secret_file` {shown} cannot be read ({e})"))?;
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("{key} {shown} cannot be read ({e})"))?;
     let secret = text.trim();
     if secret.is_empty() || secret.chars().any(char::is_control) {
-        return Err(format!(
-            "its `client_secret_file` {shown} must hold the client secret on one line"
-        ));
+        return Err(format!("{key} {shown} must hold {what} on one line"));
     }
     Ok(secret.to_owned())
+}
+
+/// The sender of mail that `[email]` describes: `None` when mail is off,
+/// an error when `email.ca_file` or `email.password_file` cannot be used.
+/// The password is read here and goes nowhere but to the server.
+pub fn mail_sender(config: &HubConfig) -> Option<Result<openseat_mail::Smtp, String>> {
+    let email = &config.email;
+    if !email.is_on() {
+        return None;
+    }
+    let read = || -> Result<openseat_mail::Smtp, String> {
+        let ca = match &email.ca_file {
+            Some(path) => Some(std::fs::read(path).map_err(|e| {
+                format!("`email.ca_file` ({}) cannot be read: {e}", path.display())
+            })?),
+            None => None,
+        };
+        let password = match &email.password_file {
+            Some(path) => Some(read_secret_file(
+                path,
+                "`email.password_file`",
+                "the password of the mail server",
+            )?),
+            None => None,
+        };
+        openseat_mail::Smtp::from_config(email, &config.server.hub_host, ca.as_deref(), password)
+    };
+    Some(read())
 }
 
 /// The hosts of spaces as a source expression of a content security

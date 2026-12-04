@@ -440,7 +440,30 @@ pub async fn build_with_clocks(
     if let Some(warning) = crate::check::outbound_proxy_warning(&config) {
         tracing::warn!("{warning}");
     }
+    // Mail that cannot be set up is off, and the Hub starts all the same.
+    let mail = match config::mail_sender(&config) {
+        Some(Ok(sender)) => Some(Arc::new(sender)),
+        Some(Err(why)) => {
+            tracing::warn!("mail is off: {why}");
+            None
+        }
+        None => None,
+    };
+    if let Some(sender) = &mail {
+        deployer.set_mail(openseat_deploy::MailParts {
+            sender: sender.clone(),
+            recipients: Arc::new(openseat_auth::recipients::StoreRecipients::new(Arc::new(
+                store.clone(),
+            ))),
+            compose: Arc::new(openseat_mail::compose),
+            hub_host: config.server.hub_host.clone(),
+            allowed_domains: config.email.allowed_domains.clone(),
+            per_space_per_hour: config.limits.mail_per_space_per_hour,
+            per_hour: config.limits.mail_per_hour,
+        });
+    }
     let app = Arc::new(App {
+        mail,
         hub_sockets,
         socket_backend,
         integrations,
@@ -558,6 +581,7 @@ pub async fn recover(app: &App) -> Result<(), String> {
         .map_err(|e| format!("reading what the spaces serve failed: {}", e.message))?;
     app.deployer.start_runner();
     app.deployer.start_scheduler();
+    app.deployer.start_outbox();
     let specs = app
         .deployer
         .wanted_specs()
