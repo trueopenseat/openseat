@@ -1053,6 +1053,10 @@ Departures from the design, where it was silent or simpler was safer:
   `settings.invalid` again, as before the batch. With several names, a
   malformed one is a usage error (exit 2), since it is most likely a value
   given as an argument.
+- A space without a type answers `409 space.no_type` to a run, a schedule,
+  mail and attaching an integration as its owner, instead of calling
+  itself a service. A deployment that fails before a typeless space has a
+  type is counted with the content type `none` in the metrics.
 
 ### Stage 3a, milestone 3: following a branch
 

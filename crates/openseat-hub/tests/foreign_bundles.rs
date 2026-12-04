@@ -499,6 +499,11 @@ fn a_space_without_a_type_takes_one_from_its_first_deployment() {
     );
     assert_eq!(refused.status, 409, "{}", refused.text());
     assert_eq!(code(&refused), "space.no_type");
+    // A run waits for a type too, and does not say "a service".
+    let refused = w.api(&alice, "POST", "/api/v1/spaces/report/runs", None);
+    assert_eq!(refused.status, 409, "{}", refused.text());
+    assert_eq!(code(&refused), "space.no_type");
+    assert!(!refused.text().contains("service"), "{}", refused.text());
     let titled = w.patch(&alice, "report", r#"{"title": "The report"}"#);
     assert_eq!(titled.status, 200, "{}", titled.text());
 

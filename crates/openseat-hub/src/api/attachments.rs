@@ -172,6 +172,7 @@ pub async fn attach(
             }
         }
         AttachedAs::Owner => {
+            crate::api::spaces::refuse_without_type(&space)?;
             if space.kind != SpaceKind::Job {
                 return Err(refused(format!(
                     "Space `{}` is a service; only a job can use its owner's token.",

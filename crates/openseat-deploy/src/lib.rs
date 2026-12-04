@@ -264,6 +264,18 @@ impl<S> Clone for Deployer<S> {
     }
 }
 
+/// `space.no_type`: the space has no type yet, so it is neither a service
+/// nor a job; its kind is only a placeholder (stage 3b).
+pub fn no_type_yet(space: &Space) -> Error {
+    Error::new(
+        ErrorCode::SpaceNoType,
+        format!(
+            "Space `{}` has no type yet. Deploy to it first; its first deployment gives it a type.",
+            space.name
+        ),
+    )
+}
+
 pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }

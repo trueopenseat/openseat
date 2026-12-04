@@ -777,8 +777,14 @@ impl<S: Store + 'static> Deployer<S> {
             }
         };
         if let Some(metrics) = &inner.metrics {
+            // A space's first deployment that failed before its plan
+            // has no type yet.
+            let content_type = match run.content_type.as_str() {
+                "" => "none",
+                other => other,
+            };
             metrics.deployment(
-                &run.content_type,
+                content_type,
                 result,
                 error.as_ref().map(|e| e.code.as_str()),
             );

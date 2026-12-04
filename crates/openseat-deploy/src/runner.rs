@@ -238,6 +238,9 @@ fn start_made_nothing(error: &Error) -> bool {
 }
 
 fn not_a_job(space: &Space) -> Error {
+    if !space.has_type() {
+        return crate::no_type_yet(space);
+    }
     Error::new(
         ErrorCode::RequestInvalid,
         format!(
