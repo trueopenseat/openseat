@@ -172,16 +172,13 @@ impl<S: Store + 'static> HeldUpload<'_, S> {
 
     /// Ends the upload: the archive is held in place of the one the space
     /// held, which is deleted.
-    pub async fn finish(
-        mut self,
-        format: &str,
-        uploaded_by: UserId,
-        now: Millis,
-    ) -> Result<ForeignBundle> {
+    pub async fn finish(mut self, format: &str, uploaded_by: UserId) -> Result<ForeignBundle> {
         if let Some(error) = self.failed.take() {
             return Err(error);
         }
         let (file, size) = self.outcome().await?;
+        // The deployer's clock, which also judges the expiry.
+        let now = self.deployer.now();
         let inner = &self.deployer.inner;
         let held = ForeignBundle {
             id: ForeignBundleId::new(),
@@ -293,7 +290,7 @@ impl<S: Store + 'static> Deployer<S> {
         for chunk in archive.chunks(64 * 1024) {
             upload.write(chunk).await?;
         }
-        upload.finish(format, uploaded_by, self.now()).await
+        upload.finish(format, uploaded_by).await
     }
 
     /// The held archive a deployment by `user` may convert: the space's,

@@ -71,9 +71,7 @@ pub async fn upload(
         }
         upload.write(&chunk).await?;
     }
-    let held = upload
-        .finish(&query.format, caller.user_id(), app.now())
-        .await?;
+    let held = upload.finish(&query.format, caller.user_id()).await?;
     Ok(created(&ForeignBundle {
         id: held.id,
         size: u64::try_from(held.size).unwrap_or(0),
