@@ -2398,7 +2398,6 @@ dependencies = [
  "openseat-types",
  "serde",
  "serde_json",
- "toml",
 ]
 
 [[package]]

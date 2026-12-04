@@ -175,6 +175,15 @@ fn requirement(line: &str) -> bool {
     if name.is_empty() || !name.starts_with(|c: char| c.is_ascii_alphanumeric()) {
         return false;
     }
+    // A file name of an archive is a path to the installers, which would
+    // build it: `evil-1.0.tar.gz`, `x-1.0-py3-none-any.whl`.
+    let lower = name.to_ascii_lowercase();
+    if [".whl", ".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".egg"]
+        .iter()
+        .any(|end| lower.ends_with(end))
+    {
+        return false;
+    }
     let mut rest = line[name_end..].trim_start();
     if let Some(after) = rest.strip_prefix('[') {
         let Some((extras, after)) = after.split_once(']') else {
@@ -239,6 +248,20 @@ mod tests {
                     numpy; python_version >= \"3.10\"\nshiny\npandas (>=2.0)\nzope.interface~=7.0\n\
                     torch==2.5.1+cpu\n";
         assert_eq!(check_requirements(text), Ok(()));
+    }
+
+    #[test]
+    fn a_file_name_of_an_archive_is_no_requirement() {
+        for line in [
+            "evil-1.0.tar.gz",
+            "x-1.0-py3-none-any.whl",
+            "pkg.ZIP",
+            "old.egg",
+            "a.tgz",
+        ] {
+            assert!(check_requirements(line).is_err(), "{line}");
+        }
+        assert!(check_requirements("zipp==3.20\ntargz>=1\n").is_ok());
     }
 
     #[test]
