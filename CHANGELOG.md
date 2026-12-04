@@ -1017,7 +1017,8 @@ the events and every answer the tests recorded).
   `source.follow_owner_integration` (`409`). New events
   `source.follow_failed`, `source.follow_stopped` and `source.unreachable`.
 - Migration 11 (`0011_follow.sql`): the follow columns of `sources`,
-  `deployments.trigger`, `users.last_signin_at` and `mail_outbox.commit_id`.
+  `deployments.trigger`, `users.last_signin_at`, `mail_outbox.commit_id`
+  and `mail_counts.follow`.
 - API: `PUT .../source` takes `follow`; `DELETE
   /api/v1/spaces/{name}/source/follow`; sources carry `follow`,
   `tried_commit`, `tries`, `tried_given_up` and `stopped_reason`;
@@ -1025,6 +1026,34 @@ the events and every answer the tests recorded).
 - CLI: `source set --follow`, `source unfollow`; `source show` shows
   following; `versions` shows each version's commit and trigger;
   `rollback` says when it turned following off.
+- A followed deployment checks the source owner again at its start phase:
+  one disabled, removed or otherwise no longer able to deploy during the
+  fetch and the build stops following with the reason of the check, and
+  the deployment ends `cancelled`.
+- A look only asks where each ref points, each answer bounded by 30
+  seconds; the fetch of a new commit and the creation of its deployment
+  run in a task of their own, at most one per space and four at once on
+  the Hub, so one large repository holds back no other space.
+- A try that made no deployment, because a person's deployment of the
+  space started or following changed during the fetch, does not count. A
+  followed deployment cut off by a restart is a failed try, with
+  `source.follow_failed` and, at its third, the mail; a commit whose
+  third try was cut off before its deployment existed is given up at the
+  next poll the same way.
+- A `401` to a poll stops following with `connection_missing`. A refusal
+  (`403`, `429`) counts as a failure to answer: after an hour of them,
+  `source.unreachable` is recorded.
+- A person's deployment from the source records its commit as tried only
+  once it exists: one that is refused no longer cancels a followed
+  deployment. A failed followed deployment records its give-up before it
+  is stored as ended, so no poll in between tries the commit again. A
+  rollback stops following only once it is accepted.
+- The mail about a commit given up goes to the source owner while they may
+  deploy to the space, administrators included. Neither the space's limit
+  nor the Hub's holds it back or counts it; it has a bound of its own, 12
+  per space and hour, apart from the run failures' (`mail_counts.follow`).
+- Turning following on records the sign-in it was checked for as the
+  source owner's last one.
 
 Departures from the specification:
 
@@ -1042,7 +1071,13 @@ Departures from the specification:
 - `openseat source unfollow` stops following with the reason
   `unfollowed` and records `source.follow_stopped`.
 - An account with no sign-in recorded, as every account right after the
-  upgrade, counts as `owner_inactive`.
+  upgrade, counts as `owner_inactive`; turning following on records the
+  sign-in in person it requires.
+- The source owner is checked once more when a followed deployment
+  reaches its start phase, not only before each poll.
+- The mail about a commit given up goes to a source owner who is an
+  administrator without a role on the space too, and has a bound of its
+  own per space and hour.
 - `Retry-After` is read in seconds only; a date counts as absent.
 - The CLI takes the space with `-s` as its other `source` commands do.
 

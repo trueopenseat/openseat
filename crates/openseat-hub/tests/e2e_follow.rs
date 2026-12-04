@@ -1,24 +1,27 @@
 //! Following a branch for real (acceptance gates G-5 and G-6): the Hub in
 //! this process behind its real listener, with the `process` backend, the
-//! stand-in GitHub of `common/standin.rs`, and a clock the test moves one
-//! polling interval at a time. The spaces are bash scripts, so nothing is
-//! built.
+//! stand-in GitHub of `common/standin.rs`, the stand-in SMTP server of
+//! `openseat-mail`, the real `openseat` CLI, and a clock the test moves
+//! one polling interval at a time. The spaces are bash scripts, so nothing
+//! is built.
 //!
 //! The wall clock the Hub sees stands still except when the test moves
 //! it, so a poll is due only after a move. The follower's own task runs
-//! as in production; the test also asks for a look after each move.
-//! Looks happen one at a time, so when that call returns, the poll of the
-//! moment has been made by one of the two, and what the stand-in recorded
-//! is complete.
+//! as in production; the test also asks for a look after each move, and
+//! waits for the fetches it started. Looks happen one at a time, so when
+//! that call returns, the poll of the moment has been made by one of the
+//! two, and what the stand-in recorded is complete.
 //!
 //! What needs a held deployment, a fake owner check or a fake mail server
 //! is tested in `openseat-deploy/tests/follow.rs`.
 
 mod common;
+#[path = "../../openseat-mail/tests/support/standin.rs"]
+mod smtp;
 #[path = "common/standin.rs"]
 mod standin;
 
-use common::{Reply, http};
+use common::{Ran, Reply, cli_command, http};
 use openseat_hub::state::App;
 use openseat_hub::{listener, startup};
 use openseat_store::model::{self, AccessRule, Principal, ServerRole, SpaceRole};
@@ -37,6 +40,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PASSWORD: &str = "a password of the test";
+const SMTP_PASSWORD: &str = "smtp-pw-7c1e2b90";
 const SPACE: &str = "sales-report";
 const REPOSITORY: &str = "acme/reports";
 /// `sources.poll_interval`, and a millisecond more.
@@ -87,11 +91,52 @@ impl openseat_dispatch::Clock for MovedClock {
     }
 }
 
-/// What outlives one Hub process: its directory, the stand-in, and the
-/// tokens.
+/// What outlives one Hub process: its directory and the stand-ins.
 struct Place {
     dir: tempfile::TempDir,
     si: StandIn,
+    /// The stand-in SMTP server, and the runtime it runs on.
+    smtp: smtp::StandIn,
+    _smtp_runtime: tokio::runtime::Runtime,
+}
+
+impl Place {
+    fn new() -> Place {
+        let dir = tempfile::Builder::new()
+            .prefix("osf")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let si = StandIn::start(dir.path());
+        let smtp_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let smtp = smtp_runtime.block_on(smtp::StandIn::start(smtp::Mode::Plain));
+        let password_file = dir.path().join("smtp-password");
+        std::fs::write(&password_file, format!("{SMTP_PASSWORD}\n")).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&password_file, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        Place {
+            dir,
+            si,
+            smtp,
+            _smtp_runtime: smtp_runtime,
+        }
+    }
+
+    fn email_config(&self) -> String {
+        format!(
+            "[email]\nhost = \"127.0.0.1\"\nport = {}\nencryption = \"none\"\n\
+             username = \"hub\"\npassword_file = \"{}\"\n\
+             from = \"hub@example.com\"\nallowed_domains = [\"example.com\"]\n",
+            self.smtp.port,
+            self.dir.path().join("smtp-password").display()
+        )
+    }
 }
 
 /// What a restarted Hub takes over from the one before.
@@ -185,9 +230,10 @@ fn start(place: Arc<Place>, follow: bool, first: Option<Carry>) -> World {
          [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
          [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\
-         [sources]\nfollow = {follow}\npoll_interval = \"1m\"\nfollow_max_idle = \"1d\"\n{1}",
+         [sources]\nfollow = {follow}\npoll_interval = \"1m\"\nfollow_max_idle = \"1d\"\n{1}{2}",
         place.dir.path().display(),
         place.si.hub_config(),
+        place.email_config(),
     );
     let config = HubConfig::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
     listener::install_crypto_provider();
@@ -238,7 +284,12 @@ async fn first_start(
     app: &Arc<App>,
     si: &StandIn,
 ) -> (String, String, String, SpaceId, UserId, UserId) {
-    let otp = app.auth.init_admin("admin", None).await.unwrap().password;
+    let otp = app
+        .auth
+        .init_admin("admin", Some("admin@example.com"))
+        .await
+        .unwrap()
+        .password;
     let admin = token_for(app, "admin", &otp, true).await;
     let principal = app
         .auth
@@ -249,7 +300,12 @@ async fn first_start(
     for name in ["carl", "dora"] {
         let created = app
             .auth
-            .create_user(&principal, name, None, ServerRole::Publisher)
+            .create_user(
+                &principal,
+                name,
+                Some(&format!("{name}@example.com")),
+                ServerRole::Publisher,
+            )
             .await
             .unwrap();
         let token = token_for(app, name, &created.password, false).await;
@@ -369,12 +425,7 @@ fn code(reply: &Reply) -> String {
 
 impl World {
     fn first() -> World {
-        let dir = tempfile::Builder::new()
-            .prefix("osf")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let si = StandIn::start(dir.path());
-        start(Arc::new(Place { dir, si }), true, None)
+        start(Arc::new(Place::new()), true, None)
     }
 
     /// Stops this Hub; what the next one takes over.
@@ -473,11 +524,40 @@ impl World {
         });
     }
 
-    /// One look at the followed sources, without moving the clock.
+    /// One look at the followed sources, without moving the clock, and
+    /// the fetches it started.
     fn look(&self) {
-        self.runtime
-            .block_on(self.app.deployer.tick_follow())
-            .unwrap();
+        self.runtime.block_on(async {
+            self.app.deployer.tick_follow().await.unwrap();
+            self.app.deployer.follow_work_done().await;
+        });
+    }
+
+    /// The `openseat` CLI as the holder of `token`.
+    fn cli(&self, token: &str, args: &[&str]) -> Ran {
+        let config = self.place.dir.path().join("cli");
+        std::fs::create_dir_all(&config).unwrap();
+        let mut command = cli_command(&config, args);
+        command
+            .env("OPENSEAT_SERVER", format!("http://localhost:{}", self.port))
+            .env("OPENSEAT_TOKEN", token);
+        common::run(command, None)
+    }
+
+    /// Waits until the stand-in SMTP server has `count` mails.
+    fn mails(&self, count: usize) -> Vec<smtp::Received> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.place.smtp.mails().len() < count {
+            assert!(
+                Instant::now() < deadline,
+                "{} mails, not {count}",
+                self.place.smtp.mails().len()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mails = self.place.smtp.mails();
+        assert_eq!(mails.len(), count);
+        mails
     }
 
     /// One polling interval later, the look of that moment.
@@ -562,7 +642,32 @@ impl World {
 fn g5_a_moved_branch_is_deployed_as_the_source_owner_within_one_interval() {
     let w = World::first();
     let first = w.push("a", &project(Some("0 7 * * *")));
-    w.follow(&w.carl);
+    // `openseat source set --follow`.
+    let set = w.cli(
+        &w.carl,
+        &[
+            "source",
+            "set",
+            "--space",
+            SPACE,
+            "--integration",
+            "github",
+            "--repository",
+            REPOSITORY,
+            "--ref",
+            "main",
+            "--follow",
+        ],
+    );
+    assert_eq!(set.code, 0, "{}", set.all());
+    assert!(
+        set.stdout
+            .contains("follows:     yes, deploying as carl when the ref moves"),
+        "{}",
+        set.stdout
+    );
+    assert_eq!(w.source()["follow"], true);
+    w.look();
     w.poll();
     let all = w.ended(1);
     assert_eq!(all[0].state, model::DeploymentState::Succeeded);
@@ -582,6 +687,26 @@ fn g5_a_moved_branch_is_deployed_as_the_source_owner_within_one_interval() {
     let newest = &versions.json()["items"][0];
     assert_eq!(newest["trigger"], "follow");
     assert_eq!(newest["source"]["commit"], first.as_str());
+    // `openseat versions`: the commit and what deployed it.
+    let listed = w.cli(&w.carl, &["versions", "--space", SPACE]);
+    assert_eq!(listed.code, 0, "{}", listed.all());
+    let mut lines = listed.stdout.lines();
+    let header: Vec<&str> = lines.next().unwrap().split_whitespace().collect();
+    assert_eq!(
+        header,
+        [
+            "VERSION",
+            "INTERPRETER",
+            "CREATED",
+            "BUNDLE",
+            "COMMIT",
+            "BY"
+        ]
+    );
+    let row: Vec<&str> = lines.next().unwrap().split_whitespace().collect();
+    assert_eq!(row[0], "1");
+    assert_eq!(row[row.len() - 2], first.as_str());
+    assert_eq!(row[row.len() - 1], "follow");
     let deployments = w.api(
         &w.admin,
         "GET",
@@ -729,6 +854,15 @@ fn g5_a_commit_that_fails_is_not_tried_again_and_a_failed_download_three_times()
     assert_eq!(failed[0].detail["commit"], broken.as_str());
     assert_eq!(failed[0].detail["tried_again"], false);
     assert_eq!(w.source()["tried_given_up"], true);
+    // The source owner hears of it, once.
+    let mails = w.mails(1);
+    assert_eq!(mails[0].to, ["carl@example.com"]);
+    let subject = mails[0].header("Subject").unwrap();
+    assert!(
+        subject.contains(&format!("commit {} was not deployed", &broken[..12])),
+        "{subject}"
+    );
+    assert!(mails[0].body().contains(&broken), "{}", mails[0].body());
     w.poll();
     w.poll();
     assert_eq!(w.deployments().len(), 1);
@@ -761,6 +895,8 @@ fn g5_a_commit_that_fails_is_not_tried_again_and_a_failed_download_three_times()
     assert_eq!(w.source()["tried_given_up"], true);
     assert_eq!(w.deployments().len(), 2);
     assert!(w.source()["follow"] == true);
+    let mails = w.mails(2);
+    assert!(mails[1].body().contains(&next), "{}", mails[1].body());
 }
 
 #[test]
@@ -804,6 +940,13 @@ fn g5_a_refusal_holds_the_connection_back_and_an_absent_ref_is_reported_once() {
     w.poll();
     assert_eq!(w.events("source.unreachable", 2).len(), 1);
     assert_eq!(w.source()["follow"], true);
+
+    // A token the service no longer takes (`401`): following stops.
+    w.si().with(|s| s.refuse_refs = Some((401, None)));
+    w.poll();
+    let source = w.source();
+    assert_eq!(source["follow"], false, "{source}");
+    assert_eq!(source["stopped_reason"], "connection_missing");
 }
 
 #[test]
@@ -871,15 +1014,17 @@ fn g6_following_and_the_owners_token_are_never_combined() {
     assert_eq!(refused.status, 409, "{}", refused.text());
     assert_eq!(code(&refused), "source.follow_owner_integration");
 
-    // Unfollowed, it can be attached; then following is refused.
-    let off = w.api(
-        &w.dora,
-        "DELETE",
-        &format!("/api/v1/spaces/{SPACE}/source/follow"),
-        None,
+    // Unfollowed with `openseat source unfollow` by another collaborator,
+    // it can be attached; then following is refused.
+    let off = w.cli(&w.dora, &["source", "unfollow", "--space", SPACE]);
+    assert_eq!(off.code, 0, "{}", off.all());
+    assert!(
+        off.stdout
+            .contains(&format!("Space `{SPACE}` does not follow its source now.")),
+        "{}",
+        off.stdout
     );
-    assert_eq!(off.status, 200, "{}", off.text());
-    assert_eq!(off.json()["stopped_reason"], "unfollowed");
+    assert_eq!(w.source()["stopped_reason"], "unfollowed");
     let attached = attach(&state);
     assert_eq!(attached.status, 200, "{}", attached.text());
     let refused = w.set_source(&w.carl, true);

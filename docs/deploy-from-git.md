@@ -120,8 +120,11 @@ openseat source unfollow --space sales
 ```
 
 **Whoever can push to the ref can deploy the space.** A followed deployment
-runs what was pushed, as the source owner, with the space's secrets. Turn
-following on only for a branch whose pushers you would also let deploy.
+runs what was pushed, as the source owner, with the space's secrets.
+Protecting the branch is protecting the space: turn following on only for
+a branch whose pushers you would also let deploy, and protect it in the
+Git service as you would the space. A branch rewritten to an older commit
+(a force push, a revert of the ref) is deployed like any other move.
 
 Turning it on has the rules of setting a source: you are a collaborator of
 the space, have a working connection to the integration, and signed in
@@ -159,11 +162,19 @@ Git service unless all of these hold; otherwise following stops:
 | It has a connection in state `ok` to the source's integration | `connection_missing` |
 | It signed in, in person, within `sources.follow_max_idle` (default 90 days) | `owner_inactive` |
 
-The third condition is for a person who left but whose account nobody
-disabled. A sign-in in person is a password or provider sign-in in the
-browser, or `openseat login`; a token made with `openseat tokens create`
-does not count. An account that has not signed in since the upgrade that
-brought following counts as not signed in.
+Administrators count as people who may deploy, also on a space where they
+have no role. The third condition is for a person who left but whose
+account nobody disabled. A sign-in in person is a password or provider
+sign-in in the browser, or `openseat login`; a token made with `openseat
+tokens create` does not count. Turning following on needs such a sign-in
+within 15 minutes, and that sign-in counts as the source owner's last one,
+also when it came before the upgrade that brought following.
+
+The owner is checked again when a followed deployment reaches its start
+phase: a source owner disabled, removed from the space or otherwise no
+longer able to deploy while the commit was fetched and built stops
+following there, with the same reasons, and the deployment ends
+`cancelled` without changing what the space runs.
 
 The poll asks where the ref points, with the source owner's token, under
 the rules of the Hub's calls to services ([integrations.md](integrations.md)):
@@ -171,11 +182,12 @@ the rules of the Hub's calls to services ([integrations.md](integrations.md)):
 *   An answer `403` or `429` stops polls with that connection, for every
     space it follows, for as long as `Retry-After` says (in seconds, at
     most a day), or for an hour without it.
-*   A service that cannot be reached, or says the repository or ref does
-    not exist, is asked again at the next poll. After an hour of this, one
+*   A service that cannot be reached, does not answer within 30 seconds,
+    refuses as above, or says the repository or ref does not exist, is
+    asked again at the next poll. After an hour of this, one
     `source.unreachable` event is recorded and following stays on.
-*   A token that must be refreshed and cannot be stops following with
-    `connection_missing`.
+*   A token that the service refuses (`401`), or that must be refreshed
+    and cannot be, stops following with `connection_missing`.
 
 What polling knows of refusals and failures is kept in memory; a restart
 forgets it.
@@ -186,24 +198,29 @@ When the ref points at a commit that is neither the active version's (if
 that came from this source) nor the commit last tried:
 
 1.  If the space has a deployment in progress, nothing happens; the commit
-    is looked at again at the next poll.
+    is looked at again at the next poll, and deployed after it.
 2.  The commit is recorded on the source as the one tried, with the
     number of tries.
 3.  That commit, by its id, is fetched as in [Deploying](#deploying), with
     the source owner's token, and a deployment is created with the source
     owner as its user and the trigger `follow`. It is created only if the
     source is still followed by the same person with that commit as the
-    one tried.
+    one tried, and no deployment of the space started meanwhile; if not,
+    the try does not count. The fetch runs apart from the polls: at most
+    one per space and four at once on the Hub, so a large repository
+    holds back no other space. A space whose new commit finds no room is
+    polled again a few seconds later.
 4.  The deployment proceeds as any other. When it reaches the start phase
     it checks once more that the space still follows the source with that
-    commit; if a person rolled back, deployed an upload, set the source
-    again or turned following off meanwhile, it ends `cancelled` and the
-    space keeps what it has.
+    commit, and that the source owner may still deploy; if a person rolled
+    back, deployed an upload, set the source again or turned following off
+    meanwhile, it ends `cancelled` and the space keeps what it has.
 
-`openseat versions` shows each version's commit and whether a person
-(`request`) or following (`follow`) made it. A deployment from the source by
-a person records its commit as the one tried as well, so following does not
-deploy it again.
+`openseat versions` shows each version's commit (`COMMIT`) and whether a
+person (`request`) or following (`follow`) made it (`BY`). A deployment from
+the source by a person records its commit as the one tried as well, once
+the deployment exists, so following does not deploy it again; one that is
+refused records nothing.
 
 ### When a followed commit fails
 
@@ -215,9 +232,12 @@ deploy it again.
 Either way the event `source.follow_failed` records the commit, the error
 and whether it will be tried again. When it will not and mail is on
 ([mail.md](mail.md)), the source owner gets one mail saying so, unless they
-switched mail off or are no longer the owner or a collaborator of the
-space. A followed deployment that was cancelled is not tried again and
-mails nobody. `openseat source show` shows the commit last tried, its
+switched mail off or may no longer deploy to the space. A followed
+deployment that was cancelled is not tried again and mails nobody. A
+followed deployment cut off by a restart of the Hub is a failed try like
+any other (`deploy.interrupted`), and a commit whose third try was cut off
+before its deployment existed is given up at the next poll, with the
+event and the mail. `openseat source show` shows the commit last tried, its
 tries, and whether it is given up. The next commit pushed is tried as
 usual.
 
@@ -230,7 +250,8 @@ reason kept on the source, when:
     `connection_missing`, `owner_inactive`);
 *   a person rolls the space back, or deploys an uploaded bundle to it
     (`superseded`). The next push would otherwise undo what they chose.
-    `openseat rollback` and the deployment's log say so;
+    `openseat rollback` and the deployment's log say so. A rollback that
+    is refused leaves following on;
 *   a person runs `openseat source unfollow` (`unfollowed`).
 
 Only setting the source again with `--follow` turns it back on. With
