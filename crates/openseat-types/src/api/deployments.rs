@@ -2,7 +2,7 @@
 
 use super::sources::{DeployedSource, ExpectedSource};
 use super::{ErrorBody, LogStream, Method, Phase, QueryBuilder, Route, SseFrame, Timestamp, path};
-use crate::id::{BundleId, DeploymentId, RunId, SpaceName};
+use crate::id::{BundleId, DeploymentId, ForeignBundleId, RunId, SpaceName};
 use serde::{Deserialize, Serialize};
 
 /// `POST /spaces/{name}/deployments`. `collaborator`, scope `deploy`. Body
@@ -55,6 +55,8 @@ pub fn log_path(id: DeploymentId) -> String {
 pub enum DeploymentState {
     /// Waiting for the space's deploy lock.
     Queued,
+    /// A foreign bundle is being converted (stage 3b).
+    Converting,
     Planning,
     Restoring,
     Starting,
@@ -65,8 +67,9 @@ pub enum DeploymentState {
 }
 
 impl DeploymentState {
-    pub const ALL: [DeploymentState; 8] = [
+    pub const ALL: [DeploymentState; 9] = [
         DeploymentState::Queued,
+        DeploymentState::Converting,
         DeploymentState::Planning,
         DeploymentState::Restoring,
         DeploymentState::Starting,
@@ -88,6 +91,7 @@ impl DeploymentState {
     /// and after it has ended.
     pub const fn phase(self) -> Option<Phase> {
         match self {
+            DeploymentState::Converting => Some(Phase::Convert),
             DeploymentState::Planning => Some(Phase::Plan),
             DeploymentState::Restoring => Some(Phase::Restore),
             DeploymentState::Starting => Some(Phase::Start),
@@ -101,6 +105,7 @@ impl DeploymentState {
         matches!(
             self,
             DeploymentState::Queued
+                | DeploymentState::Converting
                 | DeploymentState::Planning
                 | DeploymentState::Restoring
                 | DeploymentState::Starting
@@ -137,7 +142,15 @@ impl DeploymentTrigger {
 pub struct Deployment {
     pub id: DeploymentId,
     pub space: SpaceName,
-    pub bundle_id: BundleId,
+    /// Absent while a foreign bundle is converted, and after a conversion
+    /// that failed.
+    pub bundle_id: Option<BundleId>,
+    /// The held archive a deployment converts (stage 3b).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign_bundle_id: Option<ForeignBundleId>,
+    /// Whether the space keeps its current settings (stage 3b).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_settings: bool,
     pub state: DeploymentState,
     /// The phase it is in; for a failed deployment, the phase that failed.
     pub phase: Option<Phase>,
@@ -162,9 +175,19 @@ pub struct Deployment {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateDeployment {
-    /// The bundle to deploy. Absent when `from_source` is given.
+    /// The bundle to deploy. Absent when `from_source` or
+    /// `foreign_bundle_id` is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_id: Option<BundleId>,
+    /// A held foreign bundle to convert and deploy, in place of a bundle
+    /// (stage 3b). Only its uploader may deploy it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign_bundle_id: Option<ForeignBundleId>,
+    /// Keep the space's current settings; the project file's space-setting
+    /// tables are ignored. On a space with no active version there is
+    /// nothing to keep, and the project file's are taken (stage 3b).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_settings: bool,
     /// Deploy from the space's Git source, which must be exactly this
     /// (B7); otherwise the answer is `409` `source.changed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -284,7 +307,9 @@ mod tests {
             &Deployment {
                 id: ID.parse().unwrap(),
                 space: "sales-dashboard".parse().unwrap(),
-                bundle_id: BUNDLE.parse().unwrap(),
+                bundle_id: Some(BUNDLE.parse().unwrap()),
+                foreign_bundle_id: None,
+                keep_settings: false,
                 state: DeploymentState::Restoring,
                 phase: Some(Phase::Restore),
                 version: None,
@@ -317,7 +342,9 @@ mod tests {
             &Deployment {
                 id: ID.parse().unwrap(),
                 space: "sales-dashboard".parse().unwrap(),
-                bundle_id: BUNDLE.parse().unwrap(),
+                bundle_id: Some(BUNDLE.parse().unwrap()),
+                foreign_bundle_id: None,
+                keep_settings: false,
                 state: DeploymentState::Failed,
                 phase: Some(Phase::Restore),
                 version: None,
@@ -355,6 +382,7 @@ mod tests {
             texts,
             [
                 "queued",
+                "converting",
                 "planning",
                 "restoring",
                 "starting",
@@ -365,6 +393,7 @@ mod tests {
             ]
         );
         assert_eq!(Queued.phase(), None);
+        assert_eq!(Converting.phase(), Some(Phase::Convert));
         assert_eq!(Planning.phase(), Some(Phase::Plan));
         assert_eq!(Restoring.phase(), Some(Phase::Restore));
         assert_eq!(Starting.phase(), Some(Phase::Start));
@@ -390,6 +419,8 @@ mod tests {
                 bundle_id: Some(BUNDLE.parse().unwrap()),
                 from_source: None,
                 wait: false,
+                foreign_bundle_id: None,
+                keep_settings: false,
             },
             body.clone(),
         );
@@ -399,6 +430,8 @@ mod tests {
                 bundle_id: Some(BUNDLE.parse().unwrap()),
                 from_source: None,
                 wait: true,
+                foreign_bundle_id: None,
+                keep_settings: false,
             },
             json!({"bundle_id": BUNDLE, "wait": true}),
         );

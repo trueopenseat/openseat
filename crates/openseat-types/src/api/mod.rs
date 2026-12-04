@@ -14,11 +14,13 @@ pub mod changes;
 pub mod content_types;
 pub mod deployments;
 pub mod device;
+pub mod foreign_bundles;
 pub mod groups;
 pub mod hub_socket;
 pub mod identities;
 pub mod instances;
 pub mod integrations;
+pub mod interpreters;
 pub mod logs;
 pub mod mail;
 pub mod meta;
@@ -491,6 +493,8 @@ pub enum PrincipalKind {
 pub enum Phase {
     /// Before the deployment exists; an error of the bundle upload.
     Upload,
+    /// A foreign bundle is turned into a bundle of this Hub (stage 3b).
+    Convert,
     Plan,
     Restore,
     Start,
@@ -501,6 +505,7 @@ impl Phase {
     pub const fn as_str(self) -> &'static str {
         match self {
             Phase::Upload => "upload",
+            Phase::Convert => "convert",
             Phase::Plan => "plan",
             Phase::Restore => "restore",
             Phase::Start => "start",
@@ -820,6 +825,10 @@ pub const ROUTES: &[Route] = &[
     mail::PUT,
     mail::ME,
     mail::TEST,
+    // Stage 3b.1.
+    secrets::BATCH,
+    foreign_bundles::UPLOAD,
+    interpreters::LIST,
 ];
 
 #[cfg(test)]
@@ -865,7 +874,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 80);
+        assert_eq!(ROUTES.len(), 83);
     }
 
     #[test]

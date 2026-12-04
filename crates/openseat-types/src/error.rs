@@ -164,6 +164,18 @@ codes! {
     MailRecipientNotAllowed => "mail.recipient_not_allowed", Some(400), Caller;
     MailNotConfigured => "mail.not_configured", Some(409), Operator;
     MailNotJob => "mail.not_job", Some(409), Caller;
+    // Stage 3b, the Hub API additions.
+    SpaceNoType => "space.no_type", Some(409), Caller;
+    SpaceExternalNameTaken => "space.external_name_taken", Some(409), Caller;
+    ForeignFormatUnknown => "foreign.format_unknown", Some(400), Caller;
+    ForeignNotHeld => "foreign.not_held", Some(404), Caller;
+    // The errors of a deployment's `convert` phase (stage 3b).
+    ConnectManifestInvalid => "connect.manifest_invalid", None, Bundle;
+    ConnectModeUnsupported => "connect.mode_unsupported", None, Bundle;
+    ConnectRequirementsUnsupported => "connect.requirements_unsupported", None, Bundle;
+    ConnectResolveFailed => "connect.resolve_failed", None, Bundle;
+    ConnectLockfileMissing => "connect.lockfile_missing", None, Bundle;
+    ConnectPackageSourceUnsupported => "connect.package_source_unsupported", None, Bundle;
 }
 
 /// A text that is not one of the known codes.
@@ -246,7 +258,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 97);
+        assert_eq!(seen.len(), 107);
     }
 
     #[test]
