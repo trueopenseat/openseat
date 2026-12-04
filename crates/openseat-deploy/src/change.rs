@@ -597,6 +597,14 @@ impl<S: Store + 'static> Deployer<S> {
                     }
                 }
                 stored?;
+                self.report_schedule_change(
+                    space,
+                    &space.settings.job,
+                    &settings.job,
+                    Some(change.user_id),
+                    "rollback",
+                    None,
+                );
                 self.refresh_output(space.id).await?;
                 if let Some(environment) = target.environment_id {
                     let _ = inner.store.touch_environment(environment, self.now()).await;

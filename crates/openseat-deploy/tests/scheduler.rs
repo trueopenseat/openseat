@@ -1,0 +1,826 @@
+//! Schedules: firings started on time and once, missed firings, the clock
+//! moving either way, `concurrency`, pausing, and what a deployment or a
+//! rollback does to a schedule. The clock is the fake one, moved by hand:
+//! `advance` is time passing, `move_wall` a clock that is set.
+
+mod common;
+
+use common::*;
+use openseat_deploy::{DeployConfig, RunLimits};
+use openseat_exec::fake::RunBehaviour;
+use openseat_store::model::{Run, Space};
+use openseat_store::repo::{RunRepo, ScheduleRepo};
+use openseat_types::api::runs::{RunState, RunTrigger};
+use openseat_types::api::schedules::{ScheduleState, SetSchedule};
+use openseat_types::api::{Phase, Timestamp};
+use openseat_types::error::ErrorCode;
+use openseat_types::id::{RunId, SpaceId};
+use openseat_types::schedule::Missed;
+use openseat_types::spec::RunEnd;
+use std::time::Duration;
+
+const MINUTE: i64 = 60_000;
+const HOUR: i64 = 60 * MINUTE;
+
+fn ms(text: &str) -> i64 {
+    text.parse::<Timestamp>().unwrap().as_millis()
+}
+
+/// Sets the wall clock to `at`, as an operator or NTP would.
+fn set_wall(hub: &Hub, at: i64) {
+    hub.clock.move_wall(at - hub.now());
+}
+
+/// Lets time pass to `at` without the scheduler looking.
+fn pass_to(hub: &Hub, at: i64) {
+    let by = at - hub.now();
+    assert!(by >= 0, "time does not go back");
+    hub.clock
+        .advance(Duration::from_millis(u64::try_from(by).unwrap()));
+}
+
+fn job_project(name: &str, more: &str) -> String {
+    format!("schema_version = 1\n\n[space]\nname = \"{name}\"\ntype = \"script-bash\"\n\n{more}")
+}
+
+/// A deployed `script-bash` space with this `[job]` table.
+async fn script(hub: &Hub, name: &str, job: &str) -> Space {
+    hub.deployer.start_runner();
+    let space = hub
+        .deployer
+        .ensure_space(&name.parse().unwrap(), "script-bash", None, None, hub.user)
+        .await
+        .unwrap()
+        .0;
+    deploy(hub, space.id, name, job).await;
+    hub.reload(space.id).await
+}
+
+async fn deploy(
+    hub: &Hub,
+    space: SpaceId,
+    name: &str,
+    job: &str,
+) -> openseat_store::model::Deployment {
+    let project = job_project(name, &format!("[job]\n{job}"));
+    hub.deploy(
+        space,
+        &[("openseat.toml", &project), ("main.sh", "echo hello\n")],
+    )
+    .await
+}
+
+async fn runs(hub: &Hub, space: SpaceId) -> Vec<Run> {
+    hub.store.list_runs(space, None, 100).await.unwrap()
+}
+
+async fn ended(hub: &Hub, id: RunId) -> Run {
+    for _ in 0..4000 {
+        let run = hub.deployer.run(id).await.unwrap();
+        if run.state.is_terminal() {
+            return run;
+        }
+        hub.clock.advance(Duration::from_millis(500));
+        hub.breathe().await;
+    }
+    panic!("run {id} did not end");
+}
+
+async fn tick(hub: &Hub) -> openseat_deploy::TickReport {
+    hub.deployer.tick_schedules().await.unwrap()
+}
+
+/// The `schedule.firings_missed` events, as (count, reason).
+fn missed_events(hub: &Hub) -> Vec<(u64, String)> {
+    hub.events
+        .all()
+        .into_iter()
+        .filter(|e| e.kind == "schedule.firings_missed")
+        .map(|e| {
+            (
+                e.detail["count"].as_u64().unwrap(),
+                e.detail["reason"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_firing_starts_one_run_with_the_trigger_schedule() {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-12-01T05:50:00Z"));
+    let space = script(
+        &hub,
+        "sales-report",
+        "schedule = \"0 7 * * 1-5\"\ntimezone = \"Europe/Warsaw\"\n",
+    )
+    .await;
+    let shown = hub.deployer.schedule_of(space.id).await.unwrap();
+    assert_eq!(shown.state, ScheduleState::Active);
+    assert_eq!(shown.timezone, "Europe/Warsaw");
+    assert_eq!(shown.next.len(), 5);
+    assert_eq!(shown.next[0], "2026-12-01T07:00:00+01:00");
+    assert_eq!(shown.last, None);
+    assert!(tick(&hub).await.started.is_empty());
+    // 07:00 in Warsaw is 06:00Z; a look a few seconds later starts it.
+    pass_to(&hub, ms("2026-12-01T06:00:03Z"));
+    let report = tick(&hub).await;
+    assert_eq!(report.started.len(), 1);
+    let run = hub.deployer.run(report.started[0]).await.unwrap();
+    assert_eq!(run.trigger, RunTrigger::Schedule);
+    assert_eq!(run.scheduled_for, Some(ms("2026-12-01T06:00:00Z")));
+    assert_eq!(run.requested_by, None);
+    assert_eq!(run.version_id, space.active_version_id.unwrap());
+    // Later looks start nothing more for that firing.
+    for _ in 0..3 {
+        hub.clock.advance(Duration::from_secs(1));
+        assert!(tick(&hub).await.started.is_empty());
+    }
+    assert_eq!(ended(&hub, run.id).await.state, RunState::Succeeded);
+    assert_eq!(runs(&hub, space.id).await.len(), 1);
+    let shown = hub.deployer.schedule_of(space.id).await.unwrap();
+    let last = shown.last.unwrap();
+    assert_eq!(last.scheduled_for, "2026-12-01T07:00:00+01:00");
+    assert_eq!(last.run_id, run.id);
+    assert_eq!(shown.next[0], "2026-12-02T07:00:00+01:00");
+    assert!(missed_events(&hub).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_scheduler_task_starts_a_firing_by_itself() {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-12-01T05:59:00Z"));
+    let space = script(&hub, "nightly", "schedule = \"0 6 * * *\"\n").await;
+    hub.deployer.start_scheduler();
+    hub.breathe().await;
+    assert!(runs(&hub, space.id).await.is_empty());
+    for _ in 0..70 {
+        hub.clock.advance(Duration::from_secs(1));
+        hub.breathe().await;
+    }
+    hub.until("the scheduled run", || async {
+        !runs(&hub, space.id).await.is_empty()
+    })
+    .await;
+    let all = runs(&hub, space.id).await;
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].scheduled_for, Some(ms("2026-12-01T06:00:00Z")));
+    assert!(all[0].created_at - ms("2026-12-01T06:00:00Z") <= 10_000);
+    hub.deployer.release_runs();
+}
+
+/// The Hub is stopped across three firings of an hourly schedule and
+/// started again: a new process on the same host.
+async fn stopped_across_three(missed: &str) -> (Hub, Space) {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-12-01T06:50:00Z"));
+    let space = script(
+        &hub,
+        "hourly",
+        &format!("schedule = \"0 * * * *\"\nmissed = \"{missed}\"\n"),
+    )
+    .await;
+    tick(&hub).await;
+    hub.deployer.release_runs();
+    let host = hub.host.clone();
+    drop(hub);
+    // Stopped from 06:50 to 09:10: 07:00, 08:00 and 09:00 pass.
+    host.clock.advance(Duration::from_millis(
+        u64::try_from(2 * HOUR + 20 * MINUTE).unwrap(),
+    ));
+    let hub = Hub::on(host, config());
+    hub.deployer.resume_runs().await.unwrap();
+    hub.deployer.start_runner();
+    (hub, space)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hub_stopped_across_three_firings_with_skip_starts_nothing() {
+    let (hub, space) = stopped_across_three("skip").await;
+    let report = tick(&hub).await;
+    assert!(report.started.is_empty());
+    assert_eq!(report.missed, 3);
+    assert!(runs(&hub, space.id).await.is_empty());
+    assert_eq!(missed_events(&hub), [(3, "late".to_owned())]);
+    // The next firing is on time again.
+    pass_to(&hub, ms("2026-12-01T10:00:01Z"));
+    assert_eq!(tick(&hub).await.started.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hub_stopped_across_three_firings_with_run_once_starts_the_latest() {
+    let (hub, space) = stopped_across_three("run_once").await;
+    let report = tick(&hub).await;
+    assert_eq!(report.started.len(), 1);
+    assert_eq!(report.missed, 2);
+    let all = runs(&hub, space.id).await;
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].scheduled_for, Some(ms("2026-12-01T09:00:00Z")));
+    assert_eq!(missed_events(&hub), [(2, "late".to_owned())]);
+    assert!(tick(&hub).await.started.is_empty());
+}
+
+/// The clock is set forward across three firings while the Hub runs.
+async fn clock_forward_across_three(missed: &str) -> (Hub, Space) {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-12-01T06:50:00Z"));
+    let space = script(
+        &hub,
+        "hourly",
+        &format!("schedule = \"0 * * * *\"\nmissed = \"{missed}\"\n"),
+    )
+    .await;
+    tick(&hub).await;
+    set_wall(&hub, ms("2026-12-01T09:10:00Z"));
+    (hub, space)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clock_set_forward_across_three_firings_is_the_same_case() {
+    let (hub, space) = clock_forward_across_three("skip").await;
+    let report = tick(&hub).await;
+    assert!(report.started.is_empty());
+    assert_eq!(missed_events(&hub), [(3, "late".to_owned())]);
+    assert!(runs(&hub, space.id).await.is_empty());
+
+    let (hub, space) = clock_forward_across_three("run_once").await;
+    let report = tick(&hub).await;
+    assert_eq!(report.started.len(), 1);
+    let all = runs(&hub, space.id).await;
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].scheduled_for, Some(ms("2026-12-01T09:00:00Z")));
+    assert_eq!(missed_events(&hub), [(2, "late".to_owned())]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hub_killed_after_starting_a_firing_does_not_start_it_again() {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-12-01T06:59:00Z"));
+    let space = script(&hub, "nightly", "schedule = \"0 7 * * *\"\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    pass_to(&hub, ms("2026-12-01T07:00:02Z"));
+    let started = tick(&hub).await.started;
+    assert_eq!(started.len(), 1);
+    // Killed right after the update: nothing else of this process runs.
+    hub.deployer.release_runs();
+    let host = hub.host.clone();
+    drop(hub);
+    let hub = Hub::on(host, config());
+    hub.deployer.resume_runs().await.unwrap();
+    for _ in 0..3 {
+        assert!(tick(&hub).await.started.is_empty());
+        hub.clock.advance(Duration::from_secs(1));
+    }
+    let all = runs(&hub, space.id).await;
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].id, started[0]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_schedulers_on_one_store_start_a_firing_once() {
+    let first = Hub::new().await;
+    set_wall(&first, ms("2026-12-01T06:59:00Z"));
+    let space = script(
+        &first,
+        "nightly",
+        "schedule = \"0 7 * * *\"\nconcurrency = \"allow\"\n",
+    )
+    .await;
+    first.fake.set_run_behaviour(RunBehaviour::Hangs);
+    // A second process on the same database, as two Hubs would be.
+    let second = Hub::on(first.host.clone(), config());
+    pass_to(&first, ms("2026-12-01T07:00:01Z"));
+    for _ in 0..5 {
+        let (a, b) = tokio::join!(
+            first.deployer.tick_schedules(),
+            second.deployer.tick_schedules()
+        );
+        let started = a.unwrap().started.len() + b.unwrap().started.len();
+        assert!(started <= 1);
+    }
+    let all = runs(&first, space.id).await;
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].scheduled_for, Some(ms("2026-12-01T07:00:00Z")));
+    first.deployer.release_runs();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clock_set_back_across_a_firing_whose_run_was_deleted_starts_nothing() {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-12-01T06:59:00Z"));
+    let space = script(&hub, "nightly", "schedule = \"0 7 * * *\"\n").await;
+    pass_to(&hub, ms("2026-12-01T07:00:02Z"));
+    let started = tick(&hub).await.started;
+    assert_eq!(started.len(), 1);
+    ended(&hub, started[0]).await;
+    // Retention deletes the run's record.
+    let pruned = hub.store.prune_runs(space.id, 0, hub.now()).await.unwrap();
+    assert_eq!(pruned, started);
+    assert!(runs(&hub, space.id).await.is_empty());
+    // The clock is set back ten minutes, and time passes over 07:00 again.
+    hub.clock.move_wall(-10 * MINUTE);
+    for _ in 0..15 {
+        hub.clock.advance(Duration::from_secs(60));
+        assert!(tick(&hub).await.started.is_empty());
+    }
+    assert!(runs(&hub, space.id).await.is_empty());
+    assert!(missed_events(&hub).is_empty());
+    assert!(hub.events.last("schedule.clock_reset").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mark_two_hours_ahead_of_the_clock_is_reset_and_the_next_firing_starts() {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-12-01T06:55:00Z"));
+    let space = script(&hub, "nightly", "schedule = \"*/10 * * * *\"\n").await;
+    // The clock was two hours ahead when the mark was written.
+    hub.clock.move_wall(2 * HOUR);
+    tick(&hub).await;
+    let mark = hub.store.schedule(space.id).await.unwrap().unwrap().mark;
+    assert_eq!(mark, ms("2026-12-01T08:50:00Z"));
+    hub.clock.move_wall(-2 * HOUR);
+    let before = runs(&hub, space.id).await.len();
+    let report = tick(&hub).await;
+    assert_eq!(report.reset, 1);
+    let reset = hub.events.last("schedule.clock_reset").unwrap();
+    assert_eq!(reset.space_id, Some(space.id));
+    assert_eq!(
+        hub.store.schedule(space.id).await.unwrap().unwrap().mark,
+        hub.now()
+    );
+    // The next firing after now, 07:00, starts.
+    pass_to(&hub, ms("2026-12-01T07:00:01Z"));
+    let started = tick(&hub).await.started;
+    assert_eq!(started.len(), 1);
+    let run = hub.deployer.run(started[0]).await.unwrap();
+    assert_eq!(run.scheduled_for, Some(ms("2026-12-01T07:00:00Z")));
+    assert_eq!(runs(&hub, space.id).await.len(), before + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrency_skip_refuses_a_firing_with_an_event_and_no_run() {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-12-01T06:59:00Z"));
+    let space = script(&hub, "nightly", "schedule = \"0 7 * * *\"\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    pass_to(&hub, ms("2026-12-01T07:00:01Z"));
+    let report = tick(&hub).await;
+    assert!(report.started.is_empty());
+    assert_eq!(report.refused, 1);
+    let all = runs(&hub, space.id).await;
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].id, going.id);
+    let refused = hub.events.last("schedule.firing_refused").unwrap();
+    assert_eq!(refused.reason, Some(ErrorCode::RunAlreadyActive));
+    // The mark moved: the firing is not tried again.
+    assert_eq!(tick(&hub).await.refused, 0);
+    assert_eq!(hub.events.kinds("schedule.firing_refused").len(), 1);
+    hub.until("the run to run", || async {
+        hub.fake.running_runs().contains(&going.id)
+    })
+    .await;
+    assert!(hub.fake.end_run(going.id, RunEnd::Success, Some(0)));
+    ended(&hub, going.id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrency_queue_queues_a_firing_until_the_queue_is_full() {
+    let hub = Hub::with(DeployConfig {
+        runs: RunLimits {
+            queue: 1,
+            ..RunLimits::default()
+        },
+        ..config()
+    })
+    .await;
+    set_wall(&hub, ms("2026-12-01T06:59:00Z"));
+    let space = script(
+        &hub,
+        "nightly",
+        "schedule = \"0 7,8 * * *\"\nconcurrency = \"queue\"\n",
+    )
+    .await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let first = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    hub.until("the first run to run", || async {
+        hub.fake.running_runs().contains(&first.id)
+    })
+    .await;
+    pass_to(&hub, ms("2026-12-01T07:00:01Z"));
+    let started = tick(&hub).await.started;
+    assert_eq!(started.len(), 1);
+    let queued = hub.deployer.run(started[0]).await.unwrap();
+    assert_eq!(queued.state, RunState::Queued);
+    // The queue (one run) is full at the next firing.
+    pass_to(&hub, ms("2026-12-01T08:00:01Z"));
+    let report = tick(&hub).await;
+    assert!(report.started.is_empty());
+    let refused = hub.events.last("schedule.firing_refused").unwrap();
+    assert_eq!(refused.reason, Some(ErrorCode::RunQueueFull));
+    // The queued run starts after the first.
+    hub.fake.end_run(first.id, RunEnd::Success, Some(0));
+    ended(&hub, first.id).await;
+    hub.until("the queued run to run", || async {
+        hub.fake.running_runs().contains(&queued.id)
+    })
+    .await;
+    assert_eq!(runs(&hub, space.id).await.len(), 2);
+    hub.fake.end_run(queued.id, RunEnd::Success, Some(0));
+    ended(&hub, queued.id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_scheduled_run_is_retried_as_a_retry_without_a_firing() {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-12-01T06:59:00Z"));
+    let space = script(&hub, "nightly", "schedule = \"0 7 * * *\"\nretries = 1\n").await;
+    hub.fake.push_run_behaviour(RunBehaviour::fails(3));
+    pass_to(&hub, ms("2026-12-01T07:00:01Z"));
+    let started = tick(&hub).await.started;
+    let first = ended(&hub, started[0]).await;
+    assert_eq!(first.state, RunState::Failed, "{first:?}");
+    hub.until("the retry to be stored", || async {
+        runs(&hub, space.id).await.len() == 2
+    })
+    .await;
+    let all = runs(&hub, space.id).await;
+    let retry = &all[0];
+    assert_eq!(retry.trigger, RunTrigger::Retry);
+    assert_eq!(retry.retry_of, Some(started[0]));
+    assert_eq!(retry.scheduled_for, None);
+    assert_eq!(all[1].scheduled_for, Some(ms("2026-12-01T07:00:00Z")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_schedule_fires_nothing_and_makes_nothing_up_after_resuming() {
+    for missed in [Missed::Skip, Missed::RunOnce] {
+        let hub = Hub::new().await;
+        set_wall(&hub, ms("2026-12-01T06:50:00Z"));
+        let space = script(
+            &hub,
+            "hourly",
+            &format!(
+                "schedule = \"0 * * * *\"\nmissed = \"{}\"\n",
+                missed.as_str()
+            ),
+        )
+        .await;
+        let shown = hub.deployer.pause_schedule(space.id, true).await.unwrap();
+        assert_eq!(shown.state, ScheduleState::Paused);
+        for hour in ["07", "08", "09"] {
+            pass_to(&hub, ms(&format!("2026-12-01T{hour}:00:01Z")));
+            assert!(tick(&hub).await.started.is_empty());
+        }
+        pass_to(&hub, ms("2026-12-01T09:30:00Z"));
+        let shown = hub.deployer.pause_schedule(space.id, false).await.unwrap();
+        assert_eq!(shown.state, ScheduleState::Active);
+        let report = tick(&hub).await;
+        assert!(report.started.is_empty(), "{missed:?}");
+        assert!(runs(&hub, space.id).await.is_empty());
+        // Firings while paused leave no event.
+        assert!(missed_events(&hub).is_empty());
+        // A deployment does not change `paused`, and the next firing
+        // after resuming starts.
+        pass_to(&hub, ms("2026-12-01T10:00:01Z"));
+        assert_eq!(tick(&hub).await.started.len(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_keeps_a_pause() {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-12-01T06:50:00Z"));
+    let space = script(&hub, "hourly", "schedule = \"0 * * * *\"\n").await;
+    hub.deployer.pause_schedule(space.id, true).await.unwrap();
+    deploy(&hub, space.id, "hourly", "schedule = \"0 * * * *\"\n").await;
+    assert_eq!(
+        hub.deployer.schedule_of(space.id).await.unwrap().state,
+        ScheduleState::Paused
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_schedule_without_an_active_version_waits_and_starts_no_earlier_firing() {
+    let hub = Hub::new().await;
+    hub.deployer.start_runner();
+    set_wall(&hub, ms("2026-12-01T06:50:00Z"));
+    let space = hub
+        .deployer
+        .ensure_space(
+            &"nightly".parse().unwrap(),
+            "script-bash",
+            None,
+            None,
+            hub.user,
+        )
+        .await
+        .unwrap()
+        .0;
+    let shown = hub
+        .deployer
+        .set_schedule(
+            space.id,
+            hub.user,
+            &SetSchedule {
+                schedule: "0 * * * *".into(),
+                timezone: None,
+                missed: Some(Missed::RunOnce),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(shown.state, ScheduleState::Waiting);
+    pass_to(&hub, ms("2026-12-01T07:00:01Z"));
+    assert!(tick(&hub).await.started.is_empty());
+    assert_eq!(missed_events(&hub), [(1, "no_version".to_owned())]);
+    pass_to(&hub, ms("2026-12-01T07:30:00Z"));
+    // The first deployment brings the project file's schedule, the same.
+    deploy(
+        &hub,
+        space.id,
+        "nightly",
+        "schedule = \"0 * * * *\"\nmissed = \"run_once\"\n",
+    )
+    .await;
+    assert_eq!(
+        hub.deployer.schedule_of(space.id).await.unwrap().state,
+        ScheduleState::Active
+    );
+    assert!(tick(&hub).await.started.is_empty());
+    assert!(runs(&hub, space.id).await.is_empty());
+    pass_to(&hub, ms("2026-12-01T08:00:01Z"));
+    let started = tick(&hub).await.started;
+    assert_eq!(started.len(), 1);
+    assert_eq!(
+        hub.deployer.run(started[0]).await.unwrap().scheduled_for,
+        Some(ms("2026-12-01T08:00:00Z"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_or_rollback_that_changes_the_schedule_says_so() {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-12-01T06:00:00Z"));
+    let space = script(&hub, "nightly", "schedule = \"0 7 * * *\"\n").await;
+    let changed = hub.events.kinds("schedule.changed");
+    assert_eq!(changed.len(), 1, "the first deployment sets it");
+    let mark = hub.store.schedule(space.id).await.unwrap().unwrap().mark;
+
+    // The same schedule: no event, and the mark stays.
+    hub.clock.advance(Duration::from_secs(60));
+    let same = deploy(&hub, space.id, "nightly", "schedule = \"0  7 * * *\"\n").await;
+    assert_eq!(hub.events.kinds("schedule.changed").len(), 1);
+    assert!(
+        !hub.log_lines(same.id)
+            .iter()
+            .any(|l| l.contains("schedule"))
+    );
+    assert_eq!(
+        hub.store.schedule(space.id).await.unwrap().unwrap().mark,
+        mark
+    );
+
+    // No schedule in the project file: a line in the log and the event.
+    hub.clock.advance(Duration::from_secs(60));
+    let removed = deploy(&hub, space.id, "nightly", "").await;
+    let lines = hub.log_lines(removed.id);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("removes the schedule") && l.contains("0 7 * * *")),
+        "{lines:?}"
+    );
+    let event = hub.events.last("schedule.changed").unwrap();
+    assert_eq!(event.actor_id, Some(hub.user));
+    assert_eq!(event.detail["old"]["schedule"], "0 7 * * *");
+    assert!(event.detail["new"].is_null());
+    assert_eq!(event.detail["by"], "deployment");
+    assert!(hub.store.schedule(space.id).await.unwrap().is_none());
+
+    // A rollback to the version with the schedule brings it back.
+    let change = hub
+        .deployer
+        .activate_version(space.id, hub.user, 1, false)
+        .await
+        .unwrap();
+    hub.succeeded(&change).await;
+    let event = hub.events.last("schedule.changed").unwrap();
+    assert_eq!(event.detail["by"], "rollback");
+    assert_eq!(event.detail["new"]["schedule"], "0 7 * * *");
+    assert!(hub.store.schedule(space.id).await.unwrap().is_some());
+    assert_eq!(hub.events.kinds("schedule.changed").len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_schedule_that_breaks_a_rule_fails_the_deployment() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    for (job, code) in [
+        ("schedule = \"0 7 * * * *\"\n", ErrorCode::ScheduleInvalid),
+        ("schedule = \"0 24 * * *\"\n", ErrorCode::ScheduleInvalid),
+        (
+            "schedule = \"0 7 * * *\"\ntimezone = \"Mars/Olympus\"\n",
+            ErrorCode::ScheduleInvalid,
+        ),
+        ("schedule = \"* * * * *\"\n", ErrorCode::ScheduleTooFrequent),
+    ] {
+        let project = job_project("nightly", &format!("[job]\n{job}"));
+        let begun = hub
+            .begin(
+                space.id,
+                &[("openseat.toml", &project), ("main.sh", "echo\n")],
+            )
+            .await;
+        let ended = hub.finish(begun.id).await;
+        hub.assert_failed(&ended, code, Phase::Plan).await;
+    }
+    deploy(&hub, space.id, "nightly", "schedule = \"*/7 * * * *\"\n").await;
+
+    // A service cannot have one.
+    let service = hub.space("api").await;
+    let project = "schema_version = 1\n[space]\nname = \"api\"\ntype = \"fastapi\"\n\
+                   [job]\nschedule = \"0 7 * * *\"\n";
+    let begun = hub
+        .begin(service.id, &fastapi_files(project, "app = None\n"))
+        .await;
+    let ended = hub.finish(begun.id).await;
+    hub.assert_failed(&ended, ErrorCode::ScheduleNotJob, Phase::Plan)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_api_sets_clears_and_refuses_schedules() {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-11-30T12:00:00Z"));
+    let space = script(&hub, "sales-report", "").await;
+    let set = |schedule: &str, timezone: Option<&str>| SetSchedule {
+        schedule: schedule.into(),
+        timezone: timezone.map(str::to_owned),
+        missed: None,
+    };
+    assert_eq!(
+        hub.deployer.schedule_of(space.id).await.unwrap_err().code,
+        ErrorCode::ScheduleNotSet
+    );
+    assert_eq!(
+        hub.deployer
+            .clear_schedule(space.id, hub.user)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::ScheduleNotSet
+    );
+    assert_eq!(
+        hub.deployer
+            .pause_schedule(space.id, true)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::ScheduleNotSet
+    );
+    let shown = hub
+        .deployer
+        .set_schedule(
+            space.id,
+            hub.user,
+            &set("0 7 * * 1-5", Some("europe/warsaw")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(shown.timezone, "Europe/Warsaw");
+    assert_eq!(
+        shown.next,
+        [
+            "2026-12-01T07:00:00+01:00",
+            "2026-12-02T07:00:00+01:00",
+            "2026-12-03T07:00:00+01:00",
+            "2026-12-04T07:00:00+01:00",
+            "2026-12-07T07:00:00+01:00",
+        ]
+    );
+    assert_eq!(
+        hub.reload(space.id).await.settings.job.timezone.as_deref(),
+        Some("Europe/Warsaw")
+    );
+    for (bad, code) in [
+        (set("0 7 * * * *", None), ErrorCode::ScheduleInvalid),
+        (set("0 7 32 * *", None), ErrorCode::ScheduleInvalid),
+        (
+            set("0 7 * * *", Some("Nowhere")),
+            ErrorCode::ScheduleInvalid,
+        ),
+        (set("* * * * *", None), ErrorCode::ScheduleTooFrequent),
+    ] {
+        let e = hub
+            .deployer
+            .set_schedule(space.id, hub.user, &bad)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, code, "{bad:?}");
+    }
+    hub.deployer
+        .set_schedule(space.id, hub.user, &set("*/7 * * * *", None))
+        .await
+        .unwrap();
+    hub.deployer
+        .clear_schedule(space.id, hub.user)
+        .await
+        .unwrap();
+    assert!(hub.store.schedule(space.id).await.unwrap().is_none());
+    let service = hub.space("api").await;
+    assert_eq!(
+        hub.deployer
+            .set_schedule(service.id, hub.user, &set("0 7 * * *", None))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::ScheduleNotJob
+    );
+}
+
+/// The firings from `from` to `to`, looked at every thirty seconds.
+async fn fired_over(hub: &Hub, space: SpaceId, from: &str, to: &str) -> Vec<i64> {
+    set_wall(hub, ms(from));
+    let end = ms(to);
+    while hub.now() < end {
+        hub.clock.advance(Duration::from_secs(30));
+        tick(hub).await;
+    }
+    let mut at: Vec<i64> = runs(hub, space)
+        .await
+        .into_iter()
+        .filter_map(|r| r.scheduled_for)
+        .collect();
+    at.sort_unstable();
+    at
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clock_changes_fire_a_fixed_time_once_and_an_interval_in_real_time() {
+    // Warsaw goes forward on 29 March 2026 at 02:00 (01:00Z) and back on
+    // 25 October at 03:00 (01:00Z).
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-03-28T20:00:00Z"));
+    let daily = script(
+        &hub,
+        "daily",
+        "schedule = \"30 2 * * *\"\ntimezone = \"Europe/Warsaw\"\nmissed = \"run_once\"\n",
+    )
+    .await;
+    // Forward: once, at 03:00+02:00, the first instant after the gap.
+    let at = fired_over(
+        &hub,
+        daily.id,
+        "2026-03-28T22:00:00Z",
+        "2026-03-29T04:00:00Z",
+    )
+    .await;
+    assert_eq!(at, [ms("2026-03-29T01:00:00Z")]);
+
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-10-24T20:00:00Z"));
+    let daily = script(
+        &hub,
+        "daily",
+        "schedule = \"30 2 * * *\"\ntimezone = \"Europe/Warsaw\"\n",
+    )
+    .await;
+    // Back: once, at the first 02:30.
+    let at = fired_over(
+        &hub,
+        daily.id,
+        "2026-10-24T22:00:00Z",
+        "2026-10-25T04:00:00Z",
+    )
+    .await;
+    assert_eq!(at, [ms("2026-10-25T00:30:00Z")]);
+
+    // Every fifteen minutes: four in every real hour, on both days.
+    for (day_from, day_to) in [
+        ("2026-03-28T22:00:00Z", "2026-03-29T03:00:00Z"),
+        ("2026-10-24T22:00:00Z", "2026-10-25T03:00:00Z"),
+    ] {
+        let hub = Hub::new().await;
+        set_wall(&hub, ms(day_from));
+        let space = script(
+            &hub,
+            "often",
+            "schedule = \"*/15 * * * *\"\ntimezone = \"Europe/Warsaw\"\nconcurrency = \"allow\"\n",
+        )
+        .await;
+        let at = fired_over(&hub, space.id, day_from, day_to).await;
+        assert_eq!(at.len(), 20, "{day_from}");
+        for pair in at.windows(2) {
+            assert_eq!(pair[1] - pair[0], 15 * MINUTE, "{day_from}");
+        }
+    }
+}

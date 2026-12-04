@@ -29,7 +29,7 @@ use openseat_types::id::{
 };
 use openseat_types::plan::{PLAN_VERSION, VersionPlan};
 use openseat_types::project::{self, ProjectFile, Visibility};
-use openseat_types::settings::EffectiveSettings;
+use openseat_types::settings::{EffectiveSettings, SettingsFor, SpaceSettings, check_schedule};
 use serde_json::json;
 use std::future::Future;
 use std::sync::Arc;
@@ -816,6 +816,22 @@ impl<S: Store + 'static> Deployer<S> {
             }
             VersionPlan::Job(job) => self.resolve_job(&project.settings(), &job.defaults),
         };
+        // A schedule is checked where it is set, here and in the API: its
+        // grammar, zone, that it fires, and the daily limit.
+        let decided = decided.and_then(|settings| {
+            let kind = if plan.is_job() {
+                SettingsFor::Job
+            } else {
+                SettingsFor::Service
+            };
+            check_schedule(
+                kind,
+                &project.settings().job,
+                &inner.config.operator_limits,
+                self.now(),
+            )?;
+            Ok(settings)
+        });
         let settings = decided.map_err(|mut e| {
             if e.code == ErrorCode::SettingsInvalid {
                 e = Error::new(
@@ -1243,7 +1259,7 @@ impl<S: Store + 'static> Deployer<S> {
                 environment_id: restored.environment_id,
                 interpreter_version: restored.interpreter_version(),
                 interpreter_path: restored.interpreter_path(),
-                settings: planned.project.settings(),
+                settings: own_settings(planned),
             })
             .await?;
         if version.number != started.number {
@@ -1255,11 +1271,13 @@ impl<S: Store + 'static> Deployer<S> {
         }
 
         let mut switched = false;
+        let mut before = self.space(space_id).await?;
         for _ in 0..CAS_ATTEMPTS {
             let mut space = self.space(space_id).await?;
+            before = space.clone();
             space.active_version_id = Some(version.id);
             // A deployment takes the space's settings from the project file.
-            space.settings = planned.project.settings();
+            space.settings = own_settings(planned);
             if let Some(title) = &planned.project.space.title {
                 space.title = Some(title.clone());
             }
@@ -1290,6 +1308,14 @@ impl<S: Store + 'static> Deployer<S> {
         if !switched {
             return Err(StoreError::Conflict.into());
         }
+        self.report_schedule_change(
+            &before,
+            &before.settings.job,
+            &own_settings(planned).job,
+            Some(run.row.user_id),
+            "deployment",
+            Some(&run.log),
+        );
         if let Some(environment) = restored.environment_id {
             inner
                 .store
@@ -1503,6 +1529,14 @@ impl<S: Store + 'static> Deployer<S> {
         };
         Ok(inner.environments.platform_changed(&environment.key) == Some(true))
     }
+}
+
+/// The settings of the project file as the space keeps them: a schedule
+/// written canonically.
+fn own_settings(planned: &Planned) -> SpaceSettings {
+    let mut settings = planned.project.settings();
+    settings.job = settings.job.with_canonical_schedule();
+    settings
 }
 
 fn read_dir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
