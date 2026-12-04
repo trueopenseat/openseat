@@ -1038,6 +1038,11 @@ Departures from the specification:
 - A Hub whose mail settings cannot be used starts with mail off and says
   why in its log.
 
+### Stage 3a, milestone 2: changed after its review
+
+- An address may no longer hold `%` or `!` before its `@`: some servers
+  relay a mail on to another address with them (`mail.invalid`).
+
 ### Stage 3a, milestone 1: the scheduler
 
 - A script or a document can run on a schedule: `schedule`, `timezone`

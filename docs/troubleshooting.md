@@ -1068,7 +1068,7 @@ table.
 HTTP 400. Fault: caller.
 
 An entry of a mail list is neither `owner`, `collaborators` nor `viewers`
-and not one plain address: letters, digits and `._%+-`, an `@` and a
+and not one plain address: letters, digits and `._+-`, an `@` and a
 domain. A display name, quotes, a comment, an address in brackets or a
 line break is refused. A list may hold at most 20 addresses. See
 [mail](mail.md).

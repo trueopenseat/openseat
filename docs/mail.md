@@ -88,9 +88,11 @@ Each list holds entries:
 
 *   `on_success` is used for a run that `succeeded`; `on_failure` for one
     that `failed`, `timed_out` or was `lost`.
-*   An address is one plain address: letters, digits and `._%+-`, an `@`,
-    and a domain. No name, quotes, comments or line breaks
-    (`mail.invalid`). Its domain must be in `email.allowed_domains`,
+*   An address is one plain address: letters, digits and `._+-`, an `@`,
+    and a domain. No name, quotes, comments or line breaks, and no `%` or
+    `!`, with which some servers pass a mail on to another address
+    (`mail.invalid`). An account's own address that breaks this rule gets
+    no mail. Its domain must be in `email.allowed_domains`,
     exactly: a subdomain is not allowed unless it is listed
     (`mail.recipient_not_allowed`). At most 20 addresses per list.
 *   A space visible to all users, or public, does not make every user a
