@@ -181,6 +181,14 @@ impl<S: Store + 'static> Deployer<S> {
         };
         inner.store.insert_change(&change).await?;
         let change = inner.store.change(change.id).await?.unwrap_or(change);
+        // The next push would undo a rollback. Following stops once the
+        // rollback is accepted, before it runs: one that is refused leaves
+        // following as it was.
+        if kind == ChangeKind::Rollback
+            && let Err(e) = self.follow_superseded(space, user).await
+        {
+            tracing::warn!(%space, "following could not be stopped: {e}");
+        }
         let (done_tx, done_rx) = watch::channel(false);
         {
             let mut known = locked(&inner.changes);
@@ -985,8 +993,6 @@ impl<S: Store + 'static> Deployer<S> {
                     ),
                 )
             })?;
-        // The next push would undo the rollback.
-        self.follow_superseded(space_id, user).await?;
         self.begin_change(
             space_id,
             user,
