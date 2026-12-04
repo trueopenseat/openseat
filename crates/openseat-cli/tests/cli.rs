@@ -13,7 +13,7 @@ use openseat_types::api::deployments::{
     CreateDeployment, Deployment, DeploymentLogEvent, DeploymentState, LineEvent, PhaseEvent,
     PhaseStatus, ResultEvent,
 };
-use openseat_types::api::secrets::{PutSecret, SecretSummary};
+use openseat_types::api::secrets::{PutSecret, SecretBatch, SecretSummary};
 use openseat_types::api::spaces::{
     CreateSpace, Space, SpaceKind, SpaceState, SpaceSummary, UpdateSpace,
 };
@@ -58,7 +58,8 @@ fn space(revision: i64, active_version: Option<u32>) -> Space {
         id: SpaceId::new(),
         name: "demo".parse().unwrap(),
         content_type: "fastapi".into(),
-        kind: SpaceKind::Service,
+        kind: Some(SpaceKind::Service),
+        external: None,
         title: None,
         owner: "alice".into(),
         visibility: Visibility::Private,
@@ -948,7 +949,9 @@ fn deploy_mock(
     let deployment = move |state: DeploymentState, error: Option<ErrorBody>| Deployment {
         id,
         space: "demo".parse().unwrap(),
-        bundle_id,
+        bundle_id: Some(bundle_id),
+        foreign_bundle_id: None,
+        keep_settings: false,
         run_id: None,
         source: None,
         state,
@@ -1483,6 +1486,46 @@ fn a_secret_is_read_from_standard_input_and_never_shown_or_passed_as_an_argument
 }
 
 #[test]
+fn several_secrets_are_set_in_one_change_one_line_each() {
+    let id = ChangeId::new();
+    let mock = Mock::start(move |r| {
+        if r.is("PUT", "/api/v1/spaces/demo/secrets") {
+            let request: SecretBatch = r.json();
+            assert_eq!(request.set.len(), 2);
+            assert_eq!(request.set["API_KEY"], SECRET_VALUE);
+            assert_eq!(request.set["TOKEN"], "second");
+            assert!(request.unset.is_empty() && !request.force);
+            return json(202, &change(id, ChangeKind::Secrets, ChangeState::Starting));
+        }
+        if r.is("GET", &format!("/api/v1/changes/{id}")) {
+            return json(
+                200,
+                &change(id, ChangeKind::Secrets, ChangeState::Succeeded),
+            );
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["secrets", "set", "API_KEY", "TOKEN", "-s", "demo"]),
+        &format!("{SECRET_VALUE}\nsecond\n"),
+    )
+    .expect(0);
+    assert!(!ran.all().contains(SECRET_VALUE), "{ran:#?}");
+    assert!(ran.stdout.contains("API_KEY, TOKEN are set"), "{ran:#?}");
+    // One line short is refused before anything is sent.
+    let before = mock.requests().len();
+    run(
+        home.signed_in(&mock)
+            .args(["secrets", "set", "API_KEY", "TOKEN", "-s", "demo"]),
+        "only-one\n",
+    )
+    .expect(2);
+    assert_eq!(mock.requests().len(), before);
+}
+
+#[test]
 fn lists_follow_every_page_and_print_the_api_types() {
     let versions: Vec<Version> = (1..=3)
         .rev()
@@ -1521,6 +1564,7 @@ fn lists_follow_every_page_and_print_the_api_types() {
                     name: s.name,
                     content_type: s.content_type,
                     kind: s.kind,
+                    external: None,
                     title: None,
                     owner: s.owner,
                     visibility: s.visibility,

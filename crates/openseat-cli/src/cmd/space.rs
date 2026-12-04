@@ -12,7 +12,7 @@ use openseat_types::api::logs::{
     EventsQuery, LogLine, LogLines, LogsQuery, SpaceEvent, events_path, logs_path,
 };
 use openseat_types::api::secrets::{
-    DeleteSecretQuery, PutSecret, SecretSummary, secret_path, secrets_path,
+    DeleteSecretQuery, PutSecret, SecretBatch, SecretSummary, secret_path, secrets_path,
 };
 use openseat_types::api::spaces::{
     self, Space, SpaceKind, SpaceListQuery, SpaceState, SpaceSummary, SpaceUpdated, UpdateSpace,
@@ -151,7 +151,7 @@ pub fn status(ctx: &Ctx, args: StatusArgs) -> Result<()> {
         Err(Failure::Api(body)) if body.code == ErrorCode::AuthForbidden => None,
         Err(other) => return Err(other),
     };
-    let schedule = if space.kind == SpaceKind::Job {
+    let schedule = if space.kind == Some(SpaceKind::Job) {
         schedule_if_any(&client, &name)
     } else {
         None
@@ -162,7 +162,18 @@ pub fn status(ctx: &Ctx, args: StatusArgs) -> Result<()> {
         if let Some(title) = &space.title {
             println!("title:    {}", output::clean(title));
         }
-        println!("type:     {}", output::clean(&space.content_type));
+        if space.kind.is_some() {
+            println!("type:     {}", output::clean(&space.content_type));
+        } else {
+            println!("type:     none yet; the first deployment gives it one");
+        }
+        if let Some(external) = &space.external {
+            println!(
+                "external: {} (id {})",
+                output::clean(&external.name),
+                external.id
+            );
+        }
         if space.type_missing {
             println!(
                 "          The server no longer has this content type. The space keeps running; \
@@ -174,7 +185,7 @@ pub fn status(ctx: &Ctx, args: StatusArgs) -> Result<()> {
             println!("next try: {at}");
         }
         println!("version:  {}", opt(space.active_version.as_ref()));
-        if space.kind == SpaceKind::Job {
+        if space.kind == Some(SpaceKind::Job) {
             match &space.current_output {
                 Some(current) => println!(
                     "output:   of run {} (version {})",
@@ -210,7 +221,7 @@ pub fn status(ctx: &Ctx, args: StatusArgs) -> Result<()> {
         println!("access:   {}", word(&space.visibility));
         match &instances {
             // A script or a document has no instances, ever.
-            Some(_) if space.kind == SpaceKind::Job => {
+            Some(_) if space.kind == Some(SpaceKind::Job) => {
                 println!("\nSee its runs with `openseat runs {}`.", space.name);
             }
             Some(list) if list.is_empty() => println!("\nNo instances."),
@@ -832,10 +843,12 @@ enum SecretsCommand {
     List(SpaceArg),
     /// Set a secret. The value is read from standard input, or asked for
     /// without echo; it is never an argument, where other users of this
-    /// machine could see it.
+    /// machine could see it. With several names, all are set in one
+    /// change; from standard input, one line holds each value, in order.
     Set {
-        /// The variable's name.
-        name: String,
+        /// The variables' names.
+        #[arg(required = true, value_name = "NAME", value_parser = secret_name)]
+        names: Vec<String>,
         #[command(flatten)]
         space: SpaceArg,
         #[command(flatten)]
@@ -857,6 +870,24 @@ enum SecretsCommand {
     },
 }
 
+/// A name that is no variable name is a usage error, so that a value given
+/// by mistake as an argument is refused before anything is sent.
+fn secret_name(name: &str) -> std::result::Result<String, String> {
+    // Only the shape: the Hub's other rules, such as reserved names, are
+    // checked later with their own error.
+    let well_formed = name.bytes().next().is_some_and(|b| !b.is_ascii_digit())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if well_formed {
+        Ok(name.to_owned())
+    } else {
+        Err(
+            "not a variable name: use letters, digits and `_`, not starting with a digit; \
+             a value is never an argument"
+                .to_owned(),
+        )
+    }
+}
+
 fn read_secret_value(name: &str) -> Result<String> {
     let value = if std::io::stdin().is_terminal() {
         prompt_secret(&format!("Value of {name}: "))?
@@ -876,6 +907,80 @@ fn read_secret_value(name: &str) -> Result<String> {
         ));
     }
     Ok(value)
+}
+
+/// The values of several secrets: asked for one by one at a terminal,
+/// else one line each from standard input.
+fn read_secret_values(names: &[String]) -> Result<Vec<String>> {
+    let values = if std::io::stdin().is_terminal() {
+        let mut values = Vec::with_capacity(names.len());
+        for name in names {
+            values.push(prompt_secret(&format!("Value of {name}: "))?);
+        }
+        values
+    } else {
+        let mut text = String::new();
+        std::io::stdin().read_to_string(&mut text).map_err(|e| {
+            Failure::usage(format!("cannot read the values from standard input: {e}"))
+        })?;
+        let lines: Vec<String> = text
+            .lines()
+            .map(|line| line.strip_suffix('\r').unwrap_or(line).to_owned())
+            .collect();
+        if lines.len() != names.len() {
+            return Err(Failure::usage(format!(
+                "standard input has {} lines and {} names were given; give one line for each value",
+                lines.len(),
+                names.len()
+            )));
+        }
+        lines
+    };
+    if let Some((name, _)) = names.iter().zip(&values).find(|(_, v)| v.is_empty()) {
+        return Err(Failure::usage(format!(
+            "the value of {name} is empty; to remove a secret use `openseat secrets unset`"
+        )));
+    }
+    Ok(values)
+}
+
+/// Sets several secrets in one change, with the batch of stage 3b.
+fn set_secrets(
+    ctx: &Ctx,
+    space: &SpaceName,
+    names: &[String],
+    force: bool,
+    wait: &WaitArg,
+) -> Result<()> {
+    for name in names {
+        check_env_name(name)?;
+    }
+    let mut seen = HashSet::new();
+    if let Some(twice) = names.iter().find(|n| !seen.insert(n.as_str())) {
+        return Err(Failure::usage(format!("{twice} is named twice")));
+    }
+    let values = read_secret_values(names)?;
+    let client = ctx.client()?;
+    let change: Change = client.call(
+        Method::Put,
+        &secrets_path(space),
+        &SecretBatch {
+            set: names.iter().cloned().zip(values).collect(),
+            unset: Vec::new(),
+            force,
+        },
+        None,
+    )?;
+    finish_change(
+        ctx,
+        &client,
+        change,
+        wait,
+        &format!(
+            "Secrets {} are set; the instances were replaced.",
+            names.join(", ")
+        ),
+    )
 }
 
 pub fn secrets(ctx: &Ctx, args: SecretsArgs) -> Result<()> {
@@ -904,12 +1009,16 @@ pub fn secrets(ctx: &Ctx, args: SecretsArgs) -> Result<()> {
             Ok(())
         }
         SecretsCommand::Set {
-            name: secret,
+            names,
             space,
             force,
             wait,
         } => {
             let name = space.name()?;
+            if names.len() > 1 {
+                return set_secrets(ctx, &name, &names, force.force, &wait);
+            }
+            let secret = names[0].clone();
             check_env_name(&secret)?;
             let value = read_secret_value(&secret)?;
             let client = ctx.client()?;
