@@ -177,6 +177,47 @@ impl SqliteStore {
         pool.close().await;
         read
     }
+
+    /// How many enabled accounts of the database at `path` have an email
+    /// address that is not verified, and so get no mail unless the
+    /// operator allows it. Read as [`Self::read_provider_facts`] reads; 0
+    /// for a database that does not exist or that an older release left.
+    pub async fn count_unverified_addresses(path: &std::path::Path) -> StoreResult<u64> {
+        if !path.is_file() {
+            return Ok(0);
+        }
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(map_error)?;
+        let read = async {
+            let has_column: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pragma_table_info('users') WHERE name = 'email_verified'",
+            )
+            .fetch_one(&pool)
+            .await
+            .map_err(map_error)?;
+            if has_column == 0 {
+                return Ok(0);
+            }
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM users
+                 WHERE email IS NOT NULL AND email_verified = 0 AND disabled = 0",
+            )
+            .fetch_one(&pool)
+            .await
+            .map_err(map_error)?;
+            Ok(u64::try_from(count).unwrap_or(0))
+        }
+        .await;
+        pool.close().await;
+        read
+    }
 }
 
 impl ProviderRepo for SqliteStore {

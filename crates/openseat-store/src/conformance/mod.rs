@@ -110,6 +110,7 @@ pub(crate) fn user(name: &str) -> User {
         otp_expires_at: None,
         disabled: false,
         mail_off: false,
+        email_verified: true,
     }
 }
 

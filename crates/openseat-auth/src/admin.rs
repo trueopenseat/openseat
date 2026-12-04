@@ -146,6 +146,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let was_admin = user.role == ServerRole::Admin && !user.disabled;
         let was_disabled = user.disabled;
         if let Some(email) = change.email.clone() {
+            // An address an administrator sets counts as verified.
+            user.email_verified = email.is_some();
             user.email = email;
         }
         if let Some(role) = change.role {

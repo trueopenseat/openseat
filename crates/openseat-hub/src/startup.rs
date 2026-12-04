@@ -461,9 +461,10 @@ pub async fn build_with_clocks(
     if let Some(sender) = sender {
         deployer.set_mail(openseat_deploy::MailParts {
             sender,
-            recipients: Arc::new(openseat_auth::recipients::StoreRecipients::new(Arc::new(
-                store.clone(),
-            ))),
+            recipients: Arc::new(
+                openseat_auth::recipients::StoreRecipients::new(Arc::new(store.clone()))
+                    .with_unverified(config.email.unverified_addresses),
+            ),
             compose: Arc::new(openseat_mail::compose),
             hub_host: config.server.hub_host.clone(),
             allowed_domains: config.email.allowed_domains.clone(),

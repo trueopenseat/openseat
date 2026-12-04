@@ -380,6 +380,7 @@ impl Hub {
             otp_expires_at: None,
             disabled: false,
             mail_off: false,
+            email_verified: true,
         };
         store.insert_user(&user).await.unwrap();
         let keys = Arc::new(Keys::load_or_create(&dir.path().join("keys")).unwrap());

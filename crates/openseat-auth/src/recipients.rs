@@ -5,7 +5,9 @@
 //! users the space's access rules name with that role, directly or through
 //! a group, by [`named_role`]. Being an `admin`, or a space visible to all
 //! users or public, makes nobody a recipient. Only enabled accounts with a
-//! valid address that have not switched mail off are named.
+//! valid address that have not switched mail off are named, and only at a
+//! verified address unless the operator allows the others
+//! (`email.unverified_addresses`).
 
 use crate::access::named_role;
 use crate::db;
@@ -21,11 +23,34 @@ use std::sync::Arc;
 /// [`Recipients`] over the Hub's database.
 pub struct StoreRecipients<S> {
     store: Arc<S>,
+    unverified: bool,
 }
 
 impl<S: Store> StoreRecipients<S> {
+    /// Names users at verified addresses only.
     pub fn new(store: Arc<S>) -> Self {
-        Self { store }
+        Self {
+            store,
+            unverified: false,
+        }
+    }
+
+    /// With `true`, names users at addresses that are not verified too.
+    pub fn with_unverified(mut self, unverified: bool) -> Self {
+        self.unverified = unverified;
+        self
+    }
+
+    /// The user as a recipient, if they may get mail.
+    fn recipient(&self, user: &User) -> Option<Recipient> {
+        if user.disabled || user.mail_off || !(user.email_verified || self.unverified) {
+            return None;
+        }
+        let address = Address::parse(user.email.as_deref()?).ok()?;
+        Some(Recipient {
+            user: user.id,
+            address,
+        })
     }
 
     async fn resolve_now(&self, space: SpaceId, role: MailRole) -> Result<Vec<Recipient>> {
@@ -34,7 +59,11 @@ impl<S: Store> StoreRecipients<S> {
         };
         if role == MailRole::Owner {
             let owner = self.store.user(space.owner_id).await.map_err(db)?;
-            return Ok(owner.as_ref().and_then(recipient).into_iter().collect());
+            return Ok(owner
+                .as_ref()
+                .and_then(|u| self.recipient(u))
+                .into_iter()
+                .collect());
         }
         let rules = self.store.list_access_rules(space.id).await.map_err(db)?;
         // Every user a rule names, with the groups through which it does.
@@ -71,7 +100,7 @@ impl<S: Store> StoreRecipients<S> {
             .filter(|(user, groups)| {
                 named_role(user.id, user.role, groups, &rules).is_some_and(wanted)
             })
-            .filter_map(|(user, _)| recipient(user).map(|r| (user.name.clone(), r)))
+            .filter_map(|(user, _)| self.recipient(user).map(|r| (user.name.clone(), r)))
             .collect();
         found.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(found.into_iter().map(|(_, r)| r).collect())
@@ -88,18 +117,6 @@ impl<S: Store> StoreRecipients<S> {
                     .is_some_and(|email| email.to_lowercase() == key)
         }))
     }
-}
-
-/// The user as a recipient, if they may get mail.
-fn recipient(user: &User) -> Option<Recipient> {
-    if user.disabled || user.mail_off {
-        return None;
-    }
-    let address = Address::parse(user.email.as_deref()?).ok()?;
-    Some(Recipient {
-        user: user.id,
-        address,
-    })
 }
 
 impl<S: Store> Recipients for StoreRecipients<S> {
@@ -155,6 +172,10 @@ mod tests {
         let mut gone = with_address(&hub, "dora", ServerRole::Publisher).await;
         gone.disabled = true;
         hub.store.update_user(&gone).await.unwrap();
+        // An address the provider did not say it verified.
+        let mut unsure = with_address(&hub, "uma", ServerRole::Publisher).await;
+        unsure.email_verified = false;
+        let unsure = hub.store.update_user(&unsure).await.unwrap();
         let mut bad = with_address(&hub, "bea", ServerRole::Publisher).await;
         bad.email = Some("bea@@example.com".into());
         hub.store.update_user(&bad).await.unwrap();
@@ -179,6 +200,8 @@ mod tests {
             .await;
         hub.grant(&space, RulePrincipal::User(bad.id), SpaceRole::Viewer)
             .await;
+        hub.grant(&space, RulePrincipal::User(unsure.id), SpaceRole::Viewer)
+            .await;
         hub.grant(&space, RulePrincipal::Group(group.id), SpaceRole::Viewer)
             .await;
         // The owner named as a viewer is still only the owner.
@@ -199,6 +222,12 @@ mod tests {
         assert_eq!(
             names(&of(MailRole::Viewers).await.unwrap()),
             ["gina", "rita", "vera"]
+        );
+        // The operator may allow addresses that are not verified.
+        let lenient = StoreRecipients::new(Arc::new(hub.store.clone())).with_unverified(true);
+        assert_eq!(
+            names(&lenient.resolve(space.id, MailRole::Viewers).await.unwrap()),
+            ["gina", "rita", "uma", "vera"]
         );
 
         // An owner who switched mail off gets none; a space that is gone

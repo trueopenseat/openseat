@@ -275,7 +275,7 @@ async fn check_sign_in(out: &mut String, config: &HubConfig, problems: &mut u32)
 
 /// What the Hub would do with mail. The server is not contacted: `openseat
 /// admin mail test` does that.
-fn check_mail(out: &mut String, config: &HubConfig, problems: &mut u32) {
+async fn check_mail(out: &mut String, config: &HubConfig, problems: &mut u32) {
     let _ = writeln!(out, "mail:");
     let email = &config.email;
     let Some(sender) = config::mail_sender(config) else {
@@ -309,6 +309,33 @@ fn check_mail(out: &mut String, config: &HubConfig, problems: &mut u32) {
         "  at most {} mails per space and {} in all per hour",
         config.limits.mail_per_space_per_hour, config.limits.mail_per_hour
     );
+    let database = config::layout(config).database();
+    match openseat_store::sqlite::SqliteStore::count_unverified_addresses(&database).await {
+        Ok(0) => {}
+        Ok(count) if email.unverified_addresses => {
+            let _ = writeln!(
+                out,
+                "  {count} enabled accounts have an address their provider did not say it \
+                 verified; they are mailed (`email.unverified_addresses = true`)"
+            );
+        }
+        Ok(count) => {
+            let _ = writeln!(
+                out,
+                "  NOTE: {count} enabled accounts have an address their provider did not say it \
+                 verified, and get no mail; set `email.unverified_addresses = true` to mail them \
+                 (see docs/mail.md)"
+            );
+        }
+        Err(e) => {
+            let _ = writeln!(
+                out,
+                "  the accounts whose address is not verified cannot be counted: the database \
+                 {} cannot be read ({e})",
+                database.display()
+            );
+        }
+    }
     if let Err(why) = sender {
         *problems += 1;
         let _ = writeln!(
@@ -685,7 +712,7 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
 
     check_sign_in(&mut out, config, &mut problems).await;
 
-    check_mail(&mut out, config, &mut problems);
+    check_mail(&mut out, config, &mut problems).await;
 
     let ok = problems == 0;
     let _ = writeln!(

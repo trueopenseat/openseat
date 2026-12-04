@@ -37,6 +37,8 @@ pub struct Person {
     pub id: u64,
     pub username: String,
     pub email: String,
+    /// `None`: the provider sends no `email_verified` claim.
+    pub email_verified: Option<bool>,
     /// `None`: the provider sends no groups claim.
     pub groups: Option<Vec<String>>,
 }
@@ -48,6 +50,7 @@ impl Person {
             id,
             username: username.to_owned(),
             email: format!("{username}@example.com"),
+            email_verified: None,
             groups: Some(groups.iter().map(|g| (*g).to_owned()).collect()),
         }
     }
@@ -350,6 +353,9 @@ async fn token(
         "email": person.email,
         "name": person.username,
     });
+    if let Some(verified) = person.email_verified {
+        claims["email_verified"] = json!(verified);
+    }
     if let Some(nonce) = &code.nonce {
         claims["nonce"] = json!(if tamper == Tamper::WrongNonce {
             "not-the-nonce"

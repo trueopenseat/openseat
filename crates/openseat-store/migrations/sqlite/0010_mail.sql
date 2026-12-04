@@ -6,6 +6,15 @@
 -- A user's own switch: true means the Hub sends them no mail at all.
 ALTER TABLE users ADD COLUMN mail_off INTEGER NOT NULL DEFAULT 0;
 
+-- Whether the user's address is known to be theirs: their sign-in
+-- provider said so (`email_verified`), or an administrator set it. Only
+-- such addresses are mailed, unless `email.unverified_addresses` is set.
+-- An existing account linked to no provider has an address an
+-- administrator set; one linked to a provider took it from the provider,
+-- which was not asked whether it had verified it.
+ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0;
+UPDATE users SET email_verified = 1 WHERE id NOT IN (SELECT user_id FROM identities);
+
 -- A space's mail settings, set through the API by its owner and never read
 -- from a bundle. `on_success` and `on_failure` are JSON lists of entries:
 -- `owner`, `collaborators`, `viewers` or an address. No row: no mail.

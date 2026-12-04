@@ -32,6 +32,9 @@ pub struct ExternalIdentity {
     /// The value of the provider's `username_claim`.
     pub username: Option<String>,
     pub email: Option<String>,
+    /// Whether the provider says it verified `email`: its `email_verified`
+    /// claim is true. False when it sends no such claim.
+    pub email_verified: bool,
     /// Group values as the provider reports them at this sign-in. `None`
     /// when the provider sent no groups claim, which is not the same as an
     /// empty list.
@@ -158,6 +161,7 @@ impl<S: Store + Clone + 'static> Provider for LocalProvider<S> {
                 display_name: None,
                 username: Some(user.name.clone()),
                 email: user.email,
+                email_verified: user.email_verified,
                 groups: Some(groups.into_iter().map(|g| g.name).collect()),
                 auth_time: None,
             })
@@ -437,6 +441,9 @@ impl External {
             display_name: text("name"),
             username: text(&config.username_claim),
             email: text(&config.email_claim),
+            // Some providers send it as text.
+            email_verified: matches!(claims.get("email_verified"), Some(Value::Bool(true)))
+                || matches!(claims.get("email_verified"), Some(Value::String(t)) if t == "true"),
             groups,
             auth_time,
         })

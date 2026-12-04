@@ -529,6 +529,48 @@ fn a_user_in_an_allowed_group_gets_an_account_with_the_default_role_and_the_mapp
 }
 
 #[test]
+fn an_address_is_verified_only_when_the_provider_says_so() {
+    let world = World::start();
+    world.idp.person(ada());
+    let mut checked = Person::new("sub-cleo", 1002, "cleo", &["data-team"]);
+    checked.email_verified = Some(true);
+    world.idp.person(checked);
+    let mut denied = Person::new("sub-dan", 1003, "dan", &["data-team"]);
+    denied.email_verified = Some(false);
+    world.idp.person(denied);
+    for sub in ["sub-ada", "sub-cleo", "sub-dan"] {
+        assert_eq!(world.browser().sign_in("corp", sub).status, 303);
+    }
+    let verified = |name: &str| {
+        world.runtime.block_on(async {
+            let user = world.app.store.user_by_name(name).await.unwrap().unwrap();
+            (user.email.is_some(), user.email_verified)
+        })
+    };
+    // No claim, or a false one: the address is kept but not verified.
+    assert_eq!(verified("ada"), (true, false));
+    assert_eq!(verified("cleo"), (true, true));
+    assert_eq!(verified("dan"), (true, false));
+    // An administrator who sets the address vouches for it.
+    let revision = world.user("ada").json()["revision"].to_string();
+    let bearer = format!("Bearer {}", world.admin);
+    let reply = http(
+        world.port,
+        "PATCH",
+        &world.host(),
+        "/api/v1/users/ada",
+        &[
+            ("Authorization", bearer.as_str()),
+            ("Content-Type", "application/json"),
+            ("If-Match", revision.as_str()),
+        ],
+        Some(br#"{"email": "ada@example.com"}"#),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(verified("ada"), (true, true));
+}
+
+#[test]
 fn a_user_outside_the_allowed_groups_gets_no_account() {
     let world = World::start();
     world

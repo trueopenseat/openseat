@@ -69,6 +69,9 @@ pub struct User {
     pub disabled: bool,
     /// The user switched off all mail from the Hub.
     pub mail_off: bool,
+    /// Whether `email` is known to be the person's: the provider said so
+    /// (`email_verified`), or an administrator set it.
+    pub email_verified: bool,
 }
 
 /// A space.

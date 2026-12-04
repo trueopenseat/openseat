@@ -169,6 +169,7 @@ impl Hub {
             otp_expires_at: None,
             disabled: false,
             mail_off: false,
+            email_verified: true,
         };
         self.store.insert_user(&user).await.unwrap();
         user

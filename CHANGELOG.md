@@ -1072,6 +1072,13 @@ Departures from the specification:
 - `mail.rate_limited` names the hour in which the mails were dropped, the
   one they were counted in.
 - Migration 10 gains an index on `mail_outbox.run_id`.
+- A user is mailed at their own address only when it is verified: their
+  sign-in provider sent `email_verified: true` with it when the account
+  was made, or an administrator set it (`users.email_verified`, in
+  migration 10; an existing account linked to a provider counts as not
+  verified). The new key `email.unverified_addresses` (default `false`)
+  mails the others too. `openseat-hub check` says how many enabled
+  accounts have an address that is not verified.
 
 ### Stage 3a, milestone 1: the scheduler
 
