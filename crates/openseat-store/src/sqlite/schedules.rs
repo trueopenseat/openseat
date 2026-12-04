@@ -26,7 +26,8 @@ fn schedule_from(row: &SqliteRow) -> StoreResult<ScheduleRow> {
 /// Makes the schedule's row follow the settings just written for `space`,
 /// in the caller's transaction: created with `mark` at the time of the
 /// write when the settings first hold a schedule, `mark` moved to that
-/// time when the fields or the zone changed, deleted when they hold none.
+/// time when the fields or the zone changed, but never back, deleted when
+/// they hold none.
 /// `paused` and the last firing stay as they were. `next_at` is worked
 /// out again by the scheduler after a change of the fields or the zone.
 pub(super) async fn sync_schedule(
@@ -49,7 +50,8 @@ pub(super) async fn sync_schedule(
                         mark, paused)
                      VALUES (?, ?, ?, 1, ?, ?, 0)
                      ON CONFLICT (space_id) DO UPDATE SET
-                        mark = excluded.mark, key = excluded.key, next_at = NULL,
+                        mark = MAX(schedules.mark, excluded.mark), key = excluded.key,
+                        next_at = NULL,
                         updated_at = excluded.updated_at, revision = revision + 1
                      WHERE schedules.key <> excluded.key",
                 )

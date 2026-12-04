@@ -134,6 +134,13 @@ pub async fn the_row_follows_the_settings<S: Store>(store: &S) {
     write(store, &later, T0 + 7 * MINUTE).await;
     let again = row(store, &nightly).await.unwrap();
     assert_eq!((again.mark, again.paused), (T0 + 7 * MINUTE, false));
+    // A change of the fields at a clock set back does not move the mark
+    // back, so changing them there and back starts no firing again.
+    let other = with_schedule(nightly.clone(), Some("0 5 * * *"), None);
+    write(store, &other, T0 + 6 * MINUTE).await;
+    assert_eq!(row(store, &nightly).await.unwrap().mark, T0 + 7 * MINUTE);
+    write(store, &later, T0 + 6 * MINUTE + 1).await;
+    assert_eq!(row(store, &nightly).await.unwrap().mark, T0 + 7 * MINUTE);
     // A deployment of a job writes the settings with the active version.
     let v1 = stored_version(store, &nightly).await;
     let mut active = store.space(nightly.id).await.unwrap().unwrap();

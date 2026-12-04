@@ -137,7 +137,9 @@ log, and a rollback that does prints one. Both record the event
 put it in `openseat.toml`.
 
 Changing the fields or the zone starts the schedule afresh from that moment:
-no earlier firing is made up.
+no earlier firing is made up. When the clock was set back, it starts from
+the last firing dealt with instead, so changing a schedule and changing it
+back does not start a firing again.
 
 `--pause` stops firings until `--resume`. Firings while paused are not made
 up afterwards and leave no event. A deployment keeps a pause.

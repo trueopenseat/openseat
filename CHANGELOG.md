@@ -1044,6 +1044,9 @@ Changed after the review:
 - Resuming a schedule moves its mark to the time of the resume in the
   same update. A firing of the paused time could start when no look had
   come during the pause.
+- A change of a schedule's fields or zone never moves its mark back. After
+  a clock set back, changing a schedule and changing it back started a
+  firing already dealt with.
 
 ### Not in this state
 
