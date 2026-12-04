@@ -1691,6 +1691,41 @@ Departures from the design, where it was silent or simpler was safer:
 - A WebSocket opened through a space is closed when its content session
   or token ends, as known when it opened.
 
+### Stage 3c, piece 3c.1-C: SAML tested against Keycloak, and its documentation
+
+- A CI job, `keycloak`, starts Keycloak 26.8.2 from an image pinned by
+  digest, imports the realms of `tests/e2e/idp/keycloak/`, and runs
+  `crates/openseat-hub/tests/sign_in_keycloak.rs` with Chromium. The tests
+  skip without `OPENSEAT_TEST_KEYCLOAK`; with
+  `OPENSEAT_REQUIRE_KEYCLOAK=1`, as in CI, they fail instead.
+- What the tests sign in through a real browser and a real Hub over HTTPS:
+  groups mapped; a second sign-in that removes a group; sign-out and
+  sign-in again; `ForceAuthn` on the `admin` scope of a device approval,
+  and the scope granted; a changed response, a response posted again and
+  a response of one sign-in posted to another, all refused with their
+  reasons; a sign-out posted from another site refused; the Hub's
+  metadata imported into Keycloak through its administration API; a
+  session that ends at `SessionNotOnOrAfter`; a changed `entityID` in the
+  provider's metadata putting the provider out of use, with
+  `auth.provider_misconfigured`. They check that the cookie
+  `__Host-openseat_saml_<key>` is `SameSite=None`, is sent with the
+  cross-site post, and that the post passes the origin rule with
+  `Origin: null`.
+- Test helpers: `tests/browser/saml_keycloak.cjs`; `common.cjs` takes extra
+  browser arguments; `common::start_command` starts a CLI login from any
+  command.
+- Documentation: the SAML section of `docs/sign-in.md` (set-up, the
+  subject, the entity id, certificate rollover, recent sign-ins, a
+  Keycloak guide, notes for Entra ID and Okta, not tried);
+  the `saml` keys in `docs/configuration.md`; every refusal reason and the
+  `misconfigured` state in `docs/troubleshooting.md`; the fourteenth
+  migration in `docs/upgrade.md`.
+- Found with Keycloak: it sets `AuthnInstant` to the time of each
+  response, even when it answers from its own session without asking for
+  a password. Every sign-in through Keycloak therefore counts as recent.
+  `ForceAuthn` is honoured: Keycloak asks for the password again. The
+  documentation says so.
+
 ### Stage 3a, milestone 3: following a branch
 
 - A space can follow its Git source: `openseat source set ... --follow`

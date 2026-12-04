@@ -1,0 +1,151 @@
+{
+  "realm": "openseat",
+  "displayName": "True Open Seat Hub tests",
+  "enabled": true,
+  "sslRequired": "none",
+  "registrationAllowed": false,
+  "rememberMe": false,
+  "resetPasswordAllowed": false,
+  "editUsernameAllowed": false,
+  "bruteForceProtected": false,
+  "ssoSessionIdleTimeout": 1800,
+  "ssoSessionMaxLifespan": 36000,
+  "accessTokenLifespan": 300,
+  "groups": [
+    {
+      "name": "data-team"
+    },
+    {
+      "name": "traders-eu"
+    },
+    {
+      "name": "unmapped"
+    }
+  ],
+  "users": [
+    {
+      "username": "analyst-one",
+      "enabled": true,
+      "email": "analyst-one@example.test",
+      "emailVerified": true,
+      "firstName": "Analyst",
+      "lastName": "One",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "analyst-one test password, not a secret",
+          "temporary": false
+        }
+      ],
+      "groups": [
+        "/data-team",
+        "/traders-eu",
+        "/unmapped"
+      ]
+    },
+    {
+      "username": "analyst-two",
+      "enabled": true,
+      "email": "analyst-two@example.test",
+      "emailVerified": true,
+      "firstName": "Analyst",
+      "lastName": "Two",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "analyst-two test password, not a secret",
+          "temporary": false
+        }
+      ],
+      "groups": []
+    },
+    {
+      "username": "test-operator",
+      "enabled": true,
+      "email": "test-operator@example.test",
+      "emailVerified": true,
+      "firstName": "Test",
+      "lastName": "Operator",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "test-operator test password, not a secret",
+          "temporary": false
+        }
+      ],
+      "clientRoles": {
+        "realm-management": [
+          "realm-admin"
+        ]
+      }
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "https://localhost:5590/auth/saml/keycloak/metadata",
+      "name": "True Open Seat Hub (test)",
+      "enabled": true,
+      "protocol": "saml",
+      "frontchannelLogout": false,
+      "fullScopeAllowed": false,
+      "redirectUris": [
+        "https://localhost:5590/auth/saml/keycloak/acs"
+      ],
+      "defaultClientScopes": [],
+      "optionalClientScopes": [],
+      "attributes": {
+        "saml_assertion_consumer_url_post": "https://localhost:5590/auth/saml/keycloak/acs",
+        "saml.assertion.signature": "true",
+        "saml.server.signature": "false",
+        "saml.signature.algorithm": "RSA_SHA256",
+        "saml_signature_canonicalization_method": "http://www.w3.org/2001/10/xml-exc-c14n#",
+        "saml.client.signature": "false",
+        "saml.encrypt": "false",
+        "saml.authnstatement": "true",
+        "saml_name_id_format": "persistent",
+        "saml_force_name_id_format": "false",
+        "saml.force.post.binding": "true",
+        "saml.server.signature.keyinfo.ext": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "username",
+          "protocol": "saml",
+          "protocolMapper": "saml-user-property-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "username",
+            "attribute.name": "username",
+            "attribute.nameformat": "Basic",
+            "friendly.name": ""
+          }
+        },
+        {
+          "name": "email",
+          "protocol": "saml",
+          "protocolMapper": "saml-user-property-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "email",
+            "attribute.name": "email",
+            "attribute.nameformat": "Basic",
+            "friendly.name": ""
+          }
+        },
+        {
+          "name": "groups",
+          "protocol": "saml",
+          "protocolMapper": "saml-group-membership-mapper",
+          "consentRequired": false,
+          "config": {
+            "attribute.name": "groups",
+            "attribute.nameformat": "Basic",
+            "friendly.name": "",
+            "full.path": "false",
+            "single": "false"
+          }
+        }
+      ]
+    }
+  ]
+}

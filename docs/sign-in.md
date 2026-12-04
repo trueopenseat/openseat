@@ -18,8 +18,9 @@ the way back, and the device page with a code of a running `openseat
 login`, were driven against the same test provider
 (`crates/openseat-hub/tests/e2e_browser_sign_in.rs`). The main paths were also tested against one real provider, dex; see
 [Tested against dex](#tested-against-dex) for what was and was not. No
-other provider was tried: not Keycloak, not a hosted service. Expect to
-find differences with other providers, and report them.
+other OIDC provider was tried: not Keycloak's OIDC, not a hosted service.
+SAML was tested against Keycloak; see [SAML](#saml). Expect to find
+differences with other providers, and report them.
 
 ## Configure a provider
 
@@ -424,19 +425,201 @@ service.
 ## SAML
 
 A provider of `type = "saml"` signs people in through a SAML identity
-provider; its keys are in
-[configuration.md](./configuration.md#a-provider-of-type-saml). A full
-guide follows with the next release. What the Hub does:
+provider. Its keys are in
+[configuration.md](./configuration.md#a-provider-of-type-saml). The Hub
+starts every sign-in, sends the request by the HTTP-Redirect binding,
+takes the answer only by HTTP-POST, and reads only what the provider
+signed.
+
+**SAML sign-in rests on a pre-1.0 library.** The Hub checks responses
+with the pure-Rust crate `saml`, an alpha with one owner, pinned to one
+exact version. A set of 61 forged, altered and replayed responses runs
+against it in every CI run, and the Hub adds checks of its own; see
+[What the Hub does with a sign-in](#what-the-hub-does-with-a-sign-in).
+Upgrades of the library are made only when that set still passes. Weigh
+this before you rely on SAML for administrators; an OIDC provider, or an
+OIDC broker in front of the SAML provider, is the alternative.
+
+**What was tested.** The checks and the binding to the browser in process,
+with signed responses made for the tests
+(`crates/openseat-hub/tests/sign_in_saml.rs`). Against a real provider,
+Keycloak 26.8.2, in a real Chromium; see
+[Tested against Keycloak](#tested-against-keycloak). Entra ID, Okta, ADFS
+and Shibboleth were **not tried**: the notes for them below are from their
+documentation. Firefox and Safari were not tried either.
+
+### Set up a SAML provider
+
+1.  Choose an id, such as `corp`. It is part of the Hub's addresses for
+    this provider and of its entity id. Never reuse it for another
+    provider.
+
+2.  Get the provider's metadata as a file. It must describe exactly one
+    identity provider (one `IDPSSODescriptor`), with at least one signing
+    certificate and a single sign-on address with the HTTP-Redirect
+    binding. Put it where only root can change it:
+
+    ```bash
+    sudo install -d -m 0755 -o root -g root /etc/openseat/saml
+    sudo install -m 0644 -o root -g root corp-idp.xml /etc/openseat/saml/corp-idp.xml
+    ```
+
+3.  Add the provider to `hub.toml`. The Hub must be served over HTTPS
+    (`tls_cert`, or a proxy in front with `allow_insecure_cookies = false`):
+
+    ```toml
+    [[auth.providers]]
+    id = "corp"
+    name = "Corporate sign-in"
+    type = "saml"
+    idp_metadata_file = "/etc/openseat/saml/corp-idp.xml"
+    subject = "name_id"
+    username_attribute = "username"
+    email_attribute = "email"
+    groups_attribute = "groups"
+    create_accounts = ["data-team"]
+
+    [auth.providers.group_map]
+    "data-team" = "analysts"
+    ```
+
+4.  Run `openseat-hub check`. It reads the metadata and prints the two
+    addresses to register:
+
+    ```text
+    register the Hub at the provider with its metadata: https://hub.example.test/auth/saml/corp/metadata (entity id; assertion consumer address https://hub.example.test/auth/saml/corp/acs)
+    ```
+
+    Restart the Hub. The sign-in page shows "Sign in with Corporate
+    sign-in".
+
+5.  Register the Hub at the provider. Most providers can read the Hub's
+    metadata from `https://<hub_host>/auth/saml/<id>/metadata`; save it as
+    a file and import it, or copy the two addresses. Then check these
+    settings at the provider, whatever the import did:
+
+    | Setting | Value |
+    | --- | --- |
+    | Entity id of the Hub (audience) | `https://<hub_host>/auth/saml/<id>/metadata` |
+    | Assertion consumer address, HTTP-POST | `https://<hub_host>/auth/saml/<id>/acs` |
+    | Sign the assertion | Yes. A response signed only as a whole is also taken. |
+    | Encrypt the assertion | No. An encrypted assertion is refused. |
+    | Require signed requests | No. The Hub does not sign its requests. |
+    | Name id | Persistent, if `subject = "name_id"`. |
+    | Attributes | The user name, e-mail and groups, under the names of the configuration. |
+    | Single logout | None. |
+
+6.  Sign in through the provider once. The Hub records the provider's
+    entity id for this id (see [The entity id](#the-entity-id)).
+
+The local administrator keeps signing in with a password whatever happens
+to the provider. The Hub never asks the provider anything over the
+network: it reads the metadata file at start, and the provider's answers
+come through the browser.
+
+### The subject
+
+The subject is the identity of a person at the provider for good. Use the
+persistent name id (`subject = "name_id"`), or an attribute with the
+provider's own fixed id for the person (Entra ID's `objectidentifier`,
+Okta's user id, Keycloak's user id). Never use an e-mail address, a user
+principal name or a user name: they change, and they are given to other
+people later, who would then sign in to the old account. `openseat-hub
+check` warns when `subject` names such an attribute.
+
+With `subject = "name_id"`, the Hub asks for the persistent format and
+refuses any other. Some providers make the persistent name id per
+registered application: if the Hub is registered again as a new
+application, for example after its address changed, everyone may get a new
+name id, and with it a new identity. Link the accounts again with
+`openseat admin users link`, or prefer an attribute subject with the
+provider's fixed user id.
+
+### The entity id
+
+*   **The Hub's entity id** is `https://<hub_host>/auth/saml/<id>/metadata`.
+    It changes when `hub_host` changes; then register the Hub at the
+    provider again.
+*   **The provider's entity id** is what the Hub records at the first
+    sign-in, as it records the issuer of an OIDC provider. When the
+    metadata file later names another entity id under the same `id`, the
+    provider is out of use: sign-ins fail with `auth.provider_misconfigured`
+    and `openseat-hub check` names the recorded one. Restore the file, or
+    give the new provider a new id and link the accounts again.
+
+### Certificate rollover
+
+Every certificate of the metadata with use `signing`, or without a use,
+may sign. To change the provider's signing key: add the new certificate to
+the metadata file and restart the Hub; switch the provider to the new key;
+then remove the old certificate from the file and restart again. A
+sign-in that was waiting at the provider during the restart keeps the
+certificates of the moment it started, for its ten minutes.
+
+When the provider's key changed and the file did not, every response is
+refused with the reason `signature` (see
+[troubleshooting.md](./troubleshooting.md#authprovider_error)). A
+`validUntil` in the metadata that has passed puts the provider out of use,
+also while the Hub runs; fetch the provider's current metadata and restart.
+
+### Recent sign-ins and `ForceAuthn`
+
+The `admin` scope of `openseat login` and the account page's form for
+Posit Connect's tokens need a recent sign-in (see
+[When a sign-in must be recent](#when-a-sign-in-must-be-recent)). With a
+SAML provider, the Hub sends the person to the provider with `ForceAuthn`
+and accepts the answer only if its `AuthnInstant` is within the last five
+minutes. A session counts as signed in recently when its assertion's
+`AuthnInstant` was within five minutes.
+
+This is only as good as the provider's `AuthnInstant`. A provider that
+reports the time of the response, not the time the person proved who they
+are, makes every sign-in through it look recent. **Keycloak 26.8.2 does
+so**: a sign-in that Keycloak answers from its own session, without asking
+for a password, carries the time of the response. With Keycloak, a person
+who signed in to Keycloak hours ago, and to the Hub just now, may use the
+token form without typing a password again. Keycloak honours `ForceAuthn`,
+so the `admin` scope is safe: Keycloak asks for the password again. Results
+per provider:
+
+| Provider | `ForceAuthn` honoured | `AuthnInstant` of a sign-in from the provider's session |
+| --- | --- | --- |
+| Keycloak 26.8.2 | yes (tested) | the time of the response (tested): every sign-in looks recent |
+| Entra ID, Okta, ADFS, Shibboleth | not tried | not tried |
+
+### Single logout
+
+There is none. Signing out of the Hub ends the Hub's session only. The
+person stays signed in at the provider, and the next "Sign in with ..."
+may come back without a password. Tell people to sign out at the provider
+too on a shared computer. The Hub's session ends at the latest at the
+assertion's `SessionNotOnOrAfter`.
+
+### What the Hub does with a sign-in
 
 *   **The binding to the browser.** A sign-in starts at the Hub, which
     stores it as a waiting sign-in under a random key, sends the key to the
     provider as `RelayState`, and gives the browser a random value in the
-    cookie `__Host-openseat_saml_<key>`. A response is read only when it
+    cookie `__Host-openseat_saml_<key>` (`SameSite=None`, `Secure`,
+    `HttpOnly`, `Path=/`, ten minutes). A response is read only when it
     comes with that cookie. This relies on the browser enforcing the
     `__Host-` prefix: such a cookie is taken only from the Hub's own host,
     with `Secure`, `Path=/` and no `Domain`, so a space on a sibling host
     cannot plant one. Current browsers enforce it; a browser that does not
     is not protected against a sign-in planted by such a space.
+*   **The one address open to other sites.** The provider's page posts the
+    response from its own site to `POST /auth/saml/<id>/acs`. That address,
+    and no other, takes a post from another origin. It changes nothing
+    unless every check passes.
+*   **The checks.** The response must be well-formed, fit the SAML schema,
+    hold exactly one assertion, not encrypted, signed with a certificate
+    of the metadata by an allowed algorithm (no SHA-1); come from the
+    provider's entity id; answer the request of this waiting sign-in; name
+    the Hub as audience and the assertion consumer address as recipient;
+    be within its time limits, with 60 seconds of difference between the
+    clocks; and have a single subject. The Hub reads values only from the
+    signed assertion. More than 1,000 groups, or a group name longer than
+    256 bytes, is a refusal, not a cut.
 *   **Waiting sign-ins.** At most 100 wait for one client address (an IPv6
     address with its /64), 200 for one wider network (a /24 of IPv4, a /48
     of IPv6), and 10,000 in all, for ten minutes each. A start beyond a cap
@@ -452,18 +635,165 @@ guide follows with the next release. What the Hub does:
     a post that finds no turn within two seconds gets `503`
     `auth.provider_unavailable` with `Retry-After: 5`, and nothing is
     counted against it. A sign-in is used once: of two responses posted
-    for it at once, the first takes it and the other is refused.
+    for it at once, the first takes it and the other is refused. An
+    assertion is used once: posted again, it is refused.
+*   **A refusal** shows one page, `400` `auth.provider_error`, that says
+    only that the sign-in failed. The Hub's log names the reason, and so
+    does the event `sign_in.provider_refused` (at most ten a minute per
+    provider; the rest are counted in `sign_in.provider_refused_suppressed`)
+    and the metric `openseat.saml.refusals`. The response and the
+    attribute values are never logged. The reasons are listed in
+    [troubleshooting.md](./troubleshooting.md#authprovider_error).
 *   **The session.** A session made from an assertion ends at its
-    `SessionNotOnOrAfter`, if that is earlier than the Hub's own end. Keys
-    for Posit Connect's clients made on the account page, and tokens of
-    `openseat login` (the device flow), keep their own lifetimes: they do
-    not end with the session that made them. Revoke them with `openseat
-    tokens revoke` when the person leaves.
+    `SessionNotOnOrAfter`, if that is earlier than the Hub's own end.
+    Keys for Posit Connect's clients made on the account page, and tokens
+    of `openseat login` (the device flow), keep their own lifetimes: they
+    do not end with the session that made them. Revoke them with
+    `openseat tokens revoke` when the person leaves.
 *   **The `admin` scope.** The device page sends the person to the
     provider again, with `ForceAuthn`. The account that approves is the one
     the waiting sign-in names. A session cookie that the post may carry
     when the provider is on the same site does not matter when it has
     expired; a live one of another account refuses the approval.
+*   **Groups.** Every value of the groups attribute counts, whether the
+    provider sends them as values of one attribute or as several
+    attributes of the same name. A response without the attribute leaves
+    the account's groups as they were; an empty one removes them all.
+
+### Keycloak
+
+Tested with Keycloak 26.8.2. The names are those of Keycloak's
+administration console.
+
+1.  **Keycloak's address.** Start Keycloak with a fixed `--hostname`. Its
+    entity id and addresses are made from it; without it they follow the
+    address each request came to, and the Hub's recorded entity id stops
+    matching.
+2.  **The metadata for the Hub.** Save
+    `https://<keycloak>/realms/<realm>/protocol/saml/descriptor` as the
+    `idp_metadata_file`. It always says `WantAuthnRequestsSigned="true"`,
+    for the whole realm; `openseat-hub check` notes that the Hub does not
+    sign requests. That is expected: what matters is the client's setting
+    in step 4.
+3.  **The client.** Clients, Import client: give the Hub's metadata file
+    (from `https://<hub_host>/auth/saml/<id>/metadata`). Keycloak takes the
+    entity id as the client id, the assertion consumer address, signed
+    assertions and the persistent name id from it.
+4.  **What the import does not set.** On the client's Keys tab, turn
+    "Client signature required" **off**: the import leaves it on, and
+    Keycloak then refuses the Hub's requests with `invalid_signature` in
+    its log. On the Settings tab, keep "Sign assertions" on, "Include
+    AuthnStatement" on and "Front channel logout" off. Leave "Encrypt
+    assertions" off.
+5.  **The attributes.** On the client's dedicated client scope, add
+    mappers "by configuration": a "User Property" mapper with property
+    `username` and SAML attribute name `username`, one with `email`, and a
+    "Group list" mapper with the group attribute name `groups` and "Full
+    group path" off. "Single Group Attribute" may be on or off; the Hub
+    reads both forms. Name the same attributes in `username_attribute`,
+    `email_attribute` and `groups_attribute`.
+6.  **The subject.** The default, the persistent name id, works; Keycloak
+    makes it per client, of the form `G-` and a random id. An attribute
+    with Keycloak's user id (a "User Property" mapper of the property
+    `id`) is an alternative that survives a new client; it was not tried.
+
+What to know about Keycloak:
+
+*   A sign-in from Keycloak's own session reports the time of the response
+    as `AuthnInstant` (see [Recent sign-ins](#recent-sign-ins-and-forceauthn)).
+*   `SessionNotOnOrAfter` is the time of the response plus the realm's
+    "SSO Session Max", counted again at every response. A Hub session can
+    therefore last longer than the Keycloak session it came from, up to
+    that time; the Hub's own `auth.session_max` and the idle limit still
+    hold.
+*   Keycloak signs with RSA-SHA256. A new realm key: add its certificate
+    to the metadata file as under [Certificate rollover](#certificate-rollover).
+
+### Entra ID (not tried)
+
+From Microsoft's documentation, not tried with the Hub:
+
+*   Enterprise applications, New application, Create your own application,
+    then Single sign-on, SAML. Upload the Hub's metadata file, or set the
+    Identifier (Entity ID) to the Hub's metadata address and the Reply URL
+    to the assertion consumer address.
+*   Use `subject = "http://schemas.microsoft.com/identity/claims/objectidentifier"`.
+    Entra ID's default name id is the user principal name, which can
+    change: do not use `subject = "name_id"` with it.
+*   Groups: add a group claim. It sends the groups' object ids, so
+    `group_map` maps object ids. A person in more groups than Entra ID puts
+    in a token gets a link instead of the groups; the Hub then sees no
+    groups attribute and keeps the account's groups as they were. Limit
+    the claim to the groups assigned to the application.
+*   Download "Federation Metadata XML" as the `idp_metadata_file`. Keep
+    the default signing (the assertion, SHA-256) and leave token
+    encryption off.
+
+### Okta (not tried)
+
+From Okta's documentation, not tried with the Hub:
+
+*   Applications, Create App Integration, SAML 2.0. "Single sign-on URL":
+    the assertion consumer address, used for the recipient and destination
+    too. "Audience URI (SP Entity ID)": the Hub's metadata address.
+*   The subject: an attribute statement with Okta's user id
+    (`user.id`), named for example `okta-user-id`, and
+    `subject = "okta-user-id"`. Okta's name id formats are made from the
+    user name or e-mail by default.
+*   A group attribute statement named `groups`, with a filter for the
+    groups the Hub should see.
+*   Assertion signature: signed. Assertion encryption: unencrypted. Save
+    the application's "Identity Provider metadata" as the
+    `idp_metadata_file`.
+
+### Tested against Keycloak
+
+`crates/openseat-hub/tests/sign_in_keycloak.rs` runs the real
+`openseat-hub` and `openseat` programs against Keycloak 26.8.2, with the
+realms of `tests/e2e/idp/keycloak/`, in a headless Chromium driven by
+`crates/openseat-hub/tests/browser/saml_keycloak.cjs`. The Hub serves TLS
+with a certificate of a test CA made at run time; Keycloak is `idp.test`
+to the browser, so its post to the Hub is cross-site. CI runs Keycloak's
+official image, pinned by digest, in a job of its own. The tests find it
+through `OPENSEAT_TEST_KEYCLOAK`; without it they say they were skipped,
+and with `OPENSEAT_REQUIRE_KEYCLOAK=1`, as in CI, they fail instead.
+
+Tested against Keycloak:
+
+*   Sign-in through Keycloak's own login form: the account made from the
+    attributes, the groups mapped from Keycloak's groups (sent one
+    attribute per group), an unmapped group ignored, the persistent name
+    id as the identity.
+*   The `__Host-openseat_saml_<key>` cookie with `SameSite=None`, sent by
+    Chromium on Keycloak's cross-site post through the Hub's TLS listener,
+    and taken at the assertion consumer address although that post has
+    `Origin: null`; the session cookie set on the answer and present after
+    the redirect; the waiting sign-in's cookie gone.
+*   Sign-out, and sign-in again from Keycloak's session without the form,
+    with the groups changed at Keycloak in between: the Hub's groups
+    follow.
+*   The `admin` scope of `openseat login --admin`, approved on the device
+    page: the request carries `ForceAuthn`, Keycloak asks for the password
+    again although its session is live, and the CLI gets its token.
+*   A response changed on its way (one attribute value): refused with the
+    reason `signature`. A response posted again: refused (`no_request`).
+    An earlier response posted into a new sign-in of the same browser,
+    with its cookie: refused (`in_response_to`). None makes a session. A
+    post from Keycloak's site to the Hub's sign-out address is refused
+    (`403`).
+*   The Hub's metadata imported into Keycloak's second realm as a new
+    client; a person in no group gets an account without groups.
+*   The session ends at `SessionNotOnOrAfter`, 60 seconds after the
+    sign-in in that realm.
+*   Keycloak's entity id changed in the metadata file: `openseat-hub
+    check` reports the provider unusable, and a sign-in gets `503`
+    `auth.provider_misconfigured`; the local administrator still signs in.
+
+Not tested against Keycloak: a rollover of Keycloak's key, ECDSA
+signatures, encrypted assertions (refused by design), an attribute
+subject, the token form for Posit Connect's clients (its sign-in again
+needs a session older than 15 minutes), and WebSockets at the session's
+end (tested in process). Firefox and Safari were not tried.
 
 ### WebSockets end with the session
 
@@ -644,7 +974,7 @@ provider. The others are counted in one event,
 | --- | --- |
 | `auth.provider_unavailable` | The provider did not answer, or answered with a server error. |
 | `auth.provider_misconfigured` | The Hub's configuration of the provider is wrong: the secret, the issuer, the client, the group map. |
-| `auth.provider_error` | The sign-in was not completed: the provider reported an error, or the answer did not pass the Hub's checks. Start again. |
+| `auth.provider_error` | The sign-in was not completed: the provider reported an error, or the answer did not pass the Hub's checks. Start again. For SAML, the Hub's log names the check. |
 | `auth.no_account` | The person has no account and none is created for them. |
 | `auth.username_taken` | An account would be created, but its name belongs to another account. |
 | `auth.account_disabled` | The account is disabled. |
