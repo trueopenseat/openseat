@@ -931,9 +931,64 @@ pub trait IntegrationRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Option<Connection>>> + Send;
 
     fn source(&self, space: SpaceId) -> impl Future<Output = StoreResult<Option<Source>>> + Send;
-    /// Sets the source of a space, replacing the one it had. Returns the
-    /// stored row.
+    /// Sets the source of a space, replacing the one it had, with what
+    /// was tried and why following stopped cleared. With `follow`, only
+    /// while the space has no integration attached as `owner`, checked in
+    /// the same transaction: otherwise [`StoreError::Conflict`] and
+    /// nothing is stored. Returns the stored row.
     fn put_source(&self, source: &Source) -> impl Future<Output = StoreResult<Source>> + Send;
+
+    /// The sources that are followed (stage 3a), by space.
+    fn followed_sources(&self) -> impl Future<Output = StoreResult<Vec<Source>>> + Send;
+    /// Records a try of `commit` by following: `tried_commit` becomes it,
+    /// with `tries` one higher if it was it already and 1 otherwise; only
+    /// while the source is still followed and at `revision`. Returns the
+    /// stored row, or `None` when nothing was written.
+    fn try_followed_commit(
+        &self,
+        space: SpaceId,
+        revision: i64,
+        commit: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<Source>>> + Send;
+    /// Records a try of `commit` by a person's deployment from the source,
+    /// whether or not the source is followed.
+    fn note_tried_commit(
+        &self,
+        space: SpaceId,
+        commit: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Marks `commit`, if it is still the one tried, as one following does
+    /// not try again. Returns whether it changed anything.
+    fn give_up_tried_commit(
+        &self,
+        space: SpaceId,
+        commit: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Turns following off with `reason`, if it is on, and, with
+    /// `revision`, only while the source is at it. Returns the stored row
+    /// when it was turned off now.
+    fn stop_following(
+        &self,
+        space: SpaceId,
+        revision: Option<i64>,
+        reason: openseat_types::api::sources::FollowStop,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<Source>>> + Send;
+    /// Records a sign-in in person of the user at `at`, unless a later one
+    /// is recorded.
+    fn record_sign_in(
+        &self,
+        user: UserId,
+        at: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// The user's last sign-in in person, if one was recorded.
+    fn last_sign_in(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<Option<Millis>>> + Send;
     /// Removes the source of a space. Returns whether it had one.
     fn delete_source(&self, space: SpaceId) -> impl Future<Output = StoreResult<bool>> + Send;
     /// Records what a deployment from a source fetched. The deployment's
@@ -964,7 +1019,10 @@ pub trait IntegrationRepo: Send + Sync {
         integration: IntegrationId,
     ) -> impl Future<Output = StoreResult<Option<Attachment>>> + Send;
     /// Attaches an integration, replacing how it was attached before. A
-    /// change of the way removes the grants given for it.
+    /// change of the way removes the grants given for it. As `owner`, only
+    /// while the space does not follow its source, checked in the same
+    /// transaction: otherwise [`StoreError::Conflict`] and nothing is
+    /// stored.
     fn put_attachment(
         &self,
         attachment: &Attachment,
@@ -1163,6 +1221,19 @@ pub trait MailRepo: Send + Sync {
         &self,
         run: &Run,
         kind: MailKind,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+
+    /// Writes one outbox row of the kind `follow_failed`, due at once: to
+    /// the source owner `owner`, about `commit`, which following will not
+    /// try again (stage 3a).
+    fn enqueue_follow_mail(
+        &self,
+        space: SpaceId,
+        owner: UserId,
+        commit: &str,
+        reason: ErrorCode,
+        deployment: Option<DeploymentId>,
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
 

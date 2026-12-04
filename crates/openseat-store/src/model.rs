@@ -1,9 +1,11 @@
 //! Row types, shared by every implementation.
 
 use openseat_types::api::addresses::AddressKind;
+use openseat_types::api::deployments::DeploymentTrigger;
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::api::integrations::{ConnectionState, Endpoints, IntegrationKind, Template};
 use openseat_types::api::runs::{RunState, RunTrigger};
+use openseat_types::api::sources::FollowStop;
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, GrantId, GroupId,
     InstanceId, IntegrationId, InvalidId, MailId, OutputId, RunId, SessionId, SpaceId, SpaceName,
@@ -596,6 +598,8 @@ pub struct Deployment {
     /// What a deployment from a source fetched, stored with the row when
     /// the deployment is created.
     pub source: Option<DeploymentSource>,
+    /// What started it (stage 3a).
+    pub trigger: DeploymentTrigger,
 }
 
 /// A change to a space that replaces its instances without a new bundle.
@@ -730,7 +734,7 @@ pub struct Firing {
 
 text_enum! {
     /// Which list of a space's mail settings a mail comes from.
-    MailKind { Success => "success", Failure => "failure" }
+    MailKind { Success => "success", Failure => "failure", FollowFailed => "follow_failed" }
 }
 
 /// A space's mail settings.
@@ -752,18 +756,27 @@ impl SpaceMail {
         match kind {
             MailKind::Success => &self.on_success,
             MailKind::Failure => &self.on_failure,
+            // Goes to the source owner, not to a list.
+            MailKind::FollowFailed => &[],
         }
     }
 }
 
-/// One row of the outbox: one entry of a list, for one run.
+/// One row of the outbox: one entry of a list, for one run; or, of the
+/// kind `follow_failed`, the source owner, for one commit (stage 3a).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutboxRow {
     pub id: MailId,
     pub created_at: Millis,
     pub space_id: SpaceId,
-    pub run_id: RunId,
-    /// A role or an address, as in the list.
+    /// `None` for `follow_failed`.
+    pub run_id: Option<RunId>,
+    /// The deployment of a `follow_failed` mail, if one was made.
+    pub deployment_id: Option<DeploymentId>,
+    /// The commit of a `follow_failed` mail.
+    pub commit: Option<String>,
+    /// A role or an address, as in the list; for `follow_failed`, the
+    /// source owner's id.
     pub entry: String,
     pub kind: MailKind,
     /// Attempts that failed for now.
@@ -887,6 +900,17 @@ pub struct Source {
     pub path: String,
     pub set_by: UserId,
     pub set_at: Millis,
+    /// Whether the space follows the source, with the account of `set_by`
+    /// (stage 3a).
+    pub follow: bool,
+    /// The commit last tried, by following or by a person.
+    pub tried_commit: Option<String>,
+    /// How often it was tried.
+    pub tries: i64,
+    /// Following will not try it again.
+    pub tried_given_up: bool,
+    /// Why following stopped, while it is off because it stopped.
+    pub stopped_reason: Option<FollowStop>,
 }
 
 /// What a deployment from a source fetched.

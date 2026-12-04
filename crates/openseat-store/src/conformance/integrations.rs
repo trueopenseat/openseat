@@ -210,6 +210,11 @@ pub async fn sources_and_removal<S: Store>(store: &S) {
         path: "dashboard".to_owned(),
         set_by: ada.id,
         set_at: T0,
+        follow: false,
+        tried_commit: None,
+        tries: 0,
+        tried_given_up: false,
+        stopped_reason: None,
     };
     let stored = store.put_source(&source).await.unwrap();
     assert_eq!(stored, source);
@@ -260,6 +265,209 @@ pub async fn sources_and_removal<S: Store>(store: &S) {
     assert_eq!(store.connection(ada.id, github.id).await.unwrap(), None);
     assert_eq!(store.integration(github.id).await.unwrap(), None);
     assert!(!store.delete_source(sales.id).await.unwrap());
+}
+
+/// Following (stage 3a): tries, giving up, stopping, the conditional
+/// deployment, and the exclusion of an attachment as `owner`.
+pub async fn following_a_source<S: Store>(store: &S) {
+    use openseat_types::api::deployments::DeploymentTrigger;
+    use openseat_types::api::hub_socket::AttachedAs;
+    use openseat_types::api::sources::FollowStop;
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let bob = user("bob");
+    store.insert_user(&bob).await.unwrap();
+    let sales = space("sales", &ada);
+    store.insert_space(&sales).await.unwrap();
+    let github = integration("github");
+    store.insert_integration(&github).await.unwrap();
+    let source = Source {
+        space_id: sales.id,
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        integration_id: github.id,
+        repository: "acme/analytics".to_owned(),
+        git_ref: "main".to_owned(),
+        path: ".".to_owned(),
+        set_by: bob.id,
+        set_at: T0,
+        follow: true,
+        tried_commit: None,
+        tries: 0,
+        tried_given_up: false,
+        stopped_reason: None,
+    };
+    let stored = store.put_source(&source).await.unwrap();
+    assert!(stored.follow);
+    assert_eq!(
+        store
+            .followed_sources()
+            .await
+            .unwrap()
+            .iter()
+            .map(|s| s.space_id)
+            .collect::<Vec<_>>(),
+        [sales.id]
+    );
+
+    // Tries: one per commit, counted up for the same one, and only at the
+    // revision read while the source is followed.
+    let tried = store
+        .try_followed_commit(sales.id, stored.revision, "c1", T0 + 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (tried.tried_commit.as_deref(), tried.tries),
+        (Some("c1"), 1)
+    );
+    assert_eq!(
+        store
+            .try_followed_commit(sales.id, stored.revision, "c1", T0 + 2)
+            .await
+            .unwrap(),
+        None
+    );
+    let again = store
+        .try_followed_commit(sales.id, tried.revision, "c1", T0 + 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.tries, 2);
+
+    // A followed deployment is stored only for the tried commit, by the
+    // source owner, while it is not given up.
+    let b = bundle(&sales, "hash-1");
+    store.insert_bundle(&b).await.unwrap();
+    let followed = |by: &crate::model::User, commit: &str| {
+        let mut d = deployment(&b, by);
+        d.trigger = DeploymentTrigger::Follow;
+        d.source = Some(DeploymentSource {
+            repository: "acme/analytics".to_owned(),
+            git_ref: "main".to_owned(),
+            commit: commit.to_owned(),
+        });
+        d
+    };
+    assert_eq!(
+        store.lock_space(&followed(&bob, "c2")).await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        store.lock_space(&followed(&ada, "c1")).await,
+        Err(StoreError::Conflict)
+    );
+    let d = followed(&bob, "c1");
+    store.lock_space(&d).await.unwrap();
+    let read = store.deployment(d.id).await.unwrap().unwrap();
+    assert_eq!(read.trigger, DeploymentTrigger::Follow);
+    // While it is in progress, another is refused as in progress.
+    assert_eq!(
+        store.lock_space(&followed(&bob, "c1")).await,
+        Err(StoreError::InProgress)
+    );
+    let mut ended = read.clone();
+    ended.state = crate::model::DeploymentState::Failed;
+    store
+        .update_deployment(&ended, crate::model::DeploymentState::Queued)
+        .await
+        .unwrap();
+
+    // Given up once; then no followed deployment of it.
+    assert!(
+        store
+            .give_up_tried_commit(sales.id, "c1", T0 + 3)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .give_up_tried_commit(sales.id, "c1", T0 + 3)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .give_up_tried_commit(sales.id, "c9", T0 + 3)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.lock_space(&followed(&bob, "c1")).await,
+        Err(StoreError::Conflict)
+    );
+    // A person's deployment of a new commit is noted; tries start again.
+    store
+        .note_tried_commit(sales.id, "c3", T0 + 4)
+        .await
+        .unwrap();
+    let noted = store.source(sales.id).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            noted.tried_commit.as_deref(),
+            noted.tries,
+            noted.tried_given_up
+        ),
+        (Some("c3"), 1, false)
+    );
+
+    // An integration cannot be attached as `owner` to a followed space.
+    assert_eq!(
+        store
+            .put_attachment(&attachment_of(&sales, &github, AttachedAs::Owner, &ada))
+            .await,
+        Err(StoreError::Conflict)
+    );
+    store
+        .put_attachment(&attachment_of(&sales, &github, AttachedAs::Viewer, &ada))
+        .await
+        .unwrap();
+
+    // Stopping: only at the revision given, once, with its reason.
+    assert_eq!(
+        store
+            .stop_following(sales.id, Some(1), FollowStop::OwnerInactive, T0 + 5)
+            .await
+            .unwrap(),
+        None
+    );
+    let stopped = store
+        .stop_following(sales.id, None, FollowStop::Superseded, T0 + 5)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stopped.follow);
+    assert_eq!(stopped.stopped_reason, Some(FollowStop::Superseded));
+    assert_eq!(
+        store
+            .stop_following(sales.id, None, FollowStop::Superseded, T0 + 6)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(store.followed_sources().await.unwrap().is_empty());
+    // Not followed: attaching as `owner` is allowed, and then following
+    // cannot be turned on.
+    store
+        .put_attachment(&attachment_of(&sales, &github, AttachedAs::Owner, &ada))
+        .await
+        .unwrap();
+    assert_eq!(store.put_source(&source).await, Err(StoreError::Conflict));
+    let mut unfollowed = source.clone();
+    unfollowed.follow = false;
+    let set = store.put_source(&unfollowed).await.unwrap();
+    // Setting the source again clears what was tried and why it stopped.
+    assert_eq!(
+        (set.tried_commit, set.tries, set.stopped_reason),
+        (None, 0, None)
+    );
+
+    // Sign-ins in person: the latest is kept.
+    assert_eq!(store.last_sign_in(bob.id).await.unwrap(), None);
+    store.record_sign_in(bob.id, T0 + 10).await.unwrap();
+    store.record_sign_in(bob.id, T0 + 5).await.unwrap();
+    assert_eq!(store.last_sign_in(bob.id).await.unwrap(), Some(T0 + 10));
 }
 
 fn grant_of(

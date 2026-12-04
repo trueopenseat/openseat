@@ -260,3 +260,34 @@ pub async fn hourly_counts_and_the_switch_of_a_user<S: Store>(store: &S) {
         StoreError::NotFound
     );
 }
+
+/// A mail to a source owner about a commit following gave up (stage 3a):
+/// a row without a run, which names the owner and the commit.
+pub async fn a_follow_mail_has_no_run<S: Store>(store: &S) {
+    let alice = user("alice");
+    store.insert_user(&alice).await.unwrap();
+    let report = space("report", &alice);
+    store.insert_space(&report).await.unwrap();
+    store
+        .enqueue_follow_mail(
+            report.id,
+            alice.id,
+            "c0ffee",
+            ErrorCode::SourceRejected,
+            None,
+            T0,
+        )
+        .await
+        .unwrap();
+    let due = store.due_mail(T0, 10).await.unwrap();
+    assert_eq!(due.len(), 1);
+    let row = &due[0];
+    assert_eq!(row.kind, MailKind::FollowFailed);
+    assert_eq!(row.run_id, None);
+    assert_eq!(row.deployment_id, None);
+    assert_eq!(row.commit.as_deref(), Some("c0ffee"));
+    assert_eq!(row.entry, alice.id.to_string());
+    assert_eq!(row.reason, Some(ErrorCode::SourceRejected));
+    store.delete_mail(&[row.id]).await.unwrap();
+    assert!(store.due_mail(T0, 10).await.unwrap().is_empty());
+}

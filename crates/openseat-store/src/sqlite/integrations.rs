@@ -9,7 +9,9 @@ use crate::model::{
     Secret, Source, Space, SpaceHub,
 };
 use crate::repo::{IntegrationRepo, StoreError, StoreResult};
+use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::api::integrations::{ConnectionState, IntegrationKind, Template};
+use openseat_types::api::sources::FollowStop;
 use openseat_types::id::{
     ConnectionId, DeploymentId, GrantId, IntegrationId, SpaceId, UserId, VersionId,
 };
@@ -80,6 +82,20 @@ fn source_from(row: &SqliteRow) -> StoreResult<Source> {
         path: get(row, "path")?,
         set_by: parsed(row, "set_by")?,
         set_at: get(row, "set_at")?,
+        follow: get(row, "follow")?,
+        tried_commit: get(row, "tried_commit")?,
+        tries: get(row, "tries")?,
+        tried_given_up: get(row, "tried_given_up")?,
+        stopped_reason: {
+            let text: Option<String> = get(row, "stopped_reason")?;
+            match text {
+                Some(text) => Some(
+                    FollowStop::parse(&text)
+                        .ok_or_else(|| super::corrupt("stopped_reason", &text))?,
+                ),
+                None => None,
+            }
+        },
     })
 }
 
@@ -463,15 +479,33 @@ impl IntegrationRepo for SqliteStore {
 
     async fn put_source(&self, s: &Source) -> StoreResult<Source> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        if s.follow {
+            let owner = fetch_opt(
+                sqlx::query(
+                    "SELECT 1 FROM space_integrations WHERE space_id = ? AND attached_as = ?",
+                )
+                .bind(s.space_id.to_string())
+                .bind(AttachedAs::Owner.as_str()),
+                &mut *tx,
+                |_| Ok(()),
+            )
+            .await?;
+            if owner.is_some() {
+                return Err(StoreError::Conflict);
+            }
+        }
         execute(
             sqlx::query(
                 "INSERT INTO sources (space_id, created_at, updated_at, revision, integration_id,
-                    repository, ref, path, set_by, set_at)
-                 VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                    repository, ref, path, set_by, set_at, follow, tried_commit, tries,
+                    tried_given_up, stopped_reason)
+                 VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, NULL)
                  ON CONFLICT (space_id) DO UPDATE SET updated_at = excluded.updated_at,
                     revision = sources.revision + 1, integration_id = excluded.integration_id,
                     repository = excluded.repository, ref = excluded.ref, path = excluded.path,
-                    set_by = excluded.set_by, set_at = excluded.set_at",
+                    set_by = excluded.set_by, set_at = excluded.set_at,
+                    follow = excluded.follow, tried_commit = NULL, tries = 0,
+                    tried_given_up = 0, stopped_reason = NULL",
             )
             .bind(s.space_id.to_string())
             .bind(s.created_at)
@@ -481,7 +515,8 @@ impl IntegrationRepo for SqliteStore {
             .bind(&s.git_ref)
             .bind(&s.path)
             .bind(s.set_by.to_string())
-            .bind(s.set_at),
+            .bind(s.set_at)
+            .bind(s.follow),
             &mut *tx,
         )
         .await?;
@@ -493,6 +528,156 @@ impl IntegrationRepo for SqliteStore {
         .await?;
         tx.commit().await.map_err(map_error)?;
         stored.ok_or(StoreError::NotFound)
+    }
+
+    async fn followed_sources(&self) -> StoreResult<Vec<Source>> {
+        fetch_list(
+            sqlx::query("SELECT * FROM sources WHERE follow = 1 ORDER BY space_id"),
+            &self.readers,
+            source_from,
+        )
+        .await
+    }
+
+    async fn try_followed_commit(
+        &self,
+        space: SpaceId,
+        revision: i64,
+        commit: &str,
+        now: Millis,
+    ) -> StoreResult<Option<Source>> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let changed = execute(
+            sqlx::query(
+                "UPDATE sources SET
+                    tries = CASE WHEN tried_commit = ?1 THEN tries + 1 ELSE 1 END,
+                    tried_given_up = CASE WHEN tried_commit = ?1 THEN tried_given_up ELSE 0 END,
+                    tried_commit = ?1, updated_at = ?2, revision = revision + 1
+                 WHERE space_id = ?3 AND revision = ?4 AND follow = 1",
+            )
+            .bind(commit)
+            .bind(now)
+            .bind(space.to_string())
+            .bind(revision),
+            &mut *tx,
+        )
+        .await?;
+        let stored = if changed == 0 {
+            None
+        } else {
+            fetch_opt(
+                sqlx::query("SELECT * FROM sources WHERE space_id = ?").bind(space.to_string()),
+                &mut *tx,
+                source_from,
+            )
+            .await?
+        };
+        tx.commit().await.map_err(map_error)?;
+        Ok(stored)
+    }
+
+    async fn note_tried_commit(
+        &self,
+        space: SpaceId,
+        commit: &str,
+        now: Millis,
+    ) -> StoreResult<()> {
+        execute(
+            sqlx::query(
+                "UPDATE sources SET
+                    tries = CASE WHEN tried_commit = ?1 THEN tries + 1 ELSE 1 END,
+                    tried_given_up = CASE WHEN tried_commit = ?1 THEN tried_given_up ELSE 0 END,
+                    tried_commit = ?1, updated_at = ?2, revision = revision + 1
+                 WHERE space_id = ?3",
+            )
+            .bind(commit)
+            .bind(now)
+            .bind(space.to_string()),
+            &self.writer,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn give_up_tried_commit(
+        &self,
+        space: SpaceId,
+        commit: &str,
+        now: Millis,
+    ) -> StoreResult<bool> {
+        let changed = execute(
+            sqlx::query(
+                "UPDATE sources SET tried_given_up = 1, updated_at = ?, revision = revision + 1
+                 WHERE space_id = ? AND tried_commit = ? AND tried_given_up = 0",
+            )
+            .bind(now)
+            .bind(space.to_string())
+            .bind(commit),
+            &self.writer,
+        )
+        .await?;
+        Ok(changed > 0)
+    }
+
+    async fn stop_following(
+        &self,
+        space: SpaceId,
+        revision: Option<i64>,
+        reason: FollowStop,
+        now: Millis,
+    ) -> StoreResult<Option<Source>> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let changed = execute(
+            sqlx::query(
+                "UPDATE sources SET follow = 0, stopped_reason = ?, updated_at = ?,
+                    revision = revision + 1
+                 WHERE space_id = ? AND follow = 1 AND (? IS NULL OR revision = ?)",
+            )
+            .bind(reason.as_str())
+            .bind(now)
+            .bind(space.to_string())
+            .bind(revision)
+            .bind(revision),
+            &mut *tx,
+        )
+        .await?;
+        let stored = if changed == 0 {
+            None
+        } else {
+            fetch_opt(
+                sqlx::query("SELECT * FROM sources WHERE space_id = ?").bind(space.to_string()),
+                &mut *tx,
+                source_from,
+            )
+            .await?
+        };
+        tx.commit().await.map_err(map_error)?;
+        Ok(stored)
+    }
+
+    async fn record_sign_in(&self, user: UserId, at: Millis) -> StoreResult<()> {
+        execute(
+            sqlx::query(
+                "UPDATE users SET last_signin_at = ?
+                 WHERE id = ? AND (last_signin_at IS NULL OR last_signin_at < ?)",
+            )
+            .bind(at)
+            .bind(user.to_string())
+            .bind(at),
+            &self.writer,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn last_sign_in(&self, user: UserId) -> StoreResult<Option<Millis>> {
+        let found = fetch_opt(
+            sqlx::query("SELECT last_signin_at FROM users WHERE id = ?").bind(user.to_string()),
+            &self.readers,
+            |row| get::<Option<Millis>>(row, "last_signin_at"),
+        )
+        .await?;
+        Ok(found.flatten())
     }
 
     async fn delete_source(&self, space: SpaceId) -> StoreResult<bool> {

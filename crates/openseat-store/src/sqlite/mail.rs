@@ -6,8 +6,9 @@ use super::{
 };
 use crate::model::{MailCount, MailKind, Millis, OutboxRow, Run, SpaceMail, User};
 use crate::repo::{MailRepo, StoreError, StoreResult};
+use openseat_types::ErrorCode;
 use openseat_types::api::runs::RunState;
-use openseat_types::id::{MailId, RunId, SpaceId, UserId};
+use openseat_types::id::{DeploymentId, MailId, RunId, SpaceId, UserId};
 use sqlx::sqlite::SqliteRow;
 
 fn settings_from(row: &SqliteRow) -> StoreResult<SpaceMail> {
@@ -24,13 +25,20 @@ fn settings_from(row: &SqliteRow) -> StoreResult<SpaceMail> {
 
 fn outbox_from(row: &SqliteRow) -> StoreResult<OutboxRow> {
     let run: Option<RunId> = parsed_opt(row, "run_id")?;
+    let kind = word(row, "kind", MailKind::parse)?;
+    // Every kind but `follow_failed` is about a run.
+    if run.is_none() && kind != MailKind::FollowFailed {
+        return Err(super::corrupt("run_id", "NULL"));
+    }
     Ok(OutboxRow {
         id: parsed(row, "id")?,
         created_at: get(row, "created_at")?,
         space_id: parsed(row, "space_id")?,
-        run_id: run.ok_or_else(|| super::corrupt("run_id", "NULL"))?,
+        run_id: run,
+        deployment_id: parsed_opt(row, "deployment_id")?,
+        commit: get(row, "commit_id")?,
         entry: get(row, "entry")?,
-        kind: word(row, "kind", MailKind::parse)?,
+        kind,
         attempts: get(row, "attempts")?,
         next_attempt_at: get(row, "next_attempt_at")?,
         version_number: get(row, "version_number")?,
@@ -176,6 +184,39 @@ impl MailRepo for SqliteStore {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         enqueue(&mut tx, run, kind, now).await?;
         tx.commit().await.map_err(map_error)
+    }
+
+    async fn enqueue_follow_mail(
+        &self,
+        space: SpaceId,
+        owner: UserId,
+        commit: &str,
+        reason: ErrorCode,
+        deployment: Option<DeploymentId>,
+        now: Millis,
+    ) -> StoreResult<()> {
+        execute(
+            sqlx::query(
+                "INSERT INTO mail_outbox (id, created_at, space_id, run_id, deployment_id, entry,
+                    kind, attempts, next_attempt_at, version_number, result, reason, started_at,
+                    finished_at, done, given_up, commit_id)
+                 VALUES (?, ?, ?, NULL, ?, ?, ?, 0, ?, 0, ?, ?, NULL, ?, '[]', 0, ?)",
+            )
+            .bind(MailId::new().to_string())
+            .bind(now)
+            .bind(space.to_string())
+            .bind(deployment.map(|d| d.to_string()))
+            .bind(owner.to_string())
+            .bind(MailKind::FollowFailed.as_str())
+            .bind(now)
+            .bind(RunState::Failed.as_str())
+            .bind(reason.as_str())
+            .bind(now)
+            .bind(commit),
+            &self.writer,
+        )
+        .await?;
+        Ok(())
     }
 
     async fn due_mail(&self, now: Millis, limit: u32) -> StoreResult<Vec<OutboxRow>> {

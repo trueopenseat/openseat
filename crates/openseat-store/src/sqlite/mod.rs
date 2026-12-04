@@ -62,6 +62,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../migrations/sqlite/0009_scheduler.sql"),
     ),
     (10, include_str!("../../migrations/sqlite/0010_mail.sql")),
+    (11, include_str!("../../migrations/sqlite/0011_follow.sql")),
 ];
 
 /// A store over one SQLite file.

@@ -66,10 +66,12 @@ where
     schedules::a_firing_moves_the_mark_once(&open().await).await;
     schedules::a_look_reads_only_the_schedules_that_are_due(&open().await).await;
     mail::settings_and_the_outbox_written_with_a_run_s_end(&open().await).await;
+    mail::a_follow_mail_has_no_run(&open().await).await;
     mail::hourly_counts_and_the_switch_of_a_user(&open().await).await;
     crud::environments(&open().await).await;
     integrations::integrations_and_connections(&open().await).await;
     integrations::sources_and_removal(&open().await).await;
+    integrations::following_a_source(&open().await).await;
     integrations::attachments_and_grants(&open().await).await;
     integrations::what_removes_grants_and_attachments(&open().await).await;
     integrations::self_access_and_approval(&open().await).await;
@@ -292,6 +294,7 @@ pub(crate) fn deployment(of: &Bundle, by: &User) -> Deployment {
         node_id: "node-1".to_owned(),
         run_id: None,
         source: None,
+        trigger: openseat_types::api::deployments::DeploymentTrigger::Request,
     }
 }
 

@@ -9,6 +9,7 @@ use crate::model::{
 };
 use crate::repo::{DeploymentRepo, StoreError, StoreResult};
 use openseat_types::Fault;
+use openseat_types::api::deployments::DeploymentTrigger;
 use openseat_types::id::{BundleId, ChangeId, DeploymentId, SpaceId, VersionId};
 use sqlx::sqlite::SqliteRow;
 
@@ -68,6 +69,7 @@ fn deployment_from(row: &SqliteRow) -> StoreResult<Deployment> {
         node_id: get(row, "node_id")?,
         run_id: parsed_opt(row, "run_id")?,
         source: super::integrations::deployment_source_from(row)?,
+        trigger: word(row, "trigger", DeploymentTrigger::parse)?,
     })
 }
 
@@ -222,14 +224,20 @@ impl DeploymentRepo for SqliteStore {
         // One statement decides who gets the lock: it stores the deployment
         // only while the space has none that is not over. The database runs
         // one write at a time, so of two callers the second sees the row of
-        // the first.
+        // the first. A deployment that following started is stored only
+        // while the space still follows its source with the deployment's
+        // user and has this commit as the one tried and not given up.
         let sql = format!(
             "INSERT INTO deployments (id, created_at, updated_at, revision, space_id, bundle_id,
                 user_id, state, error_code, fault, version_id, finished_at, node_id,
-                source_repository, source_ref, source_commit)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
+                source_repository, source_ref, source_commit, trigger)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
              WHERE NOT EXISTS
                 (SELECT 1 FROM deployments WHERE space_id = ?5 AND NOT {DEPLOYMENT_OVER})
+             AND (?17 = 'request' OR EXISTS
+                (SELECT 1 FROM sources WHERE space_id = ?5 AND follow = 1 AND set_by = ?7
+                    AND tried_commit = ?16 AND tried_given_up = 0
+                    AND repository = ?14 AND ref = ?15))
              ON CONFLICT (id) DO NOTHING"
         );
         let changed = execute(
@@ -249,14 +257,31 @@ impl DeploymentRepo for SqliteStore {
                 .bind(&deployment.node_id)
                 .bind(deployment.source.as_ref().map(|s| s.repository.as_str()))
                 .bind(deployment.source.as_ref().map(|s| s.git_ref.as_str()))
-                .bind(deployment.source.as_ref().map(|s| s.commit.as_str())),
+                .bind(deployment.source.as_ref().map(|s| s.commit.as_str()))
+                .bind(deployment.trigger.as_str()),
             &self.writer,
         )
         .await?;
         if changed == 0 {
             // Either this deployment is stored already, which makes this a
-            // repeat, or another one holds the lock.
+            // repeat, or another one holds the lock, or following changed.
             return match self.deployment_on(&self.writer, deployment.id).await? {
+                None if deployment.trigger == DeploymentTrigger::Follow => {
+                    let busy = fetch_opt(
+                        sqlx::query(&format!(
+                            "SELECT 1 FROM deployments WHERE space_id = ? AND NOT {DEPLOYMENT_OVER}"
+                        ))
+                        .bind(deployment.space_id.to_string()),
+                        &self.writer,
+                        |_| Ok(()),
+                    )
+                    .await?;
+                    Err(if busy.is_some() {
+                        StoreError::InProgress
+                    } else {
+                        StoreError::Conflict
+                    })
+                }
                 None => Err(StoreError::InProgress),
                 stored => repeated_insert(stored, deployment),
             };

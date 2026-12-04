@@ -84,6 +84,19 @@ impl SqliteStore {
 
     pub(super) async fn hub_put_attachment(&self, a: &Attachment) -> StoreResult<()> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        if a.attached_as == AttachedAs::Owner {
+            // Following and the owner's token do not go together (C14).
+            let followed = fetch_opt(
+                sqlx::query("SELECT 1 FROM sources WHERE space_id = ? AND follow = 1")
+                    .bind(a.space_id.to_string()),
+                &mut *tx,
+                |_| Ok(()),
+            )
+            .await?;
+            if followed.is_some() {
+                return Err(StoreError::Conflict);
+            }
+        }
         let before = fetch_opt(
             sqlx::query(
                 "SELECT * FROM space_integrations WHERE space_id = ? AND integration_id = ?",

@@ -416,7 +416,10 @@ pub enum PollError {
     /// The service answered "too many requests" or "forbidden". Nothing
     /// is asked with the connection again before `wait_ms` has passed, or
     /// an hour without it.
-    Refused { wait_ms: Option<i64>, message: String },
+    Refused {
+        wait_ms: Option<i64>,
+        message: String,
+    },
     /// The service could not be reached, or answered in a way the Hub
     /// does not understand.
     Unreachable(String),
