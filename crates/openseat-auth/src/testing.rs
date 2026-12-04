@@ -210,6 +210,7 @@ impl Hub {
             active_version_id: None,
             secrets_revision: 0,
             node_id: "node-1".to_owned(),
+            external: None,
         };
         self.store.insert_space(&space).await.unwrap();
         space

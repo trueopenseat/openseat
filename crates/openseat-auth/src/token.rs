@@ -327,11 +327,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if scopes.is_empty() {
             scopes = vec![TokenScope::DEPLOY];
         }
-        let shape_ok = match scopes.as_slice() {
-            [TokenScope::Deploy { space: None }] => true,
-            [TokenScope::Read, TokenScope::Deploy { space: Some(_) }] => true,
-            _ => false,
-        };
+        let shape_ok = matches!(
+            scopes.as_slice(),
+            [TokenScope::Deploy { space: None }]
+                | [TokenScope::Read, TokenScope::Deploy { space: Some(_) }]
+        );
         if !shape_ok {
             return Err(invalid(
                 "A token for Posit Connect's clients has the scope `deploy`, or `read` and \

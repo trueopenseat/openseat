@@ -2612,7 +2612,7 @@ path = "/usr/bin/python3.12"
 
     #[test]
     fn the_connect_extension_is_off_unless_switched_on() {
-        let off = HubConfig::parse(&minimal()).unwrap();
+        let off = HubConfig::parse(minimal()).unwrap();
         assert!(!off.extensions.connect.enabled);
         let on = HubConfig::parse(&format!(
             "{}\n[extensions.connect]\nenabled = true\n",

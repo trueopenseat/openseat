@@ -26,6 +26,9 @@ use tower::ServiceExt;
 /// The name of the Posit Connect extension, in its audit records.
 pub const CONNECT: &str = "connect";
 
+/// Who an inner request's token belongs to, and the token's id.
+pub type InnerCaller = Arc<Mutex<Option<(UserId, Option<TokenId>)>>>;
+
 /// The mark of a request an extension sends to the Hub's API. The
 /// extension's crate has no way to make it.
 #[derive(Clone, Debug)]
@@ -33,7 +36,7 @@ pub struct InnerMark {
     /// The extension's name.
     pub extension: &'static str,
     /// Filled in when the request's token is taken, for its audit record.
-    pub caller: Arc<Mutex<Option<(UserId, Option<TokenId>)>>>,
+    pub caller: InnerCaller,
 }
 
 /// The routes a marked request may reach (§7, "Inner routes").
