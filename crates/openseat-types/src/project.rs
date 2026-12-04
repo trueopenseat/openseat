@@ -2,10 +2,11 @@
 
 use crate::error::{Error, ErrorCode, Result};
 use crate::id::SpaceName;
-use crate::params::{ParamDecls, ParamEntry};
+use crate::params::{ParamDecls, ParamEntry, VariantName};
+use crate::schedule::Missed;
 use crate::settings::{
     CapacitySettings, CompatSettings, JobSettings, LaunchSettings, ResourceSettings,
-    RetentionSettings, SessionSettings, SpaceSettings,
+    RetentionSettings, SessionSettings, SpaceSettings, VariantSettings,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -82,6 +83,83 @@ pub struct ProjectFile {
     /// by [`ProjectFile::params`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, ParamEntry>,
+    /// The variants of a document (stage 3d), by name, as written. They
+    /// are space settings; checked in the plan phase.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub variants: BTreeMap<VariantName, VariantEntry>,
+}
+
+/// A `[variants.<name>]` table of the project file, as written.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VariantEntry {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, toml::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<Missed>,
+}
+
+impl VariantEntry {
+    /// The table as space settings. A TOML local date becomes its text; a
+    /// value JSON cannot hold, such as a float that is not finite, or a
+    /// date with a time, becomes something its parameter's check refuses.
+    pub fn settings(&self) -> VariantSettings {
+        VariantSettings {
+            params: self
+                .params
+                .iter()
+                .map(|(name, value)| (name.clone(), toml_to_json(value)))
+                .collect(),
+            schedule: self.schedule.clone(),
+            timezone: self.timezone.clone(),
+            missed: self.missed,
+        }
+    }
+
+    /// The settings as a project file writes them.
+    pub fn from_settings(settings: &VariantSettings) -> VariantEntry {
+        VariantEntry {
+            params: settings
+                .params
+                .iter()
+                .filter_map(|(name, value)| json_to_toml(value).map(|v| (name.clone(), v)))
+                .collect(),
+            schedule: settings.schedule.clone(),
+            timezone: settings.timezone.clone(),
+            missed: settings.missed,
+        }
+    }
+}
+
+fn toml_to_json(value: &toml::Value) -> serde_json::Value {
+    use serde_json::Value as Json;
+    match value {
+        toml::Value::String(s) => Json::String(s.clone()),
+        toml::Value::Integer(n) => Json::from(*n),
+        toml::Value::Float(f) => serde_json::Number::from_f64(*f).map_or(Json::Null, Json::Number),
+        toml::Value::Boolean(b) => Json::Bool(*b),
+        // A date is text; one with a time or an offset is text that no
+        // date parameter takes.
+        toml::Value::Datetime(d) => Json::String(d.to_string()),
+        toml::Value::Array(_) | toml::Value::Table(_) => Json::Null,
+    }
+}
+
+fn json_to_toml(value: &serde_json::Value) -> Option<toml::Value> {
+    use serde_json::Value as Json;
+    Some(match value {
+        Json::String(s) => toml::Value::String(s.clone()),
+        Json::Bool(b) => toml::Value::Boolean(*b),
+        Json::Number(n) => match n.as_i64() {
+            Some(i) => toml::Value::Integer(i),
+            None => toml::Value::Float(n.as_f64()?),
+        },
+        Json::Null | Json::Array(_) | Json::Object(_) => return None,
+    })
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -150,6 +228,11 @@ impl ProjectFile {
             retention: self.retention.clone(),
             job: self.job.clone(),
             compat: self.compat.clone(),
+            variants: self
+                .variants
+                .iter()
+                .map(|(name, entry)| (name.clone(), entry.settings()))
+                .collect(),
         }
     }
 }
@@ -338,5 +421,49 @@ visibility = "all_users"
         ))
         .unwrap();
         assert_eq!(wrong.params().unwrap_err().code, ErrorCode::ParamsInvalid);
+    }
+
+    #[test]
+    fn variants_are_read_as_settings() {
+        let text = r#"
+schema_version = 1
+
+[space]
+name = "sales-report"
+type = "quarto"
+
+[params.region]
+type = "string"
+default = "EMEA"
+
+[params.day]
+type = "date"
+default = 2026-01-01
+
+[variants.apac]
+params = { region = "APAC", day = 2026-11-28 }
+schedule = "0 6 * * 1"
+timezone = "Asia/Singapore"
+"#;
+        let file = ProjectFile::parse(text).unwrap();
+        let settings = file.settings();
+        let apac = &settings.variants[&crate::params::VariantName::parse("apac").unwrap()];
+        assert_eq!(apac.params["region"], "APAC");
+        assert_eq!(apac.params["day"], "2026-11-28");
+        assert_eq!(apac.schedule.as_deref(), Some("0 6 * * 1"));
+        file.params()
+            .unwrap()
+            .complete(&apac.given())
+            .expect("the values fit");
+        // Written back, the file reads as the same.
+        assert_eq!(ProjectFile::parse(&file.to_toml()).unwrap(), file);
+        // Unknown keys are a fault of the file.
+        let bad = format!("{text}help = 1\n");
+        assert_eq!(
+            ProjectFile::parse(&bad).unwrap_err().code,
+            ErrorCode::PlanInvalidProjectFile
+        );
+        // The settings convert back to the table.
+        assert_eq!(VariantEntry::from_settings(apac).settings(), apac.clone());
     }
 }

@@ -2,6 +2,7 @@
 //! are merged, and the rules a merged result must satisfy.
 
 use crate::error::{Error, ErrorCode, Result};
+use crate::params::{ParamDecls, VariantName, shown_name};
 use crate::schedule::{DEFAULT_FIRINGS_PER_DAY, Missed, Schedule};
 use crate::units::{ByteSize, Duration};
 use serde::{Deserialize, Serialize};
@@ -269,6 +270,147 @@ pub struct SpaceSettings {
     /// Left out when nothing in it is set, for the same reason.
     #[serde(default, skip_serializing_if = "is_default")]
     pub compat: CompatSettings,
+    /// The variants of a document (stage 3d), by name. Left out when there
+    /// are none, so that the settings digest of a space without variants
+    /// is what it was before variants existed (C28).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub variants: BTreeMap<VariantName, VariantSettings>,
+}
+
+/// One `[variants.<name>]` table: a named set of values of a document's
+/// parameters, rendered and published by itself (stage 3d).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VariantSettings {
+    /// Values for some or all of the parameters, by name; the rest take
+    /// their defaults. Checked against the version's declarations.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, serde_json::Value>,
+    /// The variant's own schedule, as in `[job]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<Missed>,
+}
+
+impl VariantSettings {
+    /// The values as a request would give them.
+    pub fn given(&self) -> serde_json::Map<String, serde_json::Value> {
+        self.params
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    }
+
+    /// The variant's schedule as `[job]` settings, for the checks and the
+    /// key of a schedule.
+    pub fn as_job(&self) -> JobSettings {
+        JobSettings {
+            schedule: self.schedule.clone(),
+            timezone: self.timezone.clone(),
+            missed: self.missed,
+            ..JobSettings::default()
+        }
+    }
+}
+
+/// The most variants any space may have, whatever the run queue: it
+/// bounds the runs one activation queues.
+pub const MAX_VARIANTS: u32 = 32;
+
+/// The most variants a space may have with a run queue of `run_queue`:
+/// one fewer than the queue, so that a run of each variant and of the
+/// default has a place, and at most [`MAX_VARIANTS`]. A queue of 0 or 1
+/// allows none.
+pub const fn max_variants(run_queue: u32) -> u32 {
+    let below = run_queue.saturating_sub(1);
+    if below < MAX_VARIANTS {
+        below
+    } else {
+        MAX_VARIANTS
+    }
+}
+
+/// What a version can do with variants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VariantsAllowed {
+    /// The version's runs publish output: it is a document.
+    pub publishes: bool,
+    /// The version's type takes parameters and it declares some.
+    pub takes_params: bool,
+}
+
+fn variants_invalid(message: String) -> Error {
+    Error::new(ErrorCode::VariantsInvalid, message)
+}
+
+/// Checks the variants of settings that are being set, by a deployment or
+/// a rollback, against the parameters of the version they will run with.
+/// `before` are the variants the space has now: when the operator has
+/// lowered `limits.run_queue` below a space's variants, the space keeps
+/// them, but may not add one (C31).
+///
+/// Errors: `variants.invalid`, naming the variant and the parameter and
+/// never a value; `schedule.too_frequent` for a variant's schedule that
+/// fires too often by itself.
+pub fn check_variants(
+    variants: &BTreeMap<VariantName, VariantSettings>,
+    before: &BTreeMap<VariantName, VariantSettings>,
+    decls: &ParamDecls,
+    allowed: VariantsAllowed,
+    run_queue: u32,
+    limits: &OperatorLimits,
+) -> Result<()> {
+    if variants.is_empty() {
+        return Ok(());
+    }
+    if !allowed.publishes {
+        return Err(variants_invalid(
+            "`[variants]` applies to documents only: a variant is a rendering that is \
+             published by itself, and this space's runs publish no output"
+                .to_owned(),
+        ));
+    }
+    if !allowed.takes_params || decls.is_empty() {
+        return Err(variants_invalid(
+            "`[variants]` needs parameters: declare them in `[params]`, with a content type \
+             that takes them"
+                .to_owned(),
+        ));
+    }
+    let most = max_variants(run_queue);
+    let count = u32::try_from(variants.len()).unwrap_or(u32::MAX);
+    if count > most && variants.keys().any(|name| !before.contains_key(name)) {
+        return Err(variants_invalid(format!(
+            "`[variants]` has {count}; this server allows at most {most} \
+             (`limits.run_queue` less one, and at most {MAX_VARIANTS}). A space that has more \
+             from before keeps them, but may not add one"
+        )));
+    }
+    for (name, variant) in variants {
+        let at = format!("`[variants.{}]`", shown_name(name.as_str()));
+        if let Some(why) = VariantName::refused(name.as_str()) {
+            return Err(variants_invalid(format!("{at}: the name {why}")));
+        }
+        decls
+            .complete(&variant.given())
+            .map_err(|e| variants_invalid(format!("{at}: {}", e.message)))?;
+        let job = variant.as_job();
+        match job.parsed_schedule() {
+            Ok(Some(schedule)) => schedule.check(limits.schedule_firings_per_day)?,
+            Ok(None) => {}
+            Err(e) => {
+                let table = format!("[variants.{}]", shown_name(name.as_str()));
+                return Err(variants_invalid(format!(
+                    "{at}: {}",
+                    e.message.replace("[job]", &table)
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 macro_rules! fill {
@@ -302,6 +444,8 @@ impl SpaceSettings {
         // A schedule is never a default: it is the space's own or none.
         fill!(self.job, lower.job; run_timeout, concurrency, retries);
         fill!(self.compat, lower.compat; connect_identity);
+        // Variants, like a schedule, are never a default: the space's own
+        // are kept as they are.
         self
     }
 }
@@ -1086,6 +1230,236 @@ mod tests {
                 Some(Missed::RunOnce)
             )
             .schedule_key()
+        );
+    }
+
+    fn decls() -> ParamDecls {
+        let table: toml::Table = toml::from_str(
+            r#"
+region = { type = "string", default = "EMEA", choices = ["EMEA", "APAC"] }
+year = { type = "integer", default = 2026 }
+day = { type = "date", default = 2026-01-01 }
+"#,
+        )
+        .unwrap();
+        let table = table
+            .into_iter()
+            .map(|(name, value)| (name, value.try_into().unwrap()))
+            .collect();
+        ParamDecls::from_table(&table).unwrap()
+    }
+
+    fn variants(names: &[&str]) -> BTreeMap<VariantName, VariantSettings> {
+        names
+            .iter()
+            .map(|name| {
+                (
+                    serde_json::from_value(serde_json::json!(name)).unwrap(),
+                    VariantSettings::default(),
+                )
+            })
+            .collect()
+    }
+
+    const DOCUMENT: VariantsAllowed = VariantsAllowed {
+        publishes: true,
+        takes_params: true,
+    };
+
+    fn check(
+        variants: &BTreeMap<VariantName, VariantSettings>,
+        before: &BTreeMap<VariantName, VariantSettings>,
+        run_queue: u32,
+    ) -> Result<()> {
+        check_variants(
+            variants,
+            before,
+            &decls(),
+            DOCUMENT,
+            run_queue,
+            &OperatorLimits::default(),
+        )
+    }
+
+    #[test]
+    fn the_number_of_variants_is_bounded_by_the_queue_and_by_32() {
+        assert_eq!(max_variants(0), 0);
+        assert_eq!(max_variants(1), 0);
+        assert_eq!(max_variants(3), 2);
+        assert_eq!(max_variants(10), 9);
+        assert_eq!(max_variants(40), 32);
+        assert_eq!(max_variants(u32::MAX), 32);
+        let none = BTreeMap::new();
+        let names: Vec<String> = (0..33).map(|n| format!("v{n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        // A queue of 0 or 1 allows none; nothing to check without any.
+        check(&none, &none, 0).unwrap();
+        for queue in [0, 1] {
+            let e = check(&variants(&names[..1]), &none, queue).unwrap_err();
+            assert_eq!(e.code, ErrorCode::VariantsInvalid, "{queue}");
+        }
+        check(&variants(&names[..2]), &none, 3).unwrap();
+        assert_eq!(
+            check(&variants(&names[..3]), &none, 3).unwrap_err().code,
+            ErrorCode::VariantsInvalid
+        );
+        check(&variants(&names[..9]), &none, 10).unwrap();
+        assert!(check(&variants(&names[..10]), &none, 10).is_err());
+        check(&variants(&names[..32]), &none, 40).unwrap();
+        let e = check(&variants(&names[..33]), &none, 40).unwrap_err();
+        assert_eq!(e.code, ErrorCode::VariantsInvalid);
+        assert!(e.message.contains("at most 32"), "{e}");
+    }
+
+    #[test]
+    fn a_space_over_a_lowered_limit_keeps_its_variants_but_adds_none() {
+        let three = variants(&["a", "b", "c"]);
+        // Allowed with the default queue.
+        check(&three, &BTreeMap::new(), 10).unwrap();
+        // The operator lowers `limits.run_queue` to 3: two are allowed.
+        check(&three, &three, 3).unwrap();
+        let four = variants(&["a", "b", "c", "d"]);
+        assert_eq!(
+            check(&four, &three, 3).unwrap_err().code,
+            ErrorCode::VariantsInvalid
+        );
+        // One replaced by another is an addition.
+        let other = variants(&["a", "b", "e"]);
+        assert!(check(&other, &three, 3).is_err());
+        // Fewer, within the old set, are kept.
+        check(&variants(&["a", "b"]), &three, 3).unwrap();
+    }
+
+    #[test]
+    fn a_variant_is_checked_against_the_parameters() {
+        let none = BTreeMap::new();
+        let with = |name: &str, params: serde_json::Value| {
+            let mut map = BTreeMap::new();
+            map.insert(
+                serde_json::from_value::<VariantName>(serde_json::json!(name)).unwrap(),
+                serde_json::from_value::<VariantSettings>(serde_json::json!({ "params": params }))
+                    .unwrap(),
+            );
+            map
+        };
+        check(
+            &with(
+                "apac",
+                serde_json::json!({ "region": "APAC", "day": "2026-11-28" }),
+            ),
+            &none,
+            10,
+        )
+        .unwrap();
+        for (name, params) in [
+            ("apac", serde_json::json!({ "region": "MARS" })),
+            ("apac", serde_json::json!({ "year": "abc" })),
+            ("apac", serde_json::json!({ "area": "APAC" })),
+            ("apac", serde_json::json!({ "day": "2026-02-30" })),
+            ("Apac", serde_json::json!({})),
+            ("a--b", serde_json::json!({})),
+            ("apac-", serde_json::json!({})),
+            ("1apac", serde_json::json!({})),
+        ] {
+            let e = check(&with(name, params.clone()), &none, 10).unwrap_err();
+            assert_eq!(e.code, ErrorCode::VariantsInvalid, "{name} {params}");
+            assert!(e.message.contains("[variants."), "{e}");
+            assert!(!e.message.contains("MARS"), "{e}");
+        }
+        // The message names the parameter.
+        let e = check(&with("apac", serde_json::json!({ "area": "x" })), &none, 10).unwrap_err();
+        assert!(e.message.contains("area"), "{e}");
+        // A script, a type without parameters, a document without any.
+        let one = with("apac", serde_json::json!({}));
+        for allowed in [
+            VariantsAllowed {
+                publishes: false,
+                takes_params: true,
+            },
+            VariantsAllowed {
+                publishes: true,
+                takes_params: false,
+            },
+        ] {
+            let e = check_variants(
+                &one,
+                &none,
+                &decls(),
+                allowed,
+                10,
+                &OperatorLimits::default(),
+            )
+            .unwrap_err();
+            assert_eq!(e.code, ErrorCode::VariantsInvalid, "{allowed:?}");
+        }
+        let e = check_variants(
+            &one,
+            &none,
+            &ParamDecls::default(),
+            DOCUMENT,
+            10,
+            &OperatorLimits::default(),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, ErrorCode::VariantsInvalid);
+    }
+
+    #[test]
+    fn a_variants_schedule_is_checked() {
+        let none = BTreeMap::new();
+        let with = |job: serde_json::Value| {
+            let mut map = BTreeMap::new();
+            map.insert(
+                serde_json::from_value::<VariantName>(serde_json::json!("apac")).unwrap(),
+                serde_json::from_value::<VariantSettings>(job).unwrap(),
+            );
+            map
+        };
+        check(
+            &with(serde_json::json!({ "schedule": "0 6 * * 1", "timezone": "Asia/Singapore" })),
+            &none,
+            10,
+        )
+        .unwrap();
+        let e = check(
+            &with(serde_json::json!({ "schedule": "61 6 * * 1" })),
+            &none,
+            10,
+        )
+        .unwrap_err();
+        assert_eq!(e.code, ErrorCode::VariantsInvalid);
+        let e = check(&with(serde_json::json!({ "timezone": "UTC" })), &none, 10).unwrap_err();
+        assert_eq!(e.code, ErrorCode::VariantsInvalid);
+        assert!(e.message.contains("[variants.apac] timezone"), "{e}");
+        let e = check(
+            &with(serde_json::json!({ "schedule": "* * * * *" })),
+            &none,
+            10,
+        )
+        .unwrap_err();
+        assert_eq!(e.code, ErrorCode::ScheduleTooFrequent);
+    }
+
+    #[test]
+    fn settings_without_variants_serialise_as_before() {
+        // The settings digest of stage 2b hashes this text (C28).
+        let mut s = SpaceSettings::default();
+        assert_eq!(
+            serde_json::to_string(&s).unwrap(),
+            r#"{"capacity":{},"session":{},"launch":{},"resources":{},"retention":{}}"#
+        );
+        s.job.retries = Some(2);
+        assert_eq!(
+            serde_json::to_string(&s).unwrap(),
+            r#"{"capacity":{},"session":{},"launch":{},"resources":{},"retention":{},"job":{"retries":2}}"#
+        );
+        s.variants = variants(&["apac"]);
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(text.ends_with(r#""variants":{"apac":{}}}"#), "{text}");
+        assert_eq!(serde_json::from_str::<SpaceSettings>(&text).unwrap(), s);
+        // Unknown keys of a variant are refused.
+        assert!(
+            serde_json::from_value::<VariantSettings>(serde_json::json!({ "param": {} })).is_err()
         );
     }
 }

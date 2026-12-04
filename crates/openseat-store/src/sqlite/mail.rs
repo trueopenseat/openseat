@@ -79,7 +79,8 @@ async fn enqueue(
     now: Millis,
 ) -> StoreResult<usize> {
     let settings = fetch_opt(
-        sqlx::query("SELECT * FROM space_mail WHERE space_id = ?").bind(run.space_id.to_string()),
+        sqlx::query("SELECT * FROM space_mail WHERE space_id = ? AND variant = ''")
+            .bind(run.space_id.to_string()),
         &mut *tx,
         settings_from,
     )
@@ -135,7 +136,8 @@ async fn enqueue(
 impl MailRepo for SqliteStore {
     async fn mail_settings(&self, space: SpaceId) -> StoreResult<Option<SpaceMail>> {
         fetch_opt(
-            sqlx::query("SELECT * FROM space_mail WHERE space_id = ?").bind(space.to_string()),
+            sqlx::query("SELECT * FROM space_mail WHERE space_id = ? AND variant = ''")
+                .bind(space.to_string()),
             &self.readers,
             settings_from,
         )
@@ -157,18 +159,19 @@ impl MailRepo for SqliteStore {
         if exists.is_none() {
             return Err(StoreError::NotFound);
         }
-        let current: Option<i64> =
-            sqlx::query_scalar("SELECT revision FROM space_mail WHERE space_id = ?")
-                .bind(&id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_error)?;
+        let current: Option<i64> = sqlx::query_scalar(
+            "SELECT revision FROM space_mail WHERE space_id = ? AND variant = ''",
+        )
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_error)?;
         if current.unwrap_or(0) != expected {
             return Err(StoreError::Conflict);
         }
         if settings.on_success.is_empty() && settings.on_failure.is_empty() {
             execute(
-                sqlx::query("DELETE FROM space_mail WHERE space_id = ?").bind(&id),
+                sqlx::query("DELETE FROM space_mail WHERE space_id = ? AND variant = ''").bind(&id),
                 &mut *tx,
             )
             .await?;
@@ -180,7 +183,7 @@ impl MailRepo for SqliteStore {
                 "INSERT INTO space_mail (space_id, created_at, updated_at, revision, on_success,
                     on_failure, set_by)
                  VALUES (?, ?, ?, 1, ?, ?, ?)
-                 ON CONFLICT (space_id) DO UPDATE SET updated_at = excluded.updated_at,
+                 ON CONFLICT (space_id, variant) DO UPDATE SET updated_at = excluded.updated_at,
                     revision = space_mail.revision + 1, on_success = excluded.on_success,
                     on_failure = excluded.on_failure, set_by = excluded.set_by",
             )
@@ -194,7 +197,7 @@ impl MailRepo for SqliteStore {
         )
         .await?;
         let stored = fetch_opt(
-            sqlx::query("SELECT * FROM space_mail WHERE space_id = ?").bind(&id),
+            sqlx::query("SELECT * FROM space_mail WHERE space_id = ? AND variant = ''").bind(&id),
             &mut *tx,
             settings_from,
         )

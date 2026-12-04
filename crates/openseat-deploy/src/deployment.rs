@@ -32,7 +32,9 @@ use openseat_types::id::{
 use openseat_types::params::ParamDecls;
 use openseat_types::plan::{PLAN_VERSION, VersionPlan};
 use openseat_types::project::{self, ProjectFile, Visibility};
-use openseat_types::settings::{EffectiveSettings, SettingsFor, SpaceSettings, check_schedule};
+use openseat_types::settings::{
+    EffectiveSettings, SettingsFor, SpaceSettings, VariantsAllowed, check_schedule, check_variants,
+};
 use serde_json::json;
 use std::future::Future;
 use std::sync::Arc;
@@ -1231,6 +1233,10 @@ impl<S: Store + 'static> Deployer<S> {
             }
             e
         })?;
+        // Variants are checked against the parameters of this version, and
+        // against the limit, which a space over a lowered limit may keep
+        // but not add to (C31).
+        self.check_variants_of(&project.settings(), &space.settings, &params, &plan)?;
         // The visibility the space has once this deployment is active:
         // the first deployment applies the project file's.
         let first = space.active_version_id.is_none();
@@ -1264,6 +1270,68 @@ impl<S: Store + 'static> Deployer<S> {
             compat_of_bundle: from_foreign,
             params,
         })
+    }
+
+    /// Checks the variants of `settings` for a version with `params` and
+    /// `plan`; `current` are the space's settings now.
+    pub(crate) fn check_variants_of(
+        &self,
+        settings: &SpaceSettings,
+        current: &SpaceSettings,
+        params: &ParamDecls,
+        plan: &VersionPlan,
+    ) -> Result<()> {
+        let allowed = match plan {
+            VersionPlan::Job(job) => VariantsAllowed {
+                publishes: job.outputs.is_some(),
+                takes_params: job.params.is_some(),
+            },
+            VersionPlan::Service(_) => VariantsAllowed {
+                publishes: false,
+                takes_params: false,
+            },
+        };
+        let config = &self.inner.config;
+        check_variants(
+            &settings.variants,
+            &current.variants,
+            params,
+            allowed,
+            config.runs.queue,
+            &config.operator_limits,
+        )
+    }
+
+    /// Prints and records the variants that an activation added, changed
+    /// and removed: their names, never their values.
+    pub(crate) fn report_variants_change(
+        &self,
+        space: SpaceId,
+        before: (&SpaceSettings, &ParamDecls),
+        after: (&SpaceSettings, &ParamDecls),
+        actor: Option<UserId>,
+        mut detail: serde_json::Value,
+        log: Option<&DeployLog>,
+    ) {
+        let (added, changed, removed) = variants_changed(before.0, before.1, after.0, after.1);
+        if added.is_empty() && changed.is_empty() && removed.is_empty() {
+            return;
+        }
+        if let Some(log) = log {
+            for (what, names) in [
+                ("added", &added),
+                ("changed", &changed),
+                ("removed", &removed),
+            ] {
+                if !names.is_empty() {
+                    log.hub(&format!("variants {what}: {}", names.join(", ")));
+                }
+            }
+        }
+        detail["added"] = json!(added);
+        detail["changed"] = json!(changed);
+        detail["removed"] = json!(removed);
+        self.event("variants.changed", space, actor, None, detail);
     }
 
     /// Stores a new state of an environment, whoever else writes to it.
@@ -1477,6 +1545,11 @@ impl<S: Store + 'static> Deployer<S> {
         } else {
             own_settings(planned)
         };
+        if planned.kept {
+            // Kept variants must fit the new version's parameters; they were
+            // read again just now.
+            self.check_variants_of(&settings, &space.settings, &planned.params, &planned.plan)?;
+        }
 
         // The version's number is known before the version is stored,
         // because the instance is told it. Only a deployment stores
@@ -1753,6 +1826,23 @@ impl<S: Store + 'static> Deployer<S> {
             &started.settings.job,
             Some(run.row.user_id),
             "deployment",
+            Some(&run.log),
+        );
+        let before_params = match before.active_version_id {
+            Some(id) => inner
+                .store
+                .version(id)
+                .await?
+                .map(|v| v.params)
+                .unwrap_or_default(),
+            None => ParamDecls::default(),
+        };
+        self.report_variants_change(
+            space_id,
+            (&before.settings, &before_params),
+            (&started.settings, &planned.params),
+            Some(run.row.user_id),
+            json!({ "deployment": run.row.id.to_string() }),
             Some(&run.log),
         );
         if let Some(environment) = restored.environment_id {
@@ -2067,6 +2157,46 @@ fn replace_settings(project: &mut ProjectFile, settings: &SpaceSettings) {
     project.retention = settings.retention.clone();
     project.job = settings.job.clone();
     project.compat = settings.compat.clone();
+    project.variants = settings
+        .variants
+        .iter()
+        .map(|(name, variant)| (name.clone(), project::VariantEntry::from_settings(variant)))
+        .collect();
+}
+
+/// The names of the variants added, changed and removed between two
+/// settings, each with the declarations of the version it runs with. A
+/// variant is changed when its own settings or its complete values differ,
+/// so a default that moves changes the variants that do not set it. Names
+/// only, never values.
+pub(crate) fn variants_changed(
+    before: &SpaceSettings,
+    before_params: &ParamDecls,
+    after: &SpaceSettings,
+    after_params: &ParamDecls,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut added = Vec::new();
+    let mut changed = Vec::new();
+    let mut removed = Vec::new();
+    for (name, variant) in &after.variants {
+        match before.variants.get(name) {
+            None => added.push(name.to_string()),
+            Some(old) => {
+                let values = |decls: &ParamDecls, v: &openseat_types::settings::VariantSettings| {
+                    decls.complete(&v.given()).ok()
+                };
+                if old != variant || values(before_params, old) != values(after_params, variant) {
+                    changed.push(name.to_string());
+                }
+            }
+        }
+    }
+    for name in before.variants.keys() {
+        if !after.variants.contains_key(name) {
+            removed.push(name.to_string());
+        }
+    }
+    (added, changed, removed)
 }
 
 fn read_dir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

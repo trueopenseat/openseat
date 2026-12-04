@@ -29,7 +29,7 @@ pub(super) fn kind_text(space: &Space) -> &'static str {
     }
 }
 
-fn space_from(row: &SqliteRow) -> StoreResult<Space> {
+pub(super) fn space_from(row: &SqliteRow) -> StoreResult<Space> {
     let kind: String = get(row, "kind")?;
     let external_name: Option<String> = get(row, "external_name")?;
     let external_id: Option<i64> = get(row, "external_id")?;
@@ -246,6 +246,7 @@ impl SpaceRepo for SqliteStore {
             });
         }
         super::schedules::sync_schedule(&mut tx, space).await?;
+        super::runs::drop_changed_variants(&mut tx, space, space.updated_at).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(Space {
             revision: space.revision + 1,
@@ -279,6 +280,8 @@ impl SpaceRepo for SqliteStore {
             "DELETE FROM mail_outbox WHERE space_id = ?",
             "DELETE FROM mail_counts WHERE space_id = ?",
             "DELETE FROM foreign_bundles WHERE space_id = ?",
+            "DELETE FROM variant_outputs WHERE space_id = ?",
+            "DELETE FROM variants_gone WHERE space_id = ?",
             "DELETE FROM spaces WHERE id = ?",
         ] {
             execute(sqlx::query(sql).bind(id.to_string()), &mut *tx).await?;
@@ -317,6 +320,8 @@ impl SpaceRepo for SqliteStore {
             "DELETE FROM mail_counts WHERE space_id = ?",
             "DELETE FROM foreign_bundles WHERE space_id = ?",
             "DELETE FROM changes WHERE space_id = ?",
+            "DELETE FROM variant_outputs WHERE space_id = ?",
+            "DELETE FROM variants_gone WHERE space_id = ?",
             "DELETE FROM outputs WHERE space_id = ?",
             "DELETE FROM deployments WHERE space_id = ?",
             "DELETE FROM runs WHERE space_id = ?",

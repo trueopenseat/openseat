@@ -106,7 +106,7 @@ async fn refused(hub: &Hub, space: SpaceId) -> Error {
 }
 
 fn served(hub: &Hub, space: SpaceId) -> StaticContent {
-    hub.deployer.outputs().current(space)
+    hub.deployer.outputs().current(space, "")
 }
 
 /// The text of a file of the output the space serves.
@@ -118,7 +118,7 @@ fn page(hub: &Hub, space: SpaceId, name: &str) -> String {
 }
 
 async fn current(hub: &Hub, space: SpaceId) -> Option<Output> {
-    hub.store.current_output(space).await.unwrap()
+    hub.store.current_output(space, "").await.unwrap()
 }
 
 async fn state(hub: &Hub, space: SpaceId) -> SpaceState {

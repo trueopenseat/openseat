@@ -10,8 +10,8 @@ use serde_json::{Map, Value as Json};
 /// `POST /spaces/{name}/runs`. `collaborator`, scope `run`. An optional
 /// body [`CreateRun`]; no body starts a run with the defaults. Answers
 /// `202` with [`Run`], `400` `params.invalid`, `403` `params.owner_only`,
-/// `409` `run.already_active` or `params.use_variant`, or `429`
-/// `run.queue_full`.
+/// `404` `variants.unknown`, `409` `run.already_active` or
+/// `params.use_variant`, or `429` `run.queue_full`.
 pub const CREATE: Route = Route::new(Method::Post, "/api/v1/spaces/{name}/runs");
 
 /// `GET /spaces/{name}/runs`. `collaborator`, scope `read`. Query
@@ -157,6 +157,58 @@ pub struct CreateRun {
         skip_serializing_if = "Option::is_none"
     )]
     pub params: Option<Map<String, Json>>,
+    /// The variant to render, by name (stage 3d). Its values are those of
+    /// the space's settings; with `params` as well, the request is
+    /// refused with `params.invalid`. Absent: the default rendering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+}
+
+/// The first name that the `params` object of a [`CREATE`] body gives
+/// twice. JSON readers differ on which of the two values counts, so the
+/// Hub refuses such a body (`params.invalid`) instead of choosing one. A
+/// body that is not JSON, or whose `params` is not an object, has none.
+pub fn param_named_twice(body: &[u8]) -> Option<String> {
+    use serde::de::{IgnoredAny, MapAccess, Visitor};
+    use std::collections::BTreeSet;
+
+    struct Twice;
+    impl<'de> Visitor<'de> for Twice {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Option<String>, A::Error> {
+            let mut seen = BTreeSet::new();
+            let mut twice = None;
+            while let Some(name) = map.next_key::<String>()? {
+                map.next_value::<IgnoredAny>()?;
+                if twice.is_none() && !seen.insert(name.clone()) {
+                    twice = Some(name);
+                }
+            }
+            Ok(twice)
+        }
+    }
+
+    struct Names(Option<String>);
+    impl<'de> Deserialize<'de> for Names {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            d.deserialize_map(Twice).map(Names)
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct Body {
+        #[serde(default)]
+        params: Option<Names>,
+    }
+    serde_json::from_slice::<Body>(body).ok()?.params?.0
 }
 
 /// Reads `params` as an object. The message of a refusal never repeats
@@ -210,7 +262,6 @@ pub struct Run {
     #[serde(default)]
     pub params: Option<Map<String, Json>>,
     /// The variant the run renders; `None` for the default rendering.
-    /// Always `None` until variants exist.
     #[serde(default)]
     pub variant: Option<String>,
 }
@@ -284,6 +335,26 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_body_that_names_a_parameter_twice_is_found() {
+        // L4 of the review of 3d.1-B.
+        let twice = br#"{"params": {"day": "one", "year": 1, "day": "two"}}"#;
+        assert_eq!(param_named_twice(twice), Some("day".to_owned()));
+        for once in [
+            &br#"{"params": {"day": "one", "year": 1}}"#[..],
+            br#"{"params": null}"#,
+            br#"{"params": [1, 1]}"#,
+            br#"{"variant": "apac"}"#,
+            b"",
+            b"not json",
+        ] {
+            assert_eq!(param_named_twice(once), None);
+        }
+        // Other keys of the body are not what this looks at.
+        let nested = br#"{"params": {"a": {"b": 1, "b": 2}}}"#;
+        assert_eq!(param_named_twice(nested), None);
+    }
+
+    #[test]
     fn a_run_has_the_shape_of_the_specification() {
         let id = RunId::new();
         let run = Run {
@@ -340,8 +411,11 @@ mod tests {
         let given: CreateRun =
             serde_json::from_value(json!({ "params": { "day": "2026-11-28", "year": 7 } }))
                 .unwrap();
+        assert_eq!(given.variant, None);
         let params = given.params.unwrap();
         assert_eq!(params["day"], "2026-11-28");
+        let variant: CreateRun = serde_json::from_value(json!({ "variant": "apac" })).unwrap();
+        assert_eq!(variant.variant.as_deref(), Some("apac"));
         assert_eq!(params["year"], 7);
         refuses_unknown::<CreateRun>(json!({ "params": {} }));
         // What is not an object is refused without being repeated.

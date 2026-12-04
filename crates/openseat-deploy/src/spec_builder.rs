@@ -369,6 +369,8 @@ pub struct RunInputs {
     /// The values of the version's parameters, complete (stage 3d). Empty
     /// for a version that declares none.
     pub params: ParamValues,
+    /// The variant the run renders; empty for the default rendering.
+    pub variant: String,
 }
 
 /// The spec of one run: the plan's command with its placeholders
@@ -468,9 +470,8 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
     provided.insert("OPENSEAT_BASE_PATH".into(), address.base_path);
     provided.insert("OPENSEAT_DATA_DIR".into(), data);
     provided.insert("OPENSEAT_RUN".into(), inputs.run_id.to_string());
-    // The variant the run renders; empty for the default rendering, which
-    // is every run until variants exist (C25).
-    provided.insert("OPENSEAT_VARIANT".into(), String::new());
+    // The variant the run renders; empty for the default rendering (C25).
+    provided.insert("OPENSEAT_VARIANT".into(), inputs.variant.clone());
     if let Some(output) = &output_path {
         provided.insert("OPENSEAT_OUTPUT_DIR".into(), text(output));
     }

@@ -2991,6 +2991,42 @@ fn run_sends_each_param_as_text_and_without_params_no_body() {
     assert!(calls[1].body.is_empty(), "{:?}", calls[1]);
 }
 
+/// M2 of the review of 3d.1-B: a Hub older than parameters ignores the
+/// values and starts a run with the defaults; the command fails and names
+/// the run.
+#[test]
+fn values_a_hub_did_not_take_fail_the_command_and_name_the_run() {
+    let mut older = queued_run();
+    older.as_object_mut().unwrap().remove("params");
+    older.as_object_mut().unwrap().remove("variant");
+    let id = older["id"].as_str().unwrap().to_owned();
+    let mock = Mock::start(move |r| {
+        r.is("POST", "/api/v1/spaces/nightly/runs")
+            .then(|| Some(Reply::Json(202, older.clone())))
+            .flatten()
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["run", "nightly", "--param", "day=2026-11-28", "--follow"]),
+        "",
+    );
+    assert_ne!(ran.code, 0, "{ran:#?}");
+    assert!(ran.stderr.contains("older"), "{ran:#?}");
+    assert!(ran.stderr.contains(&id), "{ran:#?}");
+    assert!(ran.stderr.contains("defaults"), "{ran:#?}");
+    assert!(!ran.all().contains("2026-11-28"), "{ran:#?}");
+    // Nothing was followed.
+    assert_eq!(mock.calls("POST", "/api/v1/spaces/nightly/runs").len(), 1);
+    assert!(
+        mock.calls("GET", &format!("/api/v1/runs/{id}/log"))
+            .is_empty()
+    );
+    assert!(mock.calls("GET", &format!("/api/v1/runs/{id}")).is_empty());
+    // Without values, the same answer is a run like any other.
+    run(home.signed_in(&mock).args(["run", "nightly"]), "").expect(0);
+}
+
 #[test]
 fn a_malformed_param_costs_no_request_and_is_not_repeated() {
     let mock = Mock::start(|_| None);

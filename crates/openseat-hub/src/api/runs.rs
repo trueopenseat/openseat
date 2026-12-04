@@ -3,8 +3,8 @@
 
 use super::sse::{self, Sender};
 use super::{
-    ApiResult, Caller, Json, Query, Role, accepted, invalid, not_found, ok, space_by_id_for,
-    space_for, user_name,
+    ApiResult, Caller, Query, Role, accepted, invalid, not_found, ok, space_by_id_for, space_for,
+    user_name,
 };
 use crate::state::App;
 use axum::extract::{Path, State};
@@ -69,15 +69,49 @@ pub async fn run_out(app: &App, run: model::Run, space: &SpaceName) -> ApiResult
         finished_at: run.finished_at.map(Timestamp::from_millis),
         scheduled_for: run.scheduled_for.map(Timestamp::from_millis),
         params: run.params,
-        variant: None,
+        variant: (!run.variant.is_empty()).then_some(run.variant),
     })
+}
+
+/// The body of a request for a run: JSON, as [`super::Json`] reads it, except
+/// that a `params` object that names a parameter twice is refused with
+/// `params.invalid` (L4 of the review of 3d.1-B). The message names the
+/// parameter, never a value.
+pub struct CreateBody(CreateRun);
+
+impl axum::extract::FromRequest<Arc<App>> for CreateBody {
+    type Rejection = super::ApiError;
+
+    async fn from_request(request: axum::extract::Request, app: &Arc<App>) -> ApiResult<Self> {
+        let bytes =
+            <bytes::Bytes as axum::extract::FromRequest<Arc<App>>>::from_request(request, app)
+                .await
+                .map_err(|e| {
+                    if e.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+                        invalid("The request body is larger than this request may be.")
+                    } else {
+                        invalid("The request body could not be read.")
+                    }
+                })?;
+        if let Some(name) = openseat_types::api::runs::param_named_twice(&bytes) {
+            return Err(openseat_types::Error::new(
+                openseat_types::ErrorCode::ParamsInvalid,
+                format!(
+                    "`params` names `{}` twice; give each parameter once",
+                    openseat_types::params::shown_name(&name)
+                ),
+            )
+            .into());
+        }
+        super::parse_json(&bytes).map(CreateBody)
+    }
 }
 
 pub async fn create(
     State(app): State<Arc<App>>,
     caller: Caller,
     Path(name): Path<String>,
-    Json(body): Json<CreateRun>,
+    CreateBody(body): CreateBody,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Run).await?;
     // Nothing of a bundle is started on a backend that lacks a protection
@@ -98,6 +132,7 @@ pub async fn create(
     }
     let request = openseat_deploy::RunRequest {
         params: body.params.unwrap_or_default(),
+        variant: body.variant,
     };
     let run = app
         .deployer
@@ -220,7 +255,7 @@ pub async fn outputs(
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
     let current = app
         .store
-        .current_output(granted.space.id)
+        .current_output(granted.space.id, "")
         .await?
         .map(|output| output.id);
     // Newest first, as the store lists them.

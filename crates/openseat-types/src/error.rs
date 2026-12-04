@@ -185,6 +185,9 @@ codes! {
     ParamsInvalid => "params.invalid", Some(400), Caller;
     ParamsOwnerOnly => "params.owner_only", Some(403), Caller;
     ParamsUseVariant => "params.use_variant", Some(409), Caller;
+    // Stage 3d, variants of a document.
+    VariantsInvalid => "variants.invalid", Some(400), Caller;
+    VariantsUnknown => "variants.unknown", Some(404), Caller;
     // Stage 3c, host accounts.
     AuthAccountMismatch => "auth.account_mismatch", Some(403), Operator;
 }
@@ -269,7 +272,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 115);
+        assert_eq!(seen.len(), 117);
     }
 
     #[test]

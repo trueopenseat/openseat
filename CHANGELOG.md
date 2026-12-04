@@ -1513,6 +1513,59 @@ Departures from the design, where it was silent or simpler was safer:
   defaults, a script run with values, hostile values, no value in a
   command line, and the owner's token against the stand-ins).
 
+#### Changed after the review
+
+- Whether a run with values may have the owner's token is judged at each
+  request against the space's owner of that moment, not once at launch:
+  a run with the earlier owner's values loses it when the space gets
+  another owner (M1).
+- `openseat run --param` against a Hub older than parameters fails and
+  names the run that Hub started with the defaults, so that it can be
+  cancelled (M2).
+- A queued run, and a retry, read their stored values by structure, as
+  stored declarations are read; only given values are checked strictly,
+  when the run is asked for (L1).
+- `docs/jobs.md` says that a run with a collaborator's values withholds
+  the owner's token from every unit of the space, and that the owner can
+  cancel it (L2).
+- On a space with an integration attached as `owner`, a collaborator's
+  values are refused with `params.owner_only` before any other check
+  (L3).
+- A request whose `params` names a parameter twice is refused
+  (`400 params.invalid`, naming the parameter) (L4).
+
+### Stage 3d, piece 3d.2-A1: variants in the settings and the store
+
+- A project file of a document declares variants in `[variants.<name>]`:
+  values for some parameters, and a schedule. A name is lowercase
+  letters, digits and single hyphens, at most 40 characters. At most
+  `limits.run_queue − 1`, and never more than 32; a space over a lowered
+  limit keeps its variants and adds none. The plan phase, and a rollback
+  that keeps the settings, refuse variants that break a rule
+  (`variants.invalid`, naming the variant and the parameter, never a
+  value). The variants are settings: the owner's approval covers them,
+  and a space without them has the settings digest it had before. The
+  event `variants.changed` names the variants added, changed and
+  removed. The schedules of variants are checked but do not fire yet.
+- A run of a variant (`{"variant": "<name>"}` in `POST
+  /spaces/{name}/runs`) renders the variant's complete values; with
+  values as well it is refused (`params.invalid`); an unknown name is
+  refused (`404 variants.unknown`). `OPENSEAT_VARIANT` names it. Its
+  output is published to the variant only, and only while the variant's
+  complete values are those it rendered; when they change, the variant
+  has no output until a run with the new values publishes. `concurrency`
+  applies to each variant; `limits.runs_per_space` and
+  `limits.run_queue` to the space. A failed run of a variant mails the
+  default's `on_failure`; a successful one sends no mail yet.
+- Migration 0016 (named 15 in the design): `runs.variant`,
+  `outputs.variant`, `mail_outbox.variant`, the tables `variant_outputs`
+  and `variants_gone`, and `schedules` and `space_mail` keyed by space
+  and variant. Every existing row is the default's.
+- Tests: `crates/openseat-types/src/settings.rs`,
+  `crates/openseat-store/src/conformance/runs.rs`,
+  `crates/openseat-store/tests/sqlite_conformance.rs` (the upgrade),
+  `crates/openseat-deploy/tests/variants.rs`.
+
 ### Stage 3c, piece 3c.2-A: `openseat-pam`, the host-account check
 
 - `openseat-pam`, a new root program, not yet used by the Hub: started by

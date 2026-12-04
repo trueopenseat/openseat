@@ -577,6 +577,14 @@ impl<S: Store + 'static> Deployer<S> {
                     target.settings.clone()
                 };
                 self.resolve_job(&settings, &job.defaults)?;
+                // Variants, kept or the version's own, must fit the
+                // version's parameters (stage 3d).
+                self.check_variants_of(&settings, &space.settings, &target.params, &target.plan)?;
+                let before_params = self
+                    .active_version(space)
+                    .await?
+                    .map(|v| v.params)
+                    .unwrap_or_default();
                 // The version's most recent kept output comes back. If it
                 // has none and is a document, it is rendered first, as a
                 // deployment would.
@@ -620,6 +628,14 @@ impl<S: Store + 'static> Deployer<S> {
                     &settings.job,
                     Some(change.user_id),
                     "rollback",
+                    None,
+                );
+                self.report_variants_change(
+                    space.id,
+                    (&space.settings, &before_params),
+                    (&settings, &target.params),
+                    Some(change.user_id),
+                    json!({ "change": change.id.to_string() }),
                     None,
                 );
                 self.refresh_output(space.id).await?;

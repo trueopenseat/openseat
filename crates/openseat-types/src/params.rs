@@ -154,6 +154,69 @@ impl<'de> Deserialize<'de> for ParamName {
     }
 }
 
+/// The longest name of a variant, in characters.
+pub const MAX_VARIANT_NAME: usize = 40;
+
+/// The name of a variant (stage 3d): a lower-case letter, then lower-case
+/// letters, digits and `-`; at most 40 characters; no `--`, and no `-` at
+/// the end. It becomes one segment of an address, like a space's name.
+/// The empty name is the default rendering wherever a variant is stored.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VariantName(String);
+
+impl VariantName {
+    /// Why `name` cannot be the name of a variant, or `None` if it can.
+    pub fn refused(name: &str) -> Option<&'static str> {
+        let formed = name.len() <= MAX_VARIANT_NAME
+            && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !name.contains("--")
+            && !name.ends_with('-');
+        (!formed).then_some(
+            "is not a variant name: a lower-case letter, then lower-case letters, digits and \
+             `-`, at most 40 characters, without `--` and not ending with `-`",
+        )
+    }
+
+    /// Errors: `variants.invalid`.
+    pub fn parse(name: &str) -> Result<VariantName> {
+        match Self::refused(name) {
+            Some(why) => Err(Error::new(
+                ErrorCode::VariantsInvalid,
+                format!("`{}` {why}", shown_name(name)),
+            )),
+            None => Ok(VariantName(name.to_owned())),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for VariantName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Serialize for VariantName {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+/// Reads a name as it is. Its rules are checked by
+/// [`crate::settings::check_variants`] where settings come in, so that a
+/// rule added later leaves stored settings readable.
+impl<'de> Deserialize<'de> for VariantName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        String::deserialize(deserializer).map(VariantName)
+    }
+}
+
 /// The type of a parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -658,6 +721,30 @@ impl ParamDecls {
         }
         Ok(values)
     }
+
+    /// The complete values stored with a run, read by their structure
+    /// only, as [`ParamType::value_stored`] reads a declaration: they were
+    /// checked when the run was asked for, and a rule added since leaves
+    /// them usable. A parameter without a stored value takes its default.
+    /// A fault is `params.invalid`, names the parameter and never repeats
+    /// the value.
+    pub fn stored(&self, stored: &serde_json::Map<String, Json>) -> Result<ParamValues> {
+        let mut values = self.defaults();
+        for (name, json) in stored {
+            let Some((known, decl)) = self.0.get_key_value(&ParamName(name.clone())) else {
+                return Err(invalid(format!(
+                    "`{}` is not a parameter of the space",
+                    shown_name(name)
+                )));
+            };
+            let value = decl
+                .kind
+                .value_stored(json)
+                .map_err(|why| invalid(format!("the stored value of `{known}` {why}")))?;
+            values.0.insert(known.clone(), value);
+        }
+        Ok(values)
+    }
 }
 
 /// `"`x` is ..."` without the quoted name, for a message that names the
@@ -940,6 +1027,27 @@ default = false
             if secret != "nope" {
                 assert!(!e.message.contains(secret), "{}", e.message);
             }
+        }
+    }
+
+    #[test]
+    fn stored_values_are_read_by_their_structure() {
+        // L1 of the review of 3d.1-B: values a later rule would refuse are
+        // still read; a value of another structure is not.
+        let d = decls(EXAMPLE).unwrap();
+        let given = |v: Json| v.as_object().unwrap().clone();
+        let older = given(json!({"region": "MARS", "day": "0000-12-31"}));
+        assert!(d.complete(&older).is_err());
+        let values = d.stored(&older).unwrap();
+        let env: BTreeMap<_, _> = values.to_env().into_iter().collect();
+        assert_eq!(env["OPENSEAT_PARAM_region"], "MARS");
+        assert_eq!(env["OPENSEAT_PARAM_day"], "0000-12-31");
+        let year = ParamName("year".to_owned());
+        assert_eq!(values.0[&year], d.defaults().0[&year]);
+        for bad in [json!({"year": "2025"}), json!({"nope": 1})] {
+            let e = d.stored(&given(bad.clone())).unwrap_err();
+            assert_eq!(e.code, ErrorCode::ParamsInvalid, "{bad}");
+            assert!(!e.message.contains("2025"), "{}", e.message);
         }
     }
 

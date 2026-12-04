@@ -20,16 +20,25 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// What each job-kind space serves, in memory. Cheap to clone; the clones
-/// share one table.
+/// What each job-kind space serves, in memory, for its default rendering
+/// and for each of its variants. Cheap to clone; the clones share one
+/// table.
 #[derive(Clone, Default)]
 pub struct OutputIndex {
-    spaces: Arc<Mutex<HashMap<SpaceId, StaticContent>>>,
+    spaces: Arc<Mutex<HashMap<SpaceId, Served>>>,
+}
+
+/// What one space serves: the default's content, and each variant's by
+/// name. A variant not listed is not served.
+#[derive(Clone)]
+pub(crate) struct Served {
+    pub default: StaticContent,
+    pub variants: HashMap<String, StaticContent>,
 }
 
 impl OutputIndex {
-    pub(crate) fn set(&self, space: SpaceId, content: StaticContent) {
-        locked(&self.spaces).insert(space, content);
+    pub(crate) fn set(&self, space: SpaceId, served: Served) {
+        locked(&self.spaces).insert(space, served);
     }
 
     pub(crate) fn forget(&self, space: SpaceId) {
@@ -38,9 +47,17 @@ impl OutputIndex {
 }
 
 impl OutputLocator for OutputIndex {
-    fn current(&self, space: SpaceId) -> StaticContent {
-        locked(&self.spaces)
-            .get(&space)
+    fn current(&self, space: SpaceId, variant: &str) -> StaticContent {
+        let spaces = locked(&self.spaces);
+        let Some(served) = spaces.get(&space) else {
+            return StaticContent::NotAJob;
+        };
+        if variant.is_empty() {
+            return served.default.clone();
+        }
+        served
+            .variants
+            .get(variant)
             .cloned()
             .unwrap_or(StaticContent::NotAJob)
     }
@@ -153,7 +170,7 @@ impl<S: Store + 'static> Deployer<S> {
             inner.jobs.index.forget(space);
             return Ok(());
         }
-        let content = match inner.store.current_output(space).await? {
+        let content = |output: Option<Output>| match output {
             Some(output) => StaticContent::Output(OutputDir {
                 path: inner.layout.output(space, output.id),
                 index_file: output.index_file,
@@ -161,7 +178,15 @@ impl<S: Store + 'static> Deployer<S> {
             }),
             None => StaticContent::NoOutput,
         };
-        inner.jobs.index.set(space, content);
+        let default = content(inner.store.current_output(space, "").await?);
+        // The variants in the settings; one whose values changed has no
+        // current output, and shows that it has none yet (C30).
+        let mut variants = HashMap::new();
+        for name in row.settings.variants.keys() {
+            let output = inner.store.current_output(space, name.as_str()).await?;
+            variants.insert(name.as_str().to_owned(), content(output));
+        }
+        inner.jobs.index.set(space, Served { default, variants });
         Ok(())
     }
 
@@ -236,6 +261,7 @@ impl<S: Store + 'static> Deployer<S> {
             file_count: i64::try_from(files).unwrap_or(i64::MAX),
             index_file,
             superseded_at: None,
+            variant: run.variant.clone(),
         };
         match inner.store.insert_output(&output).await {
             Ok(()) => Ok(Ok(output)),
@@ -253,28 +279,28 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Makes an output what its space serves, if the rule of the pointer
     /// allows it: its version is still the active one and no later run
-    /// has published. Returns whether it is current now.
+    /// has published; for a variant, also that the variant has the values
+    /// the run used (C8). Returns whether it is current now.
     pub(crate) async fn publish(&self, output: &Output) -> Result<bool> {
         let inner = &self.inner;
         let published = inner.store.publish_output(output.id, self.now()).await?;
         if published {
             self.refresh_output(output.space_id).await?;
-            self.event(
-                "output.published",
-                output.space_id,
-                None,
-                None,
-                json!({
-                    "output": output.id.to_string(),
-                    "run": output.run_id.to_string(),
-                    "version": output.version_number,
-                }),
-            );
+            let mut detail = json!({
+                "output": output.id.to_string(),
+                "run": output.run_id.to_string(),
+                "version": output.version_number,
+            });
+            if !output.variant.is_empty() {
+                detail["variant"] = json!(output.variant);
+            }
+            self.event("output.published", output.space_id, None, None, detail);
         }
         Ok(published)
     }
 
-    /// The most recent output of a version that is still kept.
+    /// The most recent output of the default rendering of a version that is
+    /// still kept.
     pub(crate) async fn kept_output_of(
         &self,
         space: SpaceId,
@@ -282,7 +308,9 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> Result<Option<Output>> {
         let outputs = self.inner.store.list_outputs(space).await?;
         Ok(outputs.into_iter().find(|output| {
-            output.version_id == version && self.inner.layout.output(space, output.id).is_dir()
+            output.variant.is_empty()
+                && output.version_id == version
+                && self.inner.layout.output(space, output.id).is_dir()
         }))
     }
 
@@ -291,7 +319,9 @@ impl<S: Store + 'static> Deployer<S> {
     ///
     /// The current output and the one before it are never deleted. Others
     /// beyond `outputs_kept` go once they have not been current for the
-    /// grace period. Returns how many outputs were deleted.
+    /// grace period. Returns how many outputs were deleted. Only the
+    /// default rendering's outputs are counted and deleted here; those of
+    /// variants are kept.
     pub(crate) async fn prune_job(
         &self,
         space: SpaceId,
@@ -300,8 +330,14 @@ impl<S: Store + 'static> Deployer<S> {
         now: Millis,
     ) -> Result<u64> {
         let inner = &self.inner;
-        let outputs = inner.store.list_outputs(space).await?;
-        let current = inner.store.current_output(space).await?.map(|o| o.id);
+        let outputs: Vec<Output> = inner
+            .store
+            .list_outputs(space)
+            .await?
+            .into_iter()
+            .filter(|o| o.variant.is_empty())
+            .collect();
+        let current = inner.store.current_output(space, "").await?.map(|o| o.id);
         let previous = outputs
             .iter()
             .filter(|o| o.superseded_at.is_some())

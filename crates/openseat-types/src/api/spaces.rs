@@ -373,6 +373,22 @@ impl UpdateSpace {
     /// schedule is set by a deployment or by `PUT .../schedule`, which
     /// check it and record who changed it.
     pub fn apply(&self, current: &SpaceSettings) -> Result<SpaceSettings, Error> {
+        // Variants are in the project file only (stage 3d).
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|patch| !patch.variants.is_empty())
+            || self
+                .unset
+                .iter()
+                .any(|key| key == "variants" || key.starts_with("variants."))
+        {
+            return Err(invalid(
+                "`variants` are not changed here; declare them in `[variants]` of the project \
+                 file and deploy it"
+                    .to_owned(),
+            ));
+        }
         let named = self.settings.as_ref().is_some_and(|patch| {
             let job = &patch.job;
             job.schedule.is_some() || job.timezone.is_some() || job.missed.is_some()
@@ -404,6 +420,7 @@ impl UpdateSpace {
                 if job.missed.is_none() {
                     job.missed = own.missed;
                 }
+                merged.variants.clone_from(&current.variants);
                 merged
             }
             None => current.clone(),
@@ -717,6 +734,55 @@ mod tests {
             assert_eq!(e.code, ErrorCode::SettingsInvalid, "{update:?}");
             assert!(e.message.contains("/schedule"), "{e}");
         }
+    }
+
+    #[test]
+    fn an_update_keeps_the_variants_and_refuses_to_change_them() {
+        let mut current = SpaceSettings::default();
+        current.variants.insert(
+            crate::params::VariantName::parse("apac").unwrap(),
+            serde_json::from_value(json!({ "params": { "region": "APAC" } })).unwrap(),
+        );
+        let mut patch = SpaceSettings::default();
+        patch.job.retries = Some(1);
+        let after = UpdateSpace {
+            settings: Some(patch.clone()),
+            unset: vec!["job.run_timeout".into()],
+            ..UpdateSpace::default()
+        }
+        .apply(&current)
+        .unwrap();
+        assert_eq!(after.variants, current.variants);
+        assert_eq!(after.job.retries, Some(1));
+        let mut set = patch;
+        set.variants = current.variants.clone();
+        for update in [
+            UpdateSpace {
+                settings: Some(set),
+                ..UpdateSpace::default()
+            },
+            UpdateSpace {
+                unset: vec!["variants".into()],
+                ..UpdateSpace::default()
+            },
+            UpdateSpace {
+                unset: vec!["variants.apac".into()],
+                ..UpdateSpace::default()
+            },
+        ] {
+            let e = update.apply(&current).unwrap_err();
+            assert_eq!(e.code, ErrorCode::SettingsInvalid, "{update:?}");
+            assert!(e.message.contains("project"), "{e}");
+        }
+        // Sent as JSON, as `PATCH` gets it.
+        let sent: UpdateSpace = serde_json::from_value(
+            json!({ "settings": { "variants": { "emea": { "params": {} } } } }),
+        )
+        .unwrap();
+        assert_eq!(
+            sent.apply(&current).unwrap_err().code,
+            ErrorCode::SettingsInvalid
+        );
     }
 
     #[test]

@@ -375,6 +375,7 @@ async fn named_user(hub: &Hub, name: &str) -> UserId {
 fn values(json: serde_json::Value) -> RunRequest {
     RunRequest {
         params: json.as_object().unwrap().clone(),
+        variant: None,
     }
 }
 
@@ -572,7 +573,7 @@ async fn attach_as_owner(hub: &Hub, space: &Space) {
         created_at: now,
         updated_at: now,
         revision: 1,
-        name: "gh".into(),
+        name: format!("gh-{}", space.name),
         display_name: "GitHub".into(),
         template: Template::Github,
         kind: IntegrationKind::User,
@@ -611,6 +612,16 @@ async fn with_an_owners_integration_only_the_owner_gives_values() {
     assert_eq!(error.code, ErrorCode::ParamsOwnerOnly);
     assert_eq!(error.code.http_status(), Some(403));
     assert!(!error.message.contains("2031"));
+    // The owner's rule is checked first (L3 of the review of 3d.1-B): an
+    // unknown name tells the collaborator nothing of the declarations.
+    let unknown = values(serde_json::json!({ "nothere": 1 }));
+    let error = hub
+        .deployer
+        .request_run_with(space.id, Some(bob), &unknown, RunTrigger::Api)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ParamsOwnerOnly);
+    assert!(!error.message.contains("nothere"), "{error}");
     // Without values the collaborator may still start a run.
     let plain = hub.deployer.request_run(space.id, Some(bob)).await.unwrap();
     assert_eq!(ended_run(&hub, plain.id).await, RunState::Succeeded);
@@ -622,6 +633,51 @@ async fn with_an_owners_integration_only_the_owner_gives_values() {
     assert!(owners.params_given);
     assert_eq!(ended_run(&hub, owners.id).await, RunState::Succeeded);
     assert!(hub.fake.run_specs().pop().unwrap().state.is_some());
+}
+
+/// L3 of the review of 3d.1-B: on a document, and on a script without
+/// parameters, a collaborator's values are refused by the owner's rule
+/// before anything else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_owners_rule_is_checked_before_the_kind_of_space() {
+    let hub = Hub::new().await;
+    let bob = named_user(&hub, "bob").await;
+    let report = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", PARAMS);
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("report.html", "<p>one</p>")]));
+    hub.deploy(
+        report.id,
+        &[("openseat.toml", &project), ("report.qmd", "# One\n")],
+    )
+    .await;
+    let plain = job_space(&hub, "plain", "script-bash").await;
+    hub.deploy(
+        plain.id,
+        &[
+            ("openseat.toml", &job_project("plain", "script-bash", "")),
+            ("main.sh", "echo hello\n"),
+        ],
+    )
+    .await;
+    let given = values(serde_json::json!({ "region": "south" }));
+    for space in [&report, &plain] {
+        let space = hub.reload(space.id).await;
+        attach_as_owner(&hub, &space).await;
+        let error = hub
+            .deployer
+            .request_run_with(space.id, Some(bob), &given, RunTrigger::Api)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ParamsOwnerOnly, "{}", space.name);
+    }
+    // The owner learns what is wrong.
+    let error = hub
+        .deployer
+        .request_run_with(report.id, Some(hub.user), &given, RunTrigger::Api)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ParamsUseVariant);
 }
 
 /// The spec the fake backend was asked to start for `run`.

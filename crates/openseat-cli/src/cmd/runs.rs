@@ -227,6 +227,26 @@ fn keep_running_on_interrupt(id: RunId) {
     });
 }
 
+/// The run a request with values started. A Hub older than parameters
+/// ignores the values and answers without `params`: the run it started
+/// uses the defaults, so the command fails and names the run, which the
+/// user may cancel (M2 of the review of 3d.1-B).
+fn taken_values(answer: Json) -> Result<Run> {
+    let has_params = answer.get("params").is_some();
+    let run: Run = serde_json::from_value(answer)
+        .map_err(|e| Failure::unreachable(format!("The server's answer is not a run: {e}.")))?;
+    if !has_params {
+        return Err(Failure::unreachable(format!(
+            "The Hub is older than parameters and did not take the values given with \
+             `--param`: run {id} of `{space}` uses the space's defaults. Cancel it with \
+             `openseat runs cancel {id}` if those are not wanted.",
+            id = run.id,
+            space = run.space,
+        )));
+    }
+    Ok(run)
+}
+
 pub fn run(ctx: &Ctx, args: RunArgs) -> Result<()> {
     let name = space_name(args.space.as_deref())?;
     let params = given_values(&args.params)?;
@@ -235,14 +255,18 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> Result<()> {
     // earlier Hub still takes it.
     let run: Run = match params {
         None => client.call_empty(Method::Post, &runs_path(&name))?,
-        Some(params) => client.call(
-            Method::Post,
-            &runs_path(&name),
-            &CreateRun {
-                params: Some(params),
-            },
-            None,
-        )?,
+        Some(params) => {
+            let answer: Json = client.call(
+                Method::Post,
+                &runs_path(&name),
+                &CreateRun {
+                    params: Some(params),
+                    variant: None,
+                },
+                None,
+            )?;
+            taken_values(answer)?
+        }
     };
     if !args.follow && !args.wait {
         ctx.out.emit(&run, || {

@@ -69,6 +69,7 @@ where
     runs::pruning_runs(&open().await).await;
     runs::a_cancelled_runs_output_is_not_published(&open().await).await;
     runs::stray_units(&open().await).await;
+    runs::a_variant_publishes_only_with_its_present_values(&open().await).await;
     schedules::the_row_follows_the_settings(&open().await).await;
     schedules::a_firing_moves_the_mark_once(&open().await).await;
     schedules::a_look_reads_only_the_schedules_that_are_due(&open().await).await;

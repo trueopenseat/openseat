@@ -1286,6 +1286,121 @@ async fn the_owners_token_needs_every_unit_of_the_space_made_from_the_approved_s
     );
 }
 
+/// A run with values is judged against the space's owner when it asks for
+/// the token, not when it was started (M1 of the review of 3d.1-B): the
+/// owner starts a run with values; while it runs the space gets another
+/// owner, who attaches the integration and approves; the run's request is
+/// refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_with_values_is_judged_against_the_owner_of_the_moment() {
+    use openseat_store::repo::{RunRepo, SpaceRepo};
+    let f = fixture().await;
+    connect(&f, &f.app.integrations, f.admin, "s1").await;
+    let (space, _, state) = owner_job(&f, 0).await;
+    let dir = f.dir.path().join("run-unit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let place = openseat_exec::HubSocketPlace {
+        peer_uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap()),
+        dir,
+    };
+    let unit = openseat_types::id::InstanceId::new();
+    let version = space.active_version_id.unwrap();
+    let socket = f
+        .app
+        .hub_sockets
+        .bind(&place, &unit, space.id, version, Some(state))
+        .unwrap();
+    // The owner's own run with values: it was made from the approved state.
+    let run = model::Run {
+        id: openseat_types::id::RunId::new(),
+        created_at: now(),
+        updated_at: now(),
+        revision: 1,
+        space_id: space.id,
+        version_id: version,
+        version_number: 1,
+        trigger: openseat_types::api::runs::RunTrigger::Api,
+        retry_of: None,
+        attempt: 1,
+        requested_by: Some(f.admin),
+        state: openseat_types::api::runs::RunState::Running,
+        not_before: None,
+        exit_code: None,
+        reason: None,
+        message: None,
+        started_at: Some(now()),
+        finished_at: None,
+        instance_id: Some(unit.clone()),
+        time_limit: Some(600_000),
+        node_id: f.app.deployer.config().node_id.clone(),
+        scheduled_for: None,
+        params: serde_json::json!({ "target": "given" })
+            .as_object()
+            .cloned(),
+        params_given: true,
+        variant: String::new(),
+    };
+    f.app.store.insert_run(&run).await.unwrap();
+    let ask = || on_socket(&socket, "/v1/integrations/o2/token", "{}");
+    assert_eq!(ask().await.0, 200);
+
+    // The space gets another owner, who connects, attaches the integration
+    // as `owner` and approves the space's state, while the run goes on.
+    let mut moved = f.app.store.space(space.id).await.unwrap().unwrap();
+    moved.owner_id = f.other;
+    moved.updated_at = now();
+    let moved = f.app.store.update_space(&moved).await.unwrap();
+    f.app.store.owner_changed(space.id).await.unwrap();
+    connect(&f, &f.app.integrations, f.other, "s2").await;
+    f.app
+        .store
+        .put_attachment(&model::Attachment {
+            space_id: space.id,
+            integration_id: f.o2.id,
+            attached_as: openseat_types::api::hub_socket::AttachedAs::Owner,
+            attached_by: f.other,
+            attached_at: now(),
+        })
+        .await
+        .unwrap();
+    let approved = openseat_deploy::approval::everything(&moved, f.other, now());
+    f.app
+        .store
+        .set_approved(space.id, &approved, now())
+        .await
+        .unwrap();
+
+    // The run's values were given by someone who is not the owner now.
+    let (status, body) = ask().await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("integration.owner_approval_needed")),
+        "{body}"
+    );
+    // Once it is over, a run of the old owner's without values given, on
+    // the same unit, does not keep the new owner's token from it.
+    let stored = f.app.store.run(run.id).await.unwrap().unwrap();
+    let over = model::Run {
+        state: openseat_types::api::runs::RunState::Succeeded,
+        finished_at: Some(now()),
+        updated_at: now(),
+        ..stored
+    };
+    f.app
+        .store
+        .update_run(&over, openseat_types::api::runs::RunState::Running)
+        .await
+        .unwrap();
+    let plain = model::Run {
+        id: openseat_types::id::RunId::new(),
+        params: None,
+        params_given: false,
+        ..run
+    };
+    f.app.store.insert_run(&plain).await.unwrap();
+    assert_eq!(ask().await.0, 200);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn in_host_mode_a_viewers_token_needs_a_custom_domain_at_every_request() {
     use openseat_types::api::hub_socket::AttachedAs;
