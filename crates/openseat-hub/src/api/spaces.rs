@@ -16,8 +16,8 @@ use openseat_store::repo::{
     AccessRepo, DeploymentRepo, IntegrationRepo, SpaceRepo, StoreError, UserRepo,
 };
 use openseat_types::api::spaces::{
-    CreateSpace, CurrentOutput, LastRun, Space, SpaceKind, SpaceListQuery, SpaceState,
-    SpaceSummary, UpdateSpace,
+    CreateSpace, CurrentOutput, External, LastRun, OWNER_ME, RoleFilter, Space, SpaceKind,
+    SpaceListQuery, SpaceState, SpaceSummary, UpdateSpace,
 };
 use openseat_types::api::tokens::Needed;
 use openseat_types::api::{Page, Timestamp};
@@ -29,7 +29,7 @@ use std::sync::Arc;
 const MAX_TITLE_CHARS: usize = 200;
 
 /// What a space is doing, and when the next probe start is due.
-async fn state_of(app: &App, space: &model::Space) -> (SpaceState, Option<Timestamp>) {
+pub(crate) async fn state_of(app: &App, space: &model::Space) -> (SpaceState, Option<Timestamp>) {
     if space.active_version_id.is_none() {
         return (SpaceState::NotDeployed, None);
     }
@@ -68,11 +68,39 @@ async fn url_of(app: &App, space: &model::Space) -> ApiResult<String> {
     Ok(app.deployer.primary_url(space).await?)
 }
 
-fn kind_out(kind: model::SpaceKind) -> SpaceKind {
-    match kind {
+/// The kind as the API shows it: none while the space has no type.
+fn kind_out(space: &model::Space) -> Option<SpaceKind> {
+    if !space.has_type() {
+        return None;
+    }
+    Some(match space.kind {
         model::SpaceKind::Service => SpaceKind::Service,
         model::SpaceKind::Job => SpaceKind::Job,
+    })
+}
+
+fn external_out(space: &model::Space) -> Option<External> {
+    space.external.as_ref().map(|e| External {
+        name: e.name.clone(),
+        id: e.id,
+    })
+}
+
+/// `space.no_type` for what a space without a type cannot have yet:
+/// settings, a schedule, mail (stage 3b).
+pub fn refuse_without_type(space: &model::Space) -> ApiResult<()> {
+    if space.has_type() {
+        return Ok(());
     }
+    Err(Error::new(
+        ErrorCode::SpaceNoType,
+        format!(
+            "Space `{}` has no type yet, so only its title can be changed. Deploy to it \
+             first; its first deployment gives it a type.",
+            space.name
+        ),
+    )
+    .into())
 }
 
 /// What a script or a document is doing. `None` for a service.
@@ -111,12 +139,14 @@ pub async fn space_out(app: &App, space: model::Space, viewer: UserId) -> ApiRes
         });
     Ok(Space {
         id: space.id,
-        type_missing: app.registry.get(&space.content_type).is_none(),
+        // A space without a type misses nothing.
+        type_missing: space.has_type() && app.registry.get(&space.content_type).is_none(),
+        external: external_out(&space),
         current_output,
         last_run,
         url: url_of(app, &space).await?,
         content_type: space.content_type.clone(),
-        kind: kind_out(space.kind),
+        kind: kind_out(&space),
         owner: user_name(app, space.owner_id).await,
         visibility: space.visibility,
         state,
@@ -140,9 +170,10 @@ async fn summary_out(app: &App, space: model::Space) -> ApiResult<SpaceSummary> 
     };
     Ok(SpaceSummary {
         id: space.id,
+        external: external_out(&space),
         url: url_of(app, &space).await?,
         content_type: space.content_type.clone(),
-        kind: kind_out(space.kind),
+        kind: kind_out(&space),
         owner: user_name(app, space.owner_id).await,
         visibility: space.visibility,
         state,
@@ -175,6 +206,8 @@ pub async fn list(
     caller.p.require(Needed::Read, None)?;
     let subject = caller.p.subject();
     let owner = match &query.owner {
+        // `me` is the caller, whatever user may have that name.
+        Some(name) if name == OWNER_ME => Some(caller.user_id()),
         Some(name) => match app.store.user_by_name(name).await? {
             Some(user) => Some(user.id),
             // Nobody of that name owns anything.
@@ -190,6 +223,21 @@ pub async fn list(
             .as_ref()
             .is_some_and(|t| *t != space.content_type)
             || owner.is_some_and(|o| o != space.owner_id)
+            || query.id.is_some_and(|id| id != space.id)
+        {
+            continue;
+        }
+        // The filters of stage 3b on the external name and number.
+        let external = space.external.as_ref();
+        if query.external == Some(true) && external.is_none()
+            || query.external == Some(false) && external.is_some()
+            || query
+                .external_name
+                .as_ref()
+                .is_some_and(|name| external.is_none_or(|e| e.name != *name))
+            || query
+                .external_id
+                .is_some_and(|id| external.is_none_or(|e| e.id != id))
         {
             continue;
         }
@@ -207,9 +255,15 @@ pub async fn list(
             continue;
         }
         let rules = app.store.list_access_rules(space.id).await?;
-        if access::may_open(Who::User(&subject), &SpaceAccess::of(&space, &rules)) {
-            visible.push(space);
+        let access = SpaceAccess::of(&space, &rules);
+        if !access::may_open(Who::User(&subject), &access) {
+            continue;
         }
+        // `role=collaborator`: only spaces the caller may deploy to.
+        if query.role == Some(RoleFilter::Collaborator) && !access::may_deploy(&subject, &access) {
+            continue;
+        }
+        visible.push(space);
     }
     visible.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
     let page = page(
@@ -259,7 +313,11 @@ pub async fn create(
         )));
     }
     check_title(body.title.as_deref())?;
-    if app.registry.get(&body.content_type).is_none() {
+    if let Some(external) = &body.external {
+        external.check()?;
+    }
+    // Without a type, the space takes the type of its first deployment.
+    if !body.content_type.is_empty() && app.registry.get(&body.content_type).is_none() {
         let known: Vec<String> = app.registry.list().into_iter().map(|t| t.name).collect();
         return Err(invalid(format!(
             "This Hub has no content type `{}`. It has: {}.",
@@ -275,12 +333,13 @@ pub async fn create(
     }
     let (space, made) = app
         .deployer
-        .ensure_space(
+        .ensure_space_with(
             &body.name,
             &body.content_type,
             body.title.clone(),
             body.visibility,
             caller.user_id(),
+            body.external.as_ref().map(|e| e.name.clone()),
         )
         .await?;
     if !made {
@@ -311,6 +370,9 @@ pub async fn update(
     let mut space = granted.space;
     if space.revision != revision {
         return Err(StoreError::Conflict.into());
+    }
+    if body.settings.is_some() || !body.unset.is_empty() || body.self_access.is_some() {
+        refuse_without_type(&space)?;
     }
     // Everything is checked before anything is stored.
     let settings = body.apply(&space.settings)?;
