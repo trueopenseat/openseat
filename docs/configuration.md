@@ -478,6 +478,13 @@ The extension acts only through the Hub's own API, with the caller's
 token, and only on a fixed list of its routes. `openseat-hub check`
 prints whether it is on.
 
+The extension is optional and off by default. It can also be compiled
+out: a Hub built without the Cargo feature `connect` (`cargo build -p
+openseat-hub --no-default-features`) has no Connect routes and no
+converter of Connect bundles, and refuses to start, as `openseat-hub
+check` reports, when `enabled = true`. The packages of a release are
+built with it.
+
 Whatever this setting, the proxy removes from a request to a space every
 `Authorization` header that holds, or looks like, a token of the Hub or a
 token for Connect's clients. A space whose application uses

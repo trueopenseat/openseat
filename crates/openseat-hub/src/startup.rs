@@ -332,6 +332,9 @@ pub async fn build_with_clocks(
     checker: crate::eval_child::Checker,
     clock: Arc<dyn Clock>,
 ) -> Result<Arc<App>, String> {
+    if let Some(problem) = config::extension_problem(&config) {
+        return Err(problem);
+    }
     let layout = config::layout(&config);
     ensure_layout(&layout)?;
     let store = SqliteStore::open(&layout.database(), now_ms())
@@ -411,6 +414,7 @@ pub async fn build_with_clocks(
         layout: layout.clone(),
         config: deploy_config.clone(),
     });
+    register_converters(&config, &deployer);
     // A listed certificate that cannot be used is reported, and the Hub
     // starts: the domains only it covered are not served.
     let certificates = Arc::new(crate::certs::Certificates::read(&config));
@@ -963,6 +967,20 @@ impl openseat_types::ports::MailSender for Unusable {
             })
         })
     }
+}
+
+/// Gives the deployer the converters of the extensions that are on: a
+/// foreign bundle of another format is `foreign.format_unknown`. The
+/// Connect converter has no `static` type to convert to before 3b.2.
+fn register_converters(config: &HubConfig, deployer: &Deployer<SqliteStore>) {
+    #[cfg(feature = "connect")]
+    if config.extensions.connect.enabled {
+        deployer.add_converter(Arc::new(
+            openseat_ext_connect::convert::ConnectConverter::new().with_static_type(false),
+        ));
+    }
+    #[cfg(not(feature = "connect"))]
+    let _ = (config, deployer);
 }
 
 #[cfg(test)]

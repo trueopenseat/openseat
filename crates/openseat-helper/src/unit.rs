@@ -1349,6 +1349,12 @@ pub struct BuildParams<'a> {
     /// The bundle the steps may read; the unit sees it read-only.
     /// Present exactly when there are steps.
     pub bundle: Option<Checked<'a>>,
+    /// Set for a resolution (`start_resolve`): the Python version the
+    /// package file `project/requirements.txt` is resolved for. The unit
+    /// then writes `pylock.toml` into `environment`, which is no
+    /// environment but the resolution's output directory; `procedure` is
+    /// `python_pylock` and there are no steps.
+    pub resolve: Option<&'a str>,
 }
 
 /// An R string literal.
@@ -1386,6 +1392,29 @@ fn build_commands(p: &BuildParams<'_>) -> Result<Vec<Exec>, String> {
         }
     };
     let words = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+    if let Some(python_version) = p.resolve {
+        // The same command as `env::resolve_steps` of `openseat-exec`. A
+        // package that has only a source archive is built to read its
+        // metadata, in this sandbox, as the build that installs it would.
+        let out = path_text(&p.environment.path.join("pylock.toml"));
+        return Ok(vec![exec(
+            p.uv,
+            words(&[
+                "pip",
+                "compile",
+                openseat_types::requirements::FILE_NAME,
+                "--format",
+                "pylock.toml",
+                "--python",
+                &interpreter,
+                "--python-version",
+                python_version,
+                "--no-header",
+                "-o",
+                &out,
+            ]),
+        )]);
+    }
     match p.procedure {
         Procedure::PythonUvLock | Procedure::PythonPylock => {
             let venv = exec(
@@ -1486,7 +1515,9 @@ fn build_environment(p: &BuildParams<'_>) -> Vec<String> {
             env.push("UV_PYTHON_DOWNLOADS=never".to_owned());
             env.push("UV_NO_CONFIG=1".to_owned());
             env.push("UV_NO_PROGRESS=1".to_owned());
-            if p.procedure == Procedure::PythonPylock {
+            if p.resolve.is_some() {
+                // A resolution installs nothing: no environment to name.
+            } else if p.procedure == Procedure::PythonPylock {
                 env.push(format!("VIRTUAL_ENV={environment}"));
             } else {
                 env.push(format!("UV_PROJECT_ENVIRONMENT={environment}"));
@@ -1577,6 +1608,14 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
         p.environment.path,
         p.bundle.map(|bundle| bundle.path),
     )?;
+    if let Some(version) = p.resolve {
+        if !openseat_types::helper_protocol::is_python_version(version) {
+            return Err("the Python version of a resolution is not a version".to_owned());
+        }
+        if !p.steps.is_empty() || p.bundle.is_some() || p.procedure != Procedure::PythonPylock {
+            return Err("a resolution has no steps and no bundle".to_owned());
+        }
+    }
     let mut commands: Vec<Exec> = build_commands(p)?
         .into_iter()
         .map(|command| with_relay(host, p, command, None))
@@ -1631,7 +1670,11 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
     let mut properties = vec![
         prop(
             "Description",
-            s(format!("True Open Seat environment build {}", p.build_id)),
+            s(if p.resolve.is_some() {
+                format!("True Open Seat Python resolution {}", p.build_id)
+            } else {
+                format!("True Open Seat environment build {}", p.build_id)
+            }),
         ),
         // One command after the other; the first failure ends the build.
         prop("Type", s("oneshot")),
@@ -2414,6 +2457,7 @@ mod tests {
             r_repository: repository,
             r_platform: "noble",
             renv_version: "1.1.5",
+            resolve: None,
         }
     }
 
@@ -2643,6 +2687,59 @@ mod tests {
         assert_eq!(commands[1].argv[6..8], ["sync", "--frozen"]);
         assert_eq!(commands[1].argv[5], "/usr/lib/openseat/uv");
         assert!(commands.iter().all(|c| c.flags == ["no-env-expand"]));
+    }
+
+    #[test]
+    fn a_resolution_compiles_the_package_file_without_building_anything() {
+        let mut params = build_params(Procedure::PythonPylock, None);
+        params.interpreter = Path::new("/opt/python/3.12.4/bin/python3");
+        params.resolve = Some("3.12.4");
+        let unit = build(&host(), &params).unwrap();
+        let Some(Value::Exec(commands)) = unit.get("ExecStartEx") else {
+            panic!()
+        };
+        let commands: Vec<Exec> = commands.iter().map(after_relay).collect();
+        assert_eq!(commands.len(), 1);
+        let argv = &commands[0].argv;
+        let at = argv.iter().position(|a| a == "pip").unwrap();
+        assert_eq!(
+            argv[at..],
+            [
+                "pip",
+                "compile",
+                "requirements.txt",
+                "--format",
+                "pylock.toml",
+                "--python",
+                "/opt/python/3.12.4/bin/python3",
+                "--python-version",
+                "3.12.4",
+                "--no-header",
+                "-o",
+                "/data/envs/k/pylock.toml",
+            ]
+        );
+        let Some(Value::List(env)) = unit.get("Environment") else {
+            panic!()
+        };
+        assert!(env.contains(&"UV_NO_CONFIG=1".to_owned()));
+        assert!(!env.iter().any(|e| e.starts_with("VIRTUAL_ENV=")));
+        // The sandbox of a build: no network but the relay to the proxy.
+        let plain = build(&host(), &build_params(Procedure::PythonPylock, None)).unwrap();
+        for name in [
+            "PrivateNetwork",
+            "IPAddressDeny",
+            "IPAddressAllow",
+            "TimeoutStartUSec",
+        ] {
+            assert_eq!(unit.get(name), plain.get(name), "{name}");
+        }
+
+        params.resolve = Some("3.12; id");
+        assert!(build(&host(), &params).is_err());
+        params.resolve = Some("3.12");
+        params.procedure = Procedure::PythonUvLock;
+        assert!(build(&host(), &params).is_err());
     }
 
     #[test]

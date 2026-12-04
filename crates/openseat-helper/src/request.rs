@@ -285,6 +285,10 @@ fn subject(operation: &Operation) -> Option<String> {
     Some(match operation {
         Operation::StartInstance { instance_id, .. } => instance_unit(instance_id),
         Operation::StartBuild { build_id, .. }
+        | Operation::StartResolve {
+            resolve_id: build_id,
+            ..
+        }
         | Operation::PrepareBuild { build_id, .. }
         | Operation::RemoveBuild { build_id, .. }
         | Operation::FinishBuild { build_id, .. } => build_unit(*build_id),
@@ -373,6 +377,13 @@ impl Helper {
             Err(Refusal::invalid(
                 "a request of protocol version 1 cannot name a Hub socket directory",
             ))
+        } else if request.version < operation.introduced_in() {
+            Err(Refusal::invalid(format!(
+                "`{}` is of protocol version {}; the request names version {}",
+                operation.name(),
+                operation.introduced_in(),
+                request.version
+            )))
         } else {
             self.perform(operation, caller)
         };
@@ -413,6 +424,7 @@ impl Helper {
         match operation {
             Operation::StartInstance { .. } => self.start_instance(operation),
             Operation::StartBuild { .. } => self.start_build(operation),
+            Operation::StartResolve { .. } => self.start_resolve(operation),
             Operation::Stop { unit, grace_ms } => self.stop(unit, *grace_ms),
             Operation::List => {
                 let units = self
@@ -842,6 +854,7 @@ impl Helper {
                 renv_version: &policy.renv_version,
                 steps,
                 bundle: bundle_checked,
+                resolve: None,
             },
         )
         .map_err(Refusal::refused)?;
@@ -851,6 +864,135 @@ impl Helper {
         let mut held = vec![build_dir, environment, proxy_dir];
         held.extend(bundle.map(|(_, fd)| fd));
         self.hold(&unit.name, held);
+        let started = self.systemd.start(
+            &unit,
+            Handles {
+                environment: None,
+                log: log.as_fd(),
+                null: null.as_fd(),
+            },
+        );
+        match started {
+            Ok(()) => self.started(&unit.name),
+            Err(_) => self.release(&unit.name),
+        }
+        started?;
+        Ok(Reply::Done)
+    }
+
+    /// Starts the unit of a resolution: the sandbox of a build, with the
+    /// build's directory and the output directory `prepare_build` made,
+    /// and one command, `uv pip compile`, which the helper holds. The
+    /// package file is read and checked first, and the checked bytes are
+    /// written back as a file of root's, mode 0444: only requirement lines
+    /// and comments reach uv.
+    fn start_resolve(&self, operation: &Operation) -> Done<Reply> {
+        let Operation::StartResolve {
+            resolve_id,
+            environment_key,
+            package_file: _,
+            python_version,
+            interpreter_path,
+            proxy_port,
+        } = operation
+        else {
+            unreachable!("called for `start_resolve` only");
+        };
+        let policy = &self.policy;
+        let layout = &policy.layout;
+        let data = self.data_root()?;
+
+        let build_relative = Path::new("builds").join(resolve_id.to_string());
+        let build_dir = files::open_beneath(&data, &build_relative)?;
+        let user = self
+            .user_of(&build_dir, "the resolution's directory")
+            .map_err(|e| {
+                Refusal::refused(format!("{}; ask for `prepare_build` first", e.message))
+            })?;
+        let out = files::open_beneath(
+            &data,
+            &Path::new("envs").join(key_component(environment_key)),
+        )?;
+        if files::stat_fd(&out)?.st_uid != user.uid {
+            return Err(Refusal::refused(
+                "the output directory does not belong to this resolution",
+            ));
+        }
+        // The package file: a regular file of the build's user, holding
+        // requirement lines and comments only (the validation already
+        // fixed its path).
+        let project = files::open_beneath(&build_dir, Path::new("project"))?;
+        let name = OsStr::new(openseat_types::requirements::FILE_NAME);
+        let (_, content) = files::read_owned_file(
+            &project,
+            name,
+            user.uid,
+            openseat_types::requirements::MAX_FILE_BYTES,
+        )?;
+        let text = std::str::from_utf8(&content)
+            .map_err(|_| Refusal::refused("the package file is not UTF-8 text"))?;
+        if let Err((number, _, why)) = openseat_types::requirements::check(text) {
+            // The line is the publisher's text and is not repeated here.
+            return Err(Refusal::refused(format!(
+                "line {number} of the package file {why}; only requirement lines are resolved"
+            )));
+        }
+        // uv reads exactly what was checked: the helper's own copy, which
+        // the build's user cannot change, in place of that user's file.
+        files::replace_with_own_file(&project, name, &content)?;
+
+        let run_root = files::open_root(&policy.run_dir)?;
+        let proxy_relative = Path::new("b").join(resolve_id.to_string());
+        let proxy_dir = files::open_beneath(&run_root, &proxy_relative).map_err(|e| match e {
+            FileError::NotFound(_) => Refusal::refused(
+                "the resolution has no runtime directory with its proxy's socket; the Hub \
+                 makes it before it asks for the resolution",
+            ),
+            e => e.into(),
+        })?;
+        files::share_proxy_dir(
+            &proxy_dir,
+            OsStr::new(BUILD_PROXY_SOCKET_NAME),
+            policy.hub,
+            user.gid,
+        )?;
+        let proxy_socket = layout.build_proxy_socket(*resolve_id);
+        let proxy_socket_dir = proxy_socket
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| Refusal::failed("the proxy's socket has no directory"))?;
+
+        self.account(user)?;
+        let log = self.open_log(&data, "logs/builds", format!("{resolve_id}.log"))?;
+        let build_path = layout.build(*resolve_id);
+        let out_path = layout.environment(environment_key);
+        let unit = unit::build(
+            &policy.host,
+            &BuildParams {
+                build_id: *resolve_id,
+                user,
+                build_dir: mounted::checked(&build_path, &build_dir)?,
+                environment: mounted::checked(&out_path, &out)?,
+                interpreter: interpreter_path,
+                procedure: Procedure::PythonPylock,
+                proxy_port: *proxy_port,
+                proxy_socket: &proxy_socket,
+                proxy_dir: mounted::checked(&proxy_socket_dir, &proxy_dir)?,
+                cpu: policy.build_cpu,
+                memory_bytes: policy.build_memory,
+                timeout: policy.build_timeout,
+                uv: &policy.uv,
+                r_repository: None,
+                r_platform: "",
+                renv_version: &policy.renv_version,
+                steps: &[],
+                bundle: None,
+                resolve: Some(python_version),
+            },
+        )
+        .map_err(Refusal::refused)?;
+        let null = Self::null()?;
+        self.hold(&unit.name, vec![build_dir, out, proxy_dir]);
         let started = self.systemd.start(
             &unit,
             Handles {

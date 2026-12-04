@@ -366,6 +366,85 @@ pub trait BuildRunner: Send + Sync {
     fn proxy_socket(&self, _build: BuildId) -> Option<PathBuf> {
         None
     }
+
+    /// Runs the command of a resolution (stage 3b): `job.steps` is
+    /// [`python_uv::resolve_steps`], which writes `pylock.toml` into the
+    /// directory of `job.environment_key`. The runner makes that
+    /// directory; on success the file is there, readable by the Hub.
+    /// A runner without resolutions refuses.
+    fn resolve(
+        &self,
+        job: &BuildJob,
+        python_version: &str,
+    ) -> impl Future<Output = Result<BuildOutcome>> + Send {
+        let _ = (job, python_version);
+        async {
+            Err(Error::new(
+                ErrorCode::RestorePackageBuildFailed,
+                "this backend cannot choose package versions",
+            ))
+        }
+    }
+}
+
+/// A task that ends when its owner is dropped: the follower of a build's
+/// log must not outlive a build whose caller gave up.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn spawn(work: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self(Some(tokio::spawn(work)))
+    }
+
+    async fn stop(mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+/// The key of a resolution's output directory: never the key of an
+/// environment, and the same for one id at every attempt, so that what a
+/// crash left can be found again.
+pub fn resolve_key(id: BuildId) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"openseat-resolve\0");
+    hasher.update(id.to_string().as_bytes());
+    hex(&hasher.finalize())
+}
+
+/// A Python resolution (stage 3b): the package file of a bundle that came
+/// without a lockfile, to be turned into a `pylock.toml` in a build
+/// sandbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolveRequest {
+    /// Names the scratch and output directories, the log and the unit.
+    /// The deployment's own id, so that a restart finds what is left.
+    pub id: BuildId,
+    /// The package file's text: requirement lines and comments only
+    /// (`openseat_types::requirements`).
+    pub requirements: String,
+    /// The wanted Python version, matched against `interpreters.python`
+    /// by the rule of every build.
+    pub python: String,
+}
+
+/// What a resolution made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resolved {
+    /// The `pylock.toml`, checked as any lockfile of a build is.
+    pub lockfile: String,
+    /// The interpreter the versions were chosen for.
+    pub interpreter: Interpreter,
 }
 
 /// Runs a build as plain child processes of the Hub: no sandbox, the Hub's
@@ -374,6 +453,10 @@ pub trait BuildRunner: Send + Sync {
 pub struct LocalRunner;
 
 impl BuildRunner for LocalRunner {
+    async fn resolve(&self, job: &BuildJob, _python_version: &str) -> Result<BuildOutcome> {
+        self.resolve_local(job).await
+    }
+
     async fn run(&self, job: &BuildJob) -> Result<BuildOutcome> {
         let deadline = Instant::now() + job.timeout;
         // The procedure's commands, then the plan's own.
@@ -461,6 +544,23 @@ impl BuildRunner for LocalRunner {
             }
         }
         Ok(BuildOutcome::Succeeded)
+    }
+}
+
+impl LocalRunner {
+    /// [`BuildRunner::resolve`] for the `process` backend: the output
+    /// directory is made, then the command runs as a child process.
+    async fn resolve_local(&self, job: &BuildJob) -> Result<BuildOutcome> {
+        let dir = job
+            .steps
+            .first()
+            .and_then(|step| step.args.last())
+            .map(PathBuf::from)
+            .and_then(|out| out.parent().map(Path::to_path_buf))
+            .ok_or_else(|| Error::new(ErrorCode::RequestInvalid, "a resolution names no output"))?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| io_error("cannot create the resolution's output directory", &e))?;
+        self.run(job).await
     }
 }
 
@@ -749,6 +849,206 @@ impl EnvBuilder {
         })
     }
 
+    /// Chooses package versions for a package file (stage 3b): `uv pip
+    /// compile` in the sandbox of a build, with its proxy, limits, time
+    /// limit and log, and a slot of `max_concurrent`. Returns the checked
+    /// `pylock.toml`. What the resolution made is removed in every case.
+    ///
+    /// Fails with `restore.interpreter_unavailable` when no interpreter
+    /// fits, `restore.timeout`, `restore.repository_denied`,
+    /// `restore.repository_unreachable` or `restore.package_build_failed`
+    /// with the end of uv's output.
+    pub async fn resolve(
+        &self,
+        request: &ResolveRequest,
+        sink: LogSink,
+        runner: &impl BuildRunner,
+    ) -> Result<Resolved> {
+        if let Err((number, _, why)) = openseat_types::requirements::check(&request.requirements) {
+            return Err(Error::new(
+                ErrorCode::RequestInvalid,
+                format!("line {number} of the package file {why}"),
+            ));
+        }
+        let interpreter =
+            interpreters::match_interpreter("Python", &request.python, &self.settings.python)?;
+        // The version is a word of the command; the helper takes digits
+        // and dots only.
+        if !openseat_types::helper_protocol::is_python_version(&interpreter.version) {
+            return Err(Error::new(
+                ErrorCode::RestoreInterpreterUnavailable,
+                format!(
+                    "the interpreter at `{}` is listed with the version `{}`; versions are \
+                     chosen only for a version such as `3.12.4`. The operator corrects \
+                     `interpreters.python`",
+                    interpreter.path.display(),
+                    interpreter.version.escape_default()
+                ),
+            ));
+        }
+        let _slot =
+            self.slots.acquire().await.map_err(|_| {
+                Error::new(ErrorCode::DeployInterrupted, "the Hub is shutting down")
+            })?;
+        let key = resolve_key(request.id);
+        let out_dir = self.layout.environment(&key);
+        let build_dir = self.layout.build(request.id);
+        let log_path = logs::build_log(&self.layout, request.id);
+        let result = self
+            .run_resolution(
+                request,
+                &interpreter,
+                &key,
+                &build_dir,
+                &log_path,
+                &sink,
+                runner,
+            )
+            .await;
+        // Neither the scratch directory nor the output outlives it.
+        let _ = remove_tree(&build_dir);
+        let _ = remove_tree(&out_dir);
+        result.map(|lockfile| Resolved {
+            lockfile,
+            interpreter,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_resolution(
+        &self,
+        request: &ResolveRequest,
+        interpreter: &Interpreter,
+        key: &str,
+        build_dir: &Path,
+        log_path: &Path,
+        sink: &LogSink,
+        runner: &impl BuildRunner,
+    ) -> Result<String> {
+        let fs_error = |what: &str, e: std::io::Error| io_error(what, &e);
+        let out_dir = self.layout.environment(key);
+        // What an earlier attempt of the same id left, if the Hub's.
+        let _ = remove_tree(&out_dir);
+        remove_tree(build_dir).map_err(|e| fs_error("cannot remove an old build directory", e))?;
+        for dir in ["cache", "home", "tmp", "project"] {
+            std::fs::create_dir_all(build_dir.join(dir))
+                .map_err(|e| fs_error("cannot create the build directory", e))?;
+        }
+        if let Some(parent) = out_dir.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| fs_error("cannot create the environments directory", e))?;
+        }
+        std::fs::write(
+            build_dir
+                .join("project")
+                .join(openseat_types::requirements::FILE_NAME),
+            &request.requirements,
+        )
+        .map_err(|e| fs_error("cannot write the package file", e))?;
+        logs::append_line(
+            log_path,
+            &format!(
+                "choosing package versions with uv for Python {}, with the server's \
+                 interpreter {} ({})",
+                request.python,
+                interpreter.path.display(),
+                interpreter.version
+            ),
+        )
+        .map_err(|e| fs_error("cannot write the build log", e))?;
+
+        let allowed = self.settings.allowed_hosts.clone();
+        let proxy = match runner.proxy_socket(request.id) {
+            Some(socket) => BuildProxy::start_unix(allowed, log_path.to_path_buf(), socket).await,
+            None => BuildProxy::start(allowed, log_path.to_path_buf()).await,
+        }
+        .map_err(|e| fs_error("cannot start the build's proxy", e))?;
+        let out = out_dir.join("pylock.toml");
+        let env =
+            python_uv::resolve_env(base_env(&self.settings, build_dir, proxy.port()), build_dir);
+        let job = BuildJob {
+            build_id: request.id,
+            kind: EnvKind::PythonPylock,
+            environment_key: key.to_owned(),
+            interpreter: interpreter.path.clone(),
+            proxy_port: proxy.port(),
+            steps: python_uv::resolve_steps(
+                &self.settings.uv,
+                &interpreter.path,
+                &interpreter.version,
+                &out,
+            ),
+            env,
+            workdir: build_dir.join("project"),
+            log: log_path.to_path_buf(),
+            timeout: self.settings.timeout,
+            extra: Vec::new(),
+            bundle: None,
+        };
+
+        let forwarded = Arc::new(AtomicU64::new(0));
+        let follower = {
+            let mut stream = logs::read(log_path, 0, true);
+            let sink = sink.clone();
+            let forwarded = Arc::clone(&forwarded);
+            AbortOnDrop::spawn(async move {
+                while let Some(line) = stream.next().await {
+                    sink.line(&line.text);
+                    forwarded.store(line.next_offset, Ordering::SeqCst);
+                }
+            })
+        };
+        let outcome = runner.resolve(&job, &interpreter.version).await;
+        let report = proxy.stop().await;
+        follower.stop().await;
+        let mut rest = logs::read(log_path, forwarded.load(Ordering::SeqCst), false);
+        while let Some(line) = rest.next().await {
+            sink.line(&line.text);
+        }
+
+        match outcome? {
+            BuildOutcome::Succeeded => {}
+            BuildOutcome::TimedOut => {
+                return Err(Error::new(
+                    ErrorCode::RestoreTimeout,
+                    format!(
+                        "choosing package versions did not finish within {} seconds. List \
+                         fewer or more exactly pinned packages, or ask the operator to raise \
+                         the build time limit",
+                        job.timeout.as_secs()
+                    ),
+                ));
+            }
+            BuildOutcome::Failed { step, code } => {
+                let tail = log_tail(log_path, 4096);
+                let mut error = classify_failure(step, code, &tail, &report);
+                if error.code == ErrorCode::RestorePackageBuildFailed {
+                    let last: Vec<&str> = tail.lines().rev().take(12).collect();
+                    let last: Vec<&str> = last.into_iter().rev().collect();
+                    error.message = format!(
+                        "uv could not choose versions for the package file. uv's \
+                         message:\n{}",
+                        last.join("\n")
+                    );
+                }
+                return Err(error);
+            }
+        }
+        let text = read_lockfile(&out)?;
+        let info = lock_hosts::read(EnvKind::PythonPylock, &text)?;
+        info.check(&self.settings.allowed_hosts)?;
+        Ok(text)
+    }
+
+    /// Removes what a resolution of this id left, after a crash. The
+    /// `process` backend's own files only; a backend with a helper asks
+    /// it first.
+    pub fn discard_resolution(&self, id: BuildId) -> Result<()> {
+        remove_tree(&self.layout.build(id))
+            .and_then(|()| remove_tree(&self.layout.environment(&resolve_key(id))))
+            .map_err(|e| io_error("cannot remove what a resolution left", &e))
+    }
+
     async fn build(
         &self,
         spec: &EnvironmentSpec,
@@ -817,7 +1117,7 @@ impl EnvBuilder {
             let mut stream = logs::read(log_path, 0, true);
             let sink = sink.clone();
             let forwarded = Arc::clone(&forwarded);
-            tokio::spawn(async move {
+            AbortOnDrop::spawn(async move {
                 while let Some(line) = stream.next().await {
                     sink.line(&line.text);
                     forwarded.store(line.next_offset, Ordering::SeqCst);
@@ -826,8 +1126,7 @@ impl EnvBuilder {
         };
         let outcome = runner.run(&job).await;
         let report = proxy.stop().await;
-        follower.abort();
-        let _ = follower.await;
+        follower.stop().await;
         let mut rest = logs::read(log_path, forwarded.load(Ordering::SeqCst), false);
         while let Some(line) = rest.next().await {
             sink.line(&line.text);
@@ -969,33 +1268,42 @@ impl BuildInputs<'_> {
     /// The variables every build has: a home and a temporary directory of
     /// its own, a plain path, the proxy, and what the operator adds.
     pub fn base_env(&self) -> BTreeMap<String, String> {
-        let dir = |name: &str| self.build_dir.join(name).to_string_lossy().into_owned();
-        let proxy = format!("http://127.0.0.1:{}", self.proxy_port);
-        let mut env = BTreeMap::new();
-        // The operator's variables first, so that they cannot replace the
-        // ones below.
-        env.extend(self.settings.extra_env.clone());
-        env.insert("HOME".to_owned(), dir("home"));
-        env.insert("TMPDIR".to_owned(), dir("tmp"));
-        env.insert(
-            "PATH".to_owned(),
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
-        );
-        env.insert("LANG".to_owned(), "C.UTF-8".to_owned());
-        for name in [
-            "HTTPS_PROXY",
-            "https_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-            "ALL_PROXY",
-        ] {
-            env.insert(name.to_owned(), proxy.clone());
-        }
-        // Nothing bypasses the proxy.
-        env.insert("NO_PROXY".to_owned(), String::new());
-        env.insert("no_proxy".to_owned(), String::new());
-        env
+        base_env(self.settings, self.build_dir, self.proxy_port)
     }
+}
+
+/// [`BuildInputs::base_env`], from its parts.
+fn base_env(
+    settings: &BuildSettings,
+    build_dir: &Path,
+    proxy_port: u16,
+) -> BTreeMap<String, String> {
+    let dir = |name: &str| build_dir.join(name).to_string_lossy().into_owned();
+    let proxy = format!("http://127.0.0.1:{proxy_port}");
+    let mut env = BTreeMap::new();
+    // The operator's variables first, so that they cannot replace the
+    // ones below.
+    env.extend(settings.extra_env.clone());
+    env.insert("HOME".to_owned(), dir("home"));
+    env.insert("TMPDIR".to_owned(), dir("tmp"));
+    env.insert(
+        "PATH".to_owned(),
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
+    );
+    env.insert("LANG".to_owned(), "C.UTF-8".to_owned());
+    for name in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+    ] {
+        env.insert(name.to_owned(), proxy.clone());
+    }
+    // Nothing bypasses the proxy.
+    env.insert("NO_PROXY".to_owned(), String::new());
+    env.insert("no_proxy".to_owned(), String::new());
+    env
 }
 
 fn invalid_key(key: &str) -> Error {
@@ -1956,6 +2264,164 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(env.join(RECORD_FILE)).unwrap(),
             "{}"
+        );
+    }
+
+    /// A stand-in for uv: `pip compile` writes the recorded `pylock.toml`
+    /// to the file after `-o`, or does what `MODE` in the script says.
+    fn fake_uv(dir: &Path, mode: &str) -> PathBuf {
+        let lock = dir.join("recorded.pylock.toml");
+        std::fs::write(
+            &lock,
+            include_str!("../../tests/fixtures/pylock/pylock.toml"),
+        )
+        .unwrap();
+        let script = dir.join(format!("uv-{mode}"));
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nset -e\nmode={mode}\necho \"uv $*\"\n\
+                 [ \"$1 $2\" = \"pip compile\" ] || exit 9\n\
+                 [ -f requirements.txt ] || exit 8\n\
+                 [ \"$UV_NO_CONFIG\" = 1 ] || exit 7\n\
+                 case $mode in\n\
+                 fail) echo 'No solution found when resolving dependencies: nosuchpkg' >&2; exit 1;;\n\
+                 slow) sleep 30;;\n\
+                 esac\n\
+                 for a in \"$@\"; do if [ \"$prev\" = -o ]; then cp {} \"$a\"; fi; prev=$a; done\n",
+                lock.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    fn resolver(dir: &Path, mode: &str) -> (EnvBuilder, Layout) {
+        let layout = Layout::new(dir.join("data"), dir.join("run"));
+        std::fs::create_dir_all(layout.data_dir()).unwrap();
+        let settings = BuildSettings {
+            uv: fake_uv(dir, mode),
+            python: vec![Interpreter {
+                version: "3.13".into(),
+                path: "/usr/bin/python3".into(),
+            }],
+            timeout: Duration::from_millis(1500),
+            ..BuildSettings::default()
+        };
+        (
+            EnvBuilder::with_platform(layout.clone(), settings, platform()),
+            layout,
+        )
+    }
+
+    fn resolve_request() -> ResolveRequest {
+        ResolveRequest {
+            id: BuildId::new(),
+            requirements: "idna==3.10\n".into(),
+            python: "3.13.1".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resolution_writes_a_checked_pylock_and_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let (builder, layout) = resolver(dir.path(), "ok");
+        let request = resolve_request();
+        let (sink, lines) = LogSink::collect();
+        let resolved = builder.resolve(&request, sink, &LocalRunner).await.unwrap();
+        assert!(resolved.lockfile.contains("name = \"idna\""));
+        assert_eq!(resolved.interpreter.version, "3.13");
+        let lines = lines.lock().unwrap().join("\n");
+        assert!(lines.contains("choosing package versions"), "{lines}");
+        assert!(
+            lines.contains("pip compile requirements.txt --format pylock.toml --python /usr/bin/python3 --python-version 3.13 --no-header -o"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains(
+                "for Python 3.13.1, with the server's interpreter /usr/bin/python3 (3.13)"
+            ),
+            "{lines}"
+        );
+        assert!(!layout.build(request.id).exists());
+        assert!(!layout.environment(&resolve_key(request.id)).exists());
+        // A key of a resolution is never one of an environment.
+        assert_ne!(resolve_key(request.id), resolve_key(BuildId::new()));
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_slow_resolution_says_why_and_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let (builder, layout) = resolver(dir.path(), "fail");
+        let request = resolve_request();
+        let err = builder
+            .resolve(&request, LogSink::discard(), &LocalRunner)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::RestorePackageBuildFailed, "{err:?}");
+        assert!(err.message.contains("No solution found"), "{}", err.message);
+        assert!(!layout.build(request.id).exists());
+
+        let slow = tempfile::tempdir().unwrap();
+        let (builder, layout) = resolver(slow.path(), "slow");
+        let request = resolve_request();
+        let began = Instant::now();
+        let err = builder
+            .resolve(&request, LogSink::discard(), &LocalRunner)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::RestoreTimeout, "{err:?}");
+        assert!(began.elapsed() < Duration::from_secs(20));
+        assert!(!layout.environment(&resolve_key(request.id)).exists());
+    }
+
+    /// A caller that gives up drops the resolution: its command is
+    /// killed, and `discard_resolution` removes what it left.
+    #[tokio::test]
+    async fn a_resolution_given_up_is_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (builder, layout) = resolver(dir.path(), "slow");
+        let request = resolve_request();
+        let given_up = tokio::time::timeout(
+            Duration::from_millis(300),
+            builder.resolve(&request, LogSink::discard(), &LocalRunner),
+        )
+        .await;
+        assert!(given_up.is_err(), "the stand-in waits");
+        assert!(
+            layout.build(request.id).exists(),
+            "left by the dropped call"
+        );
+        builder.discard_resolution(request.id).unwrap();
+        assert!(!layout.build(request.id).exists());
+        assert!(!layout.environment(&resolve_key(request.id)).exists());
+        // Again, with nothing left: it is idempotent.
+        builder.discard_resolution(request.id).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_resolution_refuses_options_and_unknown_interpreters_before_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (builder, layout) = resolver(dir.path(), "ok");
+        let mut hostile = resolve_request();
+        hostile.requirements = "idna\n--index-url https://evil.example/simple\n".into();
+        let err = builder
+            .resolve(&hostile, LogSink::discard(), &LocalRunner)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::RequestInvalid);
+        assert!(err.message.contains("line 2"), "{}", err.message);
+        let mut old = resolve_request();
+        old.python = "2.7".into();
+        let err = builder
+            .resolve(&old, LogSink::discard(), &LocalRunner)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::RestoreInterpreterUnavailable);
+        assert!(
+            !logs::build_log(&layout, hostile.id).exists(),
+            "nothing ran"
         );
     }
 }

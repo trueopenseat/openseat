@@ -52,6 +52,12 @@ pub enum Lock {
     ReusePythonOrResolve {
         package_file: String,
         python: String,
+        /// Requirement lines the content type needs and the package file
+        /// lacks, because the other program supplies them itself (Connect
+        /// its ASGI server): resolved with the package file, unpinned.
+        /// Each must pass `requirements::check`. The package file itself
+        /// is not changed.
+        add_requirements: Vec<String>,
     },
     /// The type needs none.
     None,

@@ -201,8 +201,24 @@ impl ConnectConverter {
                         ),
                     ));
                 }
-                let package_file = python::package_file(&manifest, &archive, read)?;
+                let supplied = python::supplied_by_connect(target.content_type);
+                let (package_file, add_requirements) =
+                    python::package_file(&manifest, &archive, read, supplied)?;
                 keep.insert(package_file.clone());
+                if !add_requirements.is_empty() {
+                    notes.push(format!(
+                        "{package_file} does not list {}, which Connect supplies itself and \
+                         the content type `{}` needs: {} added, unpinned, to the packages \
+                         whose versions are chosen",
+                        add_requirements.join(", "),
+                        target.content_type,
+                        if add_requirements.len() == 1 {
+                            "it is"
+                        } else {
+                            "they are"
+                        },
+                    ));
+                }
                 for lockfile in python::LOCKFILES {
                     if archive.has(lockfile) {
                         keep.remove(*lockfile);
@@ -216,6 +232,7 @@ impl ConnectConverter {
                 Lock::ReusePythonOrResolve {
                     package_file,
                     python: version,
+                    add_requirements,
                 }
             }
             Language::Neither => Lock::None,

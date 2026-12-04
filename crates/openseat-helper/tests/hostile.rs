@@ -3870,3 +3870,123 @@ fn a_run_that_is_still_going_is_not_removed() {
     assert_eq!(world.done(run.remove()), Reply::Done);
     assert!(!run.scratch.join("work").exists());
 }
+
+fn start_resolve(build: BuildId, key: &str, dir: &Path, version: &str) -> Operation {
+    Operation::StartResolve {
+        resolve_id: build,
+        environment_key: key.to_owned(),
+        package_file: dir.join("project/requirements.txt"),
+        python_version: version.to_owned(),
+        interpreter_path: INTERPRETER.into(),
+        proxy_port: 3128,
+    }
+}
+
+#[test]
+fn a_resolution_reads_only_requirement_lines_and_runs_in_a_build_sandbox() {
+    let world = World::new();
+    let (build, key, dir) = hub_build(&world, "requirements.txt");
+    let out = world.data.join("envs").join(&key);
+    let package_file = dir.join("project/requirements.txt");
+    let start = |version: &str| start_resolve(build, &key, &dir, version);
+
+    // Not before `prepare_build`.
+    world.refused(start("3.12"), Refused, "prepare_build");
+    world.done(Operation::PrepareBuild {
+        build_id: build,
+        environment_key: key.clone(),
+    });
+    let user = world.uid_of(&dir);
+    assert_eq!(world.uid_of(&out), user);
+    let (_proxy_dir, _proxy) = hub_proxy(&world, build);
+
+    // A version that is not one, and the package file anywhere else.
+    world.refused(start("3.12 --index-url x"), Invalid, "Python version");
+    let mut elsewhere = start("3.12");
+    if let Operation::StartResolve { package_file, .. } = &mut elsewhere {
+        *package_file = world.data.join("hub.db");
+    }
+    world.refused(elsewhere, Invalid, "package file");
+
+    // A package file with an option, a link, or of another owner: refused,
+    // and nothing starts.
+    std::fs::write(
+        &package_file,
+        "fastapi\n--index-url https://evil.example/simple\n",
+    )
+    .unwrap();
+    chown(
+        &package_file,
+        Owner {
+            uid: user,
+            gid: user,
+        },
+    );
+    world.refused(start("3.12"), Refused, "line 2");
+    std::fs::remove_file(&package_file).unwrap();
+    symlink(&world.victim.file, &package_file).unwrap();
+    world.refused(start("3.12"), Refused, "link");
+    std::fs::remove_file(&package_file).unwrap();
+    std::fs::write(&package_file, "fastapi==0.115.0\n").unwrap();
+    chown(&package_file, HUB);
+    world.refused(start("3.12"), Refused, "");
+    assert!(world.started().is_empty(), "a refused resolution started");
+    world.victim.assert_untouched();
+
+    // A file of requirement lines starts the unit of a build with one
+    // command, `uv pip compile`, under the relay.
+    chown(
+        &package_file,
+        Owner {
+            uid: user,
+            gid: user,
+        },
+    );
+    world.done(start("3.12"));
+    let started = world.started();
+    let unit = &started[0].unit;
+    assert_eq!(unit.name, build_unit(build));
+    assert_eq!(unit.get("User"), Some(&Value::Str(user.to_string())));
+    assert_eq!(unit.get("PrivateNetwork"), Some(&Value::Bool(true)));
+    let Some(Value::Exec(commands)) = unit.get("ExecStartEx") else {
+        panic!()
+    };
+    assert_eq!(commands.len(), 1);
+    let argv = &commands[0].argv;
+    assert_eq!(argv[5..8], ["--", "relay", "3128"]);
+    let compile = argv.iter().position(|a| a == "compile").unwrap();
+    assert_eq!(argv[compile + 1], "requirements.txt");
+    assert!(!argv.contains(&"--no-build".to_owned()));
+    // What uv reads is the helper's copy of the checked bytes: root's,
+    // read-only, not the build user's file any more.
+    let meta = std::fs::symlink_metadata(&package_file).unwrap();
+    assert_eq!(meta.uid(), rustix::process::geteuid().as_raw());
+    assert_eq!(meta.mode() & 0o7777, 0o444);
+    assert_eq!(meta.nlink(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&package_file).unwrap(),
+        "fastapi==0.115.0\n"
+    );
+    assert!(argv.contains(&out.join("pylock.toml").to_string_lossy().into_owned()));
+
+    // A request of version 2 cannot name it.
+    let request = Request {
+        version: 2,
+        id: 99,
+        operation: start("3.12"),
+    };
+    let response = world.helper.handle(
+        &request,
+        Caller {
+            uid: Some(HUB.uid),
+            pid: Some(1),
+        },
+    );
+    match response.outcome {
+        Outcome::Error { code, message } => {
+            assert_eq!(code, Invalid);
+            assert!(message.contains("version 3"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+}

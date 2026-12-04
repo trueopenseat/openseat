@@ -117,6 +117,55 @@ pub fn steps(inputs: &BuildInputs<'_>) -> Vec<BuildStep> {
     vec![venv, sync]
 }
 
+/// The command of a resolution (stage 3b): the package file
+/// `requirements.txt` in the working directory becomes `out`, a
+/// `pylock.toml`, for the interpreter's version. A package that has only
+/// a source archive is built to read its metadata, in the same sandbox,
+/// with the same limits and network, as the build that installs it later
+/// would. The helper holds the same command for its resolution unit.
+pub fn resolve_steps(
+    uv: &std::path::Path,
+    interpreter: &std::path::Path,
+    python_version: &str,
+    out: &std::path::Path,
+) -> Vec<BuildStep> {
+    let args = [
+        "pip",
+        "compile",
+        openseat_types::requirements::FILE_NAME,
+        "--format",
+        "pylock.toml",
+        "--python",
+        &interpreter.to_string_lossy(),
+        "--python-version",
+        python_version,
+        "--no-header",
+        "-o",
+        &out.to_string_lossy(),
+    ];
+    vec![BuildStep {
+        program: uv.to_path_buf(),
+        args: args.iter().map(|a| (*a).to_owned()).collect(),
+    }]
+}
+
+/// The environment of a resolution's command: a build's, without an
+/// environment to install into.
+pub fn resolve_env(
+    base: std::collections::BTreeMap<String, String>,
+    build_dir: &std::path::Path,
+) -> std::collections::BTreeMap<String, String> {
+    let mut env = base;
+    let cache = build_dir.join("cache").to_string_lossy().into_owned();
+    env.insert("UV_CACHE_DIR".to_owned(), cache);
+    env.insert("UV_PYTHON_DOWNLOADS".to_owned(), "never".to_owned());
+    // No `uv.toml` or `pyproject.toml` of the host, of the Hub's user or
+    // of the bundle changes the index or anything else.
+    env.insert("UV_NO_CONFIG".to_owned(), "1".to_owned());
+    env.insert("UV_NO_PROGRESS".to_owned(), "1".to_owned());
+    env
+}
+
 /// The whole environment of the build's commands.
 pub fn env(inputs: &BuildInputs<'_>) -> std::collections::BTreeMap<String, String> {
     let mut env = inputs.base_env();
