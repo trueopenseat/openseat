@@ -7,6 +7,7 @@
 pub mod concurrency;
 pub mod crud;
 pub mod integrations;
+pub mod mail;
 pub mod runs;
 pub mod schedules;
 
@@ -64,6 +65,8 @@ where
     schedules::the_row_follows_the_settings(&open().await).await;
     schedules::a_firing_moves_the_mark_once(&open().await).await;
     schedules::a_look_reads_only_the_schedules_that_are_due(&open().await).await;
+    mail::settings_and_the_outbox_written_with_a_run_s_end(&open().await).await;
+    mail::hourly_counts_and_the_switch_of_a_user(&open().await).await;
     crud::environments(&open().await).await;
     integrations::integrations_and_connections(&open().await).await;
     integrations::sources_and_removal(&open().await).await;
@@ -105,6 +108,7 @@ pub(crate) fn user(name: &str) -> User {
         must_change_password: false,
         otp_expires_at: None,
         disabled: false,
+        mail_off: false,
     }
 }
 

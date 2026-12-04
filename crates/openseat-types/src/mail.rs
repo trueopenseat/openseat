@@ -25,7 +25,11 @@ pub struct Address(String);
 fn invalid(text: &str, why: &str) -> Error {
     // The text is shown cut and with control characters made visible: it
     // may be anything a caller sent.
-    let shown: String = text.chars().take(80).flat_map(char::escape_default).collect();
+    let shown: String = text
+        .chars()
+        .take(80)
+        .flat_map(char::escape_default)
+        .collect();
     Error::new(
         ErrorCode::MailInvalid,
         format!(
@@ -49,7 +53,9 @@ fn is_domain(domain: &str) -> bool {
                 && label.len() <= 63
                 && !label.starts_with('-')
                 && !label.ends_with('-')
-                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
 }
 

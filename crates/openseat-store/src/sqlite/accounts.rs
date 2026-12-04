@@ -28,6 +28,7 @@ fn user_from(row: &SqliteRow) -> StoreResult<User> {
         must_change_password: get(row, "must_change_password")?,
         otp_expires_at: get(row, "otp_expires_at")?,
         disabled: get(row, "disabled")?,
+        mail_off: get(row, "mail_off")?,
     })
 }
 
@@ -35,8 +36,8 @@ impl UserRepo for SqliteStore {
     async fn insert_user(&self, user: &User) -> StoreResult<()> {
         let done = sqlx::query(
             "INSERT INTO users (id, created_at, updated_at, revision, name, email, role,
-                password_hash, must_change_password, otp_expires_at, disabled)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                password_hash, must_change_password, otp_expires_at, disabled, mail_off)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(user.id.to_string())
@@ -50,6 +51,7 @@ impl UserRepo for SqliteStore {
         .bind(user.must_change_password)
         .bind(user.otp_expires_at)
         .bind(user.disabled)
+        .bind(user.mail_off)
         .execute(&self.writer)
         .await
         .map_err(map_error)?;
@@ -88,7 +90,7 @@ impl UserRepo for SqliteStore {
         let done = sqlx::query(
             "UPDATE users SET updated_at = ?, revision = revision + 1, name = ?, email = ?,
                 role = ?, password_hash = ?, must_change_password = ?, otp_expires_at = ?,
-                disabled = ?
+                disabled = ?, mail_off = ?
              WHERE id = ? AND revision = ?",
         )
         .bind(user.updated_at)
@@ -99,6 +101,7 @@ impl UserRepo for SqliteStore {
         .bind(user.must_change_password)
         .bind(user.otp_expires_at)
         .bind(user.disabled)
+        .bind(user.mail_off)
         .bind(user.id.to_string())
         .bind(user.revision)
         .execute(&self.writer)
@@ -719,7 +722,11 @@ impl TokenRepo for SqliteStore {
 impl SqliteStore {
     /// Reads a user on a given pool. After a write, the read uses the
     /// writer, so that it cannot run before the write is visible.
-    async fn user_on(&self, pool: &sqlx::SqlitePool, id: UserId) -> StoreResult<Option<User>> {
+    pub(super) async fn user_on(
+        &self,
+        pool: &sqlx::SqlitePool,
+        id: UserId,
+    ) -> StoreResult<Option<User>> {
         sqlx::query("SELECT * FROM users WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(pool)

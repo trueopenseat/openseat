@@ -3345,7 +3345,10 @@ path = "/usr/bin/python3.12"
         let config = HubConfig::parse(&with("email", on)).unwrap();
         assert!(config.email.is_on());
         let tls = format!("{on}\nencryption = \"tls\"");
-        assert_eq!(HubConfig::parse(&with("email", &tls)).unwrap().email.port(), 465);
+        assert_eq!(
+            HubConfig::parse(&with("email", &tls)).unwrap().email.port(),
+            465
+        );
 
         for (lines, key, part) in [
             ("host = \"mail.example.com\"", "email.from", "required"),
@@ -3362,19 +3365,42 @@ path = "/usr/bin/python3.12"
             ("host = \"smtp://mail.example.com\"", "email.host", "must"),
             ("host = \"Mail.example.com\"", "email.host", "must"),
             ("from = \"Hub <hub@example.com\"", "email.from", "`>`"),
-            ("from = \"x\\r\\nBcc: y@evil.example\"", "email.from", "not a plain"),
-            ("allowed_domains = [\"Example.com\"]", "email.allowed_domains", "lower case"),
-            ("allowed_domains = [\"*.example.com\"]", "email.allowed_domains", "must"),
+            (
+                "from = \"x\\r\\nBcc: y@evil.example\"",
+                "email.from",
+                "not a plain",
+            ),
+            (
+                "allowed_domains = [\"Example.com\"]",
+                "email.allowed_domains",
+                "lower case",
+            ),
+            (
+                "allowed_domains = [\"*.example.com\"]",
+                "email.allowed_domains",
+                "must",
+            ),
             ("username = \"hub\"", "email.username", "together"),
-            ("password_file = \"/etc/openseat/mail.password\"", "email.username", "together"),
-            ("password_file = \"mail.password\"\nusername = \"hub\"", "email.password_file", "absolute"),
+            (
+                "password_file = \"/etc/openseat/mail.password\"",
+                "email.username",
+                "together",
+            ),
+            (
+                "password_file = \"mail.password\"\nusername = \"hub\"",
+                "email.password_file",
+                "absolute",
+            ),
             ("ca_file = \"ca.pem\"", "email.ca_file", "absolute"),
             ("port = 0", "email.port", "must"),
         ] {
             refused(&with("email", lines), key, part);
         }
         for (line, key) in [
-            ("mail_per_space_per_hour = 0", "limits.mail_per_space_per_hour"),
+            (
+                "mail_per_space_per_hour = 0",
+                "limits.mail_per_space_per_hour",
+            ),
             ("mail_per_hour = 0", "limits.mail_per_hour"),
         ] {
             refused(&with("limits", line), key, "at least 1");

@@ -523,6 +523,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             must_change_password: false,
             otp_expires_at: None,
             disabled: false,
+            mail_off: false,
         };
         match store.insert_user(&user).await {
             Ok(()) => {}

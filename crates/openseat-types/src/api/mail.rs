@@ -97,7 +97,8 @@ mod tests {
             json!({"on_success": ["viewers", "finance@example.com"],
                    "on_failure": ["owner"], "set_by": "bob"}),
         );
-        let set: SetMailSettings = serde_json::from_value(json!({"on_failure": ["owner"]})).unwrap();
+        let set: SetMailSettings =
+            serde_json::from_value(json!({"on_failure": ["owner"]})).unwrap();
         assert!(set.on_success.is_empty());
         refuses_unknown::<SetMailSettings>(json!({"on_success": []}));
         refuses_unknown::<SetMailOff>(json!({"off": true}));

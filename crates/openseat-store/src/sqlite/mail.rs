@@ -1,0 +1,345 @@
+//! `space_mail`, `mail_outbox`, `mail_counts` and `users.mail_off`.
+
+use super::{
+    SqliteStore, execute, fetch_list, fetch_opt, get, json, map_error, parsed, parsed_opt,
+    unmatched, word,
+};
+use crate::model::{MailCount, MailKind, Millis, OutboxRow, Run, SpaceMail, User};
+use crate::repo::{MailRepo, StoreError, StoreResult};
+use openseat_types::api::runs::RunState;
+use openseat_types::id::{MailId, RunId, SpaceId, UserId};
+use sqlx::sqlite::SqliteRow;
+
+fn settings_from(row: &SqliteRow) -> StoreResult<SpaceMail> {
+    Ok(SpaceMail {
+        space_id: parsed(row, "space_id")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+        revision: get(row, "revision")?,
+        on_success: json(row, "on_success")?,
+        on_failure: json(row, "on_failure")?,
+        set_by: parsed_opt(row, "set_by")?,
+    })
+}
+
+fn outbox_from(row: &SqliteRow) -> StoreResult<OutboxRow> {
+    let run: Option<RunId> = parsed_opt(row, "run_id")?;
+    Ok(OutboxRow {
+        id: parsed(row, "id")?,
+        created_at: get(row, "created_at")?,
+        space_id: parsed(row, "space_id")?,
+        run_id: run.ok_or_else(|| super::corrupt("run_id", "NULL"))?,
+        entry: get(row, "entry")?,
+        kind: word(row, "kind", MailKind::parse)?,
+        attempts: get(row, "attempts")?,
+        next_attempt_at: get(row, "next_attempt_at")?,
+        version_number: get(row, "version_number")?,
+        result: word(row, "result", RunState::parse)?,
+        reason: parsed_opt(row, "reason")?,
+        started_at: get(row, "started_at")?,
+        finished_at: get(row, "finished_at")?,
+        done: json(row, "done")?,
+        given_up: get(row, "given_up")?,
+    })
+}
+
+fn list_text(list: &[String]) -> String {
+    serde_json::to_string(list).unwrap_or_else(|_| "[]".to_owned())
+}
+
+/// Writes one outbox row per entry of the space's list for `kind`, due at
+/// `now`, in the caller's transaction.
+async fn enqueue(
+    tx: &mut sqlx::SqliteConnection,
+    run: &Run,
+    kind: MailKind,
+    now: Millis,
+) -> StoreResult<()> {
+    let settings = fetch_opt(
+        sqlx::query("SELECT * FROM space_mail WHERE space_id = ?").bind(run.space_id.to_string()),
+        &mut *tx,
+        settings_from,
+    )
+    .await?;
+    let Some(settings) = settings else {
+        return Ok(());
+    };
+    for entry in settings.list(kind) {
+        execute(
+            sqlx::query(
+                "INSERT INTO mail_outbox (id, created_at, space_id, run_id, deployment_id, entry,
+                    kind, attempts, next_attempt_at, version_number, result, reason, started_at,
+                    finished_at, done, given_up)
+                 VALUES (?, ?, ?, ?, NULL, ?, ?, 0, ?, ?, ?, ?, ?, ?, '[]', 0)",
+            )
+            .bind(MailId::new().to_string())
+            .bind(now)
+            .bind(run.space_id.to_string())
+            .bind(run.id.to_string())
+            .bind(entry.clone())
+            .bind(kind.as_str())
+            .bind(now)
+            .bind(run.version_number)
+            .bind(run.state.as_str())
+            .bind(run.reason.map(|c| c.as_str()))
+            .bind(run.started_at)
+            .bind(run.finished_at),
+            &mut *tx,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+impl MailRepo for SqliteStore {
+    async fn mail_settings(&self, space: SpaceId) -> StoreResult<Option<SpaceMail>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM space_mail WHERE space_id = ?").bind(space.to_string()),
+            &self.readers,
+            settings_from,
+        )
+        .await
+    }
+
+    async fn put_mail_settings(&self, settings: &SpaceMail) -> StoreResult<Option<SpaceMail>> {
+        let id = settings.space_id.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let exists: Option<String> = sqlx::query_scalar("SELECT id FROM spaces WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        if exists.is_none() {
+            return Err(StoreError::NotFound);
+        }
+        if settings.on_success.is_empty() && settings.on_failure.is_empty() {
+            execute(
+                sqlx::query("DELETE FROM space_mail WHERE space_id = ?").bind(&id),
+                &mut *tx,
+            )
+            .await?;
+            tx.commit().await.map_err(map_error)?;
+            return Ok(None);
+        }
+        execute(
+            sqlx::query(
+                "INSERT INTO space_mail (space_id, created_at, updated_at, revision, on_success,
+                    on_failure, set_by)
+                 VALUES (?, ?, ?, 1, ?, ?, ?)
+                 ON CONFLICT (space_id) DO UPDATE SET updated_at = excluded.updated_at,
+                    revision = space_mail.revision + 1, on_success = excluded.on_success,
+                    on_failure = excluded.on_failure, set_by = excluded.set_by",
+            )
+            .bind(&id)
+            .bind(settings.created_at)
+            .bind(settings.updated_at)
+            .bind(list_text(&settings.on_success))
+            .bind(list_text(&settings.on_failure))
+            .bind(settings.set_by.map(|u| u.to_string())),
+            &mut *tx,
+        )
+        .await?;
+        let stored = fetch_opt(
+            sqlx::query("SELECT * FROM space_mail WHERE space_id = ?").bind(&id),
+            &mut *tx,
+            settings_from,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(stored)
+    }
+
+    async fn end_run(
+        &self,
+        run: &Run,
+        expected: RunState,
+        mail: Option<MailKind>,
+    ) -> StoreResult<Run> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let changed = execute(super::runs::update_query(run, expected), &mut *tx).await?;
+        let read = || sqlx::query("SELECT * FROM runs WHERE id = ?").bind(run.id.to_string());
+        if changed == 0 {
+            let stored = fetch_opt(read(), &mut *tx, super::runs::run_from).await?;
+            return Err(unmatched(stored));
+        }
+        let stored = fetch_opt(read(), &mut *tx, super::runs::run_from)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        if let Some(kind) = mail {
+            enqueue(&mut tx, &stored, kind, stored.updated_at).await?;
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(stored)
+    }
+
+    async fn enqueue_mail(&self, run: &Run, kind: MailKind, now: Millis) -> StoreResult<()> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        enqueue(&mut tx, run, kind, now).await?;
+        tx.commit().await.map_err(map_error)
+    }
+
+    async fn due_mail(&self, now: Millis, limit: u32) -> StoreResult<Vec<OutboxRow>> {
+        fetch_list(
+            sqlx::query("SELECT * FROM mail_outbox WHERE next_attempt_at <= ? ORDER BY id LIMIT ?")
+                .bind(now)
+                .bind(limit),
+            &self.readers,
+            outbox_from,
+        )
+        .await
+    }
+
+    async fn mail_of_run(&self, run: RunId) -> StoreResult<Vec<OutboxRow>> {
+        fetch_list(
+            sqlx::query("SELECT * FROM mail_outbox WHERE run_id = ? ORDER BY id")
+                .bind(run.to_string()),
+            &self.readers,
+            outbox_from,
+        )
+        .await
+    }
+
+    async fn delete_mail(&self, ids: &[MailId]) -> StoreResult<()> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        for id in ids {
+            execute(
+                sqlx::query("DELETE FROM mail_outbox WHERE id = ?").bind(id.to_string()),
+                &mut *tx,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(map_error)
+    }
+
+    async fn postpone_mail(
+        &self,
+        ids: &[MailId],
+        attempts: i64,
+        next_attempt_at: Millis,
+        done: &[String],
+        given_up: i64,
+    ) -> StoreResult<()> {
+        let done = list_text(done);
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        for id in ids {
+            execute(
+                sqlx::query(
+                    "UPDATE mail_outbox SET attempts = ?, next_attempt_at = ?, done = ?,
+                        given_up = ?
+                     WHERE id = ?",
+                )
+                .bind(attempts)
+                .bind(next_attempt_at)
+                .bind(&done)
+                .bind(given_up)
+                .bind(id.to_string()),
+                &mut *tx,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(map_error)
+    }
+
+    async fn mail_count(&self, space: Option<SpaceId>, hour: Millis) -> StoreResult<MailCount> {
+        let row: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT sent, dropped FROM mail_counts WHERE space_id IS ? AND hour = ?",
+        )
+        .bind(space.map(|s| s.to_string()))
+        .bind(hour)
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        Ok(
+            row.map_or_else(MailCount::default, |(sent, dropped)| MailCount {
+                sent,
+                dropped,
+            }),
+        )
+    }
+
+    async fn add_mail_count(
+        &self,
+        space: Option<SpaceId>,
+        hour: Millis,
+        sent: i64,
+        dropped: i64,
+    ) -> StoreResult<MailCount> {
+        let space = space.map(|s| s.to_string());
+        // A transaction on the one writer: the read and the write cannot
+        // be split by another. NULL is never equal to NULL in a unique
+        // key, so the Hub's row is found by `IS`, not by the key.
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let before: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT sent, dropped FROM mail_counts WHERE space_id IS ? AND hour = ?",
+        )
+        .bind(&space)
+        .bind(hour)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        match before {
+            Some(_) => {
+                execute(
+                    sqlx::query(
+                        "UPDATE mail_counts SET sent = sent + ?, dropped = dropped + ?
+                         WHERE space_id IS ? AND hour = ?",
+                    )
+                    .bind(sent)
+                    .bind(dropped)
+                    .bind(&space)
+                    .bind(hour),
+                    &mut *tx,
+                )
+                .await?;
+            }
+            None => {
+                execute(
+                    sqlx::query(
+                        "INSERT INTO mail_counts (space_id, hour, sent, dropped)
+                         VALUES (?, ?, ?, ?)",
+                    )
+                    .bind(&space)
+                    .bind(hour)
+                    .bind(sent)
+                    .bind(dropped),
+                    &mut *tx,
+                )
+                .await?;
+            }
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(
+            before.map_or_else(MailCount::default, |(sent, dropped)| MailCount {
+                sent,
+                dropped,
+            }),
+        )
+    }
+
+    async fn delete_mail_counts_before(&self, hour: Millis) -> StoreResult<u64> {
+        execute(
+            sqlx::query("DELETE FROM mail_counts WHERE hour < ?").bind(hour),
+            &self.writer,
+        )
+        .await
+    }
+
+    async fn set_mail_off(&self, user: UserId, off: bool, now: Millis) -> StoreResult<User> {
+        let id = user.to_string();
+        execute(
+            sqlx::query(
+                "UPDATE users SET mail_off = ?, updated_at = ?, revision = revision + 1
+                 WHERE id = ? AND mail_off <> ?",
+            )
+            .bind(off)
+            .bind(now)
+            .bind(&id)
+            .bind(off),
+            &self.writer,
+        )
+        .await?;
+        self.user_on(&self.writer, user)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+}

@@ -17,15 +17,17 @@ use crate::model::{
     Change, ChangeState, Connection, ContentSession, Deployment, DeploymentSource, DeploymentState,
     DeviceCode, DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit, Environment,
     EnvironmentState, Firing, Grant, Group, Identity, IdentityId, Integration, Lease, LoginAttempt,
-    LoginReservation, Millis, Output, Principal, ProviderRecord, Run, ScheduleRow, SealedTokens,
-    Secret, SecretChange, Session, Source, Space, SpaceHub, StrayUnit, Token, User, Version,
+    LoginReservation, MailCount, MailKind, Millis, OutboxRow, Output, Principal, ProviderRecord,
+    Run, ScheduleRow, SealedTokens, Secret, SecretChange, Session, Source, Space, SpaceHub,
+    SpaceMail, StrayUnit, Token, User, Version,
 };
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::runs::RunState;
 use openseat_types::event::Event;
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, EventId, GrantId,
-    GroupId, IntegrationId, OutputId, RunId, SessionId, SpaceId, TokenId, UserId, VersionId,
+    GroupId, IntegrationId, MailId, OutputId, RunId, SessionId, SpaceId, TokenId, UserId,
+    VersionId,
 };
 use openseat_types::{Error, ErrorCode};
 use std::fmt;
@@ -1124,6 +1126,101 @@ pub trait ScheduleRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 }
 
+/// Mail (stage 3a): a space's settings, the outbox and the hourly counts.
+pub trait MailRepo: Send + Sync {
+    fn mail_settings(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Option<SpaceMail>>> + Send;
+
+    /// Stores a space's settings, replacing those it had; with two empty
+    /// lists, removes them. `NotFound` if the space is gone. Returns the
+    /// stored row, or `None` when they were removed.
+    fn put_mail_settings(
+        &self,
+        settings: &SpaceMail,
+    ) -> impl Future<Output = StoreResult<Option<SpaceMail>>> + Send;
+
+    /// Writes the end of a run as `update_run` does and, in the same
+    /// transaction, with `mail`, one outbox row per entry of that list of
+    /// the space's settings, due at once. Nothing is written to the outbox
+    /// when the space has no such list. Returns the stored run.
+    fn end_run(
+        &self,
+        run: &Run,
+        expected: RunState,
+        mail: Option<MailKind>,
+    ) -> impl Future<Output = StoreResult<Run>> + Send;
+
+    /// Writes outbox rows for a run that ended already, as `end_run` would
+    /// have: for a run whose retry could not be stored after all.
+    fn enqueue_mail(
+        &self,
+        run: &Run,
+        kind: MailKind,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+
+    /// The outbox rows due at `now`, oldest first, at most `limit`.
+    fn due_mail(
+        &self,
+        now: Millis,
+        limit: u32,
+    ) -> impl Future<Output = StoreResult<Vec<OutboxRow>>> + Send;
+
+    /// The outbox rows of a run, oldest first.
+    fn mail_of_run(&self, run: RunId) -> impl Future<Output = StoreResult<Vec<OutboxRow>>> + Send;
+
+    /// Deletes outbox rows: sent, or given up.
+    fn delete_mail(&self, ids: &[MailId]) -> impl Future<Output = StoreResult<()>> + Send;
+
+    /// Writes what an attempt left of outbox rows that are tried again:
+    /// their attempts, when they are due next, and the run's `done` and
+    /// `given_up`.
+    fn postpone_mail(
+        &self,
+        ids: &[MailId],
+        attempts: i64,
+        next_attempt_at: Millis,
+        done: &[String],
+        given_up: i64,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+
+    /// What was counted for a space, or with `None` for the Hub, in the
+    /// hour that starts at `hour`.
+    fn mail_count(
+        &self,
+        space: Option<SpaceId>,
+        hour: Millis,
+    ) -> impl Future<Output = StoreResult<MailCount>> + Send;
+
+    /// Adds to the counts of a space, or of the Hub, for an hour, and
+    /// returns them as they were before.
+    fn add_mail_count(
+        &self,
+        space: Option<SpaceId>,
+        hour: Millis,
+        sent: i64,
+        dropped: i64,
+    ) -> impl Future<Output = StoreResult<MailCount>> + Send;
+
+    /// Deletes the counts of hours that start before `hour`. Returns how
+    /// many rows went.
+    fn delete_mail_counts_before(
+        &self,
+        hour: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+
+    /// Switches all mail from the Hub off or on for a user. Raises the
+    /// user's revision when it changes. Returns the stored user.
+    fn set_mail_off(
+        &self,
+        user: UserId,
+        off: bool,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<User>> + Send;
+}
+
 /// Everything a database implementation provides.
 pub trait Store:
     UserRepo
@@ -1141,6 +1238,7 @@ pub trait Store:
     + EventRepo
     + IntegrationRepo
     + ScheduleRepo
+    + MailRepo
 {
 }
 
@@ -1160,5 +1258,6 @@ impl<T> Store for T where
         + EventRepo
         + IntegrationRepo
         + ScheduleRepo
+        + MailRepo
 {
 }

@@ -58,10 +58,26 @@ fn a_message_about_an_invalid_address_shows_no_line_break() {
 #[test]
 fn only_the_exact_domain_is_allowed() {
     let allowed = vec!["example.com".to_owned()];
-    assert!(Address::parse("a@example.com").unwrap().in_domains(&allowed));
-    assert!(Address::parse("a@EXAMPLE.com").unwrap().in_domains(&allowed));
-    assert!(!Address::parse("a@sub.example.com").unwrap().in_domains(&allowed));
-    assert!(!Address::parse("a@example.com.evil").unwrap().in_domains(&allowed));
+    assert!(
+        Address::parse("a@example.com")
+            .unwrap()
+            .in_domains(&allowed)
+    );
+    assert!(
+        Address::parse("a@EXAMPLE.com")
+            .unwrap()
+            .in_domains(&allowed)
+    );
+    assert!(
+        !Address::parse("a@sub.example.com")
+            .unwrap()
+            .in_domains(&allowed)
+    );
+    assert!(
+        !Address::parse("a@example.com.evil")
+            .unwrap()
+            .in_domains(&allowed)
+    );
     assert!(!Address::parse("a@notexample.com").unwrap().in_domains(&[]));
 }
 
@@ -77,8 +93,14 @@ fn entries_are_roles_or_addresses() {
         Entry::Role(MailRole::Viewers)
     );
     // A role is written in lower case; anything else must be an address.
-    assert_eq!(Entry::parse("Owner").unwrap_err().code, ErrorCode::MailInvalid);
-    assert_eq!(Entry::parse("everyone").unwrap_err().code, ErrorCode::MailInvalid);
+    assert_eq!(
+        Entry::parse("Owner").unwrap_err().code,
+        ErrorCode::MailInvalid
+    );
+    assert_eq!(
+        Entry::parse("everyone").unwrap_err().code,
+        ErrorCode::MailInvalid
+    );
     let ranks: Vec<u8> = ["viewers", "x@example.com", "collaborators", "owner"]
         .iter()
         .map(|t| Entry::parse(t).unwrap().rank())
@@ -89,10 +111,15 @@ fn entries_are_roles_or_addresses() {
 #[test]
 fn a_list_is_checked_against_the_allowed_domains_and_its_length() {
     let allowed = vec!["example.com".to_owned()];
-    let list: Vec<String> = ["viewers", "finance@example.com", "viewers", "FINANCE@example.com"]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
+    let list: Vec<String> = [
+        "viewers",
+        "finance@example.com",
+        "viewers",
+        "FINANCE@example.com",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
     let entries = check_list("on_success", &list, &allowed).unwrap();
     assert_eq!(entries.len(), 2, "{entries:?}");
 

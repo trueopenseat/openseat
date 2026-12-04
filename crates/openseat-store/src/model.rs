@@ -6,8 +6,8 @@ use openseat_types::api::integrations::{ConnectionState, Endpoints, IntegrationK
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, GrantId, GroupId,
-    InstanceId, IntegrationId, InvalidId, OutputId, RunId, SessionId, SpaceId, SpaceName, TokenId,
-    UserId, VersionId,
+    InstanceId, IntegrationId, InvalidId, MailId, OutputId, RunId, SessionId, SpaceId, SpaceName,
+    TokenId, UserId, VersionId,
 };
 use openseat_types::plan::VersionPlan;
 use openseat_types::project::Visibility;
@@ -67,6 +67,8 @@ pub struct User {
     pub must_change_password: bool,
     pub otp_expires_at: Option<Millis>,
     pub disabled: bool,
+    /// The user switched off all mail from the Hub.
+    pub mail_off: bool,
 }
 
 /// A space.
@@ -724,6 +726,66 @@ pub struct Firing {
     pub at: Millis,
     /// The schedule's first firing after it, or [`NEVER`].
     pub next_at: Millis,
+}
+
+text_enum! {
+    /// Which list of a space's mail settings a mail comes from.
+    MailKind { Success => "success", Failure => "failure" }
+}
+
+/// A space's mail settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceMail {
+    pub space_id: SpaceId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    /// Entries as text: `owner`, `collaborators`, `viewers` or an address.
+    pub on_success: Vec<String>,
+    pub on_failure: Vec<String>,
+    /// Who set them last.
+    pub set_by: Option<UserId>,
+}
+
+impl SpaceMail {
+    pub fn list(&self, kind: MailKind) -> &[String] {
+        match kind {
+            MailKind::Success => &self.on_success,
+            MailKind::Failure => &self.on_failure,
+        }
+    }
+}
+
+/// One row of the outbox: one entry of a list, for one run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboxRow {
+    pub id: MailId,
+    pub created_at: Millis,
+    pub space_id: SpaceId,
+    pub run_id: RunId,
+    /// A role or an address, as in the list.
+    pub entry: String,
+    pub kind: MailKind,
+    /// Attempts that failed for now.
+    pub attempts: i64,
+    pub next_attempt_at: Millis,
+    /// What the mail tells of the run, kept in case its record is pruned.
+    pub version_number: i64,
+    pub result: RunState,
+    pub reason: Option<ErrorCode>,
+    pub started_at: Option<Millis>,
+    pub finished_at: Option<Millis>,
+    /// The addresses already dealt with for the run, in lower case.
+    pub done: Vec<String>,
+    /// Mails of the run given up so far.
+    pub given_up: i64,
+}
+
+/// What became of the mails of one space, or of the Hub, in one hour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MailCount {
+    pub sent: i64,
+    pub dropped: i64,
 }
 
 /// A run's unit the Hub stopped looking after while it may still be
