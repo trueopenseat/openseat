@@ -680,6 +680,44 @@ async fn the_owners_rule_is_checked_before_the_kind_of_space() {
     assert_eq!(error.code, ErrorCode::ParamsUseVariant);
 }
 
+/// L4 of the review of 3d.2-A1: a request that names a variant and gives
+/// values too is refused by the owner's rule first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_owners_rule_comes_before_a_variant_with_values() {
+    let hub = Hub::new().await;
+    let bob = named_user(&hub, "bob").await;
+    let report = job_space(&hub, "report", "quarto").await;
+    let project = job_project(
+        "report",
+        "quarto",
+        &format!("{PARAMS}\n[variants.south]\nparams = {{ region = \"south\" }}\n"),
+    );
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("report.html", "<p>one</p>")]));
+    hub.deploy(
+        report.id,
+        &[("openseat.toml", &project), ("report.qmd", "# One\n")],
+    )
+    .await;
+    let report = hub.reload(report.id).await;
+    attach_as_owner(&hub, &report).await;
+    let mut request = values(serde_json::json!({ "year": 2031 }));
+    request.variant = Some("south".to_owned());
+    let error = hub
+        .deployer
+        .request_run_with(report.id, Some(bob), &request, RunTrigger::Api)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ParamsOwnerOnly);
+    // The owner learns that the two do not go together.
+    let error = hub
+        .deployer
+        .request_run_with(report.id, Some(hub.user), &request, RunTrigger::Api)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ParamsInvalid);
+}
+
 /// The spec the fake backend was asked to start for `run`.
 fn spec_of(hub: &Hub, run: RunId) -> openseat_types::spec::RunSpec {
     hub.fake

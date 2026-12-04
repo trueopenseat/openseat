@@ -4,7 +4,7 @@ use super::{
     SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt,
     repeated_insert, unmatched, word,
 };
-use crate::model::{Millis, Output, Run, Space, StrayUnit};
+use crate::model::{Activated, Millis, Output, Run, Space, StrayUnit};
 use crate::repo::{RunRepo, StoreError, StoreResult};
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::error::ErrorCode;
@@ -412,6 +412,17 @@ impl RunRepo for SqliteStore {
         space: &Space,
         output: Option<OutputId>,
     ) -> StoreResult<Space> {
+        self.activate_job_version_with(space, output, &[])
+            .await
+            .map(|activated| activated.space)
+    }
+
+    async fn activate_job_version_with(
+        &self,
+        space: &Space,
+        output: Option<OutputId>,
+        refresh: &[Run],
+    ) -> StoreResult<Activated> {
         let id = space.id.to_string();
         let output = output.map(|o| o.to_string());
         let mut tx = self.writer.begin().await.map_err(map_error)?;
@@ -426,6 +437,14 @@ impl RunRepo for SqliteStore {
             Some((stored, _)) if stored != space.revision => return Err(StoreError::Conflict),
             Some((_, previous)) => previous,
         };
+        // The space as it was, for the variants that leave or come back.
+        let before = fetch_opt(
+            sqlx::query("SELECT * FROM spaces WHERE id = ?").bind(&id),
+            &mut *tx,
+            super::spaces::space_from,
+        )
+        .await?
+        .ok_or(StoreError::NotFound)?;
         if let Some(output) = &output {
             let of_space: Option<i64> =
                 sqlx::query_scalar("SELECT 1 FROM outputs WHERE id = ? AND space_id = ?")
@@ -447,6 +466,7 @@ impl RunRepo for SqliteStore {
         )
         .await?;
         super::schedules::sync_schedule(&mut tx, space).await?;
+        let moved = super::variants::gone_and_returned(&mut tx, &before, space).await?;
         drop_changed_variants(&mut tx, space, space.updated_at).await?;
         if previous != output {
             switch_marks(
@@ -457,10 +477,20 @@ impl RunRepo for SqliteStore {
             )
             .await?;
         }
+        let cancelled =
+            super::variants::cancel_other_refresh(&mut tx, space, space.updated_at).await?;
+        let refresh = super::variants::insert_refresh(&mut tx, refresh).await?;
         tx.commit().await.map_err(map_error)?;
-        Ok(Space {
-            revision: space.revision + 1,
-            ..space.clone()
+        Ok(Activated {
+            space: Space {
+                revision: space.revision + 1,
+                ..space.clone()
+            },
+            refresh,
+            cancelled,
+            gone: moved.gone,
+            returned: moved.returned,
+            purged: moved.purged,
         })
     }
 
@@ -548,7 +578,7 @@ impl RunRepo for SqliteStore {
 /// space's settings, the rest at the defaults of the space's active
 /// version. `None` when the space has no such variant, or its values do
 /// not fit the version.
-async fn present_values(
+pub(super) async fn present_values(
     conn: &mut sqlx::SqliteConnection,
     settings: &openseat_types::settings::SpaceSettings,
     active: Option<&str>,
@@ -575,8 +605,11 @@ async fn present_values(
     };
     let decls: ParamDecls =
         serde_json::from_str(&text).map_err(|_| corrupt("params", "(not declarations)"))?;
+    // By structure only: the values were checked when the settings were
+    // written, and a rule added since must not drop every variant's output
+    // at the next write of the settings.
     Ok(decls
-        .complete(&entry.given())
+        .stored(&entry.given())
         .ok()
         .map(|values| values.to_json_value()))
 }
@@ -710,7 +743,7 @@ pub(super) async fn drop_changed_variants(
 }
 
 /// Records that the pointer went from one output to another.
-async fn switch_marks(
+pub(super) async fn switch_marks(
     tx: &mut sqlx::SqliteConnection,
     previous: Option<&str>,
     current: Option<&str>,

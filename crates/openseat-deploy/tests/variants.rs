@@ -1,20 +1,28 @@
 //! Variants of a document (stage 3d, piece 3d.2-A1): checked in the plan
 //! phase and at a rollback, run by name, published each to itself only
 //! with its present values, and limited by `concurrency` one by one.
+//! Piece 3d.2-A2: the refresh at each activation, the outputs kept, and a
+//! removed variant's seven days.
 
 mod common;
 
 use common::*;
-use openseat_deploy::{DeployConfig, RunLimits, RunRequest};
+use openseat_deploy::{DeployConfig, MailParts, RunLimits, RunRequest};
 use openseat_exec::fake::RunBehaviour;
 use openseat_store::model::{ChangeState, Run, Space};
-use openseat_store::repo::{RunRepo, SpaceRepo};
+use openseat_store::repo::{MailRepo, RunRepo, SpaceRepo, VariantRepo};
 use openseat_types::api::Phase;
+use openseat_types::api::mail::SetMailSettings;
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::id::{RunId, SpaceId};
+use openseat_types::mail::{
+    Address, FollowMailFacts, MailFacts, MailMessage, MailRole, Recipient, SendError,
+};
+use openseat_types::ports::{MailSender, PortFuture, Recipients};
 use openseat_types::ports::{OutputLocator, StaticContent};
 use openseat_types::spec::RunEnd;
+use std::sync::Arc;
 use std::time::Duration;
 
 const PARAMS: &str = r#"[params.region]
@@ -55,7 +63,9 @@ async fn report(hub: &Hub) -> Space {
         .0
 }
 
-/// Deploys the project; the render of the default writes `page`.
+/// Deploys the project; the render of the default writes `page`. Then
+/// waits for the refresh of the variants, which renders the fake's page
+/// unless a test pushed another.
 async fn deploy(hub: &Hub, space: SpaceId, project: &str, page: &str) {
     hub.fake
         .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", page)]));
@@ -64,6 +74,54 @@ async fn deploy(hub: &Hub, space: SpaceId, project: &str, page: &str) {
         &[("openseat.toml", project), ("report.qmd", "# Report\n")],
     )
     .await;
+    settle(hub, space).await;
+}
+
+/// Deploys the project as [`deploy`] does, and the refresh of each of
+/// `variants` variants fails, which leaves each the output it has.
+async fn deploy_refresh_fails(
+    hub: &Hub,
+    space: SpaceId,
+    project: &str,
+    page: &str,
+    variants: usize,
+) {
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", page)]));
+    for _ in 0..variants {
+        hub.fake.push_run_behaviour(RunBehaviour::fails(3));
+    }
+    hub.deploy(
+        space,
+        &[("openseat.toml", project), ("report.qmd", "# Report\n")],
+    )
+    .await;
+    settle(hub, space).await;
+}
+
+/// The page the fake's runs write when a test pushed none.
+const FAKE: &str = "<p>fake</p>";
+
+/// The space's refresh runs that are queued or running.
+async fn refreshing(hub: &Hub, space: SpaceId) -> Vec<Run> {
+    hub.store
+        .list_unfinished_runs()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|run| run.space_id == space && run.trigger == RunTrigger::Refresh)
+        .collect()
+}
+
+/// Waits until no refresh run of the space is queued or running.
+async fn settle(hub: &Hub, space: SpaceId) {
+    for _ in 0..4000 {
+        if refreshing(hub, space).await.is_empty() {
+            return;
+        }
+        tick(hub).await;
+    }
+    panic!("the refresh runs did not end");
 }
 
 /// Deploys the project and expects the plan phase to refuse it.
@@ -152,8 +210,8 @@ async fn a_variant_is_rendered_with_its_values_and_published_to_itself() {
     )
     .await;
     assert_eq!(page(&hub, space.id, ""), "default");
-    // In the settings, no output yet; not a variant: nothing.
-    assert_eq!(served(&hub, space.id, "apac"), StaticContent::NoOutput);
+    // The deployment's refresh rendered it; not a variant: nothing.
+    assert_eq!(page(&hub, space.id, "apac"), FAKE);
     assert_eq!(served(&hub, space.id, "emea"), StaticContent::NotAJob);
 
     hub.fake
@@ -220,7 +278,11 @@ async fn a_request_names_a_variant_of_the_settings_and_gives_no_values_with_it()
     let error = run_variant(&hub, space.id, "emea").await.unwrap_err();
     assert_eq!(error.code, ErrorCode::VariantsUnknown);
     assert_eq!(error.code.http_status(), Some(404));
-    assert!(hub.store.list_runs(space.id, None, 10).await.unwrap().len() == 1);
+    // The deployment's render and the refresh of `apac`, nothing more.
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
+        2
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -419,7 +481,7 @@ async fn a_run_that_ends_after_its_variant_changed_does_not_publish() {
     hub.fake.push_run_behaviour(RunBehaviour::Hangs);
     let late = run_variant(&hub, space.id, "apac").await.unwrap();
     until_running(&hub, late.id).await;
-    deploy(&hub, space.id, &report_project(&apac), "two").await;
+    deploy_refresh_fails(&hub, space.id, &report_project(&apac), "two", 1).await;
     hub.fake.end_run(late.id, RunEnd::Success, Some(0));
     let late = ended(&hub, late.id).await;
     assert_eq!(late.state, RunState::Succeeded);
@@ -432,7 +494,7 @@ async fn a_run_that_ends_after_its_variant_changed_does_not_publish() {
     let stale = run_variant(&hub, space.id, "apac").await.unwrap();
     until_running(&hub, stale.id).await;
     let amer = "[variants.apac]\nparams = { region = \"AMER\" }\n";
-    deploy(&hub, space.id, &report_project(amer), "three").await;
+    deploy_refresh_fails(&hub, space.id, &report_project(amer), "three", 1).await;
     let changed = hub.events.last("variants.changed").unwrap();
     assert_eq!(changed.detail["changed"], serde_json::json!(["apac"]));
     assert!(!changed.detail.to_string().contains("AMER"));
@@ -457,7 +519,7 @@ async fn a_change_of_values_shows_no_output_until_a_run_with_the_new_values_publ
 
     // The default of a parameter the variant does not set changes.
     let later = report_project(&apac).replace("default = 2026", "default = 2027");
-    deploy(&hub, space.id, &later, "two").await;
+    deploy_refresh_fails(&hub, space.id, &later, "two", 1).await;
     assert_eq!(served(&hub, space.id, "apac"), StaticContent::NoOutput);
     let changed = hub.events.last("variants.changed").unwrap();
     assert_eq!(changed.detail["changed"], serde_json::json!(["apac"]));
@@ -468,17 +530,19 @@ async fn a_change_of_values_shows_no_output_until_a_run_with_the_new_values_publ
     );
     assert_eq!(page(&hub, space.id, "apac"), "apac 2027");
 
-    // A deployment that leaves the values as they are keeps the output.
-    deploy(&hub, space.id, &later, "three").await;
+    // A deployment that leaves the values as they are keeps the output,
+    // also when its refresh fails.
+    deploy_refresh_fails(&hub, space.id, &later, "three", 1).await;
     assert_eq!(page(&hub, space.id, "apac"), "apac 2027");
 
     // The variant's own values change.
     let amer = "[variants.apac]\nparams = { region = \"AMER\" }\n";
-    deploy(
+    deploy_refresh_fails(
         &hub,
         space.id,
         &report_project(amer).replace("default = 2026", "default = 2027"),
         "four",
+        1,
     )
     .await;
     assert_eq!(served(&hub, space.id, "apac"), StaticContent::NoOutput);
@@ -516,4 +580,465 @@ async fn a_rollback_that_keeps_variants_the_version_cannot_take_is_refused() {
     let changed = hub.events.last("variants.changed").unwrap();
     assert_eq!(changed.detail["removed"], serde_json::json!(["apac"]));
     assert_eq!(served(&hub, space.id, "apac"), StaticContent::NotAJob);
+}
+
+// Piece 3d.2-A2: the refresh at activation, retention, the seven days.
+
+struct AcceptAll;
+
+impl MailSender for AcceptAll {
+    fn send<'a>(&'a self, _: &'a MailMessage) -> PortFuture<'a, Result<String, SendError>> {
+        Box::pin(async { Ok("250 ok".to_owned()) })
+    }
+}
+
+struct NoOne;
+
+impl Recipients for NoOne {
+    fn resolve<'a>(
+        &'a self,
+        _: SpaceId,
+        _: MailRole,
+    ) -> PortFuture<'a, openseat_types::Result<Vec<Recipient>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn wants_mail<'a>(&'a self, _: &'a Address) -> PortFuture<'a, openseat_types::Result<bool>> {
+        Box::pin(async { Ok(true) })
+    }
+}
+
+/// Mail on, with lists for the default rendering of `space`.
+async fn mail_on(hub: &Hub, space: SpaceId) {
+    hub.deployer.set_mail(MailParts {
+        sender: Arc::new(AcceptAll),
+        recipients: Arc::new(NoOne),
+        compose: Arc::new(|f: &MailFacts| MailMessage {
+            to: f.to.clone(),
+            subject: String::new(),
+            body: String::new(),
+        }),
+        compose_follow: Arc::new(|f: &FollowMailFacts| MailMessage {
+            to: f.to.clone(),
+            subject: String::new(),
+            body: String::new(),
+        }),
+        hub_host: "hub.example.com".into(),
+        allowed_domains: vec!["example.com".into()],
+        per_space_per_hour: 200,
+        per_hour: 2000,
+    });
+    let revision = hub.deployer.mail_settings(space).await.unwrap().revision;
+    hub.deployer
+        .set_mail_settings(
+            space,
+            hub.user,
+            revision,
+            &SetMailSettings {
+                on_success: vec!["readers@example.com".into()],
+                on_failure: vec!["owner@example.com".into()],
+            },
+        )
+        .await
+        .unwrap();
+}
+
+async fn refresh_runs(hub: &Hub, space: SpaceId) -> Vec<Run> {
+    hub.store
+        .list_runs(space, None, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|run| run.trigger == RunTrigger::Refresh)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_queues_a_refresh_of_each_variant_that_sends_no_mail_and_is_not_retried() {
+    let hub = Hub::new().await;
+    let space = report(&hub).await;
+    deploy(&hub, space.id, &report_project(""), "default").await;
+    mail_on(&hub, space.id).await;
+    // `retries` would try other runs again; a refresh never.
+    let project = report_project(&format!("[job]\nretries = 2\n\n{}", variants(&["a", "b"])));
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "two")]));
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "rendered")]));
+    hub.fake.push_run_behaviour(RunBehaviour::fails(3));
+    hub.deploy(
+        space.id,
+        &[("openseat.toml", &project), ("report.qmd", "# Report\n")],
+    )
+    .await;
+    settle(&hub, space.id).await;
+    let refresh = refresh_runs(&hub, space.id).await;
+    assert_eq!(refresh.len(), 2, "{refresh:?}");
+    let version = hub.active_version(space.id).await;
+    let mut names: Vec<&str> = refresh.iter().map(|r| r.variant.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["a", "b"]);
+    let mut states = Vec::new();
+    for run in &refresh {
+        assert_eq!(run.version_id, version.id);
+        assert_eq!(run.requested_by, None);
+        assert!(!run.params_given);
+        assert_eq!(
+            serde_json::Value::Object(run.params.clone().unwrap()),
+            serde_json::json!({ "region": "APAC", "year": 2026 })
+        );
+        // No mail, whether it succeeded or failed.
+        assert!(hub.store.mail_of_run(run.id).await.unwrap().is_empty());
+        states.push(run.state);
+    }
+    states.sort_by_key(|s| s.as_str());
+    assert_eq!(states, [RunState::Failed, RunState::Succeeded]);
+    // The failed one was not tried again: no retry exists, and nothing waits.
+    hub.clock.advance(Duration::from_secs(3600));
+    hub.breathe().await;
+    let runs = hub.store.list_runs(space.id, None, 100).await.unwrap();
+    assert!(
+        runs.iter().all(|r| r.trigger != RunTrigger::Retry),
+        "{runs:?}"
+    );
+    assert!(refreshing(&hub, space.id).await.is_empty());
+    // The queued events name the variant and the trigger, never a value.
+    let queued: Vec<_> = hub
+        .events
+        .all()
+        .into_iter()
+        .filter(|e| e.kind == "run.queued" && e.detail["trigger"] == "refresh")
+        .collect();
+    assert_eq!(queued.len(), 2);
+    assert!(
+        queued
+            .iter()
+            .all(|e| !e.detail.to_string().contains("APAC"))
+    );
+    // A failing run of a variant that a person asked for is tried again.
+    hub.fake.push_run_behaviour(RunBehaviour::fails(3));
+    let asked = run_variant(&hub, space.id, "a").await.unwrap();
+    assert_eq!(ended(&hub, asked.id).await.state, RunState::Failed);
+    let runs = hub.store.list_runs(space.id, None, 100).await.unwrap();
+    assert!(runs.iter().any(|r| r.retry_of == Some(asked.id)));
+    // Mail is on: a run of the default that a person asked for writes a
+    // row to its list.
+    hub.fake
+        .set_run_behaviour(RunBehaviour::succeeds(&[("index.html", "x")]));
+    let plain = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    assert_eq!(ended(&hub, plain.id).await.state, RunState::Succeeded);
+    assert_eq!(hub.store.mail_of_run(plain.id).await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_queues_the_refresh_too() {
+    let hub = Hub::new().await;
+    let space = report(&hub).await;
+    deploy(&hub, space.id, &report_project(&variants(&["apac"])), "one").await;
+    deploy(&hub, space.id, &report_project(&variants(&["apac"])), "two").await;
+    let change = hub
+        .deployer
+        .activate_version(space.id, hub.user, 1, false)
+        .await
+        .unwrap();
+    hub.succeeded(&change).await;
+    settle(&hub, space.id).await;
+    let refresh = refresh_runs(&hub, space.id).await;
+    assert_eq!(refresh.len(), 3);
+    // The newest is of version 1, and published.
+    assert_eq!(refresh[0].version_number, 1);
+    assert_eq!(refresh[0].state, RunState::Succeeded);
+    let current = hub.store.current_output(space.id, "apac").await.unwrap();
+    assert_eq!(current.unwrap().run_id, refresh[0].id);
+}
+
+/// C31, and L6 of the review of 3d.2-A1: the refresh is stored though the
+/// queue is full, and a refresh of an earlier version that has not
+/// started is cancelled by the next activation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_queue_takes_the_refresh_and_an_earlier_versions_refresh_is_cancelled() {
+    // A queue of 3 allows two variants.
+    let hub = Hub::with(with_runs(RunLimits {
+        queue: 3,
+        per_space: 1,
+        ..RunLimits::default()
+    }))
+    .await;
+    let space = report(&hub).await;
+    let project = report_project(&format!(
+        "[job]\nconcurrency = \"queue\"\n\n{}",
+        variants(&["apac", "b"])
+    ));
+    deploy(&hub, space.id, &project, "one").await;
+    // One run goes and three of `b` wait: the queue is full.
+    hub.fake.push_run_behaviour(RunBehaviour::Hangs);
+    let going = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    until_running(&hub, going.id).await;
+    for _ in 0..3 {
+        run_variant(&hub, space.id, "b").await.unwrap();
+    }
+    let full = run_variant(&hub, space.id, "apac").await.unwrap_err();
+    assert_eq!(full.code, ErrorCode::RunQueueFull);
+
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "two")]));
+    hub.deploy(
+        space.id,
+        &[("openseat.toml", &project), ("report.qmd", "# Report\n")],
+    )
+    .await;
+    let first = refreshing(&hub, space.id).await;
+    assert_eq!(first.len(), 2, "stored though the queue was full");
+    assert!(first.iter().all(|r| r.state == RunState::Queued));
+    assert!(first.iter().all(|r| r.version_number == 2));
+
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "three")]));
+    hub.deploy(
+        space.id,
+        &[("openseat.toml", &project), ("report.qmd", "# Report\n")],
+    )
+    .await;
+    for run in &first {
+        let cancelled = hub.deployer.run(run.id).await.unwrap();
+        assert_eq!(cancelled.state, RunState::Cancelled);
+        assert_eq!(cancelled.reason, Some(ErrorCode::RunCancelled));
+    }
+    let event = hub.events.last("run.cancelled").unwrap();
+    assert_eq!(event.detail["trigger"], "refresh");
+    let second = refreshing(&hub, space.id).await;
+    assert_eq!(second.len(), 2);
+    assert!(second.iter().all(|r| r.version_number == 3));
+
+    // Once the runs ahead of them end, the refresh runs of version 3
+    // publish.
+    hub.fake.end_run(going.id, RunEnd::Success, Some(0));
+    for run in &second {
+        assert_eq!(ended(&hub, run.id).await.state, RunState::Succeeded);
+    }
+    let current = hub.store.current_output(space.id, "apac").await.unwrap();
+    assert_eq!(current.unwrap().version_number, 3);
+}
+
+/// C30 and C9: a removed variant is not served; its output comes back
+/// within seven days only with the same complete values, and is deleted
+/// otherwise and after seven days.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_variant_is_kept_seven_days_and_returns_only_with_its_values() {
+    let hub = Hub::new().await;
+    let space = report(&hub).await;
+    let apac = report_project(&variants(&["apac"]));
+    deploy(&hub, space.id, &apac, "one").await;
+    let kept = publish(&hub, space.id, "apac").await;
+    assert_eq!(page(&hub, space.id, "apac"), "apac");
+
+    // Version 2 lacks it: printed, recorded, not served, but kept.
+    let begun = hub
+        .begin(
+            space.id,
+            &[
+                ("openseat.toml", &report_project("")),
+                ("report.qmd", "# R\n"),
+            ],
+        )
+        .await;
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "two")]));
+    let done = hub.finish(begun.id).await;
+    assert!(
+        hub.log_lines(done.id)
+            .iter()
+            .any(|l| l.contains("variants removed: apac")),
+        "{:?}",
+        hub.log_lines(done.id)
+    );
+    let changed = hub.events.last("variants.changed").unwrap();
+    assert_eq!(changed.detail["removed"], serde_json::json!(["apac"]));
+    // L2 of the review of 3d.2-A1: the locator does not answer for it.
+    assert_eq!(served(&hub, space.id, "apac"), StaticContent::NotAJob);
+    let output = hub.store.current_output(space.id, "apac").await.unwrap();
+    assert_eq!(output.as_ref().map(|o| o.run_id), Some(kept.id));
+    let gone = hub.store.gone_variants(space.id).await.unwrap();
+    assert_eq!(gone.len(), 1);
+    assert_eq!(gone[0].variant, "apac");
+    assert_eq!(
+        gone[0].params,
+        serde_json::json!({ "region": "APAC", "year": 2026 })
+    );
+
+    // A rollback within the seven days brings it back with the same
+    // values: its kept output is served again, even while its refresh
+    // fails.
+    hub.clock.advance(Duration::from_secs(3 * 24 * 3600));
+    hub.fake.push_run_behaviour(RunBehaviour::fails(3));
+    let change = hub
+        .deployer
+        .activate_version(space.id, hub.user, 1, false)
+        .await
+        .unwrap();
+    hub.succeeded(&change).await;
+    settle(&hub, space.id).await;
+    assert_eq!(page(&hub, space.id, "apac"), "apac");
+    assert!(hub.store.gone_variants(space.id).await.unwrap().is_empty());
+    assert!(hub.events.last("variants.purged").is_none());
+
+    // Removed again, then back with other values: what was kept goes.
+    deploy(&hub, space.id, &report_project(""), "three").await;
+    let dir = hub.layout.output(space.id, output.unwrap().id);
+    assert!(dir.is_dir());
+    let amer = report_project("[variants.apac]\nparams = { region = \"AMER\" }\n");
+    deploy_refresh_fails(&hub, space.id, &amer, "four", 1).await;
+    assert_eq!(served(&hub, space.id, "apac"), StaticContent::NoOutput);
+    assert_eq!(
+        hub.store.current_output(space.id, "apac").await.unwrap(),
+        None
+    );
+    assert!(!dir.exists());
+    let of_apac = |outputs: Vec<openseat_store::model::Output>| {
+        outputs.into_iter().filter(|o| o.variant == "apac").count()
+    };
+    assert_eq!(of_apac(hub.store.list_outputs(space.id).await.unwrap()), 0);
+    let purged = hub.events.last("variants.purged").unwrap();
+    assert_eq!(purged.detail["variant"], "apac");
+    assert_eq!(purged.detail["cause"], "other_values");
+    assert!(!purged.detail.to_string().contains("AMER"));
+
+    // Its new output, then removed for good: after seven days of the
+    // clock the hourly clean-up deletes it.
+    publish(&hub, space.id, "amer").await;
+    deploy(&hub, space.id, &report_project(""), "five").await;
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert_eq!(report.variants, 0, "{report:?}");
+    assert_eq!(of_apac(hub.store.list_outputs(space.id).await.unwrap()), 1);
+    hub.clock.advance(Duration::from_secs(7 * 24 * 3600 + 1));
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert_eq!(report.variants, 1, "{report:?}");
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(of_apac(hub.store.list_outputs(space.id).await.unwrap()), 0);
+    assert!(hub.store.gone_variants(space.id).await.unwrap().is_empty());
+    let purged = hub.events.last("variants.purged").unwrap();
+    assert_eq!(purged.detail["cause"], "seven_days");
+    assert!(
+        std::fs::read_dir(hub.layout.outputs(space.id))
+            .unwrap()
+            .count()
+            <= 6,
+        "only the default's outputs are left"
+    );
+}
+
+/// C19: a variant keeps its output and the one before; the default keeps
+/// `outputs_kept`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_variant_keeps_two_outputs_and_the_default_keeps_outputs_kept() {
+    let hub = Hub::new().await;
+    let space = report(&hub).await;
+    let project = report_project(&format!(
+        "[retention]\noutputs_kept = 3\n\n{}",
+        variants(&["apac"])
+    ));
+    deploy(&hub, space.id, &project, "default").await;
+    for n in 0..4 {
+        publish(&hub, space.id, &format!("apac {n}")).await;
+        hub.fake
+            .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "default")]));
+        let run = hub
+            .deployer
+            .request_run(space.id, Some(hub.user))
+            .await
+            .unwrap();
+        assert_eq!(ended(&hub, run.id).await.state, RunState::Succeeded);
+    }
+    let count = |outputs: &[openseat_store::model::Output], variant: &str| {
+        outputs.iter().filter(|o| o.variant == variant).count()
+    };
+    let outputs = hub.store.list_outputs(space.id).await.unwrap();
+    // The refresh's and four more; the deployment's and four more.
+    assert_eq!(count(&outputs, "apac"), 5);
+    assert_eq!(count(&outputs, ""), 5);
+    hub.clock.advance(Duration::from_secs(3600));
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert!(report.errors.is_empty(), "{report:?}");
+    let outputs = hub.store.list_outputs(space.id).await.unwrap();
+    assert_eq!(count(&outputs, "apac"), 2);
+    assert_eq!(count(&outputs, ""), 3);
+    assert_eq!(page(&hub, space.id, "apac"), "apac 3");
+    let deleted: Vec<_> = hub
+        .events
+        .all()
+        .into_iter()
+        .filter(|e| e.kind == "output.deleted" && e.detail["variant"] == "apac")
+        .collect();
+    assert_eq!(deleted.len(), 3);
+}
+
+/// M1 of the review of 3d.2-A1: a run of a variant whose stored values are
+/// no longer the variant's in the present settings gets no state, so no
+/// owner's token, though its version and the settings are those approved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_variant_run_with_values_the_settings_no_longer_have_gets_no_state() {
+    let hub = Hub::with(with_runs(RunLimits {
+        per_space: 1,
+        ..RunLimits::default()
+    }))
+    .await;
+    let space = report(&hub).await;
+    let queue = "[job]\nconcurrency = \"queue\"\n\n";
+    // X: `v` renders APAC.
+    let x = report_project(&format!(
+        "{queue}[variants.v]\nparams = {{ region = \"APAC\" }}\n"
+    ));
+    deploy(&hub, space.id, &x, "x").await;
+    // A run of `v` waits behind a run that goes.
+    hub.fake.push_run_behaviour(RunBehaviour::Hangs);
+    let going = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    until_running(&hub, going.id).await;
+    let waiting = run_variant(&hub, space.id, "v").await.unwrap();
+    // Y: `v` renders AMER. Then back to X, keeping Y's settings.
+    let y = report_project(&format!(
+        "{queue}[variants.v]\nparams = {{ region = \"AMER\" }}\n"
+    ));
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "y")]));
+    hub.deploy(
+        space.id,
+        &[("openseat.toml", &y), ("report.qmd", "# Report\n")],
+    )
+    .await;
+    let change = hub
+        .deployer
+        .activate_version(space.id, hub.user, 1, true)
+        .await
+        .unwrap();
+    hub.succeeded(&change).await;
+    assert_eq!(hub.active_version(space.id).await.number, 1);
+    let refresh = refreshing(&hub, space.id).await;
+    assert_eq!(refresh.len(), 1, "Y's refresh was cancelled: {refresh:?}");
+
+    hub.fake.end_run(going.id, RunEnd::Success, Some(0));
+    ended(&hub, waiting.id).await;
+    ended(&hub, refresh[0].id).await;
+    let spec_of = |run: RunId| {
+        hub.fake
+            .run_specs()
+            .into_iter()
+            .find(|s| s.run_id == run)
+            .unwrap()
+    };
+    // The run with X's values: no state. The refresh with the present
+    // values: the state of the space.
+    assert_eq!(spec_of(waiting.id).state, None);
+    assert!(spec_of(refresh[0].id).state.is_some());
 }

@@ -529,8 +529,18 @@ async fn space_units(app: &App, space: &Space) -> Result<Vec<Option<String>>, Re
         // A run with values given by anyone but the current owner counts
         // as of an unknown state, whatever state its unit was given at
         // launch: the space may have changed owner since (C27). A variant's
-        // run gives no values; its values are in the approved settings.
-        let marked = run.params_given && run.requested_by != Some(space.owner_id);
+        // run gives no values, but counts so too when its values are no
+        // longer those of the variant in the present settings, which the
+        // approval covers (C10).
+        let mut marked = run.params_given && run.requested_by != Some(space.owner_id);
+        if !marked && !run.variant.is_empty() {
+            marked = match app.store.version(run.version_id).await? {
+                Some(version) => {
+                    !openseat_deploy::variant_values_hold(space, &version.params, &run)
+                }
+                None => true,
+            };
+        }
         match &run.instance_id {
             Some(id) if served(id) && !marked => {}
             _ => states.push(None),

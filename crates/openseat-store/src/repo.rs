@@ -22,6 +22,7 @@ use crate::model::{
     ScheduleRow, SealedTokens, Secret, SecretChange, Session, Source, Space, SpaceHub, SpaceMail,
     StrayUnit, Token, User, Version,
 };
+use crate::model::{Activated, GoneVariant, PurgedVariant};
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::runs::RunState;
 use openseat_types::event::Event;
@@ -862,6 +863,12 @@ pub trait RunRepo: Send + Sync {
 
     /// The output the space serves for `variant`; `""` is the default
     /// rendering (stage 3d).
+    ///
+    /// For a variant, this is the stored pointer, whatever the settings
+    /// say: a variant that left the settings keeps it for seven days, so
+    /// that it can come back (C30). A caller that serves or shows output
+    /// asks only for the variants of the space's present settings, as
+    /// the output index does.
     fn current_output(
         &self,
         space: SpaceId,
@@ -893,6 +900,24 @@ pub trait RunRepo: Send + Sync {
         space: &Space,
         output: Option<OutputId>,
     ) -> impl Future<Output = StoreResult<Space>> + Send;
+
+    /// As `activate_job_version`, and in the same update (stage 3d):
+    ///
+    /// * stores each run of `refresh`, unless a queued run of the same
+    ///   variant, version and values is stored already (C18);
+    /// * cancels the queued refresh runs of the space of other versions
+    ///   (C31);
+    /// * records each variant that leaves the settings with its complete
+    ///   values (`variants_gone`), keeping its output and mail settings;
+    /// * gives a variant that comes back its kept output and mail settings
+    ///   if its complete values are those recorded, and deletes them
+    ///   otherwise (C30).
+    fn activate_job_version_with(
+        &self,
+        space: &Space,
+        output: Option<OutputId>,
+        refresh: &[Run],
+    ) -> impl Future<Output = StoreResult<Activated>> + Send;
 
     /// Deletes an output that is not current. `InUse` if it is.
     fn delete_output(&self, id: OutputId) -> impl Future<Output = StoreResult<()>> + Send;
@@ -1474,6 +1499,28 @@ pub trait HostAccountRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<Identity>>> + Send;
 }
 
+/// Variants that left their space's settings (stage 3d, C9, C30).
+pub trait VariantRepo: Send + Sync {
+    /// The variants of a space that left its settings, by name.
+    fn gone_variants(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Vec<GoneVariant>>> + Send;
+
+    /// Deletes what is kept of each variant that left its settings
+    /// [`crate::model::VARIANT_KEPT_MS`] or longer before `now`: its
+    /// outputs, its current output, its mail settings and its record. A
+    /// variant that is in its space's settings again loses only its
+    /// record. A variant with output or mail settings, not in the
+    /// settings and with no record, which a Hub before the seven days
+    /// left, is recorded as gone at `now`. Returns what was deleted; the
+    /// files of the outputs are the caller's to remove.
+    fn purge_gone_variants(
+        &self,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<PurgedVariant>>> + Send;
+}
+
 /// Everything a database implementation provides.
 pub trait Store:
     UserRepo
@@ -1495,6 +1542,7 @@ pub trait Store:
     + MailRepo
     + SamlRepo
     + HostAccountRepo
+    + VariantRepo
 {
 }
 
@@ -1518,5 +1566,6 @@ impl<T> Store for T where
         + MailRepo
         + SamlRepo
         + HostAccountRepo
+        + VariantRepo
 {
 }

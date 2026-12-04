@@ -612,16 +612,17 @@ impl<S: Store + 'static> Deployer<S> {
                     next.active_version_id = Some(target.id);
                     next.settings = settings.clone();
                     next.updated_at = self.now();
-                    match inner.store.activate_job_version(&next, output).await {
-                        Ok(space) => {
-                            stored = Ok(space);
+                    // With the refresh of the variants (C18).
+                    match self.activate_job(&next, output, &target).await {
+                        Ok(activated) => {
+                            stored = Ok(activated);
                             break;
                         }
                         Err(StoreError::Conflict) => {}
                         Err(e) => return Err(e.into()),
                     }
                 }
-                stored?;
+                let activated = stored?;
                 self.report_schedule_change(
                     space,
                     &space.settings.job,
@@ -638,6 +639,12 @@ impl<S: Store + 'static> Deployer<S> {
                     json!({ "change": change.id.to_string() }),
                     None,
                 );
+                self.after_activation(
+                    &activated,
+                    Some(change.user_id),
+                    &json!({ "change": change.id.to_string() }),
+                )
+                .await;
                 self.refresh_output(space.id).await?;
                 if let Some(environment) = target.environment_id {
                     let _ = inner.store.touch_environment(environment, self.now()).await;

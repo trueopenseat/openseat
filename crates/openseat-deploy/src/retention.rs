@@ -37,6 +37,9 @@ pub struct RetentionReport {
     /// Spaces without a type, made by another program, that nothing was
     /// uploaded or deployed to for a day (stage 3b).
     pub typeless_spaces: u64,
+    /// Variants that left their settings seven days ago, whose outputs and
+    /// mail settings were deleted (stage 3d).
+    pub variants: u64,
     /// What could not be done, as text for the Hub's log. The rest of the
     /// clean-up went on.
     pub errors: Vec<String>,
@@ -405,6 +408,11 @@ impl<S: Store + 'static> Deployer<S> {
             held_files,
             "files under held/",
             self.sweep_held(crate::foreign::UNNAMED_KEPT).await
+        );
+        part!(
+            variants,
+            "removed variants",
+            self.purge_gone_variants(now).await
         );
         let (typeless, errors) = self.prune_typeless_spaces(now).await;
         report.typeless_spaces += typeless;

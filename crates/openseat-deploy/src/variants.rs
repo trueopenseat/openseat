@@ -1,0 +1,214 @@
+//! What an activation does for variants (stage 3d, piece 3d.2-A2): one
+//! refresh run of each, the cancelling of earlier versions' refresh runs,
+//! and what is kept of a variant that leaves the settings, for seven days.
+
+use crate::Deployer;
+use crate::util::{internal, remove_tree};
+use openseat_store::model::{Activated, Millis, PurgedVariant, Run, Space, Version};
+use openseat_store::repo::{Store, StoreResult};
+use openseat_types::api::runs::RunTrigger;
+use openseat_types::error::{ErrorCode, Result};
+use openseat_types::id::{OutputId, SpaceId, UserId};
+use openseat_types::params::ParamDecls;
+use serde_json::json;
+
+/// Why what was kept of a variant was deleted, as `variants.purged` says.
+#[derive(Clone, Copy)]
+enum Purge {
+    /// Seven days after it left the settings.
+    Expired,
+    /// It came back with other complete values (C30).
+    OtherValues,
+}
+
+impl Purge {
+    fn as_str(self) -> &'static str {
+        match self {
+            Purge::Expired => "seven_days",
+            Purge::OtherValues => "other_values",
+        }
+    }
+}
+
+/// Whether the values stored with a run of a variant are those the
+/// variant has now in `space`'s settings, with the declarations `decls` of
+/// the run's version. Both are read by their structure only, so that a
+/// rule added since changes nothing. A run of the default rendering holds
+/// always; a run of a variant that is no longer in the settings never.
+///
+/// A run whose values do not hold gets no owner's token (C10, C27): the
+/// settings the owner approved are not those it renders.
+pub fn variant_values_hold(space: &Space, decls: &ParamDecls, run: &Run) -> bool {
+    if run.variant.is_empty() {
+        return true;
+    }
+    let Some(variant) = space
+        .settings
+        .variants
+        .iter()
+        .find(|(name, _)| name.as_str() == run.variant)
+        .map(|(_, variant)| variant)
+    else {
+        return false;
+    };
+    let Some(stored) = &run.params else {
+        return false;
+    };
+    match (decls.stored(&variant.given()), decls.stored(stored)) {
+        (Ok(present), Ok(used)) => present == used,
+        _ => false,
+    }
+}
+
+impl<S: Store + 'static> Deployer<S> {
+    /// One refresh run of each variant of `space`'s settings, of `version`,
+    /// with the variant's complete values and no requester (C18). A
+    /// variant whose values do not fit the version, which a deployment
+    /// refuses before, gets none.
+    fn refresh_runs(&self, space: &Space, version: &Version) -> Vec<Run> {
+        let Some(job) = version.plan.job() else {
+            return Vec::new();
+        };
+        // Only a type whose runs publish has variants to render.
+        if job.outputs.is_none() {
+            return Vec::new();
+        }
+        let mut runs = Vec::new();
+        for (name, variant) in &space.settings.variants {
+            let Ok(values) = version.params.stored(&variant.given()) else {
+                continue;
+            };
+            let serde_json::Value::Object(values) = values.to_json_value() else {
+                continue;
+            };
+            let mut run = self.new_run(space, version, RunTrigger::Refresh, None);
+            run.params = Some(values);
+            run.variant = name.to_string();
+            runs.push(run);
+        }
+        runs
+    }
+
+    /// Makes `version` the active version of the job-kind `space`, as
+    /// written there, and its output current, with the variants' refresh
+    /// runs, in one update (C18, C31, C30). The caller then calls
+    /// [`Self::after_activation`].
+    pub(crate) async fn activate_job(
+        &self,
+        space: &Space,
+        output: Option<OutputId>,
+        version: &Version,
+    ) -> StoreResult<Activated> {
+        let refresh = self.refresh_runs(space, version);
+        self.inner
+            .store
+            .activate_job_version_with(space, output, &refresh)
+            .await
+    }
+
+    /// What follows an activation's update: the refresh runs are known to
+    /// the runner and woken, the cancelled ones are over, and what was
+    /// deleted of a variant that came back with other values is removed.
+    /// `detail` names the deployment or the change. Events carry names,
+    /// never values.
+    pub(crate) async fn after_activation(
+        &self,
+        activated: &Activated,
+        actor: Option<UserId>,
+        detail: &serde_json::Value,
+    ) {
+        let space = activated.space.id;
+        for id in &activated.cancelled {
+            self.event(
+                "run.cancelled",
+                space,
+                None,
+                Some(ErrorCode::RunCancelled),
+                json!({ "run": id.to_string(), "trigger": RunTrigger::Refresh.as_str() }),
+            );
+            self.run_done(*id);
+        }
+        for run in &activated.refresh {
+            let _ = self.track(run.id);
+            self.event(
+                "run.queued",
+                space,
+                None,
+                None,
+                json!({
+                    "run": run.id.to_string(),
+                    "version": run.version_number,
+                    "trigger": RunTrigger::Refresh.as_str(),
+                    "variant": run.variant,
+                }),
+            );
+        }
+        for purged in &activated.purged {
+            self.purged(purged, Purge::OtherValues, actor, Some(detail))
+                .await;
+        }
+        if !activated.refresh.is_empty() {
+            self.inner.jobs.wake.notify_one();
+        }
+    }
+
+    /// Removes the files of a purged variant's outputs and records
+    /// `variants.purged`. A file that cannot be removed is left for the
+    /// space's deletion; the record says so.
+    async fn purged(
+        &self,
+        purged: &PurgedVariant,
+        why: Purge,
+        actor: Option<UserId>,
+        detail: Option<&serde_json::Value>,
+    ) {
+        let left = self.remove_outputs(purged.space_id, &purged.outputs).await;
+        let mut event = json!({
+            "variant": purged.variant,
+            "cause": why.as_str(),
+            "outputs": purged.outputs.len(),
+        });
+        if left > 0 {
+            event["outputs_left"] = json!(left);
+        }
+        if let Some(detail) = detail.and_then(serde_json::Value::as_object) {
+            for (key, value) in detail {
+                event[key] = value.clone();
+            }
+        }
+        self.event("variants.purged", purged.space_id, actor, None, event);
+    }
+
+    /// Removes output directories whose records are gone. Returns how many
+    /// could not be removed.
+    async fn remove_outputs(&self, space: SpaceId, outputs: &[OutputId]) -> usize {
+        let dirs: Vec<_> = outputs
+            .iter()
+            .map(|id| self.inner.layout.output(space, *id))
+            .collect();
+        let removed = tokio::task::spawn_blocking(move || {
+            dirs.iter().filter(|dir| remove_tree(dir).is_err()).count()
+        })
+        .await;
+        match removed {
+            Ok(left) => {
+                if left > 0 {
+                    tracing::warn!(%space, left, "outputs of a purged variant were not removed");
+                }
+                left
+            }
+            Err(_) => outputs.len(),
+        }
+    }
+
+    /// Deletes what is kept of each variant that left its settings seven
+    /// days ago or more, with its files, and records `variants.purged`
+    /// for each. Returns how many variants. Part of the hourly clean-up.
+    pub(crate) async fn purge_gone_variants(&self, now: Millis) -> Result<u64> {
+        let purged = self.inner.store.purge_gone_variants(now).await?;
+        for variant in &purged {
+            self.purged(variant, Purge::Expired, None, None).await;
+        }
+        u64::try_from(purged.len()).map_err(|e| internal(e.to_string()))
+    }
+}

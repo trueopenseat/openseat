@@ -38,6 +38,7 @@ pub mod runner;
 pub mod scheduler;
 pub mod spec_builder;
 mod util;
+mod variants;
 
 pub use bundle::{BundleLimits, Bundles, StoredBundle, UnpackedBundle, Upload};
 pub use change::{SettingsOutcome, WithSettings};
@@ -53,6 +54,7 @@ pub use output::OutputIndex;
 pub use retention::RetentionReport;
 pub use runner::{JobStatus, ResumeReport, RunRequest, SweepReport, Values};
 pub use scheduler::TickReport;
+pub use variants::variant_values_hold;
 
 use openseat_content::Registry;
 use openseat_dispatch::{Clock, Dispatcher, WantedSpec};
