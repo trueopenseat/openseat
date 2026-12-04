@@ -426,6 +426,9 @@ pub trait SessionRepo: Send + Sync {
 pub trait ForeignBundleRepo: Send + Sync {
     /// Stores the space's held bundle in place of the one it held, in one
     /// step, and returns the one replaced, whose file the caller deletes.
+    /// The space's `updated_at` becomes the upload's time if that is later,
+    /// so that the space remembers its last upload after the bundle is
+    /// gone; its revision stays.
     /// [`StoreError::NotFound`] if the space does not exist.
     fn put_foreign_bundle(
         &self,

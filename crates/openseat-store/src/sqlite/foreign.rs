@@ -66,6 +66,13 @@ impl ForeignBundleRepo for SqliteStore {
             &mut *tx,
         )
         .await?;
+        execute(
+            sqlx::query("UPDATE spaces SET updated_at = MAX(updated_at, ?) WHERE id = ?")
+                .bind(bundle.created_at)
+                .bind(bundle.space_id.to_string()),
+            &mut *tx,
+        )
+        .await?;
         tx.commit().await.map_err(map_error)?;
         Ok(replaced)
     }

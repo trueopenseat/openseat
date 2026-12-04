@@ -3014,8 +3014,16 @@ pub async fn foreign_bundles<S: Store>(store: &S) {
     assert!(store.delete_foreign_bundle(two.id).await.unwrap());
     assert!(!store.delete_foreign_bundle(two.id).await.unwrap());
     // Deleting the space takes its held bundle with it.
-    store.put_foreign_bundle(&held(4)).await.unwrap();
+    let late = ForeignBundle {
+        created_at: T0 + 86_400_000,
+        expires_at: T0 + 90_000_000,
+        ..held(4)
+    };
+    store.put_foreign_bundle(&late).await.unwrap();
+    // The space remembers its last upload, without a new revision.
     let stored = store.space(sales.id).await.unwrap().unwrap();
+    assert_eq!(stored.updated_at, late.created_at);
+    assert_eq!(stored.revision, sales.revision);
     store
         .delete_space_cascade(stored.id, stored.revision)
         .await

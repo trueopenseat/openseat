@@ -209,7 +209,9 @@ impl<S: Store + 'static> Deployer<S> {
             if newest.iter().any(|d| !d.state.is_terminal()) {
                 continue;
             }
-            let mut last = space.created_at;
+            // The space's `updated_at` is at least the time of its last
+            // upload of a foreign bundle, which outlives the bundle.
+            let mut last = space.created_at.max(space.updated_at);
             last = last.max(newest.first().map_or(last, |d| d.created_at));
             if let Some(bundle) = store.list_bundles(space.id).await?.first() {
                 last = last.max(bundle.created_at);

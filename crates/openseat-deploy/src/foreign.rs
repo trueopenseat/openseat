@@ -562,6 +562,15 @@ fn assemble(
     }
     let project = project_text(name, &conversion)?;
     added.insert(project::FILE_NAME.to_owned(), project.as_bytes());
+    let mut notes = conversion.notes.clone();
+    for path in added.keys() {
+        if facts.files().iter().any(|f| &f.path == path) {
+            notes.push(format!(
+                "the archive's `{}` was replaced by a generated one",
+                path.escape_default()
+            ));
+        }
+    }
     let mut kept = BTreeMap::new();
     for path in &conversion.keep_files {
         let path = checked_path(path)?;
@@ -624,7 +633,7 @@ fn assemble(
     }
     let gz = tar.into_inner().map_err(broken)?;
     gz.finish().map_err(broken)?.sync_all().map_err(broken)?;
-    Ok((out, conversion.notes))
+    Ok((out, notes))
 }
 
 #[cfg(test)]
@@ -706,7 +715,14 @@ mod tests {
             |_| true,
         )
         .unwrap();
-        assert_eq!(notes, ["one note"]);
+        assert_eq!(
+            notes,
+            [
+                "one note",
+                "the archive's `openseat.toml` was replaced by a generated one",
+                "the archive's `renv.lock` was replaced by a generated one",
+            ]
+        );
         let files = unpack(&out, &dir.path().join("check"));
         let names: Vec<&str> = files.keys().map(String::as_str).collect();
         assert_eq!(
