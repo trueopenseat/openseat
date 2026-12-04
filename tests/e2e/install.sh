@@ -46,6 +46,14 @@
 #                       `isolation.require` and is not required of `check`.
 #                       Never set it on a normally booted host or in CI:
 #                       there all six protections must hold.
+#   OPENSEAT_E2E_WITHOUT_PAM=1
+#                       The package is a release from before openseat-pam
+#                       (stage 3c), as tests/e2e/upgrade.sh installs first
+#                       when it upgrades from stage 1. The checks of
+#                       openseat-pam are then NOT made, and the script says
+#                       so; it checks instead that the package has none of
+#                       its files. upgrade.sh checks what the new package
+#                       brings. Every other installation must have them.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -56,6 +64,7 @@ if [ "${1:-}" = --keep ]; then
 fi
 dist=${1:-$repo/target/dist}
 rehearsal=${OPENSEAT_E2E_REHEARSAL:-0}
+without_pam=${OPENSEAT_E2E_WITHOUT_PAM:-0}
 port=${OPENSEAT_E2E_PORT:-8080}
 
 hub_host=localhost
@@ -232,19 +241,27 @@ verified=$(sudo systemd-analyze verify "${units[@]/#//usr/lib/systemd/system/}" 
 # It also speaks of other units of the machine; only ours matter here.
 if grep openseat <<<"$verified"; then fail "systemd-analyze verify complains about the units"; fi
 
-say "openseat-pam is installed, and its socket is not enabled: host-account sign-in is optional"
-expect_path /usr/lib/openseat/openseat-pam root:root 755
-expect_path /usr/lib/systemd/system/openseat-pam.socket root:root 644
-expect_path /usr/lib/systemd/system/openseat-pam@.service root:root 644
-expect_path /etc/pam.d/openseat root:root 644
-expect_path /etc/openseat/pam.toml root:root 644
-expect_path /run/openseat-pam root:openseat 750
-verified=$(sudo systemd-analyze verify /usr/lib/systemd/system/openseat-pam.socket \
-    /usr/lib/systemd/system/openseat-pam@.service 2>&1) ||
-    fail "systemd-analyze verify refuses the units of openseat-pam: $verified"
-if grep openseat-pam <<<"$verified"; then fail "systemd-analyze verify complains about the units of openseat-pam"; fi
-[ "$(systemctl is-enabled openseat-pam.socket)" = disabled ] || fail "the package enabled openseat-pam.socket"
-if systemctl is-active --quiet openseat-pam.socket; then fail "the package started openseat-pam.socket"; fi
+if [ "$without_pam" = 1 ]; then
+    say "NOT CHECKED: openseat-pam. OPENSEAT_E2E_WITHOUT_PAM=1 says that $package is from before it (stage 3c)"
+    # Said, and seen: the package has none of its files.
+    pam_files=$(dpkg -L openseat-hub | grep -E 'openseat-pam|/etc/pam\.d/openseat$|pam\.toml' || true)
+    [ -z "$pam_files" ] || fail "OPENSEAT_E2E_WITHOUT_PAM=1, but the package has files of openseat-pam: $pam_files"
+else
+    say "openseat-pam is installed, and its socket is not enabled: host-account sign-in is optional"
+    expect_path /usr/lib/openseat/openseat-pam root:root 755
+    expect_path /usr/lib/systemd/system/openseat-pam.socket root:root 644
+    expect_path /usr/lib/systemd/system/openseat-pam@.service root:root 644
+    expect_path /etc/pam.d/openseat root:root 644
+    expect_path /etc/openseat/pam.toml root:root 644
+    expect_path /run/openseat-pam root:openseat 750
+    expect_path /run/openseat-pam/u root:root 700
+    verified=$(sudo systemd-analyze verify /usr/lib/systemd/system/openseat-pam.socket \
+        /usr/lib/systemd/system/openseat-pam@.service 2>&1) ||
+        fail "systemd-analyze verify refuses the units of openseat-pam: $verified"
+    if grep openseat-pam <<<"$verified"; then fail "systemd-analyze verify complains about the units of openseat-pam"; fi
+    [ "$(systemctl is-enabled openseat-pam.socket)" = disabled ] || fail "the package enabled openseat-pam.socket"
+    if systemctl is-active --quiet openseat-pam.socket; then fail "the package started openseat-pam.socket"; fi
+fi
 
 say "the package enabled both units, started the helper's socket, and left the Hub stopped"
 [ "$(systemctl is-enabled openseat-helper.socket)" = enabled ] || fail "openseat-helper.socket is not enabled"

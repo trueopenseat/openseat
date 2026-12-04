@@ -91,6 +91,13 @@ make() {
     fi
     # printf is the shell's own: the password is on no command line.
     printf '%s:%s\n' "$name" "$OPENSEAT_PAM_TEST_PASSWORD" | chpasswd
+    # chpasswd goes through PAM on some systems (Rocky): the account must
+    # now have a hash, not the "!!" of useradd. Only its scheme is said.
+    hash=$(getent shadow "$name" | cut -d: -f2)
+    case "$hash" in
+    '$'*) ;;
+    *) die "chpasswd did not set the password of $name: its shadow entry begins '$(printf '%.2s' "$hash")'" ;;
+    esac
     # Expires after tomorrow: chage -E takes the first day, counted from
     # 1970-01-01 (UTC), on which the account is expired. A run that
     # crosses midnight still has a day.

@@ -44,6 +44,13 @@ const HOLD_VARIABLE: &str = "OPENSEAT_PAM_TEST_HOLD";
 const PASSWORD_VARIABLE: &str = "OPENSEAT_PAM_TEST_PASSWORD";
 const ANSWER_MARK: &str = "OPENSEAT-PAM-ANSWER";
 const HELD_MARK: &str = "OPENSEAT-PAM-HELD";
+/// Printed by the client mode when the socket cannot be connected to,
+/// with the error's number: the file system refused the user, which a
+/// test may expect.
+const NOT_CONNECTED_MARK: &str = "OPENSEAT-PAM-NOT-CONNECTED";
+/// The program's name, which the kernel shows for its process once
+/// systemd has executed it.
+const PROGRAM: &str = "openseat-pam";
 
 struct Host {
     socket: PathBuf,
@@ -100,11 +107,22 @@ fn host() -> Option<Host> {
 
 /// The client mode: sends standard input to the socket, reads to the
 /// end, and prints the time after the last byte was sent and the answer.
+/// A socket it cannot connect to is printed, not a failure: whether the
+/// user may connect is what some tests look at.
 /// In an ordinary run this test does nothing.
 #[test]
 fn client_mode() {
+    fn not_connected(e: &std::io::Error) {
+        println!(
+            "{NOT_CONNECTED_MARK} {} {e}",
+            e.raw_os_error().unwrap_or_default()
+        );
+    }
     if let Some(socket) = std::env::var_os(HOLD_VARIABLE) {
-        let stream = UnixStream::connect(socket).expect("connect");
+        let stream = match UnixStream::connect(socket) {
+            Ok(stream) => stream,
+            Err(e) => return not_connected(&e),
+        };
         println!("{HELD_MARK}");
         std::io::stdout().flush().unwrap();
         let _ = std::io::stdin().read_to_end(&mut Vec::new());
@@ -116,7 +134,10 @@ fn client_mode() {
     };
     let mut request = Vec::new();
     std::io::stdin().read_to_end(&mut request).unwrap();
-    let mut stream = UnixStream::connect(socket).expect("connect");
+    let mut stream = match UnixStream::connect(socket) {
+        Ok(stream) => stream,
+        Err(e) => return not_connected(&e),
+    };
     // The program may close before everything is written, or reset.
     let _ = stream.write_all(&request);
     let sent = Instant::now();
@@ -136,33 +157,171 @@ fn child(uid: u32, gid: u32) -> Command {
         .gid(gid)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     command
 }
 
-/// Sends a request as the user `uid` and returns the answer (empty when
-/// the connection was closed without one) and how long it took.
-fn send_as(host: &Host, uid: u32, gid: u32, request: &[u8]) -> (Vec<u8>, Duration) {
+/// What a client in client mode got.
+#[derive(Debug)]
+enum Sent {
+    /// The answer (empty when the connection was closed without one) and
+    /// how long it took.
+    Answered(Vec<u8>, Duration),
+    /// The socket could not be connected to: the error's number and text.
+    NotConnected { errno: i32, error: String },
+}
+
+/// Sends a request as the user `uid`.
+fn try_send_as(host: &Host, uid: u32, gid: u32, request: &[u8]) -> Sent {
     let mut child = child(uid, gid)
         .env(CLIENT_VARIABLE, &host.socket)
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(request).unwrap();
+    // A client that failed at once has closed its end; what it printed
+    // says why.
+    let _ = child.stdin.take().unwrap().write_all(request);
     let output = child.wait_with_output().unwrap();
     let text = String::from_utf8_lossy(&output.stdout);
-    let line = text
-        .lines()
+    for line in text.lines() {
         // The harness prints the test's name on the same line.
-        .find_map(|l| l.split_once(ANSWER_MARK).map(|(_, rest)| rest))
-        .unwrap_or_else(|| panic!("the client printed no answer: {text}"));
-    let mut parts = line.split_whitespace();
-    let millis: u64 = parts.next().unwrap().parse().unwrap();
-    let hex = parts.next().unwrap_or("");
-    let bytes = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-        .collect();
-    (bytes, Duration::from_millis(millis))
+        if let Some((_, rest)) = line.split_once(ANSWER_MARK) {
+            let mut parts = rest.split_whitespace();
+            let millis: u64 = parts.next().unwrap().parse().unwrap();
+            let hex = parts.next().unwrap_or("");
+            let bytes = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect();
+            return Sent::Answered(bytes, Duration::from_millis(millis));
+        }
+        if let Some((_, rest)) = line.split_once(NOT_CONNECTED_MARK) {
+            let rest = rest.trim_start();
+            let (errno, error) = rest.split_once(' ').unwrap_or((rest, ""));
+            return Sent::NotConnected {
+                errno: errno.parse().unwrap_or_default(),
+                error: error.to_owned(),
+            };
+        }
+    }
+    panic!(
+        "the client, run as user {uid}, printed no answer ({}): {text}\nits standard error: {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+        unit_journal(host, 40)
+    );
+}
+
+/// Sends a request as the user `uid` and returns the answer (empty when
+/// the connection was closed without one) and how long it took. The user
+/// must be able to connect.
+fn send_as(host: &Host, uid: u32, gid: u32, request: &[u8]) -> (Vec<u8>, Duration) {
+    match try_send_as(host, uid, gid, request) {
+        Sent::Answered(bytes, took) => (bytes, took),
+        Sent::NotConnected { errno, error } => panic!(
+            "the client, run as user {uid}, could not connect to {}: {error} (error {errno})\n{}",
+            host.socket.display(),
+            unit_journal(host, 40)
+        ),
+    }
+}
+
+/// The last lines that the instances of the program's unit wrote to the
+/// journal: what the program decided, and what PAM's modules said. For the
+/// message of a failure.
+fn unit_journal(host: &Host, lines: u32) -> String {
+    journal_of(&format!("{}@*", host.unit), lines)
+}
+
+fn journal_of(unit: &str, lines: u32) -> String {
+    // The journal may not have the last lines yet.
+    std::thread::sleep(Duration::from_millis(500));
+    match Command::new("journalctl")
+        .args([
+            "--no-pager",
+            "-o",
+            "cat",
+            "-n",
+            &lines.to_string(),
+            "-u",
+            unit,
+        ])
+        .output()
+    {
+        Ok(output) => format!(
+            "--- the journal of {unit}, the last {lines} lines:\n{}{}--- end of the journal",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+        Err(e) => format!("--- the journal of {unit} cannot be read: {e}"),
+    }
+}
+
+/// Why an account the tests expect to be accepted may have been refused:
+/// the journal of the program's units (its reason, and PAM's result code
+/// and modules' messages), and what this host has for the account
+/// database and PAM. Never the password, nor more of a hash than its
+/// scheme.
+fn acceptance_facts(host: &Host, user: &str) -> String {
+    let mut facts = String::from("--- this host's account database and PAM:\n");
+    match std::fs::read_to_string("/etc/nsswitch.conf") {
+        Ok(text) => {
+            for line in text.lines().filter(|l| {
+                ["passwd:", "group:", "shadow:"]
+                    .iter()
+                    .any(|key| l.trim_start().starts_with(key))
+            }) {
+                facts.push_str(&format!("/etc/nsswitch.conf: {line}\n"));
+            }
+        }
+        Err(e) => facts.push_str(&format!("/etc/nsswitch.conf: {e}\n")),
+    }
+    {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::metadata("/etc/shadow") {
+            Ok(m) => facts.push_str(&format!(
+                "/etc/shadow: mode {:o}, owner {}:{}\n",
+                m.mode() & 0o7777,
+                m.uid(),
+                m.gid()
+            )),
+            Err(e) => facts.push_str(&format!("/etc/shadow: {e}\n")),
+        }
+    }
+    let scheme = std::fs::read_to_string("/etc/shadow")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let mut fields = line.split(':');
+                (fields.next() == Some(user)).then(|| fields.next().unwrap_or("").to_owned())
+            })
+        })
+        .map(|hash| match hash.strip_prefix('$') {
+            Some(rest) => format!("${}$", rest.split('$').next().unwrap_or("")),
+            None => format!("not a hash, begins {:?}", hash.chars().next()),
+        })
+        .unwrap_or_else(|| "no line in /etc/shadow".to_owned());
+    facts.push_str(&format!("the hash scheme of {user}: {scheme}\n"));
+    match std::fs::read_to_string("/sys/fs/selinux/enforce") {
+        Ok(mode) => facts.push_str(&format!("SELinux: enforce = {}\n", mode.trim())),
+        Err(_) => facts.push_str("SELinux: no /sys/fs/selinux/enforce\n"),
+    }
+    match Command::new("chage").args(["-l", user]).output() {
+        Ok(output) => facts.push_str(&format!(
+            "chage -l {user}:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )),
+        Err(e) => facts.push_str(&format!("chage -l {user}: {e}\n")),
+    }
+    match Command::new("id").arg(user).output() {
+        Ok(output) => facts.push_str(&format!(
+            "id {user}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )),
+        Err(e) => facts.push_str(&format!("id {user}: {e}\n")),
+    }
+    format!("{facts}{}", unit_journal(host, 60))
 }
 
 fn request(user: &str, password: &str) -> Vec<u8> {
@@ -224,7 +383,10 @@ fn a_member_with_the_right_password_is_accepted_with_its_groups() {
     let entry = Nss.user("ostest-member").unwrap().expect("ostest-member");
     let (answer, took) = ask(&host, "ostest-member", host.password.as_str());
     let Some(Answer::Accepted(account)) = answer else {
-        panic!("ostest-member was not accepted: {answer:?}");
+        panic!(
+            "ostest-member was not accepted: {answer:?}\n{}",
+            acceptance_facts(&host, "ostest-member")
+        );
     };
     assert_eq!((account.uid, account.gid), (entry.uid, entry.gid));
     assert_eq!(account.name, "ostest-member");
@@ -284,16 +446,79 @@ fn a_wide_max_uid_admits_directory_ids_and_still_refuses_homed() {
     let (answer, _) = ask(&host, "ostest-directory", host.password.as_str());
     assert!(
         matches!(answer, Some(Answer::Accepted(_))),
-        "ostest-directory: {answer:?}"
+        "ostest-directory: {answer:?}\n{}",
+        acceptance_facts(&host, "ostest-directory")
     );
     let (answer, took) = ask(&host, "ostest-high", host.password.as_str());
     assert_refused("ostest-high", answer, took);
 }
 
+/// Opens the socket and its directory to every user for one test, and
+/// puts their modes back at the end, also when the test fails.
+struct OpenedToAll {
+    paths: Vec<(PathBuf, u32)>,
+}
+
+impl OpenedToAll {
+    fn new(host: &Host) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = host.socket.parent().expect("the socket's directory");
+        let mut paths = Vec::new();
+        // Others may enter the directory and write to the socket.
+        for (path, mode) in [(dir, 0o755), (host.socket.as_path(), 0o666)] {
+            let before = std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+            paths.push((path.to_owned(), before));
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        Self { paths }
+    }
+}
+
+impl Drop for OpenedToAll {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        for (path, mode) in self.paths.iter().rev() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode)).unwrap();
+        }
+    }
+}
+
+/// The time now, as `journalctl --since` takes it: a second earlier,
+/// so that a line of this second is not missed.
+fn journal_now() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    format!("@{}", now.saturating_sub(1))
+}
+
+/// Waits until the journal of the program's units, since `since` (from
+/// `journal_now`), holds `text`.
+fn journal_shows(host: &Host, since: &str, text: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let output = Command::new("journalctl")
+            .args(["--no-pager", "-o", "cat", "--since", since, "-u"])
+            .arg(format!("{}@*", host.unit))
+            .output()
+            .unwrap();
+        if String::from_utf8_lossy(&output.stdout).contains(text) {
+            return true;
+        }
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 #[test]
 fn root_and_other_users_are_closed_without_an_answer() {
     let Some(host) = host() else { return };
-    // Root, from this process.
+    let since = journal_now();
+    // Root, from this process: it may connect (root passes the socket's
+    // mode); the program closes the connection.
     let mut stream = UnixStream::connect(&host.socket).unwrap();
     let started = Instant::now();
     let _ = stream.write_all(&request("ostest-member", host.password.as_str()));
@@ -301,16 +526,62 @@ fn root_and_other_users_are_closed_without_an_answer() {
     let _ = stream.read_to_end(&mut answer);
     assert!(answer.is_empty(), "root was answered: {answer:?}");
     assert!(started.elapsed() < Duration::from_secs(2));
-    // Another user: nobody.
+    assert!(
+        journal_shows(&host, &since, "the caller has user id 0;"),
+        "the program did not log that it closed root's connection\n{}",
+        unit_journal(&host, 40)
+    );
+
+    // Another user, nobody. With the modes of the package, the socket's
+    // directory (root:openseat 0750) and the socket (openseat 0600) keep
+    // it out before the program is started.
     let nobody = Nss.user("nobody").unwrap().expect("the user nobody");
-    let (answer, took) = send_as(
+    let refused = rustix::io::Errno::ACCESS.raw_os_error();
+    match try_send_as(
+        &host,
+        nobody.uid,
+        nobody.gid,
+        &request("ostest-member", host.password.as_str()),
+    ) {
+        Sent::NotConnected { errno, error } => assert_eq!(
+            errno, refused,
+            "nobody could not connect, but not for want of permission: {error}"
+        ),
+        Sent::Answered(answer, took) => panic!(
+            "nobody connected to the socket with the modes of the package (answer {answer:?} \
+             after {took:?})\n{}",
+            unit_journal(&host, 40)
+        ),
+    }
+
+    // The program's own check, behind the file system's: with the socket
+    // open to every user for this test, nobody connects, and the program
+    // closes the connection without an answer.
+    let opened = OpenedToAll::new(&host);
+    let sent = try_send_as(
         &host,
         nobody.uid,
         nobody.gid,
         &request("ostest-member", host.password.as_str()),
     );
+    drop(opened);
+    let (answer, took) = match sent {
+        Sent::Answered(answer, took) => (answer, took),
+        Sent::NotConnected { errno, error } => {
+            panic!("nobody could not connect with the socket open to all: {error} (error {errno})")
+        }
+    };
     assert!(answer.is_empty(), "nobody was answered: {answer:?}");
     assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(
+        journal_shows(
+            &host,
+            &since,
+            &format!("the caller has user id {};", nobody.uid)
+        ),
+        "the program did not log that it closed nobody's connection\n{}",
+        unit_journal(&host, 40)
+    );
 }
 
 /// The processes whose command line is `/bin/sleep 37`, the hanging
@@ -374,6 +645,10 @@ fn hold(host: &Host) -> Child {
         if line.contains(HELD_MARK) {
             break;
         }
+        assert!(
+            !line.contains(NOT_CONNECTED_MARK),
+            "the holder could not connect: {line}"
+        );
     }
     child
 }
@@ -429,17 +704,101 @@ fn a_seventeenth_connection_is_closed_by_systemd_and_a_freed_place_is_used() {
     }
 }
 
+/// The value of a field of /proc/<pid>/status, such as `CapEff:`.
+fn status_field(status: &str, key: &str) -> Option<String> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix(key))
+        .map(|v| v.trim().to_owned())
+}
+
+/// The main process of an instance once it is the program, and its
+/// /proc/<pid>/status.
+///
+/// systemd calls an instance `running` as soon as it has made the process.
+/// Until that process has applied the unit's sandbox and executed the
+/// program, it is systemd's own: named `(seat-pam)` (the end of the
+/// program's name in brackets), as root with every capability. Its
+/// status says nothing about the program's. So this waits until the
+/// kernel names the process after the program and its executable is the
+/// program.
+fn program_process(unit: &str) -> (u32, String) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut last = String::new();
+    loop {
+        let output = Command::new("systemctl")
+            .args(["show", "--property=MainPID", "--value", unit])
+            .output()
+            .unwrap();
+        let pid: u32 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        if pid != 0 {
+            // The status first: the name in it and the fields read with it
+            // are of one moment; the program never changes its name.
+            if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+                let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+                let named = status_field(&status, "Name:").as_deref() == Some(PROGRAM);
+                let executed = exe
+                    .as_deref()
+                    .and_then(|e| e.file_name())
+                    .is_some_and(|name| name == PROGRAM);
+                if named && executed {
+                    return (pid, status);
+                }
+                last = format!("process {pid}, executable {exe:?}:\n{status}");
+            }
+        }
+        if Instant::now() > deadline {
+            let shown = Command::new("systemctl")
+                .args(["status", "--no-pager", "--lines=0", unit])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            panic!(
+                "the main process of {unit} did not become the program `{PROGRAM}` within 5 \
+                 seconds; it was last seen as {last}\n{shown}\n{}",
+                journal_of(unit, 40)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn a_running_instance_has_the_restrictions_of_its_unit() {
     let Some(host) = host() else { return };
     let mut holder = hold(&host);
+    // systemd names the instance of an `Accept=yes` socket
+    // `<number>-<peer's pid>-<peer's uid>`: this is the holder's. Where
+    // systemd cannot see the peer's pid (another pid namespace), the name
+    // ends `-unknown`; then the one running instance is the holder's.
+    let suffix = format!("-{}-{}.service", holder.id(), host.hub_uid);
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut instances = running_instances(&host);
-    while instances.is_empty() && Instant::now() < deadline {
+    let unit = loop {
+        let instances = running_instances(&host);
+        if let Some(unit) = instances.iter().find(|u| u.ends_with(&suffix)) {
+            break unit.clone();
+        }
+        if let [only] = instances.as_slice()
+            && only.ends_with("-unknown.service")
+        {
+            eprintln!(
+                "the instance's name does not say its peer; the one running is taken: {only}"
+            );
+            break only.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no running instance is the holder's (`*{suffix}`): {instances:?}\n{}",
+            unit_journal(&host, 40)
+        );
         std::thread::sleep(Duration::from_millis(50));
-        instances = running_instances(&host);
-    }
-    let unit = instances.first().expect("a running instance").clone();
+    };
+    // What the kernel holds for the process itself, once it is the
+    // program: read first, while the holder keeps it waiting.
+    let (pid, status) = program_process(&unit);
     let output = Command::new("systemctl")
         .args(["show", &unit])
         .args([
@@ -491,19 +850,27 @@ fn a_running_instance_has_the_restrictions_of_its_unit() {
     assert_eq!(value("MemoryMax"), (256u64 << 20).to_string(), "{shown}");
     assert_eq!(value("MemorySwapMax"), "0", "{shown}");
     assert_eq!(value("ProcSubset"), "pid", "{shown}");
-    // What the kernel holds for the process itself.
-    let pid = value("MainPID");
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    assert_eq!(value("MainPID"), pid.to_string(), "{shown}");
     let field = |key: &str| {
-        status
-            .lines()
-            .find_map(|l| l.strip_prefix(key))
-            .map(|v| v.trim().to_owned())
-            .unwrap_or_else(|| panic!("{key} is not in the status: {status}"))
+        status_field(&status, key).unwrap_or_else(|| panic!("{key} is not in the status: {status}"))
     };
-    // CAP_DAC_READ_SEARCH (2) and CAP_AUDIT_WRITE (29).
-    assert_eq!(field("CapBnd:"), "0000000020000004", "{status}");
-    assert_eq!(field("NoNewPrivs:"), "1", "{status}");
+    // The message of a failure below: the process and the unit's journal.
+    let facts = format!("{status}\n{}", journal_of(&unit, 20));
+    assert_eq!(field("Uid:"), "0\t0\t0\t0", "{facts}");
+    // CAP_DAC_READ_SEARCH (2) and CAP_AUDIT_WRITE (29): the bounding set,
+    // and, for root after the program was executed, the permitted and
+    // effective sets too. Nothing inheritable, nothing ambient.
+    for key in ["CapBnd:", "CapPrm:", "CapEff:"] {
+        assert_eq!(field(key), "0000000020000004", "{key} {facts}");
+    }
+    for key in ["CapInh:", "CapAmb:"] {
+        assert_eq!(field(key), "0000000000000000", "{key} {facts}");
+    }
+    assert_eq!(field("NoNewPrivs:"), "1", "{facts}");
+    // A seccomp filter (SystemCallFilter=, MemoryDenyWriteExecute= and the
+    // others): mode 2.
+    assert_eq!(field("Seccomp:"), "2", "{facts}");
+    assert_eq!(field("Umask:"), "0077", "{facts}");
     // Not dumpable: /proc/<pid>/ files of the process belong to root, and
     // its core dumps are off.
     let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
@@ -555,7 +922,11 @@ fn one_check_at_a_time_for_an_account() {
     assert_refused("the right password during the first", second.0, second.1);
     // Afterwards the lock is free.
     let (answer, _) = ask(&host, "ostest-member", host.password.as_str());
-    assert!(matches!(answer, Some(Answer::Accepted(_))), "{answer:?}");
+    assert!(
+        matches!(answer, Some(Answer::Accepted(_))),
+        "afterwards: {answer:?}\n{}",
+        acceptance_facts(&host, "ostest-member")
+    );
 }
 
 #[test]
@@ -586,7 +957,8 @@ fn with_shadow_unreadable_by_mode_the_capability_still_reads_it() {
     let (answer, _) = ask(&host, "ostest-member", host.password.as_str());
     assert!(
         matches!(answer, Some(Answer::Accepted(_))),
-        "with /etc/shadow at 0000: {answer:?}"
+        "with /etc/shadow at 0000: {answer:?}\n{}",
+        acceptance_facts(&host, "ostest-member")
     );
 }
 
@@ -597,7 +969,11 @@ fn the_journal_holds_pams_result_names_and_no_password() {
     let (answer, _) = ask(&host, "ostest-member", &probe);
     assert_eq!(answer, Some(Answer::Refused));
     let (answer, _) = ask(&host, "ostest-member", host.password.as_str());
-    assert!(matches!(answer, Some(Answer::Accepted(_))));
+    assert!(
+        matches!(answer, Some(Answer::Accepted(_))),
+        "{answer:?}\n{}",
+        acceptance_facts(&host, "ostest-member")
+    );
     let pattern = format!("{}@*", host.unit);
     let mut journal = String::new();
     let deadline = Instant::now() + Duration::from_secs(10);

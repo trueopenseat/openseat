@@ -52,6 +52,9 @@ jobs:
       - name: Helper logs
         if: failure()
         run: sudo sh -c 'tail -n 200 target/host-tests/run-*/*.log' || true
+      - name: Journal of openseat-pam
+        if: failure()
+        run: sudo journalctl --no-pager -o cat -u 'openseat-test-pam@*' | tail -n 200 || true
 
   # Debian 13 and Rocky Linux 9 userlands, each with its own systemd, in a
   # privileged container on the runner's kernel. systemd is booted in

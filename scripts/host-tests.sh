@@ -374,7 +374,15 @@ TOML
     ran=$((ran + 1))
     say "running $name as $who"
     if [ "$who" = root ]; then
-      "$binary" --test-threads=1 --nocapture ${test_filter:+"$test_filter"} || failed=$((failed + 1))
+      if ! "$binary" --test-threads=1 --nocapture ${test_filter:+"$test_filter"}; then
+        failed=$((failed + 1))
+        # What openseat-pam and PAM's modules said: the program's reasons
+        # and PAM's result codes, never a password.
+        case "$name" in host_pam-*)
+          say "the journal of openseat-test-pam@*.service, the last 200 lines:"
+          journalctl --no-pager -o cat -n 200 -u 'openseat-test-pam@*' || true ;;
+        esac
+      fi
     else
       # /tmp of the tests is the namespace's; HOME is in the state directory.
       setpriv --reuid=openseat --regid=openseat --init-groups \
