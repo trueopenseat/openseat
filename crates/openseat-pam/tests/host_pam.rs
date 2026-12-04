@@ -397,10 +397,15 @@ impl Drop for ConfigGuard {
 
 fn assert_refused(case: &str, answer: Option<Answer>, took: Duration) {
     assert_eq!(answer, Some(Answer::Refused), "{case}");
-    let margin = Duration::from_millis(300);
+    // The program counts from the request it read; the test counts from
+    // its connection, so the start of the unit is in the time measured.
+    // Never earlier than the fixed time, and later only by that start,
+    // which takes longer when many units start side by side.
+    let early = Duration::from_millis(300);
+    let late = Duration::from_millis(1000);
     assert!(
-        took >= REFUSAL_AFTER - margin && took <= REFUSAL_AFTER + margin,
-        "{case}: refused after {took:?}, not at {REFUSAL_AFTER:?} ± {margin:?}"
+        took >= REFUSAL_AFTER - early && took <= REFUSAL_AFTER + late,
+        "{case}: refused after {took:?}, not between {REFUSAL_AFTER:?} - {early:?} and + {late:?}"
     );
 }
 
