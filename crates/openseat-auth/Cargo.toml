@@ -18,12 +18,22 @@ getrandom.workspace = true
 jsonwebtoken.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
+saml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 
+[features]
+# Lets a test fix the id of the next SAML request, so that the stored
+# responses of `tests/fixtures/saml/` answer it. Only for tests: no crate may
+# enable it in its normal dependencies (`cargo xtask check-deps`), and a
+# build without debug assertions refuses to compile with it.
+testing = []
+
 [dev-dependencies]
+# The crate's own integration tests use the `testing` feature.
+openseat-auth = { path = ".", features = ["testing"] }
 rcgen.workspace = true
 tempfile.workspace = true
 

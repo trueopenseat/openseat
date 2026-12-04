@@ -1,0 +1,62 @@
+# now=2026-12-04T12:00:00Z idp=https://idp.example.test/metadata sp=https://hub.example.test/auth/saml/corp/metadata acs=https://hub.example.test/auth/saml/corp/acs request=_req-7f3a9c2e5b1d4a68
+v01-signed-assertion	accept:member-0042	Assertion signed (RSA-SHA256, SHA-256, exc-c14n); response unsigned
+v02-signed-response	accept:member-0042	Response signed, assertion unsigned
+v03-both-signed	accept:member-0042	Assertion and response both signed
+v04-second-certificate	accept:member-0042	Signed with the second certificate of the metadata (rollover)
+v05-no-keyinfo	accept:member-0042	Signed by the IdP, no KeyInfo at all (the key comes from metadata)
+v06-keyinfo-other-cert	either:member-0042	Signed by the IdP's key, but KeyInfo carries another certificate; the design ignores KeyInfo
+s01-unsigned	refuse	Neither response nor assertion signed
+s02-altered-after-signing	refuse	Signed assertion, NameID changed afterwards
+s03-keyinfo-attacker-cert	refuse	Signed by a key not in the metadata, its certificate in KeyInfo
+s04-keyvalue-attacker	refuse	Signed by a key not in the metadata, given as a raw RSAKeyValue
+s05-sha1-both	refuse	IdP signature, RSA-SHA1 over a SHA-1 digest
+s06-rsa-sha1	refuse	IdP signature, RSA-SHA1, SHA-256 digest
+s07-sha1-digest	refuse	IdP signature, RSA-SHA256, SHA-1 digest
+s08-hmac-public-key	refuse	HMAC-SHA256 keyed with the IdP's public certificate (PEM bytes): key confusion
+s09-hmac-public-der	refuse	HMAC-SHA256 keyed with the IdP's certificate (DER bytes): key confusion
+s10-empty-signature-value	refuse	Empty SignatureValue
+s11-no-reference	refuse	IdP-signed SignedInfo with no Reference at all
+s12-reference-whole-document	refuse	IdP signature in the assertion whose Reference URI is "" (the whole document)
+s13-two-references	refuse	IdP signature with two References (assertion and response)
+s14-signature-beside-element	refuse	IdP signature over the assertion placed in the response, not in the assertion (detached)
+s15-xpath-transform	refuse	IdP signature with an XPath transform that leaves the Subject out; Subject then changed to admin
+s16-no-c14n-transform	either:member-0042	IdP signature with only the enveloped transform (inclusive C14N 1.0 applies by default); design allows only enveloped + exc-c14n
+x01-moved-to-extensions	refuse	Signed assertion moved into samlp:Extensions; forged unsigned assertion (other ID) in its place
+x02-duplicate-id-forged-first	refuse	Forged assertion with the same ID placed before the signed one
+x03-duplicate-id-forged-last	refuse	Forged assertion with the same ID placed after the signed one
+x04-original-in-signature-object	refuse	Classic XSW: forged assertion (same ID) carries the signature; the original assertion sits in ds:Object
+x05-second-unsigned-after	refuse	A second, unsigned assertion after the signed one
+x06-second-unsigned-before	refuse	A second, unsigned assertion before the signed one
+x07-reference-elsewhere	refuse	Signature inside the forged assertion; its Reference points to the original assertion, moved into Extensions
+x08-reference-elsewhere-after	refuse	As x07, the original assertion after the forged one instead
+x09-signed-response-wrapped	refuse	The signed response moved into the Extensions of a new, unsigned response with a forged assertion
+x10-signed-response-altered	refuse	Signed response whose assertion was changed afterwards
+x11-attribute-pollution	refuse	Forged assertion has ID=_a-forged and saml:ID=_a-0001; signature references #_a-0001; original in Extensions
+x12-attribute-pollution-unsigned	refuse	Signed assertion, then a forged unsigned assertion with saml:ID equal to the signed one's ID
+x13-xml-xmlns-attribute	refuse	Signed assertion hidden under an element with an xml:xmlns attribute in Extensions; forged assertion beside it
+x14-relative-namespace-void-c14n	refuse	Relative namespace URI (xmlns:ns0="1") in the forged assertion; digest and signature computed over empty input
+x15-comment-in-digestvalue	refuse	xml-crypto CVE-2025-29775 shape: the subject changed, the new digest in a comment inside DigestValue, the original digest after it
+x16-two-signedinfo	refuse	xml-crypto CVE-2025-29774 shape: a second SignedInfo with the digest of the altered assertion, before the signed one
+x17-digestvalue-elsewhere	refuse	ruby-saml CVE-2024-45409 shape: the subject changed; a ds:DigestValue with the new digest placed in Extensions
+x18-signed-inside-advice	refuse	Forged assertion carrying the signed one inside saml:Advice
+x19-two-signed-assertions	refuse	Two assertions, both signed by the IdP, for two users
+t01-comment-in-nameid	either:admin.evil-0042	IdP signed NameID admin.evil-0042; a comment inserted after 'admin' (signature still valid). Must not return 'admin'
+t02-comment-in-attribute	either:member-0042	As t01 in the username attribute: must not return username 'admin'
+p01-doctype-internal-entity	refuse	Document type declaration; the NameID written as an entity reference (signature valid after expansion)
+p02-entity-expansion	refuse	Nested entities expanding to 3 MB (lol6) in Extensions
+p03-external-entity	refuse	External entity (file:///etc/passwd) referenced in Extensions
+p04-deep-nesting	refuse	5000 nested elements in Extensions (a fixed depth limit must refuse it)
+p05-xinclude	either:member-0042	An xi:include element in Extensions, outside the assertion (must not be processed)
+p06-encrypted-assertion	refuse	Only an EncryptedAssertion (not supported by the design)
+p07-trailing-element	refuse	A second root element after the response (not well-formed)
+p08-utf16	either:member-0042	The valid v01 document encoded as UTF-16 with a BOM
+h01-response-inresponseto-wrong	either:member-0042	Signed assertion right; the unsigned response's InResponseTo names another request (the design reads only the assertion)
+h02-assertion-inresponseto-wrong	refuse	Signed assertion's SubjectConfirmationData InResponseTo names another request; the unsigned response's is right
+h03-wrong-audience	refuse	Signed assertion for another audience
+h04-wrong-recipient	refuse	Signed assertion with another Recipient
+h05-expired	refuse	Signed assertion whose conditions and confirmation ended 10 minutes before now
+h06-wrong-issuer	refuse	Signed by the IdP's key, but the assertion's Issuer is another entity
+h07-not-bearer	refuse	Subject confirmation method holder-of-key instead of bearer
+h08-transient-nameid	either:member-0042	Transient NameID format (the Hub refuses it when subject = name_id; check 9)
+h09-status-failure-unsigned	either:member-0042	Signed assertion inside an unsigned response whose status is a failure (the design does not use unsigned response fields)
+h10-response-destination-wrong	either:member-0042	Signed assertion; the unsigned response's Destination is another address

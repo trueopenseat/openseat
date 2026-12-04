@@ -17,8 +17,19 @@ pub mod oauth2;
 pub mod oidc;
 pub mod provider;
 pub mod recipients;
+pub mod saml;
 pub mod session;
 pub mod token;
+
+// The `testing` feature fixes SAML request ids (`saml::Tracker::for_request_id`).
+// It must never reach a release: a build without debug assertions refuses
+// it, and the hook compiles in a marker that `scripts/verify-release.sh`
+// looks for in the released binaries.
+#[cfg(all(feature = "testing", not(debug_assertions)))]
+compile_error!(
+    "the `testing` feature of openseat-auth fixes SAML request ids; it is for tests only \
+     and must not be in a build without debug assertions"
+);
 
 #[cfg(test)]
 mod testing;

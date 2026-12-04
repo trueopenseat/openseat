@@ -1,0 +1,16 @@
+hub-mapping	Every mapped attribute once, groups twice; SessionNotOnOrAfter in an hour
+hub-stale-authn	As hub-mapping, signed in at the provider an hour ago
+hub-no-authn-statement	No AuthnStatement: the library falls back to IssueInstant for the sign-in time
+hub-session-ended	SessionNotOnOrAfter 30 seconds ago (within the library's clock difference)
+hub-two-subjects	The subject attribute with two values
+hub-two-usernames	The user-name attribute with two values
+hub-two-emails	E-mail and display name with two values each
+hub-1001-groups	1,001 group values
+hub-1000-groups	1,000 group values
+hub-long-group	A group value of 257 bytes
+hub-empty-groups	The groups attribute with no value
+hub-no-groups	No groups attribute
+hub-long-subject	A persistent name id of 256 bytes
+hub-no-inresponseto	Neither the assertion's confirmation nor the response names a request
+hub-one-time-use	Conditions with OneTimeUse
+hub-second-assertion-id	As hub-mapping without SessionNotOnOrAfter, another assertion id

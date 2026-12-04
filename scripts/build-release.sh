@@ -137,6 +137,14 @@ reported="$("$bin/openseat" --version | awk '{print $NF}')"
 reported="$("$bin/openseat-hub" --version | awk '{print $NF}')"
 [ "$reported" = "$version" ] ||
     die "target/release/openseat-hub reports version $reported, not $version; it is stale or was built for another version. Build without --skip-build"
+# Test-only hooks (openseat-auth's `testing` feature, which fixes SAML
+# request ids) compile in this marker. A release build refuses the feature;
+# this is the check that it did.
+for name in openseat-hub openseat-helper openseat; do
+    if grep -qa 'OPENSEAT-TESTING-HOOKS-PRESENT' "$bin/$name"; then
+        die "$bin/$name contains test-only hooks (the marker OPENSEAT-TESTING-HOOKS-PRESENT)"
+    fi
+done
 
 # --- 2. the pinned uv ------------------------------------------------------
 uv_archive="$downloads/uv-${UV_VERSION}-${UV_ARCHIVE}"

@@ -1303,6 +1303,18 @@ Departures from the design, where it was silent or simpler was safer:
   and the recorded finished HTML of both of Connect's clients through
   the extension).
 
+### Stage 3c, piece 3c.1-A: the SAML core
+
+- `openseat_auth::saml`, not yet wired into the Hub: reads an identity
+  provider's metadata (exactly one provider), makes the HTTP-Redirect
+  request and its tracker, checks a POSTed response, and gives only what
+  the signed assertion says, with the Hub's own checks (single values,
+  group limits, `ForceAuthn` freshness, `SessionNotOnOrAfter`,
+  `validUntil`). It rests on the pure-Rust `saml` crate, an alpha pinned
+  to `=0.1.0-alpha.5`, which only `openseat-auth` may use.
+- The research's 61-case attack set is a permanent test, with the
+  generator and test-only keys in `crates/openseat-auth/tests/fixtures/saml/`.
+
 ### Stage 3a, milestone 3: following a branch
 
 - A space can follow its Git source: `openseat source set ... --follow`

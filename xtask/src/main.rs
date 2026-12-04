@@ -1,5 +1,8 @@
 //! Repository tasks. `cargo xtask check-deps` enforces the dependency rule:
-//! a crate may depend only on the workspace crates listed for it.
+//! a crate may depend only on the workspace crates listed for it; a few
+//! outside crates may be used only by the crates listed for them; and no
+//! crate turns on a test-only feature of another in its normal
+//! dependencies.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Command, ExitCode};
@@ -91,6 +94,26 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("xtask", &[]),
 ];
 
+/// Outside crates that only the listed workspace crates may depend on.
+const RESTRICTED: &[(&str, &[&str])] = &[
+    // SAML (S3C-9): an alpha, pinned; the Hub reaches it through
+    // `openseat_auth::saml` only.
+    ("saml", &["openseat-auth"]),
+];
+
+/// Features that are for tests only: (crate, feature). A dev-dependency may
+/// turn them on; a normal or build dependency may not.
+const TEST_ONLY_FEATURES: &[(&str, &str)] = &[("openseat-auth", "testing")];
+
+/// One dependency of a workspace crate, as `cargo metadata` lists it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Dep {
+    name: String,
+    /// `None` for a normal dependency, else `dev` or `build`.
+    kind: Option<String>,
+    features: BTreeSet<String>,
+}
+
 fn main() -> ExitCode {
     let task = std::env::args().nth(1);
     match task.as_deref() {
@@ -125,18 +148,30 @@ fn check_deps() -> Result<(), Vec<String>> {
     let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| vec![format!("cannot read cargo metadata: {e}")])?;
     let mut deps = BTreeMap::new();
+    let mut detailed = BTreeMap::new();
     for package in metadata["packages"].as_array().into_iter().flatten() {
         let name = package["name"].as_str().unwrap_or_default().to_owned();
-        let on: BTreeSet<String> = package["dependencies"]
+        let list: Vec<Dep> = package["dependencies"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|d| d["name"].as_str())
-            .map(str::to_owned)
+            .map(|d| Dep {
+                name: d["name"].as_str().unwrap_or_default().to_owned(),
+                kind: d["kind"].as_str().map(str::to_owned),
+                features: d["features"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|f| f.as_str())
+                    .map(str::to_owned)
+                    .collect(),
+            })
             .collect();
-        deps.insert(name, on);
+        deps.insert(name.clone(), list.iter().map(|d| d.name.clone()).collect());
+        detailed.insert(name, list);
     }
-    let problems = violations(&deps);
+    let mut problems = violations(&deps);
+    problems.extend(outside_violations(&detailed));
     if problems.is_empty() {
         Ok(())
     } else {
@@ -156,8 +191,40 @@ fn violations(deps: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
             continue;
         };
         for dep in on {
+            // A crate's dev-dependency on itself turns on its own test
+            // features for its integration tests.
+            if dep == name {
+                continue;
+            }
             if deps.contains_key(dep) && !allowed.contains(&dep.as_str()) {
                 problems.push(format!("crate `{name}` may not depend on `{dep}`"));
+            }
+        }
+    }
+    problems
+}
+
+/// Breaches of [`RESTRICTED`] and [`TEST_ONLY_FEATURES`]. `deps` maps each
+/// workspace crate to its dependencies.
+fn outside_violations(deps: &BTreeMap<String, Vec<Dep>>) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (name, on) in deps {
+        for dep in on {
+            if let Some((_, allowed)) = RESTRICTED.iter().find(|(n, _)| *n == dep.name)
+                && !allowed.contains(&name.as_str())
+            {
+                problems.push(format!("crate `{name}` may not depend on `{}`", dep.name));
+            }
+            if dep.kind.as_deref() == Some("dev") {
+                continue;
+            }
+            for (krate, feature) in TEST_ONLY_FEATURES {
+                if dep.name == *krate && dep.features.contains(*feature) {
+                    problems.push(format!(
+                        "crate `{name}` turns on the test-only feature `{feature}` of `{krate}` \
+                         outside its dev-dependencies"
+                    ));
+                }
             }
         }
     }
@@ -227,5 +294,45 @@ mod tests {
     fn an_unlisted_crate_is_reported() {
         let g = graph(&[("openseat-surprise", &[])]);
         assert_eq!(violations(&g).len(), 1);
+    }
+
+    fn dep(name: &str, kind: Option<&str>, features: &[&str]) -> Dep {
+        Dep {
+            name: name.to_owned(),
+            kind: kind.map(str::to_owned),
+            features: features.iter().map(|f| (*f).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn only_the_auth_crate_may_use_saml() {
+        let mut g = BTreeMap::new();
+        g.insert("openseat-auth".to_owned(), vec![dep("saml", None, &[])]);
+        assert!(outside_violations(&g).is_empty());
+        g.insert("openseat-hub".to_owned(), vec![dep("saml", None, &[])]);
+        assert_eq!(
+            outside_violations(&g),
+            ["crate `openseat-hub` may not depend on `saml`"]
+        );
+    }
+
+    #[test]
+    fn a_test_only_feature_is_for_dev_dependencies() {
+        let mut g = BTreeMap::new();
+        g.insert(
+            "openseat-hub".to_owned(),
+            vec![dep("openseat-auth", Some("dev"), &["testing"])],
+        );
+        assert!(outside_violations(&g).is_empty());
+        g.insert(
+            "openseat-hub".to_owned(),
+            vec![dep("openseat-auth", None, &["testing"])],
+        );
+        assert_eq!(outside_violations(&g).len(), 1);
+        g.insert(
+            "openseat-hub".to_owned(),
+            vec![dep("openseat-auth", Some("build"), &["testing"])],
+        );
+        assert_eq!(outside_violations(&g).len(), 1);
     }
 }
