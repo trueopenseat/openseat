@@ -56,7 +56,7 @@ from source, or build the package yourself.
     completion when a run is asked for, and a Quarto or R Markdown document
     is rendered when it is deployed; the Hub serves the rendered files
     under the space's access rules ([docs/jobs.md](./docs/jobs.md)). This
-    is the second milestone of stage 2a. Nothing runs on a schedule yet. A
+    is the second milestone of stage 2a. A
     host test kills a run for its memory and holds it to its limits of
     processes and processor time; it can do that only on a host whose
     control groups have those controllers (the hosted CI machine), not on
@@ -102,6 +102,13 @@ from source, or build the package yourself.
     Tested end to end with the `process` backend and stand-ins for the
     services, and on the `systemd` backend for the socket's isolation; not
     against the real services, and not in a real browser.
+*   **Schedules exist.** This is the first milestone of stage 3a. A script
+    or a document runs at the times of five cron fields in a time zone, set
+    in the project file or with `openseat schedule`; missed firings are
+    skipped or made up once, and a firing never starts two runs
+    ([docs/schedules.md](./docs/schedules.md)). Tested with a clock the
+    tests move: a Hub stopped across firings, a clock set forward and back,
+    clock changes, and two schedulers on one database. One Hub node only.
 
 Before it is used for code you do not trust, know what has **not** been
 done: no person but its authors has read the helper and the proxy; it is
@@ -141,6 +148,7 @@ deploy a FastAPI application, on one Linux machine with Rust and uv.
 | [docs/content-types.md](./docs/content-types.md) | The content types: what each detects, needs and starts. |
 | [docs/content-type-authoring.md](./docs/content-type-authoring.md) | Content types of the operator: where the files go, check and reload, the rules, and what the interface promises. |
 | [docs/jobs.md](./docs/jobs.md) | Scripts and documents: runs, their settings, published output, and the tools the operator installs. |
+| [docs/schedules.md](./docs/schedules.md) | Schedules of scripts and documents: the fields, time zones and clock changes, missed firings, pausing, and the API. |
 | [docs/addresses.md](./docs/addresses.md) | Aliases, the `host` mode that serves every space on one host, and one instance per user. |
 | [docs/custom-domains.md](./docs/custom-domains.md) | Custom domains: who may attach one, certificates by server name, a proxy that ends TLS, sessions, and the `host` mode. |
 | [docs/host-mode.md](./docs/host-mode.md) | The `host` mode in one paragraph, and where in addresses.md each part of it is described. |
@@ -154,7 +162,7 @@ deploy a FastAPI application, on one Linux machine with Rust and uv.
 
 The design is in the specification repository,
 [openseat-apps-server-spec](https://github.com/trueopenseat/openseat-apps-server-spec).
-This repository implements its stages 1 and 2a, and the first three milestones of stage 2b. The documents here describe what the
+This repository implements its stages 1 and 2a, the first three milestones of stage 2b, and the first milestone of stage 3a. The documents here describe what the
 code does, which in places is less than the specification plans.
 
 ## Known limitations
@@ -259,7 +267,8 @@ Content:
     types. `detect` and `plan` of an operator's type run in a child
     process of the Hub, which adds its start to every deployment of such
     a type.
-*   Jobs: nothing starts a run on a schedule. The `quarto` and `rmarkdown`
+*   Jobs: schedules run on one Hub node only; nothing sends mail about
+    runs. The `quarto` and `rmarkdown`
     types need Quarto and pandoc, which the operator installs; they were
     confirmed with Quarto 1.11.9 and pandoc 3.9 only. `openseat-hub backup`
     does not include rendered outputs. Rendered files are served without

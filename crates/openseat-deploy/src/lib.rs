@@ -13,6 +13,7 @@
 //!   dispatcher runs.
 //! * [`change`]: settings, secrets, rollbacks and restarts.
 //! * [`runner`]: runs of scripts and documents.
+//! * [`scheduler`]: schedules, and the loop that starts their firings.
 //! * [`output`]: what a run published, and what a space serves.
 //! * [`retention`]: the hourly clean-up, and deleting a space.
 //!
@@ -29,6 +30,7 @@ pub mod deployment;
 pub mod output;
 pub mod retention;
 pub mod runner;
+pub mod scheduler;
 pub mod spec_builder;
 mod util;
 
@@ -43,6 +45,7 @@ pub use deployment::{RecoveryReport, StartupSpecs};
 pub use output::OutputIndex;
 pub use retention::RetentionReport;
 pub use runner::{JobStatus, ResumeReport, SweepReport};
+pub use scheduler::TickReport;
 
 use openseat_content::Registry;
 use openseat_dispatch::{Clock, Dispatcher, WantedSpec};
@@ -222,6 +225,8 @@ pub(crate) struct Inner<S> {
     pub running: Mutex<HashMap<DeploymentId, Running>>,
     pub changes: Mutex<BTreeMap<ChangeId, KnownChange>>,
     pub(crate) jobs: runner::Jobs,
+    /// Set once the task that looks at schedules was started.
+    pub(crate) scheduler_started: std::sync::atomic::AtomicBool,
 }
 
 /// Deployments, changes and retention for one Hub. Cheap to clone.
@@ -269,6 +274,7 @@ impl<S: Store + 'static> Deployer<S> {
                 running: Mutex::new(HashMap::new()),
                 changes: Mutex::new(BTreeMap::new()),
                 jobs: runner::Jobs::new(),
+                scheduler_started: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }

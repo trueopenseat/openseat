@@ -41,6 +41,7 @@ fn run_from(row: &SqliteRow) -> StoreResult<Run> {
         instance_id: parsed_opt(row, "instance_id")?,
         time_limit: get(row, "time_limit")?,
         node_id: get(row, "node_id")?,
+        scheduled_for: get(row, "scheduled_for")?,
     })
 }
 
@@ -57,6 +58,41 @@ fn output_from(row: &SqliteRow) -> StoreResult<Output> {
         index_file: get(row, "index_file")?,
         superseded_at: get(row, "superseded_at")?,
     })
+}
+
+/// The insert of a run, safe to repeat: a run already stored is left as
+/// it is.
+pub(super) fn insert_query(run: &Run) -> super::Query<'static> {
+    sqlx::query(
+        "INSERT INTO runs (id, created_at, updated_at, revision, space_id, version_id,
+            version_number, trigger, retry_of, attempt, requested_by, state, not_before,
+            exit_code, reason, message, started_at, finished_at, instance_id, time_limit,
+            node_id, scheduled_for)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(run.id.to_string())
+    .bind(run.created_at)
+    .bind(run.updated_at)
+    .bind(run.revision)
+    .bind(run.space_id.to_string())
+    .bind(run.version_id.to_string())
+    .bind(run.version_number)
+    .bind(run.trigger.as_str())
+    .bind(run.retry_of.map(|r| r.to_string()))
+    .bind(run.attempt)
+    .bind(run.requested_by.map(|u| u.to_string()))
+    .bind(run.state.as_str())
+    .bind(run.not_before)
+    .bind(run.exit_code)
+    .bind(run.reason.map(|c| c.as_str()))
+    .bind(run.message.clone())
+    .bind(run.started_at)
+    .bind(run.finished_at)
+    .bind(run.instance_id.as_ref().map(|i| i.to_string()))
+    .bind(run.time_limit)
+    .bind(run.node_id.clone())
+    .bind(run.scheduled_for)
 }
 
 impl SqliteStore {
@@ -85,39 +121,7 @@ impl SqliteStore {
 
 impl RunRepo for SqliteStore {
     async fn insert_run(&self, run: &Run) -> StoreResult<()> {
-        let changed = execute(
-            sqlx::query(
-                "INSERT INTO runs (id, created_at, updated_at, revision, space_id, version_id,
-                    version_number, trigger, retry_of, attempt, requested_by, state, not_before,
-                    exit_code, reason, message, started_at, finished_at, instance_id, time_limit,
-                    node_id)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT (id) DO NOTHING",
-            )
-            .bind(run.id.to_string())
-            .bind(run.created_at)
-            .bind(run.updated_at)
-            .bind(run.revision)
-            .bind(run.space_id.to_string())
-            .bind(run.version_id.to_string())
-            .bind(run.version_number)
-            .bind(run.trigger.as_str())
-            .bind(run.retry_of.map(|r| r.to_string()))
-            .bind(run.attempt)
-            .bind(run.requested_by.map(|u| u.to_string()))
-            .bind(run.state.as_str())
-            .bind(run.not_before)
-            .bind(run.exit_code)
-            .bind(run.reason.map(|c| c.as_str()))
-            .bind(&run.message)
-            .bind(run.started_at)
-            .bind(run.finished_at)
-            .bind(run.instance_id.as_ref().map(|i| i.to_string()))
-            .bind(run.time_limit)
-            .bind(&run.node_id),
-            &self.writer,
-        )
-        .await?;
+        let changed = execute(insert_query(run), &self.writer).await?;
         if changed == 0 {
             return repeated_insert(self.run_on(&self.writer, run.id).await?, run);
         }
@@ -400,6 +404,7 @@ impl RunRepo for SqliteStore {
             &mut *tx,
         )
         .await?;
+        super::schedules::sync_schedule(&mut tx, space).await?;
         if previous != output {
             switch_marks(
                 &mut tx,

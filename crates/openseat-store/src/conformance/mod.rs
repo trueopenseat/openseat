@@ -8,6 +8,7 @@ pub mod concurrency;
 pub mod crud;
 pub mod integrations;
 pub mod runs;
+pub mod schedules;
 
 use crate::model::{
     Address, AuthCode, AuthCodeId, Bundle, Change, ChangeKind, ChangeState, ContentSession,
@@ -60,6 +61,8 @@ where
     runs::pruning_runs(&open().await).await;
     runs::a_cancelled_runs_output_is_not_published(&open().await).await;
     runs::stray_units(&open().await).await;
+    schedules::the_row_follows_the_settings(&open().await).await;
+    schedules::a_firing_moves_the_mark_once(&open().await).await;
     crud::environments(&open().await).await;
     integrations::integrations_and_connections(&open().await).await;
     integrations::sources_and_removal(&open().await).await;
@@ -83,6 +86,7 @@ where
     concurrency::no_failed_sign_in_is_lost(&open().await).await;
     concurrency::attempts_at_one_moment_pass_only_while_free(&open().await).await;
     concurrency::every_secret_change_raises_the_revision(&open().await).await;
+    concurrency::two_schedulers_one_firing(&open().await).await;
 }
 
 pub(crate) const T0: i64 = 1_800_000_000_000;

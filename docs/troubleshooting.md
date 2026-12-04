@@ -1026,6 +1026,42 @@ More requests on a Hub socket than allowed: 10 a second per unit, with
 bursts of 20, and five times that for all units of a space together. Keep
 a token until its `expires_at` instead of asking for every page.
 
+## Schedules
+
+### `schedule.invalid`
+
+HTTP 400. Fault: caller.
+
+The schedule is not five cron fields of the form [schedules](schedules.md)
+describes, a value is out of its range, a step is on a single number, the
+time zone is not an IANA name the Hub knows, or no date matches the day
+and month fields (`0 0 30 2 *`). The message names the field. As a
+deployment's error, `[job]` of the project file holds it; `timezone` or
+`missed` without `schedule` is this error too.
+
+### `schedule.too_frequent`
+
+HTTP 400. Fault: caller.
+
+The schedule fires more often on some local day of the coming year than
+`limits.schedule_firings_per_day` allows (288 unless the operator changed
+it: one every five minutes). Fire less often, or ask the operator.
+
+### `schedule.not_job`
+
+HTTP 409. Fault: caller.
+
+Only a script or a document can have a schedule; the space is a service.
+Remove `schedule`, `timezone` and `missed` from `[job]`.
+
+### `schedule.not_set`
+
+HTTP 404. Fault: caller.
+
+The space has no schedule to show, remove, pause or resume. Set one with
+`openseat schedule <space> "<fields>"` or in the project file's `[job]`
+table.
+
 ## Problems without a code
 
 ### The CLI says the Hub does not know Git sources

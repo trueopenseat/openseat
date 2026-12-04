@@ -8,6 +8,7 @@ pub mod init;
 pub mod integrations;
 pub mod login;
 pub mod runs;
+pub mod schedule;
 pub mod space;
 
 use crate::client::Client;

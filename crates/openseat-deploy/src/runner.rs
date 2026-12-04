@@ -71,6 +71,11 @@ pub(crate) struct Jobs {
 }
 
 impl Jobs {
+    /// Whether this process stopped looking after runs and schedules.
+    pub(crate) fn released(&self) -> bool {
+        self.released.load(Ordering::SeqCst)
+    }
+
     pub fn new() -> Self {
         Self {
             admit: tokio::sync::Mutex::new(()),
@@ -359,6 +364,7 @@ impl<S: Store + 'static> Deployer<S> {
             instance_id: None,
             time_limit: None,
             node_id: self.inner.config.node_id.clone(),
+            scheduled_for: None,
         }
     }
 
@@ -382,6 +388,26 @@ impl<S: Store + 'static> Deployer<S> {
         user: Option<UserId>,
         trigger: RunTrigger,
     ) -> Result<Run> {
+        self.enqueue_run(space_id, user, trigger, None)
+            .await?
+            .ok_or_else(|| internal("a requested run was not stored"))
+    }
+
+    /// The one path by which a run is asked for: by a request, by the
+    /// space itself, and by a firing of its schedule. The space's
+    /// `concurrency` and the limits apply alike.
+    ///
+    /// With `firing`, the run is stored by the update that moves the
+    /// schedule's mark to the firing (`fire_schedule`); when that finds
+    /// the firing dealt with already, nothing is stored and the answer is
+    /// `Ok(None)`. Without, the answer is always the stored run.
+    pub(crate) async fn enqueue_run(
+        &self,
+        space_id: SpaceId,
+        user: Option<UserId>,
+        trigger: RunTrigger,
+        firing: Option<Millis>,
+    ) -> Result<Option<Run>> {
         let inner = &self.inner;
         let space = self.space(space_id).await?;
         if space.kind != SpaceKind::Job {
@@ -444,23 +470,33 @@ impl<S: Store + 'static> Deployer<S> {
                 ),
             ));
         }
-        let run = self.new_run(&space, &version, trigger, user);
-        inner.store.insert_run(&run).await?;
+        let mut run = self.new_run(&space, &version, trigger, user);
+        run.scheduled_for = firing;
+        match firing {
+            None => inner.store.insert_run(&run).await?,
+            Some(at) => {
+                if !inner
+                    .store
+                    .fire_schedule(space_id, at, Some(&run), self.now())
+                    .await?
+                {
+                    return Ok(None);
+                }
+            }
+        }
         let _ = self.track(run.id);
         drop(admitted);
-        self.event(
-            "run.queued",
-            space_id,
-            user,
-            None,
-            json!({
-                "run": run.id.to_string(),
-                "version": run.version_number,
-                "trigger": trigger.as_str(),
-            }),
-        );
+        let mut detail = json!({
+            "run": run.id.to_string(),
+            "version": run.version_number,
+            "trigger": trigger.as_str(),
+        });
+        if let Some(at) = firing {
+            detail["scheduled_for"] = json!(at);
+        }
+        self.event("run.queued", space_id, user, None, detail);
         inner.jobs.wake.notify_one();
-        Ok(run)
+        Ok(Some(run))
     }
 
     pub async fn run(&self, id: RunId) -> Result<Run> {
@@ -1613,7 +1649,7 @@ impl<S: Store + 'static> Deployer<S> {
         if let Some(output) = &output
             && matches!(
                 run.trigger,
-                RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess
+                RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess | RunTrigger::Schedule
             )
         {
             // The store does not publish the output of a run whose row says
@@ -1650,7 +1686,7 @@ impl<S: Store + 'static> Deployer<S> {
             )
             && matches!(
                 stored.trigger,
-                RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess
+                RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess | RunTrigger::Schedule
             )
             && stored.attempt <= i64::from(context.settings.retries);
         if retried {
@@ -1681,6 +1717,8 @@ impl<S: Store + 'static> Deployer<S> {
                 finished_at: None,
                 instance_id: None,
                 time_limit: None,
+                // A retry is a run of its own, not the firing's.
+                scheduled_for: None,
                 ..stored.clone()
             };
             if inner.store.insert_run(&retry).await.is_ok() {

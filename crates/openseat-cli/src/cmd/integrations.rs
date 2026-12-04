@@ -590,6 +590,11 @@ fn show_state(space: &str, seen: &OwnerApproval) {
 /// A Hub older than this CLI has no route for a space's source: say so,
 /// rather than that nothing was found.
 pub fn older_hub(client: &Client, e: Failure) -> Failure {
+    older_hub_for(client, e, "Git sources")
+}
+
+/// A Hub older than `what` answers that it has nothing at the address.
+pub fn older_hub_for(client: &Client, e: Failure, what: &str) -> Failure {
     match &e {
         Failure::Api(body)
             if body.code == ErrorCode::RequestNotFound
@@ -598,7 +603,7 @@ pub fn older_hub(client: &Client, e: Failure) -> Failure {
                     .starts_with("The Hub has nothing at this address") =>
         {
             Failure::unreachable(format!(
-                "the Hub at {} (version {}) does not know Git sources: it is older than this \
+                "the Hub at {} (version {}) does not know {what}: it is older than this \
                  CLI. Upgrade the Hub, or use the CLI release that matches it.",
                 client.server,
                 output::clean(&client.meta.server_version)

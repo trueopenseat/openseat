@@ -1,0 +1,170 @@
+//! `schedules`: the mark and the pause of each schedule, kept beside the
+//! space's settings that hold its fields.
+
+use super::{SqliteStore, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt};
+use crate::model::{Millis, Run, ScheduleRow, Space};
+use crate::repo::{ScheduleRepo, StoreResult};
+use openseat_types::id::SpaceId;
+use sqlx::sqlite::SqliteRow;
+
+fn schedule_from(row: &SqliteRow) -> StoreResult<ScheduleRow> {
+    let paused: i64 = get(row, "paused")?;
+    Ok(ScheduleRow {
+        space_id: parsed(row, "space_id")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+        revision: get(row, "revision")?,
+        key: get(row, "key")?,
+        mark: get(row, "mark")?,
+        paused: paused != 0,
+        last_fired_at: get(row, "last_fired_at")?,
+        last_run_id: parsed_opt(row, "last_run_id")?,
+    })
+}
+
+/// Makes the schedule's row follow the settings just written for `space`,
+/// in the caller's transaction: created with `mark` at the time of the
+/// write when the settings first hold a schedule, `mark` moved to that
+/// time when the fields or the zone changed, deleted when they hold none.
+/// `paused` and the last firing stay as they were.
+pub(super) async fn sync_schedule(
+    tx: &mut sqlx::SqliteConnection,
+    space: &Space,
+) -> StoreResult<()> {
+    let id = space.id.to_string();
+    match space.settings.job.schedule_key() {
+        None => {
+            execute(
+                sqlx::query("DELETE FROM schedules WHERE space_id = ?").bind(id),
+                &mut *tx,
+            )
+            .await?;
+        }
+        Some(key) => {
+            execute(
+                sqlx::query(
+                    "INSERT INTO schedules (space_id, created_at, updated_at, revision, key,
+                        mark, paused)
+                     VALUES (?, ?, ?, 1, ?, ?, 0)
+                     ON CONFLICT (space_id) DO UPDATE SET
+                        mark = excluded.mark, key = excluded.key,
+                        updated_at = excluded.updated_at, revision = revision + 1
+                     WHERE schedules.key <> excluded.key",
+                )
+                .bind(id)
+                .bind(space.updated_at)
+                .bind(space.updated_at)
+                .bind(key)
+                .bind(space.updated_at),
+                &mut *tx,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+impl ScheduleRepo for SqliteStore {
+    async fn schedule(&self, space: SpaceId) -> StoreResult<Option<ScheduleRow>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM schedules WHERE space_id = ?").bind(space.to_string()),
+            &self.readers,
+            schedule_from,
+        )
+        .await
+    }
+
+    async fn list_schedules(&self) -> StoreResult<Vec<ScheduleRow>> {
+        fetch_list(
+            sqlx::query("SELECT * FROM schedules ORDER BY space_id"),
+            &self.readers,
+            schedule_from,
+        )
+        .await
+    }
+
+    async fn set_schedule_paused(
+        &self,
+        space: SpaceId,
+        paused: bool,
+        now: Millis,
+    ) -> StoreResult<Option<ScheduleRow>> {
+        execute(
+            sqlx::query(
+                "UPDATE schedules SET paused = ?, updated_at = ?, revision = revision + 1
+                 WHERE space_id = ? AND paused <> ?",
+            )
+            .bind(i64::from(paused))
+            .bind(now)
+            .bind(space.to_string())
+            .bind(i64::from(paused)),
+            &self.writer,
+        )
+        .await?;
+        fetch_opt(
+            sqlx::query("SELECT * FROM schedules WHERE space_id = ?").bind(space.to_string()),
+            &self.writer,
+            schedule_from,
+        )
+        .await
+    }
+
+    async fn fire_schedule(
+        &self,
+        space: SpaceId,
+        firing: Millis,
+        run: Option<&Run>,
+        now: Millis,
+    ) -> StoreResult<bool> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let moved = execute(
+            sqlx::query(
+                "UPDATE schedules SET mark = ?, updated_at = ?, revision = revision + 1,
+                    last_fired_at = CASE WHEN ? THEN ? ELSE last_fired_at END,
+                    last_run_id = CASE WHEN ? THEN ? ELSE last_run_id END
+                 WHERE space_id = ? AND mark < ?",
+            )
+            .bind(firing)
+            .bind(now)
+            .bind(run.is_some())
+            .bind(firing)
+            .bind(run.is_some())
+            .bind(run.map(|r| r.id.to_string()))
+            .bind(space.to_string())
+            .bind(firing),
+            &mut *tx,
+        )
+        .await?;
+        if moved == 0 {
+            // Dealt with already, or the schedule is gone: nothing is
+            // written.
+            return Ok(false);
+        }
+        if let Some(run) = run {
+            execute(super::runs::insert_query(run), &mut *tx).await?;
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(true)
+    }
+
+    async fn reset_schedule_mark(
+        &self,
+        space: SpaceId,
+        expected: Millis,
+        now: Millis,
+    ) -> StoreResult<bool> {
+        let changed = execute(
+            sqlx::query(
+                "UPDATE schedules SET mark = ?, updated_at = ?, revision = revision + 1
+                 WHERE space_id = ? AND mark = ?",
+            )
+            .bind(now)
+            .bind(now)
+            .bind(space.to_string())
+            .bind(expected),
+            &self.writer,
+        )
+        .await?;
+        Ok(changed == 1)
+    }
+}

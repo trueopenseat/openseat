@@ -1,6 +1,7 @@
 //! Operating a space: `status`, `logs`, `events`, `versions`, `rollback`,
 //! `settings`, `secrets`, `access`, `restart` and `delete`.
 
+use super::schedule::{changed_line, schedule_if_any};
 use super::{Ctx, parse_word, prompt_secret, space_name, wait_change};
 use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, opt, table, word};
@@ -150,7 +151,12 @@ pub fn status(ctx: &Ctx, args: StatusArgs) -> Result<()> {
         Err(Failure::Api(body)) if body.code == ErrorCode::AuthForbidden => None,
         Err(other) => return Err(other),
     };
-    let value = serde_json::json!({ "space": space, "instances": instances });
+    let schedule = if space.kind == SpaceKind::Job {
+        schedule_if_any(&client, &name)
+    } else {
+        None
+    };
+    let value = serde_json::json!({ "space": space, "instances": instances, "schedule": schedule });
     ctx.out.emit(&value, || {
         println!("space:    {}", space.name);
         if let Some(title) = &space.title {
@@ -175,6 +181,19 @@ pub fn status(ctx: &Ctx, args: StatusArgs) -> Result<()> {
                     current.run_id, current.version
                 ),
                 None => println!("output:   none"),
+            }
+            if let Some(shown) = &schedule {
+                println!(
+                    "schedule: {} in {} ({}){}",
+                    output::clean(&shown.schedule),
+                    output::clean(&shown.timezone),
+                    word(&shown.state),
+                    shown
+                        .next
+                        .first()
+                        .map(|at| format!(", next {}", output::clean(at)))
+                        .unwrap_or_default()
+                );
             }
             match &space.last_run {
                 Some(run) => println!(
@@ -498,6 +517,7 @@ pub struct RollbackArgs {
 pub fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<()> {
     let name = args.space.name()?;
     let client = ctx.client()?;
+    let before = schedule_if_any(&client, &name);
     let change: Change = client.call(
         Method::Post,
         &activate_path(&name, args.version),
@@ -512,7 +532,15 @@ pub fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<()> {
         change,
         &args.wait,
         &format!("`{name}` now serves version {}.", args.version),
-    )
+    )?;
+    // The settings of a job's rollback are stored when the change is.
+    let after = schedule_if_any(&client, &name);
+    if !ctx.out.json
+        && let Some(line) = changed_line(&name, before.as_ref(), after.as_ref())
+    {
+        eprintln!("{line}");
+    }
+    Ok(())
 }
 
 // ---- settings ----

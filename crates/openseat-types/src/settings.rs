@@ -2,6 +2,7 @@
 //! are merged, and the rules a merged result must satisfy.
 
 use crate::error::{Error, ErrorCode, Result};
+use crate::schedule::{DEFAULT_FIRINGS_PER_DAY, Missed, Schedule};
 use crate::units::{ByteSize, Duration};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -150,6 +151,85 @@ pub struct JobSettings {
     /// How often a run that failed or was lost is tried again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retries: Option<u32>,
+    /// Five cron fields: when a run starts by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    /// The IANA zone `schedule` is read in. UTC when not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// What happens to firings that were not started on time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<Missed>,
+}
+
+impl JobSettings {
+    /// The schedule these settings hold, checked against the grammar and
+    /// the zone data. `None` without a schedule.
+    ///
+    /// Errors: `schedule.invalid`, also for `timezone` or `missed`
+    /// without `schedule`.
+    pub fn parsed_schedule(&self) -> Result<Option<Schedule>> {
+        match &self.schedule {
+            Some(text) => Schedule::parse(text, self.timezone.as_deref()).map(Some),
+            None if self.timezone.is_some() || self.missed.is_some() => Err(Error::new(
+                ErrorCode::ScheduleInvalid,
+                "`[job] timezone` and `[job] missed` apply to a schedule, and `[job] schedule` \
+                 is not set",
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// The key that changes when the firing times change: the fields and
+    /// the zone. `None` without a schedule.
+    pub fn schedule_key(&self) -> Option<String> {
+        crate::schedule::key(self.schedule.as_deref(), self.timezone.as_deref())
+    }
+
+    /// The same settings with the schedule written as the Hub shows it:
+    /// fields separated by one space, the zone by its canonical name.
+    /// Settings whose schedule does not parse are returned as they are.
+    #[must_use]
+    pub fn with_canonical_schedule(mut self) -> JobSettings {
+        if let Ok(Some(schedule)) = self.parsed_schedule() {
+            self.schedule = Some(schedule.fields().to_owned());
+            if self.timezone.is_some() {
+                self.timezone = Some(schedule.zone_name().to_owned());
+            }
+        }
+        self
+    }
+}
+
+/// Checks the schedule of settings that are being set: by a deployment's
+/// plan phase or through the API. The grammar, the zone, that it fires at
+/// all, and the daily limit at `now`. A schedule already stored is not
+/// checked again when the operator lowers the limit, so this is not part
+/// of [`resolve_for`], which every run calls.
+///
+/// Errors: `schedule.not_job` for a service, `schedule.invalid`,
+/// `schedule.too_frequent`.
+pub fn check_schedule(
+    kind: SettingsFor,
+    job: &JobSettings,
+    limits: &OperatorLimits,
+    now: i64,
+) -> Result<()> {
+    let has_any = job.schedule.is_some() || job.timezone.is_some() || job.missed.is_some();
+    if kind == SettingsFor::Service && has_any {
+        return Err(not_job());
+    }
+    if let Some(schedule) = job.parsed_schedule()? {
+        schedule.check(now, limits.schedule_firings_per_day)?;
+    }
+    Ok(())
+}
+
+fn not_job() -> Error {
+    Error::new(
+        ErrorCode::ScheduleNotJob,
+        "a schedule applies to scripts and documents only; this space is a service",
+    )
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -205,6 +285,7 @@ impl SpaceSettings {
         }
         fill!(self.resources, lower.resources; cpu, memory, pids, network);
         fill!(self.retention, lower.retention; versions_kept, runs_kept, outputs_kept);
+        // A schedule is never a default: it is the space's own or none.
         fill!(self.job, lower.job; run_timeout, concurrency, retries);
         self
     }
@@ -242,6 +323,8 @@ pub struct OperatorLimits {
     pub allow_launch_override: bool,
     /// The longest `[job] run_timeout` a space may set.
     pub run_timeout: Duration,
+    /// The most firings a schedule may have on one local day.
+    pub schedule_firings_per_day: u32,
 }
 
 impl Default for OperatorLimits {
@@ -254,6 +337,7 @@ impl Default for OperatorLimits {
             pids: 512,
             allow_launch_override: true,
             run_timeout: Duration::from_mins(360),
+            schedule_firings_per_day: DEFAULT_FIRINGS_PER_DAY,
         }
     }
 }
@@ -370,6 +454,13 @@ pub fn resolve_for(
             ));
         }
     };
+    // A schedule on a service has its own code, from the plan phase and
+    // from the API alike.
+    if kind == SettingsFor::Service
+        && (s.job.schedule.is_some() || s.job.timezone.is_some() || s.job.missed.is_some())
+    {
+        return Err(not_job());
+    }
     if kind == SettingsFor::Service && s.job != JobSettings::default() {
         return Err(invalid(
             "`[job]` is set, but the space is a service; `[job]` applies to scripts and \
@@ -850,5 +941,137 @@ mod tests {
         let r: std::result::Result<SpaceSettings, _> =
             serde_json::from_str(r#"{"capacity": {"max_instance": 3}}"#);
         assert!(r.is_err());
+    }
+
+    fn job(schedule: Option<&str>, timezone: Option<&str>, missed: Option<Missed>) -> JobSettings {
+        JobSettings {
+            schedule: schedule.map(str::to_owned),
+            timezone: timezone.map(str::to_owned),
+            missed,
+            ..JobSettings::default()
+        }
+    }
+
+    #[test]
+    fn a_schedule_is_checked_when_it_is_set() {
+        let limits = OperatorLimits::default();
+        let now = 1_780_000_000_000;
+        let check = |kind, job: &JobSettings| check_schedule(kind, job, &limits, now);
+        check(SettingsFor::Job, &JobSettings::default()).unwrap();
+        check(
+            SettingsFor::Job,
+            &job(
+                Some("0 7 * * 1-5"),
+                Some("Europe/Warsaw"),
+                Some(Missed::RunOnce),
+            ),
+        )
+        .unwrap();
+        check(SettingsFor::Job, &job(Some("*/7 * * * *"), None, None)).unwrap();
+        for (bad, code) in [
+            (
+                job(Some("0 7 * * * *"), None, None),
+                ErrorCode::ScheduleInvalid,
+            ),
+            (
+                job(Some("61 7 * * *"), None, None),
+                ErrorCode::ScheduleInvalid,
+            ),
+            (
+                job(Some("0 7 * * *"), Some("Nowhere/At_All"), None),
+                ErrorCode::ScheduleInvalid,
+            ),
+            (
+                job(Some("0 0 30 2 *"), None, None),
+                ErrorCode::ScheduleInvalid,
+            ),
+            (job(None, Some("UTC"), None), ErrorCode::ScheduleInvalid),
+            (
+                job(None, None, Some(Missed::Skip)),
+                ErrorCode::ScheduleInvalid,
+            ),
+            (
+                job(Some("* * * * *"), None, None),
+                ErrorCode::ScheduleTooFrequent,
+            ),
+        ] {
+            assert_eq!(
+                check(SettingsFor::Job, &bad).unwrap_err().code,
+                code,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            check(SettingsFor::Service, &job(Some("0 7 * * *"), None, None))
+                .unwrap_err()
+                .code,
+            ErrorCode::ScheduleNotJob
+        );
+        // A lower limit refuses a schedule that is set anew.
+        let low = OperatorLimits {
+            schedule_firings_per_day: 10,
+            ..OperatorLimits::default()
+        };
+        assert_eq!(
+            check_schedule(
+                SettingsFor::Job,
+                &job(Some("0 * * * *"), None, None),
+                &low,
+                now
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ScheduleTooFrequent
+        );
+    }
+
+    #[test]
+    fn a_service_with_a_schedule_is_refused_as_not_a_job() {
+        let space = SpaceSettings {
+            job: job(Some("0 7 * * *"), None, None),
+            ..SpaceSettings::default()
+        };
+        let defaults = SpaceSettings {
+            capacity: CapacitySettings {
+                slots_per_instance: Some(10),
+                ..CapacitySettings::default()
+            },
+            ..SpaceSettings::default()
+        };
+        let e = resolve(
+            &space,
+            &defaults,
+            &ServerDefaults::default(),
+            &OperatorLimits::default(),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, ErrorCode::ScheduleNotJob);
+        // A job's settings resolve with a schedule, and a schedule is never
+        // a default of a content type.
+        let typed = SpaceSettings {
+            job: job(Some("0 7 * * *"), None, None),
+            ..SpaceSettings::default()
+        };
+        let own = SpaceSettings::default().or(&typed);
+        assert_eq!(own.job.schedule, None);
+    }
+
+    #[test]
+    fn a_schedule_is_written_canonically() {
+        let canonical =
+            job(Some("0  7 * *\t1"), Some("europe/warsaw"), None).with_canonical_schedule();
+        assert_eq!(canonical.schedule.as_deref(), Some("0 7 * * 1"));
+        assert_eq!(canonical.timezone.as_deref(), Some("Europe/Warsaw"));
+        let unset = job(Some("0 7 * * 1"), None, None).with_canonical_schedule();
+        assert_eq!(unset.timezone, None);
+        assert_eq!(
+            job(Some("0 7 * * 1"), Some("europe/warsaw"), None).schedule_key(),
+            job(
+                Some("0 7 * * 1"),
+                Some("Europe/Warsaw"),
+                Some(Missed::RunOnce)
+            )
+            .schedule_key()
+        );
     }
 }

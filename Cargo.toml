@@ -80,6 +80,11 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 # Version 9 verifies with `ring`, which the tree has already. Version 10
 # needs `aws-lc-rs` or the `rsa` crate.
 jsonwebtoken = { version = "9", default-features = false }
+# Schedules (S3A-17): `croner` on `jiff`, whose zone data is built into
+# the binary. No crate may enable `jiff`'s default features, which read the
+# system's zone data first.
+croner = { version = "5.0.1", default-features = false, features = ["std", "jiff"] }
+jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 
 [workspace.lints.rust]

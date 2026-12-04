@@ -116,6 +116,14 @@ impl FakeClock {
         }
     }
 
+    /// Moves the wall clock by `by` milliseconds, forward or back, as a
+    /// clock that is set does. Time that never goes back, and every sleep,
+    /// stay as they are.
+    pub fn move_wall(&self, by: i64) {
+        let mut inner = self.lock();
+        inner.wall_origin = inner.wall_origin.saturating_add(by);
+    }
+
     /// The number of sleeps still waiting, for tests of the clock itself.
     pub fn sleepers(&self) -> usize {
         self.lock()
@@ -187,6 +195,19 @@ mod tests {
         let clock = FakeClock::starting_at(1_000);
         clock.advance(Duration::from_millis(250));
         assert_eq!(clock.wall_ms(), 1_250);
+    }
+
+    #[test]
+    fn the_wall_clock_can_be_set_back_without_moving_time() {
+        let clock = FakeClock::starting_at(10_000);
+        let mut sleep = clock.sleep(Duration::from_secs(1));
+        clock.move_wall(-5_000);
+        assert_eq!(clock.wall_ms(), 5_000);
+        assert_eq!(clock.now(), 0);
+        assert!(!is_ready(&mut sleep));
+        clock.move_wall(7_000);
+        assert_eq!(clock.wall_ms(), 12_000);
+        assert!(!is_ready(&mut sleep));
     }
 
     #[test]

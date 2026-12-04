@@ -683,6 +683,28 @@ pub struct Run {
     /// setting does not change it.
     pub time_limit: Option<Millis>,
     pub node_id: String,
+    /// The firing of the space's schedule the run was started for.
+    /// Information only: the schedule's mark keeps a firing from starting
+    /// twice.
+    pub scheduled_for: Option<Millis>,
+}
+
+/// What a space's schedule holds beside its settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScheduleRow {
+    pub space_id: SpaceId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    /// The fields and the zone `mark` belongs to.
+    pub key: String,
+    /// The time of the last firing dealt with. A firing at or before it is
+    /// never dealt with.
+    pub mark: Millis,
+    pub paused: bool,
+    /// The last firing that started a run, and that run.
+    pub last_fired_at: Option<Millis>,
+    pub last_run_id: Option<RunId>,
 }
 
 /// A run's unit the Hub stopped looking after while it may still be

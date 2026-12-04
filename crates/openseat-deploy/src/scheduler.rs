@@ -1,0 +1,483 @@
+//! Schedules of job-kind spaces: the loop that starts their firings, and
+//! setting, clearing, pausing and showing a schedule.
+//!
+//! A schedule's fields are in the space's settings; the store keeps its
+//! mark, the time of the last firing dealt with, beside them. One look at
+//! a schedule finds its firings after the mark and up to now. A firing is
+//! started only by the update that moves the mark to it on the condition
+//! that the mark is still earlier, so a restart, a second scheduler on the
+//! same database and a clock set back never start one firing twice.
+//!
+//! Of the firings due at one look, only the newest can start: when it is
+//! at most a minute old, or when the space asks for `missed = "run_once"`.
+//! Every other one is missed, and one event says how many. So a Hub that
+//! was stopped, a stall and a clock that jumped forward are one case, and
+//! none of them starts more than one run.
+
+use crate::Deployer;
+use crate::deploy_log::DeployLog;
+use openseat_store::model::{Millis, ScheduleRow, Space, SpaceKind};
+use openseat_store::repo::Store;
+use openseat_types::api::runs::RunTrigger;
+use openseat_types::api::schedules::{
+    LastFiring, Schedule as ScheduleView, ScheduleState, SetSchedule,
+};
+use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::id::{RunId, SpaceId, UserId};
+use openseat_types::schedule::{Missed, SHOWN_FIRINGS, Schedule};
+use openseat_types::settings::{JobSettings, SettingsFor, check_schedule};
+use serde_json::json;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+/// A firing at most this old when it is looked at is started; an older
+/// one is missed.
+pub const ON_TIME: Millis = 60_000;
+
+/// A mark further ahead of the clock than this was written while the
+/// clock was wrong.
+pub const CLOCK_AHEAD: Millis = 3_600_000;
+
+/// How often the scheduler looks at every schedule: at least once every
+/// five seconds.
+pub const LOOK_EVERY: Duration = Duration::from_secs(1);
+
+/// The lease under which schedules are looked at.
+pub const LEASE: &str = "scheduler";
+
+/// How long the lease is held without being renewed.
+const LEASE_TTL: Millis = 30_000;
+
+/// Firings counted one by one before the count stops.
+const COUNT_CAP: u64 = 100_000;
+
+/// What one look at the schedules did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TickReport {
+    /// Runs started for firings.
+    pub started: Vec<RunId>,
+    /// Firings that were missed.
+    pub missed: u64,
+    /// Firings that `concurrency` or a limit refused.
+    pub refused: usize,
+    /// Schedules whose mark was ahead of the clock and was reset.
+    pub reset: usize,
+}
+
+/// The schedule settings as they are shown and compared: the fields, the
+/// zone and `missed`, written canonically. `None` without a schedule.
+fn shown(job: &JobSettings) -> Option<(String, String, Missed)> {
+    let job = job.clone().with_canonical_schedule();
+    let fields = job.schedule?;
+    let zone = match job.timezone {
+        Some(zone) => openseat_types::schedule::canonical_zone(&zone).unwrap_or(zone),
+        None => openseat_types::schedule::DEFAULT_ZONE.to_owned(),
+    };
+    Some((fields, zone, job.missed.unwrap_or_default()))
+}
+
+fn describe(shown: Option<&(String, String, Missed)>) -> String {
+    match shown {
+        Some((fields, zone, missed)) => {
+            format!("`{fields}` in {zone}, missed = \"{}\"", missed.as_str())
+        }
+        None => "none".to_owned(),
+    }
+}
+
+fn as_json(shown: Option<&(String, String, Missed)>) -> serde_json::Value {
+    match shown {
+        Some((fields, zone, missed)) => json!({
+            "schedule": fields, "timezone": zone, "missed": missed.as_str(),
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
+fn not_set(space: &Space) -> Error {
+    Error::new(
+        ErrorCode::ScheduleNotSet,
+        format!(
+            "space `{}` has no schedule; set one with `openseat schedule {} \"<fields>\"` or in \
+             `[job]` of the project file",
+            space.name, space.name
+        ),
+    )
+}
+
+fn not_job(space: &Space) -> Error {
+    Error::new(
+        ErrorCode::ScheduleNotJob,
+        format!(
+            "space `{}` is a service; only scripts and documents can have a schedule",
+            space.name
+        ),
+    )
+}
+
+impl<S: Store + 'static> Deployer<S> {
+    /// Starts the task that looks at every schedule, at least once every
+    /// five seconds, while this process holds the lease `scheduler`. Call
+    /// it once, after [`Deployer::start_runner`]. Later calls do nothing.
+    pub fn start_scheduler(&self) {
+        if self.inner.scheduler_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let deployer = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if deployer.inner.jobs.released() {
+                    return;
+                }
+                if deployer.hold_scheduler_lease().await
+                    && let Err(e) = deployer.tick_schedules().await
+                {
+                    tracing::warn!("the schedules could not be looked at: {e}");
+                }
+                deployer.inner.clock.sleep(LOOK_EVERY).await;
+            }
+        });
+    }
+
+    /// Takes or renews the lease `scheduler`. With one node the same node
+    /// always holds it; it is taken all the same, so that more nodes
+    /// change nothing here. A second process on the same database that
+    /// looks at the schedules anyway starts no firing twice: the mark
+    /// decides.
+    async fn hold_scheduler_lease(&self) -> bool {
+        let holder = &self.inner.config.node_id;
+        match self
+            .inner
+            .store
+            .acquire_lease(LEASE, holder, LEASE_TTL, self.now())
+            .await
+        {
+            Ok(lease) => lease.is_some(),
+            Err(e) => {
+                tracing::warn!("the lease `{LEASE}` could not be taken: {e}");
+                false
+            }
+        }
+    }
+
+    /// One look at every schedule, at the clock's time.
+    pub async fn tick_schedules(&self) -> Result<TickReport> {
+        let mut report = TickReport::default();
+        for row in self.inner.store.list_schedules().await? {
+            let space = row.space_id;
+            if let Err(e) = self.tick_one(row, &mut report).await {
+                tracing::warn!(%space, "a schedule could not be looked at: {e}");
+            }
+        }
+        Ok(report)
+    }
+
+    async fn tick_one(&self, row: ScheduleRow, report: &mut TickReport) -> Result<()> {
+        let inner = &self.inner;
+        let now = self.now();
+        let Some(space) = inner.store.space(row.space_id).await? else {
+            return Ok(());
+        };
+        let schedule = match space.settings.job.parsed_schedule() {
+            Ok(Some(schedule)) => schedule,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                // Only a schedule accepted by an earlier release that this
+                // one reads differently gets here.
+                tracing::warn!(space = %space.name, "the stored schedule is not valid: {e}");
+                return Ok(());
+            }
+        };
+        if row.mark > now.saturating_add(CLOCK_AHEAD) {
+            // The mark was written while the clock was ahead. Without this
+            // the schedule would be silent until that time came round.
+            if inner
+                .store
+                .reset_schedule_mark(space.id, row.mark, now)
+                .await?
+            {
+                report.reset += 1;
+                self.event(
+                    "schedule.clock_reset",
+                    space.id,
+                    None,
+                    None,
+                    json!({ "mark": row.mark, "now": now }),
+                );
+            }
+            return Ok(());
+        }
+        let due = schedule.due(row.mark, now, COUNT_CAP);
+        let Some(newest) = due.newest else {
+            return Ok(());
+        };
+        let version = match space.active_version_id {
+            Some(id) => inner.store.version(id).await?,
+            None => None,
+        };
+        let missed_rule = space.settings.job.missed.unwrap_or_default();
+        if row.paused {
+            // Firings while paused do not happen, and leave no event.
+            inner
+                .store
+                .fire_schedule(space.id, newest, None, now)
+                .await?;
+            return Ok(());
+        }
+        if version.is_none() {
+            if inner
+                .store
+                .fire_schedule(space.id, newest, None, now)
+                .await?
+            {
+                self.missed(&space, &schedule, due.count, newest, "no_version", report);
+            }
+            return Ok(());
+        }
+        let on_time = now.saturating_sub(newest) <= ON_TIME;
+        if !on_time && missed_rule == Missed::Skip {
+            if inner
+                .store
+                .fire_schedule(space.id, newest, None, now)
+                .await?
+            {
+                self.missed(&space, &schedule, due.count, newest, "late", report);
+            }
+            return Ok(());
+        }
+        // The newest firing starts, by the path of every request.
+        match self
+            .enqueue_run(space.id, None, RunTrigger::Schedule, Some(newest))
+            .await
+        {
+            Ok(Some(run)) => {
+                report.started.push(run.id);
+                if due.count > 1 {
+                    self.missed(&space, &schedule, due.count - 1, newest, "late", report);
+                }
+            }
+            // Another scheduler dealt with the firing.
+            Ok(None) => {}
+            Err(refusal) => {
+                // `concurrency` or a limit refused the run, or the space
+                // cannot run now. The firing is dealt with all the same:
+                // an event, not a run record.
+                if inner
+                    .store
+                    .fire_schedule(space.id, newest, None, now)
+                    .await?
+                {
+                    report.refused += 1;
+                    self.event(
+                        "schedule.firing_refused",
+                        space.id,
+                        None,
+                        Some(refusal.code),
+                        json!({
+                            "scheduled_for": schedule.local_text(newest),
+                            "message": refusal.message,
+                        }),
+                    );
+                    if due.count > 1 {
+                        self.missed(&space, &schedule, due.count - 1, newest, "late", report);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn missed(
+        &self,
+        space: &Space,
+        schedule: &Schedule,
+        count: u64,
+        newest: Millis,
+        why: &str,
+        report: &mut TickReport,
+    ) {
+        report.missed += count;
+        self.event(
+            "schedule.firings_missed",
+            space.id,
+            None,
+            None,
+            json!({
+                "count": count,
+                "reason": why,
+                "newest": schedule.local_text(newest),
+            }),
+        );
+    }
+
+    /// Reports a change of a space's schedule made by a deployment, a
+    /// rollback or a request: a line in the deployment's log when there
+    /// is one, and the event `schedule.changed`. Nothing when the
+    /// schedule stays as it was.
+    pub(crate) fn report_schedule_change(
+        &self,
+        space: &Space,
+        before: &JobSettings,
+        after: &JobSettings,
+        actor: Option<UserId>,
+        by: &str,
+        log: Option<&DeployLog>,
+    ) {
+        let (old, new) = (shown(before), shown(after));
+        if old == new {
+            return;
+        }
+        if let Some(log) = log {
+            let line = match (&old, &new) {
+                (Some(_), None) => format!(
+                    "notice: this deployment removes the schedule of space `{}` ({}). A schedule \
+                     set with `openseat schedule` lasts until the next deployment; to keep one, \
+                     put it in `[job]` of the project file",
+                    space.name,
+                    describe(old.as_ref()),
+                ),
+                _ => format!(
+                    "notice: this deployment changes the schedule of space `{}` from {} to {}",
+                    space.name,
+                    describe(old.as_ref()),
+                    describe(new.as_ref()),
+                ),
+            };
+            log.hub(&line);
+        }
+        self.event(
+            "schedule.changed",
+            space.id,
+            actor,
+            None,
+            json!({ "old": as_json(old.as_ref()), "new": as_json(new.as_ref()), "by": by }),
+        );
+    }
+
+    /// The space's schedule as shown: the settings, the state, the next
+    /// firings and the last firing that started a run.
+    ///
+    /// Errors: `schedule.not_set`.
+    pub async fn schedule_of(&self, space_id: SpaceId) -> Result<ScheduleView> {
+        let space = self.space(space_id).await?;
+        let Some(schedule) = space.settings.job.parsed_schedule()? else {
+            return Err(not_set(&space));
+        };
+        let row = self.inner.store.schedule(space.id).await?;
+        let paused = row.as_ref().is_some_and(|r| r.paused);
+        let version = match space.active_version_id {
+            Some(id) => self.inner.store.version(id).await?,
+            None => None,
+        };
+        let state = match (paused, version) {
+            (true, _) => ScheduleState::Paused,
+            (false, None) => ScheduleState::Waiting,
+            (false, Some(_)) => ScheduleState::Active,
+        };
+        let next = schedule
+            .firings_between(self.now(), Millis::MAX, SHOWN_FIRINGS)
+            .into_iter()
+            .map(|at| schedule.local_text(at))
+            .collect();
+        let last = row.and_then(|r| match (r.last_fired_at, r.last_run_id) {
+            (Some(at), Some(run_id)) => Some(LastFiring {
+                scheduled_for: schedule.local_text(at),
+                run_id,
+            }),
+            _ => None,
+        });
+        Ok(ScheduleView {
+            schedule: schedule.fields().to_owned(),
+            timezone: schedule.zone_name().to_owned(),
+            missed: space.settings.job.missed.unwrap_or_default(),
+            state,
+            next,
+            last,
+        })
+    }
+
+    /// Sets the space's schedule through its settings, until the next
+    /// deployment takes the settings from the project file. `paused`
+    /// stays as it was; the mark moves to now when the fields or the
+    /// zone change.
+    ///
+    /// Errors: `schedule.not_job`, `schedule.invalid`,
+    /// `schedule.too_frequent`.
+    pub async fn set_schedule(
+        &self,
+        space_id: SpaceId,
+        user: UserId,
+        asked: &SetSchedule,
+    ) -> Result<ScheduleView> {
+        let space = self.space(space_id).await?;
+        if space.kind != SpaceKind::Job {
+            return Err(not_job(&space));
+        }
+        let mut settings = space.settings.clone();
+        settings.job.schedule = Some(asked.schedule.clone());
+        settings.job.timezone = asked.timezone.clone();
+        settings.job.missed = asked.missed;
+        check_schedule(
+            SettingsFor::Job,
+            &settings.job,
+            &self.inner.config.operator_limits,
+            self.now(),
+        )?;
+        settings.job = settings.job.with_canonical_schedule();
+        self.change_settings(space_id, user, settings.clone(), None, false)
+            .await?;
+        self.report_schedule_change(
+            &space,
+            &space.settings.job,
+            &settings.job,
+            Some(user),
+            "api",
+            None,
+        );
+        self.schedule_of(space_id).await
+    }
+
+    /// Removes the space's schedule, until the next deployment.
+    ///
+    /// Errors: `schedule.not_set`.
+    pub async fn clear_schedule(&self, space_id: SpaceId, user: UserId) -> Result<()> {
+        let space = self.space(space_id).await?;
+        if space.settings.job.schedule.is_none() {
+            return Err(not_set(&space));
+        }
+        let mut settings = space.settings.clone();
+        settings.job.schedule = None;
+        settings.job.timezone = None;
+        settings.job.missed = None;
+        self.change_settings(space_id, user, settings.clone(), None, false)
+            .await?;
+        self.report_schedule_change(
+            &space,
+            &space.settings.job,
+            &settings.job,
+            Some(user),
+            "api",
+            None,
+        );
+        Ok(())
+    }
+
+    /// Pauses or resumes the schedule. Firings while it is paused are not
+    /// made up afterwards. A deployment does not change it.
+    ///
+    /// Errors: `schedule.not_set`.
+    pub async fn pause_schedule(&self, space_id: SpaceId, paused: bool) -> Result<ScheduleView> {
+        let space = self.space(space_id).await?;
+        if space.settings.job.schedule.is_none()
+            || self
+                .inner
+                .store
+                .set_schedule_paused(space_id, paused, self.now())
+                .await?
+                .is_none()
+        {
+            return Err(not_set(&space));
+        }
+        self.schedule_of(space_id).await
+    }
+}

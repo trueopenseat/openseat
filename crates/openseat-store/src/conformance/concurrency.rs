@@ -529,3 +529,43 @@ pub async fn a_name_claimed_as_a_space_and_as_an_alias<S: Store + Clone + 'stati
         assert_eq!(inserted.is_err(), holder.space_id == sales.id);
     }
 }
+
+/// Many schedulers deal with one firing of one schedule at once, each
+/// with a run of its own. Exactly one moves the mark, and only its run is
+/// stored.
+pub async fn two_schedulers_one_firing<S: Store + Clone + 'static>(store: &S) {
+    use crate::model::SpaceKind;
+    let alice = user("alice");
+    store.insert_user(&alice).await.unwrap();
+    let mut nightly = space("nightly", &alice);
+    nightly.kind = SpaceKind::Job;
+    nightly.settings.job.schedule = Some("0 7 * * *".to_owned());
+    store.insert_space(&nightly).await.unwrap();
+    let v1 = super::schedules::stored_version(store, &nightly).await;
+    let firing = T0 + 3_600_000;
+    let mut tries = Vec::new();
+    for _ in 0..WRITERS {
+        let store = store.clone();
+        let run = super::schedules::fired(&v1, firing);
+        tries.push(tokio::spawn(async move {
+            let moved = store
+                .fire_schedule(run.space_id, firing, Some(&run), firing)
+                .await
+                .unwrap();
+            (moved, run.id)
+        }));
+    }
+    let mut winners = Vec::new();
+    for t in tries {
+        let (moved, id) = t.await.unwrap();
+        if moved {
+            winners.push(id);
+        }
+    }
+    assert_eq!(winners.len(), 1, "{winners:?}");
+    let runs = store.list_runs(nightly.id, None, 100).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].id, winners[0]);
+    let row = store.schedule(nightly.id).await.unwrap().unwrap();
+    assert_eq!((row.mark, row.last_run_id), (firing, Some(winners[0])));
+}

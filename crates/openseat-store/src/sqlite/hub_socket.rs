@@ -350,6 +350,7 @@ impl SqliteStore {
                 None => StoreError::NotFound,
             });
         }
+        super::schedules::sync_schedule(&mut tx, space).await?;
         if let Some(on) = self_access {
             execute(
                 sqlx::query(

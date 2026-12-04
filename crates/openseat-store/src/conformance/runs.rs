@@ -25,7 +25,7 @@ fn job_plan() -> VersionPlan {
     .expect("a valid job plan")
 }
 
-fn run(of: &Version, by: &User) -> Run {
+pub(crate) fn run(of: &Version, by: &User) -> Run {
     Run {
         id: RunId::new(),
         created_at: T0,
@@ -48,6 +48,7 @@ fn run(of: &Version, by: &User) -> Run {
         instance_id: None,
         time_limit: None,
         node_id: "node-1".to_owned(),
+        scheduled_for: None,
     }
 }
 

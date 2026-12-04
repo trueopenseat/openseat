@@ -17,8 +17,8 @@ use crate::model::{
     Change, ChangeState, Connection, ContentSession, Deployment, DeploymentSource, DeploymentState,
     DeviceCode, DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit, Environment,
     EnvironmentState, Grant, Group, Identity, IdentityId, Integration, Lease, LoginAttempt,
-    LoginReservation, Millis, Output, Principal, ProviderRecord, Run, SealedTokens, Secret,
-    SecretChange, Session, Source, Space, SpaceHub, StrayUnit, Token, User, Version,
+    LoginReservation, Millis, Output, Principal, ProviderRecord, Run, ScheduleRow, SealedTokens,
+    Secret, SecretChange, Session, Source, Space, SpaceHub, StrayUnit, Token, User, Version,
 };
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::runs::RunState;
@@ -1057,6 +1057,51 @@ pub trait IntegrationRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 }
 
+/// The marks and pauses of schedules. A row is written and deleted with
+/// the space's settings, by every write of them; these are the writes of
+/// its own.
+pub trait ScheduleRepo: Send + Sync {
+    fn schedule(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Option<ScheduleRow>>> + Send;
+
+    /// Every schedule, in the order of their spaces' ids.
+    fn list_schedules(&self) -> impl Future<Output = StoreResult<Vec<ScheduleRow>>> + Send;
+
+    /// Pauses or resumes the schedule. Returns the row, or `None` when
+    /// the space has no schedule.
+    fn set_schedule_paused(
+        &self,
+        space: SpaceId,
+        paused: bool,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<ScheduleRow>>> + Send;
+
+    /// Deals with the firing at `firing`, in one update: moves `mark` to
+    /// it on the condition that `mark` is still earlier, and with `run`
+    /// inserts the run and records it as the last firing that started
+    /// one. Returns whether the mark moved. `false` means the firing was
+    /// dealt with already, by this holder or another, or the schedule is
+    /// gone; nothing is written then.
+    fn fire_schedule(
+        &self,
+        space: SpaceId,
+        firing: Millis,
+        run: Option<&Run>,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// Sets `mark` to `now` if it is still `expected`: for a mark written
+    /// while the clock was wrong. Returns whether it was set.
+    fn reset_schedule_mark(
+        &self,
+        space: SpaceId,
+        expected: Millis,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+}
+
 /// Everything a database implementation provides.
 pub trait Store:
     UserRepo
@@ -1073,6 +1118,7 @@ pub trait Store:
     + LeaseRepo
     + EventRepo
     + IntegrationRepo
+    + ScheduleRepo
 {
 }
 
@@ -1091,5 +1137,6 @@ impl<T> Store for T where
         + LeaseRepo
         + EventRepo
         + IntegrationRepo
+        + ScheduleRepo
 {
 }

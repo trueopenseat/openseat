@@ -182,16 +182,42 @@ List the runs of a space, newest first, or act on one run.
 | Command | Meaning |
 | --- | --- |
 | `openseat runs [SPACE]` | List runs. `-n`, `--limit <N>` sets how many. |
-| `openseat runs show <ID>` | One run: state, version, trigger, attempt, exit code, reason, times. |
+| `openseat runs show <ID>` | One run: state, version, trigger, attempt, exit code, reason, times, and the firing time of a run its schedule started. |
 | `openseat runs log <ID>` | What the run wrote. With `-f`, `--follow`: until it ends, and exit as `run --follow` does. |
 | `openseat runs cancel <ID>` | End a queued or running run. A run that has ended stays as it is. The run of a deployment or a rollback needs the `deploy` scope. |
 | `openseat runs outputs [SPACE]` | The outputs a document space keeps, and which one is served. |
 
+### `openseat schedule`
+
+Show, set, clear, pause or resume the schedule of a script or a document.
+See [schedules.md](./schedules.md).
+
+```bash
+openseat schedule "0 7 * * 1-5" --timezone Europe/Warsaw
+```
+
+| Argument or option | Meaning |
+| --- | --- |
+| `[FIELDS]` | Five cron fields. Without them and without the options below, the schedule is shown. |
+| `-s`, `--space <NAME>` | The space. |
+| `--timezone <ZONE>` | The IANA zone of the fields. Default: `UTC`. |
+| `--missed <skip\|run_once>` | What happens to missed firings. Default: `skip`. |
+| `--clear` | Remove the schedule. |
+| `--pause` | Stop firing until `--resume`. Firings while paused are not made up. |
+| `--resume` | Fire again from the next firing time. |
+
+It shows the fields, the zone, `missed`, the state (`active`, `paused` or
+`waiting`), the next five firing times and the last firing that started a
+run. A schedule set or cleared with the command lasts until the next
+deployment, which takes it from the project file; the command says so.
+Against a Hub older than this CLI it says that the Hub does not know
+schedules.
+
 ### `openseat status`
 
 Show a space and its instances. For a job it shows the state (`not
-deployed`, `no output`, `ready` or `running`), the output that is served and
-the last run instead.
+deployed`, `no output`, `ready` or `running`), the output that is served,
+its schedule with the next firing, and the last run instead.
 
 | Option | Meaning |
 | --- | --- |
@@ -240,6 +266,9 @@ openseat rollback 3
 | `-s`, `--space <NAME>` | The space. |
 | `--keep-settings` | Keep the space's current settings instead of bringing back those the version was deployed with. |
 | `--no-wait` | Return at once instead of waiting until the change has ended. |
+
+A rollback that changes or removes the space's schedule prints a line
+saying so.
 
 ### `openseat settings`
 

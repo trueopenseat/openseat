@@ -108,15 +108,18 @@ pub enum RunTrigger {
     /// A unit of the space asked on its Hub socket (stage 2b).
     #[serde(rename = "self")]
     SelfAccess,
+    /// A firing of the space's schedule (stage 3a).
+    Schedule,
 }
 
 impl RunTrigger {
-    pub const ALL: [RunTrigger; 5] = [
+    pub const ALL: [RunTrigger; 6] = [
         RunTrigger::Api,
         RunTrigger::Deploy,
         RunTrigger::Rollback,
         RunTrigger::Retry,
         RunTrigger::SelfAccess,
+        RunTrigger::Schedule,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -126,6 +129,7 @@ impl RunTrigger {
             RunTrigger::Rollback => "rollback",
             RunTrigger::Retry => "retry",
             RunTrigger::SelfAccess => "self",
+            RunTrigger::Schedule => "schedule",
         }
     }
 
@@ -162,6 +166,11 @@ pub struct Run {
     pub created_at: Timestamp,
     pub started_at: Option<Timestamp>,
     pub finished_at: Option<Timestamp>,
+    /// The firing a run of the schedule was started for. Information
+    /// only: what keeps a firing from starting twice is the schedule's
+    /// mark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_for: Option<Timestamp>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +260,7 @@ mod tests {
             created_at: Timestamp::from_millis(0),
             started_at: Some(Timestamp::from_millis(0)),
             finished_at: None,
+            scheduled_for: None,
         };
         let value = serde_json::to_value(&run).unwrap();
         assert_eq!(

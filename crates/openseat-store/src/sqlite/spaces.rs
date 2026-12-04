@@ -120,6 +120,7 @@ impl SpaceRepo for SqliteStore {
             &mut *tx,
         )
         .await?;
+        super::schedules::sync_schedule(&mut tx, space).await?;
         tx.commit().await.map_err(map_error)
     }
 
@@ -149,6 +150,7 @@ impl SpaceRepo for SqliteStore {
     }
 
     async fn update_space(&self, space: &Space) -> StoreResult<Space> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
         let done = sqlx::query(
             "UPDATE spaces SET updated_at = ?, revision = revision + 1, name = ?, type = ?,
                 kind = ?, title = ?, owner_id = ?, visibility = ?, settings = ?,
@@ -168,15 +170,18 @@ impl SpaceRepo for SqliteStore {
         .bind(&space.node_id)
         .bind(space.id.to_string())
         .bind(space.revision)
-        .execute(&self.writer)
+        .execute(&mut *tx)
         .await
         .map_err(map_error)?;
         if done.rows_affected() == 0 {
+            drop(tx);
             return Err(match self.space_on(&self.writer, space.id).await? {
                 Some(_) => StoreError::Conflict,
                 None => StoreError::NotFound,
             });
         }
+        super::schedules::sync_schedule(&mut tx, space).await?;
+        tx.commit().await.map_err(map_error)?;
         Ok(Space {
             revision: space.revision + 1,
             ..space.clone()
@@ -204,6 +209,7 @@ impl SpaceRepo for SqliteStore {
             "DELETE FROM space_integrations WHERE space_id = ?",
             "DELETE FROM space_hub WHERE space_id = ?",
             "DELETE FROM stray_units WHERE space_id = ?",
+            "DELETE FROM schedules WHERE space_id = ?",
             "DELETE FROM spaces WHERE id = ?",
         ] {
             execute(sqlx::query(sql).bind(id.to_string()), &mut *tx).await?;
@@ -236,6 +242,7 @@ impl SpaceRepo for SqliteStore {
             "DELETE FROM space_integrations WHERE space_id = ?",
             "DELETE FROM space_hub WHERE space_id = ?",
             "DELETE FROM stray_units WHERE space_id = ?",
+            "DELETE FROM schedules WHERE space_id = ?",
             "DELETE FROM changes WHERE space_id = ?",
             "DELETE FROM outputs WHERE space_id = ?",
             "DELETE FROM deployments WHERE space_id = ?",

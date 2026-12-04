@@ -243,4 +243,17 @@ visibility = "all_users"
         assert!(refused(&format!("{head}[runtime]\npython = 3.13\n")).contains("python"));
         assert!(refused(&format!("{head}# {}\n", "x".repeat(MAX_SIZE))).contains("larger"));
     }
+
+    #[test]
+    fn the_job_table_holds_a_schedule() {
+        let text = "schema_version = 1\n[space]\nname = \"sales-report\"\ntype = \"quarto\"\n\
+                    [job]\nschedule = \"0 7 * * 1-5\"\ntimezone = \"Europe/Warsaw\"\n\
+                    missed = \"run_once\"\n";
+        let job = ProjectFile::parse(text).unwrap().settings().job;
+        assert_eq!(job.schedule.as_deref(), Some("0 7 * * 1-5"));
+        assert_eq!(job.timezone.as_deref(), Some("Europe/Warsaw"));
+        assert_eq!(job.missed, Some(crate::schedule::Missed::RunOnce));
+        let head = "schema_version = 1\n[space]\nname = \"a\"\ntype = \"quarto\"\n";
+        assert!(refused(&format!("{head}[job]\nmissed = \"always\"\n")).contains("always"));
+    }
 }
