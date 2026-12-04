@@ -917,6 +917,14 @@ the events and every answer the tests recorded).
   given, also when a deployment in between makes them need a restart,
   before any change starts; the request no longer answers `409` after
   starting the change.
+- A start that fails with an error that does not show that no unit was
+  made (any error but `run.failed`, such as a helper whose answer did not
+  come in time) counts as a unit of unknown state until its time limit
+  has surely ended it, also when the stop that follows finds nothing,
+  since the unit may appear afterwards; it is stopped again from time to
+  time, and the run is not tried again. Before, a stop that found nothing
+  counted as stopped and the run was tried again beside a unit that could
+  still appear.
 
 ### Not in this state
 

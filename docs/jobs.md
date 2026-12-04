@@ -246,10 +246,14 @@ this holds across a restart of the Hub. Its directory is removed by the hourly p
 once the unit has ended (see below).
 
 A start that the helper reports as failed may have made the unit all the
-same, for instance when its answer did not arrive in time. The Hub then
-stops the unit. If the stop is refused too, the unit counts for its space
-in the same way, and the run, `lost`, is not tried again; its message says
-so.
+same, for instance when its answer did not arrive in time, and the unit
+may appear only after that. Unless the error shows that nothing was made
+(`run.failed`, a program that could not be started at all), the Hub stops
+the unit, and stops it again from time to time; the unit counts for its
+space in the same way until its time limit has surely ended it, also when
+a stop finds nothing, and the run, `lost`, is not tried again; its
+message says so. A start refused with `run.failed` is tried again as
+`retries` says.
 
 ### Directories of runs that are left behind
 

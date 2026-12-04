@@ -340,8 +340,13 @@ holds at the moment of the request:
     could not stop that unit, until a later stop succeeds or the run's
     start, its time limit (the one it started with), the grace of a stop
     and a minute have passed, when the unit has surely ended; also the
-    unit of a start that reported an error and could not be stopped. This
-    is kept in the database, so it holds across a restart of the Hub.
+    unit of a start that reported an error that does not show that no
+    unit was made (any error but `run.failed`, such as a helper whose
+    answer did not come in time): that unit may appear only after the
+    Hub stopped it and found nothing, so it counts until that same bound
+    whatever a stop finds, the Hub stops it again from time to time, and
+    the run is not tried again. This is kept in the database, so it holds
+    across a restart of the Hub.
 
 **A limit of this: the wall clock.** The end of the time a unit of
 unknown state counts is a time of the wall clock, compared with the

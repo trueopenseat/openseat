@@ -481,6 +481,10 @@ pub trait Backend: Send + Sync + 'static {
     /// Starts one run of a job. The backend makes the run's directories,
     /// the working copy included, and gives the run its time limit. A run
     /// is started once.
+    ///
+    /// The error `run.failed` means that nothing was made, the run's
+    /// program could not be started at all; any other error may come after
+    /// the unit was made, or while it is being made.
     fn start_run(&self, spec: RunSpec) -> impl Future<Output = Result<RunRef>> + Send;
 
     /// What is known about a run: running, ended and how, never got to

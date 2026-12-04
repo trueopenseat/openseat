@@ -29,6 +29,7 @@ use openseat_types::plan::JobPlan;
 use openseat_types::settings::{
     Concurrency, EffectiveSettings, SettingsFor, SpaceSettings, resolve_for,
 };
+use openseat_types::spec::RunSpec;
 use openseat_types::spec::{OutputTree, RunEnd, RunStatus};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -197,6 +198,15 @@ fn cancelled_ending(ending: &Ending) -> Ending {
         exit_code: ending.exit_code,
         ..Ending::failed(ErrorCode::RunCancelled, message)
     }
+}
+
+/// Whether a backend's refusal to start a run shows that no unit was
+/// made: only `run.failed`, which every backend answers for a run it
+/// cannot start before it makes anything (an empty command). Any other
+/// error, such as a helper that did not answer in time, may come after
+/// the unit was made, or while it is still being made.
+fn start_made_nothing(error: &Error) -> bool {
+    error.code == ErrorCode::RunFailed
 }
 
 fn not_a_job(space: &Space) -> Error {
@@ -737,7 +747,7 @@ impl<S: Store + 'static> Deployer<S> {
                             .await
                             .ok()
                             .map(|context| context.settings.run_timeout.as_std());
-                        self.stray(&run, &target, timeout).await;
+                        self.stray(&run, &target, timeout, false).await;
                     }
                     let _ = inner.backend.finish_run(&target, false).await;
                     self.remove_run(&target).await;
@@ -957,7 +967,7 @@ impl<S: Store + 'static> Deployer<S> {
                     .await
                     .is_err()
                 {
-                    self.stray(&run, &target, None).await;
+                    self.stray(&run, &target, None, false).await;
                 }
                 let _ = inner.backend.finish_run(&target, false).await;
                 self.remove_run(&target).await;
@@ -977,20 +987,40 @@ impl<S: Store + 'static> Deployer<S> {
             self.conclude(&run, &context, ending, None).await;
             return;
         }
-        if fresh && let Err(error) = self.launch(&run, &target, &context).await {
+        let started = if fresh {
+            match self.launch(&run, &target, &context).await {
+                // Nothing was asked of the backend.
+                Err(error) => Err((error, true)),
+                Ok(spec) => match inner.backend.start_run(spec).await {
+                    Ok(_) => Ok(()),
+                    Err(error) => {
+                        let made_nothing = start_made_nothing(&error);
+                        Err((error, made_nothing))
+                    }
+                },
+            }
+        } else {
+            Ok(())
+        };
+        if let Err((error, made_nothing)) = started {
             // The unit may exist though the start reported an error, as
             // when the helper made it but its answer did not arrive in
-            // time: it is stopped, or, if that fails, counted as a unit of
-            // unknown state of its space, and the run is not tried again
+            // time, and it may appear only after a stop found nothing (M3
+            // of the fourth review). Unless the error shows that nothing
+            // was made, it is stopped, counted as a unit of unknown state
+            // of its space until its time limit has surely ended it, also
+            // when a stop finds nothing, and the run is not tried again
             // beside it.
-            let stopped = inner
-                .backend
-                .stop_run(&target, Duration::ZERO)
-                .await
-                .is_ok();
-            if !stopped {
-                self.stray(&run, &target, Some(context.settings.run_timeout.as_std()))
-                    .await;
+            let unknown = !made_nothing;
+            if unknown {
+                let _ = inner.backend.stop_run(&target, Duration::ZERO).await;
+                self.stray(
+                    &run,
+                    &target,
+                    Some(context.settings.run_timeout.as_std()),
+                    true,
+                )
+                .await;
             }
             self.remove_run(&target).await;
             // What the Hub or the host got wrong is not the bundle's
@@ -1000,14 +1030,15 @@ impl<S: Store + 'static> Deployer<S> {
                 _ => ErrorCode::RunLost,
             };
             let mut message = format!("the run could not be started: {}", error.message);
-            if !stopped {
+            if unknown {
                 message.push_str(
-                    "; its unit, if it exists, could not be stopped and may run until its \
-                     time limit, so the run is not tried again",
+                    "; the error does not show that no unit was made, so its unit, if it \
+                     exists, counts as a unit of unknown state until its time limit and is \
+                     stopped if it appears, and the run is not tried again",
                 );
             }
             let ending = Ending {
-                given_up: !stopped,
+                given_up: unknown,
                 ..Ending::failed(reason, message)
             };
             self.conclude(&run, &context, ending, None).await;
@@ -1175,8 +1206,13 @@ impl<S: Store + 'static> Deployer<S> {
             .stop_run(target, inner.config.runs.stop_grace)
             .await;
         if stopped.is_err() {
-            self.stray(run, target, Some(context.settings.run_timeout.as_std()))
-                .await;
+            self.stray(
+                run,
+                target,
+                Some(context.settings.run_timeout.as_std()),
+                false,
+            )
+            .await;
         }
         let _ = inner.backend.finish_run(target, false).await;
         self.remove_run(target).await;
@@ -1206,7 +1242,18 @@ impl<S: Store + 'static> Deployer<S> {
     /// `run_timeout`, or the longest one a space may set when neither is
     /// known), the grace of a stop and a margin. The record is in the
     /// database, so it holds across a restart of the Hub.
-    async fn stray(&self, run: &Run, target: &RunRef, run_timeout: Option<Duration>) {
+    ///
+    /// With `until_bound`, for a start that failed without showing that
+    /// no unit was made, a stop that succeeds does not end the record: the
+    /// unit may not exist yet, and a stop then finds nothing. It is
+    /// stopped again at each try until the bound.
+    async fn stray(
+        &self,
+        run: &Run,
+        target: &RunRef,
+        run_timeout: Option<Duration>,
+        until_bound: bool,
+    ) {
         let inner = &self.inner;
         let timeout = run
             .time_limit
@@ -1243,7 +1290,7 @@ impl<S: Store + 'static> Deployer<S> {
                     .backend
                     .stop_run(&target, inner.config.runs.stop_grace)
                     .await;
-                if stopped.is_ok() {
+                if stopped.is_ok() && !until_bound {
                     let _ = inner.store.delete_stray_unit(target.run_id).await;
                     return;
                 }
@@ -1252,7 +1299,8 @@ impl<S: Store + 'static> Deployer<S> {
         });
     }
 
-    async fn launch(&self, run: &Run, target: &RunRef, context: &Context) -> Result<()> {
+    /// Prepares a run's start and returns what to ask the backend for.
+    async fn launch(&self, run: &Run, target: &RunRef, context: &Context) -> Result<RunSpec> {
         let inner = &self.inner;
         inner
             .backend
@@ -1316,8 +1364,7 @@ impl<S: Store + 'static> Deployer<S> {
         if let Some(id) = context.version.environment_id {
             let _ = inner.store.touch_environment(id, self.now()).await;
         }
-        inner.backend.start_run(spec).await?;
-        Ok(())
+        Ok(spec)
     }
 
     /// How a run that was not cancelled ended, from what the backend

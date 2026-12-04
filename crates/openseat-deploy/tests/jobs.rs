@@ -1205,6 +1205,69 @@ async fn a_failed_start_whose_unit_cannot_be_stopped_counts_and_is_not_retried()
     );
 }
 
+/// A start that failed without showing that no unit was made, such as a
+/// helper whose answer did not come in time, counts as a unit of unknown
+/// state until its bound although a stop finds nothing, since the unit
+/// may appear afterwards, and is not tried again; a start refused before
+/// anything was made is tried again (M3 of the fourth review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_start_that_may_have_made_its_unit_counts_although_a_stop_finds_nothing() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nretries = 2\n").await;
+    hub.fake
+        .push_run_behaviour(RunBehaviour::StartFails(Error::new(
+            ErrorCode::IsolationProtectionMissing,
+            "cannot reach openseat-helper: it did not answer in time",
+        )));
+    let late = ended(&hub, request(&hub, space.id).await.id).await;
+    assert_eq!(late.state, RunState::Lost, "{late:?}");
+    let message = late.message.clone().unwrap_or_default();
+    assert!(message.contains("not tried again"), "{message}");
+    assert!(
+        hub.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::StopRun { run: id } if *id == late.id))
+    );
+    for _ in 0..200 {
+        tick(&hub).await;
+    }
+    let stray = hub.store.stray_units(space.id, hub.now()).await.unwrap();
+    assert_eq!(
+        stray.iter().map(|u| u.run_id).collect::<Vec<_>>(),
+        [late.id],
+        "{stray:?}"
+    );
+    assert_eq!(
+        stray[0].until,
+        late.started_at.unwrap() + 60 * 60_000 + 10_000 + 60_000
+    );
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 10).await.unwrap().len(),
+        1,
+        "the run is not tried again beside a unit that may appear"
+    );
+
+    // Refused before anything was made: tried again, nothing counts.
+    let other = script(&hub, "other", "[job]\nretries = 2\n").await;
+    hub.fake
+        .push_run_behaviour(RunBehaviour::StartFails(Error::new(
+            ErrorCode::RunFailed,
+            "the run command is empty",
+        )));
+    let refused = ended(&hub, request(&hub, other.id).await.id).await;
+    assert_eq!(refused.state, RunState::Failed, "{refused:?}");
+    let retry = runs_of(&hub, other.id, 2).await[0].clone();
+    assert_eq!(retry.retry_of, Some(refused.id));
+    assert!(
+        hub.store
+            .stray_units(other.id, hub.now())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_few_looks_that_find_nothing_out_after_the_time_limit_do_not_give_a_run_up() {
     let hub = Hub::new().await;
