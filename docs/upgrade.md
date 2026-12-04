@@ -207,6 +207,19 @@ What happens, and what the test checks:
     The way back is the backup taken before the upgrade: a Hub of an
     earlier release refuses a schema with the tenth migration. Mail still
     in the outbox at a downgrade is lost.
+    The eleventh migration, `0011_follow.sql`, adds to `sources` whether
+    the space follows it, the commit last tried with its tries, whether
+    that commit is given up, and why following stopped; to `deployments`
+    their trigger (`request` for every deployment of before); to `users`
+    the time of their last sign-in in person; and to `mail_outbox` the
+    commit of a mail about following. It only adds: no space follows its
+    source until someone sets it with `--follow`. No sign-in of before is
+    known, so following needs its source owner to have signed in once
+    since the upgrade, which turning it on does. The store's tests apply
+    it to a database of milestone 3a.2
+    (`a_database_of_milestone_3a2_follows_nothing_after_the_eleventh_migration`).
+    The way back is the backup taken before the upgrade: a Hub of an
+    earlier release refuses a schema with the eleventh migration.
 *   **The helper's protocol.** The Hub of stage 2b, milestone 3, speaks
     version 2 of the helper's protocol, which names each unit's Hub socket
     directory. The new helper answers a request of version 1 in version 1,

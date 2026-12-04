@@ -982,6 +982,70 @@ the events and every answer the tests recorded).
   names under the content domain. `docs/troubleshooting.md` has an entry
   for `pasta` refused its namespace.
 
+### Stage 3a, milestone 3: following a branch
+
+- A space can follow its Git source: `openseat source set ... --follow`
+  makes the Hub poll the ref and deploy each new commit with the account
+  of the person who set it, the source owner. Setting the source without
+  `--follow` turns it off; `openseat source unfollow` turns it off too,
+  and any collaborator may. See `docs/deploy-from-git.md`.
+- `[sources]` in `hub.toml`: `follow` (default `true`), `poll_interval`
+  (default `"5m"`, at least `"1m"`) and `follow_max_idle` (default
+  `"90d"`).
+- A task under the lease `scheduler` polls each followed source once per
+  interval, at a moment of it that depends on the space. Before each poll
+  it checks that the source owner is enabled and may deploy to the space,
+  has a working connection, and signed in in person within
+  `follow_max_idle`; otherwise following stops (`owner_lost_access`,
+  `connection_missing`, `owner_inactive`) and nothing is asked of the
+  service. A `403` or `429` holds that connection back for its
+  `Retry-After` (at most a day) or an hour; an hour without an answer
+  records `source.unreachable` once.
+- A new commit is recorded as tried, fetched by its id and deployed with
+  the trigger `follow`. A commit that fails for the bundle's or the
+  caller's fault is not tried again; for the operator's or the Hub's, up to
+  three tries. `source.follow_failed` records each failure, and the source
+  owner gets one mail about a commit given up when mail is on.
+- A rollback or a deployment of an upload turns following off
+  (`superseded`), and a followed deployment that reaches its start phase
+  after such a change ends `cancelled`. Following and an integration
+  attached as the owner's are never combined (`source.follow_owner_integration`);
+  a followed deployment never counts as the owner's approval.
+- The Hub records each user's last sign-in in person: a browser sign-in,
+  or a token of `openseat login`.
+- New error codes `source.follow_disabled` and
+  `source.follow_owner_integration` (`409`). New events
+  `source.follow_failed`, `source.follow_stopped` and `source.unreachable`.
+- Migration 11 (`0011_follow.sql`): the follow columns of `sources`,
+  `deployments.trigger`, `users.last_signin_at` and `mail_outbox.commit_id`.
+- API: `PUT .../source` takes `follow`; `DELETE
+  /api/v1/spaces/{name}/source/follow`; sources carry `follow`,
+  `tried_commit`, `tries`, `tried_given_up` and `stopped_reason`;
+  deployments and versions carry `trigger`.
+- CLI: `source set --follow`, `source unfollow`; `source show` shows
+  following; `versions` shows each version's commit and trigger;
+  `rollback` says when it turned following off.
+
+Departures from the specification:
+
+- The migration is the eleventh, not the eighth.
+- The try is recorded on the source before the fetch, and the deployment
+  is created afterwards only if the source still names the same person
+  and commit, not in one update: a fetch can take minutes, and the
+  deployment's row is made only once its bundle exists. The polled commit
+  is fetched by its id, so the commit deployed is the one recorded.
+- The source keeps `tried_given_up`, so that a commit given up for the
+  bundle's fault is told from one that may be tried again.
+- A followed deployment checks at its start phase that following still
+  names it, and otherwise ends `cancelled`; a cancelled followed
+  deployment is given up without a mail.
+- `openseat source unfollow` stops following with the reason
+  `unfollowed` and records `source.follow_stopped`.
+- An account with no sign-in recorded, as every account right after the
+  upgrade, counts as `owner_inactive`.
+- `Retry-After` is read in seconds only; a date counts as absent.
+- The CLI takes the space with `-s` as its other `source` commands do.
+
 ### Stage 3a, milestone 2: mail
 
 - The Hub mails people when a run of a script or a document ends. The

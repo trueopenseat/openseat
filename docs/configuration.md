@@ -404,6 +404,17 @@ with bursts of 20 per socket, five times that per space) are fixed.
 GitHub's addresses for the Hub's own tests. It is not for production, and
 `openseat-hub check` warns when it is set.
 
+## `[sources]`
+
+Following a branch of a space's Git source
+([deploy-from-git.md](./deploy-from-git.md#following-a-branch)).
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `follow` | boolean | `true` | Whether spaces may follow their source. With `false`, turning following on is refused with `source.follow_disabled`, and nothing is polled or stopped; sources that were followed stay so until it is `true` again. |
+| `poll_interval` | duration | `"5m"` | How often each followed source is polled. Less than `"1m"` is refused at start. |
+| `follow_max_idle` | duration | `"90d"` | Following stops (`owner_inactive`) when the person who turned it on has not signed in, in person, for longer than this. |
+
 ## `[email]`
 
 The mail server, for mail about runs. Without `host`, mail is off. See

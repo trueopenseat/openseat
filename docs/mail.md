@@ -113,6 +113,15 @@ that will be retried mails nobody; its last attempt does.
 
 A cancelled run mails nobody, nor does a firing that started no run.
 
+Besides runs, a space that follows its Git source mails its source owner
+once about a commit that following will not try again
+([deploy-from-git.md](./deploy-from-git.md#when-a-followed-commit-fails)),
+whatever the space's mail settings say. It goes only to that person, only
+while they are still the space's owner or one of its collaborators and
+have not switched mail off. It is exempt from the space's limit, counts
+against the Hub's, and is tried again and given up as a mail about a run
+is.
+
 ## Who receives it
 
 The run's end writes one row per entry into an outbox, in the same update

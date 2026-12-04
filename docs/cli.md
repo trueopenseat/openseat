@@ -276,7 +276,9 @@ with their reason codes, and changes.
 
 ### `openseat versions`
 
-List the versions of a space.
+List the versions of a space: for each, the commit it was fetched from, if
+any, and `BY`, `request` for a deployment a person asked for or `follow`
+for one that following a branch made.
 
 ### `openseat rollback`
 
@@ -294,7 +296,8 @@ openseat rollback 3
 | `--no-wait` | Return at once instead of waiting until the change has ended. |
 
 A rollback that changes or removes the space's schedule prints a line
-saying so.
+saying so. A rollback of a space that follows its Git source turns
+following off (`superseded`) and prints a line saying so.
 
 ### `openseat settings`
 
@@ -464,8 +467,14 @@ A space's Git source ([deploy-from-git.md](./deploy-from-git.md)).
 | Command | Meaning |
 | --- | --- |
 | `source show [-s <SPACE>]` | Show it. |
-| `source set [-s <SPACE>] --integration <NAME> --repository <REPO> --ref <REF> [--path <DIR>]` | Set it. Needs a sign-in with `openseat login` within the last 15 minutes and your connection to the integration. |
+| `source set [-s <SPACE>] --integration <NAME> --repository <REPO> --ref <REF> [--path <DIR>] [--follow]` | Set it. Needs a sign-in with `openseat login` within the last 15 minutes and your connection to the integration. With `--follow`, the space deploys each new commit of the ref with your account; without it, following is off. |
+| `source unfollow [-s <SPACE>]` | Turn following off. Any collaborator may. |
 | `source clear [-s <SPACE>]` | Remove it. |
+
+`source show` also says whether the space follows the source, why
+following stopped, and the commit last tried with its tries. Whoever can
+push to a followed ref can deploy the space; see
+[deploy-from-git.md](./deploy-from-git.md#following-a-branch).
 
 `openseat deploy --from-source [--space <SPACE>]` deploys the source. The
 CLI shows it, and asks first only if someone else set it since you last
