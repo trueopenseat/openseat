@@ -196,6 +196,28 @@ impl StartLimiter {
             max.saturating_mul(PREFIX_FACTOR),
         )
     }
+
+    /// Whether `addr` has used its `max` within `window` at `now`, as
+    /// [`StartLimiter::allow`] would refuse it, without counting anything.
+    pub(crate) fn spent(&self, addr: IpAddr, now: Millis, window: Millis, max: u32) -> bool {
+        let counts = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let live = |entry: Option<&(Millis, u32)>, max: u32| {
+            entry.is_some_and(|(started, count)| {
+                now >= *started && now.saturating_sub(*started) < window && *count >= max
+            })
+        };
+        let key = client_net(addr);
+        if counts.by_net.contains_key(&key) {
+            return live(counts.by_net.get(&key), max);
+        }
+        live(
+            counts.by_prefix.get(&client_prefix(addr)),
+            max.saturating_mul(PREFIX_FACTOR),
+        )
+    }
 }
 
 /// Caps the events of refused responses of each provider: at most `max`
@@ -339,6 +361,24 @@ mod tests {
         assert!(limiter.allow(addr("192.0.2.1"), 2000, 60_000, 3));
         assert!(!limiter.allow(a, 60_999, 60_000, 3));
         assert!(limiter.allow(a, 61_000, 60_000, 3));
+    }
+
+    #[test]
+    fn whether_an_address_has_spent_its_starts_is_read_without_counting() {
+        let limiter = StartLimiter::default();
+        let a = addr("2001:db8::1");
+        assert!(!limiter.spent(a, 1000, 60_000, 2));
+        assert!(limiter.allow(a, 1000, 60_000, 2));
+        // Reading counts nothing.
+        for _ in 0..5 {
+            assert!(!limiter.spent(a, 1000, 60_000, 2));
+        }
+        assert!(limiter.allow(a, 1000, 60_000, 2));
+        assert!(limiter.spent(a, 1000, 60_000, 2));
+        assert!(limiter.spent(addr("2001:db8::2"), 2000, 60_000, 2));
+        assert!(!limiter.spent(addr("192.0.2.1"), 2000, 60_000, 2));
+        // Once the window has passed, the address has its starts again.
+        assert!(!limiter.spent(a, 61_000, 60_000, 2));
     }
 
     #[test]

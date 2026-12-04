@@ -42,6 +42,7 @@ fn viewer(name: &str, groups: &[&str]) -> Viewer {
             id: ContentSessionId::new(),
             scope: SessionScope::Host,
         },
+        ends_at: None,
     }
 }
 

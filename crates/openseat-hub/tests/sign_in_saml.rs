@@ -17,16 +17,19 @@ use openseat_auth::Clock;
 use openseat_auth::accounts::StartCookie;
 use openseat_auth::device::DeviceDecision;
 use openseat_auth::saml::{Mapping, ServiceProviderAddresses, Setup, SubjectSource, Tracker};
-use openseat_auth::saml_flow::{AcsPost, WAITING_IN_ALL, WAITING_PER_NET, refusal_reason};
+use openseat_auth::saml_flow::{
+    AcsPost, BUSY_RETRY_SECONDS, REFUSALS_PER_REQUEST, REFUSED_POSTS_PER_WINDOW, WAITING_CAPS,
+    WAITING_IN_ALL, WAITING_PER_NET, WAITING_PER_PREFIX, refusal_reason,
+};
 use openseat_hub::api::{self, Ctx};
 use openseat_hub::startup;
 use openseat_hub::state::App;
-use openseat_store::model::SamlRequest;
-use openseat_store::model::ServerRole;
+use openseat_store::model::{SamlRequest, ServerRole, Session, User};
 use openseat_store::repo::{EventRepo, GroupRepo, ProviderRepo, SamlRepo, SessionRepo, UserRepo};
 use openseat_types::api::device::DeviceRequest;
 use openseat_types::api::tokens::TokenScope;
 use openseat_types::config::HubConfig;
+use openseat_types::id::{SessionId, UserId};
 use std::io::Read;
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
@@ -152,6 +155,7 @@ struct Answer {
     location: Option<String>,
     cache_control: Option<String>,
     content_type: Option<String>,
+    retry_after: Option<String>,
     body: String,
 }
 
@@ -299,16 +303,15 @@ impl Hub {
             reauth_device,
             reauth_user,
             client_net: "test".to_owned(),
+            client_prefix: "test".to_owned(),
             created_at: started,
             expires_at: started + 10 * MINUTE,
         };
-        assert!(
-            self.app
-                .store
-                .insert_saml_request(&row, WAITING_PER_NET, WAITING_IN_ALL)
-                .await
-                .unwrap()
-        );
+        self.app
+            .store
+            .insert_saml_request(&row, WAITING_CAPS)
+            .await
+            .unwrap();
         Waiting { key, nonce }
     }
 
@@ -342,6 +345,7 @@ impl Hub {
             location: header(header::LOCATION),
             cache_control: header(header::CACHE_CONTROL),
             content_type: header(header::CONTENT_TYPE),
+            retry_after: header(header::RETRY_AFTER),
             body: String::from_utf8_lossy(&body.collect().await.unwrap().to_bytes()).into_owned(),
         }
     }
@@ -379,6 +383,21 @@ impl Hub {
         https: bool,
         from: IpAddr,
     ) -> Option<String> {
+        self.refusal_with(xml, relay_state, cookie_header, None, https, from)
+            .await
+    }
+
+    /// As [`Hub::refusal`], from a browser that also sends the session
+    /// cookie `session`.
+    async fn refusal_with(
+        &self,
+        xml: &[u8],
+        relay_state: &str,
+        cookie_header: &str,
+        session: Option<&str>,
+        https: bool,
+        from: IpAddr,
+    ) -> Option<String> {
         let encoded = STANDARD.encode(xml);
         let got = self
             .app
@@ -389,7 +408,7 @@ impl Hub {
                 relay_state,
                 cookie_header,
                 https,
-                session: None,
+                session,
                 client_addr: from,
             })
             .await;
@@ -397,6 +416,22 @@ impl Hub {
             Ok(_) => None,
             Err(e) => Some(refusal_reason(&e).unwrap_or(e.code.as_str()).to_owned()),
         }
+    }
+
+    /// Starts a sign-in from `from` and gives its key.
+    async fn start_from(&self, from: IpAddr) -> String {
+        let answer = self.get("/auth/signin/corp", from).await;
+        assert_eq!(answer.status, StatusCode::FOUND, "{}", answer.body);
+        let [cookie] = &answer.set_cookies[..] else {
+            panic!("{:?}", answer.set_cookies);
+        };
+        let (name, _) = cookie.split_once('=').unwrap();
+        name.strip_prefix(SAML_COOKIE).unwrap().to_owned()
+    }
+
+    /// Whether a sign-in with this key waits.
+    async fn waits(&self, key: &str) -> bool {
+        self.app.store.saml_request(key).await.unwrap().is_some()
     }
 
     /// How many sessions sign-ins made for the user `name`.
@@ -608,6 +643,25 @@ async fn a_hub_without_saml_has_no_saml_addresses() {
     }
 }
 
+/// A post to the address of an id that is no SAML provider's is answered
+/// before its body is read: a body that never ends gets its `404`.
+#[tokio::test]
+async fn a_post_for_another_id_is_answered_before_its_body_is_read() {
+    let hub = Hub::start(Subject::NameId).await;
+    let endless = futures_util::stream::pending::<Result<Vec<u8>, std::io::Error>>();
+    let request = Request::post("/auth/saml/other/acs")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from_stream(endless))
+        .unwrap();
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        hub.send(request, client(1), true),
+    )
+    .await
+    .expect("the body was waited for");
+    assert_eq!(answer.status, StatusCode::NOT_FOUND, "{}", answer.body);
+}
+
 #[tokio::test]
 async fn a_post_not_bound_to_this_browser_is_refused_before_it_is_read() {
     let hub = Hub::start(Subject::NameId).await;
@@ -714,7 +768,6 @@ async fn a_sign_in_waits_ten_minutes() {
 #[tokio::test]
 async fn the_attack_set_is_refused_through_the_hub() {
     let hub = Hub::start(Subject::NameId).await;
-    let waiting = hub.waiting().await;
     let cases = String::from_utf8(read_fixture("cases/cases.tsv")).unwrap();
     let mut n = 0u8;
     for line in cases.lines().filter(|l| !l.starts_with('#')) {
@@ -723,6 +776,8 @@ async fn the_attack_set_is_refused_through_the_hub() {
             continue;
         };
         n += 1;
+        // A sign-in of its own: three refused responses end one.
+        let waiting = hub.waiting().await;
         let xml = read_fixture(&format!("cases/{case}.xml"));
         let reason = hub
             .refusal(&xml, &waiting.key, &waiting.cookie(), true, client(n))
@@ -744,6 +799,7 @@ async fn the_attack_set_is_refused_through_the_hub() {
     );
     assert_eq!(hub.sign_ins_of("member").await, 0);
     // The binding still holds, and the real response is taken.
+    let waiting = hub.waiting().await;
     assert_eq!(
         hub.refusal(
             &hub_case("hub-mapping"),
@@ -829,13 +885,24 @@ async fn an_assertion_and_a_request_are_used_once() {
         )
         .await;
     assert_eq!(reason.as_deref(), Some("no_request"));
-    // The refused replay left its waiting sign-in; another assertion
-    // finishes it.
+    // The replay used up its waiting sign-in too: a request gives one
+    // use, whatever comes. Another sign-in takes another assertion.
     let reason = hub
         .refusal(
             &hub_case("hub-second-assertion-id"),
             &second.key,
             &second.cookie(),
+            true,
+            client(1),
+        )
+        .await;
+    assert_eq!(reason.as_deref(), Some("no_request"));
+    let third = hub.waiting().await;
+    let reason = hub
+        .refusal(
+            &hub_case("hub-second-assertion-id"),
+            &third.key,
+            &third.cookie(),
             true,
             client(1),
         )
@@ -877,6 +944,26 @@ async fn of_two_copies_posted_at_once_one_signs_in() {
     assert_eq!(hub.sign_ins_of("member").await, 3);
 }
 
+/// Two copies posted at once before the account exists: the sign-in is
+/// claimed before the account work, so only one creates the account and
+/// the other is refused as a sign-in already used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_copies_only_the_one_that_claims_the_sign_in_makes_the_account() {
+    let hub = Hub::start(Subject::NameId).await;
+    let waiting = hub.waiting().await;
+    let xml = hub_case("hub-mapping");
+    let cookie = waiting.cookie();
+    let (a, b) = tokio::join!(
+        hub.refusal(&xml, &waiting.key, &cookie, true, client(10)),
+        hub.refusal(&xml, &waiting.key, &cookie, true, client(20)),
+    );
+    let mut reasons = [a, b];
+    reasons.sort();
+    assert_eq!(reasons, [None, Some("no_request".to_owned())]);
+    assert_eq!(hub.events("user.created").await.len(), 1);
+    assert_eq!(hub.sign_ins_of("member").await, 1);
+}
+
 #[tokio::test]
 async fn two_tabs_both_finish() {
     let hub = Hub::start(Subject::NameId).await;
@@ -892,55 +979,98 @@ async fn two_tabs_both_finish() {
     assert_eq!(hub.sign_ins_of("member").await, 2);
 }
 
+/// An address at its cap makes room with its own oldest waiting sign-in:
+/// an office behind one address, or a page of another site that starts
+/// sign-ins in a person's browser, does not keep anyone out.
 #[tokio::test]
-async fn waiting_sign_ins_are_capped() {
+async fn an_address_at_its_cap_makes_room_with_its_oldest() {
     let hub = Hub::start(Subject::NameId).await;
-    for _ in 0..WAITING_PER_NET {
-        let answer = hub.get("/auth/signin/corp", client(1)).await;
-        assert_eq!(answer.status, StatusCode::FOUND, "{}", answer.body);
+    let mut keys = Vec::new();
+    for n in 0..i64::from(WAITING_PER_NET) {
+        hub.set_time(NOW + n);
+        keys.push(hub.start_from(client(1)).await);
     }
-    let eleventh = hub.get("/auth/signin/corp", client(1)).await;
-    assert_eq!(eleventh.status, StatusCode::TOO_MANY_REQUESTS);
-    assert!(eleventh.body.contains("auth.throttled"));
-    assert!(eleventh.set_cookies.is_empty());
-    // Another address may start.
-    let answer = hub.get("/auth/signin/corp", client(2)).await;
-    assert_eq!(answer.status, StatusCode::FOUND, "{}", answer.body);
-    // The cap of all waiting sign-ins: fill it from many addresses.
-    let already = WAITING_PER_NET + 1;
-    for i in 0..WAITING_IN_ALL - already {
-        let row = SamlRequest {
-            key: format!("{i:0>22}"),
-            provider_id: PROVIDER.to_owned(),
-            nonce_hash: openseat_secrets::token_hash("unused"),
-            request_id: REQUEST.to_owned(),
-            tracker: vec![1],
-            return_to: "/".to_owned(),
-            fresh: false,
-            reauth_device: None,
-            reauth_user: None,
-            client_net: format!("net-{}", i / WAITING_PER_NET),
-            created_at: NOW,
-            expires_at: NOW + 10 * MINUTE,
-        };
-        assert!(
-            hub.app
-                .store
-                .insert_saml_request(&row, WAITING_PER_NET, WAITING_IN_ALL)
-                .await
-                .unwrap()
-        );
+    hub.set_time(NOW + 1000);
+    let latest = hub.start_from(client(1)).await;
+    assert!(hub.waits(&latest).await);
+    assert!(!hub.waits(&keys[0]).await, "the oldest made room");
+    assert!(hub.waits(&keys[1]).await);
+    // Another address keeps its own.
+    let other = hub.start_from(client(2)).await;
+    hub.start_from(client(1)).await;
+    assert!(hub.waits(&other).await);
+    assert!(!hub.waits(&keys[1]).await);
+}
+
+/// The networks of one holder, a /48 of IPv6, share one cap: their 65,536
+/// /64s do not get a share each.
+#[tokio::test]
+async fn the_addresses_of_one_wide_network_share_a_cap() {
+    let hub = Hub::start(Subject::NameId).await;
+    let in_48 = |n: u16| IpAddr::from([0x2001, 0xdb8, 1, n, 0, 0, 0, 1]);
+    let mut keys = Vec::new();
+    for n in 0..u16::try_from(WAITING_PER_PREFIX).unwrap() {
+        hub.set_time(NOW + i64::from(n));
+        keys.push(hub.start_from(in_48(n)).await);
     }
-    let full = hub.get("/auth/signin/corp", client(3)).await;
-    assert_eq!(full.status, StatusCode::TOO_MANY_REQUESTS);
-    // Ten minutes later they have expired.
+    hub.set_time(NOW + 1000);
+    let latest = hub.start_from(in_48(0xffff)).await;
+    assert!(hub.waits(&latest).await);
+    assert!(!hub.waits(&keys[0]).await, "the network's oldest made room");
+    assert!(hub.waits(&keys[1]).await);
+    // Another /48 is another holder.
+    let other = hub
+        .start_from(IpAddr::from([0x2001, 0xdb8, 2, 0, 0, 0, 0, 1]))
+        .await;
+    assert!(hub.waits(&other).await);
+    assert!(hub.waits(&keys[1]).await);
+}
+
+/// When every place is taken, the network with the most waiting sign-ins
+/// makes room: a flood from a few networks cannot lock others out.
+#[tokio::test]
+async fn a_full_table_makes_room_from_the_most_crowded_network() {
+    let hub = Hub::start(Subject::NameId).await;
+    let victim = hub.start_from(client(9)).await;
+    // The rest from a few networks, all later than the victim's.
+    let row = |i: u32| SamlRequest {
+        key: format!("{i:0>22}"),
+        provider_id: PROVIDER.to_owned(),
+        nonce_hash: openseat_secrets::token_hash("unused"),
+        request_id: REQUEST.to_owned(),
+        tracker: vec![1],
+        return_to: "/".to_owned(),
+        fresh: false,
+        reauth_device: None,
+        reauth_user: None,
+        client_net: format!("net-{}", i / 50),
+        client_prefix: format!("flood-{}", i / WAITING_PER_PREFIX),
+        created_at: NOW + 1,
+        expires_at: NOW + 1 + 10 * MINUTE,
+    };
+    for i in 0..WAITING_IN_ALL - 1 {
+        let evicted = hub
+            .app
+            .store
+            .insert_saml_request(&row(i), WAITING_CAPS)
+            .await
+            .unwrap();
+        assert_eq!(evicted, 0, "{i}");
+    }
+    hub.set_time(NOW + 2);
+    let newcomer = hub.start_from(client(3)).await;
+    assert!(hub.waits(&newcomer).await);
+    assert!(hub.waits(&victim).await, "the oldest, alone in its network");
+    assert!(!hub.waits(&row(0).key).await, "the flood made room");
+    assert!(hub.waits(&row(1).key).await);
+    // Ten minutes later they have all expired.
     hub.set_time(NOW + 10 * MINUTE + SECOND);
     let answer = hub.get("/auth/signin/corp", client(3)).await;
     assert_eq!(answer.status, StatusCode::FOUND, "{}", answer.body);
 }
 
 #[tokio::test]
-async fn posts_are_limited_and_their_refusals_capped_in_the_log() {
+async fn posts_refused_before_the_cookie_are_limited_and_their_refusals_capped_in_the_log() {
     let hub = Hub::start(Subject::NameId).await;
     let form = acs_form(b"<junk/>", "not-a-key");
     // Fifty refusals from two addresses within a minute.
@@ -956,24 +1086,100 @@ async fn posts_are_limited_and_their_refusals_capped_in_the_log() {
             .await
             .is_empty()
     );
-    // Of one address the 31st post within the minute is refused unread.
-    for _ in 0..5 {
-        hub.post_form(form.clone(), &[], client(1)).await;
+    // Of one address the post after its refusals of the minute is turned
+    // away unread.
+    for _ in 25..REFUSED_POSTS_PER_WINDOW {
+        let answer = hub.post_form(form.clone(), &[], client(1)).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST);
     }
     let throttled = hub.post_form(form.clone(), &[], client(1)).await;
     assert_eq!(throttled.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(throttled.body.contains("auth.throttled"));
+    // A browser that holds the cookie of its sign-in is still served: a
+    // page of another site that posts junk cannot keep its response out.
+    let waiting = hub.waiting().await;
+    let answer = hub
+        .post(&hub_case("hub-mapping"), &waiting, client(1))
+        .await;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
     // The count of what was held back is recorded once the minute passed:
-    // 55 refusals, ten of them recorded. A post refused unread for the
-    // limit is no refusal of the provider's.
+    // 145 refusals, ten of them recorded. A post turned away unread is no
+    // refusal of the provider's.
     hub.set_time(NOW + MINUTE + SECOND);
     hub.app.auth.sweep().await.unwrap();
     let held = hub.events("sign_in.provider_refused_suppressed").await;
     assert_eq!(held.len(), 1, "{held:?}");
-    assert_eq!(held[0]["count"], 45);
+    assert_eq!(held[0]["count"], 135);
     assert_eq!(held[0]["provider"], PROVIDER);
     // A new minute: posts are taken again.
     let answer = hub.post_form(form, &[], client(1)).await;
     assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+}
+
+/// Refused responses that came with the browser's cookie count against
+/// their sign-in, which goes after a few, and not against the address.
+#[tokio::test]
+async fn a_sign_in_ends_after_three_refused_responses_with_its_cookie() {
+    let hub = Hub::start(Subject::NameId).await;
+    let waiting = hub.waiting().await;
+    for n in 0..REFUSALS_PER_REQUEST {
+        assert!(hub.waits(&waiting.key).await, "{n}");
+        let answer = hub.post(b"<junk/>", &waiting, client(5)).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
+    }
+    assert!(!hub.waits(&waiting.key).await);
+    let reason = hub
+        .refusal(
+            &hub_case("hub-mapping"),
+            &waiting.key,
+            &waiting.cookie(),
+            true,
+            client(5),
+        )
+        .await;
+    assert_eq!(reason.as_deref(), Some("no_request"));
+    // More of them than the address may make in a minute before the
+    // cookie: still no limit on the address.
+    let rounds = REFUSED_POSTS_PER_WINDOW / REFUSALS_PER_REQUEST + 1;
+    for _ in 0..rounds {
+        let waiting = hub.waiting().await;
+        for _ in 0..REFUSALS_PER_REQUEST {
+            let answer = hub.post(b"<junk/>", &waiting, client(5)).await;
+            assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
+        }
+    }
+    let unbound = hub
+        .post_form(acs_form(b"<junk/>", "not-a-key"), &[], client(5))
+        .await;
+    assert_eq!(unbound.status, StatusCode::BAD_REQUEST, "{}", unbound.body);
+}
+
+/// Few responses are checked at one time; a post that finds no turn in
+/// time is told to come back, and nothing is counted against it.
+#[tokio::test]
+async fn a_post_that_finds_no_turn_is_answered_503() {
+    let hub = Hub::start(Subject::NameId).await;
+    let waiting = hub.waiting().await;
+    let held = hub.app.auth.hold_saml_checks(8).await;
+    for _ in 0..REFUSALS_PER_REQUEST {
+        let answer = hub
+            .post(&hub_case("hub-mapping"), &waiting, client(1))
+            .await;
+        assert_eq!(
+            answer.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            answer.body
+        );
+        assert!(answer.set_cookies.is_empty());
+        let retry = answer.retry_after.as_deref();
+        assert_eq!(retry, Some(BUSY_RETRY_SECONDS.to_string().as_str()));
+    }
+    drop(held);
+    let answer = hub
+        .post(&hub_case("hub-mapping"), &waiting, client(1))
+        .await;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
 }
 
 #[tokio::test]
@@ -1156,6 +1362,134 @@ async fn the_admin_scope_is_granted_after_a_new_sign_in_as_the_same_person() {
     let approved = hub.events("device.approved").await;
     assert_eq!(approved.len(), 1);
     assert_eq!(approved[0]["scopes"][0], "admin");
+}
+
+/// A device code for the `admin` scope, approved by the account of
+/// `session`, which is sent to sign in again: the waiting sign-in that
+/// names the code and the account.
+async fn approval_of(hub: &Hub, session: &str) -> Waiting {
+    let request = DeviceRequest {
+        label: "test".to_owned(),
+        scopes: Some(vec![TokenScope::Admin]),
+    };
+    let device = hub
+        .app
+        .auth
+        .device_start(&request, client(1))
+        .await
+        .unwrap();
+    let principal = hub
+        .app
+        .auth
+        .authenticate_session(session, Some(client(1)))
+        .await
+        .unwrap();
+    let decision = hub
+        .app
+        .auth
+        .device_decide(&principal, &device.user_code, true, None, client(1))
+        .await
+        .unwrap();
+    let DeviceDecision::SignInAgain(start) = decision else {
+        panic!("not sent to the provider");
+    };
+    let StartCookie::Saml { key, .. } = &start.cookie else {
+        panic!("not a SAML start");
+    };
+    let row = hub.app.store.saml_request(key).await.unwrap().unwrap();
+    let purpose = Purpose {
+        force: true,
+        fresh: false,
+        reauth: Some((row.reauth_device.unwrap(), row.reauth_user.unwrap())),
+    };
+    hub.waiting_of(PROVIDER, purpose).await
+}
+
+/// Stores a session of `user` that ends at `expires_at`, and gives the
+/// value of its cookie.
+async fn session_of(hub: &Hub, user: &User, expires_at: i64) -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).unwrap();
+    let value = URL_SAFE_NO_PAD.encode(bytes);
+    let session = Session {
+        id: SessionId::new(),
+        created_at: NOW - MINUTE,
+        updated_at: NOW - MINUTE,
+        revision: 1,
+        user_id: user.id,
+        value_hash: openseat_secrets::token_hash(&value),
+        expires_at,
+        last_seen_at: NOW - MINUTE,
+        signed_in_at: Some(NOW - MINUTE),
+        not_after: None,
+    };
+    hub.app.store.insert_session(&session).await.unwrap();
+    value
+}
+
+/// A provider of the same site sends the session cookie with its post.
+/// The account approving is the one the waiting sign-in names: an expired
+/// session cookie does not matter, a live one of another account refuses.
+#[tokio::test]
+async fn an_admin_approval_takes_the_account_its_sign_in_names() {
+    let hub = Hub::start(Subject::NameId).await;
+    let session = hub.sign_in().await;
+    let mut member = hub.app.store.user_by_name("member").await.unwrap().unwrap();
+    member.role = ServerRole::Admin;
+    hub.app.store.update_user(&member).await.unwrap();
+    let mut other = member.clone();
+    other.id = UserId::new();
+    other.name = "other".to_owned();
+    other.role = ServerRole::Viewer;
+    hub.app.store.insert_user(&other).await.unwrap();
+    let approved = || async { hub.events("device.approved").await.len() };
+
+    // With an expired session cookie of the same account: approved.
+    let expired = session_of(&hub, &member, NOW - SECOND).await;
+    let waiting = approval_of(&hub, &session).await;
+    let reason = hub
+        .refusal_with(
+            &hub_case("hub-second-assertion-id"),
+            &waiting.key,
+            &waiting.cookie(),
+            Some(&expired),
+            true,
+            client(1),
+        )
+        .await;
+    assert_eq!(reason, None);
+    assert_eq!(approved().await, 1);
+
+    // With a live session of another account: refused, nothing granted.
+    let others = session_of(&hub, &other, NOW + MINUTE).await;
+    let waiting = approval_of(&hub, &session).await;
+    let reason = hub
+        .refusal_with(
+            &hub_case("hub-later-no-groups"),
+            &waiting.key,
+            &waiting.cookie(),
+            Some(&others),
+            true,
+            client(1),
+        )
+        .await;
+    assert_eq!(reason.as_deref(), Some("auth.forbidden"));
+    assert_eq!(approved().await, 1);
+
+    // With the live session of the same account: approved.
+    let waiting = approval_of(&hub, &session).await;
+    let reason = hub
+        .refusal_with(
+            &hub_case("hub-later-empty-groups"),
+            &waiting.key,
+            &waiting.cookie(),
+            Some(&session),
+            true,
+            client(1),
+        )
+        .await;
+    assert_eq!(reason, None);
+    assert_eq!(approved().await, 2);
 }
 
 /// The database recorded another entity id for `corp`: the provider's

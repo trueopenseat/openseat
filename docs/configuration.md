@@ -352,7 +352,7 @@ accounts only.
 | --- | --- | --- | --- |
 | `id` | text | required | The provider's fixed name at the Hub: 1 to 32 lower-case letters, digits and `-`, starting with a letter; not `local`. It is part of the redirect address `https://<hub_host>/auth/callback/<id>` and is recorded with every identity. Never reuse it for another provider. |
 | `name` | text | required | Shown on the sign-in page. 1 to 100 characters. |
-| `type` | text | required | `"oidc"`, `"oauth2"`, or `"pam"` for the accounts of the Hub's own host (see below). |
+| `type` | text | required | `"oidc"`, `"oauth2"`, `"saml"` for a SAML identity provider, or `"pam"` for the accounts of the Hub's own host (see below). |
 | `issuer` | URL | required for `oidc` | The issuer. The Hub reads `<issuer>/.well-known/openid-configuration`; the issuer named there must be this value exactly. Not used by `oauth2`. |
 | `authorize_url`, `token_url`, `userinfo_url` | URL | required for `oauth2` | The three addresses of a service without OIDC. Not used by `oidc`. |
 | `client_id` | text | required for `oidc` and `oauth2`; not for `saml` or `pam` | The client id registered at the provider. |
@@ -376,6 +376,23 @@ recorded for its id (for `oauth2`: whose `token_url` or `userinfo_url`
 differs), or whose `group_map` names a Hub group of another
 source is not used: the Hub starts without it and logs a warning.
 `openseat-hub check` reports each provider.
+
+#### A provider of type `saml`
+
+A SAML identity provider (see [sign-in.md](./sign-in.md#saml)). It takes
+`id`, `name`, `create_accounts`, `default_role` and `group_map` as above,
+and these keys of its own; the keys of `oidc` and `oauth2` are refused.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `idp_metadata_file` | path | required | The provider's metadata, read at start. It and its directory must belong to root or to the Hub's user and be writable by nobody else. A symbolic link is refused. |
+| `subject` | text | `"name_id"` | Where the user's fixed identifier is: `"name_id"`, which must then be persistent, or the name of an attribute that never changes. |
+| `username_attribute` | text | none: the subject | The attribute a created account's user name is made from. |
+| `email_attribute`, `display_name_attribute`, `groups_attribute` | text | none | Attribute names. |
+| `trust_email` | boolean | `false` | Whether the e-mail attribute counts as verified, so that the Hub sends mail to it. |
+
+The Hub must be served over HTTPS. Register it at the provider with the
+metadata it serves at `https://<hub_host>/auth/saml/<id>/metadata`.
 
 #### A provider of type `pam`
 

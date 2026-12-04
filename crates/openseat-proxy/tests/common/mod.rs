@@ -591,6 +591,7 @@ impl Access {
             name: name.to_owned(),
             groups: vec!["data-science".to_owned(), "finance".to_owned()],
             credential,
+            ends_at: None,
         }
     }
 
@@ -623,6 +624,15 @@ impl Access {
             .unwrap()
             .insert(value.clone(), Self::viewer(user, name, credential));
         value
+    }
+
+    /// Sets when the content session or token with this value ends.
+    pub fn set_end(&self, value: &str, ends_at: i64) {
+        for table in [&self.sessions, &self.tokens] {
+            if let Some(viewer) = table.lock().unwrap().get_mut(value) {
+                viewer.ends_at = Some(ends_at);
+            }
+        }
     }
 
     pub fn token_for(&self, user: UserId, name: &str) -> String {

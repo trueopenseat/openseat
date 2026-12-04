@@ -357,8 +357,11 @@ pub(crate) struct Inner<S> {
     pub(crate) providers: Vec<Arc<External>>,
     /// Counts the sign-ins each client address starts at a provider.
     pub(crate) starts: limit::StartLimiter,
-    /// Counts the SAML responses each client address posts.
+    /// Counts the SAML responses each client address posts that are
+    /// refused before the browser's cookie is checked.
     pub(crate) acs_posts: limit::StartLimiter,
+    /// The turns to check a SAML response.
+    pub(crate) saml_checks: Arc<tokio::sync::Semaphore>,
     /// Caps the events of refused SAML responses.
     pub(crate) refusal_events: limit::EventCap,
     /// What the cap on waiting device codes did.
@@ -421,6 +424,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 providers,
                 starts: limit::StartLimiter::default(),
                 acs_posts: limit::StartLimiter::default(),
+                saml_checks: Arc::new(tokio::sync::Semaphore::new(saml_flow::CHECKS_AT_ONCE)),
                 refusal_events: limit::EventCap::default(),
                 evictions: device::Evictions::default(),
                 pam,

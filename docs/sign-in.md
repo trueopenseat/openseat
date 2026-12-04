@@ -421,6 +421,60 @@ plain HTTP on this machine). These are covered against the test provider
 only. Plain OAuth 2.0 (`type = "oauth2"`) was not tried against any real
 service.
 
+## SAML
+
+A provider of `type = "saml"` signs people in through a SAML identity
+provider; its keys are in
+[configuration.md](./configuration.md#a-provider-of-type-saml). A full
+guide follows with the next release. What the Hub does:
+
+*   **The binding to the browser.** A sign-in starts at the Hub, which
+    stores it as a waiting sign-in under a random key, sends the key to the
+    provider as `RelayState`, and gives the browser a random value in the
+    cookie `__Host-openseat_saml_<key>`. A response is read only when it
+    comes with that cookie. This relies on the browser enforcing the
+    `__Host-` prefix: such a cookie is taken only from the Hub's own host,
+    with `Secure`, `Path=/` and no `Domain`, so a space on a sibling host
+    cannot plant one. Current browsers enforce it; a browser that does not
+    is not protected against a sign-in planted by such a space.
+*   **Waiting sign-ins.** At most 100 wait for one client address (an IPv6
+    address with its /64), 200 for one wider network (a /24 of IPv4, a /48
+    of IPv6), and 10,000 in all, for ten minutes each. A start beyond a cap
+    is not refused: it takes the place of the oldest waiting sign-in of the
+    address, else of the network, else of the network with the most.
+*   **Responses.** A post refused before the cookie is checked (a
+    `RelayState` that is no key, no waiting sign-in, no cookie or the wrong
+    one) counts against its address: after 120 in a minute, such posts get
+    `auth.throttled` until the minute has passed. A browser that sends the
+    cookie of the sign-in it names is still served. A response that came
+    with the cookie and is refused counts against its sign-in, which is
+    deleted after three. At most eight responses are checked at one time;
+    a post that finds no turn within two seconds gets `503`
+    `auth.provider_unavailable` with `Retry-After: 5`, and nothing is
+    counted against it. A sign-in is used once: of two responses posted
+    for it at once, the first takes it and the other is refused.
+*   **The session.** A session made from an assertion ends at its
+    `SessionNotOnOrAfter`, if that is earlier than the Hub's own end. Keys
+    for Posit Connect's clients made on the account page, and tokens of
+    `openseat login` (the device flow), keep their own lifetimes: they do
+    not end with the session that made them. Revoke them with `openseat
+    tokens revoke` when the person leaves.
+*   **The `admin` scope.** The device page sends the person to the
+    provider again, with `ForceAuthn`. The account that approves is the one
+    the waiting sign-in names. A session cookie that the post may carry
+    when the provider is on the same site does not matter when it has
+    expired; a live one of another account refuses the approval.
+
+### WebSockets end with the session
+
+A WebSocket opened through a space ends when the credential it was
+opened with ends: the content session, whose end is never later than its
+sign-in session's (with SAML, never later than `SessionNotOnOrAfter`), or
+the token. The end is the one known when the WebSocket opens. Using the
+space does not move it: an application that keeps a page open opens a new
+WebSocket afterwards, which needs a session that is still good. This holds
+for every way of signing in.
+
 ## Host accounts
 
 A provider of type `pam` lets the accounts of the Hub's own host sign in

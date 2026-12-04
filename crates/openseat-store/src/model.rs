@@ -540,18 +540,29 @@ pub struct SamlRequest {
     pub reauth_user: Option<String>,
     /// The client's address, an IPv6 address by its /64.
     pub client_net: String,
+    /// The client's wider network: a /24 of IPv4, a /48 of IPv6.
+    pub client_prefix: String,
     pub created_at: Millis,
     pub expires_at: Millis,
+}
+
+/// The caps on waiting SAML sign-ins. When one is reached, a start makes
+/// room by deleting a waiting sign-in instead of being refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SamlCaps {
+    /// Per `client_net`: the oldest of that address makes room.
+    pub per_net: u32,
+    /// Per `client_prefix`: the oldest of that network makes room.
+    pub per_prefix: u32,
+    /// In all: the oldest of the network with the most makes room.
+    pub total: u32,
 }
 
 /// How the one transaction of a SAML sign-in ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SamlFinish {
-    /// The request was used, the assertion recorded and the session, if
-    /// any, inserted.
+    /// The assertion was recorded and the session, if any, inserted.
     Done,
-    /// The request no longer waits: used, expired, or of another provider.
-    RequestGone,
     /// The assertion was used before. Nothing changed.
     Replayed,
 }

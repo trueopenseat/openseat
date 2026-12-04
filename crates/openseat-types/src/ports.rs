@@ -219,6 +219,12 @@ pub struct Viewer {
     /// The names of the viewer's groups, sent as `X-OpenSeat-Groups`.
     pub groups: Vec<String>,
     pub credential: Credential,
+    /// When the credential ends, in milliseconds since the Unix epoch, as
+    /// known when it was looked up: for a content session the earlier of
+    /// its own end and its sign-in session's (which a SAML provider may
+    /// set), for a token its expiry. A WebSocket opened with it is closed
+    /// then. `None` when no end is known.
+    pub ends_at: Option<i64>,
 }
 
 impl Viewer {
@@ -545,6 +551,7 @@ mod access_tests {
                 name: "alice".into(),
                 groups: vec!["data-science".into()],
                 credential,
+                ends_at: None,
             }
         }
     }
