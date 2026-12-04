@@ -982,6 +982,71 @@ the events and every answer the tests recorded).
   names under the content domain. `docs/troubleshooting.md` has an entry
   for `pasta` refused its namespace.
 
+### Stage 3b, step 1: Hub API additions, usable without the extension
+
+- A space may be created without a type (`POST /spaces` with no `type`, or
+  an empty one). It lists with an empty `type` and `kind`, answers
+  `space.not_deployed`, takes a title, refuses settings, a schedule and
+  mail with `409 space.no_type`, and takes the type of its first
+  deployment.
+- External names and numbers: `POST /spaces` takes `external: {"name"}`.
+  A space so made gets `external: {"name", "id"}`; the number is never
+  given again, even after a deletion. One owner cannot have two spaces
+  with the same non-empty external name (`409
+  space.external_name_taken`).
+- `GET /spaces` takes `id`, `external`, `external_name`, `external_id` and
+  `role=collaborator`; `owner=me` means the caller.
+- Foreign bundles: `POST /spaces/{name}/foreign-bundles?format=` holds an
+  archive of another program, checked as it arrives with the rules of an
+  upload, under `<data_dir>/held/<space id>/<id>.tar.gz`. A space holds
+  one; a new upload replaces it; it is kept for an hour. An unknown format
+  is `400 foreign.format_unknown`. `POST /spaces/{name}/deployments` with
+  `foreign_bundle_id` converts it in a new first phase, `convert`, with
+  the converter of its format, and stores the result as an ordinary
+  bundle. The table of converters is empty in this release; tests add
+  one. A generated file wins over the archive's file of the same name,
+  and the log says so. A deployment from a held archive stops a space
+  following its branch (`superseded`), with the notice as the log's
+  first line.
+- `keep_settings` on a deployment, as on a rollback; `openseat deploy
+  --keep-settings`. An owner's deployment or rollback with it approves the
+  version only, not the settings (C29).
+- `PUT /spaces/{name}/secrets` sets and removes several secrets in one
+  change; `openseat secrets set` with several names uses it.
+- `GET /interpreters` lists the Python and R versions and the tools, without
+  their paths.
+- `/auth/spaces/<id>`: a read-only page of a space for a signed-in person.
+- `[compat] connect_identity` in the project file is read and stored with
+  the settings; nothing acts on it yet.
+- `openseat status` shows the external name and number.
+- Migration 0012: `spaces.external_name`, `spaces.external_id`, the table
+  `foreign_bundles`, and a deployment without a bundle until its
+  conversion.
+- The clean-up deletes a space without a type that a client made (one with
+  an external number) a day after its last upload or deployment, and held
+  archives after their hour, except one a deployment is converting.
+- Error codes: `space.no_type`, `space.external_name_taken`,
+  `foreign.format_unknown`, `foreign.not_held`, and six `connect.*` codes
+  that later pieces produce.
+
+Departures from the design, where it was silent or simpler was safer:
+
+- A space without a type is stored with an empty type and the `service`
+  kind as a placeholder; the API shows both as empty.
+- Only the person who uploaded a held archive may deploy it; anyone else
+  gets `foreign.not_held`, like a deployment after its hour.
+- A converter does not know the space's name, so the Hub writes the
+  project file itself, or renames the one the converter adds.
+- An archive without a lockfile that would need packages resolved fails
+  with `connect.resolve_failed`; resolving is a later piece.
+- `keep_settings` is refused for a deployment from a Git source.
+- The batch takes `force`; removing a secret that is not set is no error.
+- A conversion that fails keeps the held archive, so the client can
+  deploy again without uploading.
+- Links in a held archive are not kept in the converted bundle.
+- A held upload marks the space as used (`updated_at`), so that the
+  clean-up counts from the last upload after the archive is gone.
+
 ### Stage 3a, milestone 3: following a branch
 
 - A space can follow its Git source: `openseat source set ... --follow`
