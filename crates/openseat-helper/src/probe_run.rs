@@ -645,7 +645,8 @@ impl Helper {
     }
 
     /// Starts the unit of one role and waits until it has made its
-    /// attempts or ended. Returns what it printed, or why it could not be
+    /// attempts or ended. Returns what it printed, and why its network
+    /// ended when that is why it stopped early; or why it could not be
     /// started. `attempt` counts the starts of this unit: each has a log
     /// file of its own, so that nothing an earlier start printed is read
     /// as this one's.
@@ -657,7 +658,7 @@ impl Helper {
         wait_for_ready: bool,
         with_network: bool,
         attempt: u32,
-    ) -> Result<Printed, String> {
+    ) -> Result<(Printed, Option<String>), String> {
         // Without `pasta` the probes of instances with network access run
         // with none, so that everything else is still attempted.
         let allow = if with_network {
@@ -761,7 +762,9 @@ impl Helper {
                 pids,
             },
         );
-        if profile == ProbeProfile::Instance(Network::Allow) {
+        let networked = profile == ProbeProfile::Instance(Network::Allow);
+        let network_since = std::time::SystemTime::now();
+        if networked {
             self.network_up(&unit.name).map_err(|e| e.message)?;
         }
         self.systemd
@@ -781,7 +784,7 @@ impl Helper {
                 .map(|(_, content)| probe::parse(&content))
                 .unwrap_or_default();
             if printed.done || (wait_for_ready && printed.ready) {
-                return Ok(printed);
+                return Ok((printed, None));
             }
             let running = self
                 .systemd
@@ -794,7 +797,11 @@ impl Helper {
                 let (_, content) =
                     files::read_owned_file(&context.dir, OsStr::new(&log_name), 0, 1 << 20)
                         .map_err(|e| Refusal::from(e).message)?;
-                return Ok(probe::parse(&content));
+                // A unit bound to its network stops when `pasta` ends.
+                let network = networked
+                    .then(|| self.network_ended(&unit.name, network_since))
+                    .flatten();
+                return Ok((probe::parse(&content), network));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -1087,7 +1094,8 @@ impl Helper {
     ) -> (Vec<ProbeCheck>, Printed) {
         let started = self.probe_role(run, role, arguments, wait_for_ready, with_network, attempt);
         let (printed, missing) = match started {
-            Ok(printed) => (
+            Ok((printed, Some(network))) => (printed, format!("not attempted: {network}")),
+            Ok((printed, None)) => (
                 printed,
                 "not attempted: the probe unit ended, or ran out of time, before it made this \
                  attempt"

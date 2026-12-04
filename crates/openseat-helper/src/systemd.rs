@@ -16,7 +16,7 @@
 use crate::unit::{Handles, Unit, render};
 use openseat_types::helper_protocol::{UnitInfo, UnitState, is_hub_unit};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 /// Why systemd did not do what was asked.
@@ -71,6 +71,65 @@ pub trait Systemd: Send + Sync {
     /// The network units systemd knows (see `unit::network`): the name and
     /// the description of each.
     fn networks(&self) -> Result<Vec<(String, String)>>;
+    /// The last lines the programs of `unit` wrote to the journal since
+    /// `since`, oldest first: what `pasta` said before its unit failed.
+    /// Empty where the journal cannot be read.
+    fn journal(&self, unit: &str, since: SystemTime) -> Vec<String>;
+}
+
+/// The program that reads the journal.
+pub const JOURNALCTL: &str = "/usr/bin/journalctl";
+
+/// How many lines of a unit's journal `journal` returns at most, and how
+/// long each may be.
+pub const JOURNAL_LINES: usize = 20;
+const JOURNAL_LINE_BYTES: usize = 500;
+
+/// The lines of `journalctl --output=cat`: the last `JOURNAL_LINES`, each
+/// cut to a length that fits in a message.
+pub fn journal_lines(output: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(output);
+    let lines: Vec<String> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let mut end = line.len().min(JOURNAL_LINE_BYTES);
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            line[..end].to_owned()
+        })
+        .collect();
+    let skip = lines.len().saturating_sub(JOURNAL_LINES);
+    lines.into_iter().skip(skip).collect()
+}
+
+/// Reads what the processes of `unit` logged since `since`. The match is
+/// `_SYSTEMD_UNIT`, so systemd's own lines about the unit are not among
+/// them. The helper runs as root and may read the journal; nothing is
+/// written.
+fn read_journal(unit: &str, since: SystemTime) -> Vec<String> {
+    let seconds = since
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    let output = std::process::Command::new(JOURNALCTL)
+        .args([
+            "--no-pager".to_owned(),
+            "--quiet".to_owned(),
+            "--output=cat".to_owned(),
+            format!("--lines={JOURNAL_LINES}"),
+            format!("--since=@{seconds}"),
+            format!("_SYSTEMD_UNIT={unit}"),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    match output {
+        Ok(output) if output.status.success() => journal_lines(&output.stdout),
+        _ => Vec::new(),
+    }
 }
 
 fn running(state: UnitState) -> bool {
@@ -521,6 +580,10 @@ impl Systemd for Bus {
         Ok(rows.into_iter().map(|row| (row.0, row.1)).collect())
     }
 
+    fn journal(&self, unit: &str, since: SystemTime) -> Vec<String> {
+        read_journal(unit, since)
+    }
+
     fn list(&self) -> Result<Vec<UnitRecord>> {
         let states: Vec<&str> = Vec::new();
         let patterns = vec!["openseat-i-*.service", "openseat-b-*.service"];
@@ -577,6 +640,19 @@ pub mod fake {
         ignore_sigterm: bool,
         fail_start: Option<String>,
         fail_start_of: Option<(String, String)>,
+        journals: BTreeMap<String, Vec<String>>,
+        network_fails: Option<NetworkFails>,
+    }
+
+    /// How the network units of a test fail, and what `pasta` says then.
+    #[derive(Clone, Debug)]
+    pub struct NetworkFails {
+        /// Whether the unit fails while it starts, so that the start
+        /// fails, or right after it was reported started, as a `pasta`
+        /// that went to the background and then ended.
+        pub at_start: bool,
+        /// What its programs wrote to the journal.
+        pub journal: Vec<String>,
     }
 
     #[derive(Default)]
@@ -641,6 +717,20 @@ pub mod fake {
         pub fn fail_start_of(&self, unit: &str, message: &str) {
             self.state().fail_start_of = Some((unit.to_owned(), message.to_owned()));
         }
+
+        /// What the programs of `unit` wrote to the journal.
+        pub fn set_journal(&self, unit: &str, lines: &[&str]) {
+            self.state().journals.insert(
+                unit.to_owned(),
+                lines.iter().map(|l| (*l).to_owned()).collect(),
+            );
+        }
+
+        /// Every network unit (`unit::network`) started from now on fails
+        /// as `fails` says.
+        pub fn fail_networks(&self, fails: NetworkFails) {
+            self.state().network_fails = Some(fails);
+        }
     }
 
     impl Systemd for FakeSystemd {
@@ -665,6 +755,22 @@ pub mod fake {
                     "unit `{}` exists already",
                     unit.name
                 )));
+            }
+            let network_fails = state.network_fails.clone().filter(|_| {
+                matches!(unit.get("Description"), Some(Value::Str(d))
+                        if d.starts_with(crate::unit::NETWORK_DESCRIPTION))
+            });
+            if let Some(fails) = &network_fails {
+                state
+                    .journals
+                    .insert(unit.name.clone(), fails.journal.clone());
+                if fails.at_start {
+                    // What `Bus` answers for a forking unit that failed.
+                    return Err(SystemdError::Failed(format!(
+                        "`{0}` did not start; `journalctl -u {0}` says why",
+                        unit.name
+                    )));
+                }
             }
             let environment = handles.environment.and_then(|fd| {
                 let file = std::fs::File::from(fd.try_clone_to_owned().ok()?);
@@ -692,13 +798,18 @@ pub mod fake {
                 let _ = std::fs::remove_file(path);
                 return Ok(());
             }
+            let ended = network_fails.is_some();
             state.units.insert(
                 unit.name.clone(),
                 UnitRecord {
                     info: UnitInfo {
                         unit: unit.name.clone(),
-                        state: UnitState::Active,
-                        exit_code: None,
+                        state: if ended {
+                            UnitState::Failed
+                        } else {
+                            UnitState::Active
+                        },
+                        exit_code: ended.then_some(1),
                         signal: None,
                         oom_killed: false,
                     },
@@ -788,6 +899,10 @@ pub mod fake {
                     (name.clone(), description)
                 })
                 .collect())
+        }
+
+        fn journal(&self, unit: &str, _since: std::time::SystemTime) -> Vec<String> {
+            self.state().journals.get(unit).cloned().unwrap_or_default()
         }
     }
 }
@@ -896,6 +1011,21 @@ mod tests {
         for status in [0, 1, 2, 7, 126, 127, 199, 244, 255] {
             assert_eq!(setup_failure(status), None, "{status}");
         }
+    }
+
+    #[test]
+    fn the_journal_gives_its_last_lines_each_of_a_bounded_length() {
+        let mut text = String::new();
+        for n in 0..30 {
+            text.push_str(&format!("line {n}\n\n"));
+        }
+        text.push_str(&"é".repeat(400));
+        let lines = journal_lines(text.as_bytes());
+        assert_eq!(lines.len(), JOURNAL_LINES);
+        assert_eq!(lines[0], "line 11");
+        // Cut at a character, not inside one.
+        assert_eq!(lines[JOURNAL_LINES - 1], "é".repeat(250));
+        assert!(journal_lines(b"").is_empty());
     }
 
     #[test]

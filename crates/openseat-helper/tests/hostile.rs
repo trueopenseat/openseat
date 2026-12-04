@@ -133,6 +133,9 @@ impl Systemd for Shared {
     fn networks(&self) -> SystemdResult<Vec<(String, String)>> {
         self.0.networks()
     }
+    fn journal(&self, unit: &str, since: std::time::SystemTime) -> Vec<String> {
+        self.0.journal(unit, since)
+    }
 }
 
 /// A file outside the Hub's directories that nothing may change.
@@ -2402,6 +2405,100 @@ fn a_probe_unit_that_did_not_get_to_its_attempts_is_started_again_and_then_count
     );
     assert_eq!(std::fs::read_dir(world.run.join("p")).unwrap().count(), 0);
     world.victim.assert_untouched();
+}
+
+/// What `pasta` wrote to the journal on Ubuntu 26.04, where its AppArmor
+/// profile does not let it open the namespace.
+const PASTA_REFUSED: &str =
+    "Couldn't open network namespace /run/openseat-netns/p-0: Permission denied";
+
+/// A probe whose network units fail as `at_start` says, with `pasta`'s
+/// line of Ubuntu 26.04 in their journal. The units bound to them end
+/// without printing anything, as systemd stops them with their network.
+fn probe_with_failing_network(at_start: bool) -> World {
+    let world = World::with(|policy| policy.uid_range = (FIRST_ID, FIRST_ID + 15));
+    world
+        .systemd
+        .fail_networks(openseat_helper::systemd::fake::NetworkFails {
+            at_start,
+            journal: vec![
+                "umount: /run/openseat-netns/p-0: not mounted.".to_owned(),
+                PASTA_REFUSED.to_owned(),
+            ],
+        });
+    *world.script.lock().unwrap() = Some(Box::new(|role: &str, _, uid| match role {
+        "first" | "second" => Played::Ended(String::new()),
+        _ => plays_well(role, uid),
+    }));
+    world
+}
+
+/// What the probe says of the checks of the units with a network, when
+/// that network could not be made: the namespace, `pasta`'s own line, and
+/// the same in the helper's log.
+fn assert_network_failure_said(
+    world: &World,
+    checks: &[openseat_types::helper_protocol::ProbeCheck],
+    how: &str,
+) {
+    use openseat_types::helper_protocol::ProbeOutcome;
+    for role in ["first", "second"] {
+        for check in checks_of_role(checks, role) {
+            assert_eq!(check.outcome, ProbeOutcome::NotAttempted, "{}", check.name);
+            for wanted in [
+                "the network namespace of `openseat-p-",
+                "could not be made: ",
+                how,
+                &format!("pasta said: \"{PASTA_REFUSED}\""),
+            ] {
+                assert!(
+                    check.detail.contains(wanted),
+                    "`{wanted}`: {}",
+                    check.detail
+                );
+            }
+            // What the commands that make the namespace said is not
+            // pasta's.
+            assert!(!check.detail.contains("umount"), "{}", check.detail);
+        }
+    }
+    let logged = world.events(Event::Failed);
+    assert!(
+        logged.iter().any(|r| {
+            r.subject
+                .as_deref()
+                .is_some_and(|s| s.starts_with("openseat-n-p-"))
+                && r.message.contains(PASTA_REFUSED)
+        }),
+        "{logged:?}"
+    );
+    // The units without a network made their attempts.
+    for check in checks_of_role(checks, "denied") {
+        assert_eq!(check.outcome, ProbeOutcome::Refused, "{}", check.name);
+    }
+}
+
+#[test]
+fn a_network_unit_that_fails_at_start_is_named_with_what_pasta_said() {
+    let world = probe_with_failing_network(true);
+    let checks = probe(&world);
+    assert_network_failure_said(&world, &checks, "did not start");
+    // Nothing of the probe is left, and no network unit.
+    assert_eq!(world.systemd.units(), Vec::<String>::new());
+}
+
+#[test]
+fn a_network_unit_that_fails_after_it_started_is_named_with_what_pasta_said() {
+    // As seen on Ubuntu 26.04: the probe unit started, and ended with its
+    // network before it made its attempts.
+    let world = probe_with_failing_network(false);
+    let checks = probe(&world);
+    assert_network_failure_said(&world, &checks, "ended with status 1");
+    assert!(
+        !checks.iter().any(|c| c.detail.contains("ran out of time")),
+        "the cause is known and named"
+    );
+    assert_eq!(world.systemd.units(), Vec::<String>::new());
 }
 
 #[test]

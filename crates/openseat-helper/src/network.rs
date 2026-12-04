@@ -15,12 +15,14 @@
 
 use crate::log::{Event, Record};
 use crate::request::{Done, Helper, Refusal};
-use crate::unit::{self, Handles, NETWORK_DESCRIPTION, PASTA_PACKAGE};
+use crate::unit::{
+    self, Handles, NETWORK_DESCRIPTION, PASTA_APPARMOR_FILE, PASTA_APPARMOR_PROFILE, PASTA_PACKAGE,
+};
 use openseat_types::helper_protocol::UnitState;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Why instances with network access cannot run on this host, or `None`
 /// when `pasta` is installed.
@@ -34,6 +36,129 @@ pub fn pasta_missing(pasta: &Path) -> Option<String> {
          {PASTA_PACKAGE}`, or `dnf install {PASTA_PACKAGE}`)",
         pasta.display()
     ))
+}
+
+/// What the helper can see of AppArmor on its host, for saying why `pasta`
+/// was refused its namespace. Read, never changed: loading a profile is
+/// the operator's (or the package's) business.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppArmor {
+    /// The kernel enforces AppArmor.
+    pub enabled: bool,
+    /// The package's profile for `pasta` is there to be loaded.
+    pub profile_file: bool,
+    /// Whether that profile is loaded; `None` when the list of loaded
+    /// profiles cannot be read.
+    pub profile_loaded: Option<bool>,
+}
+
+impl AppArmor {
+    pub fn of_host() -> Self {
+        let enabled = std::fs::read_to_string("/sys/module/apparmor/parameters/enabled")
+            .is_ok_and(|text| text.trim() == "Y");
+        Self {
+            enabled,
+            profile_file: Path::new(PASTA_APPARMOR_FILE).is_file(),
+            profile_loaded: std::fs::read_to_string("/sys/kernel/security/apparmor/profiles")
+                .ok()
+                .map(|text| profile_listed(&text)),
+        }
+    }
+}
+
+/// Whether the package's profile for `pasta` is among the loaded ones, as
+/// `/sys/kernel/security/apparmor/profiles` lists them: `name (mode)`.
+pub fn profile_listed(profiles: &str) -> bool {
+    profiles.lines().any(|line| {
+        line.strip_prefix(PASTA_APPARMOR_PROFILE)
+            .is_some_and(|rest| rest.starts_with(" ("))
+    })
+}
+
+/// What `pasta` itself said, among the lines a network unit wrote to the
+/// journal: the lines of the commands that make and remove the namespace
+/// (`umount` says "not mounted" at every start) are left out. The last
+/// three at most.
+pub fn pasta_lines(lines: &[String]) -> Vec<String> {
+    let said: Vec<String> = lines
+        .iter()
+        .filter(|line| {
+            !["umount: ", "touch: ", "unshare: ", "rm: "]
+                .iter()
+                .any(|command| line.starts_with(command))
+        })
+        .cloned()
+        .collect();
+    let skip = said.len().saturating_sub(3);
+    said.into_iter().skip(skip).collect()
+}
+
+/// Why the network namespace of `main_unit` could not be made: `how` its
+/// unit `network` failed, what `pasta` said, and, where AppArmor refused
+/// it, the fix.
+pub fn network_failure(
+    main_unit: &str,
+    network: &str,
+    how: &str,
+    said: &[String],
+    apparmor: &AppArmor,
+) -> String {
+    let mut text = format!("the network namespace of `{main_unit}` could not be made: {how}");
+    if said.is_empty() {
+        text.push_str(&format!(
+            ". pasta wrote nothing to the journal that the helper could read; \
+             `journalctl -u {network}` says why"
+        ));
+    } else {
+        let quoted: Vec<String> = said.iter().map(|line| format!("\"{line}\"")).collect();
+        text.push_str(&format!(". pasta said: {}", quoted.join(" ")));
+    }
+    let refused = said.iter().any(|line| line.contains("Permission denied"));
+    if refused && apparmor.enabled {
+        let fix = if !apparmor.profile_file {
+            format!(
+                "the Hub's profile `{PASTA_APPARMOR_FILE}` is missing: install the package \
+                 again, or add the line `/run/openseat-netns/{{,*}} r,` to the profile `pasta` \
+                 in /etc/apparmor.d/usr.bin.pasta and load it with \
+                 `apparmor_parser -r /etc/apparmor.d/usr.bin.pasta`"
+            )
+        } else if apparmor.profile_loaded == Some(true) {
+            format!(
+                "the Hub's profile `{PASTA_APPARMOR_PROFILE}` is loaded, but allows only \
+                 namespaces under /run/openseat*-netns/; this namespace is elsewhere, or the \
+                 profile was changed. Load it again with \
+                 `apparmor_parser -r {PASTA_APPARMOR_FILE}`"
+            )
+        } else {
+            let state = if apparmor.profile_loaded == Some(false) {
+                "is not loaded"
+            } else {
+                "may not be loaded"
+            };
+            format!(
+                "the Hub's profile `{PASTA_APPARMOR_PROFILE}` {state}: load it with \
+                 `apparmor_parser -r {PASTA_APPARMOR_FILE}`"
+            )
+        };
+        text.push_str(&format!(
+            ". AppArmor is enabled on this host and refuses pasta the namespace when pasta \
+             runs under the host's own profile for it (as with the passt of Ubuntu 26.04); \
+             {fix}, then run `openseat-hub check` again. The kernel log shows the refusal: \
+             `journalctl -k -g 'apparmor=.DENIED.'`. See \"pasta cannot open the network \
+             namespace\" in docs/troubleshooting.md"
+        ));
+    } else if refused {
+        text.push_str(
+            ". Something refused pasta access to its namespace; the kernel log may say what \
+             (`journalctl -k`)",
+        );
+    } else {
+        text.push_str(&format!(
+            ". It needs `{}` (package `{PASTA_PACKAGE}`) and a default IPv4 route on the host",
+            unit::PASTA
+        ));
+    }
+    text
 }
 
 /// Makes the directory of the namespaces and the resolver configuration
@@ -89,6 +214,7 @@ impl Helper {
             self.network_down(main_unit);
         }
         let null = Self::null()?;
+        let since = SystemTime::now();
         self.systemd
             .start(
                 &network,
@@ -99,12 +225,61 @@ impl Helper {
                 },
             )
             .map_err(|e| {
-                Refusal::failed(format!(
-                    "the network of `{main_unit}` could not be made: {e}. It needs `{}` \
-                     (package `{PASTA_PACKAGE}`) and a default IPv4 route on the host",
-                    host.pasta.display()
+                Refusal::failed(self.network_failure_of(
+                    main_unit,
+                    &network.name,
+                    &e.to_string(),
+                    since,
                 ))
             })
+    }
+
+    /// Why the network of `main_unit` could not be made, with what `pasta`
+    /// wrote to the journal since `since`; written to the helper's log
+    /// too. `how` says how its unit `network` failed.
+    pub(crate) fn network_failure_of(
+        &self,
+        main_unit: &str,
+        network: &str,
+        how: &str,
+        since: SystemTime,
+    ) -> String {
+        // The journal may hold the last line a moment after systemd saw
+        // the unit fail.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let said = loop {
+            // A second early: the journal is asked by whole seconds.
+            let from = since.checked_sub(Duration::from_secs(1)).unwrap_or(since);
+            let said = pasta_lines(&self.systemd.journal(network, from));
+            if !said.is_empty() || Instant::now() >= deadline {
+                break said;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let text = network_failure(main_unit, network, how, &said, &AppArmor::of_host());
+        self.log.write(&Record {
+            subject: Some(network.to_owned()),
+            ..Record::new(Event::Failed, text.clone())
+        });
+        text
+    }
+
+    /// Why the network of `main_unit` is gone, when its unit was started
+    /// (at `since`) and has ended or failed since: a `pasta` that went to
+    /// the background and then could not open the namespace. `None` while
+    /// it runs, and for a unit without a network.
+    pub(crate) fn network_ended(&self, main_unit: &str, since: SystemTime) -> Option<String> {
+        let network = unit::network_unit(main_unit)?;
+        let record = self.systemd.status(&network).ok()??;
+        if !matches!(record.info.state, UnitState::Failed | UnitState::Exited) {
+            return None;
+        }
+        let how = match (record.info.exit_code, record.info.signal) {
+            (Some(code), _) => format!("its unit `{network}` ended with status {code}"),
+            (_, Some(signal)) => format!("its unit `{network}` was ended by signal {signal}"),
+            _ => format!("its unit `{network}` ended"),
+        };
+        Some(self.network_failure_of(main_unit, &network, &how, since))
     }
 
     /// Stops the network unit of `main_unit`, if there is one, waits
@@ -294,6 +469,118 @@ mod tests {
 #[cfg(test)]
 mod pasta_tests {
     use super::*;
+
+    const MAIN: &str = "openseat-p-0123456789ab-first.service";
+    const NETWORK: &str = "openseat-n-p-0123456789ab-first.service";
+
+    fn lines(text: &[&str]) -> Vec<String> {
+        text.iter().map(|l| (*l).to_owned()).collect()
+    }
+
+    /// What was seen on Ubuntu 26.04, in the journal of the network unit.
+    fn refused() -> Vec<String> {
+        pasta_lines(&lines(&[
+            "umount: /run/openseat-netns/p-0123456789ab-first: not mounted.",
+            "Couldn't open network namespace /run/openseat-netns/p-0123456789ab-first: \
+             Permission denied",
+        ]))
+    }
+
+    #[test]
+    fn only_pastas_own_lines_are_quoted() {
+        assert_eq!(
+            refused(),
+            [
+                "Couldn't open network namespace /run/openseat-netns/p-0123456789ab-first: \
+              Permission denied"
+            ]
+        );
+        let many = lines(&["a", "rm: x", "b", "c", "d"]);
+        assert_eq!(pasta_lines(&many), ["b", "c", "d"]);
+    }
+
+    #[test]
+    fn a_namespace_apparmor_refused_is_named_with_pastas_line_and_the_fix() {
+        let apparmor = AppArmor {
+            enabled: true,
+            profile_file: true,
+            profile_loaded: Some(false),
+        };
+        let text = network_failure(
+            MAIN,
+            NETWORK,
+            "it ended with status 1",
+            &refused(),
+            &apparmor,
+        );
+        assert!(
+            text.starts_with(&format!(
+                "the network namespace of `{MAIN}` could not be made: it ended with status 1. \
+                 pasta said: \"Couldn't open network namespace /run/openseat-netns/"
+            )),
+            "{text}"
+        );
+        for wanted in [
+            "AppArmor is enabled",
+            "`openseat-pasta` is not loaded",
+            "`apparmor_parser -r /etc/apparmor.d/openseat-pasta`",
+            "openseat-hub check",
+            "journalctl -k",
+            "docs/troubleshooting.md",
+        ] {
+            assert!(text.contains(wanted), "`{wanted}` is missing: {text}");
+        }
+        // Without the package's profile: the line to add by hand.
+        let missing = AppArmor {
+            profile_file: false,
+            ..apparmor.clone()
+        };
+        let text = network_failure(MAIN, NETWORK, "x", &refused(), &missing);
+        assert!(text.contains("/run/openseat-netns/{,*} r,"), "{text}");
+        assert!(text.contains("/etc/apparmor.d/usr.bin.pasta"), "{text}");
+        // Loaded, and still refused: the profile does not cover the path.
+        let loaded = AppArmor {
+            profile_loaded: Some(true),
+            ..apparmor
+        };
+        let text = network_failure(MAIN, NETWORK, "x", &refused(), &loaded);
+        assert!(text.contains("is loaded, but allows only"), "{text}");
+    }
+
+    #[test]
+    fn without_apparmor_no_apparmor_fix_is_given() {
+        let none = AppArmor {
+            enabled: false,
+            profile_file: false,
+            profile_loaded: None,
+        };
+        let text = network_failure(MAIN, NETWORK, "x", &refused(), &none);
+        assert!(text.contains("pasta said: "), "{text}");
+        assert!(!text.contains("apparmor_parser"), "{text}");
+        // Another failure: what pasta needs.
+        let other = lines(&["No routable interface for IPv4: IPv4 is disabled"]);
+        let text = network_failure(MAIN, NETWORK, "x", &other, &none);
+        assert!(text.contains("No routable interface"), "{text}");
+        assert!(text.contains("default IPv4 route"), "{text}");
+        // Nothing in the journal: where to look.
+        let text = network_failure(MAIN, NETWORK, "x", &[], &none);
+        assert!(
+            text.contains(&format!("`journalctl -u {NETWORK}`")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_loaded_profiles_are_read_from_apparmors_list() {
+        assert!(profile_listed(
+            "pasta (enforce)\nopenseat-pasta (enforce)\n/usr/bin/man (enforce)\n"
+        ));
+        assert!(profile_listed("openseat-pasta (complain)\n"));
+        assert!(!profile_listed(
+            "pasta (enforce)\nopenseat-pasta-old (enforce)\n"
+        ));
+        assert!(!profile_listed(""));
+    }
 
     #[test]
     fn a_host_without_pasta_is_told_which_package_to_install() {

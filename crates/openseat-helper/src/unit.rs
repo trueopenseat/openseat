@@ -176,6 +176,12 @@ pub enum Value {
     Nets(Vec<Net>),
     /// `h`.
     Fd(Handle),
+    /// `(bs)`: a security label and whether systemd may go on without it
+    /// (the `-` prefix of a unit file).
+    Label {
+        ignore: bool,
+        name: String,
+    },
 }
 
 /// One unit property.
@@ -278,6 +284,7 @@ const fn old(name: &'static str) -> Since {
 pub const PROPERTIES: &[Since] = &[
     old("After"),
     old("AmbientCapabilities"),
+    old("AppArmorProfile"),
     old("BindPaths"),
     old("BindReadOnlyPaths"),
     old("BindsTo"),
@@ -435,6 +442,17 @@ pub const PASTA: &str = "/usr/bin/pasta";
 /// The package an operator installs to get `PASTA`.
 pub const PASTA_PACKAGE: &str = "passt";
 
+/// The AppArmor profile `pasta` runs under in a network unit, shipped by
+/// the package as `PASTA_APPARMOR_FILE`. Ubuntu 26.04's `passt` confines
+/// `/usr/bin/pasta` by a profile of its own that does not let it open a
+/// namespace under `/run/openseat-netns` (seen on a host: "Couldn't open
+/// network namespace ...: Permission denied"). This one is that profile's
+/// rules and the namespace directory. See `network`.
+pub const PASTA_APPARMOR_PROFILE: &str = "openseat-pasta";
+
+/// Where the package puts `PASTA_APPARMOR_PROFILE`.
+pub const PASTA_APPARMOR_FILE: &str = "/etc/apparmor.d/openseat-pasta";
+
 /// The address instances send their DNS queries to. `pasta` forwards them
 /// to the host's own resolver, wherever that listens; the resolver's
 /// address itself may be a loopback address (`127.0.0.53` on Ubuntu),
@@ -551,6 +569,15 @@ fn denied_addresses(host: &Host) -> Vec<Net> {
 ///     `ProtectKernelTunables` and others).
 /// *   The address rules apply to `pasta`'s own sockets, which are the
 ///     instance's way out.
+/// *   `pasta` runs under the AppArmor profile `PASTA_APPARMOR_PROFILE`
+///     where AppArmor is enabled and the profile is loaded. Where it is
+///     not, systemd goes on without it (`-`, `ignore`), and `pasta` runs
+///     under whatever profile the host attaches to it. systemd applies a
+///     unit's AppArmor profile with the rest of its sandbox, which the root
+///     commands above (`+`, `privileged`) run without: the profile is for
+///     `pasta`. Not tried on a host with AppArmor: this container has
+///     none, and Ubuntu 26.04 was only seen to work with the same rules
+///     added by hand to its own `pasta` profile.
 ///
 /// Returns `None` for a unit name that cannot have a network unit.
 pub fn network(host: &Host, main_unit: &str) -> Option<Unit> {
@@ -631,6 +658,13 @@ pub fn network(host: &Host, main_unit: &str) -> Option<Unit> {
             ]),
         ),
         prop("StandardInputFileDescriptor", Value::Fd(Handle::Null)),
+        prop(
+            "AppArmorProfile",
+            Value::Label {
+                ignore: true,
+                name: PASTA_APPARMOR_PROFILE.to_owned(),
+            },
+        ),
         prop("NoNewPrivileges", Bool(true)),
         prop("CapabilityBoundingSet", U64(capabilities)),
         prop("AmbientCapabilities", U64(0)),
@@ -1734,6 +1768,7 @@ pub fn render<'a>(
             Value::U64(v) => V::from(*v),
             Value::List(v) => V::from(v.clone()),
             Value::Filter { allow, names } => V::from((*allow, names.clone())),
+            Value::Label { ignore, name } => V::from((*ignore, name.clone())),
             Value::Exec(commands) => V::from(
                 commands
                     .iter()
@@ -2160,6 +2195,15 @@ mod tests {
         // pasta itself runs inside the sandbox; only the commands that
         // make and remove the namespace are root's own.
         assert!(!pasta.flags.contains(&"privileged".to_owned()));
+        // Under the Hub's own AppArmor profile, where there is one: the
+        // host's profile for pasta may not let it open the namespace.
+        assert_eq!(
+            unit.get("AppArmorProfile"),
+            Some(&Value::Label {
+                ignore: true,
+                name: "openseat-pasta".into()
+            })
+        );
         let after = commands("ExecStopPostEx");
         assert_eq!(after[0].argv, ["/usr/bin/umount", "--lazy", path]);
         assert_eq!(after[1].argv, ["/usr/bin/rm", "-f", path]);
@@ -2886,6 +2930,7 @@ mod tests {
             ("StandardInputFileDescriptor", "h"),
             ("StandardOutputFileDescriptor", "h"),
             ("StandardErrorFileDescriptor", "h"),
+            ("AppArmorProfile", "(bs)"),
         ] {
             assert_eq!(
                 seen.get(name).map(String::as_str),
