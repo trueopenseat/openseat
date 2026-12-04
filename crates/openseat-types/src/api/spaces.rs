@@ -229,7 +229,23 @@ impl UpdateSpace {
     /// against the rules of [`crate::settings`].
     pub fn apply(&self, current: &SpaceSettings) -> Result<SpaceSettings, Error> {
         let mut merged = match &self.settings {
-            Some(patch) => patch.clone().or(current),
+            Some(patch) => {
+                let mut merged = patch.clone().or(current);
+                // `or` leaves the schedule out, because a content type's
+                // defaults never hold one. A patch keeps the space's own
+                // unless it names it.
+                let (job, own) = (&mut merged.job, &current.job);
+                if job.schedule.is_none() {
+                    job.schedule.clone_from(&own.schedule);
+                }
+                if job.timezone.is_none() {
+                    job.timezone.clone_from(&own.timezone);
+                }
+                if job.missed.is_none() {
+                    job.missed = own.missed;
+                }
+                merged
+            }
             None => current.clone(),
         };
         if self.unset.is_empty() {

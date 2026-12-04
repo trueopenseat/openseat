@@ -13,6 +13,8 @@ mod common;
 use common::{Reply, cli_command, http};
 use openseat_hub::state::App;
 use openseat_hub::{listener, startup};
+use openseat_store::model::ScheduleRow;
+use openseat_store::repo::{ScheduleRepo, SpaceRepo};
 use openseat_types::api::Timestamp;
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
 use openseat_types::config::HubConfig;
@@ -79,10 +81,10 @@ impl openseat_dispatch::Clock for MovedClock {
 }
 
 struct World {
-    _runtime: tokio::runtime::Runtime,
+    runtime: tokio::runtime::Runtime,
     dir: tempfile::TempDir,
     port: u16,
-    _app: Arc<App>,
+    app: Arc<App>,
     clock: Arc<MovedClock>,
     _stop: tokio::sync::watch::Sender<bool>,
     token: String,
@@ -167,10 +169,10 @@ impl World {
             std::thread::sleep(Duration::from_millis(25));
         }
         World {
-            _runtime: runtime,
+            runtime,
             dir,
             port,
-            _app: app,
+            app,
             clock,
             _stop: stop,
             token,
@@ -178,8 +180,19 @@ impl World {
     }
 
     fn api(&self, method: &str, path: &str, json: Option<&str>) -> Reply {
+        self.api_with(method, path, json, &[])
+    }
+
+    fn api_with(
+        &self,
+        method: &str,
+        path: &str,
+        json: Option<&str>,
+        more: &[(&str, &str)],
+    ) -> Reply {
         let bearer = format!("Bearer {}", self.token);
         let mut headers = vec![("Authorization", bearer.as_str())];
+        headers.extend_from_slice(more);
         if json.is_some() {
             headers.push(("Content-Type", "application/json"));
         }
@@ -190,6 +203,28 @@ impl World {
             path,
             &headers,
             json.map(str::as_bytes),
+        )
+    }
+
+    /// The stored row of the space's schedule: its mark and its pause.
+    fn schedule_row(&self, space: &str) -> Option<ScheduleRow> {
+        self.runtime.block_on(async {
+            let space = self.app.store.space_by_name(space).await.unwrap().unwrap();
+            self.app.store.schedule(space.id).await.unwrap()
+        })
+    }
+
+    /// `PATCH /spaces/{space}` with the revision just read.
+    fn patch_space(&self, space: &str, body: &str) -> Reply {
+        let path = format!("/api/v1/spaces/{space}");
+        let read = self.api("GET", &path, None);
+        assert_eq!(read.status, 200, "{}", read.text());
+        let revision = read.json()["revision"].to_string();
+        self.api_with(
+            "PATCH",
+            &path,
+            Some(body),
+            &[("If-Match", revision.as_str())],
         )
     }
 
@@ -384,4 +419,40 @@ fn a_deployment_with_a_schedule_that_breaks_a_rule_fails() {
     let dir = w.project("every-seventh", "schedule = \"*/7 * * * *\"\n");
     let ran = w.cli(&dir, &["deploy"]);
     assert_eq!(ran.code, 0, "{}", ran.all());
+}
+
+#[test]
+fn a_settings_patch_keeps_the_schedule_its_mark_and_its_pause() {
+    let w = World::start();
+    let path = format!("/api/v1/spaces/{SPACE}/schedule");
+    let dir = w.project(SPACE, "");
+    let ran = w.cli(&dir, &["deploy"]);
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    w.clock.set(ms("2026-12-07T05:00:00Z"));
+    let reply = w.api(
+        "PUT",
+        &path,
+        Some(&schedule_body("0 7 * * 1-5", Some("Europe/Warsaw"))),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let reply = w.api("POST", &format!("{path}/pause"), None);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let before = w.schedule_row(SPACE).unwrap();
+    assert!(before.paused);
+
+    w.clock.set(ms("2026-12-07T05:30:00Z"));
+    let reply = w.patch_space(SPACE, r#"{"settings": {"job": {"retries": 2}}}"#);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.json()["settings"]["job"]["retries"], 2);
+
+    let shown = w.api("GET", &path, None);
+    assert_eq!(shown.status, 200, "{}", shown.text());
+    let shown = shown.json();
+    assert_eq!(shown["schedule"], "0 7 * * 1-5");
+    assert_eq!(shown["timezone"], "Europe/Warsaw");
+    assert_eq!(shown["state"], "paused");
+    let after = w.schedule_row(SPACE).unwrap();
+    assert_eq!(after.mark, before.mark);
+    assert_eq!(after.key, before.key);
+    assert!(after.paused);
 }
