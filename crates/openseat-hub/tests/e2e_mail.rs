@@ -373,11 +373,11 @@ impl World {
         }
     }
 
-    /// Waits until the stand-in has `count` mails, and a little longer to
-    /// see that no more come.
+    /// Waits until the stand-in has `count` mails and the outbox is empty,
+    /// so that no more can come.
     fn mails(&self, count: usize) -> Vec<smtp::Received> {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while self.smtp().mails().len() < count {
+        while self.smtp().mails().len() < count || !self.outbox().is_empty() {
             assert!(
                 Instant::now() < deadline,
                 "{} mails, not {count}: {:?}",
@@ -390,8 +390,6 @@ impl World {
             );
             std::thread::sleep(Duration::from_millis(100));
         }
-        // One more look of the outbox finds nothing more to send.
-        std::thread::sleep(Duration::from_secs(6));
         let mails = self.smtp().mails();
         assert_eq!(mails.len(), count, "{:?}", recipients(&mails));
         mails
@@ -477,6 +475,20 @@ impl World {
                 .map(|r| (r.attempts, r.next_attempt_at))
                 .collect()
         })
+    }
+
+    /// Waits until the outbox has rows and each records `attempts` tries
+    /// at least.
+    fn all_tried(&self, attempts: i64) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let rows = self.outbox();
+            if !rows.is_empty() && rows.iter().all(|r| r.0 >= attempts) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{rows:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Waits until the one row of the outbox records `attempts` tries.
@@ -746,6 +758,11 @@ fn g3_mail_goes_to_the_right_people() {
     let id = reply.json()["id"].as_str().unwrap().to_owned();
     let reply = w.api("POST", &format!("/api/v1/runs/{id}/cancel"), None);
     assert!(reply.status < 300, "{}", reply.text());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while w.api("GET", &format!("/api/v1/runs/{id}"), None).json()["state"] != "cancelled" {
+        assert!(Instant::now() < deadline, "the run was not cancelled");
+        std::thread::sleep(Duration::from_millis(100));
+    }
     w.mails(6);
 
     // The owner is also a named viewer: one mail per run.
@@ -768,7 +785,8 @@ fn g3_mail_goes_to_the_right_people() {
     // sent, while the stand-in is held back: no mail.
     w.smtp().set(Behaviour::Drop);
     w.run_to_end("fail");
-    std::thread::sleep(Duration::from_secs(6));
+    // The try is recorded before the rule goes and the clock moves on.
+    w.all_tried(1);
     let vera = w.user_id("vera");
     w.runtime.block_on(async {
         let space = w.app.store.space_by_name(SPACE).await.unwrap().unwrap();
