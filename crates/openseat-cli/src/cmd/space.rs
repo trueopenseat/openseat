@@ -492,10 +492,26 @@ pub fn versions(ctx: &Ctx, args: SpaceArg) -> Result<()> {
                     opt(v.interpreter_version.as_ref()),
                     v.created_at.to_string(),
                     v.bundle_id.to_string(),
+                    v.source
+                        .as_ref()
+                        .map(|s| crate::output::clean(&s.commit))
+                        .unwrap_or_default(),
+                    v.trigger.as_str().to_owned(),
                 ]
             })
             .collect();
-        table(&["VERSION", "", "INTERPRETER", "CREATED", "BUNDLE"], &rows);
+        table(
+            &[
+                "VERSION",
+                "",
+                "INTERPRETER",
+                "CREATED",
+                "BUNDLE",
+                "COMMIT",
+                "BY",
+            ],
+            &rows,
+        );
     });
     Ok(())
 }
@@ -518,6 +534,12 @@ pub fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<()> {
     let name = args.space.name()?;
     let client = ctx.client()?;
     let before = schedule_if_any(&client, &name);
+    // A rollback stops following (`superseded`): said after it.
+    let followed = client
+        .get::<openseat_types::api::sources::Source>(&openseat_types::api::sources::source_path(
+            &name,
+        ))
+        .is_ok_and(|source| source.follow);
     let change: Change = client.call(
         Method::Post,
         &activate_path(&name, args.version),
@@ -539,6 +561,12 @@ pub fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<()> {
         && let Some(line) = changed_line(&name, before.as_ref(), after.as_ref())
     {
         eprintln!("{line}");
+    }
+    if followed && !ctx.out.json {
+        eprintln!(
+            "notice: `{name}` no longer follows its Git source, so the next push does not \
+             replace this version. Set the source again with `--follow` to resume."
+        );
     }
     Ok(())
 }

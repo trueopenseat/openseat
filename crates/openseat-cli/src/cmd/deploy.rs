@@ -643,6 +643,11 @@ mod tests {
             path: ".".into(),
             set_by: set_by.into(),
             set_at: Timestamp::from_millis(set_at),
+            follow: false,
+            tried_commit: None,
+            tries: 0,
+            tried_given_up: false,
+            stopped_reason: None,
         }
     }
 

@@ -170,12 +170,13 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// One look at the followed sources: those whose moment came are
-    /// polled.
+    /// polled. Looks happen one at a time.
     pub async fn tick_follow(&self) -> Result<FollowReport> {
         let mut report = FollowReport::default();
         let Some(parts) = self.inner.follow.get().cloned() else {
             return Ok(report);
         };
+        let _look = self.inner.follow_look.lock().await;
         let interval = Millis::try_from(parts.interval.as_millis())
             .unwrap_or(Millis::MAX)
             .max(1);
@@ -520,10 +521,10 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// A person rolled the space back or deployed an upload to it: the
     /// next push would undo that, so following stops (`superseded`).
-    pub(crate) async fn follow_superseded(&self, space: SpaceId, actor: UserId) -> Result<()> {
+    /// Returns whether following was on.
+    pub(crate) async fn follow_superseded(&self, space: SpaceId, actor: UserId) -> Result<bool> {
         self.stop_following(space, None, FollowStop::Superseded, Some(actor))
             .await
-            .map(|_| ())
     }
 }
 

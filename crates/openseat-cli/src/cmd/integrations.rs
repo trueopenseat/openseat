@@ -12,7 +12,7 @@ use openseat_types::api::integrations::{
     Sensitive, Template, UpdateIntegration, disconnect_mine_path, disconnect_user_path,
     integration_path,
 };
-use openseat_types::api::sources::{SetSource, Source, source_path};
+use openseat_types::api::sources::{SetSource, Source, source_path, unfollow_path};
 use openseat_types::error::ErrorCode;
 use std::path::{Path, PathBuf};
 
@@ -184,6 +184,16 @@ enum SourceCommand {
         /// The directory of the project in the repository.
         #[arg(long, default_value = ".")]
         path: String,
+        /// Deploy, with your account, whenever the ref moves. Whoever can
+        /// push to it can then deploy the space. Setting the source without
+        /// it turns following off.
+        #[arg(long)]
+        follow: bool,
+    },
+    /// Turn following off. Any collaborator may.
+    Unfollow {
+        #[arg(short, long, value_name = "NAME")]
+        space: Option<String>,
     },
     /// Remove the space's Git source.
     Clear {
@@ -623,6 +633,31 @@ fn print_source(source: &Source) {
         output::clean(&source.set_by),
         source.set_at
     );
+    if source.follow {
+        println!(
+            "follows:     yes, deploying as {} when the ref moves",
+            output::clean(&source.set_by)
+        );
+    } else if let Some(reason) = source.stopped_reason {
+        println!(
+            "follows:     no, stopped ({}): {}",
+            reason.as_str(),
+            reason.explain()
+        );
+    }
+    if let Some(commit) = &source.tried_commit {
+        let given_up = if source.tried_given_up {
+            ", not tried again"
+        } else {
+            ""
+        };
+        println!(
+            "last tried:  {} ({} {}){given_up}",
+            output::clean(commit),
+            source.tries,
+            if source.tries == 1 { "try" } else { "tries" }
+        );
+    }
 }
 
 pub fn source(ctx: &Ctx, args: SourceArgs) -> Result<()> {
@@ -641,6 +676,7 @@ pub fn source(ctx: &Ctx, args: SourceArgs) -> Result<()> {
             repository,
             git_ref,
             path,
+            follow,
         } => {
             let space = space_name(space.as_deref())?;
             let source: Source = client
@@ -652,13 +688,25 @@ pub fn source(ctx: &Ctx, args: SourceArgs) -> Result<()> {
                         repository,
                         git_ref,
                         path,
+                        follow,
                     },
                     None,
                 )
                 .map_err(|e| older_hub(&client, e))?;
             ctx.out.emit(&source, || {
                 print_source(&source);
-                println!("Deploy it with `openseat deploy --from-source`.");
+                if !follow {
+                    println!("Deploy it with `openseat deploy --from-source`.");
+                }
+            });
+        }
+        SourceCommand::Unfollow { space } => {
+            let space = space_name(space.as_deref())?;
+            let source: Source = client
+                .call_empty(Method::Delete, &unfollow_path(&space))
+                .map_err(|e| older_hub(&client, e))?;
+            ctx.out.emit(&source, || {
+                println!("Space `{space}` does not follow its source now.");
             });
         }
         SourceCommand::Clear { space } => {

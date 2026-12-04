@@ -31,6 +31,11 @@ pub fn source_path(space: &SpaceName) -> String {
     path(&GET, &[space.as_str()])
 }
 
+/// The path that turns following off.
+pub fn unfollow_path(space: &SpaceName) -> String {
+    path(&UNFOLLOW, &[space.as_str()])
+}
+
 /// The longest repository, ref and path.
 pub const MAX_PART_LEN: usize = 255;
 

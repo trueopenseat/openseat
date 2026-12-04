@@ -242,6 +242,8 @@ pub(crate) struct Inner<S> {
     /// Set once the task that polls followed sources was started.
     pub(crate) follow_started: std::sync::atomic::AtomicBool,
     pub(crate) follow_state: Mutex<follower::FollowState>,
+    /// Held by one look at the followed sources at a time.
+    pub(crate) follow_look: tokio::sync::Mutex<()>,
 }
 
 /// Deployments, changes and retention for one Hub. Cheap to clone.
@@ -295,6 +297,7 @@ impl<S: Store + 'static> Deployer<S> {
                 follow: std::sync::OnceLock::new(),
                 follow_started: std::sync::atomic::AtomicBool::new(false),
                 follow_state: Mutex::new(follower::FollowState::default()),
+                follow_look: tokio::sync::Mutex::new(()),
             }),
         }
     }

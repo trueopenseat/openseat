@@ -956,6 +956,7 @@ fn deploy_mock(
         version: (state == DeploymentState::Succeeded).then_some(5),
         error,
         user: "alice".into(),
+        trigger: Default::default(),
         created_at: ts(),
         finished_at: None,
     };
@@ -1492,6 +1493,7 @@ fn lists_follow_every_page_and_print_the_api_types() {
             active: number == 3,
             interpreter_version: Some("3.12.4".into()),
             source: None,
+            trigger: Default::default(),
             created_at: ts(),
         })
         .collect();

@@ -365,13 +365,18 @@ impl<S: Store + 'static> Deployer<S> {
                 Err(e) => return Err(e.into()),
             }
         };
-        if row.source.is_none()
-            && let Err(e) = self.follow_superseded(space_id, user).await
-        {
-            // The deployment goes ahead; following may undo it at the
-            // next push.
-            tracing::warn!(space = %space.name, "following could not be stopped: {e}");
-        }
+        let superseded = if row.source.is_none() {
+            self.follow_superseded(space_id, user)
+                .await
+                .unwrap_or_else(|e| {
+                    // The deployment goes ahead; following may undo it at
+                    // the next push.
+                    tracing::warn!(space = %space.name, "following could not be stopped: {e}");
+                    false
+                })
+        } else {
+            false
+        };
 
         let log = match inner.logs.open(row.id) {
             Ok(log) => log,
@@ -382,6 +387,13 @@ impl<S: Store + 'static> Deployer<S> {
                 return Err(error);
             }
         };
+        if superseded {
+            log.hub(&format!(
+                "notice: space `{}` no longer follows its Git source, so the next push does not \
+                 replace this deployment. Set the source again with `--follow` to resume",
+                space.name
+            ));
+        }
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);
         locked(&inner.running).insert(

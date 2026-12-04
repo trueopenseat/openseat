@@ -93,6 +93,11 @@ pub struct State {
     pub exchange_delay_ms: u64,
     /// How long a download from `/codeload/` waits before it is answered.
     pub download_delay_ms: u64,
+    /// GitHub's ref lookups are refused with this status, and this
+    /// `Retry-After` in seconds if any.
+    pub refuse_refs: Option<(u16, Option<u64>)>,
+    /// Downloads from `/codeload/` answer `503`.
+    pub downloads_unavailable: bool,
 }
 
 pub struct StandIn {
@@ -326,6 +331,8 @@ impl StandIn {
             keep_refresh: false,
             exchange_delay_ms: 0,
             download_delay_ms: 0,
+            refuse_refs: None,
+            downloads_unavailable: false,
         }));
         let (stop, mut stopped) = tokio::sync::watch::channel(false);
         let shared = Arc::clone(&state);
@@ -419,6 +426,16 @@ impl StandIn {
 
     pub fn requests(&self) -> Vec<Recorded> {
         self.with(|s| s.requests.clone())
+    }
+
+    /// How many times a GitHub ref was asked for.
+    pub fn ref_lookups(&self) -> usize {
+        self.with(|s| {
+            s.requests
+                .iter()
+                .filter(|r| r.target.contains("/git/ref/"))
+                .count()
+        })
     }
 
     /// A token as a client that holds the refresh token would get it,
@@ -607,6 +624,9 @@ async fn handle(
     }
     // Downloads, on the second host: no token wanted.
     if let Some(sha) = path.strip_prefix("/codeload/") {
+        if s.downloads_unavailable {
+            return reply(503, "unavailable", "text/plain");
+        }
         return match s.archives.get(sha) {
             Some(bytes) => reply(200, bytes.clone(), "application/x-gzip"),
             None => reply(404, "", "text/plain"),
@@ -636,6 +656,19 @@ async fn handle(
             parts.next().unwrap_or("")
         );
         let rest = parts.next().unwrap_or("");
+        if rest.starts_with("git/ref/")
+            && let Some((status, retry_after)) = s.refuse_refs
+        {
+            let mut answer = Response::builder()
+                .status(status)
+                .header("content-type", "application/json");
+            if let Some(seconds) = retry_after {
+                answer = answer.header("retry-after", seconds.to_string());
+            }
+            return answer
+                .body(Full::new(Bytes::from(r#"{"message":"slow down"}"#)))
+                .unwrap();
+        }
         if let Some(name) = rest.strip_prefix("git/ref/heads/") {
             return match s.branches.get(&(repo, name.to_owned())) {
                 Some(sha) => json(
