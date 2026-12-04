@@ -763,6 +763,11 @@ fn g3_mail_goes_to_the_right_people() {
     assert_eq!(reply.status, 200, "{}", reply.text());
     assert_eq!(reply.json()["accepted"], false, "{}", reply.text());
     assert!(reply.json()["error"].as_str().is_some());
+    // The Hub answered, so the CLI ends with 1, not with the 4 of a Hub
+    // that cannot be reached.
+    let ran = w.cli(&dir, &["admin", "mail", "test", "ops@example.com"]);
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(ran.stdout.contains("The mail was not sent"), "{}", ran.all());
     // Not to the administrator alone.
     let reply = w.api_as(
         &carl,

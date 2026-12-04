@@ -4,7 +4,7 @@
 
 use super::{Ctx, space_name};
 use crate::client::Client;
-use crate::output::{self, Failure, Result};
+use crate::output::{self, EXIT_FAILED, Failure, Result};
 use openseat_types::api::Method;
 use openseat_types::api::mail::{
     self, MailSettings, SetMailOff, SetMailSettings, TestMail, TestMailResult, mail_path,
@@ -167,9 +167,12 @@ pub fn admin(ctx: &Ctx, command: AdminMailCommand) -> Result<()> {
             if result.accepted {
                 Ok(())
             } else {
-                Err(Failure::unreachable(
-                    "the mail server did not take the mail",
-                ))
+                // The Hub answered: the operation failed, exit code 1, not
+                // the 4 of a Hub that cannot be reached.
+                Err(Failure::RunEnded {
+                    code: EXIT_FAILED,
+                    message: "error: the mail server did not take the mail".to_owned(),
+                })
             }
         }
     }

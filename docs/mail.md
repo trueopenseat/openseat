@@ -60,7 +60,8 @@ openseat admin mail test ops@example.com
 ```
 
 It sends one mail at once, without the outbox and its limits, and prints
-the server's answer or the error. Any single plain address may be used.
+the server's answer or the error. When the mail was not sent it ends with
+exit code 1. Any single plain address may be used.
 
 A Hub whose mail settings cannot be used (the password file is missing,
 for example) starts all the same, with mail off, and says why in its log.
