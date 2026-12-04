@@ -86,7 +86,9 @@ pub const JOURNAL_LINES: usize = 20;
 const JOURNAL_LINE_BYTES: usize = 500;
 
 /// The lines of `journalctl --output=cat`: the last `JOURNAL_LINES`, each
-/// cut to a length that fits in a message.
+/// cut to a length that fits in a message. A control character becomes
+/// `?`: the lines are shown on an operator's terminal, and a process of
+/// the unit wrote them.
 pub fn journal_lines(output: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(output);
     let lines: Vec<String> = text
@@ -98,7 +100,10 @@ pub fn journal_lines(output: &[u8]) -> Vec<String> {
             while !line.is_char_boundary(end) {
                 end -= 1;
             }
-            line[..end].to_owned()
+            line[..end]
+                .chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect()
         })
         .collect();
     let skip = lines.len().saturating_sub(JOURNAL_LINES);
@@ -114,7 +119,7 @@ fn read_journal(unit: &str, since: SystemTime) -> Vec<String> {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or_default();
-    let output = std::process::Command::new(JOURNALCTL)
+    let child = std::process::Command::new(JOURNALCTL)
         .args([
             "--no-pager".to_owned(),
             "--quiet".to_owned(),
@@ -124,13 +129,38 @@ fn read_journal(unit: &str, since: SystemTime) -> Vec<String> {
             format!("_SYSTEMD_UNIT={unit}"),
         ])
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output();
-    match output {
+        .spawn();
+    let Ok(mut child) = child else {
+        return Vec::new();
+    };
+    // A journal that is slow to read must not hold the request: the
+    // program is ended after `JOURNAL_WAIT` and nothing is quoted. So it
+    // is too when it writes more than the pipe holds, which lines of
+    // ordinary length do not.
+    let deadline = Instant::now() + JOURNAL_WAIT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Vec::new();
+            }
+        }
+    }
+    match child.wait_with_output() {
         Ok(output) if output.status.success() => journal_lines(&output.stdout),
         _ => Vec::new(),
     }
 }
+
+/// How long `journalctl` is given.
+const JOURNAL_WAIT: Duration = Duration::from_secs(2);
 
 fn running(state: UnitState) -> bool {
     matches!(state, UnitState::Activating | UnitState::Active)
@@ -1026,6 +1056,12 @@ mod tests {
         // Cut at a character, not inside one.
         assert_eq!(lines[JOURNAL_LINES - 1], "é".repeat(250));
         assert!(journal_lines(b"").is_empty());
+        // What a process of the unit wrote cannot move the cursor of the
+        // terminal it is shown on.
+        assert_eq!(
+            journal_lines(b"plain \x1b[2J\x07 text\ttab"),
+            ["plain ?[2J? text?tab"]
+        );
     }
 
     #[test]

@@ -957,6 +957,9 @@ the events and every answer the tests recorded).
   Ubuntu's file restored: `pasta` ran under `openseat-pasta`, `check`
   reported 40 attempts refused, and with the profile unloaded `check`
   named the network unit, quoted `pasta` and gave the command to load it.
+- After a reading of the change: the lines quoted from a network unit's
+  journal have their control characters replaced by `?`, and the program
+  that reads the journal is ended after two seconds.
 - The package ships an AppArmor profile for `pasta` of its own,
   `/etc/apparmor.d/openseat-pasta` (a configuration file), loads it at
   installation where AppArmor is enabled and unloads it on removal; the
