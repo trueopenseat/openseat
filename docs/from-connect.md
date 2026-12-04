@@ -72,7 +72,13 @@ See [project-file.md](./project-file.md) for every setting.
     that reads them must be changed.
 *   **Who the viewer is.** Connect sends `RStudio-Connect-Credentials` or
     gives a session object. Here each request carries `X-Openseat-User` and
-    `X-Openseat-Groups`.
+    `X-Openseat-Groups`. A space with `[compat] connect_identity = true` in
+    its project file also gets `RStudio-Connect-Credentials:
+    {"user": "<name>", "groups": [...]}` for a signed-in viewer, and none
+    for an anonymous one; a space published through Connect's clients has
+    it on. A client never sets that header itself: the Hub removes it from
+    every request. Names beyond ASCII arrive as JSON escapes (`\u00e9`),
+    which a JSON reader decodes.
 
 ## What `openseat init` reads
 
@@ -145,9 +151,12 @@ can register it as a Connect server.
 
 **What works in this release:** registering the server and checking the
 key; creating, finding and retitling content items, and setting their
-environment variables, as the clients do before an upload. Uploading and
-deploying a bundle through these clients is a later piece of this stage;
-until then, publish with `openseat deploy`.
+environment variables; uploading a bundle, deploying it, and following
+the deployment's log in the client until it ends, for the application
+modes `python-fastapi`, `python-shiny`, `python-streamlit`, `shiny` and
+`api`. Documents (`quarto-static`, `rmd-static`, `static`) and every other
+mode fail at once with `connect.mode_unsupported`, which lists the modes
+that work; the empty space the client created is removed a day later.
 
 The extension is an optional part of the Hub, off by default; a Hub
 built without it (the Cargo feature `connect`) refuses to start with it
@@ -231,6 +240,73 @@ does not work: it asks for a token of RStudio's own flow, which this Hub
 does not make. It answers with the steps above. A browser's sign-in
 session is never read under `/__api__`.
 
+### Publishing, step by step
+
+The Hub converts what the client uploads into a bundle of its own in the
+deployment's first phase, `convert`: it writes the project file (with
+`[compat] connect_identity = true`), an `renv.lock` from the manifest's
+package list for R when the bundle has none, and a `pylock.toml` chosen
+from `requirements.txt` for Python. Then it builds, starts and activates
+the version as `openseat deploy` would. The space keeps its settings from
+one publish to the next: settings changed with `openseat settings` stay.
+
+**`rsconnect-python`** (1.28.1 or later):
+
+```bash
+rsconnect add --server https://hub.example.com --name hub --api-key <the token>
+rsconnect deploy fastapi -n hub --title sales-api ./sales-api
+```
+
+The client prints the Hub's deployment log, then the content's address
+(`Direct content URL`) and the space's page on the Hub (`Dashboard content
+URL`). Deploying again from the same directory reaches the same space.
+`--new` makes another content item. Do not use `--draft` or `--metadata`,
+and do not set `CONNECT_SERVER_VERSION`: the Hub keeps no drafts and takes
+the bundle only as a plain archive, and says so (`400`
+`connect.draft_unsupported`, `connect.upload_unsupported`).
+
+**R `rsconnect`** (1.8.0 or later), in the R console:
+
+```r
+rsconnect::addServer("https://hub.example.com", name = "hub")
+rsconnect::connectApiUser(server = "hub", apiKey = "<the token>")
+rsconnect::deployApp("path/to/app", server = "hub")
+```
+
+RStudio's Publish button lists the account once these two commands have
+run, and publishes the same way. A bundle without `renv.lock` gets one
+written from its manifest; the Hub restores the packages from the
+operator's repository (`repositories.r`), not from the addresses in the
+manifest.
+
+**Posit Publisher** (Positron, VS Code): add a credential with the Hub's
+address, choose "API Key", paste the token, and deploy. Publisher's
+requests were read from its source; they have not been run against the
+Hub yet.
+
+**While it runs.** The client polls the deployment and shows its lines:
+first `Deploying to space <name>`, then the conversion's lines, then each
+phase (`[convert] started`, `[plan] done in 0.4 s`, ...) with the lines
+of the build. At the end it shows the version, the address and the page,
+or the error as `<code>: <message>` and the page's log. The same log is on
+the space's page on the Hub (`/auth/spaces/<id>/logs`), and the events
+of the deployment in `openseat events`.
+
+**What does not work:**
+
+*   Drafts, and the multipart upload with Git metadata (above).
+*   The legacy upload and deploy of clients older than `rsconnect-python`
+    1.28.1 and `rsconnect` 1.8.0: `501` naming those versions.
+*   Listing or downloading bundles (`GET .../bundles`,
+    `.../bundles/{id}/download`): `501`.
+*   Deploying a bundle other than the last one you uploaded to that
+    content, or one uploaded more than an hour ago: `404`; upload again.
+*   Connect's variables (`CONNECT_SERVER`, `CONNECT_API_KEY`,
+    `CONNECT_CONTENT_GUID`, `POSIT_PRODUCT`, `RSTUDIO_PRODUCT`) are not set
+    in the application's environment.
+*   Links an application builds from Connect's path layout
+    (`/content/<guid>/`): the space has an address of its own.
+
 ### What is answered
 
 | Request | Answer |
@@ -244,6 +320,9 @@ session is never read under `/__api__`.
 | `PATCH /__api__/v1/content/{guid}` | Changes the title only. |
 | `GET`, `PATCH /__api__/v1/content/{guid}/environment` | The names of the space's secrets; a variable set here is a secret of the space. Values are never shown. |
 | `GET /__api__/applications`, `/__api__/applications/{id}` | R's lookups of your content by name and by number. |
+| `POST /__api__/v1/content/{guid}/bundles` | The archive, held for a deployment: `{"id", "content_guid", "size", "created_time"}`. |
+| `POST /__api__/v1/content/{guid}/deploy` | `202` `{"task_id"}`: a deployment that keeps the space's settings. |
+| `GET /__api__/v1/tasks/{id}` | The deployment's log as lines, from `first`; `wait` holds the answer up to 20 seconds for a new line. |
 | `GET /content/{guid}/` on the Hub's address | The check the clients make after a deployment: `200` when the space serves a version, `404` otherwise. Without a key, a redirect to the space's page on the Hub. |
 | `DELETE /__api__/v1/content/{guid}` | `501`: delete with `openseat delete`. |
 | `POST /__api__/tokens` | `501`, with the steps to register a token. |

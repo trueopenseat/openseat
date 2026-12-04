@@ -198,12 +198,12 @@ refused for a job. `[launch] env` and `[resources]` apply to its runs.
 
 ## `[compat]`
 
-For content moved from another program (stage 3b). Read and stored with
-the space's settings; nothing acts on it yet.
+For content moved from another program (stage 3b), stored with the
+space's settings.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `connect_identity` | boolean | `false` | Whether the space wants the signed-in person's identity in the headers Posit Connect sends. Stored only in this release. |
+| `connect_identity` | boolean | `false` | Each request of a signed-in viewer carries `RStudio-Connect-Credentials: {"user": "<name>", "groups": [...]}`, as Posit Connect sends it, besides the Hub's own identity headers; an anonymous viewer's carries none. A client's own header of that name is always removed. A bundle published through Connect's clients has it on. |
 
 ## `[access]`
 

@@ -29,6 +29,9 @@ const COOKIE_BASES: [&str; 4] = [
 pub const USER: HeaderName = HeaderName::from_static("x-openseat-user");
 pub const GROUPS: HeaderName = HeaderName::from_static("x-openseat-groups");
 pub const IDENTITY: HeaderName = HeaderName::from_static("x-openseat-identity");
+/// The header in which Posit Connect names the viewer to an application
+/// written for it, added with `[compat] connect_identity` (stage 3b §6).
+pub const CONNECT_CREDENTIALS: HeaderName = HeaderName::from_static("rstudio-connect-credentials");
 pub const REQUEST_ID: HeaderName = HeaderName::from_static("x-openseat-request-id");
 /// The header in which a caller may send its Hub token to a space instead
 /// of `Authorization`, so that `Authorization` stays the application's. It
@@ -304,6 +307,29 @@ pub struct Outgoing<'a> {
     pub now_s: u64,
     /// Which `Authorization` headers are passed on.
     pub authorization: AuthorizationRule,
+    /// Whether `RStudio-Connect-Credentials` is added for a signed-in
+    /// viewer (`[compat] connect_identity`).
+    pub connect_identity: bool,
+}
+
+/// The value of `RStudio-Connect-Credentials`: the viewer's name and
+/// groups as Connect gives them, `{"user": …, "groups": […]}`. Characters
+/// beyond ASCII are written as JSON escapes, so that the value is a valid
+/// header and decodes to the same names.
+pub fn connect_credentials(viewer: &Viewer) -> String {
+    let value = serde_json::json!({ "user": viewer.name, "groups": viewer.groups });
+    let mut out = String::new();
+    for c in value.to_string().chars() {
+        if c.is_ascii() && !c.is_ascii_control() {
+            out.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for unit in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
 }
 
 /// Turns the headers a client sent into the headers an instance receives.
@@ -353,6 +379,11 @@ pub fn request_headers(headers: &mut HeaderMap, out: &Outgoing<'_>) {
                 headers.insert(name, value);
             }
         }
+    }
+    if let (Some(viewer), true) = (out.viewer, out.connect_identity)
+        && let Ok(value) = HeaderValue::from_str(&connect_credentials(viewer))
+    {
+        headers.insert(CONNECT_CREDENTIALS, value);
     }
     if let (Some(viewer), true) = (out.viewer, out.identity_token) {
         let token = identity_token(out.signer, viewer, out.space_id, out.now_s);

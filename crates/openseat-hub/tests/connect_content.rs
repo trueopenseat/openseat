@@ -929,7 +929,7 @@ fn the_inner_requests_of_content_are_admitted_only_in_the_extension_s_form() {
             ("DELETE", "/api/v1/spaces/inner-app"),
             ("PUT", "/api/v1/spaces/inner-app/secrets/NAME"),
             ("DELETE", "/api/v1/spaces/inner-app/secrets/NAME"),
-            ("GET", "/api/v1/spaces?q=inner"),
+            ("GET", "/api/v1/spaces?type=fastapi"),
             ("GET", "/api/v1/spaces?owner=me&owner=bob"),
             ("GET", "/api/v1/spaces/inner-app/secrets?force=true"),
             ("GET", "/api/v1/spaces/inner-app%2Fx/secrets"),

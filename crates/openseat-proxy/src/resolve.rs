@@ -47,6 +47,10 @@ pub struct SpaceRoute {
     /// the application unless it holds a Hub credential or a Connect key
     /// the Hub knows.
     pub pass_authorization: bool,
+    /// `[compat] connect_identity`: each request of a signed-in viewer
+    /// carries `RStudio-Connect-Credentials`, for applications written for
+    /// Posit Connect (stage 3b §6).
+    pub connect_identity: bool,
 }
 
 /// The answer of [`SpaceResolver::resolve`].
