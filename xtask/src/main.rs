@@ -49,6 +49,9 @@ const ALLOWED: &[(&str, &[&str])] = &[
         ],
     ),
     ("openseat-mail", &["openseat-types"]),
+    // The Connect extension acts only through the Hub's API and converts
+    // only what it is handed (C2, C3).
+    ("openseat-ext-connect", &["openseat-types"]),
     (
         "openseat-integrations",
         &[
@@ -73,9 +76,13 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "openseat-deploy",
             "openseat-integrations",
             "openseat-mail",
+            "openseat-ext-connect",
         ],
     ),
-    ("openseat-cli", &["openseat-types", "openseat-telemetry"]),
+    (
+        "openseat-cli",
+        &["openseat-types", "openseat-telemetry", "openseat-ext-connect"],
+    ),
     ("openseat-e2e", &["openseat-types"]),
     ("xtask", &[]),
 ];
@@ -194,6 +201,19 @@ mod tests {
             ("openseat-types", &["openseat-telemetry"]),
         ]);
         assert_eq!(violations(&g).len(), 1);
+    }
+
+    #[test]
+    fn the_connect_extension_may_not_depend_on_the_store() {
+        let g = graph(&[
+            ("openseat-types", &[]),
+            ("openseat-store", &["openseat-types"]),
+            ("openseat-ext-connect", &["openseat-types", "openseat-store", "serde"]),
+        ]);
+        assert_eq!(
+            violations(&g),
+            ["crate `openseat-ext-connect` may not depend on `openseat-store`"]
+        );
     }
 
     #[test]

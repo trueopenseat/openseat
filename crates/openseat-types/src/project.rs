@@ -3,7 +3,7 @@
 use crate::error::{Error, ErrorCode, Result};
 use crate::id::SpaceName;
 use crate::settings::{
-    CapacitySettings, JobSettings, LaunchSettings, ResourceSettings, RetentionSettings,
+    CapacitySettings, CompatSettings, JobSettings, LaunchSettings, ResourceSettings, RetentionSettings,
     SessionSettings, SpaceSettings,
 };
 use serde::{Deserialize, Serialize};
@@ -74,6 +74,9 @@ pub struct ProjectFile {
     pub job: JobSettings,
     #[serde(default, skip_serializing_if = "is_default")]
     pub access: AccessTable,
+    /// Behaviour for applications written for another product.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub compat: CompatSettings,
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -135,6 +138,7 @@ impl ProjectFile {
             resources: self.resources.clone(),
             retention: self.retention.clone(),
             job: self.job.clone(),
+            compat: self.compat.clone(),
         }
     }
 }
@@ -242,6 +246,20 @@ visibility = "all_users"
         assert!(refused(&format!("{head}[surprise]\nx = 1\n")).contains("surprise"));
         assert!(refused(&format!("{head}[runtime]\npython = 3.13\n")).contains("python"));
         assert!(refused(&format!("{head}# {}\n", "x".repeat(MAX_SIZE))).contains("larger"));
+    }
+
+    #[test]
+    fn the_compat_table_sets_the_connect_identity_header() {
+        let head = "schema_version = 1\n[space]\nname = \"a\"\ntype = \"plumber\"\n";
+        let off = ProjectFile::parse(head).unwrap();
+        assert_eq!(off.settings().compat.connect_identity, None);
+        assert!(!off.to_toml().contains("compat"));
+        let on = ProjectFile::parse(&format!("{head}[compat]\nconnect_identity = true\n")).unwrap();
+        assert_eq!(on.settings().compat.connect_identity, Some(true));
+        assert_eq!(ProjectFile::parse(&on.to_toml()).unwrap(), on);
+        assert!(refused(&format!("{head}[compat]\nconnect_identity = \"yes\"\n"))
+            .contains("connect_identity"));
+        assert!(refused(&format!("{head}[compat]\nidentity = true\n")).contains("identity"));
     }
 
     #[test]

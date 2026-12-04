@@ -1,0 +1,5 @@
+library(shiny)
+library(R6); library(crayon); library(glue); library(openseatdemo); library(praise)
+ui <- fluidPage(textOutput("t"))
+server <- function(input, output) output$t <- renderText(glue("{hello_demo()} {praise()}"))
+shinyApp(ui, server)

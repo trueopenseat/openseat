@@ -162,6 +162,17 @@ pub struct JobSettings {
     pub missed: Option<Missed>,
 }
 
+/// The `[compat]` table: behaviour that applications written for another
+/// product expect.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompatSettings {
+    /// Whether the proxy sends Posit Connect's identity header,
+    /// `RStudio-Connect-Credentials`. Off when not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_identity: Option<bool>,
+}
+
 impl JobSettings {
     /// The schedule these settings hold, checked against the grammar and
     /// the zone data. `None` without a schedule.
@@ -250,6 +261,9 @@ pub struct SpaceSettings {
     /// the spec hash of a service are what they were before jobs existed.
     #[serde(default, skip_serializing_if = "is_default")]
     pub job: JobSettings,
+    /// Left out when nothing in it is set, for the same reason.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub compat: CompatSettings,
 }
 
 macro_rules! fill {
@@ -282,6 +296,7 @@ impl SpaceSettings {
         fill!(self.retention, lower.retention; versions_kept, runs_kept, outputs_kept);
         // A schedule is never a default: it is the space's own or none.
         fill!(self.job, lower.job; run_timeout, concurrency, retries);
+        fill!(self.compat, lower.compat; connect_identity);
         self
     }
 }

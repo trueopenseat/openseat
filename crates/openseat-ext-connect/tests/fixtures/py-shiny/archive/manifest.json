@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "locale": "C.UTF-8",
+  "metadata": {
+    "appmode": "python-shiny",
+    "entrypoint": "app"
+  },
+  "python": {
+    "version": "3.13.18",
+    "package_manager": {
+      "name": "pip",
+      "version": "26.3",
+      "package_file": "requirements.txt"
+    }
+  },
+  "files": {
+    "requirements.txt": {
+      "checksum": "b2556bcf2b4f36794f4fcca0b6644426"
+    },
+    "app.py": {
+      "checksum": "2bdf2a3ce52449688543be6dc91c0191"
+    }
+  }
+}

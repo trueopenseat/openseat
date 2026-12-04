@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "metadata": {
+    "appmode": "static",
+    "primary_html": "index.html",
+    "entrypoint": "index.html"
+  },
+  "files": {
+    "img/a.svg": {
+      "checksum": "2c37c2ba6d072d2441c1e6697187edb3"
+    },
+    "index.html": {
+      "checksum": "aea129279096f08b26481e59469078ac"
+    },
+    "other.html": {
+      "checksum": "ba7790b1708b71cb2b61b1a30d824712"
+    }
+  }
+}

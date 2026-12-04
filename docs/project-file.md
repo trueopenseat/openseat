@@ -206,6 +206,16 @@ again. `public` is refused on a Hub that uses the `process` backend.
 Whether the project file's `visibility = "public"` is refused the same way
 at the first deployment was not tried.
 
+## `[compat]`
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `connect_identity` | boolean | `false` | Whether the Hub tells the application who the viewer is the way Posit Connect does, in the `RStudio-Connect-Credentials` header. For applications written for Connect. A bundle published from Connect's clients has it on. |
+
+The key is accepted and kept with the space's settings. The proxy does not
+send the header yet; that comes with the rest of publishing from Connect's
+clients.
+
 ## Changing settings without deploying
 
 `openseat settings set` and `openseat settings unset` change the settings of

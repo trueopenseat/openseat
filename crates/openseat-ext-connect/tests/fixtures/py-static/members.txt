@@ -1,0 +1,4 @@
+other.html
+index.html
+img/a.svg
+manifest.json

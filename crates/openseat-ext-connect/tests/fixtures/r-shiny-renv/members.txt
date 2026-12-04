@@ -1,0 +1,3 @@
+./app.R
+./manifest.json
+./renv.lock

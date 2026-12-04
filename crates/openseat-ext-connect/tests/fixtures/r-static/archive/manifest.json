@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "locale": "C",
+  "platform": "4.3.3",
+  "metadata": {
+    "appmode": "static",
+    "primary_rmd": null,
+    "primary_html": "index.html",
+    "content_category": null,
+    "has_parameters": false
+  },
+  "packages": null,
+  "files": {
+    "img/a.svg": {
+      "checksum": "2c37c2ba6d072d2441c1e6697187edb3"
+    },
+    "index.html": {
+      "checksum": "aea129279096f08b26481e59469078ac"
+    }
+  },
+  "users": null
+}

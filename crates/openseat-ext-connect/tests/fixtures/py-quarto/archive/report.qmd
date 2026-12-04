@@ -1,0 +1,7 @@
+---
+title: "Q py"
+jupyter: python3
+---
+```{python}
+print(1+1)
+```
