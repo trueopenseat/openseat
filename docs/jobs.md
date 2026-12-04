@@ -236,7 +236,16 @@ request of the space for the owner's token is refused with
 attached and approved after the run was asked for, and the same holds
 for its retries. The owner's approval covers the version, the settings
 and the secrets, never a run's values. A run that took only its defaults
-is not affected.
+is not affected. "Current" is judged at each request: when the space
+gets another owner, a run with the earlier owner's values loses the
+token too.
+
+Such a run withholds the owner's token from every unit of the space,
+not only from itself: units of a space share a user and can reach each
+other's sockets. While it runs, and while a retry of it runs, other runs
+and instances of the space are refused the owner's token as well. The owner
+ends this by cancelling the run (`openseat runs cancel <run id>`); a
+cancelled run is not retried.
 
 **What the document or script does with a value is its own.** A string
 value printed by a page reaches the page as it is: Quarto and R Markdown

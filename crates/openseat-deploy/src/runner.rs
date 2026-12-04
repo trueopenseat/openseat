@@ -665,6 +665,27 @@ impl<S: Store + 'static> Deployer<S> {
         if given.is_empty() {
             return Ok(version.params.defaults());
         }
+        // On a space whose runs may act with the owner's account, only the
+        // owner chooses values (C10). This comes first: whoever may not
+        // give values learns nothing else of the space from the refusal.
+        if user != Some(space.owner_id)
+            && self
+                .inner
+                .store
+                .attachments(space.id)
+                .await?
+                .iter()
+                .any(|a| a.attached_as == AttachedAs::Owner)
+        {
+            return Err(Error::new(
+                ErrorCode::ParamsOwnerOnly,
+                format!(
+                    "space `{}` has an integration attached as `owner`: only its owner gives \
+                     values for a run",
+                    space.name
+                ),
+            ));
+        }
         if job.outputs.is_some() {
             return Err(Error::new(
                 ErrorCode::ParamsUseVariant,
@@ -681,26 +702,6 @@ impl<S: Store + 'static> Deployer<S> {
                 format!(
                     "space `{}` declares no parameters; declare them in `[params]` of its \
                      project file",
-                    space.name
-                ),
-            ));
-        }
-        // On a space whose runs may act with the owner's account, only the
-        // owner chooses values (C10).
-        if user != Some(space.owner_id)
-            && self
-                .inner
-                .store
-                .attachments(space.id)
-                .await?
-                .iter()
-                .any(|a| a.attached_as == AttachedAs::Owner)
-        {
-            return Err(Error::new(
-                ErrorCode::ParamsOwnerOnly,
-                format!(
-                    "space `{}` has an integration attached as `owner`: only its owner gives \
-                     values for a run",
                     space.name
                 ),
             ));
@@ -1619,11 +1620,15 @@ impl<S: Store + 'static> Deployer<S> {
         // between, the run holds newer ones than this names, and the state
         // named here can then never be approved again while the run lasts.
         let state = crate::approval::unit_digest(&context.space, context.version.id);
-        // The values stored with the run, checked again against the
-        // version; a run stored without any takes the defaults.
+        // The values stored with the run, read by their structure: they
+        // were checked when the run was asked for, and a rule added since
+        // must not fail a queued run or its retry. A run that was given no
+        // values and renders no variant takes the version's defaults.
         let params = match &run.params {
-            Some(stored) => context.version.params.complete(stored)?,
-            None => context.version.params.defaults(),
+            Some(stored) if run.params_given || !run.variant.is_empty() => {
+                context.version.params.stored(stored)?
+            }
+            _ => context.version.params.defaults(),
         };
         let secrets = self.open_secrets(context.space.id).await?;
         let address = self.primary_address(&context.space).await?;

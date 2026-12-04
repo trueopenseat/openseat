@@ -1478,6 +1478,27 @@ Departures from the design, where it was silent or simpler was safer:
   defaults, a script run with values, hostile values, no value in a
   command line, and the owner's token against the stand-ins).
 
+#### Changed after the review
+
+- Whether a run with values may have the owner's token is judged at each
+  request against the space's owner of that moment, not once at launch:
+  a run with the earlier owner's values loses it when the space gets
+  another owner (M1).
+- `openseat run --param` against a Hub older than parameters fails and
+  names the run that Hub started with the defaults, so that it can be
+  cancelled (M2).
+- A queued run, and a retry, read their stored values by structure, as
+  stored declarations are read; only given values are checked strictly,
+  when the run is asked for (L1).
+- `docs/jobs.md` says that a run with a collaborator's values withholds
+  the owner's token from every unit of the space, and that the owner can
+  cancel it (L2).
+- On a space with an integration attached as `owner`, a collaborator's
+  values are refused with `params.owner_only` before any other check
+  (L3).
+- A request whose `params` names a parameter twice is refused
+  (`400 params.invalid`, naming the parameter) (L4).
+
 ### Stage 3d, piece 3d.2-A1: variants in the settings and the store
 
 - A project file of a document declares variants in `[variants.<name>]`:

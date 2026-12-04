@@ -164,6 +164,53 @@ pub struct CreateRun {
     pub variant: Option<String>,
 }
 
+/// The first name that the `params` object of a [`CREATE`] body gives
+/// twice. JSON readers differ on which of the two values counts, so the
+/// Hub refuses such a body (`params.invalid`) instead of choosing one. A
+/// body that is not JSON, or whose `params` is not an object, has none.
+pub fn param_named_twice(body: &[u8]) -> Option<String> {
+    use serde::de::{IgnoredAny, MapAccess, Visitor};
+    use std::collections::BTreeSet;
+
+    struct Twice;
+    impl<'de> Visitor<'de> for Twice {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Option<String>, A::Error> {
+            let mut seen = BTreeSet::new();
+            let mut twice = None;
+            while let Some(name) = map.next_key::<String>()? {
+                map.next_value::<IgnoredAny>()?;
+                if twice.is_none() && !seen.insert(name.clone()) {
+                    twice = Some(name);
+                }
+            }
+            Ok(twice)
+        }
+    }
+
+    struct Names(Option<String>);
+    impl<'de> Deserialize<'de> for Names {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            d.deserialize_map(Twice).map(Names)
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct Body {
+        #[serde(default)]
+        params: Option<Names>,
+    }
+    serde_json::from_slice::<Body>(body).ok()?.params?.0
+}
+
 /// Reads `params` as an object. The message of a refusal never repeats
 /// what was sent, which may be a value.
 fn values<'de, D: Deserializer<'de>>(
@@ -286,6 +333,26 @@ pub fn cli_exit_code(state: RunState, exit_code: Option<i32>) -> i32 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_body_that_names_a_parameter_twice_is_found() {
+        // L4 of the review of 3d.1-B.
+        let twice = br#"{"params": {"day": "one", "year": 1, "day": "two"}}"#;
+        assert_eq!(param_named_twice(twice), Some("day".to_owned()));
+        for once in [
+            &br#"{"params": {"day": "one", "year": 1}}"#[..],
+            br#"{"params": null}"#,
+            br#"{"params": [1, 1]}"#,
+            br#"{"variant": "apac"}"#,
+            b"",
+            b"not json",
+        ] {
+            assert_eq!(param_named_twice(once), None);
+        }
+        // Other keys of the body are not what this looks at.
+        let nested = br#"{"params": {"a": {"b": 1, "b": 2}}}"#;
+        assert_eq!(param_named_twice(nested), None);
+    }
 
     #[test]
     fn a_run_has_the_shape_of_the_specification() {

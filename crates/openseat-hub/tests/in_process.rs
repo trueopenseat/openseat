@@ -1582,3 +1582,37 @@ async fn a_user_follows_a_bounded_number_of_streams_at_once() {
     }
     assert!(reopened.is_some(), "the place of a closed stream is free");
 }
+
+/// L4 of the review of 3d.1-B: a request for a run whose `params` names a
+/// parameter twice is refused, naming the parameter and neither value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_request_that_names_a_parameter_twice_is_refused() {
+    let fixture = fixture().await;
+    make_space(&fixture, "demo").await;
+    let answer = send(
+        &fixture,
+        "POST",
+        "/api/v1/spaces/demo/runs",
+        Some(&fixture.admin),
+        &[("content-type", "application/json")],
+        r#"{"params": {"day": "first-hidden", "day": "second-hidden"}}"#,
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.error.as_deref(), Some("params.invalid"));
+    let text = String::from_utf8_lossy(&answer.body).into_owned();
+    assert!(text.contains("`day`"), "{text}");
+    assert!(!text.contains("hidden"), "{text}");
+    // Each name once: the request goes on, and the space, which is no
+    // job, refuses it for another reason.
+    let answer = send(
+        &fixture,
+        "POST",
+        "/api/v1/spaces/demo/runs",
+        Some(&fixture.admin),
+        &[("content-type", "application/json")],
+        r#"{"params": {"day": "first-hidden"}}"#,
+    )
+    .await;
+    assert_ne!(answer.error.as_deref(), Some("params.invalid"));
+}
