@@ -16,11 +16,16 @@ content_type(
 )
 
 def detect(bundle):
-    locked = bundle.has("uv.lock") or bundle.has("pylock.toml") or bundle.has("renv.lock")
-    if bundle.has("index.html") and not locked:
-        # Below every other type: a project with code and a page of its
-        # own is that project, not a page.
-        return match(reason = "index.html and no lockfile", priority = -20)
+    # A project with code is that project, also before it has a lockfile:
+    # as a static site its sources would be served to every viewer.
+    for code in ["uv.lock", "pylock.toml", "renv.lock", "requirements.txt",
+                 "pyproject.toml", "app.py", "main.py", "app.R", "server.R",
+                 "ui.R", "plumber.R", "DESCRIPTION"]:
+        if bundle.has(code):
+            return None
+    if bundle.has("index.html"):
+        # Below every other type that fits.
+        return match(reason = "index.html and no code or lockfile", priority = -20)
     return None
 
 def plan(ctx):

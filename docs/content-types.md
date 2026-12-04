@@ -392,7 +392,7 @@ the render. They run inside the run's sandbox, as the render does.
     `index.html`. Both settings take letters, digits and `._-/` only, and
     no `..`.
 *   **Rendered at deployment:** yes: the copy is the deployment's run. A
-    run asked for later copies again and changes nothing.
+    run asked for later copies again and publishes the same files as a new output.
 *   **Served** with the rules of every job's output
     ([jobs.md](./jobs.md#how-it-is-served)): access is checked first;
     the content type comes from the file extension, with

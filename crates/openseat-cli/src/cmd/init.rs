@@ -572,7 +572,7 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
     );
     // A shell script has no environment, and a Quarto document needs one
     // only if it runs code.
-    let no_lock = matches!(content_type.as_str(), "script-bash" | "quarto");
+    let no_lock = matches!(content_type.as_str(), "script-bash" | "quarto" | "static");
     // A script is deployed and then run; a document is rendered by its
     // deployment.
     let is_script = content_type.starts_with("script-");

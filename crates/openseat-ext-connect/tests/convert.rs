@@ -775,6 +775,7 @@ fn unknown_modes_are_refused_with_the_modes_that_work() {
         "python-dash",
         "jupyter-static",
         "shiny-rmd",
+        "rmd-shiny",
         "quarto-shiny",
         "jupyter-voila",
         "tensorflow-saved-model",

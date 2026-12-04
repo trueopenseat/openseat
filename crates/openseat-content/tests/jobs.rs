@@ -311,7 +311,19 @@ fn finished_pages_are_copied_into_the_output_and_served_from_there() {
 #[test]
 fn a_page_beside_code_or_a_lockfile_is_that_project_not_a_static_site() {
     let page = MemoryBundle::new().with_file("index.html", "");
-    for lock in ["uv.lock", "pylock.toml", "renv.lock"] {
+    for lock in [
+        "uv.lock",
+        "pylock.toml",
+        "renv.lock",
+        // Code without a lockfile yet: its sources are not a site.
+        "requirements.txt",
+        "pyproject.toml",
+        "main.py",
+        "app.py",
+        "app.R",
+        "plumber.R",
+        "DESCRIPTION",
+    ] {
         let locked = page.clone().with_file(lock, "");
         assert!(!detected(&locked).contains(&"static".to_owned()), "{lock}");
     }
