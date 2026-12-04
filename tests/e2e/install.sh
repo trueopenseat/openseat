@@ -179,6 +179,15 @@ mapfile -t packages < <(find "$dist" -maxdepth 1 -name 'openseat-hub_*.deb')
 [ "${#packages[@]}" = 1 ] || fail "expected one openseat-hub_*.deb in $dist, found ${#packages[@]}; run scripts/build-release.sh"
 package=$(basename "${packages[0]}")
 [ ! -e /usr/bin/openseat-hub ] || fail "/usr/bin/openseat-hub exists: this machine is not fresh"
+# A package removed without purge leaves its configuration files
+# (/etc/pam.d/openseat, the AppArmor profile) and dpkg's record of them; an
+# older package installed now would get them as obsolete configuration
+# files. A fresh machine has none.
+dpkg_state=$(dpkg-query -W -f='${db:Status-Status}' openseat-hub 2>/dev/null || true)
+case "$dpkg_state" in
+"" | not-installed) ;;
+*) fail "dpkg knows openseat-hub in the state \"$dpkg_state\": an earlier installation was not purged, and its configuration files would carry over; purge it first (sudo apt-get purge openseat-hub)" ;;
+esac
 # shellcheck disable=SC1091
 say "$(. /etc/os-release && echo "$PRETTY_NAME"), $(systemctl --version | head -1), $package"
 if [ -n "${OPENSEAT_E2E_WORK:-}" ]; then
@@ -243,8 +252,11 @@ if grep openseat <<<"$verified"; then fail "systemd-analyze verify complains abo
 
 if [ "$without_pam" = 1 ]; then
     say "NOT CHECKED: openseat-pam. OPENSEAT_E2E_WITHOUT_PAM=1 says that $package is from before it (stage 3c)"
-    # Said, and seen: the package has none of its files.
-    pam_files=$(dpkg -L openseat-hub | grep -E 'openseat-pam|/etc/pam\.d/openseat$|pam\.toml' || true)
+    # Said, and seen: the package itself has none of its files. Its
+    # contents are asked of the package file, not of dpkg's database or the
+    # file system, which may hold what an earlier installation left.
+    pam_files=$(dpkg-deb -c "$dist/$package" | awk '{ print $NF }' |
+        grep -E 'openseat-pam|/etc/pam\.d/openseat$|pam\.toml' || true)
     [ -z "$pam_files" ] || fail "OPENSEAT_E2E_WITHOUT_PAM=1, but the package has files of openseat-pam: $pam_files"
 else
     say "openseat-pam is installed, and its socket is not enabled: host-account sign-in is optional"

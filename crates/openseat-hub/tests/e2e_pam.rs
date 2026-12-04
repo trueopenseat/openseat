@@ -5,10 +5,17 @@
 //! signs in with `--password --provider`.
 //!
 //! Host tests. `scripts/host-tests.sh` sets up the program, its socket in
-//! `OPENSEAT_PAM_HOST_SOCKET` and the accounts, and runs this program as
-//! `openseat`. Without that they FAIL, unless `OPENSEAT_SKIP_HOST_TESTS=1`
-//! asks for the skip by name: a security test that skips itself silently
-//! looks like one that passed.
+//! `OPENSEAT_PAM_HOST_SOCKET` and the accounts, whose password it makes at
+//! random for each run and gives in `OPENSEAT_PAM_TEST_PASSWORD`, and runs
+//! this program as `openseat`. Without that they FAIL, unless
+//! `OPENSEAT_SKIP_HOST_TESTS=1` asks for the skip by name: a security test
+//! that skips itself silently looks like one that passed.
+//!
+//! The Hub of these tests serves plain HTTP on 127.0.0.1 with the host name
+//! `localhost`, and the requests come from 127.0.0.1 with no forwarding
+//! header: the one way a host password may reach a Hub over plain HTTP.
+//! They come one after the other, each name once at a time, from a browser
+//! not yet known to the account.
 
 mod common;
 
@@ -18,13 +25,34 @@ use std::time::{Duration, Instant};
 
 const SKIP_VARIABLE: &str = "OPENSEAT_SKIP_HOST_TESTS";
 const SOCKET_VARIABLE: &str = "OPENSEAT_PAM_HOST_SOCKET";
-/// The password of every test account (pam-accounts.sh).
-const PASSWORD: &str = "Ostest-Pass-1";
+/// The password of every test account (tests/e2e/host/pam-accounts.sh),
+/// new for each run of scripts/host-tests.sh. Never printed.
+const PASSWORD_VARIABLE: &str = "OPENSEAT_PAM_TEST_PASSWORD";
 
-/// The program's socket, or `None` when the test is skipped by name.
-fn socket() -> Option<PathBuf> {
+/// What scripts/host-tests.sh set up: the program's socket and the test
+/// accounts' password.
+struct Host {
+    socket: PathBuf,
+    password: String,
+}
+
+/// The set-up, or `None` when the test is skipped by name.
+fn host() -> Option<Host> {
     if let Some(socket) = std::env::var_os(SOCKET_VARIABLE) {
-        return Some(socket.into());
+        let password = std::env::var(PASSWORD_VARIABLE)
+            .ok()
+            .filter(|p| p.len() >= 16)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{SOCKET_VARIABLE} is set, but {PASSWORD_VARIABLE} does not hold the test \
+                     accounts' password (16 characters or more): run this test through \
+                     `scripts/host-tests.sh`, which makes the password and the accounts"
+                )
+            });
+        return Some(Host {
+            socket: socket.into(),
+            password,
+        });
     }
     if std::env::var(SKIP_VARIABLE).as_deref() == Ok("1") {
         eprintln!(
@@ -103,12 +131,13 @@ fn program_processes() -> usize {
 
 #[test]
 fn a_host_account_signs_in_on_the_page_and_from_the_cli() {
-    let Some(socket) = socket() else { return };
+    let Some(host) = host() else { return };
     assert!(
         !rustix::process::getuid().is_root(),
         "this test runs as the Hub's user, not as root"
     );
-    let hub = hub(&socket);
+    let password = host.password.as_str();
+    let hub = hub(&host.socket);
     let page = http(hub.port, "GET", &hub.hub_host(), "/auth/signin", &[], None);
     assert!(
         page.text().contains("action=\"/auth/signin/host\""),
@@ -117,8 +146,15 @@ fn a_host_account_signs_in_on_the_page_and_from_the_cli() {
     );
 
     // CUJ-A2 on the page.
-    let reply = host_sign_in(&hub, "ostest-member", PASSWORD);
-    assert_eq!(reply.status, 303, "{}\n{}", reply.text(), hub.log());
+    let reply = host_sign_in(&hub, "ostest-member", password);
+    assert_eq!(
+        reply.status,
+        303,
+        "{}\n{}\n(the reason the program refused is in the journal of the units \
+         openseat-test-pam@*, which scripts/host-tests.sh prints)",
+        reply.text(),
+        hub.log()
+    );
     let mut jar = Jar::default();
     jar.take(&reply);
     assert!(jar.has("openseat_session"));
@@ -134,10 +170,10 @@ fn a_host_account_signs_in_on_the_page_and_from_the_cli() {
 
     // A refusal, and a name the Hub refuses itself.
     let started = Instant::now();
-    let reply = host_sign_in(&hub, "ostest-outsider", PASSWORD);
+    let reply = host_sign_in(&hub, "ostest-outsider", password);
     assert_eq!(reply.status, 401, "{}", reply.text());
     assert!(started.elapsed() >= Duration::from_secs(2));
-    assert_eq!(host_sign_in(&hub, "root", PASSWORD).status, 401);
+    assert_eq!(host_sign_in(&hub, "root", password).status, 401);
 
     // The program runs only while it answers.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -165,7 +201,7 @@ fn a_host_account_signs_in_on_the_page_and_from_the_cli() {
                 "--provider",
                 "host",
             ],
-            Some(&format!("{PASSWORD}\n")),
+            Some(&format!("{password}\n")),
         )
         .ok();
     assert!(ran.all().contains("ostest-member"), "{}", ran.all());
@@ -174,15 +210,18 @@ fn a_host_account_signs_in_on_the_page_and_from_the_cli() {
     assert!(me.text().contains("ostest-member"), "{}", me.text());
 
     // The password is in no log.
-    assert!(!hub.log().contains(PASSWORD));
+    assert!(
+        !hub.log().contains(password),
+        "the Hub's log holds a password"
+    );
 }
 
 #[test]
 fn without_the_program_sign_in_is_unavailable_and_the_local_administrator_signs_in() {
-    let Some(socket) = socket() else { return };
-    let missing = socket.with_file_name("absent.sock");
+    let Some(host) = host() else { return };
+    let missing = host.socket.with_file_name("absent.sock");
     let hub = hub(&missing);
-    let reply = host_sign_in(&hub, "ostest-member", PASSWORD);
+    let reply = host_sign_in(&hub, "ostest-member", &host.password);
     assert_eq!(reply.status, 503, "{}", reply.text());
     hub.browser_sign_in("admin", ADMIN_PASSWORD);
 }

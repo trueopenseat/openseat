@@ -353,8 +353,15 @@ jobs:
         run: tests/e2e/signing.sh
       - name: Install, deploy, remove
         run: tests/e2e/install.sh
+      # The scripts remove the package as an operator does, which keeps its
+      # configuration files (/etc/pam.d/openseat, the AppArmor profile) and
+      # dpkg's record of them. The next run starts from a fresh machine:
+      # purge, then clear what the package never removes.
       - name: Clear what the installation left
-        run: sudo rm -rf /var/lib/openseat /etc/openseat /var/backups/openseat
+        run: |
+          sudo dpkg --purge openseat-hub
+          sudo rm -rf /var/lib/openseat /etc/openseat /var/backups/openseat
+          test ! -e /etc/pam.d/openseat
       - name: Build the next version of the package
         run: OPENSEAT_RELEASE_VERSION=0.1.1 scripts/build-release.sh --out target/dist-next
       # Install one version, deploy, upgrade to the next while the
@@ -362,7 +369,10 @@ jobs:
       - name: Upgrade and roll back
         run: tests/e2e/upgrade.sh target/dist target/dist-next
       - name: Clear what the upgrade left
-        run: sudo rm -rf /var/lib/openseat /etc/openseat /var/backups/openseat
+        run: |
+          sudo dpkg --purge openseat-hub
+          sudo rm -rf /var/lib/openseat /etc/openseat /var/backups/openseat
+          test ! -e /etc/pam.d/openseat
       # The package of stage 1, built from its own source with its own
       # script, as it would have been released.
       - name: Build the package of stage 1

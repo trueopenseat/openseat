@@ -321,7 +321,34 @@ fn acceptance_facts(host: &Host, user: &str) -> String {
         )),
         Err(e) => facts.push_str(&format!("id {user}: {e}\n")),
     }
-    format!("{facts}{}", unit_journal(host, 60))
+    format!("{facts}{}\n{}", unit_journal(host, 60), helper_journal(20))
+}
+
+/// The last lines of pam_unix's helper `unix_chkpwd`, of any unit. Since
+/// Linux-PAM 1.6, and on Rocky and RHEL 9 since pam-1.5.1-22, pam_unix
+/// runs the helper for every account with a shadow entry, inside the
+/// program's unit; the helper has often ended before the journal looks up
+/// its unit, so its lines are not under the unit's name.
+fn helper_journal(lines: u32) -> String {
+    match Command::new("journalctl")
+        .args([
+            "--no-pager",
+            "-o",
+            "cat",
+            "-n",
+            &lines.to_string(),
+            "SYSLOG_IDENTIFIER=unix_chkpwd",
+        ])
+        .output()
+    {
+        Ok(output) => format!(
+            "--- the journal of unix_chkpwd, of any unit, the last {lines} lines:\n{}{}--- end of \
+             the journal",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+        Err(e) => format!("--- the journal of unix_chkpwd cannot be read: {e}"),
+    }
 }
 
 fn request(user: &str, password: &str) -> Vec<u8> {

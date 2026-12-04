@@ -373,6 +373,7 @@ TOML
     if [ -n "$filter" ] && [[ "$name" != *"$filter"* ]]; then continue; fi
     ran=$((ran + 1))
     say "running $name as $who"
+    since=$(date '+%Y-%m-%d %H:%M:%S')
     if [ "$who" = root ]; then
       if ! "$binary" --test-threads=1 --nocapture ${test_filter:+"$test_filter"}; then
         failed=$((failed + 1))
@@ -380,11 +381,20 @@ TOML
         # and PAM's result codes, never a password.
         case "$name" in host_pam-*)
           say "the journal of openseat-test-pam@*.service, the last 200 lines:"
-          journalctl --no-pager -o cat -n 200 -u 'openseat-test-pam@*' || true ;;
+          journalctl --no-pager -o cat -n 200 -u 'openseat-test-pam@*' || true
+          # Where pam_unix cannot check the password under the unit: its
+          # helper inside and outside the unit's sandbox, directive by
+          # directive. Prints no password.
+          say "pam_unix and its helper under the unit's sandbox:"
+          "$repo/tests/e2e/host/pam-sandbox-probe.sh" /run/systemd/system/openseat-test-pam@.service \
+            ostest-member "$since" || true ;;
         esac
       fi
     else
       # /tmp of the tests is the namespace's; HOME is in the state directory.
+      # setpriv keeps the environment: the tests of e2e_pam read the
+      # accounts' password from OPENSEAT_PAM_TEST_PASSWORD, and fail if it
+      # is missing.
       setpriv --reuid=openseat --regid=openseat --init-groups \
         env HOME="$state/home" "$binary" --test-threads=1 --nocapture ${test_filter:+"$test_filter"} || failed=$((failed + 1))
     fi
