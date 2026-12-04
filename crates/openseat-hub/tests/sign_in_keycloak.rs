@@ -384,6 +384,7 @@ fn hub_toml(dir: &Path, port: u16, create_accounts: &str) -> String {
          [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
          [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\
+         [extensions.connect]\nenabled = true\n\
          [[auth.providers]]\nid = \"{PROVIDER}\"\nname = \"{PROVIDER_NAME}\"\ntype = \"saml\"\n\
          idp_metadata_file = \"{root}/idp.xml\"\nsubject = \"name_id\"\n\
          username_attribute = \"username\"\nemail_attribute = \"email\"\n\
@@ -854,10 +855,9 @@ fn a_person_signs_in_through_keycloak_in_a_browser() {
     // The groups follow Keycloak's.
     assert_eq!(hub.groups_of(one), ["analysts"]);
     // What Keycloak says of the time of that sign-in: not the time the
-    // person typed the password, but the time of the response. The Hub
-    // therefore takes a sign-in from Keycloak's own session for a recent
-    // one; docs/sign-in.md says so. Only `ForceAuthn`, below, proves a
-    // recent sign-in at Keycloak.
+    // person typed the password, but the time of the response. So the
+    // Hub takes no sign-in for a recent one unless its request asked for
+    // `ForceAuthn`, which makes Keycloak ask for the password (below).
     let again_response = response_xml(&again["acs"]);
     let again_instant = xml_attribute(&again_response, "AuthnInstant");
     assert!(
@@ -935,6 +935,27 @@ fn a_person_signs_in_through_keycloak_in_a_browser() {
     );
     let tokens = hub.cli(one, &["--json", "tokens", "list"], None).ok();
     assert!(tokens.stdout.contains("\"admin\""), "{}", tokens.stdout);
+
+    // --- the Connect token form, from the session Keycloak gave without
+    // asking for the password ---
+    let form = hub.browse(&keycloak, "token_form", ANALYST_ONE, json!({}));
+    let first = form["first_text"].as_str().unwrap();
+    assert!(
+        first.contains("needs a sign-in within the last 15 minutes"),
+        "the form opened without a new sign-in: {form}"
+    );
+    let request = authn_request(form["request_address"].as_str().unwrap());
+    assert!(request.contains("ForceAuthn=\"true\""), "{request}");
+    let forms = form["keycloak_forms"].as_array().unwrap();
+    assert_eq!(forms.len(), 1, "Keycloak did not ask again: {form}");
+    assert_eq!(forms[0]["username_asked"], false, "{form}");
+    assert_eq!(form["acs"]["status"], 303, "{}", form["acs"]);
+    // The session of that sign-in is recent: the form, and no loop.
+    let shown = form["form_text"].as_str().unwrap();
+    assert!(
+        shown.contains("Expires after") && !shown.contains("Continue to sign in again"),
+        "{form}"
+    );
 
     // --- a changed response, and replays ---
     let refused_before = hub.refusal_reasons().len();

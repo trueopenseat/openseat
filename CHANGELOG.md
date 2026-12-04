@@ -1791,9 +1791,25 @@ Departures from the design, where it was silent or simpler was safer:
   migration in `docs/upgrade.md`.
 - Found with Keycloak: it sets `AuthnInstant` to the time of each
   response, even when it answers from its own session without asking for
-  a password. Every sign-in through Keycloak therefore counts as recent.
-  `ForceAuthn` is honoured: Keycloak asks for the password again. The
-  documentation says so.
+  a password. `ForceAuthn` is honoured: Keycloak asks for the password
+  again. See the next section for what the Hub does about it.
+
+### Stage 3c, piece 3c.1-C: a SAML sign-in is recent only with `ForceAuthn`
+
+- A session made through a SAML provider counts as a recent sign-in only
+  when the request asked for `ForceAuthn` and the answer's `AuthnInstant`
+  is within five minutes, as before. The ordinary sign-in does not ask for
+  `ForceAuthn` and its session no longer counts as recent, whatever its
+  `AuthnInstant` says. The token form for Posit Connect's clients then
+  sends the person to sign in again with `ForceAuthn` once; the `admin`
+  scope always did. An answer to `ForceAuthn` with an old `AuthnInstant`
+  is still refused (`not_fresh`). The flag is read from the stored
+  request; no column was added.
+- Tests: `sign_in_saml` (an answer without `ForceAuthn` gives no recent
+  sign-in, one with it does, and its assertion is still used once);
+  `sign_in_keycloak` (the token form, opened with the session of a
+  sign-in Keycloak answered without the password, asks for the password
+  again and then opens).
 
 ### Stage 3a, milestone 3: following a branch
 
