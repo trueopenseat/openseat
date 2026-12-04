@@ -10,30 +10,42 @@
 //!
 //! Before each poll, nothing is asked of the Git service unless:
 //!
-//! * no deployment of the space is in progress;
+//! * no deployment of the space is in progress, and no commit of it is
+//!   being fetched;
 //! * the source owner may still deploy with it ([`FollowGuard`]);
 //!   otherwise following stops with the guard's reason;
 //! * the service did not refuse the owner's connection lately: after a
 //!   refusal nothing is asked with it for the time the service asked, at
 //!   most a day, or for an hour.
 //!
-//! A service that cannot be reached, or says the ref is not there, is
-//! asked again at the next poll; after an hour of that one
-//! `source.unreachable` event is recorded. What the task knows of
-//! refusals and failures is kept in memory and lost at a restart.
+//! A look only asks where each ref points, each answer bounded by
+//! [`HEAD_DEADLINE`]. A service that cannot be reached, does not answer in
+//! time, refuses, or says the ref is not there, is asked again at the next
+//! poll; after an hour of that one `source.unreachable` event is recorded.
+//! What the task knows of refusals and failures is kept in memory and
+//! lost at a restart.
 //!
 //! When the ref points at a commit that is neither the active version's,
 //! if that came from this source, nor the one tried last, the try is
 //! recorded on the source and then the commit is fetched by its id and
 //! deployed with the source owner as the deployment's user and the
-//! trigger `follow`. The deployment is created only while the source is
-//! still followed by the same person with that commit as the one tried:
-//! a person who turned following off, set the source again, or rolled the
-//! space back meanwhile wins. A commit tried and failed for the operator's
-//! or the Hub's fault is tried again at the next poll, up to three tries;
-//! one that failed for the bundle's or the caller's fault, or a third
-//! time, is given up: `source.follow_failed` says so, and the source owner
-//! gets one mail when mail is on.
+//! trigger `follow`. The fetch runs in a task of its own, so that a large
+//! or slow repository holds back no other space: at most one per space,
+//! and at most [`MAX_FETCHES`] at once for the Hub; a space whose commit
+//! finds no room is polled again at the next look. The deployment is
+//! created only while the source is still followed by the same person
+//! with that commit as the one tried: a person who turned following off,
+//! set the source again, or rolled the space back meanwhile wins. A try
+//! that made no deployment for that reason, or because a person's
+//! deployment of the space started meanwhile, does not count.
+//!
+//! A commit tried and failed for the operator's or the Hub's fault is
+//! tried again at the next poll, up to three tries; one that failed for
+//! the bundle's or the caller's fault, or a third time, is given up:
+//! `source.follow_failed` says so, and the source owner gets one mail
+//! when mail is on. A commit found with its three tries used up but not
+//! given up (the Hub stopped during its last try) is given up the same
+//! way at the next poll.
 
 use crate::Deployer;
 use crate::locked;
@@ -45,7 +57,7 @@ use openseat_types::error::{Error, ErrorCode, Fault, Result};
 use openseat_types::id::{DeploymentId, IntegrationId, SpaceId, UserId};
 use openseat_types::ports::{FollowGuard, FollowedSource, PollError, SourcePoller};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -62,6 +74,12 @@ pub const REFUSED_WAIT: Millis = HOUR;
 /// How long a source may fail to answer before `source.unreachable` is
 /// recorded.
 pub const UNREACHABLE_AFTER: Millis = HOUR;
+
+/// How long a look waits for the service to say where one ref points.
+pub const HEAD_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Fetches of followed commits under way at once, for the whole Hub.
+pub const MAX_FETCHES: usize = 4;
 
 /// What following needs from the Hub. Without it nothing is followed.
 pub struct FollowParts {
@@ -83,6 +101,35 @@ pub(crate) struct FollowState {
     /// Sources that failed to answer: since when, and whether the event
     /// was recorded.
     failing: HashMap<SpaceId, (Millis, bool)>,
+    /// Spaces whose commit is being fetched and deployed.
+    working: HashSet<SpaceId>,
+    /// What those fetches did, since [`Deployer::follow_work_done`] last
+    /// took it.
+    done: FollowReport,
+}
+
+/// One fetch under way. Its space is free again when it is dropped, also
+/// when its task broke off.
+struct Fetching<S> {
+    deployer: Deployer<S>,
+    space: SpaceId,
+    report: FollowReport,
+}
+
+impl<S> Drop for Fetching<S> {
+    fn drop(&mut self) {
+        let inner = &self.deployer.inner;
+        let left = {
+            let mut state = locked(&inner.follow_state);
+            state.working.remove(&self.space);
+            let report = std::mem::take(&mut self.report);
+            state.done.deployed.extend(report.deployed);
+            state.done.stopped.extend(report.stopped);
+            state.done.failed += report.failed;
+            state.working.len()
+        };
+        inner.follow_working.send_replace(left);
+    }
 }
 
 /// What one look at the followed sources did.
@@ -90,6 +137,8 @@ pub(crate) struct FollowState {
 pub struct FollowReport {
     /// Sources whose ref was asked for.
     pub polled: usize,
+    /// Fetches of a new commit started.
+    pub fetching: usize,
     /// Deployments created.
     pub deployed: Vec<DeploymentId>,
     /// Sources whose following stopped.
@@ -111,7 +160,7 @@ fn offset(space: SpaceId, modulus: Millis) -> Millis {
     Millis::try_from(hash % modulus).unwrap_or(0)
 }
 
-fn followed(source: &Source) -> FollowedSource {
+pub(crate) fn followed(source: &Source) -> FollowedSource {
     FollowedSource {
         space: source.space_id,
         owner: source.set_by,
@@ -170,7 +219,8 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// One look at the followed sources: those whose moment came are
-    /// polled. Looks happen one at a time.
+    /// polled, and the fetch of each new commit is started. Looks happen
+    /// one at a time.
     pub async fn tick_follow(&self) -> Result<FollowReport> {
         let mut report = FollowReport::default();
         let Some(parts) = self.inner.follow.get().cloned() else {
@@ -195,29 +245,41 @@ impl<S: Store + 'static> Deployer<S> {
             for source in sources {
                 let slot = (now - offset(source.space_id, interval)).div_euclid(interval);
                 match state.slots.insert(source.space_id, slot) {
-                    Some(before) if before < slot => due.push(source),
+                    Some(before) if before < slot => due.push((source, before)),
                     _ => {}
                 }
             }
         }
-        for source in due {
+        for (source, before) in due {
             let space = source.space_id;
-            if let Err(e) = self.poll_one(&parts, source, &mut report).await {
+            if let Err(e) = self.poll_one(&parts, source, before, &mut report).await {
                 tracing::warn!(%space, "a followed source could not be polled: {e}");
             }
         }
         Ok(report)
     }
 
+    /// Waits until no fetch of a followed commit is under way, and
+    /// returns what the fetches did since this was last asked. For tests,
+    /// and for a Hub that stops.
+    pub async fn follow_work_done(&self) -> FollowReport {
+        let mut working = self.inner.follow_working.subscribe();
+        let _ = working.wait_for(|n| *n == 0).await;
+        std::mem::take(&mut locked(&self.inner.follow_state).done)
+    }
+
     async fn poll_one(
         &self,
-        parts: &FollowParts,
+        parts: &Arc<FollowParts>,
         source: Source,
+        slot_before: i64,
         report: &mut FollowReport,
     ) -> Result<()> {
         let store = &self.inner.store;
         let space = source.space_id;
-        if self.deployment_in_progress(space).await? {
+        if locked(&self.inner.follow_state).working.contains(&space)
+            || self.deployment_in_progress(space).await?
+        {
             return Ok(());
         }
         let wanted = followed(&source);
@@ -240,7 +302,14 @@ impl<S: Store + 'static> Deployer<S> {
             return Ok(());
         }
         report.polled += 1;
-        let commit = match parts.poller.head(&wanted).await {
+        let answer = tokio::select! {
+            answer = parts.poller.head(&wanted) => answer,
+            () = self.inner.clock.sleep(HEAD_DEADLINE) => Err(PollError::Unreachable(format!(
+                "no answer within {} seconds",
+                HEAD_DEADLINE.as_secs()
+            ))),
+        };
+        let commit = match answer {
             Ok(commit) => {
                 locked(&self.inner.follow_state).failing.remove(&space);
                 commit
@@ -251,6 +320,8 @@ impl<S: Store + 'static> Deployer<S> {
                 locked(&self.inner.follow_state)
                     .refused
                     .insert(key, self.now().saturating_add(wait));
+                // Refused again and again is failing too.
+                self.poll_failed(&source, &message);
                 return Ok(());
             }
             Err(PollError::ConnectionMissing) => {
@@ -286,50 +357,112 @@ impl<S: Store + 'static> Deployer<S> {
         if active.is_some_and(|fetched| fetched.commit == commit) {
             return Ok(());
         }
-        if source.tried_commit.as_deref() == Some(commit.as_str())
-            && (source.tried_given_up || source.tries >= MAX_TRIES)
-        {
-            return Ok(());
+        if source.tried_commit.as_deref() == Some(commit.as_str()) {
+            if source.tried_given_up {
+                return Ok(());
+            }
+            if source.tries >= MAX_TRIES {
+                // Its tries were used up without an end that gave it up:
+                // the Hub stopped during the last one.
+                let error = Error::new(
+                    ErrorCode::DeployInterrupted,
+                    format!(
+                        "commit {commit} was tried {} times without a result; the Hub \
+                         stopped while it was tried",
+                        source.tries
+                    ),
+                );
+                self.followed_try_failed(space, source.set_by, &commit, &error, None, true)
+                    .await?;
+                return Ok(());
+            }
         }
-        // The try is recorded before the fetch, which can take minutes.
+        // Room for one more fetch, or the space waits for the next look.
+        {
+            let mut state = locked(&self.inner.follow_state);
+            if state.working.len() >= MAX_FETCHES {
+                state.slots.insert(space, slot_before);
+                return Ok(());
+            }
+            state.working.insert(space);
+            let n = state.working.len();
+            drop(state);
+            self.inner.follow_working.send_replace(n);
+        }
+        let mut fetching = Fetching {
+            deployer: self.clone(),
+            space,
+            report: FollowReport::default(),
+        };
+        // The try is recorded before the fetch, which can take minutes: a
+        // Hub that stops during it counts it.
         let Some(tried) = store
             .try_followed_commit(space, source.revision, &commit, self.now())
             .await?
         else {
             return Ok(());
         };
-        match self.deploy_followed(parts, &tried, &commit).await {
-            Ok(Some(id)) => report.deployed.push(id),
-            Ok(None) => {}
-            Err(error) => {
-                report.failed += 1;
-                self.followed_try_failed(space, tried.set_by, &commit, &error, None, true)
-                    .await?;
+        report.fetching += 1;
+        let parts = Arc::clone(parts);
+        tokio::spawn(async move {
+            let deployer = fetching.deployer.clone();
+            match deployer
+                .deploy_followed(&parts, &source, &tried, &commit)
+                .await
+            {
+                Ok(Some(id)) => fetching.report.deployed.push(id),
+                Ok(None) => {}
+                Err(error) => {
+                    fetching.report.failed += 1;
+                    if let Err(e) = deployer
+                        .followed_try_failed(space, tried.set_by, &commit, &error, None, true)
+                        .await
+                    {
+                        tracing::warn!(%space, "a failed try of a commit could not be recorded: {e}");
+                    }
+                }
             }
-        }
+            drop(fetching);
+        });
         Ok(())
     }
 
     /// Fetches the commit and creates its deployment. `None` when no
     /// deployment was made because following changed meanwhile, or a
-    /// deployment of the space started.
+    /// deployment of the space started; the try is then taken back.
+    /// `before` is the source as it was before the try, `tried` as the
+    /// try left it.
     async fn deploy_followed(
         &self,
         parts: &FollowParts,
-        source: &Source,
+        before: &Source,
+        tried: &Source,
         commit: &str,
     ) -> Result<Option<DeploymentId>> {
-        let wanted = followed(source);
-        let fetched = parts.poller.fetch(&wanted, commit).await?;
+        let not_made = |e: &Error| {
+            matches!(
+                e.code,
+                ErrorCode::DeployInProgress | ErrorCode::SourceChanged
+            )
+        };
+        let wanted = followed(tried);
+        let fetched = match parts.poller.fetch(&wanted, commit).await {
+            Ok(fetched) => fetched,
+            Err(e) if not_made(&e) => {
+                self.undo_try(before, tried).await;
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
         let made = self
             .create_deployment_with(
-                source.space_id,
+                tried.space_id,
                 fetched.bundle,
-                source.set_by,
+                tried.set_by,
                 false,
                 Some(DeploymentSource {
-                    repository: source.repository.clone(),
-                    git_ref: source.git_ref.clone(),
+                    repository: tried.repository.clone(),
+                    git_ref: tried.git_ref.clone(),
                     commit: commit.to_owned(),
                 }),
                 DeploymentTrigger::Follow,
@@ -337,18 +470,33 @@ impl<S: Store + 'static> Deployer<S> {
             .await;
         let outcome = match made {
             Ok(row) => return Ok(Some(row.id)),
-            Err(e) if matches!(e.code, ErrorCode::DeployInProgress) => Ok(None),
-            Err(e) if e.code == ErrorCode::SourceChanged => Ok(None),
+            Err(e) if not_made(&e) => {
+                self.undo_try(before, tried).await;
+                Ok(None)
+            }
             Err(e) => Err(e),
         };
         if !fetched.existing {
             let _ = self
                 .inner
                 .bundles
-                .discard(source.space_id, fetched.bundle)
+                .discard(tried.space_id, fetched.bundle)
                 .await;
         }
         outcome
+    }
+
+    /// Takes back a try that made no deployment, if nothing changed the
+    /// source since.
+    async fn undo_try(&self, before: &Source, tried: &Source) {
+        if let Err(e) = self
+            .inner
+            .store
+            .undo_followed_try(tried.space_id, tried, before, self.now())
+            .await
+        {
+            tracing::warn!(space = %tried.space_id, "a try of a commit could not be taken back: {e}");
+        }
     }
 
     fn poll_failed(&self, source: &Source, why: &str) {
@@ -458,25 +606,53 @@ impl<S: Store + 'static> Deployer<S> {
         }
     }
 
-    /// Whether a followed deployment may still change what the space
-    /// runs: the source is followed by its user, with its commit as the
-    /// one tried. Asked once it holds the space's gate.
-    pub(crate) async fn still_followed(&self, row: &Deployment) -> Result<bool> {
+    /// Why a followed deployment may no longer change what the space
+    /// runs, if it may not: the source is no longer followed by its user
+    /// with its commit as the one tried, or that user may no longer
+    /// deploy to the space ([`FollowGuard`]; following then stops with
+    /// the guard's reason). Asked once it holds the space's gate, so that
+    /// a person disabled or removed during the fetch and the build does
+    /// not change what the space runs.
+    pub(crate) async fn followed_may_not_go_on(&self, row: &Deployment) -> Result<Option<Error>> {
+        let cancelled = |why: String| Some(Error::new(ErrorCode::DeployCancelled, why));
         let Some(fetched) = &row.source else {
-            return Ok(false);
+            return Ok(cancelled("the deployment has no source".to_owned()));
         };
-        Ok(self
+        let source = self
             .inner
             .store
             .source(row.space_id)
             .await?
-            .is_some_and(|source| {
+            .filter(|source| {
                 source.follow
                     && source.set_by == row.user_id
                     && source.tried_commit.as_deref() == Some(fetched.commit.as_str())
                     && source.repository == fetched.repository
                     && source.git_ref == fetched.git_ref
-            }))
+            });
+        let Some(source) = source else {
+            return Ok(cancelled(
+                "the space no longer follows its source with this commit; nothing was changed"
+                    .to_owned(),
+            ));
+        };
+        let Some(parts) = self.inner.follow.get().cloned() else {
+            return Ok(None);
+        };
+        let Some(reason) = parts
+            .guard
+            .owner_can_deploy(&followed(&source), self.now())
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.stop_following(row.space_id, Some(source.revision), reason, None)
+            .await?;
+        Ok(cancelled(format!(
+            "the person who set up following may no longer deploy to the space ({}); following \
+             stopped and nothing was changed",
+            reason.as_str()
+        )))
     }
 
     /// Turns following off with `reason`, if it is on, and records

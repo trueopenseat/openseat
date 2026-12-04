@@ -736,12 +736,12 @@ impl<S: Store + 'static> Deployer<S> {
         )
         .await?;
         // A rollback, an upload or a change of the source that came first
-        // wins over following.
-        if run.row.trigger == DeploymentTrigger::Follow && !self.still_followed(&run.row).await? {
-            return Err(Error::new(
-                ErrorCode::DeployCancelled,
-                "the space no longer follows its source with this commit; nothing was changed",
-            ));
+        // wins over following, and so does a source owner who may no
+        // longer deploy.
+        if run.row.trigger == DeploymentTrigger::Follow
+            && let Some(error) = self.followed_may_not_go_on(&run.row).await?
+        {
+            return Err(error);
         }
         let started = self.start(run, &planned, &restored).await?;
 
@@ -1446,7 +1446,7 @@ impl<S: Store + 'static> Deployer<S> {
             Err(StoreError::Conflict) => return Ok(false),
             Err(e) => return Err(e.into()),
         }
-        let mut body = ErrorBody::from(error);
+        let mut body = ErrorBody::from(error.clone());
         if let Some(phase) = api_state(expected).phase() {
             body = body.phase(phase);
         }
@@ -1464,6 +1464,10 @@ impl<S: Store + 'static> Deployer<S> {
             Some(ErrorCode::DeployInterrupted),
             json!({ "deployment": row.id.to_string() }),
         );
+        // A deployment from a source counts as a failed try of its commit,
+        // as any other: following records it, and gives the commit up
+        // after its third try.
+        self.source_deployment_failed(&last, &error).await;
         Ok(true)
     }
 

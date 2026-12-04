@@ -576,6 +576,36 @@ impl IntegrationRepo for SqliteStore {
         Ok(stored)
     }
 
+    async fn undo_followed_try(
+        &self,
+        space: SpaceId,
+        tried: &Source,
+        before: &Source,
+        now: Millis,
+    ) -> StoreResult<bool> {
+        let changed = execute(
+            sqlx::query(
+                "UPDATE sources SET
+                    tried_commit = CASE WHEN tries = ?1 THEN ?2 ELSE tried_commit END,
+                    tried_given_up = CASE WHEN tries = ?1 THEN ?3 ELSE 0 END,
+                    tries = CASE WHEN tries = ?1 THEN ?4 ELSE tries - 1 END,
+                    updated_at = ?5, revision = revision + 1
+                 WHERE space_id = ?6 AND tried_commit = ?7 AND tries >= ?1
+                    AND tried_given_up = 0",
+            )
+            .bind(tried.tries)
+            .bind(before.tried_commit.as_deref())
+            .bind(before.tried_given_up)
+            .bind(before.tries)
+            .bind(now)
+            .bind(space.to_string())
+            .bind(tried.tried_commit.as_deref()),
+            &self.writer,
+        )
+        .await?;
+        Ok(changed > 0)
+    }
+
     async fn note_tried_commit(
         &self,
         space: SpaceId,

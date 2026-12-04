@@ -46,8 +46,8 @@ pub use config::{
 };
 pub use deploy_log::{DeployLog, DeployLogs, LogFollower, LogRecord};
 pub use deployment::{RecoveryReport, StartupSpecs};
-pub use follower::{FollowParts, FollowReport};
-pub use outbox::{Compose, ComposeFollow, MailParts, OutboxReport};
+pub use follower::{FollowParts, FollowReport, HEAD_DEADLINE, MAX_FETCHES, MAX_TRIES};
+pub use outbox::{Compose, ComposeFollow, FOLLOW_FAILURES_PER_HOUR, MailParts, OutboxReport};
 pub use output::OutputIndex;
 pub use retention::RetentionReport;
 pub use runner::{JobStatus, ResumeReport, SweepReport};
@@ -244,6 +244,8 @@ pub(crate) struct Inner<S> {
     pub(crate) follow_state: Mutex<follower::FollowState>,
     /// Held by one look at the followed sources at a time.
     pub(crate) follow_look: tokio::sync::Mutex<()>,
+    /// How many fetches of followed commits are under way.
+    pub(crate) follow_working: watch::Sender<usize>,
 }
 
 /// Deployments, changes and retention for one Hub. Cheap to clone.
@@ -298,6 +300,7 @@ impl<S: Store + 'static> Deployer<S> {
                 follow_started: std::sync::atomic::AtomicBool::new(false),
                 follow_state: Mutex::new(follower::FollowState::default()),
                 follow_look: tokio::sync::Mutex::new(()),
+                follow_working: watch::channel(0).0,
             }),
         }
     }

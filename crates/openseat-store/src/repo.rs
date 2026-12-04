@@ -951,6 +951,20 @@ pub trait IntegrationRepo: Send + Sync {
         commit: &str,
         now: Millis,
     ) -> impl Future<Output = StoreResult<Option<Source>>> + Send;
+    /// Takes back a try by following that made no deployment because a
+    /// deployment of the space had started or following had changed.
+    /// Only while the source still has `tried`'s commit, not given up,
+    /// with at least `tried`'s tries: with exactly those, the source gets
+    /// `before`'s tried commit, tries and give-up again; with more (a
+    /// person deployed the commit meanwhile), one try fewer. Returns
+    /// whether it changed anything.
+    fn undo_followed_try(
+        &self,
+        space: SpaceId,
+        tried: &crate::model::Source,
+        before: &crate::model::Source,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// Records a try of `commit` by a person's deployment from the source,
     /// whether or not the source is followed.
     fn note_tried_commit(

@@ -6,8 +6,10 @@
 mod common;
 
 use common::*;
-use openseat_deploy::{Deployer, FollowParts};
-use openseat_store::model::{DeploymentState, Integration, MailKind, Source, Space};
+use openseat_deploy::{Deployer, FollowParts, HEAD_DEADLINE, MAX_FETCHES, MAX_TRIES};
+use openseat_store::model::{
+    Approved, Deployment, DeploymentSource, DeploymentState, Integration, MailKind, Source, Space,
+};
 use openseat_store::repo::{DeploymentRepo, IntegrationRepo, MailRepo};
 use openseat_store::sqlite::SqliteStore;
 use openseat_types::api::deployments::DeploymentTrigger;
@@ -19,6 +21,7 @@ use openseat_types::ports::{
     FetchedBundle, FollowGuard, FollowedSource, PollError, PortFuture, SourcePoller,
 };
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,6 +32,8 @@ const INTERVAL: Duration = Duration::from_secs(300);
 enum Head {
     At(String),
     Fails(PollError),
+    /// No answer, ever.
+    Hangs,
 }
 
 /// What fetching a commit gives.
@@ -48,6 +53,9 @@ struct FakeGit {
     fetched: Mutex<Vec<String>>,
     deployer: Mutex<Option<Deployer<SqliteStore>>>,
     now: Mutex<i64>,
+    /// While set, fetches wait.
+    held: AtomicBool,
+    released: tokio::sync::Notify,
 }
 
 impl FakeGit {
@@ -67,6 +75,26 @@ impl FakeGit {
     fn fetched(&self) -> Vec<String> {
         self.fetched.lock().unwrap().clone()
     }
+
+    fn hold_fetches(&self, hold: bool) {
+        self.held.store(hold, Ordering::SeqCst);
+        if !hold {
+            self.released.notify_waiters();
+        }
+    }
+
+    /// Waits while fetches are held.
+    async fn until_released(&self) {
+        loop {
+            let released = self.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if !self.held.load(Ordering::SeqCst) {
+                return;
+            }
+            released.await;
+        }
+    }
 }
 
 impl SourcePoller for FakeGit {
@@ -80,6 +108,7 @@ impl SourcePoller for FakeGit {
             match head {
                 Some(Head::At(commit)) => Ok(commit),
                 Some(Head::Fails(error)) => Err(error),
+                Some(Head::Hangs) => std::future::pending().await,
                 None => Err(PollError::NotFound("no such ref".into())),
             }
         })
@@ -95,6 +124,7 @@ impl SourcePoller for FakeGit {
         let deployer = self.deployer.lock().unwrap().clone().unwrap();
         let now = *self.now.lock().unwrap();
         Box::pin(async move {
+            self.until_released().await;
             match what {
                 Some(Commit::Files(files)) => {
                     let files: Vec<(&str, &str)> = files
@@ -138,6 +168,7 @@ struct Following {
     git: Arc<FakeGit>,
     guard: Arc<FakeGuard>,
     space: Space,
+    github: Integration,
 }
 
 fn integration(now: i64) -> Integration {
@@ -187,9 +218,24 @@ async fn following() -> Following {
         guard: guard.clone(),
         interval: INTERVAL,
     });
-    let space = hub.space("sales").await;
     let github = integration(hub.now());
     hub.store.insert_integration(&github).await.unwrap();
+    let space = follow_new_space(&hub, &github, "sales").await;
+    // The first look only learns the source.
+    let first = hub.deployer.tick_follow().await.unwrap();
+    assert_eq!(first.polled, 0);
+    Following {
+        hub,
+        git,
+        guard,
+        space,
+        github,
+    }
+}
+
+/// A new space that follows `main` with the test's user.
+async fn follow_new_space(hub: &Hub, github: &Integration, name: &str) -> Space {
+    let space = hub.space(name).await;
     hub.store
         .put_source(&Source {
             space_id: space.id,
@@ -210,15 +256,7 @@ async fn following() -> Following {
         })
         .await
         .unwrap();
-    // The first look only learns the source.
-    let first = hub.deployer.tick_follow().await.unwrap();
-    assert_eq!(first.polled, 0);
-    Following {
-        hub,
-        git,
-        guard,
-        space,
-    }
+    space
 }
 
 impl Following {
@@ -226,11 +264,62 @@ impl Following {
     async fn next_poll(&self) -> openseat_deploy::FollowReport {
         self.hub.clock.advance(INTERVAL);
         *self.git.now.lock().unwrap() = self.hub.now();
-        self.hub.deployer.tick_follow().await.unwrap()
+        self.look().await
+    }
+
+    /// One look without moving the clock, and what the fetches it
+    /// started did.
+    async fn look(&self) -> openseat_deploy::FollowReport {
+        let mut report = self.hub.deployer.tick_follow().await.unwrap();
+        let done = self.hub.deployer.follow_work_done().await;
+        report.deployed.extend(done.deployed);
+        report.stopped.extend(done.stopped);
+        report.failed += done.failed;
+        report
     }
 
     async fn source(&self) -> Source {
         self.hub.store.source(self.space.id).await.unwrap().unwrap()
+    }
+
+    /// A person's deployment from the source, of `commit`: it does not
+    /// stop following.
+    async fn begin_from_source(&self, commit: &str, main: &str) -> Deployment {
+        let project = project("sales", "");
+        let bundle = self
+            .hub
+            .upload(self.space.id, &fastapi_files(&project, main))
+            .await;
+        self.hub
+            .deployer
+            .create_deployment_from(
+                self.space.id,
+                bundle,
+                self.hub.user,
+                false,
+                Some(DeploymentSource {
+                    repository: "acme/sales".into(),
+                    git_ref: "main".into(),
+                    commit: commit.into(),
+                }),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Records tries of `commit` as following would, without fetching.
+    async fn tried(&self, commit: &str, tries: i64) -> Source {
+        let mut source = self.source().await;
+        for _ in 0..tries {
+            source = self
+                .hub
+                .store
+                .try_followed_commit(self.space.id, source.revision, commit, self.hub.now())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        source
     }
 
     async fn deployed(&self, report: &openseat_deploy::FollowReport) -> DeploymentId {
@@ -258,10 +347,16 @@ async fn a_new_commit_is_deployed_once_as_the_source_owner() {
     assert_eq!(row.trigger, DeploymentTrigger::Follow);
     assert_eq!(row.user_id, f.hub.user);
     assert_eq!(row.source.as_ref().unwrap().commit, COMMIT_A);
-    assert_eq!(f.hub.deployer.tick_follow().await.unwrap().polled, 0);
+    assert_eq!(f.look().await.polled, 0);
     let source = f.source().await;
     assert_eq!(source.tried_commit.as_deref(), Some(COMMIT_A));
     assert_eq!(source.tries, 1);
+    // The space's owner set up following, yet the push is not theirs: no
+    // approval is recorded (C14).
+    assert_eq!(
+        f.hub.store.space_hub(f.space.id).await.unwrap().approved,
+        Approved::default()
+    );
 
     // The same commit is not deployed again.
     let again = f.next_poll().await;
@@ -460,6 +555,16 @@ async fn a_rollback_stops_following_and_the_next_push_does_not_undo_it() {
     f.deployed(&f.next_poll().await).await;
     assert_eq!(f.hub.active_version(f.space.id).await.number, 2);
 
+    // A rollback that is refused leaves following on.
+    assert!(
+        f.hub
+            .deployer
+            .activate_version(f.space.id, f.hub.user, 9, false)
+            .await
+            .is_err()
+    );
+    assert!(f.source().await.follow);
+
     let change = f
         .hub
         .deployer
@@ -542,6 +647,318 @@ async fn turning_following_off_ends_the_polls() {
     f.git.point_at(COMMIT_A, good("sales", MAIN_PY));
     assert_eq!(f.next_poll().await.polled, 0);
     assert_eq!(f.git.heads_asked(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_pushed_while_a_deployment_is_in_progress_is_deployed_after_it() {
+    let f = following().await;
+    // A person deploys from the source: following goes on.
+    f.hub.backend.hold_prepare(true);
+    let mine = f.begin_from_source(COMMIT_A, MAIN_PY).await;
+    f.hub
+        .until("the build to begin", || async {
+            f.hub.backend.prepares_begun() > 0
+        })
+        .await;
+    f.git
+        .point_at(COMMIT_B, good("sales", &format!("{MAIN_PY}\n# b\n")));
+    let report = f.next_poll().await;
+    assert!(report.deployed.is_empty());
+    assert_eq!(f.git.heads_asked(), 0);
+    f.hub.backend.hold_prepare(false);
+    assert_eq!(
+        f.hub.finish(mine.id).await.state,
+        DeploymentState::Succeeded
+    );
+    assert!(f.source().await.follow);
+
+    // The next poll deploys the commit pushed meanwhile.
+    let id = f.deployed(&f.next_poll().await).await;
+    let row = f.hub.deployment(id).await;
+    assert_eq!(row.state, DeploymentState::Succeeded);
+    assert_eq!(row.source.unwrap().commit, COMMIT_B);
+    assert_eq!(f.hub.active_version(f.space.id).await.number, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_who_may_no_longer_deploy_when_the_build_ends_changes_nothing() {
+    let f = following().await;
+    f.git.point_at(COMMIT_A, good("sales", MAIN_PY));
+    f.deployed(&f.next_poll().await).await;
+
+    f.hub.backend.hold_prepare(true);
+    let before = f.hub.backend.prepares_begun();
+    f.git
+        .point_at(COMMIT_B, good("sales", &format!("{MAIN_PY}\n# b\n")));
+    let report = f.next_poll().await;
+    let id = report.deployed[0];
+    f.hub
+        .until("the build to begin", || async {
+            f.hub.backend.prepares_begun() > before
+        })
+        .await;
+    // Removed from the space, or disabled, during the build.
+    *f.guard.stop.lock().unwrap() = Some(FollowStop::OwnerLostAccess);
+    f.hub.backend.hold_prepare(false);
+    let ended = f.hub.finish(id).await;
+    assert_eq!(ended.state, DeploymentState::Cancelled);
+    assert_eq!(f.hub.active_version(f.space.id).await.number, 1);
+    let source = f.source().await;
+    assert!(!source.follow);
+    assert_eq!(source.stopped_reason, Some(FollowStop::OwnerLostAccess));
+    let event = f.hub.events.last("source.follow_stopped").unwrap();
+    assert_eq!(event.detail["reason"], "owner_lost_access");
+    assert_eq!(event.actor_id, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_fetch_holds_back_no_other_space() {
+    let f = following().await;
+    let mut spaces = vec![f.space.clone()];
+    for name in ["north", "south", "east", "west"] {
+        spaces.push(follow_new_space(&f.hub, &f.github, name).await);
+    }
+    // The new sources are learnt.
+    f.hub.deployer.tick_follow().await.unwrap();
+    f.git.hold_fetches(true);
+    // A download that fails in the end, so that no deployment needs a
+    // bundle made for its own space.
+    f.git
+        .point_at(COMMIT_A, Commit::Fails(ErrorCode::SourceUnavailable));
+    f.hub.clock.advance(INTERVAL);
+    // The look ends while the fetches wait: every ref is asked for, and
+    // as many fetches start as the Hub allows at once.
+    let report = f.hub.deployer.tick_follow().await.unwrap();
+    assert_eq!(report.polled, spaces.len());
+    assert_eq!(report.fetching, MAX_FETCHES);
+    assert_eq!(f.git.fetched().len(), MAX_FETCHES);
+    // The space left out is asked again at the next look, not an interval
+    // later; the others are not asked while their fetch is under way.
+    let again = f.hub.deployer.tick_follow().await.unwrap();
+    assert_eq!(again.polled, 1);
+    assert_eq!(again.fetching, 0);
+    assert_eq!(f.git.heads_asked(), spaces.len() + 1);
+
+    f.git.hold_fetches(false);
+    let done = f.hub.deployer.follow_work_done().await;
+    assert_eq!(done.failed, MAX_FETCHES);
+    let last = f.look().await;
+    assert_eq!(last.fetching, 1);
+    assert_eq!(last.failed, 1);
+    assert_eq!(f.git.fetched().len(), spaces.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_that_does_not_answer_holds_a_look_back_for_a_while_only() {
+    let f = following().await;
+    *f.git.head.lock().unwrap() = Some(Head::Hangs);
+    f.hub.clock.advance(INTERVAL);
+    let deployer = f.hub.deployer.clone();
+    let look = tokio::spawn(async move { deployer.tick_follow().await.unwrap() });
+    f.hub
+        .until("the ref to be asked for", || async {
+            f.git.heads_asked() == 1
+        })
+        .await;
+    for _ in 0..1000 {
+        if look.is_finished() {
+            break;
+        }
+        f.hub.clock.advance(HEAD_DEADLINE);
+        f.hub.breathe().await;
+    }
+    let report = look.await.unwrap();
+    assert_eq!(report.polled, 1);
+    assert!(report.deployed.is_empty());
+    assert!(f.source().await.follow);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_try_that_made_no_deployment_does_not_count() {
+    let f = following().await;
+    f.git.hold_fetches(true);
+    f.git.point_at(COMMIT_A, good("sales", MAIN_PY));
+    f.hub.clock.advance(INTERVAL);
+    let report = f.hub.deployer.tick_follow().await.unwrap();
+    assert_eq!(report.fetching, 1);
+    assert_eq!(f.source().await.tries, 1);
+    // A person deploys the same commit from the source during the fetch.
+    f.hub.backend.hold_prepare(true);
+    let mine = f.begin_from_source(COMMIT_A, MAIN_PY).await;
+    assert_eq!(f.source().await.tries, 2);
+    f.git.hold_fetches(false);
+    let done = f.hub.deployer.follow_work_done().await;
+    assert!(done.deployed.is_empty());
+    assert_eq!(done.failed, 0);
+    // Only the person's try counts.
+    let source = f.source().await;
+    assert_eq!(source.tried_commit.as_deref(), Some(COMMIT_A));
+    assert_eq!(source.tries, 1);
+    assert!(!source.tried_given_up);
+    f.hub.backend.hold_prepare(false);
+    assert_eq!(
+        f.hub.finish(mine.id).await.state,
+        DeploymentState::Succeeded
+    );
+    assert!(f.hub.events.kinds("source.follow_failed").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tries_used_up_by_a_hub_that_stopped_are_given_up_and_mailed() {
+    // The Hub stopped during the fetch of the third try.
+    let f = following().await;
+    let mail_sent = with_fake_mail(&f.hub);
+    f.git.point_at(COMMIT_A, good("sales", MAIN_PY));
+    f.tried(COMMIT_A, MAX_TRIES).await;
+    let report = f.next_poll().await;
+    assert!(report.deployed.is_empty());
+    assert!(f.git.fetched().is_empty());
+    let source = f.source().await;
+    assert!(source.tried_given_up);
+    let event = f.hub.events.last("source.follow_failed").unwrap();
+    assert_eq!(event.detail["commit"], COMMIT_A);
+    assert_eq!(event.detail["tried_again"], false);
+    assert_eq!(event.reason, Some(ErrorCode::DeployInterrupted));
+    f.hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(*mail_sent.lock().unwrap(), [COMMIT_A.to_owned()]);
+    // Not tried again.
+    assert!(f.next_poll().await.deployed.is_empty());
+    assert!(f.git.fetched().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_followed_deployment_cut_off_by_a_restart_counts_as_a_failed_try() {
+    let f = following().await;
+    let mail_sent = with_fake_mail(&f.hub);
+    f.git.point_at(COMMIT_A, good("sales", MAIN_PY));
+    // Its third try, left unfinished by a Hub that stopped.
+    f.tried(COMMIT_A, MAX_TRIES).await;
+    let project = project("sales", "");
+    let bundle = f
+        .hub
+        .upload(f.space.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    let now = f.hub.now();
+    let row = Deployment {
+        id: DeploymentId::new(),
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        space_id: f.space.id,
+        bundle_id: bundle,
+        user_id: f.hub.user,
+        state: DeploymentState::Restoring,
+        error_code: None,
+        fault: None,
+        version_id: None,
+        finished_at: None,
+        node_id: f.hub.deployer.config().node_id.clone(),
+        run_id: None,
+        source: Some(DeploymentSource {
+            repository: "acme/sales".into(),
+            git_ref: "main".into(),
+            commit: COMMIT_A.into(),
+        }),
+        trigger: DeploymentTrigger::Follow,
+    };
+    f.hub.store.lock_space(&row).await.unwrap();
+    let recovered = f.hub.deployer.recover().await.unwrap();
+    assert_eq!(recovered.deployments, [row.id]);
+    let failed = f.hub.events.last("source.follow_failed").unwrap();
+    assert_eq!(failed.detail["commit"], COMMIT_A);
+    assert_eq!(failed.detail["deployment"], row.id.to_string());
+    assert_eq!(failed.detail["tried_again"], false);
+    assert!(f.source().await.tried_given_up);
+    f.hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(*mail_sent.lock().unwrap(), [COMMIT_A.to_owned()]);
+    assert!(f.next_poll().await.deployed.is_empty());
+    assert!(f.git.fetched().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_that_refuses_for_an_hour_is_recorded_once() {
+    let f = following().await;
+    f.git.fail(PollError::Refused {
+        wait_ms: None,
+        message: "forbidden".into(),
+    });
+    // Refused, then asked again only an hour later, and refused again.
+    let mut asked = 0;
+    for _ in 0..13 {
+        asked += f.next_poll().await.polled;
+    }
+    assert_eq!(asked, 2);
+    assert_eq!(f.hub.events.kinds("source.unreachable").len(), 1);
+    assert!(f.source().await.follow);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_follow_mail_has_its_own_bound_apart_from_every_other_limit() {
+    use openseat_store::model::MailCount;
+    let f = following().await;
+    let mail_sent = with_fake_mail(&f.hub);
+    f.git.point_at(COMMIT_A, broken());
+    f.deployed(&f.next_poll().await).await;
+    let hour = f.hub.now() - f.hub.now().rem_euclid(3_600_000);
+    let count = |space, hour, count| {
+        let store = f.hub.store.clone();
+        async move { store.add_mail_count(space, hour, count).await.unwrap() }
+    };
+    // The Hub's hour is used up, and so are the space's and the owner's
+    // failure mails: none of them holds the mail back.
+    count(
+        None,
+        hour,
+        MailCount {
+            sent: 100,
+            ..MailCount::default()
+        },
+    )
+    .await;
+    count(
+        Some(f.space.id),
+        hour,
+        MailCount {
+            sent: 10,
+            exempt: 12,
+            ..MailCount::default()
+        },
+    )
+    .await;
+    f.hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(*mail_sent.lock().unwrap(), [COMMIT_A.to_owned()]);
+    // Counted on its own, not in the Hub's hour.
+    let here = f
+        .hub
+        .store
+        .mail_count(Some(f.space.id), hour)
+        .await
+        .unwrap();
+    assert_eq!((here.sent, here.exempt, here.follow), (10, 12, 1));
+    assert_eq!(f.hub.store.mail_count(None, hour).await.unwrap().sent, 100);
+
+    // Its own bound reached: the next one is dropped.
+    f.git.point_at(COMMIT_B, broken());
+    f.deployed(&f.next_poll().await).await;
+    let hour = f.hub.now() - f.hub.now().rem_euclid(3_600_000);
+    let used = f
+        .hub
+        .store
+        .mail_count(Some(f.space.id), hour)
+        .await
+        .unwrap();
+    count(
+        Some(f.space.id),
+        hour,
+        MailCount {
+            follow: openseat_deploy::FOLLOW_FAILURES_PER_HOUR - used.follow,
+            ..MailCount::default()
+        },
+    )
+    .await;
+    let report = f.hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(report.dropped, 1);
+    assert_eq!(*mail_sent.lock().unwrap(), [COMMIT_A.to_owned()]);
 }
 
 /// Mail on, with a sender that records the commit of each follow mail

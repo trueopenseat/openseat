@@ -335,6 +335,61 @@ pub async fn following_a_source<S: Store>(store: &S) {
         .unwrap()
         .unwrap();
     assert_eq!(again.tries, 2);
+    // A try that made no deployment is taken back, only while the source
+    // is as that try left it.
+    let third = store
+        .try_followed_commit(sales.id, again.revision, "c1", T0 + 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(third.tries, 3);
+    assert!(
+        store
+            .undo_followed_try(sales.id, &third, &again, T0 + 2)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .undo_followed_try(sales.id, &third, &again, T0 + 2)
+            .await
+            .unwrap()
+    );
+    let undone = store.source(sales.id).await.unwrap().unwrap();
+    assert_eq!(
+        (undone.tried_commit.as_deref(), undone.tries),
+        (Some("c1"), 2)
+    );
+    // Tried by a person too meanwhile: one try fewer.
+    let third = store
+        .try_followed_commit(sales.id, undone.revision, "c1", T0 + 2)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .note_tried_commit(sales.id, "c1", T0 + 2)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .undo_followed_try(sales.id, &third, &undone, T0 + 2)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.source(sales.id).await.unwrap().unwrap().tries, 3);
+    // Back to two tries, as the rest of this test expects.
+    let current = store.source(sales.id).await.unwrap().unwrap();
+    let mut two = current.clone();
+    two.tries = 2;
+    let mut three = current.clone();
+    three.tries = 3;
+    assert!(
+        store
+            .undo_followed_try(sales.id, &three, &two, T0 + 2)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.source(sales.id).await.unwrap().unwrap().tries, 2);
 
     // A followed deployment is stored only for the tried commit, by the
     // source owner, while it is not given up.
