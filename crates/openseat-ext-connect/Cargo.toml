@@ -1,0 +1,27 @@
+[package]
+name = "openseat-ext-connect"
+description = "The Posit Connect extension of True Open Seat Hub: its routes, behind the feature `server`."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+default = ["server"]
+# The routes. Without it the crate holds only what needs no server.
+server = ["dep:axum", "dep:http"]
+
+[dependencies]
+openseat-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+axum = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true
