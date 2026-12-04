@@ -160,6 +160,14 @@ impl Manifest {
             ));
         }
 
+        if metadata.get("has_parameters") == Some(&Value::Bool(true)) {
+            m.ignored.push(
+                "manifest.json says the document has parameters; the Hub renders it with \
+                 their defaults and offers no way to change them"
+                    .to_owned(),
+            );
+        }
+
         m.platform = text(top.get("platform"), "platform")?;
 
         if let Some(python) = object(top.get("python"), "python")? {

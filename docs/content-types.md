@@ -6,7 +6,7 @@ fits a project. `plan` returns how a bundle is restored, launched and
 checked. A definition reads only the bundle and the type settings, and
 changes nothing.
 
-This release loads ten built-in types. Five are services, which keep
+This release loads eleven built-in types. Five are services, which keep
 instances running:
 
 | Type | Version of the definition | Slot unit | Default `slots_per_instance` |
@@ -17,7 +17,7 @@ instances running:
 | `shiny-r` | 1.0.0 | session | 20 |
 | `streamlit` | 0.1.0 | session | 10 |
 
-Five are jobs, which run to completion; see [Job types](#job-types) and
+Six are jobs, which run to completion; see [Job types](#job-types) and
 [jobs.md](./jobs.md):
 
 | Type | Version of the definition | What it is |
@@ -27,6 +27,7 @@ Five are jobs, which run to completion; see [Job types](#job-types) and
 | `script-bash` | 1.0.0 | A shell script. |
 | `quarto` | 1.0.0 | A Quarto document or project, rendered to HTML. |
 | `rmarkdown` | 1.0.0 | An R Markdown document, rendered to HTML. |
+| `static` | 1.0.0 | Finished files, such as HTML pages, served as they are. |
 
 List what a server has:
 
@@ -374,6 +375,41 @@ the render. They run inside the run's sandbox, as the render does.
 *   **Settings in `[runtime]`:** `input`, `r`.
 *   **Rendered at deployment:** yes.
 *   **Confirmed with:** rmarkdown 2.32, R 4.3.3, pandoc 3.9.
+
+### `static`
+
+*   **Detects:** `index.html` at the top of the bundle, and no lockfile.
+    Every other type that fits is offered first.
+*   **Needs:** the page `index` names, inside `directory`, as a regular
+    file of the bundle. Without it: `plan.invalid_project_file`.
+*   **Runs:** `/bin/cp -R -P -- <directory>/. {output}`: the directory's
+    files, hidden ones included, are copied into the output. No
+    environment and no tool.
+*   **Settings in `[runtime]`:** `directory` (default `.`, the whole
+    bundle), `index` (default `index.html`): the file a directory's address
+    serves. `index` is a name in `directory`, without `/`; below the top,
+    a directory serves a file of that name if it has one, else its
+    `index.html`. Both settings take letters, digits and `._-/` only, and
+    no `..`.
+*   **Rendered at deployment:** yes: the copy is the deployment's run. A
+    run asked for later copies again and changes nothing.
+*   **Served** with the rules of every job's output
+    ([jobs.md](./jobs.md#how-it-is-served)): access is checked first;
+    the content type comes from the file extension, with
+    `X-Content-Type-Options: nosniff`; `Cache-Control: private, no-cache`
+    (`no-cache` for a public space) and an `ETag`; a path that would leave
+    the output is refused; only `GET` and `HEAD`.
+*   **Refused output:** a link anywhere in `directory` is copied as a link,
+    and the output is then refused with `run.output_refused`; so is a file
+    with more than one hard link or a set-user-id bit. The output is
+    within `limits.output_size` and `limits.output_files`, or the
+    deployment fails with `run.output_too_large`.
+
+With `directory = "."` everything in the bundle is served, the project file
+`openseat.toml` included, and for a bundle published from Posit Connect's
+clients also its `manifest.json`. Neither holds a secret; secrets are never
+in a bundle. Put the pages in a directory of their own and set `directory`
+when only they should be served.
 
 ## What the application sees
 

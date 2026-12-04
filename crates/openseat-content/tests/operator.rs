@@ -77,7 +77,7 @@ fn names(registry: &Registry) -> Vec<String> {
     registry.list().into_iter().map(|t| t.name).collect()
 }
 
-const BUILTIN_COUNT: usize = 10;
+const BUILTIN_COUNT: usize = 11;
 
 #[test]
 fn the_flask_definition_loads_beside_the_builtin_types_and_plans_its_fixture() {

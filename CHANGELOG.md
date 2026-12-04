@@ -1272,6 +1272,37 @@ Departures from the design, where it was silent or simpler was safer:
   publishing journeys replayed, and the real `rsconnect-python` and R
   `rsconnect` when `OPENSEAT_RSCONNECT` and `OPENSEAT_RSCRIPT` name them.
 
+### Stage 3b, milestone 2: documents and the `static` type
+
+- A built-in job type `static` (in the Hub's core, not the extension):
+  finished files served as they are. Settings `directory` (default `.`)
+  and `index` (default `index.html`, a name in `directory`). A
+  deployment copies the directory into the output with
+  `/bin/cp -R -P -- <directory>/. {output}`, without an environment, and
+  the output is served with the rules of every job's output: access
+  first, `nosniff`, `ETag`, `Cache-Control`, no path out of the output.
+  A link in the directory is copied as a link and the output refused
+  with `run.output_refused`; a page the bundle lacks, or an `index` with
+  `/`, fails the plan with `plan.invalid_project_file`. `openseat init`
+  offers it for an `index.html` and no lockfile, below every other type.
+- The Connect converter publishes the document modes: `quarto-static` as
+  `quarto`, `rmd-static` as `rmarkdown` and `static` as `static`; the Hub
+  registers it with the `static` type on. For `static` the log says what
+  is served beyond the pages (`manifest.json` and the project file when
+  the page is at the top; the count of files outside the page's
+  directory otherwise) and that the manifest's interpreter is not used. A
+  manifest with `has_parameters` is logged: the document is rendered
+  with its defaults. `jupyter-static`, the Shiny document modes and every
+  other mode stay `connect.mode_unsupported`.
+- `openseat init` takes `quarto-static`, `rmd-static` and `static` from a
+  Connect manifest as a hint of the type.
+- Tests: `crates/openseat-content/tests/jobs.rs` (the plan and detection),
+  `crates/openseat-ext-connect/tests/convert.rs` (the document modes and
+  hostile pages), `crates/openseat-hub/tests/static_type.rs` (a `static`
+  bundle deployed and fetched through the proxy, access, a refused link,
+  and the recorded finished HTML of both of Connect's clients through
+  the extension).
+
 ### Stage 3a, milestone 3: following a branch
 
 - A space can follow its Git source: `openseat source set ... --follow`

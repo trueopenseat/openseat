@@ -2,12 +2,15 @@
 
 A job is content that runs to completion. A service keeps instances running
 and answers requests; a job is started, does its work, and ends. This
-release has two kinds of job:
+release has three kinds of job:
 
 *   a **script** (Python, R or bash) that runs when someone asks for a run;
 *   a **document** (Quarto or R Markdown) that is rendered when it is
     deployed and whenever someone asks for a run. The rendered files are
-    served at the space's address, to whoever may open the space.
+    served at the space's address, to whoever may open the space;
+*   **finished files** (`static`), such as HTML a publisher rendered
+    elsewhere, which a deployment copies into its output, to be served the
+    same way.
 
 A run is asked for with `openseat run`, through the API, by a deployment,
 or by the space's schedule ([schedules.md](./schedules.md)). A scheduler
@@ -16,7 +19,7 @@ that has only the `run` scope.
 
 At the end of this page is a list of what was tested and what was not.
 
-## The five job types
+## The six job types
 
 | Type | Detected by | What a run does | Output served |
 | --- | --- | --- | --- |
@@ -25,6 +28,7 @@ At the end of this page is a list of what was tested and what was not.
 | `script-bash` | `main.sh` and no lockfile | runs the script with `/bin/bash` | no |
 | `quarto` | `_quarto.yml`, or a `.qmd` file | `quarto render` to HTML | yes |
 | `rmarkdown` | `renv.lock` and a `.Rmd` file | `rmarkdown::render` to HTML | yes |
+| `static` | `index.html` and no lockfile, below every other type | copies `directory` into the output | yes |
 
 [content-types.md](./content-types.md#job-types) says what each needs.
 `quarto` and `rmarkdown` need tools the operator installs; see
@@ -284,7 +288,7 @@ as cancelled.
 
 ## Published output
 
-A run of a document type writes into its output directory. When the program
+A run of a document type, or of `static`, writes into its output directory. When the program
 has exited with code 0 the output is checked, and if it passes it is
 published: it becomes what the space serves.
 
@@ -297,8 +301,9 @@ than one hard link, or directories more than 128 deep. It is refused with
 `run.output_too_large` beyond the operator's `limits.output_size` or
 `limits.output_files`; directories count as files for that limit.
 
-An output must have an index file: `index.html`, or exactly one HTML file at
-its top. Without one it is refused.
+An output must have an index file: the one its type names (`static` names
+its `index` setting), else `index.html`, or exactly one HTML file at its
+top. Without one it is refused.
 
 A refused output is removed. The space keeps serving what it served.
 
@@ -461,6 +466,9 @@ and the host tests:
     cancelling, publishing, rollback and retention;
 *   the three script types and the three kinds of document (Quarto with R,
     Quarto with Python, R Markdown) end to end on the `process` backend;
+*   `static` on the `process` backend, in the Hub's own process
+    (`crates/openseat-hub/tests/static_type.rs`): the copy, a `directory`
+    and an `index`, the headers, access, and a link refused as output;
 *   on a real systemd: a run to its end, its exit code read after the Hub
     was stopped, the time limit while the Hub was stopped, a Quarto
     document without code rendered in the sandbox, and hostile output

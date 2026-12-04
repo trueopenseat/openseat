@@ -20,6 +20,9 @@ pub const DOCUMENT_MODES: &[&str] = &["quarto-static", "rmd-static"];
 /// The mode of finished HTML, served by the `static` type.
 pub const STATIC_MODE: &str = "static";
 
+/// The Hub's content type for finished files.
+pub const STATIC_TYPE: &str = "static";
+
 /// The longest Python entry point accepted.
 const MAX_ENTRYPOINT: usize = 200;
 
@@ -165,7 +168,7 @@ pub(crate) fn target(
             Ok(t)
         }
         STATIC_MODE if static_type => {
-            let mut t = Target::new("static", Language::Neither);
+            let mut t = Target::new(STATIC_TYPE, Language::Neither);
             let (field, raw) = match (&m.primary_html, &m.entrypoint) {
                 (Some(html), _) => ("metadata.primary_html", html),
                 (None, Some(entry)) => ("metadata.entrypoint", entry),

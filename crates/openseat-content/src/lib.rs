@@ -151,6 +151,7 @@ pub fn confirmed_definitions() -> Vec<DefinitionSource> {
             include_str!("../builtin/shiny-python.star"),
         ),
         DefinitionSource::new("shiny-r.star", include_str!("../builtin/shiny-r.star")),
+        DefinitionSource::new("static.star", include_str!("../builtin/static.star")),
         DefinitionSource::new("streamlit.star", include_str!("../builtin/streamlit.star")),
     ]
 }
