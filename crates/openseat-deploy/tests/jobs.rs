@@ -1191,9 +1191,11 @@ async fn a_failed_start_whose_unit_cannot_be_stopped_counts_and_is_not_retried()
         [run.id],
         "{stray:?}"
     );
-    assert_eq!(
-        stray[0].until,
-        ended.started_at.unwrap() + 60 * 60_000 + 10_000 + 60_000
+    // Counted from the failure, not from the start, with a minute more
+    // for a unit made late.
+    assert!(
+        stray[0].until >= ended.started_at.unwrap() + 60 * 60_000 + 10_000 + 60_000 + 60_000,
+        "{stray:?}"
     );
     for _ in 0..200 {
         tick(&hub).await;
@@ -1238,9 +1240,11 @@ async fn a_failed_start_that_may_have_made_its_unit_counts_although_a_stop_finds
         [late.id],
         "{stray:?}"
     );
-    assert_eq!(
-        stray[0].until,
-        late.started_at.unwrap() + 60 * 60_000 + 10_000 + 60_000
+    // Counted from the failure, not from the start, with a minute more
+    // for a unit made late.
+    assert!(
+        stray[0].until >= late.started_at.unwrap() + 60 * 60_000 + 10_000 + 60_000 + 60_000,
+        "{stray:?}"
     );
     assert_eq!(
         hub.store.list_runs(space.id, None, 10).await.unwrap().len(),

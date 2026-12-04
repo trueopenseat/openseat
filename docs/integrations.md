@@ -2,10 +2,10 @@
 
 An integration is an OAuth 2.0 client of one external service, registered
 on the Hub by an administrator. Users connect their own account at the
-service to it on the Hub's account page. In this version a connection is
-used for one thing: deploying a space from a Git repository on GitHub or
-GitLab ([deploy-from-git.md](deploy-from-git.md)). Handing tokens to
-applications comes with a later version.
+service to it on the Hub's account page. A connection is used for two
+things: deploying a space from a Git repository on GitHub or GitLab
+([deploy-from-git.md](deploy-from-git.md)), and handing a token to a
+space's code over the Hub socket ([hub-socket.md](hub-socket.md)).
 
 ## Templates
 

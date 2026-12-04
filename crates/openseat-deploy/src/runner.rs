@@ -139,6 +139,10 @@ struct Context {
 /// still waits for the backend to say how the run ended.
 const UNIT_END_MARGIN: Millis = 60_000;
 
+/// How long after a failed start a unit may still be made: more than
+/// the helper's own limit for one call.
+const LATE_START_MARGIN: Millis = 60_000;
+
 fn millis(duration: Duration) -> Millis {
     Millis::try_from(duration.as_millis()).unwrap_or(Millis::MAX)
 }
@@ -1260,9 +1264,17 @@ impl<S: Store + 'static> Deployer<S> {
             .map(|limit| Duration::from_millis(u64::try_from(limit).unwrap_or(0)))
             .or(run_timeout)
             .unwrap_or_else(|| inner.config.operator_limits.run_timeout.as_std());
-        let until = run
-            .started_at
-            .unwrap_or_else(|| self.now())
+        // A unit whose start failed may be made late, and its own time
+        // limit then counts from its own start: the bound counts from now
+        // and allows for the helper's call besides.
+        let from = match (run.started_at, until_bound) {
+            (Some(started), false) => started,
+            (started, _) => started
+                .unwrap_or(0)
+                .max(self.now())
+                .saturating_add(LATE_START_MARGIN),
+        };
+        let until = from
             .saturating_add(millis(timeout))
             .saturating_add(millis(inner.config.runs.stop_grace))
             .saturating_add(UNIT_END_MARGIN);
