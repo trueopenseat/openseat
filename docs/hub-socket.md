@@ -32,7 +32,10 @@ integration, and users connect their accounts on the account page.
     is at most 16 KiB (`413` `request.too_large` beyond). Each socket takes
     10 requests a second with bursts of 20, and all the sockets of one
     space together five times that (`429` `request.rate_limited`, with
-    `Retry-After: 1`).
+    `Retry-After: 1`). The Hub logs such a refusal, at most once a second
+    per socket, with the unit and the space, which allowance refused, what
+    it held, the time since a request last took from it and the requests
+    the socket admitted in the last second.
 *   **One request per connection.** The Hub closes a connection after its
     answer. A request must arrive whole, headers and body, within 10
     seconds of the connection (`400` `request.invalid` for a body that
@@ -42,7 +45,11 @@ integration, and users connect their accounts on the account page.
     may be open at once on one socket, 40 on all the sockets of a space,
     and `limits.hub_socket_connections` (4096 by default, at least 160:
     4 times the limit of a space) on all the Hub's sockets together; a
-    connection beyond that is closed at once without an answer.
+    connection beyond that is closed at once without an answer. At its
+    least, 160, four spaces that each hold their 40 connections fill it,
+    and every other space's connections are closed until theirs end
+    (within 60 seconds each); raise it on a Hub with many spaces whose
+    code may not be trusted.
     Open a connection for each request, as the examples below do.
 
 On the `process` backend, which is for testing only, every process runs

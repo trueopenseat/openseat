@@ -934,6 +934,11 @@ the events and every answer the tests recorded).
   allowance to refill before exact answers: those pauses hid a `429`
   `request.rate_limited` seen twice on a host without systemd that the
   test's own requests cannot explain.
+- `docs/hub-socket.md` says that `limits.hub_socket_connections` at its
+  least, 160, lets four spaces fill it.
+- Migration 8 (`0008_hub_socket.sql`) was changed during this milestone,
+  before any release: a development database already at version 8 does
+  not match it and must be made again.
 
 ### Not in this state
 
