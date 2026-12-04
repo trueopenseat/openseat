@@ -11,8 +11,11 @@
 -- `reauth_device` and `reauth_user` are set when the sign-in approves a
 -- device code; `fresh` when it is for an action that needs a recent
 -- sign-in. `client_net` is the client's address (an IPv6 address by its
--- /64), for the cap on waiting sign-ins per address. A response deletes
--- the row; the hourly clean-up deletes expired ones.
+-- /64) and `client_prefix` its wider network (a /24 of IPv4, a /48 of
+-- IPv6), for the caps on waiting sign-ins. `refusals` counts the refused
+-- responses that came with the browser's cookie; the row goes after a few.
+-- A response claims the row by deleting it; the hourly clean-up deletes
+-- expired ones.
 CREATE TABLE saml_requests (
     key           TEXT PRIMARY KEY,
     provider_id   TEXT NOT NULL,
@@ -24,10 +27,16 @@ CREATE TABLE saml_requests (
     reauth_device TEXT,
     reauth_user   TEXT,
     client_net    TEXT NOT NULL,
+    client_prefix TEXT NOT NULL,
+    refusals      INTEGER NOT NULL DEFAULT 0,
     created_at    INTEGER NOT NULL,
     expires_at    INTEGER NOT NULL
 ) STRICT;
-CREATE INDEX saml_requests_client_net ON saml_requests (client_net, expires_at);
+-- What the caps count and the choice of the row that makes room read.
+CREATE INDEX saml_requests_client_net
+    ON saml_requests (client_net, created_at, expires_at);
+CREATE INDEX saml_requests_client_prefix
+    ON saml_requests (client_prefix, created_at, expires_at);
 
 -- The ids of the assertions a sign-in used, per provider, kept until the
 -- assertion could no longer be accepted: a response posted again is

@@ -1524,6 +1524,33 @@ Departures from the design, where it was silent or simpler was safer:
 - Tests: `crates/openseat-hub/tests/sign_in_saml.rs` runs the stored
   signed responses through the Hub in process.
 
+### Changed after the security review of 3c.1-B
+
+- Waiting SAML sign-ins: 100 per client address, 200 per /24 of IPv4 or
+  /48 of IPv6, 10,000 in all. A start beyond a cap is no longer refused:
+  the oldest waiting sign-in of the address, else of the network, else of
+  the network with the most, makes room. Migration 14 gains the columns
+  `client_prefix` and `refusals`.
+- Posts to the assertion consumer address: only those refused before the
+  cookie check count against the address, 120 a minute; a browser with
+  the cookie of its sign-in is served past that. A sign-in is deleted
+  after three refused responses that came with its cookie. At most eight
+  responses are checked at once; a post that waits two seconds gets `503`
+  with `Retry-After`.
+- The waiting sign-in is claimed before the account is looked up, so that
+  of two responses at once only one creates the account or replaces its
+  groups.
+- A SAML approval of the `admin` scope takes the account its sign-in
+  names, whatever expired session cookie comes along; a live session of
+  another account refuses it.
+- The provider's metadata file is opened once, without following a link,
+  and checked on what was opened; a directory that others can write to is
+  refused.
+- `POST /auth/saml/<id>/acs` for an id that is no SAML provider's answers
+  `404` before reading the body.
+- A WebSocket opened through a space is closed when its content session
+  or token ends, as known when it opened.
+
 ### Stage 3a, milestone 3: following a branch
 
 - A space can follow its Git source: `openseat source set ... --follow`

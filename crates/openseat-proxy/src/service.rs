@@ -943,6 +943,16 @@ impl ProxyService {
             .get()
             .map(|open| (Arc::clone(open), open.watch(route.address_id)));
         let address_id = route.address_id;
+        // A WebSocket also ends when the credential it was opened with
+        // does: the content session (whose end is no later than its
+        // sign-in session's, which a SAML provider may set) or the token.
+        // The end is the one known at the upgrade; using the space does not
+        // move it, so a browser that keeps the space open opens a new
+        // WebSocket after it.
+        let ends = viewer
+            .as_ref()
+            .and_then(|viewer| viewer.ends_at)
+            .map(time_until);
         tokio::spawn(
             async move {
                 let joined = tokio::try_join!(client_upgrade, upstream_upgrade);
@@ -955,12 +965,22 @@ impl ProxyService {
                             slot.as_ref(),
                             options,
                         );
+                        let ended = async {
+                            match ends {
+                                Some(left) => tokio::time::sleep(left).await,
+                                None => std::future::pending().await,
+                            }
+                        };
                         match &watched {
                             Some((_, closer)) => tokio::select! {
                                 () = pump => {}
                                 () = closer.closed() => {}
+                                () = ended => {}
                             },
-                            None => pump.await,
+                            None => tokio::select! {
+                                () = pump => {}
+                                () = ended => {}
+                            },
                         }
                     }
                     Err(error) => tracing::debug!(%error, "a WebSocket upgrade did not complete"),
@@ -1342,4 +1362,13 @@ fn request_host<B>(request: &Request<B>) -> Option<String> {
     }
     let host = header?.to_str().ok()?.trim();
     (!host.is_empty()).then(|| host.to_owned())
+}
+
+/// How long until `at`, in milliseconds since the Unix epoch: nothing if
+/// it has passed.
+fn time_until(at: i64) -> Duration {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    Duration::from_millis(u64::try_from(at.saturating_sub(now)).unwrap_or(0))
 }

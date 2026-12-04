@@ -754,11 +754,17 @@ async fn a_websocket_under_a_prefix_reaches_the_instance_at_the_path_inside_the_
 
 /// Opens a WebSocket at `path` and checks that it echoes.
 async fn open_socket(hub: &Hub, path: &str) -> TcpStream {
+    open_socket_with(hub, path, "").await
+}
+
+/// Opens a WebSocket at `path`, with `headers` (each ending in CRLF), and
+/// checks that it echoes.
+async fn open_socket_with(hub: &Hub, path: &str, headers: &str) -> TcpStream {
     let mut stream = TcpStream::connect(hub.addr).await.unwrap();
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: {HOST}\r\nUpgrade: websocket\r\n\
          Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-         Sec-WebSocket-Version: 13\r\nOrigin: https://{HOST}\r\n\r\n"
+         Sec-WebSocket-Version: 13\r\nOrigin: https://{HOST}\r\n{headers}\r\n"
     );
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut head = Vec::new();
@@ -772,6 +778,39 @@ async fn open_socket(hub: &Hub, path: &str) -> TcpStream {
     let (opcode, payload) = read_frame(&mut stream).await.unwrap();
     assert_eq!((opcode, payload.as_slice()), (0x1, b"hello".as_slice()));
     stream
+}
+
+#[tokio::test]
+async fn a_websocket_ends_when_the_session_it_was_opened_with_ends() {
+    let (hub, _upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    let alice = UserId::new();
+    hub.access.grants.lock().unwrap().insert((alice, space));
+    let ending = hub.access.host_session(alice, "alice");
+    let lasting = hub.access.host_session(alice, "alice");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let now = i64::try_from(now).unwrap();
+    hub.access.set_end(&ending, now + 1_500);
+    hub.access.set_end(&lasting, now + 3_600_000);
+    let cookie = |value: &str| format!("Cookie: {CONTENT}={value}\r\n");
+    let mut short = open_socket_with(&hub, "/s/sales/websocket/", &cookie(&ending)).await;
+    let mut long = open_socket_with(&hub, "/s/sales/websocket/", &cookie(&lasting)).await;
+    assert_eq!(hub.slots.held(), 2);
+    // The first is closed when its session ends, and its slot given back.
+    let mut rest = Vec::new();
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        short.read_to_end(&mut rest),
+    )
+    .await;
+    assert!(ended.is_ok(), "the WebSocket outlived its session");
+    eventually("the slot to be given back", || hub.slots.held() == 1).await;
+    // The other is open as long as its own session.
+    long.write_all(&frame(0x1, b"still", true)).await.unwrap();
+    assert_eq!(read_frame(&mut long).await.unwrap().1, b"still");
 }
 
 #[tokio::test]

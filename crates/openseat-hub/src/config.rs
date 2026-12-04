@@ -192,42 +192,87 @@ pub fn provider_setup(provider: &ProviderConfig) -> ProviderSetup {
 
 /// Reads a SAML provider's metadata. It is no secret, but it holds the
 /// certificates the Hub trusts: the file must not be one that another
-/// user of the host can change. A failure makes the one provider
-/// unusable; the Hub starts all the same.
+/// user of the host can change, nor sit in a directory where another user
+/// can replace it. The file is opened once, without following a link in
+/// its last part, and the checks are of what was opened. A failure makes
+/// the one provider unusable; the Hub starts all the same.
 pub fn read_idp_metadata(path: &Path) -> Result<Vec<u8>, String> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    use std::io::Read;
     let key = "its `idp_metadata_file`";
     let shown = path.display();
+    let hub = rustix::process::geteuid().as_raw();
+    let too_large = || format!("{key} {shown} is not a file of metadata of at most 1 MiB");
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(too_large());
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let dir = rustix::fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("{key} {shown} cannot be read ({e})"))?;
+    let dir_stat =
+        rustix::fs::fstat(&dir).map_err(|e| format!("{key} {shown} cannot be read ({e})"))?;
+    if !owner_may_hold_secret(dir_stat.st_uid, hub) {
+        return Err(format!(
+            "{key} {shown} is in a directory of another user (uid {}), who can replace it; make \
+             root or the Hub's user the directory's owner with `chown`",
+            dir_stat.st_uid
+        ));
+    }
+    if dir_stat.st_mode & 0o022 != 0 {
+        return Err(format!(
+            "{key} {shown} is in a directory that other users of the host can write to, where \
+             they can replace it; run `chmod go-w {}`",
+            parent.display()
+        ));
+    }
+    let file = rustix::fs::openat(
+        &dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        if e == rustix::io::Errno::LOOP {
+            format!("{key} {shown} is a symbolic link; name the file itself")
+        } else {
+            format!("{key} {shown} cannot be read ({e})")
+        }
+    })?;
     let meta =
-        std::fs::metadata(path).map_err(|e| format!("{key} {shown} cannot be read ({e})"))?;
+        rustix::fs::fstat(&file).map_err(|e| format!("{key} {shown} cannot be read ({e})"))?;
     let limit = u64::try_from(openseat_auth::saml::MAX_METADATA_BYTES).unwrap_or(u64::MAX);
-    if !meta.is_file() || meta.len() > limit {
+    let size = u64::try_from(meta.st_size).unwrap_or(u64::MAX);
+    if FileType::from_raw_mode(meta.st_mode) != FileType::RegularFile || size > limit {
+        return Err(too_large());
+    }
+    if !owner_may_hold_secret(meta.st_uid, hub) {
         return Err(format!(
-            "{key} {shown} is not a file of metadata of at most 1 MiB"
+            "{key} {shown} belongs to another user (uid {}), who can change the \
+             certificates the Hub trusts; make root or the Hub's user its owner with `chown`",
+            meta.st_uid
         ));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        use std::os::unix::fs::PermissionsExt;
-        if !owner_may_hold_secret(meta.uid(), rustix::process::geteuid().as_raw()) {
-            return Err(format!(
-                "{key} {shown} belongs to another user (uid {}), who can change the \
-                 certificates the Hub trusts; make root or the Hub's user its owner with `chown`",
-                meta.uid()
-            ));
-        }
-        if meta.permissions().mode() & 0o022 != 0 {
-            return Err(format!(
-                "{key} {shown} can be changed by other users of the host; run `chmod 644 \
-                 {shown}`"
-            ));
-        }
+    if meta.st_mode & 0o022 != 0 {
+        return Err(format!(
+            "{key} {shown} can be changed by other users of the host; run `chmod 644 \
+             {shown}`"
+        ));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("{key} {shown} cannot be read ({e})"))?;
+    let mut bytes = Vec::new();
+    std::fs::File::from(file)
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{key} {shown} cannot be read ({e})"))?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
-        return Err(format!(
-            "{key} {shown} is not a file of metadata of at most 1 MiB"
-        ));
+        return Err(too_large());
     }
     Ok(bytes)
 }
@@ -689,6 +734,63 @@ mod tests {
         assert!(read_client_secret(dir.path()).is_err());
         let missing = read_client_secret(&dir.path().join("none")).unwrap_err();
         assert!(missing.contains("cannot be read"), "{missing}");
+    }
+
+    #[test]
+    fn idp_metadata_is_read_only_from_a_file_and_a_directory_others_cannot_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let top = tempfile::tempdir().unwrap();
+        let dir = top.path().join("saml");
+        std::fs::create_dir(&dir).unwrap();
+        let set_mode = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(&dir, 0o755);
+        let path = dir.join("idp.xml");
+        std::fs::write(&path, "<md:EntityDescriptor/>").unwrap();
+        set_mode(&path, 0o644);
+        assert_eq!(read_idp_metadata(&path).unwrap(), b"<md:EntityDescriptor/>");
+        // A file others can change.
+        set_mode(&path, 0o664);
+        let why = read_idp_metadata(&path).unwrap_err();
+        assert!(why.contains("chmod 644"), "{why}");
+        set_mode(&path, 0o644);
+        // A directory others can write to, where the file can be replaced.
+        for mode in [0o775, 0o757, 0o1777] {
+            set_mode(&dir, mode);
+            let why = read_idp_metadata(&path).unwrap_err();
+            assert!(why.contains("chmod go-w"), "{mode:o}: {why}");
+        }
+        set_mode(&dir, 0o755);
+        // A link in the last part is not followed, even to a good file.
+        let link = dir.join("link.xml");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let why = read_idp_metadata(&link).unwrap_err();
+        assert!(why.contains("symbolic link"), "{why}");
+        // Not a file, or none.
+        assert!(read_idp_metadata(&dir).is_err());
+        let missing = read_idp_metadata(&dir.join("none.xml")).unwrap_err();
+        assert!(missing.contains("cannot be read"), "{missing}");
+        // Too large.
+        let large = dir.join("large.xml");
+        std::fs::write(
+            &large,
+            vec![b' '; openseat_auth::saml::MAX_METADATA_BYTES + 1],
+        )
+        .unwrap();
+        assert!(read_idp_metadata(&large).unwrap_err().contains("1 MiB"));
+        // Only root can give a file away, so only root can try it here.
+        if rustix::process::geteuid().is_root() {
+            std::os::unix::fs::chown(&path, Some(65534), None).unwrap();
+            let why = read_idp_metadata(&path).unwrap_err();
+            assert!(why.contains("belongs to another user"), "{why}");
+            std::os::unix::fs::chown(&path, Some(0), None).unwrap();
+            std::os::unix::fs::chown(&dir, Some(65534), None).unwrap();
+            let why = read_idp_metadata(&path).unwrap_err();
+            assert!(why.contains("directory of another user"), "{why}");
+            std::os::unix::fs::chown(&dir, Some(0), None).unwrap();
+        }
+        assert!(read_idp_metadata(&path).is_ok());
     }
 }
 

@@ -107,6 +107,7 @@ where
     concurrency::one_external_name_claimed_by_many(&open().await).await;
     concurrency::one_held_bundle_under_many_uploads(&open().await).await;
     saml::waiting_requests_and_their_caps(&open().await).await;
+    saml::refusals_of_a_request_are_counted(&open().await).await;
     saml::a_finished_sign_in_is_one_transaction(&open().await).await;
     saml::one_request_and_one_assertion_finished_by_many(&open().await).await;
     saml::starts_at_one_moment_stay_within_the_caps(&open().await).await;

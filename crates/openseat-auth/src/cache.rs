@@ -438,12 +438,13 @@ impl<D: AccessSource> AccessCache<D> {
         }
     }
 
-    fn viewer(entry: UserEntry, credential: Credential) -> Viewer {
+    fn viewer(entry: UserEntry, credential: Credential, ends_at: Millis) -> Viewer {
         Viewer {
             user_id: entry.user.id,
             name: entry.user.name,
             groups: entry.groups.into_iter().map(|g| g.name).collect(),
             credential,
+            ends_at: Some(ends_at),
         }
     }
 
@@ -471,6 +472,7 @@ impl<D: AccessSource> AccessCache<D> {
                 id: entry.id,
                 scope: entry.scope,
             },
+            entry.expires_at,
         ))
     }
 
@@ -549,12 +551,12 @@ impl<D: AccessSource> AccessCache<D> {
     pub async fn token(&self, value: &TokenValue) -> Option<Viewer> {
         match self.token_lookup(value.expose()).await {
             TokenLookup::Found(found) => {
-                let id = found.token.id;
+                let (id, ends_at) = (found.token.id, found.token.expires_at);
                 let entry = UserEntry {
                     user: found.user,
                     groups: found.groups,
                 };
-                Some(Self::viewer(entry, Credential::Token { id }))
+                Some(Self::viewer(entry, Credential::Token { id }, ends_at))
             }
             _ => None,
         }

@@ -9,8 +9,7 @@ use super::signin::safe_return;
 use super::{Note, SIGNIN_PATH, add_cookie, escape, page, redirect, status_of};
 use crate::api::{Ctx, session_cookie};
 use crate::state::App;
-use axum::extract::rejection::FormRejection;
-use axum::extract::{Form, Path, State};
+use axum::extract::{Form, FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use openseat_auth::accounts::CallbackOutcome;
@@ -57,14 +56,24 @@ fn refused_page(app: &App, ctx: &Ctx, error: &Error) -> Response {
          <a class=\"choice\" href=\"{SIGNIN_PATH}\">Back to the sign-in page</a>",
         escape(error.code.as_str())
     );
-    page(
+    let mut response = page(
         app,
         ctx,
         status_of(error.code),
         "Sign-in failed",
         Note::Error(&error.message),
         &body,
-    )
+    );
+    if let Some(seconds) = error
+        .detail
+        .as_ref()
+        .and_then(|d| d.get("retry_after_seconds"))
+        .and_then(serde_json::Value::as_u64)
+        && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
+    {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
 }
 
 /// The outcome of a sign-in for `openseat.sign_in.attempts`; host
@@ -78,12 +87,14 @@ pub async fn acs(
     ctx: Ctx,
     headers: HeaderMap,
     Path(id): Path<String>,
-    form: Result<Form<AcsForm>, FormRejection>,
+    request: Request,
 ) -> Response {
+    // Before the body is read: an id that is no SAML provider's costs
+    // nothing more.
     if !app.auth.is_saml_provider(&id) {
         return not_found(&app, &ctx);
     }
-    let form = match form {
+    let form = match Form::<AcsForm>::from_request(request, &()).await {
         Ok(Form(form)) => form,
         Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
             let error = Error::new(

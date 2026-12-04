@@ -1121,6 +1121,41 @@ fn a_cookie_is_read_by_its_exact_name_and_never_when_sent_twice() {
     );
 }
 
+/// The proxy closes a WebSocket when the credential it was opened with
+/// ends, so the viewer carries that end.
+#[tokio::test]
+async fn a_viewer_carries_the_end_of_its_credential() {
+    let hub = hub().await;
+    let user = hub.user("alice", ServerRole::Publisher).await;
+    let space = hub.space("sales", &user, Visibility::Private).await;
+    let signed_in = hub.sign_in("alice").await;
+    let content = hub.content_session(&signed_in, &space).await;
+    let decider = hub.auth.decider();
+    // The sign-in session ends before its content session: after twelve
+    // hours without use.
+    let viewer = decider.session(&content).await.unwrap();
+    assert_eq!(viewer.ends_at, Some(signed_in.session.expires_at));
+    let alice = hub.principal(&user).await;
+    let issued = hub
+        .auth
+        .create_token(
+            &alice,
+            NewToken {
+                label: "ci".into(),
+                scopes: vec![TokenScope::Read],
+                expires_at: Some(hub.now() + HOUR),
+                user: None,
+            },
+        )
+        .await
+        .unwrap();
+    let viewer = decider
+        .token(&TokenValue::new(&issued.value))
+        .await
+        .unwrap();
+    assert_eq!(viewer.ends_at, Some(hub.now() + HOUR));
+}
+
 // ------------------------------------------------------------- tokens ----
 
 #[tokio::test]

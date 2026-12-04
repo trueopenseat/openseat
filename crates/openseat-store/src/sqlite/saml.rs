@@ -1,7 +1,7 @@
 //! `saml_requests` and `saml_assertions`: sign-ins through SAML providers.
 
 use super::{SqliteStore, StoreError, execute, fetch_opt, get, map_error, sessions};
-use crate::model::{Millis, SamlFinish, SamlRequest, Session};
+use crate::model::{Millis, SamlCaps, SamlFinish, SamlRequest, Session};
 use crate::repo::{SamlRepo, StoreResult};
 use sqlx::sqlite::SqliteRow;
 
@@ -17,39 +17,118 @@ fn request_from(row: &SqliteRow) -> StoreResult<SamlRequest> {
         reauth_device: get(row, "reauth_device")?,
         reauth_user: get(row, "reauth_user")?,
         client_net: get(row, "client_net")?,
+        client_prefix: get(row, "client_prefix")?,
         created_at: get(row, "created_at")?,
         expires_at: get(row, "expires_at")?,
     })
 }
 
+/// The unexpired waiting sign-ins of one `client_net`: `?1` the address,
+/// `?2` now.
+const WAITING_OF_NET: &str = "SELECT COUNT(*) FROM saml_requests
+     WHERE client_net = ?1 AND expires_at > ?2";
+
+/// The unexpired waiting sign-ins of one `client_prefix`: `?1` the
+/// network, `?2` now.
+const WAITING_OF_PREFIX: &str = "SELECT COUNT(*) FROM saml_requests
+     WHERE client_prefix = ?1 AND expires_at > ?2";
+
+/// The unexpired waiting sign-ins of everyone: `?1` now.
+const WAITING: &str = "SELECT COUNT(*) FROM saml_requests INDEXED BY saml_requests_client_prefix
+     WHERE expires_at > ?1";
+
+/// Deletes the oldest unexpired waiting sign-in of one `client_net`: `?1`
+/// the address, `?2` now.
+const EVICT_OF_NET: &str = "DELETE FROM saml_requests WHERE key = (
+        SELECT key FROM saml_requests INDEXED BY saml_requests_client_net
+        WHERE client_net = ?1 AND expires_at > ?2
+        ORDER BY created_at, key
+        LIMIT 1)";
+
+/// Deletes the oldest unexpired waiting sign-in of one `client_prefix`:
+/// `?1` the network, `?2` now.
+const EVICT_OF_PREFIX: &str = "DELETE FROM saml_requests WHERE key = (
+        SELECT key FROM saml_requests INDEXED BY saml_requests_client_prefix
+        WHERE client_prefix = ?1 AND expires_at > ?2
+        ORDER BY created_at, key
+        LIMIT 1)";
+
+/// Deletes the oldest unexpired waiting sign-in of the `client_prefix`
+/// with the most, and of those the one with the oldest: `?1` now. A flood
+/// from a few networks makes room from its own rows, not from others'.
+const EVICT_OF_MOST: &str = "DELETE FROM saml_requests WHERE key = (
+        SELECT key FROM saml_requests INDEXED BY saml_requests_client_prefix
+        WHERE expires_at > ?1 AND client_prefix = (
+            SELECT client_prefix FROM saml_requests INDEXED BY saml_requests_client_prefix
+            WHERE expires_at > ?1
+            GROUP BY client_prefix
+            ORDER BY COUNT(*) DESC, MIN(created_at), client_prefix
+            LIMIT 1)
+        ORDER BY created_at, key
+        LIMIT 1)";
+
+/// How many rows over `max` a count of `count` is with one more.
+fn over(count: i64, max: u32) -> u64 {
+    u64::try_from(count)
+        .unwrap_or(0)
+        .saturating_add(1)
+        .saturating_sub(u64::from(max))
+}
+
 impl SamlRepo for SqliteStore {
-    async fn insert_saml_request(
-        &self,
-        request: &SamlRequest,
-        per_net_max: u32,
-        total_max: u32,
-    ) -> StoreResult<bool> {
-        // One writer: the counts and the insert are not interleaved with
-        // another start's.
+    async fn insert_saml_request(&self, request: &SamlRequest, caps: SamlCaps) -> StoreResult<u64> {
+        // One writer: the counts, the deletions and the insert are not
+        // interleaved with another start's.
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        let (of_net, all): (i64, i64) = sqlx::query_as(
-            "SELECT COALESCE(SUM(client_net = ?1), 0), COUNT(*)
-             FROM saml_requests WHERE expires_at > ?2",
-        )
-        .bind(&request.client_net)
-        .bind(request.created_at)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_error)?;
-        if of_net >= i64::from(per_net_max) || all >= i64::from(total_max) {
-            return Ok(false);
+        let now = request.created_at;
+        let mut evicted = 0;
+        // Normally one row goes; more only when a cap was lowered.
+        for (count, evict, scope, max) in [
+            (
+                WAITING_OF_NET,
+                EVICT_OF_NET,
+                &request.client_net,
+                caps.per_net,
+            ),
+            (
+                WAITING_OF_PREFIX,
+                EVICT_OF_PREFIX,
+                &request.client_prefix,
+                caps.per_prefix,
+            ),
+        ] {
+            let waiting: i64 = sqlx::query_scalar(count)
+                .bind(scope)
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_error)?;
+            for _ in 0..over(waiting, max) {
+                let changed = execute(sqlx::query(evict).bind(scope).bind(now), &mut *tx).await?;
+                if changed == 0 {
+                    break;
+                }
+                evicted += changed;
+            }
+        }
+        let waiting: i64 = sqlx::query_scalar(WAITING)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        for _ in 0..over(waiting, caps.total) {
+            let changed = execute(sqlx::query(EVICT_OF_MOST).bind(now), &mut *tx).await?;
+            if changed == 0 {
+                break;
+            }
+            evicted += changed;
         }
         let changed = execute(
             sqlx::query(
                 "INSERT INTO saml_requests (key, provider_id, nonce_hash, request_id, tracker,
-                    return_to, fresh, reauth_device, reauth_user, client_net, created_at,
-                    expires_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    return_to, fresh, reauth_device, reauth_user, client_net, client_prefix,
+                    created_at, expires_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT (key) DO NOTHING",
             )
             .bind(&request.key)
@@ -62,6 +141,7 @@ impl SamlRepo for SqliteStore {
             .bind(&request.reauth_device)
             .bind(&request.reauth_user)
             .bind(&request.client_net)
+            .bind(&request.client_prefix)
             .bind(request.created_at)
             .bind(request.expires_at),
             &mut *tx,
@@ -72,7 +152,7 @@ impl SamlRepo for SqliteStore {
             return Err(StoreError::Conflict);
         }
         tx.commit().await.map_err(map_error)?;
-        Ok(true)
+        Ok(evicted)
     }
 
     async fn saml_request(&self, key: &str) -> StoreResult<Option<SamlRequest>> {
@@ -84,17 +164,30 @@ impl SamlRepo for SqliteStore {
         .await
     }
 
-    async fn finish_saml_sign_in(
+    async fn count_saml_refusal(&self, key: &str, max: u32) -> StoreResult<bool> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        execute(
+            sqlx::query("UPDATE saml_requests SET refusals = refusals + 1 WHERE key = ?").bind(key),
+            &mut *tx,
+        )
+        .await?;
+        let deleted = execute(
+            sqlx::query("DELETE FROM saml_requests WHERE key = ? AND refusals >= ?")
+                .bind(key)
+                .bind(i64::from(max)),
+            &mut *tx,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(deleted > 0)
+    }
+
+    async fn claim_saml_request(
         &self,
         key: &str,
         provider_id: &str,
-        assertion_id: &str,
-        replay_until: Millis,
-        session: Option<&Session>,
         now: Millis,
-    ) -> StoreResult<SamlFinish> {
-        // Dropping the transaction without a commit rolls it back.
-        let mut tx = self.writer.begin().await.map_err(map_error)?;
+    ) -> StoreResult<bool> {
         let deleted = execute(
             sqlx::query(
                 "DELETE FROM saml_requests
@@ -103,12 +196,22 @@ impl SamlRepo for SqliteStore {
             .bind(key)
             .bind(provider_id)
             .bind(now),
-            &mut *tx,
+            &self.writer,
         )
         .await?;
-        if deleted == 0 {
-            return Ok(SamlFinish::RequestGone);
-        }
+        Ok(deleted > 0)
+    }
+
+    async fn finish_saml_sign_in(
+        &self,
+        provider_id: &str,
+        assertion_id: &str,
+        replay_until: Millis,
+        session: Option<&Session>,
+        now: Millis,
+    ) -> StoreResult<SamlFinish> {
+        // Dropping the transaction without a commit rolls it back.
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
         // A record whose time is over no longer counts: an assertion that
         // old is refused before it gets here.
         let recorded = execute(

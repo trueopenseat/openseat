@@ -18,9 +18,9 @@ use crate::model::{
     DeviceCode, DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit, EndWrites, EndedRun,
     Environment, EnvironmentState, Firing, ForeignBundle, Grant, Group, Identity, IdentityId,
     Integration, Lease, LoginAttempt, LoginReservation, LoginReservations, MailCount, Millis,
-    OutboxRow, Output, Principal, ProviderRecord, Run, SamlFinish, SamlRequest, ScheduleRow,
-    SealedTokens, Secret, SecretChange, Session, Source, Space, SpaceHub, SpaceMail, StrayUnit,
-    Token, User, Version,
+    OutboxRow, Output, Principal, ProviderRecord, Run, SamlCaps, SamlFinish, SamlRequest,
+    ScheduleRow, SealedTokens, Secret, SecretChange, Session, Source, Space, SpaceHub, SpaceMail,
+    StrayUnit, Token, User, Version,
 };
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::runs::RunState;
@@ -1393,27 +1393,41 @@ pub trait MailRepo: Send + Sync {
 
 /// Sign-ins through SAML providers (stage 3c, §1.4, §1.6 check 11).
 pub trait SamlRepo: Send + Sync {
-    /// Inserts a waiting sign-in, unless `per_net_max` unexpired ones wait
-    /// for its `client_net` or `total_max` in all, at its `created_at`.
-    /// `false` when full; nothing is inserted then.
+    /// Inserts a waiting sign-in. Where a cap of `caps` is reached by the
+    /// unexpired ones at its `created_at`, waiting sign-ins are deleted to
+    /// make room first: the oldest of its `client_net`, else of its
+    /// `client_prefix`, else of the `client_prefix` with the most. Returns
+    /// how many were deleted.
     fn insert_saml_request(
         &self,
         request: &SamlRequest,
-        per_net_max: u32,
-        total_max: u32,
-    ) -> impl Future<Output = StoreResult<bool>> + Send;
+        caps: SamlCaps,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
     /// The waiting sign-in with this key, expired or not.
     fn saml_request(
         &self,
         key: &str,
     ) -> impl Future<Output = StoreResult<Option<SamlRequest>>> + Send;
-    /// In one transaction: deletes the request, which must still wait at
-    /// `now` for `provider_id`; records the assertion's id for the provider
-    /// until `replay_until`, which must be new; and inserts `session`, if
-    /// given. On anything but [`SamlFinish::Done`], nothing changes.
-    fn finish_saml_sign_in(
+    /// Counts one refused response of the waiting sign-in `key`, and
+    /// deletes it once `max` are counted. `true` when it was deleted.
+    fn count_saml_refusal(
         &self,
         key: &str,
+        max: u32,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Claims the waiting sign-in: deletes it, if it still waits at `now`
+    /// for `provider_id`. `false` when it no longer waits.
+    fn claim_saml_request(
+        &self,
+        key: &str,
+        provider_id: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// In one transaction: records the assertion's id for the provider
+    /// until `replay_until`, which must be new, and inserts `session`, if
+    /// given. On [`SamlFinish::Replayed`], nothing changes.
+    fn finish_saml_sign_in(
+        &self,
         provider_id: &str,
         assertion_id: &str,
         replay_until: Millis,
