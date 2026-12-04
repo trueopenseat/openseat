@@ -1056,6 +1056,10 @@ Changed after the review:
   a deployment and by `PUT .../schedule`.
 - Pausing and resuming record `schedule.paused` and `schedule.resumed`
   with the user, shown by `openseat events`.
+- `PUT` and `DELETE .../schedule` store the settings on the revision of
+  the space they read and answer `409` `conflict.revision` when it changed
+  in between, as other changes of settings do; they could overwrite a
+  concurrent change.
 
 ### Not in this state
 

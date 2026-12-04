@@ -28,7 +28,12 @@ pub async fn put(
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
     let shown = app
         .deployer
-        .set_schedule(granted.space.id, caller.user_id(), &body)
+        .set_schedule(
+            granted.space.id,
+            caller.user_id(),
+            &body,
+            Some(granted.space.revision),
+        )
         .await?;
     Ok(ok(&shown))
 }
@@ -40,7 +45,11 @@ pub async fn delete(
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
     app.deployer
-        .clear_schedule(granted.space.id, caller.user_id())
+        .clear_schedule(
+            granted.space.id,
+            caller.user_id(),
+            Some(granted.space.revision),
+        )
         .await?;
     Ok(no_content())
 }

@@ -23,7 +23,7 @@
 use crate::Deployer;
 use crate::deploy_log::DeployLog;
 use openseat_store::model::{Firing, Millis, NEVER, ScheduleRow, Space, SpaceKind};
-use openseat_store::repo::Store;
+use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::runs::RunTrigger;
 use openseat_types::api::schedules::{
     LastFiring, Schedule as ScheduleView, ScheduleState, SetSchedule,
@@ -496,15 +496,20 @@ impl<S: Store + 'static> Deployer<S> {
     /// stays as it was; the mark moves to now when the fields or the
     /// zone change.
     ///
+    /// `read` is the revision of the space the caller read, if any; the
+    /// settings are stored on that revision, or on the one read here.
+    ///
     /// Errors: `schedule.not_job`, `schedule.invalid`,
-    /// `schedule.too_frequent`.
+    /// `schedule.too_frequent`, `conflict.revision` when the space changed
+    /// in between.
     pub async fn set_schedule(
         &self,
         space_id: SpaceId,
         user: UserId,
         asked: &SetSchedule,
+        read: Option<i64>,
     ) -> Result<ScheduleView> {
-        let space = self.space(space_id).await?;
+        let space = self.space_at(space_id, read).await?;
         if space.kind != SpaceKind::Job {
             return Err(not_job(&space));
         }
@@ -518,8 +523,14 @@ impl<S: Store + 'static> Deployer<S> {
             &self.inner.config.operator_limits,
         )?;
         settings.job = settings.job.with_canonical_schedule();
-        self.change_settings(space_id, user, settings.clone(), None, false)
-            .await?;
+        self.change_settings(
+            space_id,
+            user,
+            settings.clone(),
+            Some(space.revision),
+            false,
+        )
+        .await?;
         self.report_schedule_change(
             &space,
             &space.settings.job,
@@ -531,11 +542,17 @@ impl<S: Store + 'static> Deployer<S> {
         self.schedule_of(space_id).await
     }
 
-    /// Removes the space's schedule, until the next deployment.
+    /// Removes the space's schedule, until the next deployment. `read`
+    /// as for [`Deployer::set_schedule`].
     ///
-    /// Errors: `schedule.not_set`.
-    pub async fn clear_schedule(&self, space_id: SpaceId, user: UserId) -> Result<()> {
-        let space = self.space(space_id).await?;
+    /// Errors: `schedule.not_set`, `conflict.revision`.
+    pub async fn clear_schedule(
+        &self,
+        space_id: SpaceId,
+        user: UserId,
+        read: Option<i64>,
+    ) -> Result<()> {
+        let space = self.space_at(space_id, read).await?;
         if space.settings.job.schedule.is_none() {
             return Err(not_set(&space));
         }
@@ -543,8 +560,14 @@ impl<S: Store + 'static> Deployer<S> {
         settings.job.schedule = None;
         settings.job.timezone = None;
         settings.job.missed = None;
-        self.change_settings(space_id, user, settings.clone(), None, false)
-            .await?;
+        self.change_settings(
+            space_id,
+            user,
+            settings.clone(),
+            Some(space.revision),
+            false,
+        )
+        .await?;
         self.report_schedule_change(
             &space,
             &space.settings.job,
@@ -554,6 +577,15 @@ impl<S: Store + 'static> Deployer<S> {
             None,
         );
         Ok(())
+    }
+
+    /// The space, if it is still at the revision `read` when one is given.
+    async fn space_at(&self, space_id: SpaceId, read: Option<i64>) -> Result<Space> {
+        let space = self.space(space_id).await?;
+        if read.is_some_and(|revision| revision != space.revision) {
+            return Err(StoreError::Conflict.into());
+        }
+        Ok(space)
     }
 
     /// Pauses or resumes the schedule, as `user`, and records

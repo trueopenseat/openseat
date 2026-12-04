@@ -566,6 +566,7 @@ async fn a_schedule_without_an_active_version_waits_and_starts_no_earlier_firing
                 timezone: None,
                 missed: Some(Missed::RunOnce),
             },
+            None,
         )
         .await
         .unwrap();
@@ -704,7 +705,7 @@ async fn the_api_sets_clears_and_refuses_schedules() {
     );
     assert_eq!(
         hub.deployer
-            .clear_schedule(space.id, hub.user)
+            .clear_schedule(space.id, hub.user, None)
             .await
             .unwrap_err()
             .code,
@@ -724,6 +725,7 @@ async fn the_api_sets_clears_and_refuses_schedules() {
             space.id,
             hub.user,
             &set("0 7 * * 1-5", Some("europe/warsaw")),
+            None,
         )
         .await
         .unwrap();
@@ -753,24 +755,50 @@ async fn the_api_sets_clears_and_refuses_schedules() {
     ] {
         let e = hub
             .deployer
-            .set_schedule(space.id, hub.user, &bad)
+            .set_schedule(space.id, hub.user, &bad, None)
             .await
             .unwrap_err();
         assert_eq!(e.code, code, "{bad:?}");
     }
+    // A revision read before another change of the settings is a
+    // conflict, and nothing is stored.
+    let read = hub.reload(space.id).await.revision;
+    let mut other = hub.reload(space.id).await.settings;
+    other.job.retries = Some(3);
     hub.deployer
-        .set_schedule(space.id, hub.user, &set("*/7 * * * *", None))
+        .change_settings(space.id, hub.user, other, Some(read), false)
         .await
         .unwrap();
+    let e = hub
+        .deployer
+        .set_schedule(space.id, hub.user, &set("*/7 * * * *", None), Some(read))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::ConflictRevision);
+    let stored = hub.reload(space.id).await;
+    assert_eq!(stored.settings.job.retries, Some(3));
+    assert_eq!(stored.settings.job.schedule.as_deref(), Some("0 7 * * 1-5"));
+    let read = stored.revision;
     hub.deployer
-        .clear_schedule(space.id, hub.user)
+        .set_schedule(space.id, hub.user, &set("*/7 * * * *", None), Some(read))
+        .await
+        .unwrap();
+    let e = hub
+        .deployer
+        .clear_schedule(space.id, hub.user, Some(read))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::ConflictRevision);
+    let read = hub.reload(space.id).await.revision;
+    hub.deployer
+        .clear_schedule(space.id, hub.user, Some(read))
         .await
         .unwrap();
     assert!(hub.store.schedule(space.id).await.unwrap().is_none());
     let service = hub.space("api").await;
     assert_eq!(
         hub.deployer
-            .set_schedule(service.id, hub.user, &set("0 7 * * *", None))
+            .set_schedule(service.id, hub.user, &set("0 7 * * *", None), None)
             .await
             .unwrap_err()
             .code,
@@ -873,6 +901,7 @@ async fn waiting(hub: &Hub, name: &str, fields: &str) -> Space {
                 timezone: Some("Europe/Warsaw".into()),
                 missed: None,
             },
+            None,
         )
         .await
         .unwrap();

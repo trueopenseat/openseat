@@ -157,8 +157,8 @@ a scheduled run.
 | Request | Scope | Answer |
 | --- | --- | --- |
 | `GET /api/v1/spaces/{name}/schedule` | `read` | `200` with the schedule, or `404` `schedule.not_set` |
-| `PUT /api/v1/spaces/{name}/schedule` | `deploy` | `200` with the schedule; `400` `schedule.invalid` or `schedule.too_frequent`; `409` `schedule.not_job` |
-| `DELETE /api/v1/spaces/{name}/schedule` | `deploy` | `204`, or `404` `schedule.not_set` |
+| `PUT /api/v1/spaces/{name}/schedule` | `deploy` | `200` with the schedule; `400` `schedule.invalid` or `schedule.too_frequent`; `409` `schedule.not_job`, or `conflict.revision` when the space changed meanwhile |
+| `DELETE /api/v1/spaces/{name}/schedule` | `deploy` | `204`; `404` `schedule.not_set`; `409` `conflict.revision` |
 | `POST /api/v1/spaces/{name}/schedule/pause` | `deploy` | `200` with the schedule, or `404` `schedule.not_set` |
 | `POST /api/v1/spaces/{name}/schedule/resume` | `deploy` | as `pause` |
 
