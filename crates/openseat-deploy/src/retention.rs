@@ -30,10 +30,19 @@ pub struct RetentionReport {
     pub log_files: u64,
     /// Hourly mail counts older than a day.
     pub mail_counts: u64,
+    /// Held foreign bundles an hour old (stage 3b).
+    pub held: u64,
+    /// Spaces without a type, made by another program, that nothing was
+    /// uploaded or deployed to for a day (stage 3b).
+    pub typeless_spaces: u64,
     /// What could not be done, as text for the Hub's log. The rest of the
     /// clean-up went on.
     pub errors: Vec<String>,
 }
+
+/// How long a space without a type that another program made is kept
+/// after its last upload or deployment: a day.
+const TYPELESS_KEPT_MS: Millis = 24 * 60 * 60 * 1000;
 
 fn millis(duration: Duration) -> Millis {
     Millis::try_from(duration.as_millis()).unwrap_or(Millis::MAX)
@@ -154,7 +163,7 @@ impl<S: Store + 'static> Deployer<S> {
             .map(|version| version.bundle_id)
             .collect();
         for deployment in inner.store.list_unfinished_deployments().await? {
-            needed.insert(deployment.bundle_id);
+            needed.extend(deployment.bundle_id);
         }
         let grace = millis(inner.config.retention.unused_bundle);
         let mut removed = 0;
@@ -181,6 +190,44 @@ impl<S: Store + 'static> Deployer<S> {
             }
         }
         Ok(removed)
+    }
+
+    /// Deletes the spaces without a type that another program made (they
+    /// have an external number) and that nothing was uploaded or deployed
+    /// to for a day, unless a deployment of theirs is in progress. A space
+    /// without a type that a person made, without an external number, is
+    /// kept (stage 3b).
+    async fn prune_typeless_spaces(&self, now: Millis) -> Result<u64> {
+        let store = &self.inner.store;
+        let cutoff = now.saturating_sub(TYPELESS_KEPT_MS);
+        let mut deleted = 0;
+        for space in store.list_spaces().await? {
+            if space.has_type() || space.external.is_none() {
+                continue;
+            }
+            let newest = store.list_deployments(space.id, None, 1).await?;
+            if newest.iter().any(|d| !d.state.is_terminal()) {
+                continue;
+            }
+            let mut last = space.created_at;
+            last = last.max(newest.first().map_or(last, |d| d.created_at));
+            if let Some(bundle) = store.list_bundles(space.id).await?.first() {
+                last = last.max(bundle.created_at);
+            }
+            if let Some(held) = store.held_foreign_bundle(space.id).await? {
+                last = last.max(held.created_at);
+            }
+            if last > cutoff {
+                continue;
+            }
+            self.delete_space(space.id, None).await?;
+            tracing::info!(
+                space = %space.name,
+                "deleted a space without a type that nothing was deployed to for a day"
+            );
+            deleted += 1;
+        }
+        Ok(deleted)
     }
 
     /// Deletes the environments that no version refers to and that have
@@ -303,6 +350,16 @@ impl<S: Store + 'static> Deployer<S> {
             }
             Err(e) => report.errors.push(format!("spaces: {e}")),
         }
+        part!(
+            held,
+            "held archives",
+            self.expire_held(now).await.map(|n| n as u64)
+        );
+        part!(
+            typeless_spaces,
+            "spaces without a type",
+            self.prune_typeless_spaces(now).await
+        );
         part!(
             environments,
             "environments",
@@ -443,10 +500,14 @@ impl<S: Store + 'static> Deployer<S> {
             .parent()
             .map(Path::to_path_buf);
         let environments = inner.environments.clone();
+        let held = inner.layout.held_dir(space_id);
         tokio::task::spawn_blocking(move || {
             for log in logs {
                 let _ = std::fs::remove_file(log);
             }
+            remove_tree(&held).map_err(|e| {
+                crate::util::io_error("cannot remove the space's held archives", &e)
+            })?;
             for key in private_keys {
                 environments.remove(&key)?;
             }

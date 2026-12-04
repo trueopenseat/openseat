@@ -30,6 +30,7 @@ pub mod config;
 pub mod deploy_log;
 pub mod deployment;
 pub mod follower;
+pub mod foreign;
 pub mod outbox;
 pub mod output;
 pub mod retention;
@@ -246,6 +247,8 @@ pub(crate) struct Inner<S> {
     pub(crate) follow_look: tokio::sync::Mutex<()>,
     /// How many fetches of followed commits are under way.
     pub(crate) follow_working: watch::Sender<usize>,
+    /// The converters of foreign bundles, one per format (stage 3b).
+    pub(crate) converters: Mutex<Vec<Arc<dyn openseat_types::foreign::ForeignConverter>>>,
 }
 
 /// Deployments, changes and retention for one Hub. Cheap to clone.
@@ -301,6 +304,7 @@ impl<S: Store + 'static> Deployer<S> {
                 follow_state: Mutex::new(follower::FollowState::default()),
                 follow_look: tokio::sync::Mutex::new(()),
                 follow_working: watch::channel(0).0,
+                converters: Mutex::new(Vec::new()),
             }),
         }
     }

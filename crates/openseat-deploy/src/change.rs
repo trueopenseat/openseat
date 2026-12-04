@@ -63,9 +63,10 @@ enum Work {
         settings: Box<SpaceSettings>,
         force: bool,
     },
+    /// One or more secrets, set or removed together, each with its new
+    /// value or `None` for a removal.
     Secret {
-        change: SecretChange,
-        value: Option<String>,
+        changes: Vec<(SecretChange, Option<String>)>,
         force: bool,
     },
     Rollback {
@@ -172,11 +173,10 @@ impl<S: Store + 'static> Deployer<S> {
                 Ok(current) => crate::approval::changed_settings(&current.settings, settings),
                 Err(_) => Vec::new(),
             },
-            Work::Secret { change, .. } => match change {
-                SecretChange::Set { name, .. } | SecretChange::Delete { name } => {
-                    vec![name.clone()]
-                }
-            },
+            Work::Secret { changes, .. } => changes
+                .iter()
+                .map(|(change, _)| secret_name(change).to_owned())
+                .collect(),
             _ => Vec::new(),
         };
         inner.store.insert_change(&change).await?;
@@ -276,6 +276,12 @@ impl<S: Store + 'static> Deployer<S> {
                 let part = match &work {
                     Work::Settings { .. } => Some(crate::approval::Part::Settings),
                     Work::Secret { .. } => Some(crate::approval::Part::Secrets),
+                    // With kept settings the owner approves the version
+                    // and not settings that someone else may have set.
+                    Work::Rollback {
+                        keep_settings: true,
+                        ..
+                    } => Some(crate::approval::Part::VersionAlone),
                     Work::Rollback { .. } => Some(crate::approval::Part::Version),
                     _ => None,
                 };
@@ -397,26 +403,16 @@ impl<S: Store + 'static> Deployer<S> {
                 )
                 .await
             }
-            Work::Secret {
-                change: secret,
-                value,
-                force,
-            } => {
+            Work::Secret { changes, force } => {
                 let Some(version) = version else {
-                    inner
-                        .store
-                        .change_secret(space.id, &secret, self.now())
-                        .await?;
+                    self.store_secrets(space.id, &changes).await?;
                     return Ok(());
                 };
                 let startup = self.startup_timeout(&space.settings, &version)?;
                 if force {
                     // Revoking a leaked secret: the stored value changes
                     // whatever becomes of the instances.
-                    inner
-                        .store
-                        .change_secret(space.id, &secret, self.now())
-                        .await?;
+                    self.store_secrets(space.id, &changes).await?;
                     let Some(spec) = self.wanted_spec(space.id).await? else {
                         return Ok(());
                     };
@@ -425,23 +421,20 @@ impl<S: Store + 'static> Deployer<S> {
                 }
                 // The new value is tried before it is stored.
                 let mut secrets = self.open_secrets(space.id).await?;
-                let name = match &secret {
-                    SecretChange::Set { name, .. } | SecretChange::Delete { name } => name.clone(),
-                };
-                match value {
-                    Some(value) => secrets.insert(name, value),
-                    None => secrets.remove(&name),
-                };
+                for (change, value) in &changes {
+                    let name = secret_name(change).to_owned();
+                    match value {
+                        Some(value) => secrets.insert(name, value.clone()),
+                        None => secrets.remove(&name),
+                    };
+                }
                 let next_revision = space.secrets_revision + 1;
                 let spec = self
                     .spec_for(&space, &version, &space.settings, secrets, next_revision)
                     .await?;
                 let handle = inner.dispatcher.set_spec(space.id, spec, Gate::ReadyFirst);
                 self.rollout(space.id, handle, startup).await?;
-                let stored = inner
-                    .store
-                    .change_secret(space.id, &secret, self.now())
-                    .await;
+                let stored = self.store_secrets(space.id, &changes).await;
                 match stored {
                     Ok(revision) if revision == next_revision => Ok(()),
                     // Stored under another revision than the instances
@@ -542,11 +535,8 @@ impl<S: Store + 'static> Deployer<S> {
                     .await?;
                 Ok(())
             }
-            Work::Secret { change: secret, .. } => {
-                inner
-                    .store
-                    .change_secret(space.id, &secret, self.now())
-                    .await?;
+            Work::Secret { changes, .. } => {
+                self.store_secrets(space.id, &changes).await?;
                 Ok(())
             }
             // The next run is told the new address.
@@ -926,16 +916,110 @@ impl<S: Store + 'static> Deployer<S> {
             user,
             ChangeKind::Secrets,
             Work::Secret {
-                change: SecretChange::Set {
-                    name: name.to_owned(),
-                    key_id,
-                    ciphertext,
-                },
-                value: Some(value.to_owned()),
+                changes: vec![(
+                    SecretChange::Set {
+                        name: name.to_owned(),
+                        key_id,
+                        ciphertext,
+                    },
+                    Some(value.to_owned()),
+                )],
                 force,
             },
         )
         .await
+    }
+
+    /// Sets and removes several secrets as one change (stage 3b), by the
+    /// same sequence as setting one. Every name is checked before anything
+    /// starts: one that may not be set refuses the whole request. Removing
+    /// a secret that is not set is no error.
+    pub async fn change_secrets(
+        &self,
+        space_id: SpaceId,
+        user: UserId,
+        set: &std::collections::BTreeMap<String, String>,
+        unset: &[String],
+        force: bool,
+    ) -> Result<Change> {
+        if set.is_empty() && unset.is_empty() {
+            return Err(Error::new(
+                ErrorCode::RequestInvalid,
+                "name at least one secret to set or to remove",
+            ));
+        }
+        for (name, value) in set {
+            check_env_name(name)?;
+            if value.contains('\0') {
+                return Err(Error::new(
+                    ErrorCode::SettingsInvalid,
+                    format!(
+                        "the value of `{name}` contains a zero byte, which a secret may not \
+                         contain"
+                    ),
+                ));
+            }
+        }
+        for name in unset {
+            check_env_name(name)?;
+            if set.contains_key(name) {
+                return Err(Error::new(
+                    ErrorCode::RequestInvalid,
+                    format!("`{name}` is both set and removed; name it once"),
+                ));
+            }
+        }
+        self.space(space_id).await?;
+        let mut changes = Vec::with_capacity(set.len() + unset.len());
+        for (name, value) in set {
+            let binding = secret_binding(&space_id.to_string(), name);
+            let (key_id, ciphertext) = self.inner.sealer.seal(value.as_bytes(), &binding).map_err(
+                |e| {
+                    Error::new(
+                        ErrorCode::StorageDatabaseUnavailable,
+                        format!(
+                            "the secret cannot be encrypted ({e}); check the Hub's keys directory"
+                        ),
+                    )
+                },
+            )?;
+            changes.push((
+                SecretChange::Set {
+                    name: name.clone(),
+                    key_id,
+                    ciphertext,
+                },
+                Some(value.clone()),
+            ));
+        }
+        for name in unset {
+            changes.push((SecretChange::Delete { name: name.clone() }, None));
+        }
+        self.begin_change(
+            space_id,
+            user,
+            ChangeKind::Secrets,
+            Work::Secret { changes, force },
+        )
+        .await
+    }
+
+    /// Stores the secret changes of one change: one as it always was, and
+    /// several together.
+    async fn store_secrets(
+        &self,
+        space: SpaceId,
+        changes: &[(SecretChange, Option<String>)],
+    ) -> std::result::Result<i64, StoreError> {
+        let store = &self.inner.store;
+        match changes {
+            [(change, _)] => store.change_secret(space, change, self.now()).await,
+            _ => {
+                let rows: Vec<SecretChange> =
+                    changes.iter().map(|(change, _)| change.clone()).collect();
+                store.change_secrets(space, &rows, self.now()).await
+            }
+        }
     }
 
     /// Deletes a secret of the space, by the same sequence as setting one.
@@ -957,10 +1041,12 @@ impl<S: Store + 'static> Deployer<S> {
             user,
             ChangeKind::Secrets,
             Work::Secret {
-                change: SecretChange::Delete {
-                    name: name.to_owned(),
-                },
-                value: None,
+                changes: vec![(
+                    SecretChange::Delete {
+                        name: name.to_owned(),
+                    },
+                    None,
+                )],
                 force,
             },
         )
@@ -1341,6 +1427,12 @@ impl<S: Store + 'static> Deployer<S> {
 
 /// One instance per user needs a user: a public space is open to visitors
 /// who are not signed in, and there is nobody to start their instance for.
+fn secret_name(change: &SecretChange) -> &str {
+    match change {
+        SecretChange::Set { name, .. } | SecretChange::Delete { name } => name,
+    }
+}
+
 pub(crate) fn per_user_needs_sign_in(identity: Identity, visibility: Visibility) -> Result<()> {
     if identity == Identity::Start && visibility == Visibility::Public {
         return Err(Error::new(
