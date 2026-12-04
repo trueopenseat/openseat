@@ -9,10 +9,10 @@ release has two kinds of job:
     deployed and whenever someone asks for a run. The rendered files are
     served at the space's address, to whoever may open the space.
 
-Nothing starts a run on a schedule in this release. A run is asked for with
-`openseat run`, through the API, or by a deployment. A scheduler outside the
-Hub, such as cron or a CI system, can ask with a token that has only the
-`run` scope.
+A run is asked for with `openseat run`, through the API, by a deployment,
+or by the space's schedule ([schedules.md](./schedules.md)). A scheduler
+outside the Hub, such as cron or a CI system, can also ask with a token
+that has only the `run` scope.
 
 At the end of this page is a list of what was tested and what was not.
 
