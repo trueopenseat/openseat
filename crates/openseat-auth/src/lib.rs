@@ -461,10 +461,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if is_connect_token_shape(value) {
             return Err(connect_token_elsewhere());
         }
-        self.principal_of(
-            self.inner.cache.token_lookup(value).await,
-            source_addr,
-        )
+        self.principal_of(self.inner.cache.token_lookup(value).await, source_addr)
     }
 
     /// The principal of a token presented to the Connect extension, in

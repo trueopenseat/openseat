@@ -104,15 +104,14 @@ pub async fn gate(State(app): State<Arc<App>>, request: Request, next: Next) -> 
         Some(r) => format!("{} {}", r.method, r.path),
         None => format!("{method} (not an inner route)"),
     };
-    let mut event = Event::new("extension.request", crate::state::now_ms()).detail(
-        serde_json::json!({
+    let mut event =
+        Event::new("extension.request", crate::state::now_ms()).detail(serde_json::json!({
             "extension": mark.extension,
             "operation": operation,
             "status": response.status().as_u16(),
             "token": caller.and_then(|(_, t)| t).map(|t| t.to_string()),
             "request_id": ctx.as_ref().map(|c| c.request_id.clone()),
-        }),
-    );
+        }));
     match caller {
         Some((user, _)) => event = event.actor(user, ctx.as_ref().map(|c| c.client)),
         None => event.source_addr = ctx.as_ref().map(|c| c.client),

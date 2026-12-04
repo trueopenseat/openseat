@@ -19,11 +19,11 @@ use crate::model::{
 };
 use crate::repo::Store;
 use openseat_types::api::addresses::AddressKind;
+use openseat_types::api::tokens::TokenForm;
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, DeploymentId, EnvironmentId, GroupId, SessionId, SpaceId,
     TokenId, UserId, VersionId,
 };
-use openseat_types::api::tokens::TokenForm;
 use openseat_types::plan::{Plan, VersionPlan};
 use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;

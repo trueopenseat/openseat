@@ -166,7 +166,10 @@ pub async fn create(
         return disabled(&app, &ctx);
     }
     if !EXPIRIES.contains(&form.expires) {
-        let error = Error::new(ErrorCode::RequestInvalid, "Choose one of the expiries offered.");
+        let error = Error::new(
+            ErrorCode::RequestInvalid,
+            "Choose one of the expiries offered.",
+        );
         return error_page(&app, &ctx, &error);
     }
     let space = form.space.trim();

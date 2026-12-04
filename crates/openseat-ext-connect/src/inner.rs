@@ -84,7 +84,11 @@ impl Caller<'_> {
                 .unwrap_or_default()
                 .to_owned()
         };
-        Err(ConnectError::from_hub(status, &text("code"), &text("message")))
+        Err(ConnectError::from_hub(
+            status,
+            &text("code"),
+            &text("message"),
+        ))
     }
 
     pub async fn get(&self, path: &str) -> Result<serde_json::Value, ConnectError> {

@@ -2115,8 +2115,16 @@ fn a_token_for_connect_s_clients_is_asked_for_with_its_form() {
     let home = Home::new();
     let ran = run(
         home.signed_in(&mock).args([
-            "tokens", "create", "--connect", "--label", "rstudio", "--space", "demo", "--expires",
-            "90d", "--json",
+            "tokens",
+            "create",
+            "--connect",
+            "--label",
+            "rstudio",
+            "--space",
+            "demo",
+            "--expires",
+            "90d",
+            "--json",
         ]),
         "",
     )
@@ -2151,7 +2159,15 @@ fn a_token_for_connect_s_clients_is_asked_for_with_its_form() {
     for args in [
         &["tokens", "create", "--label", "x", "--space", "demo"][..],
         &["tokens", "create", "--label", "x"][..],
-        &["tokens", "create", "--connect", "--label", "x", "--expires", "soon"][..],
+        &[
+            "tokens",
+            "create",
+            "--connect",
+            "--label",
+            "x",
+            "--expires",
+            "soon",
+        ][..],
     ] {
         run(home.signed_in(&mock).args(args), "").expect(2);
     }

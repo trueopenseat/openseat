@@ -149,7 +149,10 @@ mod tests {
         assert_eq!(s["version"], "2025.05.0");
         assert_eq!(s["license"]["allow-apis"], true);
         assert_eq!(s["about"], "True Open Seat Hub 1.2.3, Connect extension");
-        assert_eq!(applications(&info)["access_types"], json!(["acl", "logged_in"]));
+        assert_eq!(
+            applications(&info)["access_types"],
+            json!(["acl", "logged_in"])
+        );
         let public = ServerInfo {
             public_spaces: true,
             ..info

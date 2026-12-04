@@ -221,7 +221,12 @@ enum OwnTokensCommand {
         connect: bool,
         /// With --connect: only for this space (the scopes read and
         /// deploy:<space>).
-        #[arg(long, value_name = "NAME", requires = "connect", conflicts_with = "scopes")]
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "connect",
+            conflicts_with = "scopes"
+        )]
         space: Option<String>,
     },
     /// Revoke a token by its id.
@@ -529,9 +534,9 @@ impl std::str::FromStr for Expiry {
         if let Ok(at) = s.parse::<Timestamp>() {
             return Ok(Expiry::At(at));
         }
-        s.parse()
-            .map(Expiry::In)
-            .map_err(|_| format!("`{s}` is neither a time like 2027-01-31T00:00:00Z nor a duration like 90d"))
+        s.parse().map(Expiry::In).map_err(|_| {
+            format!("`{s}` is neither a time like 2027-01-31T00:00:00Z nor a duration like 90d")
+        })
     }
 }
 
@@ -584,7 +589,15 @@ fn list_tokens(ctx: &Ctx, client: &Client, user: Option<String>) -> Result<()> {
             })
             .collect();
         table(
-            &["ID", "USER", "LABEL", "FORM", "SCOPES", "EXPIRES", "LAST USED"],
+            &[
+                "ID",
+                "USER",
+                "LABEL",
+                "FORM",
+                "SCOPES",
+                "EXPIRES",
+                "LAST USED",
+            ],
             &rows,
         );
     });
@@ -642,9 +655,9 @@ pub fn own_tokens(ctx: &Ctx, args: OwnTokensArgs) -> Result<()> {
             let scopes = match space {
                 Some(space) => vec![
                     TokenScope::Read,
-                    format!("deploy:{space}").parse().map_err(|e| {
-                        Failure::Usage(format!("--space: {e}"))
-                    })?,
+                    format!("deploy:{space}")
+                        .parse()
+                        .map_err(|e| Failure::Usage(format!("--space: {e}")))?,
                 ],
                 None => scopes,
             };

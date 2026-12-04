@@ -19,8 +19,8 @@ use openseat_hub::api::Ctx;
 use openseat_hub::ext::{CONNECT, InnerClient};
 use openseat_hub::state::App;
 use openseat_hub::{api, listener, startup};
-use openseat_store::repo::EventRepo;
 use openseat_store::model::ServerRole;
+use openseat_store::repo::EventRepo;
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
 use openseat_types::config::HubConfig;
 use std::collections::BTreeMap;
@@ -281,7 +281,11 @@ fn a_connect_token_is_made_and_taken_only_as_the_design_says() {
         r#"{"label":"x","form":"connect","expires_at":"2099-01-01T00:00:00Z"}"#,
         r#"{"label":"x","scopes":["read"],"expires_at":"2099-01-01T00:00:00Z"}"#,
     ] {
-        refused(&w.api("POST", "/api/v1/tokens", &w.pat, body), 400, "request.invalid");
+        refused(
+            &w.api("POST", "/api/v1/tokens", &w.pat, body),
+            400,
+            "request.invalid",
+        );
     }
     let one_space = w.api(
         "POST",
@@ -326,7 +330,11 @@ fn a_connect_token_is_made_and_taken_only_as_the_design_says() {
         .iter()
         .map(|t| t["form"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(forms.iter().filter(|f| *f == "connect").count(), 2, "{forms:?}");
+    assert_eq!(
+        forms.iter().filter(|f| *f == "connect").count(),
+        2,
+        "{forms:?}"
+    );
     assert!(!listed.text().contains(&key));
     // Revoked, it stops working at once on this node.
     let id = token["id"].as_str().unwrap();
@@ -407,7 +415,11 @@ fn registering_answers_as_connect_s_clients_expect() {
     // `v1/user`: `401` in Connect's form without a key, or with a wrong
     // one; the same body for both.
     let none = w.connect("GET", "/__api__/v1/user", None);
-    let wrong = w.connect("GET", "/__api__/v1/user", Some("aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09"));
+    let wrong = w.connect(
+        "GET",
+        "/__api__/v1/user",
+        Some("aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09"),
+    );
     assert_eq!((none.status, wrong.status), (401, 401));
     assert_eq!(none.json(), wrong.json());
     assert_eq!(none.json()["code"], 30);
@@ -416,7 +428,9 @@ fn registering_answers_as_connect_s_clients_expect() {
     assert_eq!(user["user_role"], "publisher");
     assert!(user.get("id").is_none(), "{user}");
     // `users/current` and `me`: a stable integer id, the user's number.
-    let current = w.connect("GET", "/__api__/users/current", Some(&key)).json();
+    let current = w
+        .connect("GET", "/__api__/users/current", Some(&key))
+        .json();
     let me = w.connect("GET", "/__api__/me", Some(&key)).json();
     assert!(current["id"].is_i64(), "{current}");
     assert_eq!(current["id"], me["id"]);
@@ -436,18 +450,38 @@ fn registering_answers_as_connect_s_clients_expect() {
         "",
     );
     assert_eq!(ide.status, 401);
-    assert!(ide.json()["error"].as_str().unwrap().contains("IDE's sign-in"));
+    assert!(
+        ide.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("IDE's sign-in")
+    );
     // RStudio's sign-in dialog: `501` with the steps, naming this host.
     let dialog = w.connect("POST", "/__api__/tokens", None);
     assert_eq!(dialog.status, 501);
     let text = dialog.json()["error"].as_str().unwrap().to_owned();
-    assert!(text.contains(&format!("https://{}/auth/account", w.host())), "{text}");
+    assert!(
+        text.contains(&format!("https://{}/auth/account", w.host())),
+        "{text}"
+    );
     // What is not served is `501`, counted under its label or `other`.
     let permissions = w.connect("GET", "/__api__/v1/content/abc/permissions", Some(&key));
     assert_eq!(permissions.status, 501);
-    assert!(permissions.json()["error"].as_str().unwrap().contains("permissions"));
-    assert_eq!(w.connect("GET", "/__api__/v9/whatever", Some(&key)).status, 501);
-    assert_eq!(w.connect("GET", "/.well-known/openid-configuration", None).status, 404);
+    assert!(
+        permissions.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("permissions")
+    );
+    assert_eq!(
+        w.connect("GET", "/__api__/v9/whatever", Some(&key)).status,
+        501
+    );
+    assert_eq!(
+        w.connect("GET", "/.well-known/openid-configuration", None)
+            .status,
+        404
+    );
     let counts = w.counts();
     let count = |route: &str, status: &str| {
         counts
@@ -466,10 +500,7 @@ fn registering_answers_as_connect_s_clients_expect() {
     assert!(!records.is_empty());
     let text = serde_json::to_string(&records).unwrap();
     assert!(!text.contains(&key));
-    let one = records
-        .iter()
-        .find(|e| e.detail["status"] == 200)
-        .unwrap();
+    let one = records.iter().find(|e| e.detail["status"] == 200).unwrap();
     assert_eq!(one.detail["extension"], "connect");
     assert_eq!(one.detail["operation"], "GET /api/v1/users/me");
     assert!(one.detail["token"].is_string(), "{:?}", one.detail);
@@ -542,9 +573,11 @@ fn a_marked_request_reaches_only_the_inner_routes_whatever_its_token() {
     let records = w.events("extension.request");
     assert_eq!(records.len(), refused_paths.len() + 1);
     assert!(records.iter().all(|e| e.source_addr == Some(publisher)));
-    assert!(records
-        .iter()
-        .all(|e| e.detail["request_id"] == "outer-request"));
+    assert!(
+        records
+            .iter()
+            .all(|e| e.detail["request_id"] == "outer-request")
+    );
     let refusals = records.iter().filter(|e| e.detail["status"] == 403).count();
     assert_eq!(refusals, refused_paths.len());
 }
@@ -597,10 +630,20 @@ fn the_account_page_makes_a_token_after_a_recent_sign_in_and_revokes_it() {
     let w = World::start(true);
     let mut jar = sign_in(&w, "/auth/account");
     let page = browse(&w, &mut jar, "GET", "/auth/account", None);
-    assert!(page.text().contains("Tokens for Posit Connect"), "{}", page.text());
+    assert!(
+        page.text().contains("Tokens for Posit Connect"),
+        "{}",
+        page.text()
+    );
     // Signed in 10 minutes ago: the form makes the token, shown once.
     w.advance(10 * MINUTE);
-    let form = browse(&w, &mut jar, "GET", "/auth/account/connect-tokens/new", None);
+    let form = browse(
+        &w,
+        &mut jar,
+        "GET",
+        "/auth/account/connect-tokens/new",
+        None,
+    );
     assert_eq!(form.status, 200, "{}", form.text());
     let made = browse(
         &w,
@@ -619,7 +662,10 @@ fn the_account_page_makes_a_token_after_a_recent_sign_in_and_revokes_it() {
         .to_owned();
     assert!(is_connect_shape(&value), "{value}");
     assert!(text.contains("connectApiUser"), "{text}");
-    assert_eq!(w.connect("GET", "/__api__/v1/user", Some(&value)).status, 200);
+    assert_eq!(
+        w.connect("GET", "/__api__/v1/user", Some(&value)).status,
+        200
+    );
     // A form post without the page's own `Origin` is refused.
     let cookies = jar.header();
     let forged = http(
@@ -637,7 +683,13 @@ fn the_account_page_makes_a_token_after_a_recent_sign_in_and_revokes_it() {
     // Signed in 20 minutes ago: the sign-in again, then back to the form,
     // which makes it.
     w.advance(10 * MINUTE);
-    let back = browse(&w, &mut jar, "GET", "/auth/account/connect-tokens/new", None);
+    let back = browse(
+        &w,
+        &mut jar,
+        "GET",
+        "/auth/account/connect-tokens/new",
+        None,
+    );
     assert_eq!(back.status, 303);
     let to = back.header("location").unwrap().to_owned();
     assert!(to.starts_with("/auth/signin?return="), "{to}");
@@ -688,7 +740,10 @@ fn the_account_page_makes_a_token_after_a_recent_sign_in_and_revokes_it() {
         Some(""),
     );
     assert_eq!(revoked.status, 303, "{}", revoked.text());
-    assert_eq!(w.connect("GET", "/__api__/v1/user", Some(&value)).status, 401);
+    assert_eq!(
+        w.connect("GET", "/__api__/v1/user", Some(&value)).status,
+        401
+    );
 }
 
 /// The registering requests of Connect's clients, as recorded against
@@ -697,14 +752,63 @@ fn the_account_page_makes_a_token_after_a_recent_sign_in_and_revokes_it() {
 /// `Authorization` or `X-Auth-Token` sent, and the status Connect gave.
 /// `KEY` stands for a valid key and `wrongkey` was sent as it is.
 const RECORDED: [(&str, &str, &str, &str, &str, u16); 8] = [
-    ("py-add", "GET", "/__api__/server_settings", "Key KEY", "", 200),
+    (
+        "py-add",
+        "GET",
+        "/__api__/server_settings",
+        "Key KEY",
+        "",
+        200,
+    ),
     ("py-add", "GET", "/__api__/v1/user", "Key KEY", "", 200),
-    ("py-badkey", "GET", "/__api__/server_settings", "Key wrongkey", "", 200),
-    ("py-badkey", "GET", "/__api__/v1/user", "Key wrongkey", "", 401),
-    ("r-addserver", "GET", "/__api__/server_settings", "", "anonymous-access", 200),
-    ("r-connectapiuser", "GET", "/__api__/users/current", "Key KEY", "", 200),
-    ("r-badkey", "GET", "/__api__/users/current", "Key wrongkey", "", 401),
-    ("min-r-add", "GET", "/__api__/users/current", "Key KEY", "", 200),
+    (
+        "py-badkey",
+        "GET",
+        "/__api__/server_settings",
+        "Key wrongkey",
+        "",
+        200,
+    ),
+    (
+        "py-badkey",
+        "GET",
+        "/__api__/v1/user",
+        "Key wrongkey",
+        "",
+        401,
+    ),
+    (
+        "r-addserver",
+        "GET",
+        "/__api__/server_settings",
+        "",
+        "anonymous-access",
+        200,
+    ),
+    (
+        "r-connectapiuser",
+        "GET",
+        "/__api__/users/current",
+        "Key KEY",
+        "",
+        200,
+    ),
+    (
+        "r-badkey",
+        "GET",
+        "/__api__/users/current",
+        "Key wrongkey",
+        "",
+        401,
+    ),
+    (
+        "min-r-add",
+        "GET",
+        "/__api__/users/current",
+        "Key KEY",
+        "",
+        200,
+    ),
 ];
 
 #[test]

@@ -2592,7 +2592,10 @@ path = "/usr/bin/python3.12"
             );
         }
         let auth = parse("").unwrap().auth;
-        assert_eq!(auth.token_max_lifetime, Duration::from_secs(365 * 24 * 3600));
+        assert_eq!(
+            auth.token_max_lifetime,
+            Duration::from_secs(365 * 24 * 3600)
+        );
         assert_eq!(
             parse("token_max_lifetime = \"30d\"")
                 .unwrap()
@@ -2618,8 +2621,11 @@ path = "/usr/bin/python3.12"
         .unwrap();
         assert!(on.extensions.connect.enabled);
         assert!(
-            HubConfig::parse(&format!("{}\n[extensions.posit]\nenabled = true\n", minimal()))
-                .is_err()
+            HubConfig::parse(&format!(
+                "{}\n[extensions.posit]\nenabled = true\n",
+                minimal()
+            ))
+            .is_err()
         );
     }
 

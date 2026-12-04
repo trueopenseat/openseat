@@ -102,7 +102,10 @@ mod tests {
     #[test]
     fn hub_errors_take_connect_s_codes_and_uniform_texts() {
         let e = ConnectError::from_hub(StatusCode::UNAUTHORIZED, "auth.token_expired", "expired");
-        assert_eq!((e.status, e.code, e.error.as_str()), (StatusCode::UNAUTHORIZED, 30, BAD_KEY_TEXT));
+        assert_eq!(
+            (e.status, e.code, e.error.as_str()),
+            (StatusCode::UNAUTHORIZED, 30, BAD_KEY_TEXT)
+        );
         let e = ConnectError::from_hub(StatusCode::NOT_FOUND, "request.not_found", "no space x");
         assert_eq!((e.code, e.error.as_str()), (4, NOT_FOUND_TEXT));
         let e = ConnectError::from_hub(

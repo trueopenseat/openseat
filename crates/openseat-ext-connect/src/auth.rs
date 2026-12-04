@@ -85,19 +85,32 @@ mod tests {
     #[test]
     fn only_a_key_in_the_key_scheme_is_read() {
         let key32 = "aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09";
-        assert_eq!(key(&headers(&[("authorization", &format!("Key {key32}"))])).unwrap(), key32);
-        assert_eq!(key(&headers(&[("authorization", "key  ost_abc ")])).unwrap(), "ost_abc");
+        assert_eq!(
+            key(&headers(&[("authorization", &format!("Key {key32}"))])).unwrap(),
+            key32
+        );
+        assert_eq!(
+            key(&headers(&[("authorization", "key  ost_abc ")])).unwrap(),
+            "ost_abc"
+        );
         for bad in [
             vec![],
             vec![("authorization", "Bearer ost_abc")],
             vec![("authorization", "Key")],
             vec![("authorization", "Key a b")],
-            vec![("authorization", "Key ost_abc"), ("authorization", "Key ost_def")],
+            vec![
+                ("authorization", "Key ost_abc"),
+                ("authorization", "Key ost_def"),
+            ],
             vec![("cookie", "__Host-openseat_session=abc")],
             vec![("authorization", "Key ost_abc"), ("x-auth-token", "T123")],
         ] {
             let err = key(&headers(&bad)).unwrap_err();
-            assert_eq!((err.status, err.code), (StatusCode::UNAUTHORIZED, 30), "{bad:?}");
+            assert_eq!(
+                (err.status, err.code),
+                (StatusCode::UNAUTHORIZED, 30),
+                "{bad:?}"
+            );
         }
         let long = format!("Key {}", "a".repeat(129));
         assert!(key(&headers(&[("authorization", &long)])).is_err());

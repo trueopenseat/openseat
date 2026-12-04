@@ -3,8 +3,8 @@
 //! resource, and a policy that forbids both.
 
 pub mod account;
-pub mod connect_tokens;
 pub mod authorize;
+pub mod connect_tokens;
 pub mod consent;
 pub mod device;
 pub mod provider;

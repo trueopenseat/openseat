@@ -471,7 +471,12 @@ mod tests {
             &["openseat.space", "openseat.integration", "result"],
         ),
         // Stage 3b, the Connect extension.
-        ("openseat.connect.requests", "counter", "", &["route", "status"]),
+        (
+            "openseat.connect.requests",
+            "counter",
+            "",
+            &["route", "status"],
+        ),
     ];
 
     struct Seen {

@@ -3679,7 +3679,10 @@ async fn a_connect_token_is_made_by_a_recent_sign_in_with_the_form_s_scopes() {
     // Only the hash is stored, and the event names the form, not the value.
     let stored = hub.store.token(issued.token.id).await.unwrap().unwrap();
     assert_eq!(stored.hash, openseat_secrets::token_hash(&issued.value));
-    assert_eq!(hub.events.details("token.created").last().unwrap()["form"], "connect");
+    assert_eq!(
+        hub.events.details("token.created").last().unwrap()["form"],
+        "connect"
+    );
     assert!(!hub.events.text().contains(&issued.value));
 
     // With a space: `read` and `deploy:<space>`, stored so.
@@ -3696,7 +3699,12 @@ async fn a_connect_token_is_made_by_a_recent_sign_in_with_the_form_s_scopes() {
         .await
         .unwrap();
     assert_eq!(
-        hub.store.token(issued.token.id).await.unwrap().unwrap().scopes,
+        hub.store
+            .token(issued.token.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .scopes,
         ["read", "deploy:sales"]
     );
 
@@ -3718,13 +3726,25 @@ async fn a_connect_token_is_made_by_a_recent_sign_in_with_the_form_s_scopes() {
     // Beyond the maximum: 400. At it: created.
     let err = hub
         .auth
-        .create_connect_token(&fresh, connect_new(vec![], Some(hub.now() + 366 * DAY)), recent)
+        .create_connect_token(
+            &fresh,
+            connect_new(vec![], Some(hub.now() + 366 * DAY)),
+            recent,
+        )
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::RequestInvalid);
-    assert!(err.message.contains("token_max_lifetime"), "{}", err.message);
+    assert!(
+        err.message.contains("token_max_lifetime"),
+        "{}",
+        err.message
+    );
     hub.auth
-        .create_connect_token(&fresh, connect_new(vec![], Some(hub.now() + 365 * DAY)), recent)
+        .create_connect_token(
+            &fresh,
+            connect_new(vec![], Some(hub.now() + 365 * DAY)),
+            recent,
+        )
         .await
         .unwrap();
 
@@ -3750,7 +3770,11 @@ async fn a_connect_token_is_made_by_a_recent_sign_in_with_the_form_s_scopes() {
         )
         .await
         .unwrap();
-    let made = hub.auth.authenticate_bearer(&made.value, None).await.unwrap();
+    let made = hub
+        .auth
+        .authenticate_bearer(&made.value, None)
+        .await
+        .unwrap();
     let err = hub
         .auth
         .create_connect_token(&made, connect_new(vec![], None), recent)
@@ -3877,7 +3901,10 @@ async fn a_connect_token_works_only_where_the_extension_takes_it() {
     );
 
     // Revoked, it stops working at once on this node.
-    hub.auth.revoke_token(&fresh, issued.token.id).await.unwrap();
+    hub.auth
+        .revoke_token(&fresh, issued.token.id)
+        .await
+        .unwrap();
     assert_eq!(
         hub.events.details("token.revoked").last().unwrap()["form"],
         "connect"
@@ -3898,7 +3925,12 @@ async fn no_new_token_outlives_the_maximum() {
     hub.user("alice", ServerRole::Publisher).await;
     let fresh = logged_in(&hub, "alice").await;
     // `openseat login` gives 30 days, cut to the maximum.
-    let login = hub.store.token(fresh.token.unwrap()).await.unwrap().unwrap();
+    let login = hub
+        .store
+        .token(fresh.token.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(login.expires_at - login.created_at, 7 * DAY);
     let new = |expires_at| NewToken {
         label: "ci".into(),
@@ -3949,7 +3981,12 @@ async fn a_session_knows_when_its_person_signed_in() {
         .await
         .unwrap();
     p.require_recent_session_sign_in(hub.now()).unwrap();
-    let session = hub.store.session(signed_in.session.id).await.unwrap().unwrap();
+    let session = hub
+        .store
+        .session(signed_in.session.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(session.last_seen_at > session.created_at, "renewed");
     assert_eq!(session.signed_in_at, Some(session.created_at));
     let token = hub
@@ -3972,7 +4009,12 @@ async fn a_session_knows_when_its_person_signed_in() {
     assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
 
     // A session from before the upgrade has no sign-in time: refused.
-    let mut old = hub.store.session(signed_in.session.id).await.unwrap().unwrap();
+    let mut old = hub
+        .store
+        .session(signed_in.session.id)
+        .await
+        .unwrap()
+        .unwrap();
     old.id = openseat_types::id::SessionId::new();
     old.value_hash = openseat_secrets::token_hash(&"o".repeat(43));
     old.signed_in_at = None;
@@ -3988,8 +4030,6 @@ async fn a_session_knows_when_its_person_signed_in() {
     assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
     // A token is never a session, however recent its sign-in.
     let fresh = logged_in(&hub, "alice").await;
-    let err = fresh
-        .require_recent_session_sign_in(hub.now())
-        .unwrap_err();
+    let err = fresh.require_recent_session_sign_in(hub.now()).unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
 }

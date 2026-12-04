@@ -135,8 +135,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
         expires_at: Millis,
         signed_in_at: Option<Millis>,
     ) -> Result<IssuedToken> {
-        self.insert_token_of(TokenForm::Hub, user, label, scopes, expires_at, signed_in_at)
-            .await
+        self.insert_token_of(
+            TokenForm::Hub,
+            user,
+            label,
+            scopes,
+            expires_at,
+            signed_in_at,
+        )
+        .await
     }
 
     /// Stores a new token of `form`. The expiry is never later than
@@ -352,7 +359,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
             }
         }
         let issued = self
-            .insert_token_of(TokenForm::Connect, &actor.user, label, scopes, expires_at, None)
+            .insert_token_of(
+                TokenForm::Connect,
+                &actor.user,
+                label,
+                scopes,
+                expires_at,
+                None,
+            )
             .await?;
         self.record(
             self.event_by("token.created", actor)
