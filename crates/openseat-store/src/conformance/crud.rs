@@ -1732,7 +1732,7 @@ pub async fn bundles_and_deployments<S: Store>(store: &S) {
     store.lock_space(&on_api).await.unwrap();
     // A deployment needs a bundle that exists.
     let mut no_bundle = deployment(&elsewhere, &ada);
-    no_bundle.bundle_id = BundleId::new();
+    no_bundle.bundle_id = Some(BundleId::new());
     no_bundle.space_id = SpaceId::new();
     assert_eq!(store.lock_space(&no_bundle).await, Err(StoreError::InUse));
 
@@ -2851,4 +2851,221 @@ pub async fn content_sessions_of_addresses<S: Store>(store: &S) {
     // It ends with the sign-in session it was made from.
     store.delete_session(signed_in.id).await.unwrap();
     assert_eq!(store.content_session_by_hash("c-host").await.unwrap(), None);
+}
+
+/// Stage 3b: a space without a type, external names and numbers.
+pub async fn typeless_spaces_and_external_names<S: Store>(store: &S) {
+    let ada = user("ada");
+    let bob = user("bob");
+    store.insert_user(&ada).await.unwrap();
+    store.insert_user(&bob).await.unwrap();
+
+    // A space without a type reads back without one, and takes one later.
+    let mut bare = space("bare", &ada);
+    bare.content_type = String::new();
+    store.insert_space(&bare).await.unwrap();
+    let stored = store.space(bare.id).await.unwrap().unwrap();
+    assert!(!stored.has_type());
+    assert_eq!(stored, bare);
+    let mut typed = stored.clone();
+    typed.content_type = "script-bash".to_owned();
+    typed.kind = crate::model::SpaceKind::Job;
+    let typed = store.update_space(&typed).await.unwrap();
+    assert_eq!(store.space(bare.id).await.unwrap().unwrap(), typed);
+
+    let named = |name: &str, owner: &crate::model::User, external: &str| {
+        let mut s = space(name, owner);
+        s.external = Some(crate::model::External {
+            name: external.to_owned(),
+            id: 0,
+        });
+        s
+    };
+    let report = named("report", &ada, "My report");
+    store.insert_space(&report).await.unwrap();
+    let first = store.space(report.id).await.unwrap().unwrap();
+    let first_id = first.external.as_ref().unwrap().id;
+    assert!(first_id > 0);
+    assert_eq!(first.external.as_ref().unwrap().name, "My report");
+    // A repeat of the insert is no error, whatever number it carries.
+    store.insert_space(&report).await.unwrap();
+    // The same owner cannot use the name twice; another owner can.
+    assert_eq!(
+        store
+            .insert_space(&named("report-2", &ada, "My report"))
+            .await,
+        Err(StoreError::ExternalNameTaken)
+    );
+    assert_eq!(store.space_by_name("report-2").await.unwrap(), None);
+    let bobs = named("report-bob", &bob, "My report");
+    store.insert_space(&bobs).await.unwrap();
+    // Empty names are not unique.
+    let e1 = named("empty-1", &ada, "");
+    let e2 = named("empty-2", &ada, "");
+    store.insert_space(&e1).await.unwrap();
+    store.insert_space(&e2).await.unwrap();
+    let mut ids = Vec::new();
+    for s in [&report, &bobs, &e1, &e2] {
+        ids.push(
+            store
+                .space(s.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .external
+                .unwrap()
+                .id,
+        );
+    }
+    let mut distinct = ids.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct.len(), ids.len(), "{ids:?}");
+    // A number is never given again, also after its space is gone.
+    let gone = store.space(e2.id).await.unwrap().unwrap();
+    store.delete_space(gone.id, gone.revision).await.unwrap();
+    let after = named("after", &ada, "");
+    store.insert_space(&after).await.unwrap();
+    let next = store
+        .space(after.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .external
+        .unwrap()
+        .id;
+    assert!(ids.iter().all(|id| *id < next), "{ids:?} then {next}");
+    // A space without an external name has none.
+    assert_eq!(store.space(bare.id).await.unwrap().unwrap().external, None);
+}
+
+/// Stage 3b: held foreign bundles and deployments that convert them.
+pub async fn foreign_bundles<S: Store>(store: &S) {
+    use crate::model::ForeignBundle;
+    use openseat_types::id::ForeignBundleId;
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let sales = space("sales", &ada);
+    store.insert_space(&sales).await.unwrap();
+    let held = |n: i64| ForeignBundle {
+        id: ForeignBundleId::new(),
+        created_at: T0 + n,
+        space_id: sales.id,
+        format: "connect".to_owned(),
+        size: 100 + n,
+        uploaded_by: ada.id,
+        expires_at: T0 + n + 3_600_000,
+    };
+    let one = held(1);
+    assert_eq!(store.put_foreign_bundle(&one).await.unwrap(), None);
+    // A repeat replaces nothing.
+    assert_eq!(store.put_foreign_bundle(&one).await.unwrap(), None);
+    assert_eq!(
+        store.foreign_bundle(one.id).await.unwrap(),
+        Some(one.clone())
+    );
+    let two = held(2);
+    assert_eq!(
+        store.put_foreign_bundle(&two).await.unwrap(),
+        Some(one.clone())
+    );
+    assert_eq!(store.foreign_bundle(one.id).await.unwrap(), None);
+    assert_eq!(
+        store.held_foreign_bundle(sales.id).await.unwrap(),
+        Some(two.clone())
+    );
+    assert_eq!(store.list_foreign_bundles().await.unwrap(), [two.clone()]);
+    let mut nowhere = held(3);
+    nowhere.space_id = SpaceId::new();
+    assert_eq!(
+        store.put_foreign_bundle(&nowhere).await,
+        Err(StoreError::NotFound)
+    );
+
+    // A deployment of it has no bundle until its conversion stores one.
+    let files = super::bundle(&sales, "sha256:cccc");
+    store.insert_bundle(&files).await.unwrap();
+    let mut converting = deployment(&files, &ada);
+    converting.bundle_id = None;
+    converting.foreign_bundle_id = Some(two.id);
+    converting.keep_settings = true;
+    store.lock_space(&converting).await.unwrap();
+    assert_eq!(
+        store.deployment(converting.id).await.unwrap(),
+        Some(converting.clone())
+    );
+    let mut converted = converting.clone();
+    converted.state = DeploymentState::Converting;
+    let converted = store
+        .update_deployment(&converted, DeploymentState::Queued)
+        .await
+        .unwrap();
+    let mut planned = converted.clone();
+    planned.bundle_id = Some(files.id);
+    planned.state = DeploymentState::Planning;
+    let planned = store
+        .update_deployment(&planned, DeploymentState::Converting)
+        .await
+        .unwrap();
+    assert_eq!(planned.bundle_id, Some(files.id));
+    assert_eq!(planned.foreign_bundle_id, Some(two.id));
+    assert!(planned.keep_settings);
+
+    assert!(store.delete_foreign_bundle(two.id).await.unwrap());
+    assert!(!store.delete_foreign_bundle(two.id).await.unwrap());
+    // Deleting the space takes its held bundle with it.
+    store.put_foreign_bundle(&held(4)).await.unwrap();
+    let stored = store.space(sales.id).await.unwrap().unwrap();
+    store
+        .delete_space_cascade(stored.id, stored.revision)
+        .await
+        .unwrap();
+    assert_eq!(store.list_foreign_bundles().await.unwrap(), []);
+}
+
+/// Stage 3b: several secrets set and removed as one change.
+pub async fn secrets_changed_together<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let sales = space("sales", &ada);
+    store.insert_space(&sales).await.unwrap();
+    let set = |name: &str| SecretChange::Set {
+        name: name.to_owned(),
+        key_id: "key-1".to_owned(),
+        ciphertext: b"x".to_vec(),
+    };
+    store
+        .change_secret(sales.id, &set("OLD"), T0)
+        .await
+        .unwrap();
+    let changes = [
+        set("A"),
+        set("B"),
+        SecretChange::Delete {
+            name: "OLD".to_owned(),
+        },
+        SecretChange::Delete {
+            name: "NEVER_SET".to_owned(),
+        },
+    ];
+    assert_eq!(
+        store.change_secrets(sales.id, &changes, T0 + 1).await,
+        Ok(2)
+    );
+    let names: Vec<String> = store
+        .list_secrets(sales.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, ["A", "B"]);
+    assert_eq!(
+        store.space(sales.id).await.unwrap().unwrap().revision,
+        sales.revision + 2
+    );
+    assert_eq!(
+        store.change_secrets(SpaceId::new(), &changes, T0 + 2).await,
+        Err(StoreError::NotFound)
+    );
 }

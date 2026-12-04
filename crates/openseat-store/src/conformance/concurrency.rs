@@ -574,3 +574,89 @@ pub async fn two_schedulers_one_firing<S: Store + Clone + 'static>(store: &S) {
     let row = store.schedule(nightly.id).await.unwrap().unwrap();
     assert_eq!((row.mark, row.last_run_id), (firing, Some(winners[0])));
 }
+
+/// Many creates with one external name for one owner at once: exactly one
+/// space is made, and every number given is distinct (stage 3b).
+pub async fn one_external_name_claimed_by_many<S: Store + Clone + 'static>(store: &S) {
+    let owner = user("owner");
+    store.insert_user(&owner).await.unwrap();
+    let mut attempts = Vec::new();
+    for n in 0..WRITERS {
+        let store = store.clone();
+        let mut mine = space(&format!("report-{n}"), &owner);
+        mine.external = Some(crate::model::External {
+            name: if n % 2 == 0 { "Report" } else { "" }.to_owned(),
+            id: 0,
+        });
+        attempts.push(tokio::spawn(async move {
+            store.insert_space(&mine).await.map(|()| mine.id)
+        }));
+    }
+    let mut named = 0;
+    let mut made = Vec::new();
+    for (n, attempt) in attempts.into_iter().enumerate() {
+        match attempt.await.unwrap() {
+            Ok(id) => {
+                named += usize::from(n % 2 == 0);
+                made.push(id);
+            }
+            Err(e) => {
+                assert_eq!(e, StoreError::ExternalNameTaken);
+                assert_eq!(n % 2, 0);
+            }
+        }
+    }
+    assert_eq!(named, 1, "exactly one space has the name");
+    assert_eq!(made.len(), 1 + WRITERS / 2);
+    let mut ids = Vec::new();
+    for id in made {
+        ids.push(store.space(id).await.unwrap().unwrap().external.unwrap().id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 1 + WRITERS / 2, "the numbers are distinct");
+}
+
+/// Many uploads to one space at once: it holds exactly one, and each
+/// replaced one is reported once (stage 3b).
+pub async fn one_held_bundle_under_many_uploads<S: Store + Clone + 'static>(store: &S) {
+    use crate::model::ForeignBundle;
+    use openseat_types::id::ForeignBundleId;
+    let owner = user("owner");
+    store.insert_user(&owner).await.unwrap();
+    let sales = space("sales", &owner);
+    store.insert_space(&sales).await.unwrap();
+    let mut uploads = Vec::new();
+    for n in 0..WRITERS {
+        let store = store.clone();
+        let held = ForeignBundle {
+            id: ForeignBundleId::new(),
+            created_at: T0 + n as i64,
+            space_id: sales.id,
+            format: "connect".to_owned(),
+            size: 1,
+            uploaded_by: owner.id,
+            expires_at: T0 + 3_600_000,
+        };
+        uploads.push(tokio::spawn(async move {
+            store
+                .put_foreign_bundle(&held)
+                .await
+                .map(|old| (held.id, old))
+        }));
+    }
+    let mut put = Vec::new();
+    let mut replaced = Vec::new();
+    for upload in uploads {
+        let (id, old) = upload.await.unwrap().unwrap();
+        put.push(id);
+        replaced.extend(old.map(|o| o.id));
+    }
+    let held = store.list_foreign_bundles().await.unwrap();
+    assert_eq!(held.len(), 1);
+    // Every upload but the one held was replaced, once.
+    replaced.push(held[0].id);
+    replaced.sort_unstable();
+    put.sort_unstable();
+    assert_eq!(replaced, put);
+}
