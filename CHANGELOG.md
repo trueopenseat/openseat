@@ -1566,6 +1566,40 @@ Departures from the design, where it was silent or simpler was safer:
   `crates/openseat-store/tests/sqlite_conformance.rs` (the upgrade),
   `crates/openseat-deploy/tests/variants.rs`.
 
+### Stage 3d, piece 3d.2-B: schedules and mail of variants
+
+- A variant's schedule (`schedule`, `timezone`, `missed` in
+  `[variants.<name>]`) fires runs of that variant, by the rules of the
+  space's own schedule: its own mark and pause, the same rule for missed
+  firings, `concurrency` for that variant alone, and a firing that finds
+  the queue full is refused (`schedule.firing_refused`, `run.queue_full`)
+  and not made up. The events `schedule.firing_refused`,
+  `schedule.firings_missed`, `schedule.clock_reset`, `schedule.paused`,
+  `schedule.resumed` and `schedule.changed` name the variant. A variant
+  that leaves the settings loses its schedule's row; one that comes back
+  starts afresh, not paused.
+- The schedules of a space, its own and its variants', share one budget
+  of `limits.schedule_firings_per_day` firings a day. A deployment, a
+  rollback or a schedule set through the API that goes beyond it is
+  refused (`schedule.too_frequent`), though each schedule alone would
+  pass. Schedules kept as they were are not checked again after the
+  operator lowers the limit.
+- A variant has mail settings of its own, set by the owner as the
+  space's are. The end of a variant's run uses them. A variant without
+  its own mails its failures to the default's `on_failure` list and its
+  successes to nobody. The mail names the space and the variant in its
+  subject and body and links to the variant's address,
+  `<space address>/.openseat/variants/<name>/`; it names no value. The
+  limits of mail stay the space's, shared by the default and its
+  variants. This replaces the mail of a variant's run of piece 3d.2-A1.
+- The deployer and the store gain the functions the API and the CLI of
+  piece 3d.2-C call: a variant's schedule shown, listed and paused, and
+  its mail settings read and set. No route or command yet.
+- Tests: `crates/openseat-types/src/settings.rs`,
+  `crates/openseat-mail/src/compose.rs`,
+  `crates/openseat-store/src/conformance/schedules.rs` and `mail.rs`,
+  `crates/openseat-deploy/tests/scheduler.rs` and `tests/mail.rs`.
+
 ### Stage 3c, piece 3c.2-A: `openseat-pam`, the host-account check
 
 - `openseat-pam`, a new root program, not yet used by the Hub: started by

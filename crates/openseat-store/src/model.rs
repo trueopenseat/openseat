@@ -827,10 +827,14 @@ pub struct Run {
     pub variant: String,
 }
 
-/// What a space's schedule holds beside its settings.
+/// What a space's schedule holds beside its settings. A space has one
+/// for its default rendering and one for each variant with a schedule.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScheduleRow {
     pub space_id: SpaceId,
+    /// The variant whose schedule this is (stage 3d); empty for the
+    /// default's, which is in `[job]`.
+    pub variant: String,
     pub created_at: Millis,
     pub updated_at: Millis,
     pub revision: i64,
@@ -856,6 +860,9 @@ pub const NEVER: Millis = Millis::MAX;
 /// A firing of a schedule being dealt with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Firing {
+    /// The variant whose schedule it is a firing of; empty for the
+    /// default's. A run it starts renders that variant.
+    pub variant: String,
     /// The fields and the zone of the schedule it is a firing of.
     pub key: String,
     /// When it is due.
@@ -873,6 +880,9 @@ text_enum! {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceMail {
     pub space_id: SpaceId,
+    /// The variant these settings are for (stage 3d); empty for the
+    /// default rendering's.
+    pub variant: String,
     pub created_at: Millis,
     pub updated_at: Millis,
     pub revision: i64,
@@ -928,6 +938,8 @@ pub struct OutboxRow {
     pub space_id: SpaceId,
     /// `None` for `follow_failed`.
     pub run_id: Option<RunId>,
+    /// The variant the run rendered (stage 3d); empty for the default.
+    pub variant: String,
     /// The deployment of a `follow_failed` mail, if one was made.
     pub deployment_id: Option<DeploymentId>,
     /// The commit of a `follow_failed` mail.

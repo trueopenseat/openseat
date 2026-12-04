@@ -15,6 +15,7 @@ const HOUR: i64 = 3_600_000;
 fn settings(space: SpaceId, by: UserId, success: &[&str], failure: &[&str]) -> SpaceMail {
     SpaceMail {
         space_id: space,
+        variant: String::new(),
         created_at: T0,
         updated_at: T0,
         revision: 1,
@@ -432,4 +433,130 @@ pub async fn a_follow_mail_has_no_run<S: Store>(store: &S) {
     assert_eq!(row.reason, Some(ErrorCode::SourceRejected));
     store.delete_mail(&[row.id]).await.unwrap();
     assert!(store.due_mail(T0, 10).await.unwrap().is_empty());
+}
+
+/// The settings of a variant (stage 3d): a row of its own, beside the
+/// default's, with its own revision; the end of a variant's run uses its
+/// lists, or else the default's `on_failure` for a failure and nothing on
+/// success (C24). The rows name the variant.
+pub async fn a_variant_has_mail_settings_of_its_own<S: Store>(store: &S) {
+    let alice = user("alice");
+    store.insert_user(&alice).await.unwrap();
+    let report = space("report", &alice);
+    store.insert_space(&report).await.unwrap();
+    let version = stored_version(store, &report).await;
+    let of = |variant: &str, success: &[&str], failure: &[&str]| SpaceMail {
+        variant: variant.to_owned(),
+        ..settings(report.id, alice.id, success, failure)
+    };
+    let default = of("", &["viewers"], &["owner", "ops@example.test"]);
+    store.put_mail_settings(&default, 0).await.unwrap();
+    assert_eq!(
+        store
+            .variant_mail_settings(report.id, "apac")
+            .await
+            .unwrap(),
+        None
+    );
+    let apac = store
+        .put_mail_settings(&of("apac", &["apac-sales@example.test"], &[]), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((apac.variant.as_str(), apac.revision), ("apac", 1));
+    // Each row has its own revision.
+    assert_eq!(
+        store
+            .put_mail_settings(&of("apac", &["owner"], &[]), 2)
+            .await
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+    let stored = store.mail_settings(report.id).await.unwrap().unwrap();
+    assert_eq!((stored.variant.as_str(), stored.revision), ("", 1));
+    assert_eq!(stored.on_success, ["viewers"]);
+    assert_eq!(
+        store
+            .variant_mail_settings(report.id, "apac")
+            .await
+            .unwrap()
+            .unwrap(),
+        apac
+    );
+
+    let end = |variant: &'static str, state: RunState, kind: MailKind| {
+        let version = version.clone();
+        let alice = alice.clone();
+        async move {
+            let mut queued = run(&version, &alice);
+            queued.variant = variant.to_owned();
+            store.insert_run(&queued).await.unwrap();
+            store
+                .end_run(
+                    &ended(queued.clone(), state, T0 + 9),
+                    RunState::Queued,
+                    &mailing(kind),
+                )
+                .await
+                .unwrap();
+            store.mail_of_run(queued.id).await.unwrap()
+        }
+    };
+    let entries = |rows: &[crate::model::OutboxRow]| {
+        rows.iter()
+            .map(|r| (r.entry.clone(), r.variant.clone()))
+            .collect::<Vec<_>>()
+    };
+    let pair = |entry: &str, variant: &str| (entry.to_owned(), variant.to_owned());
+    // A variant with settings of its own: its lists, and the rows name it.
+    let rows = end("apac", RunState::Succeeded, MailKind::Success).await;
+    assert_eq!(entries(&rows), [pair("apac-sales@example.test", "apac")]);
+    // Its `on_failure` is empty: a failure mails nobody, not the default's.
+    let rows = end("apac", RunState::Failed, MailKind::Failure).await;
+    assert!(rows.is_empty());
+    // A variant without settings: failures to the default's `on_failure`,
+    // successes to nobody.
+    let rows = end("emea", RunState::Failed, MailKind::Failure).await;
+    assert_eq!(
+        entries(&rows),
+        [pair("owner", "emea"), pair("ops@example.test", "emea")]
+    );
+    let rows = end("emea", RunState::Succeeded, MailKind::Success).await;
+    assert!(rows.is_empty());
+    // The default's runs keep the default's lists.
+    let rows = end("", RunState::Succeeded, MailKind::Success).await;
+    assert_eq!(entries(&rows), [pair("viewers", "")]);
+    // Removing the variant's settings leaves the default's.
+    assert_eq!(
+        store
+            .put_mail_settings(&of("apac", &[], &[]), 1)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .variant_mail_settings(report.id, "apac")
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(store.mail_settings(report.id).await.unwrap().is_some());
+    // Deleting the space takes every row.
+    store
+        .put_mail_settings(&of("apac", &["owner"], &[]), 0)
+        .await
+        .unwrap();
+    let current = store.space(report.id).await.unwrap().unwrap();
+    store
+        .delete_space_cascade(report.id, current.revision)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .variant_mail_settings(report.id, "apac")
+            .await
+            .unwrap(),
+        None
+    );
 }

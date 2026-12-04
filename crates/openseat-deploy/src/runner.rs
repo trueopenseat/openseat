@@ -19,8 +19,7 @@ use crate::{Deployer, locked};
 use openseat_dispatch::RunReservation;
 use openseat_exec::RunRef;
 use openseat_store::model::{
-    EndWrites, EndedRun, Firing, MailKind, Millis, Output, Run, Space, SpaceKind, StrayUnit,
-    Version,
+    EndWrites, EndedRun, Firing, Millis, Output, Run, Space, SpaceKind, StrayUnit, Version,
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::LogStream;
@@ -521,7 +520,14 @@ impl<S: Store + 'static> Deployer<S> {
         trigger: RunTrigger,
         firing: Option<&Firing>,
     ) -> Result<Option<Run>> {
-        self.enqueue_run_with(space_id, user, trigger, firing, &RunRequest::default())
+        // A firing of a variant's schedule runs that variant (stage 3d).
+        let request = RunRequest {
+            variant: firing
+                .map(|f| f.variant.clone())
+                .filter(|variant| !variant.is_empty()),
+            ..RunRequest::default()
+        };
+        self.enqueue_run_with(space_id, user, trigger, firing, &request)
             .await
     }
 
@@ -1879,11 +1885,10 @@ impl<S: Store + 'static> Deployer<S> {
             last.finished_at = Some(last.updated_at);
             let writes = EndWrites {
                 mail: if self.mail_on() {
-                    // A variant's run mails only failures, to the default's
-                    // list, until variants have mail settings of their own
-                    // (C24).
+                    // The store takes the lists of the run's variant, or
+                    // for a variant without its own the default's
+                    // `on_failure` alone (C24).
                     crate::outbox::mail_kind(last.trigger, last.state)
-                        .filter(|kind| last.variant.is_empty() || *kind != MailKind::Success)
                 } else {
                     None
                 },

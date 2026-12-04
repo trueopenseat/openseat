@@ -1096,3 +1096,328 @@ async fn resuming_without_a_look_during_the_pause_starts_no_firing_of_it() {
     assert_eq!(run.scheduled_for, Some(ms("2026-12-01T09:00:00Z")));
     hub.deployer.release_runs();
 }
+
+// Variants of a document (stage 3d, piece 3d.2-B): each schedule of a
+// variant fires runs of that variant by the same rules, and the space's
+// schedules share one daily budget.
+
+const PARAMS: &str = "[params.region]\ntype = \"string\"\ndefault = \"EMEA\"\n";
+
+fn report_project(more: &str) -> String {
+    format!(
+        "schema_version = 1\n\n[space]\nname = \"report\"\ntype = \"quarto\"\n\n{PARAMS}\n{more}"
+    )
+}
+
+/// `[variants.<name>]` with a region, and a schedule when one is given.
+fn variant(name: &str, schedule: Option<&str>) -> String {
+    let schedule = schedule.map_or(String::new(), |s| format!("schedule = \"{s}\"\n"));
+    format!("[variants.{name}]\nparams = {{ region = \"APAC\" }}\n{schedule}\n")
+}
+
+async fn deploy_report(hub: &Hub, space: SpaceId, project: &str) {
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "default")]));
+    hub.deploy(
+        space,
+        &[("openseat.toml", project), ("report.qmd", "# Report\n")],
+    )
+    .await;
+}
+
+async fn report(hub: &Hub, project: &str) -> Space {
+    hub.deployer.start_runner();
+    let space = hub
+        .deployer
+        .ensure_space(&"report".parse().unwrap(), "quarto", None, None, hub.user)
+        .await
+        .unwrap()
+        .0;
+    deploy_report(hub, space.id, project).await;
+    hub.reload(space.id).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_variants_schedule_fires_runs_of_that_variant() {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-12-01T06:50:00Z"));
+    let project = report_project(&format!(
+        "{}{}",
+        variant("apac", Some("0 7 * * *")),
+        variant("emea", None)
+    ));
+    let space = report(&hub, &project).await;
+    // Shown by itself; the default has none, `emea` none, `x` is unknown.
+    let shown = hub
+        .deployer
+        .variant_schedule_of(space.id, "apac")
+        .await
+        .unwrap();
+    assert_eq!(shown.schedule, "0 7 * * *");
+    assert_eq!(shown.state, ScheduleState::Active);
+    assert_eq!(shown.next[0], "2026-12-01T07:00:00+00:00");
+    let all = hub.deployer.variant_schedules(space.id).await.unwrap();
+    assert_eq!(all.keys().collect::<Vec<_>>(), ["apac"]);
+    assert_eq!(all["apac"], shown);
+    for (name, code) in [
+        ("", ErrorCode::ScheduleNotSet),
+        ("emea", ErrorCode::ScheduleNotSet),
+        ("x", ErrorCode::VariantsUnknown),
+    ] {
+        let e = hub
+            .deployer
+            .variant_schedule_of(space.id, name)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, code, "{name}");
+    }
+    assert!(hub.store.schedule(space.id).await.unwrap().is_none());
+
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "apac")]));
+    pass_to(&hub, ms("2026-12-01T07:00:02Z"));
+    let report = tick(&hub).await;
+    assert_eq!(report.started.len(), 1);
+    let run = hub.deployer.run(report.started[0]).await.unwrap();
+    assert_eq!(run.variant, "apac");
+    assert_eq!(run.trigger, RunTrigger::Schedule);
+    assert_eq!(run.scheduled_for, Some(ms("2026-12-01T07:00:00Z")));
+    assert_eq!(run.requested_by, None);
+    assert_eq!(
+        serde_json::Value::Object(run.params.clone().unwrap()),
+        serde_json::json!({ "region": "APAC" })
+    );
+    assert_eq!(
+        hub.events.last("run.queued").unwrap().detail["variant"],
+        "apac"
+    );
+    assert_eq!(ended(&hub, run.id).await.state, RunState::Succeeded);
+    let row = hub
+        .store
+        .variant_schedule(space.id, "apac")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.last_run_id, Some(run.id));
+    let last = hub
+        .deployer
+        .variant_schedule_of(space.id, "apac")
+        .await
+        .unwrap()
+        .last
+        .unwrap();
+    assert_eq!(last.run_id, run.id);
+    assert!(tick(&hub).await.started.is_empty());
+
+    // Paused by itself, with its name in the events.
+    let paused = hub
+        .deployer
+        .pause_variant_schedule(space.id, "apac", hub.user, true)
+        .await
+        .unwrap();
+    assert_eq!(paused.state, ScheduleState::Paused);
+    assert_eq!(
+        hub.events.last("schedule.paused").unwrap().detail["variant"],
+        "apac"
+    );
+    assert_eq!(
+        hub.deployer
+            .pause_variant_schedule(space.id, "emea", hub.user, true)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::ScheduleNotSet
+    );
+    pass_to(&hub, ms("2026-12-02T07:00:02Z"));
+    assert!(tick(&hub).await.started.is_empty());
+    hub.deployer
+        .pause_variant_schedule(space.id, "apac", hub.user, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        hub.events.last("schedule.resumed").unwrap().detail["variant"],
+        "apac"
+    );
+
+    // Missed firings: the same rule, the event names the variant. The
+    // resume moved the mark; 07:00 on the 3rd and the 4th are late.
+    pass_to(&hub, ms("2026-12-04T09:00:00Z"));
+    let report = tick(&hub).await;
+    assert!(report.started.is_empty());
+    assert_eq!(report.missed, 2);
+    let missed = hub.events.last("schedule.firings_missed").unwrap();
+    assert_eq!(missed.detail["variant"], "apac");
+    assert_eq!(missed.detail["reason"], "late");
+
+    // A deployment that changes the variant's schedule says so, with its
+    // name; one that removes the variant removes its row.
+    let changed = report_project(&format!(
+        "{}{}",
+        variant("apac", Some("0 8 * * *")),
+        variant("emea", None)
+    ));
+    deploy_report(&hub, space.id, &changed).await;
+    let event = hub.events.last("schedule.changed").unwrap();
+    assert_eq!(event.detail["variant"], "apac");
+    assert_eq!(event.detail["by"], "deployment");
+    assert_eq!(event.detail["old"]["schedule"], "0 7 * * *");
+    assert_eq!(event.detail["new"]["schedule"], "0 8 * * *");
+    deploy_report(&hub, space.id, &report_project(&variant("emea", None))).await;
+    assert!(
+        hub.store
+            .variant_schedule(space.id, "apac")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        hub.events.last("schedule.changed").unwrap().detail["new"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        hub.deployer
+            .variant_schedule_of(space.id, "apac")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::VariantsUnknown
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn firings_of_variants_in_one_minute_refuse_none_of_another() {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-12-01T06:50:00Z"));
+    let project = report_project(&format!(
+        "[job]\nconcurrency = \"skip\"\nschedule = \"0 7 * * *\"\n\n{}{}{}",
+        variant("a", Some("0 7 * * *")),
+        variant("b", Some("0-1 7 * * *")),
+        variant("c", Some("0 7 * * *")),
+    ));
+    let space = report(&hub, &project).await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    pass_to(&hub, ms("2026-12-01T07:00:01Z"));
+    // The default and three variants fire in the same minute: four runs.
+    let report = tick(&hub).await;
+    assert_eq!(report.started.len(), 4, "{report:?}");
+    assert_eq!(report.refused, 0);
+    let mut variants: Vec<String> = runs(&hub, space.id)
+        .await
+        .into_iter()
+        .filter(|r| r.trigger == RunTrigger::Schedule)
+        .map(|r| r.variant)
+        .collect();
+    variants.sort();
+    assert_eq!(variants, ["", "a", "b", "c"]);
+    // `limits.runs_per_space` is 2: at most two go at once.
+    for _ in 0..10 {
+        hub.clock.advance(Duration::from_millis(500));
+        hub.breathe().await;
+        assert!(hub.fake.running_runs().len() <= 2);
+    }
+    // A second firing of `b` while its run waits or goes is refused.
+    pass_to(&hub, ms("2026-12-01T07:01:01Z"));
+    let report = tick(&hub).await;
+    assert_eq!((report.started.len(), report.refused), (0, 1));
+    let refused = hub.events.last("schedule.firing_refused").unwrap();
+    assert_eq!(refused.reason, Some(ErrorCode::RunAlreadyActive));
+    assert_eq!(refused.detail["variant"], "b");
+    assert_eq!(runs(&hub, space.id).await.len(), 5);
+    hub.deployer.release_runs();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_firing_of_a_variant_that_finds_the_queue_full_is_refused() {
+    let hub = Hub::with(DeployConfig {
+        runs: RunLimits {
+            queue: 3,
+            per_space: 1,
+            ..RunLimits::default()
+        },
+        ..config()
+    })
+    .await;
+    set_wall(&hub, ms("2026-12-01T06:50:00Z"));
+    let project = report_project(&format!(
+        "[job]\nconcurrency = \"allow\"\n\n{}",
+        variant("apac", Some("0 7 * * *"))
+    ));
+    let space = report(&hub, &project).await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    // One run goes and three wait: the queue is full.
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let run = hub
+            .deployer
+            .request_run(space.id, Some(hub.user))
+            .await
+            .unwrap();
+        ids.push(run.id);
+        if ids.len() == 1 {
+            hub.until("the first run to run", || async {
+                hub.fake.running_runs().contains(&run.id)
+            })
+            .await;
+        }
+    }
+    pass_to(&hub, ms("2026-12-01T07:00:01Z"));
+    let report = tick(&hub).await;
+    assert_eq!((report.started.len(), report.refused), (0, 1));
+    let refused = hub.events.last("schedule.firing_refused").unwrap();
+    assert_eq!(refused.reason, Some(ErrorCode::RunQueueFull));
+    assert_eq!(refused.detail["variant"], "apac");
+    // The mark moved: the firing is not tried again.
+    assert_eq!(tick(&hub).await.refused, 0);
+    let row = hub
+        .store
+        .variant_schedule(space.id, "apac")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.mark, ms("2026-12-01T07:00:00Z"));
+    assert_eq!(row.last_run_id, None);
+    hub.deployer.release_runs();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spaces_schedules_together_share_the_daily_budget() {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-12-01T06:50:00Z"));
+    // 144 firings a day each: alone, and two together, within 288.
+    let two = format!(
+        "{}{}",
+        variant("a", Some("*/10 * * * *")),
+        variant("b", Some("5-59/10 * * * *"))
+    );
+    let space = report(&hub, &report_project(&two)).await;
+    // With the default's 24 more they go beyond it.
+    let project = report_project(&format!("[job]\nschedule = \"0 * * * *\"\n\n{two}"));
+    let begun = hub
+        .begin(
+            space.id,
+            &[("openseat.toml", &project), ("report.qmd", "# Report\n")],
+        )
+        .await;
+    let ended = hub.finish(begun.id).await;
+    let e = hub
+        .assert_failed(&ended, ErrorCode::ScheduleTooFrequent, Phase::Plan)
+        .await;
+    assert!(e.message.contains("312 times a day"), "{}", e.message);
+    // So is a schedule of the default set through the API.
+    let e = hub
+        .deployer
+        .set_schedule(
+            space.id,
+            hub.user,
+            &SetSchedule {
+                schedule: "0 7 * * *".into(),
+                timezone: None,
+                missed: None,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::ScheduleTooFrequent);
+    assert!(hub.reload(space.id).await.settings.job.schedule.is_none());
+}

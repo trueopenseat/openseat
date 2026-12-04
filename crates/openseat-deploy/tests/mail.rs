@@ -177,7 +177,7 @@ async fn with_mail(per_space: u32, per_hour: u32) -> Mail {
         compose,
         compose_follow: Arc::new(openseat_mail_stand_in),
         hub_host: "hub.example.com".into(),
-        allowed_domains: vec!["example.com".into()],
+        allowed_domains: vec!["example.com".into(), "example.test".into()],
         per_space_per_hour: per_space,
         per_hour,
     });
@@ -1060,4 +1060,213 @@ async fn a_scheduled_run_mails_and_a_refused_firing_does_not() {
     assert!(hub.store.due_mail(i64::MAX, 100).await.unwrap().is_empty());
     hub.deployer.tick_outbox().await.unwrap();
     assert_eq!(mail.sender.tries(), 1);
+}
+
+// Variants of a document (stage 3d, piece 3d.2-B): each variant's runs
+// are mailed by its own settings, or for a variant without them by the
+// default's `on_failure` alone; the mail names the variant and links to
+// its address, never to its values.
+
+const REPORT: &str = "schema_version = 1\n\n[space]\nname = \"report\"\ntype = \"quarto\"\n\n\
+    [params.region]\ntype = \"string\"\ndefault = \"EMEA\"\n\n\
+    [variants.apac]\nparams = { region = \"APAC-SECRET-VALUE\" }\nschedule = \"0 7 * * *\"\n\n\
+    [variants.amer]\nparams = { region = \"AMER\" }\n";
+
+async fn report(hub: &Hub) -> Space {
+    hub.deployer.start_runner();
+    let space = hub
+        .deployer
+        .ensure_space(&"report".parse().unwrap(), "quarto", None, None, hub.user)
+        .await
+        .unwrap()
+        .0;
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "default")]));
+    hub.deploy(
+        space.id,
+        &[("openseat.toml", REPORT), ("report.qmd", "# Report\n")],
+    )
+    .await;
+    hub.reload(space.id).await
+}
+
+async fn run_variant(hub: &Hub, space: SpaceId, name: &str, behaviour: RunBehaviour) -> Run {
+    hub.fake.push_run_behaviour(behaviour);
+    let run = hub
+        .deployer
+        .request_run_with(
+            space,
+            Some(hub.user),
+            &openseat_deploy::RunRequest {
+                variant: Some(name.to_owned()),
+                ..openseat_deploy::RunRequest::default()
+            },
+            RunTrigger::Api,
+        )
+        .await
+        .unwrap();
+    ended(hub, run.id).await
+}
+
+fn page() -> RunBehaviour {
+    RunBehaviour::succeeds(&[("index.html", "page")])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_variant_has_mail_settings_of_its_own() {
+    let mail = with_mail(200, 2000).await;
+    let hub = &mail.hub;
+    let space = report(hub).await;
+    let set = |variant: &'static str, wanted: SetMailSettings| async move {
+        let revision = hub
+            .deployer
+            .variant_mail_settings(space.id, variant)
+            .await?
+            .revision;
+        hub.deployer
+            .set_variant_mail_settings(space.id, variant, hub.user, revision, &wanted)
+            .await
+    };
+    set("", lists(&["viewers"], &["owner"])).await.unwrap();
+    let apac = set(
+        "apac",
+        lists(&["apac-sales@example.test"], &["ops@example.test"]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(apac.revision, 1);
+    assert_eq!(apac.on_success, ["apac-sales@example.test"]);
+    let changed = hub.events.last("space.mail_changed").unwrap();
+    assert_eq!(changed.detail["variant"], "apac");
+    // The default's are as they were; `amer` has none of its own.
+    let default = hub.deployer.mail_settings(space.id).await.unwrap();
+    assert_eq!(default.on_success, ["viewers"]);
+    let amer = hub
+        .deployer
+        .variant_mail_settings(space.id, "amer")
+        .await
+        .unwrap();
+    assert!(amer.on_success.is_empty() && amer.on_failure.is_empty());
+    assert_eq!(amer.revision, 0);
+    // A variant the settings do not have.
+    assert_eq!(
+        hub.deployer
+            .variant_mail_settings(space.id, "emea")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::VariantsUnknown
+    );
+    assert_eq!(
+        set("emea", lists(&["owner"], &[])).await.unwrap_err().code,
+        ErrorCode::VariantsUnknown
+    );
+    // The same rules as the default's.
+    assert_eq!(
+        set("apac", lists(&["x@elsewhere.test"], &[]))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::MailRecipientNotAllowed
+    );
+    // Two empty lists remove them.
+    assert_eq!(set("apac", lists(&[], &[])).await.unwrap().revision, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_variants_runs_are_mailed_by_its_own_lists_with_its_name_and_address() {
+    let mail = with_mail(200, 2000).await;
+    let hub = &mail.hub;
+    mail.recipients.set(MailRole::Owner, &["olga@example.test"]);
+    mail.recipients
+        .set(MailRole::Viewers, &["vera@example.test"]);
+    let set_at = hub.now();
+    let space = report(hub).await;
+    let set = |variant: &'static str, wanted: SetMailSettings| async move {
+        hub.deployer
+            .set_variant_mail_settings(space.id, variant, hub.user, 0, &wanted)
+            .await
+            .unwrap()
+    };
+    set("", lists(&["viewers"], &["owner"])).await;
+    set("apac", lists(&["apac-sales@example.test"], &[])).await;
+
+    // A firing of `apac`'s schedule: its run is mailed to `apac`'s list
+    // alone, with its name and its address, and no value.
+    let firing = set_at - set_at.rem_euclid(86_400_000) + 7 * 3_600_000 + 86_400_000;
+    hub.clock.advance(Duration::from_millis(
+        u64::try_from(firing + 1000 - hub.now()).unwrap(),
+    ));
+    hub.fake.push_run_behaviour(page());
+    let report = hub.deployer.tick_schedules().await.unwrap();
+    assert_eq!(report.started.len(), 1, "{report:?}");
+    let run = ended(hub, report.started[0]).await;
+    assert_eq!(
+        (run.variant.as_str(), run.state),
+        ("apac", RunState::Succeeded)
+    );
+    let rows = outbox(hub, run.id).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].entry.as_str(), rows[0].variant.as_str()),
+        ("apac-sales@example.test", "apac")
+    );
+    mail.facts.lock().unwrap().clear();
+    let sent = hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(sent.sent, 1);
+    assert_eq!(mail.sender.sent_to(), ["apac-sales@example.test"]);
+    let facts = mail.facts.lock().unwrap().pop().unwrap();
+    assert_eq!(facts.variant.as_deref(), Some("apac"));
+    assert_eq!(
+        facts.url,
+        "https://report.apps.example.com/.openseat/variants/apac/"
+    );
+    assert_eq!(facts.space, "report");
+    // What the mail is written from holds no value (C16).
+    assert!(!format!("{facts:?}").contains("APAC-SECRET-VALUE"));
+
+    // `apac` has no `on_failure`: its failure mails nobody, not the
+    // default's list.
+    let failed = run_variant(hub, space.id, "apac", RunBehaviour::fails(1)).await;
+    assert_eq!(failed.state, RunState::Failed);
+    assert!(outbox(hub, failed.id).await.is_empty());
+
+    // `amer` has no settings of its own: a success mails nobody, the
+    // default's `on_success` included...
+    let ok = run_variant(hub, space.id, "amer", page()).await;
+    assert_eq!(ok.state, RunState::Succeeded);
+    assert!(outbox(hub, ok.id).await.is_empty());
+    // ...and a failure goes to the default's `on_failure`, naming `amer`.
+    let failed = run_variant(hub, space.id, "amer", RunBehaviour::fails(1)).await;
+    let rows = outbox(hub, failed.id).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].entry.as_str(), rows[0].variant.as_str()),
+        ("owner", "amer")
+    );
+    let before = mail.sender.sent_to().len();
+    hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(&mail.sender.sent_to()[before..], ["olga@example.test"]);
+    let facts = mail.facts.lock().unwrap().pop().unwrap();
+    assert_eq!(facts.variant.as_deref(), Some("amer"));
+    assert!(facts.url.ends_with("/.openseat/variants/amer/"));
+
+    // The default's runs keep the default's lists and address.
+    hub.fake.push_run_behaviour(page());
+    let run = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    let run = ended(hub, run.id).await;
+    let rows = outbox(hub, run.id).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].entry.as_str(), rows[0].variant.as_str()),
+        ("viewers", "")
+    );
+    hub.deployer.tick_outbox().await.unwrap();
+    let facts = mail.facts.lock().unwrap().pop().unwrap();
+    assert_eq!(facts.variant, None);
+    assert_eq!(facts.url, "https://report.apps.example.com/");
 }

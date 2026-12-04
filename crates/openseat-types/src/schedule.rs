@@ -517,6 +517,26 @@ fn local_text(at: i64, zone: &TimeZone) -> String {
     }
 }
 
+/// Checks the firings a day of all of a space's schedules together,
+/// `total`, against `limit` (stage 3d, C7): the default's and its
+/// variants' share one budget.
+///
+/// Errors: `schedule.too_frequent`.
+pub fn check_total(total: u32, limit: u32) -> Result<()> {
+    if total > limit {
+        return Err(Error::new(
+            ErrorCode::ScheduleTooFrequent,
+            format!(
+                "the schedules of this space, its own and its variants' together, fire {total} \
+                 times a day; this server allows at most {limit} firings a day for one space \
+                 (`limits.schedule_firings_per_day`)"
+            ),
+        )
+        .with_detail(serde_json::json!({ "limit": limit, "total": total })));
+    }
+    Ok(())
+}
+
 /// An instant in the named zone, as [`Schedule::local_text`] writes it,
 /// or in UTC when the zone is not known.
 pub fn local_text_in(at: i64, zone_name: &str) -> String {
