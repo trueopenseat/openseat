@@ -941,6 +941,27 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The sender of a Hub whose mail settings cannot be used: every mail
+/// fails as a server that cannot be reached would, so that the outbox
+/// keeps its rows and gives them up after a day.
+struct Unusable(String);
+
+impl openseat_types::ports::MailSender for Unusable {
+    fn send<'a>(
+        &'a self,
+        _message: &'a openseat_types::mail::MailMessage,
+    ) -> openseat_types::ports::PortFuture<'a, Result<String, openseat_types::mail::SendError>>
+    {
+        Box::pin(async move {
+            Err(openseat_types::mail::SendError {
+                for_good: false,
+                server: true,
+                message: format!("the mail settings cannot be used: {}", self.0),
+            })
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1111,26 +1132,5 @@ mod tests {
         assert!(err.contains("newer release"), "{err}");
         std::fs::write(layout.layout_version_file(), "soon\n").unwrap();
         assert!(ensure_layout(&layout).is_err());
-    }
-}
-
-/// The sender of a Hub whose mail settings cannot be used: every mail
-/// fails as a server that cannot be reached would, so that the outbox
-/// keeps its rows and gives them up after a day.
-struct Unusable(String);
-
-impl openseat_types::ports::MailSender for Unusable {
-    fn send<'a>(
-        &'a self,
-        _message: &'a openseat_types::mail::MailMessage,
-    ) -> openseat_types::ports::PortFuture<'a, Result<String, openseat_types::mail::SendError>>
-    {
-        Box::pin(async move {
-            Err(openseat_types::mail::SendError {
-                for_good: false,
-                server: true,
-                message: format!("the mail settings cannot be used: {}", self.0),
-            })
-        })
     }
 }
