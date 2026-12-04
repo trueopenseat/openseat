@@ -335,7 +335,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     stage_1_database(&path).await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 11);
+    assert_eq!(SqliteStore::schema_version(), 13);
 
     // Every row is as it was.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
@@ -481,8 +481,20 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     store.insert_user(&without_password).await.unwrap();
     assert_eq!(
         store.user(without_password.id).await.unwrap(),
-        Some(without_password)
+        Some(without_password.clone())
     );
+    // Users of before are numbered in the order they were created; a new
+    // one comes after them.
+    let number = |name: &'static str| {
+        let store = store.clone();
+        async move {
+            let user = store.user_by_name(name).await.unwrap().unwrap();
+            store.user_number(user.id).await.unwrap()
+        }
+    };
+    assert_eq!(number("ada").await, Some(1));
+    assert_eq!(number("bob").await, Some(2));
+    assert_eq!(number("carol").await, Some(3));
     assert_eq!(
         store
             .add_group_member(groups[0].id, openseat_types::id::UserId::new(), NOW)
@@ -501,7 +513,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(applied, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    assert_eq!(applied, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13]);
     let broken = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&pool)
         .await
@@ -566,6 +578,12 @@ async fn a_device_code_that_waits_through_the_fifth_migration_gets_its_network_a
         .await
         .unwrap();
     for sql in [
+        "ALTER TABLE sessions DROP COLUMN signed_in_at",
+        "DROP TABLE user_numbers",
+        "DROP INDEX users_number",
+        "ALTER TABLE users DROP COLUMN number",
+        "ALTER TABLE tokens DROP COLUMN form",
+        "DELETE FROM schema_migrations WHERE number = 13",
         "DROP INDEX sources_follow",
         "ALTER TABLE sources DROP COLUMN follow",
         "ALTER TABLE sources DROP COLUMN tried_commit",
@@ -649,6 +667,12 @@ async fn a_database_of_stage_2a_takes_custom_domains_after_the_sixth_migration()
         .await
         .unwrap();
     for sql in [
+        "ALTER TABLE sessions DROP COLUMN signed_in_at",
+        "DROP TABLE user_numbers",
+        "DROP INDEX users_number",
+        "ALTER TABLE users DROP COLUMN number",
+        "ALTER TABLE tokens DROP COLUMN form",
+        "DELETE FROM schema_migrations WHERE number = 13",
         "DROP INDEX sources_follow",
         "ALTER TABLE sources DROP COLUMN follow",
         "ALTER TABLE sources DROP COLUMN tried_commit",
@@ -777,6 +801,12 @@ async fn a_database_of_milestone_2b2_takes_the_hub_socket_tables_after_the_eight
         .await
         .unwrap();
     for sql in [
+        "ALTER TABLE sessions DROP COLUMN signed_in_at",
+        "DROP TABLE user_numbers",
+        "DROP INDEX users_number",
+        "ALTER TABLE users DROP COLUMN number",
+        "ALTER TABLE tokens DROP COLUMN form",
+        "DELETE FROM schema_migrations WHERE number = 13",
         "DROP INDEX sources_follow",
         "ALTER TABLE sources DROP COLUMN follow",
         "ALTER TABLE sources DROP COLUMN tried_commit",
@@ -832,6 +862,12 @@ async fn a_database_of_stage_2b_takes_the_schedules_after_the_ninth_migration() 
         .await
         .unwrap();
     for sql in [
+        "ALTER TABLE sessions DROP COLUMN signed_in_at",
+        "DROP TABLE user_numbers",
+        "DROP INDEX users_number",
+        "ALTER TABLE users DROP COLUMN number",
+        "ALTER TABLE tokens DROP COLUMN form",
+        "DELETE FROM schema_migrations WHERE number = 13",
         "DROP INDEX sources_follow",
         "ALTER TABLE sources DROP COLUMN follow",
         "ALTER TABLE sources DROP COLUMN tried_commit",
@@ -857,7 +893,7 @@ async fn a_database_of_stage_2b_takes_the_schedules_after_the_ninth_migration() 
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 11);
+    assert_eq!(SqliteStore::schema_version(), 13);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     // No space has a schedule, and every run has no firing.
     assert!(store.list_schedules().await.unwrap().is_empty());
@@ -885,6 +921,12 @@ async fn a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration() {
         .await
         .unwrap();
     for sql in [
+        "ALTER TABLE sessions DROP COLUMN signed_in_at",
+        "DROP TABLE user_numbers",
+        "DROP INDEX users_number",
+        "ALTER TABLE users DROP COLUMN number",
+        "ALTER TABLE tokens DROP COLUMN form",
+        "DELETE FROM schema_migrations WHERE number = 13",
         "DROP INDEX sources_follow",
         "ALTER TABLE sources DROP COLUMN follow",
         "ALTER TABLE sources DROP COLUMN tried_commit",
@@ -912,7 +954,7 @@ async fn a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration() {
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 11);
+    assert_eq!(SqliteStore::schema_version(), 13);
     // Every user gets mail, and no space has settings.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
     assert!(!ada.mail_off);
@@ -952,6 +994,12 @@ async fn a_database_of_milestone_3a2_follows_nothing_after_the_eleventh_migratio
         .await
         .unwrap();
     for sql in [
+        "ALTER TABLE sessions DROP COLUMN signed_in_at",
+        "DROP TABLE user_numbers",
+        "DROP INDEX users_number",
+        "ALTER TABLE users DROP COLUMN number",
+        "ALTER TABLE tokens DROP COLUMN form",
+        "DELETE FROM schema_migrations WHERE number = 13",
         "DROP INDEX sources_follow",
         "ALTER TABLE sources DROP COLUMN follow",
         "ALTER TABLE sources DROP COLUMN tried_commit",

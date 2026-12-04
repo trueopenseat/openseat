@@ -18,6 +18,7 @@ fn session_from(row: &SqliteRow) -> StoreResult<Session> {
         value_hash: get(row, "value_hash")?,
         expires_at: get(row, "expires_at")?,
         last_seen_at: get(row, "last_seen_at")?,
+        signed_in_at: get(row, "signed_in_at")?,
     })
 }
 
@@ -122,8 +123,8 @@ impl SessionRepo for SqliteStore {
         let changed = execute(
             sqlx::query(
                 "INSERT INTO sessions (id, created_at, updated_at, revision, user_id, value_hash,
-                    expires_at, last_seen_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    expires_at, last_seen_at, signed_in_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT (id) DO NOTHING",
             )
             .bind(session.id.to_string())
@@ -133,7 +134,8 @@ impl SessionRepo for SqliteStore {
             .bind(session.user_id.to_string())
             .bind(&session.value_hash)
             .bind(session.expires_at)
-            .bind(session.last_seen_at),
+            .bind(session.last_seen_at)
+            .bind(session.signed_in_at),
             &self.writer,
         )
         .await?;

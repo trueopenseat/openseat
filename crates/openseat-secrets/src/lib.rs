@@ -16,4 +16,7 @@ pub use error::{Error, Result};
 pub use keys::{KEY_LEN, Keys};
 pub use seal::{Sealer, row_binding, secret_binding};
 pub use sign::HmacSigner;
-pub use token::{TOKEN_BYTES, random_token, token_hash, token_hash_matches};
+pub use token::{
+    CONNECT_TOKEN_CHARS, TOKEN_BYTES, random_connect_token, random_token, token_hash,
+    token_hash_matches,
+};

@@ -6,6 +6,7 @@ use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::api::integrations::{ConnectionState, Endpoints, IntegrationKind, Template};
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::sources::FollowStop;
+use openseat_types::api::tokens::TokenForm;
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, GrantId, GroupId,
     InstanceId, IntegrationId, InvalidId, MailId, OutputId, RunId, SessionId, SpaceId, SpaceName,
@@ -390,6 +391,9 @@ pub struct Token {
     pub interactive: bool,
     /// When that person signed in. Set for an interactive token only.
     pub signed_in_at: Option<Millis>,
+    /// The form of its value (stage 3b): `hub`, or `connect` for Posit
+    /// Connect's clients.
+    pub form: TokenForm,
 }
 
 /// The count of failed sign-ins for one account name from one address.
@@ -456,6 +460,10 @@ pub struct Session {
     /// its inactivity period and of its longest life.
     pub expires_at: Millis,
     pub last_seen_at: Millis,
+    /// When its person signed in: set when a sign-in creates the session,
+    /// never changed by its renewal (stage 3b, C30). `None` for a session
+    /// made before migration 13.
+    pub signed_in_at: Option<Millis>,
 }
 
 /// One address of a space: the one made from its name, an alias, or a

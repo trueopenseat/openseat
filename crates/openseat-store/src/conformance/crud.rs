@@ -2852,3 +2852,57 @@ pub async fn content_sessions_of_addresses<S: Store>(store: &S) {
     store.delete_session(signed_in.id).await.unwrap();
     assert_eq!(store.content_session_by_hash("c-host").await.unwrap(), None);
 }
+
+/// Stage 3b: a user's number, a token's form and a session's sign-in time.
+pub async fn user_numbers_token_forms_and_sign_in_times<S: Store>(store: &S) {
+    use openseat_types::api::tokens::TokenForm;
+    let ada = user("ada");
+    let bob = user("bob");
+    store.insert_user(&ada).await.unwrap();
+    store.insert_user(&bob).await.unwrap();
+    let first = store.user_number(ada.id).await.unwrap().unwrap();
+    let second = store.user_number(bob.id).await.unwrap().unwrap();
+    assert!(first >= 1 && second > first, "{first} {second}");
+    assert_eq!(store.user_number(UserId::new()).await.unwrap(), None);
+    // A number is never given again, even after its user is gone.
+    let stored = store.user(bob.id).await.unwrap().unwrap();
+    store.delete_user(bob.id, stored.revision).await.unwrap();
+    let cy = user("cy");
+    store.insert_user(&cy).await.unwrap();
+    let third = store.user_number(cy.id).await.unwrap().unwrap();
+    assert!(third > second, "{third} after {second}");
+    // Inserting the same user again changes nothing of it.
+    store.insert_user(&cy).await.unwrap();
+    assert_eq!(store.user_number(cy.id).await.unwrap(), Some(third));
+
+    let mut connect = token(&ada, "hash-connect");
+    connect.form = TokenForm::Connect;
+    store.insert_token(&connect).await.unwrap();
+    let hub = token(&ada, "hash-hub");
+    store.insert_token(&hub).await.unwrap();
+    assert_eq!(
+        store.token_by_hash("hash-connect").await.unwrap(),
+        Some(connect.clone())
+    );
+    assert_eq!(
+        store.token(hub.id).await.unwrap().map(|t| t.form),
+        Some(TokenForm::Hub)
+    );
+
+    let mut signed_in = session(&ada, "s-ada");
+    signed_in.signed_in_at = Some(T0 - 5);
+    store.insert_session(&signed_in).await.unwrap();
+    store
+        .touch_session(signed_in.id, T0 + 500, T0 + 5000)
+        .await
+        .unwrap();
+    let read = store.session(signed_in.id).await.unwrap().unwrap();
+    assert_eq!(read.signed_in_at, Some(T0 - 5), "a renewal keeps it");
+    let mut old = session(&ada, "s-old");
+    old.signed_in_at = None;
+    store.insert_session(&old).await.unwrap();
+    assert_eq!(
+        store.session(old.id).await.unwrap().unwrap().signed_in_at,
+        None
+    );
+}

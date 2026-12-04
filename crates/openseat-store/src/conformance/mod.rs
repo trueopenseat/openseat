@@ -23,6 +23,7 @@ use openseat_types::id::{
     AddressId, BundleId, ChangeId, DeploymentId, EnvironmentId, GroupId, SessionId, SpaceId,
     TokenId, UserId, VersionId,
 };
+use openseat_types::api::tokens::TokenForm;
 use openseat_types::plan::{Plan, VersionPlan};
 use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
@@ -78,6 +79,7 @@ where
     integrations::self_access_and_approval(&open().await).await;
     crud::deleting_a_space_with_all_it_owns(&open().await).await;
     crud::deleting_a_user(&open().await).await;
+    crud::user_numbers_token_forms_and_sign_in_times(&open().await).await;
     concurrency::one_lease_two_holders(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::a_retry_after_a_conflict_succeeds(&open().await).await;
@@ -181,6 +183,7 @@ pub(crate) fn token(owner: &User, hash: &str) -> Token {
         label: "laptop".to_owned(),
         interactive: false,
         signed_in_at: None,
+        form: TokenForm::Hub,
     }
 }
 
@@ -194,6 +197,7 @@ pub(crate) fn session(owner: &User, value_hash: &str) -> Session {
         value_hash: value_hash.to_owned(),
         expires_at: T0 + 1000,
         last_seen_at: T0,
+        signed_in_at: Some(T0),
     }
 }
 

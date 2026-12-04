@@ -35,11 +35,19 @@ fn user_from(row: &SqliteRow) -> StoreResult<User> {
 
 impl UserRepo for SqliteStore {
     async fn insert_user(&self, user: &User) -> StoreResult<()> {
+        // The next number is taken in the insert's transaction. A repeated
+        // insert uses one up; numbers need not be dense.
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let number: i64 =
+            sqlx::query_scalar("UPDATE user_numbers SET last = last + 1 RETURNING last")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_error)?;
         let done = sqlx::query(
             "INSERT INTO users (id, created_at, updated_at, revision, name, email, role,
                 password_hash, must_change_password, otp_expires_at, disabled, mail_off,
-                email_verified)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                email_verified, number)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(user.id.to_string())
@@ -55,9 +63,11 @@ impl UserRepo for SqliteStore {
         .bind(user.disabled)
         .bind(user.mail_off)
         .bind(user.email_verified)
-        .execute(&self.writer)
+        .bind(number)
+        .execute(&mut *tx)
         .await
         .map_err(map_error)?;
+        tx.commit().await.map_err(map_error)?;
         if done.rows_affected() == 0 {
             return repeated_insert(self.user_on(&self.writer, user.id).await?, user);
         }
@@ -121,6 +131,16 @@ impl UserRepo for SqliteStore {
             revision: user.revision + 1,
             ..user.clone()
         })
+    }
+
+    async fn user_number(&self, id: UserId) -> StoreResult<Option<i64>> {
+        let number: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT number FROM users WHERE id = ?")
+                .bind(id.to_string())
+                .fetch_optional(&self.readers)
+                .await
+                .map_err(map_error)?;
+        Ok(number.flatten())
     }
 
     async fn delete_user(&self, id: UserId, revision: i64) -> StoreResult<()> {
@@ -495,6 +515,7 @@ fn token_from(row: &SqliteRow) -> StoreResult<Token> {
         label: get(row, "label")?,
         interactive: get::<i64>(row, "interactive")? != 0,
         signed_in_at: get(row, "signed_in_at")?,
+        form: parsed(row, "form")?,
     })
 }
 
@@ -515,8 +536,8 @@ impl TokenRepo for SqliteStore {
         let changed = execute(
             sqlx::query(
                 "INSERT INTO tokens (id, created_at, updated_at, revision, user_id, hash, scopes,
-                    expires_at, last_used_at, label, interactive, signed_in_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    expires_at, last_used_at, label, interactive, signed_in_at, form)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT (id) DO NOTHING",
             )
             .bind(token.id.to_string())
@@ -530,7 +551,8 @@ impl TokenRepo for SqliteStore {
             .bind(token.last_used_at)
             .bind(&token.label)
             .bind(i64::from(token.interactive))
-            .bind(token.signed_in_at),
+            .bind(token.signed_in_at)
+            .bind(token.form.as_str()),
             &self.writer,
         )
         .await?;

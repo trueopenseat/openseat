@@ -95,6 +95,9 @@ pub trait UserRepo: Send + Sync {
     fn insert_user(&self, user: &User) -> impl Future<Output = StoreResult<()>> + Send;
     fn user(&self, id: UserId) -> impl Future<Output = StoreResult<Option<User>>> + Send;
     fn user_by_name(&self, name: &str) -> impl Future<Output = StoreResult<Option<User>>> + Send;
+    /// The number of a user (stage 3b): given in order of creation and
+    /// never again. `None` for a user that does not exist.
+    fn user_number(&self, id: UserId) -> impl Future<Output = StoreResult<Option<i64>>> + Send;
     /// All accounts, ordered by name.
     fn list_users(&self) -> impl Future<Output = StoreResult<Vec<User>>> + Send;
     /// Stores `user` if its `revision` is the stored one. Returns the row as

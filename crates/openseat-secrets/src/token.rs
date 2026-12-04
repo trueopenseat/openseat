@@ -24,6 +24,35 @@ pub fn random_token() -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes.as_ref()))
 }
 
+/// The characters of a token of Posit Connect's form.
+const CONNECT_ALPHABET: &[u8; 62] =
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// The length of a token of Posit Connect's form.
+pub const CONNECT_TOKEN_CHARS: usize = 32;
+
+/// A new random value for a token of Posit Connect's form: 32 characters
+/// of `[0-9A-Za-z]`, each drawn uniformly. Random bytes of 248 or more are
+/// discarded and the rest taken modulo 62, so no character is likelier
+/// than another: about 190 bits in all.
+pub fn random_connect_token() -> Result<String> {
+    let mut out = Zeroizing::new(String::with_capacity(CONNECT_TOKEN_CHARS));
+    let mut bytes = Zeroizing::new([0u8; 64]);
+    while out.len() < CONNECT_TOKEN_CHARS {
+        fill_random(bytes.as_mut())?;
+        for &b in bytes.iter() {
+            if out.len() == CONNECT_TOKEN_CHARS {
+                break;
+            }
+            // 248 = 4 × 62: the largest multiple of 62 a byte can hold.
+            if b < 248 {
+                out.push(CONNECT_ALPHABET[usize::from(b % 62)] as char);
+            }
+        }
+    }
+    Ok(out.to_string())
+}
+
 /// The form of a token that is stored: its SHA-256 in lower-case hex.
 /// A plain hash is enough because a token has 256 random bits.
 pub fn token_hash(token: &str) -> String {
@@ -61,6 +90,27 @@ mod tests {
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         );
         assert_eq!(URL_SAFE_NO_PAD.decode(&t).unwrap().len(), TOKEN_BYTES);
+    }
+
+    #[test]
+    fn a_connect_token_is_32_letters_and_digits_drawn_evenly() {
+        let mut counts = [0u32; 62];
+        let mut seen = HashSet::new();
+        for _ in 0..4000 {
+            let t = random_connect_token().unwrap();
+            assert_eq!(t.len(), CONNECT_TOKEN_CHARS);
+            assert!(t.bytes().all(|b| b.is_ascii_alphanumeric()), "{t}");
+            for b in t.bytes() {
+                let at = CONNECT_ALPHABET.iter().position(|&c| c == b).unwrap();
+                counts[at] += 1;
+            }
+            assert!(seen.insert(t));
+        }
+        // 128000 characters: about 2065 of each. A character that the
+        // modulo favoured would be far off.
+        for (i, n) in counts.iter().enumerate() {
+            assert!((1700..2450).contains(n), "character {i} appeared {n} times");
+        }
     }
 
     #[test]
