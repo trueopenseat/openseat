@@ -378,7 +378,7 @@ the render. They run inside the run's sandbox, as the render does.
 
 ### `static`
 
-*   **Detects:** `index.html` at the top of the bundle, and no lockfile.
+*   **Detects:** `index.html` at the top of the bundle, and neither a lockfile nor code (`requirements.txt`, `pyproject.toml`, `main.py`, `app.py`, `app.R` and the like).
     Every other type that fits is offered first.
 *   **Needs:** the page `index` names, inside `directory`, as a regular
     file of the bundle. Without it: `plan.invalid_project_file`.

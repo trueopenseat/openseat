@@ -28,7 +28,7 @@ At the end of this page is a list of what was tested and what was not.
 | `script-bash` | `main.sh` and no lockfile | runs the script with `/bin/bash` | no |
 | `quarto` | `_quarto.yml`, or a `.qmd` file | `quarto render` to HTML | yes |
 | `rmarkdown` | `renv.lock` and a `.Rmd` file | `rmarkdown::render` to HTML | yes |
-| `static` | `index.html` and no lockfile, below every other type | copies `directory` into the output | yes |
+| `static` | `index.html` and neither a lockfile nor code, below every other type | copies `directory` into the output | yes |
 
 [content-types.md](./content-types.md#job-types) says what each needs.
 `quarto` and `rmarkdown` need tools the operator installs; see
