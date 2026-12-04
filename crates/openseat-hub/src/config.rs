@@ -137,6 +137,8 @@ pub fn auth_config(config: &HubConfig) -> AuthConfig {
     auth.max_stale = config.access.max_stale.as_std();
     auth.local = config.auth.local;
     auth.session_max = config.auth.session_max.as_std();
+    auth.token_max_lifetime = config.auth.token_max_lifetime.as_std();
+    auth.connect_tokens = config.extensions.connect.enabled;
     auth.providers = config
         .auth
         .providers

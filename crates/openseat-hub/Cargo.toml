@@ -21,6 +21,7 @@ openseat-proxy.workspace = true
 openseat-deploy.workspace = true
 openseat-integrations.workspace = true
 openseat-mail.workspace = true
+openseat-ext-connect = { workspace = true, features = ["server"] }
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true

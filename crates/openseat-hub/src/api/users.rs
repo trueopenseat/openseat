@@ -33,8 +33,10 @@ pub async fn user_out(app: &App, user: model::User, otp: Option<String>) -> ApiR
     let groups = app.store.list_groups_of_user(user.id).await?;
     let mut groups: Vec<String> = groups.into_iter().map(|g| g.name).collect();
     groups.sort();
+    let number = app.store.user_number(user.id).await?;
     Ok(User {
         id: user.id,
+        number,
         name: user.name,
         email: user.email,
         role: role_out(user.role),

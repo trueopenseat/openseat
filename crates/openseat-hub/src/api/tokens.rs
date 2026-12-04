@@ -9,7 +9,7 @@ use axum::response::Response;
 use openseat_auth::token::NewToken;
 use openseat_store::model;
 use openseat_store::repo::UserRepo;
-use openseat_types::api::tokens::{CreateToken, Token, TokenListQuery, TokenScope};
+use openseat_types::api::tokens::{CreateToken, Token, TokenForm, TokenListQuery, TokenScope};
 use openseat_types::api::{Page, Timestamp};
 use openseat_types::id::TokenId;
 use std::sync::Arc;
@@ -29,6 +29,7 @@ fn token_out(token: model::Token, user: String, value: Option<String>) -> Token 
         last_used_at: token.last_used_at.map(Timestamp::from_millis),
         created_at: Timestamp::from_millis(token.created_at),
         value,
+        form: token.form,
     }
 }
 
@@ -72,6 +73,9 @@ pub async fn create(
     Json(body): Json<CreateToken>,
 ) -> ApiResult<Response> {
     caller.p.require_token_management()?;
+    if body.form == TokenForm::Connect {
+        return create_connect(&app, &caller, body).await;
+    }
     if body.scopes.is_empty() {
         return Err(invalid(
             "Give the token at least one scope: `read`, `deploy`, `deploy:<space>`, `run`, \
@@ -101,6 +105,31 @@ pub async fn create(
         )
         .await?;
     let owner = user_name(&app, issued.token.user_id).await;
+    Ok(created(&token_out(issued.token, owner, Some(issued.value))))
+}
+
+/// A token of Posit Connect's form, for the caller only, by a token from a
+/// recent `openseat login` (§7).
+async fn create_connect(app: &App, caller: &Caller, body: CreateToken) -> ApiResult<Response> {
+    if body.user.is_some() {
+        return Err(invalid(
+            "A token for Posit Connect's clients can only be made for yourself; leave out `user`.",
+        ));
+    }
+    let issued = app
+        .auth
+        .create_connect_token(
+            &caller.p,
+            NewToken {
+                label: body.label,
+                scopes: body.scopes,
+                expires_at: body.expires_at.map(Timestamp::as_millis),
+                user: None,
+            },
+            |p, now| p.require_recent_sign_in(now),
+        )
+        .await?;
+    let owner = user_name(app, issued.token.user_id).await;
     Ok(created(&token_out(issued.token, owner, Some(issued.value))))
 }
 

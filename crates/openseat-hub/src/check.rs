@@ -499,6 +499,16 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
         )
     );
 
+    let _ = writeln!(
+        out,
+        "  Posit Connect extension: {}",
+        if config.extensions.connect.enabled {
+            "on, under /__api__"
+        } else {
+            "off"
+        }
+    );
+
     let _ = writeln!(out, "listener:");
     let listed = std::sync::Arc::new(crate::certs::Certificates::read(config));
     match listener::tls_config(config, &listed) {

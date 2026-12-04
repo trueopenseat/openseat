@@ -3,6 +3,7 @@
 //! resource, and a policy that forbids both.
 
 pub mod account;
+pub mod connect_tokens;
 pub mod authorize;
 pub mod consent;
 pub mod device;
@@ -54,6 +55,9 @@ pub fn routes() -> Router<Arc<App>> {
         .route(account::DECLINE_ROUTE, post(account::decline))
         .route(account::DISCONNECT_ROUTE, post(account::disconnect))
         .route(account::MAIL_ROUTE, post(account::mail))
+        .route(connect_tokens::NEW_ROUTE, get(connect_tokens::new))
+        .route(connect_tokens::CREATE_ROUTE, post(connect_tokens::create))
+        .route(connect_tokens::REVOKE_ROUTE, post(connect_tokens::revoke))
         .route(consent::CONNECT_ROUTE, get(consent::show))
         .route(consent::CONSENT_ROUTE, post(consent::decide))
         .route(consent::WITHDRAW_ROUTE, post(consent::withdraw))

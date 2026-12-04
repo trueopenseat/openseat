@@ -7,7 +7,7 @@
 //! collaborator who was removed would keep reading until they hung up.
 
 use super::sse::{self, Sender};
-use super::{ApiResult, Caller, Ctx, Role, space_by_id_for};
+use super::{Again, ApiResult, Caller, Role, space_by_id_for};
 use crate::state::App;
 use axum::response::Response;
 use openseat_types::api::tokens::Needed;
@@ -92,11 +92,11 @@ impl Drop for FollowSlot {
 /// longer read the space as a collaborator. A database that does not
 /// answer ends the stream too: nothing can be vouched for, and the client
 /// connects again.
-async fn until_revoked(app: Arc<App>, token: String, ctx: Ctx, space: SpaceId) {
+async fn until_revoked(app: Arc<App>, again: Again, space: SpaceId) {
     let every = recheck_interval(&app);
     loop {
         tokio::time::sleep(every).await;
-        let Ok(p) = app.auth.authenticate_bearer(&token, Some(ctx.client)).await else {
+        let Ok(p) = again.run(&app).await else {
             return;
         };
         let allowed = space_by_id_for(&app, &p, space, Role::Collaborator, Needed::Read, "space");
@@ -122,12 +122,7 @@ where
     Fut: Future<Output = ()> + Send + 'static,
 {
     let slot = app.follows.open(caller.user_id())?;
-    let stop = until_revoked(
-        Arc::clone(app),
-        caller.token.clone(),
-        caller.ctx.clone(),
-        space,
-    );
+    let stop = until_revoked(Arc::clone(app), caller.again_later(), space);
     Ok(sse::stream_until(stop, slot, produce))
 }
 

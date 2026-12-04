@@ -29,6 +29,6 @@ pub mod settings;
 pub mod users;
 
 #[cfg(feature = "server")]
-pub use inner::InnerApi;
+pub use inner::{InnerApi, InnerFuture};
 #[cfg(feature = "server")]
 pub use router::{ServerInfo, route_label, routes};

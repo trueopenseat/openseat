@@ -1,0 +1,214 @@
+//! The extensions of the Hub host: the Posit Connect extension's routes
+//! under `/__api__`, the client they act through, and the list of routes
+//! that client may reach (stage 3b §1, §7 "Inner routes").
+//!
+//! The extension holds no store, no authentication and no other part of
+//! the Hub: it sends requests to the Hub's API with the caller's token
+//! (C2). Each such request carries an [`InnerMark`], which only
+//! [`InnerClient`] makes, and the Hub admits a marked request only to the
+//! routes of [`INNER_ROUTES`], whatever its token.
+
+use crate::api::{Ctx, error_response};
+use crate::state::App;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{self, Response};
+use axum::middleware::Next;
+use openseat_ext_connect::{InnerApi, InnerFuture, ServerInfo};
+use openseat_types::api::{self as types, Route};
+use openseat_types::event::{Event, EventSink};
+use openseat_types::id::{TokenId, UserId};
+use openseat_types::{Error, ErrorCode};
+use std::sync::{Arc, Mutex};
+use tower::ServiceExt;
+
+/// The name of the Posit Connect extension, in its audit records.
+pub const CONNECT: &str = "connect";
+
+/// The mark of a request an extension sends to the Hub's API. The
+/// extension's crate has no way to make it.
+#[derive(Clone, Debug)]
+pub struct InnerMark {
+    /// The extension's name.
+    pub extension: &'static str,
+    /// Filled in when the request's token is taken, for its audit record.
+    pub caller: Arc<Mutex<Option<(UserId, Option<TokenId>)>>>,
+}
+
+/// The routes a marked request may reach (§7, "Inner routes").
+pub const INNER_ROUTES: [Route; 11] = [
+    types::users::ME,
+    types::interpreters::LIST,
+    types::spaces::LIST,
+    types::spaces::CREATE,
+    types::spaces::UPDATE,
+    types::secrets::LIST,
+    types::secrets::BATCH,
+    types::foreign_bundles::UPLOAD,
+    types::deployments::CREATE,
+    types::deployments::GET,
+    types::deployments::LOG,
+];
+
+/// Whether `path` is of the template `template`: the same segments, where
+/// a `{…}` segment of the template is any one non-empty segment.
+fn matches(template: &str, path: &str) -> bool {
+    let mut t = template.split('/');
+    let mut p = path.split('/');
+    loop {
+        match (t.next(), p.next()) {
+            (None, None) => return true,
+            (Some(t), Some(p)) => {
+                let any = t.starts_with('{') && t.ends_with('}');
+                if !(if any { !p.is_empty() } else { t == p }) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// The inner route a request is of, if any.
+pub fn inner_route(method: &http::Method, path: &str) -> Option<&'static Route> {
+    INNER_ROUTES
+        .iter()
+        .find(|r| r.method.as_str() == method.as_str() && matches(r.path, path))
+}
+
+/// The gate of the Hub's API: a marked request reaches only the inner
+/// routes; any other is `403` `auth.forbidden`. Each marked request leaves
+/// an audit record with the extension, the operation, the client's
+/// address, the request id and the token's id.
+pub async fn gate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response<Body> {
+    let Some(mark) = request.extensions().get::<InnerMark>().cloned() else {
+        return next.run(request).await;
+    };
+    let ctx = request.extensions().get::<Ctx>().cloned();
+    let method = request.method().clone();
+    let route = inner_route(&method, request.uri().path());
+    let response = match route {
+        Some(_) => next.run(request).await,
+        None => error_response(
+            Error::new(
+                ErrorCode::AuthForbidden,
+                "An extension may not make this request of the Hub's API.",
+            )
+            .into(),
+            None,
+        ),
+    };
+    let caller = mark.caller.lock().map(|c| *c).unwrap_or(None);
+    let operation = match route {
+        Some(r) => format!("{} {}", r.method, r.path),
+        None => format!("{method} (not an inner route)"),
+    };
+    let mut event = Event::new("extension.request", crate::state::now_ms()).detail(
+        serde_json::json!({
+            "extension": mark.extension,
+            "operation": operation,
+            "status": response.status().as_u16(),
+            "token": caller.and_then(|(_, t)| t).map(|t| t.to_string()),
+            "request_id": ctx.as_ref().map(|c| c.request_id.clone()),
+        }),
+    );
+    match caller {
+        Some((user, _)) => event = event.actor(user, ctx.as_ref().map(|c| c.client)),
+        None => event.source_addr = ctx.as_ref().map(|c| c.client),
+    }
+    app.events.record(event);
+    response
+}
+
+/// The Hub's API inside the process, as the extension's routes see it.
+pub struct InnerClient {
+    router: Router,
+    extension: &'static str,
+}
+
+impl InnerApi for InnerClient {
+    fn call<'a>(
+        &'a self,
+        outer: &'a http::Extensions,
+        mut request: Request<Body>,
+    ) -> InnerFuture<'a> {
+        Box::pin(async move {
+            // The publisher's address and the request id, so that limits
+            // and audit records name them and not the Hub.
+            if let Some(ctx) = outer.get::<Ctx>() {
+                request.extensions_mut().insert(ctx.clone());
+            }
+            request.extensions_mut().insert(InnerMark {
+                extension: self.extension,
+                caller: Arc::default(),
+            });
+            match self.router.clone().oneshot(request).await {
+                Ok(response) => response,
+                Err(never) => match never {},
+            }
+        })
+    }
+}
+
+/// The Hub host's router with the extensions the configuration turns on.
+/// `api` is the Hub's API and pages, with the gate.
+pub fn mount(app: &App, api: Router) -> Router {
+    if !app.config.extensions.connect.enabled {
+        return api;
+    }
+    let client = Arc::new(InnerClient {
+        router: api.clone(),
+        extension: CONNECT,
+    });
+    let info = ServerInfo {
+        hub_version: env!("CARGO_PKG_VERSION").to_owned(),
+        public_spaces: true,
+    };
+    let metrics = app.metrics.clone();
+    let connect = openseat_ext_connect::routes(client, info).layer(axum::middleware::from_fn(
+        move |request: Request, next: Next| {
+            let metrics = metrics.clone();
+            async move {
+                let label =
+                    openseat_ext_connect::route_label(request.method(), request.uri().path());
+                let response = next.run(request).await;
+                if let Some(metrics) = &metrics {
+                    metrics.connect_request(label, response.status().as_u16());
+                }
+                response
+            }
+        },
+    ));
+    api.merge(connect)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_inner_routes_are_admitted() {
+        let get = http::Method::GET;
+        let post = http::Method::POST;
+        assert!(inner_route(&get, "/api/v1/users/me").is_some());
+        assert!(inner_route(&get, "/api/v1/deployments/abc/log").is_some());
+        assert!(inner_route(&post, "/api/v1/spaces/s1/foreign-bundles").is_some());
+        assert!(inner_route(&http::Method::PATCH, "/api/v1/spaces/s1").is_some());
+        for (method, path) in [
+            (get.clone(), "/api/v1/tokens"),
+            (post.clone(), "/api/v1/tokens"),
+            (post.clone(), "/api/v1/spaces/s1/runs"),
+            (http::Method::PUT, "/api/v1/spaces/s1/access"),
+            (http::Method::DELETE, "/api/v1/spaces/s1"),
+            (get.clone(), "/api/v1/spaces/s1"),
+            (get.clone(), "/api/v1/users/me/"),
+            (get.clone(), "/api/v1/spaces//secrets"),
+            (get.clone(), "/api/v1/users"),
+            (get.clone(), "/auth/account"),
+            (get, "/api/v1/deployments/a/log/x"),
+        ] {
+            assert!(inner_route(&method, path).is_none(), "{method} {path}");
+        }
+    }
+}

@@ -174,9 +174,41 @@ pub struct Caller {
     /// The token the request came with, for a stream that outlives the
     /// request to check again. It goes nowhere else.
     token: String,
+    /// Whether the request is an extension's (`crate::ext::InnerMark`).
+    inner: bool,
+}
+
+/// What it takes to authenticate a caller again, later, as its request
+/// was: for a stream that outlives the request.
+pub struct Again {
+    token: String,
+    inner: bool,
+    client: IpAddr,
+}
+
+impl Again {
+    pub async fn run(&self, app: &App) -> openseat_types::Result<Principal> {
+        if self.inner {
+            app.auth
+                .authenticate_key(&self.token, true, Some(self.client))
+                .await
+        } else {
+            app.auth
+                .authenticate_bearer(&self.token, Some(self.client))
+                .await
+        }
+    }
 }
 
 impl Caller {
+    pub fn again_later(&self) -> Again {
+        Again {
+            token: self.token.clone(),
+            inner: self.inner,
+            client: self.ctx.client,
+        }
+    }
+
     pub fn user_id(&self) -> UserId {
         self.p.user.id
     }
@@ -271,14 +303,50 @@ async fn authenticated<'a>(
     Ok((p, token))
 }
 
+/// The same for a request of an extension (`crate::ext`): its token may
+/// also be of Posit Connect's form, which no other request may carry.
+async fn authenticated_inner<'a>(
+    app: &App,
+    headers: &'a HeaderMap,
+    ctx: &Ctx,
+) -> ApiResult<(Principal, &'a str)> {
+    let Some(token) = bearer(headers) else {
+        return Err(Error::new(
+            ErrorCode::AuthInvalidCredentials,
+            "The request carries no token.",
+        )
+        .into());
+    };
+    let p = app
+        .auth
+        .authenticate_key(token, true, Some(ctx.client))
+        .await?;
+    Ok((p, token))
+}
+
 impl FromRequestParts<Arc<App>> for Caller {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> ApiResult<Self> {
         let ctx = ctx_of(parts);
-        let (p, token) = authenticated(app, &parts.headers, &ctx).await?;
+        let inner = parts.extensions.get::<crate::ext::InnerMark>().is_some();
+        let (p, token) = match parts.extensions.get::<crate::ext::InnerMark>() {
+            Some(mark) => {
+                let found = authenticated_inner(app, &parts.headers, &ctx).await?;
+                if let Ok(mut caller) = mark.caller.lock() {
+                    *caller = Some((found.0.user.id, found.0.token));
+                }
+                found
+            }
+            None => authenticated(app, &parts.headers, &ctx).await?,
+        };
         let token = token.to_owned();
-        Ok(Caller { p, ctx, token })
+        Ok(Caller {
+            p,
+            ctx,
+            token,
+            inner,
+        })
     }
 }
 
@@ -642,9 +710,15 @@ pub fn router(app: Arc<App>) -> Router {
             )),
         )
         .layer(DefaultBodyLimit::max(MAX_JSON_BYTES));
-    api.merge(crate::web::routes())
+    let hub = api
+        .merge(crate::web::routes())
         .fallback(unrouted)
-        .with_state(app)
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&app),
+            crate::ext::gate,
+        ))
+        .with_state(Arc::clone(&app));
+    crate::ext::mount(&app, hub)
 }
 
 #[cfg(test)]
