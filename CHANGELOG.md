@@ -1095,6 +1095,9 @@ Departures from the design, where it was silent or simpler was safer:
   its lock, keeps one with a deployment not over, an unexpired or claimed
   archive, or an upload under way, and reports a space it cannot delete
   and goes on with the others.
+- `docs/upgrade.md` says that a client of an earlier release cannot read a
+  space without a type (`kind` empty) or a deployment without a bundle
+  (`bundle_id` null, state `converting`): upgrade the client with the Hub.
 
 ### Stage 3a, milestone 3: following a branch
 
