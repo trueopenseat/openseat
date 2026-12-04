@@ -187,7 +187,13 @@ fn check_field(index: usize, field: &str) -> Result<()> {
                     "the {name} field `{field}` has the range `{base}` with more than two ends"
                 )));
             }
-            let (a, b) = (value_of(index, from, field)?, value_of(index, to, field)?);
+            let (a, mut b) = (value_of(index, from, field)?, value_of(index, to, field)?);
+            // Sunday is 7 at the end of a range, as the library reads it,
+            // so that `sat-sun` and `mon-sun` run forwards; `sun-sun` is
+            // Sunday alone.
+            if index == 4 && to.eq_ignore_ascii_case("sun") && !from.eq_ignore_ascii_case("sun") {
+                b = 7;
+            }
             if a > b {
                 return Err(invalid(format!(
                     "the {name} field `{field}` has the range `{base}`, which runs backwards"

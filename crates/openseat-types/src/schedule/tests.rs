@@ -649,6 +649,26 @@ fn names_and_numbers_of_days_and_months_mean_the_same() {
             "{same}"
         );
     }
+    // Sunday ends a range as 7, as the library reads it.
+    let all_days = schedule("0 7 * * *", "UTC");
+    for (fields, same) in [
+        ("0 7 * * sat-sun", "0 7 * * 0,6"),
+        ("0 7 * * SAT-SUN", "0 7 * * 6-7"),
+        ("0 7 * * fri-sun", "0 7 * * 5-7"),
+        ("0 7 * * mon-sun", "0 7 * * 1-7"),
+        ("0 7 * * sun-sat", "0 7 * * 0-6"),
+        ("0 7 * * sun-sun", "0 7 * * 0"),
+    ] {
+        assert_eq!(
+            schedule(fields, "UTC").firings_between(start, start + 30 * 86_400_000, 100),
+            schedule(same, "UTC").firings_between(start, start + 30 * 86_400_000, 100),
+            "{fields}"
+        );
+    }
+    assert_eq!(
+        schedule("0 7 * * mon-sun", "UTC").firings_between(start, start + 30 * 86_400_000, 100),
+        all_days.firings_between(start, start + 30 * 86_400_000, 100),
+    );
     let months = schedule("0 7 1 jan,Jul *", "UTC");
     assert_eq!(
         months
