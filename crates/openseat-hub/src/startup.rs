@@ -463,7 +463,7 @@ pub async fn build_with_clocks(
             sender,
             recipients: Arc::new(
                 openseat_auth::recipients::StoreRecipients::new(Arc::new(store.clone()))
-                    .with_unverified(config.email.unverified_addresses),
+                    .with_unverified(!config.email.verified_addresses_only),
             ),
             compose: Arc::new(openseat_mail::compose),
             compose_follow: Arc::new(openseat_mail::compose_follow_failed),

@@ -205,8 +205,9 @@ What happens, and what the test checks:
     switched mail off. The address of an existing account linked to no
     provider, which an administrator set, counts as verified; that of an
     account linked to a provider does not, since the provider was not
-    asked, so such users get no mail until an administrator sets their
-    address again or the operator sets `email.unverified_addresses`. The
+    asked. That matters only with `email.verified_addresses_only = true`:
+    such users then get no mail until an administrator sets their address
+    again. The
     store's
     tests apply it to a database of milestone 3a.1
     (`a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration`).

@@ -22,7 +22,7 @@ fn config(port: u16, encryption: MailEncryption, sign_in: bool) -> EmailConfig {
         password_file: None,
         from: Some("Open Seat Hub <hub@example.com>".into()),
         allowed_domains: vec![],
-        unverified_addresses: false,
+        verified_addresses_only: false,
     }
 }
 

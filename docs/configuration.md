@@ -430,20 +430,22 @@ The mail server, for mail about runs. Without `host`, mail is off. See
 | `password_file` | absolute path | unset | A file that holds the password on one line, readable by its owner alone (the Hub's user or root). Read at start; never logged. Needs `username`. |
 | `from` | address, or `Name <address>` | required with `host` | The sender. |
 | `allowed_domains` | list of domains | `[]` | Domains, in lower case, to which mail may go at addresses a space lists. A subdomain is not included. |
-| `unverified_addresses` | boolean | `false` | Whether users are mailed at addresses their sign-in provider did not say it verified. |
+| `verified_addresses_only` | boolean | `false` | Whether users are mailed only at addresses their sign-in provider said it verified, or an administrator set. |
 
 A setting that cannot be used (a missing password file, a certificate file
 that holds no certificate) means no mail is sent; the Hub starts all the
 same and `openseat-hub check` reports it as a problem.
 
-A user is mailed at their own address only when it is verified: their
-sign-in provider sent `email_verified: true` with it when the account was
-made, or an administrator set it. Some providers never send that claim
-(many plain OAuth 2.0 services, and OIDC providers configured not to), and
-their users then get no mail. `openseat-hub check` says how many enabled
-accounts have an address that is not verified. Set `unverified_addresses =
-true` only if you trust the provider's addresses: an address nobody
-checked may be someone else's.
+By default a user is mailed at the address of their account, whoever
+stated it. An address is verified when the sign-in provider sent
+`email_verified: true` with it when the account was made, or when an
+administrator set it. Set `verified_addresses_only = true` when the
+provider lets people state their own address: an address nobody checked
+may be someone else's, and a publisher could point the Hub's mail at it.
+Some providers never send that claim (many plain OAuth 2.0 services, and
+OIDC providers configured not to); with the rule on, their users get no
+mail. `openseat-hub check` says how many enabled accounts have an address
+that is not verified.
 
 ## `[retention]`
 

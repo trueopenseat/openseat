@@ -312,18 +312,18 @@ async fn check_mail(out: &mut String, config: &HubConfig, problems: &mut u32) {
     let database = config::layout(config).database();
     match openseat_store::sqlite::SqliteStore::count_unverified_addresses(&database).await {
         Ok(0) => {}
-        Ok(count) if email.unverified_addresses => {
+        Ok(count) if !email.verified_addresses_only => {
             let _ = writeln!(
                 out,
                 "  {count} enabled accounts have an address their provider did not say it \
-                 verified; they are mailed (`email.unverified_addresses = true`)"
+                 verified; they are mailed (`email.verified_addresses_only = false`)"
             );
         }
         Ok(count) => {
             let _ = writeln!(
                 out,
                 "  NOTE: {count} enabled accounts have an address their provider did not say it \
-                 verified, and get no mail; set `email.unverified_addresses = true` to mail them \
+                 verified, and get no mail (`email.verified_addresses_only = true`) \
                  (see docs/mail.md)"
             );
         }

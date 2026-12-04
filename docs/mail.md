@@ -30,7 +30,7 @@ allowed_domains = ["example.com"]
 | `username`, `password_file` | unset | Signing in, if the server needs it. The two go together. |
 | `from` | required with `host` | The sender: `hub@example.com` or `Name <hub@example.com>`. |
 | `allowed_domains` | `[]` | Domains to which mail may go at addresses a space lists. |
-| `unverified_addresses` | `false` | Whether users are mailed at addresses their sign-in provider did not say it verified. |
+| `verified_addresses_only` | `false` | Whether users are mailed only at addresses their sign-in provider said it verified, or an administrator set. |
 
 *   With `tls` and `starttls` the server's certificate and name are always
     checked, against the system's certificates or, with `ca_file`, against
@@ -152,12 +152,12 @@ sends the outbox's mail and works out who each entry names when it sends,
 not when the run ended. A person removed from the space in between gets
 nothing.
 
-*   Only enabled accounts that have a verified email address and have not
-    switched mail off are mailed. An address is verified when the sign-in
-    provider sent `email_verified: true` with it when the account was made,
-    or when an administrator set it. Some providers never send that claim;
-    their users get no mail unless the operator sets
-    `email.unverified_addresses = true`. `openseat-hub check` says how many
+*   Only enabled accounts that have an email address and have not
+    switched mail off are mailed. With `email.verified_addresses_only =
+    true`, only at a verified address: one the sign-in provider sent
+    `email_verified: true` with when the account was made, or one an
+    administrator set. Some providers never send that claim; with the rule
+    on, their users get no mail. `openseat-hub check` says how many
     enabled accounts have an address that is not verified.
 *   A person gets one mail per run, whichever entries name them.
 *   A listed address is checked against `email.allowed_domains` again: an
