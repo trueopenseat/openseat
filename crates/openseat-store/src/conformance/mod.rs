@@ -56,6 +56,9 @@ where
     crud::bundles_and_deployments(&open().await).await;
     crud::changes(&open().await).await;
     crud::versions(&open().await).await;
+    crud::typeless_spaces_and_external_names(&open().await).await;
+    crud::foreign_bundles(&open().await).await;
+    crud::secrets_changed_together(&open().await).await;
     runs::runs(&open().await).await;
     runs::outputs_and_the_pointer(&open().await).await;
     runs::an_old_run_never_replaces_newer_output(&open().await).await;
@@ -96,6 +99,8 @@ where
     concurrency::attempts_at_one_moment_pass_only_while_free(&open().await).await;
     concurrency::every_secret_change_raises_the_revision(&open().await).await;
     concurrency::two_schedulers_one_firing(&open().await).await;
+    concurrency::one_external_name_claimed_by_many(&open().await).await;
+    concurrency::one_held_bundle_under_many_uploads(&open().await).await;
 }
 
 pub(crate) const T0: i64 = 1_800_000_000_000;
@@ -128,6 +133,7 @@ pub(crate) fn space(name: &str, owner: &User) -> Space {
         content_type: "fastapi".to_owned(),
         kind: SpaceKind::Service,
         title: None,
+        external: None,
         owner_id: owner.id,
         visibility: Visibility::Private,
         settings: SpaceSettings::default(),
@@ -290,7 +296,9 @@ pub(crate) fn deployment(of: &Bundle, by: &User) -> Deployment {
         updated_at: T0,
         revision: 1,
         space_id: of.space_id,
-        bundle_id: of.id,
+        bundle_id: Some(of.id),
+        foreign_bundle_id: None,
+        keep_settings: false,
         user_id: by.id,
         state: DeploymentState::Queued,
         error_code: None,

@@ -86,7 +86,7 @@ name the same variable, the higher one wins.
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `name` | text | none, required | The space's name. It is also its address: `<name>.<content domain>`. A DNS label. The names `www`, `api`, `admin`, `hub` and `s` are reserved. |
-| `type` | text | none, required | The content type, for example `fastapi`. It is always explicit; a deployment never guesses it. A space keeps its type: deploying another type to it fails with `deploy.type_mismatch`. |
+| `type` | text | none, required | The content type, for example `fastapi`. It is always explicit; a deployment never guesses it. A space keeps its type: deploying another type to it fails with `deploy.type_mismatch`. A space made through the API without a type takes the type of its first deployment. |
 | `title` | text | unset | A title for people. |
 
 ## `[runtime]`
@@ -195,6 +195,15 @@ next deployment, which takes it from this table.
 A job does not use `[capacity]` or `[session]`. `[launch] command` is
 refused for a job. `[launch] env` and `[resources]` apply to its runs.
 
+## `[compat]`
+
+For content moved from another program (stage 3b). Read and stored with
+the space's settings; nothing acts on it yet.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `connect_identity` | boolean | `false` | Whether the space wants the signed-in person's identity in the headers Posit Connect sends. Stored only in this release. |
+
 ## `[access]`
 
 | Key | Type | Default | Meaning |
@@ -226,3 +235,7 @@ change fails with `settings.new_spec_not_ready` and the old instances keep
 serving.
 
 The next `openseat deploy` applies the project file again.
+`openseat deploy --keep-settings` deploys the new version with the space's
+settings as they are, and leaves out the project file's tables of space
+settings. On a space without an active version there is nothing to keep,
+and the project file's settings are taken.

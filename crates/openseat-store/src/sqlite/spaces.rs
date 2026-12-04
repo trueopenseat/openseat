@@ -5,7 +5,7 @@ use super::{
     repeated_insert, word,
 };
 use crate::model::{
-    AccessRule, Millis, Principal, Secret, SecretChange, Space, SpaceKind, SpaceRole,
+    AccessRule, External, Millis, Principal, Secret, SecretChange, Space, SpaceKind, SpaceRole,
 };
 use crate::repo::{AccessRepo, SpaceRepo, StoreError, StoreResult};
 use openseat_types::id::{AddressId, EventId, SpaceId, UserId};
@@ -20,8 +20,19 @@ fn visibility_text(v: Visibility) -> &'static str {
     }
 }
 
+/// The stored kind: the empty text while the space has no type.
+pub(super) fn kind_text(space: &Space) -> &'static str {
+    if space.has_type() {
+        space.kind.as_str()
+    } else {
+        ""
+    }
+}
+
 fn space_from(row: &SqliteRow) -> StoreResult<Space> {
     let kind: String = get(row, "kind")?;
+    let external_name: Option<String> = get(row, "external_name")?;
+    let external_id: Option<i64> = get(row, "external_id")?;
     let visibility: String = get(row, "visibility")?;
     let settings: String = get(row, "settings")?;
     Ok(Space {
@@ -31,8 +42,16 @@ fn space_from(row: &SqliteRow) -> StoreResult<Space> {
         revision: get(row, "revision")?,
         name: parsed(row, "name")?,
         content_type: get(row, "type")?,
-        kind: SpaceKind::parse(&kind).ok_or_else(|| corrupt("kind", &kind))?,
+        kind: if kind.is_empty() {
+            SpaceKind::Service
+        } else {
+            SpaceKind::parse(&kind).ok_or_else(|| corrupt("kind", &kind))?
+        },
         title: get(row, "title")?,
+        external: match (external_name, external_id) {
+            (Some(name), Some(id)) => Some(External { name, id }),
+            _ => None,
+        },
         owner_id: parsed(row, "owner_id")?,
         visibility: match visibility.as_str() {
             "private" => Visibility::Private,
@@ -63,7 +82,7 @@ pub(super) fn update_query(space: &Space) -> super::Query<'static> {
     .bind(space.updated_at)
     .bind(space.name.to_string())
     .bind(space.content_type.clone())
-    .bind(space.kind.as_str())
+    .bind(kind_text(space))
     .bind(space.title.clone())
     .bind(space.owner_id.to_string())
     .bind(visibility_text(space.visibility))
@@ -76,10 +95,54 @@ pub(super) fn update_query(space: &Space) -> super::Query<'static> {
 impl SpaceRepo for SqliteStore {
     async fn insert_space(&self, space: &Space) -> StoreResult<()> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let stored: Option<i64> = sqlx::query_scalar("SELECT revision FROM spaces WHERE id = ?")
+            .bind(space.id.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        if stored.is_some() {
+            drop(tx);
+            let stored = self.space_on(&self.writer, space.id).await?;
+            // The external number is the store's; a repeat cannot know it.
+            let mut given = space.clone();
+            if let (Some(given), Some(stored)) = (
+                given.external.as_mut(),
+                stored.as_ref().and_then(|s| s.external.as_ref()),
+            ) {
+                given.id = stored.id;
+            }
+            return repeated_insert(stored, &given);
+        }
+        let external = match &space.external {
+            None => None,
+            Some(external) => {
+                if !external.name.is_empty() {
+                    let taken: Option<i64> = sqlx::query_scalar(
+                        "SELECT 1 FROM spaces WHERE owner_id = ? AND external_name = ?",
+                    )
+                    .bind(space.owner_id.to_string())
+                    .bind(&external.name)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(map_error)?;
+                    if taken.is_some() {
+                        return Err(StoreError::ExternalNameTaken);
+                    }
+                }
+                let id: i64 = sqlx::query_scalar(
+                    "UPDATE external_ids SET last = last + 1 WHERE only = 1 RETURNING last",
+                )
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_error)?;
+                Some((external.name.clone(), id))
+            }
+        };
         let done = sqlx::query(
             "INSERT INTO spaces (id, created_at, updated_at, revision, name, type, kind, title,
-                owner_id, visibility, settings, active_version_id, secrets_revision, node_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                owner_id, visibility, settings, active_version_id, secrets_revision, node_id,
+                external_name, external_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(space.id.to_string())
@@ -88,7 +151,7 @@ impl SpaceRepo for SqliteStore {
         .bind(space.revision)
         .bind(space.name.as_str())
         .bind(&space.content_type)
-        .bind(space.kind.as_str())
+        .bind(kind_text(space))
         .bind(&space.title)
         .bind(space.owner_id.to_string())
         .bind(visibility_text(space.visibility))
@@ -96,6 +159,8 @@ impl SpaceRepo for SqliteStore {
         .bind(space.active_version_id.map(|v| v.to_string()))
         .bind(space.secrets_revision)
         .bind(&space.node_id)
+        .bind(external.as_ref().map(|(name, _)| name.clone()))
+        .bind(external.as_ref().map(|(_, id)| *id))
         .execute(&mut *tx)
         .await
         .map_err(map_error)?;
@@ -160,7 +225,7 @@ impl SpaceRepo for SqliteStore {
         .bind(space.updated_at)
         .bind(space.name.as_str())
         .bind(&space.content_type)
-        .bind(space.kind.as_str())
+        .bind(kind_text(space))
         .bind(&space.title)
         .bind(space.owner_id.to_string())
         .bind(visibility_text(space.visibility))
@@ -213,6 +278,7 @@ impl SpaceRepo for SqliteStore {
             "DELETE FROM space_mail WHERE space_id = ?",
             "DELETE FROM mail_outbox WHERE space_id = ?",
             "DELETE FROM mail_counts WHERE space_id = ?",
+            "DELETE FROM foreign_bundles WHERE space_id = ?",
             "DELETE FROM spaces WHERE id = ?",
         ] {
             execute(sqlx::query(sql).bind(id.to_string()), &mut *tx).await?;
@@ -249,6 +315,7 @@ impl SpaceRepo for SqliteStore {
             "DELETE FROM space_mail WHERE space_id = ?",
             "DELETE FROM mail_outbox WHERE space_id = ?",
             "DELETE FROM mail_counts WHERE space_id = ?",
+            "DELETE FROM foreign_bundles WHERE space_id = ?",
             "DELETE FROM changes WHERE space_id = ?",
             "DELETE FROM outputs WHERE space_id = ?",
             "DELETE FROM deployments WHERE space_id = ?",
@@ -409,6 +476,30 @@ impl AccessRepo for SqliteStore {
         change: &SecretChange,
         now: Millis,
     ) -> StoreResult<i64> {
+        self.secret_changes(space, std::slice::from_ref(change), now, true)
+            .await
+    }
+
+    async fn change_secrets(
+        &self,
+        space: SpaceId,
+        changes: &[SecretChange],
+        now: Millis,
+    ) -> StoreResult<i64> {
+        self.secret_changes(space, changes, now, false).await
+    }
+}
+
+impl SqliteStore {
+    /// Applies the changes in one transaction and raises the revisions
+    /// once. With `strict`, deleting a secret that is not set undoes all.
+    async fn secret_changes(
+        &self,
+        space: SpaceId,
+        changes: &[SecretChange],
+        now: Millis,
+        strict: bool,
+    ) -> StoreResult<i64> {
         let space = space.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         // The space's own revision rises too, so that a writer holding the
@@ -427,55 +518,56 @@ impl AccessRepo for SqliteStore {
         let Some(secrets_revision) = secrets_revision else {
             return Err(StoreError::NotFound);
         };
-        match change {
-            SecretChange::Set {
-                name,
-                key_id,
-                ciphertext,
-            } => {
-                execute(
-                    sqlx::query(
-                        "INSERT INTO secrets (id, created_at, updated_at, revision, space_id,
-                            name, key_id, ciphertext)
-                         VALUES (?1, ?2, ?2, 1, ?3, ?4, ?5, ?6)
-                         ON CONFLICT (space_id, name) DO UPDATE SET
-                            updated_at = excluded.updated_at,
-                            revision = secrets.revision + 1,
-                            key_id = excluded.key_id,
-                            ciphertext = excluded.ciphertext",
-                    )
-                    // Any unique text serves as the row's id; a secret is
-                    // found by its space and name.
-                    .bind(EventId::new().to_string())
-                    .bind(now)
-                    .bind(&space)
-                    .bind(name)
-                    .bind(key_id)
-                    .bind(ciphertext),
-                    &mut *tx,
-                )
-                .await?;
-            }
-            SecretChange::Delete { name } => {
-                let deleted = execute(
-                    sqlx::query("DELETE FROM secrets WHERE space_id = ? AND name = ?")
+        for change in changes {
+            match change {
+                SecretChange::Set {
+                    name,
+                    key_id,
+                    ciphertext,
+                } => {
+                    execute(
+                        sqlx::query(
+                            "INSERT INTO secrets (id, created_at, updated_at, revision, space_id,
+                                name, key_id, ciphertext)
+                             VALUES (?1, ?2, ?2, 1, ?3, ?4, ?5, ?6)
+                             ON CONFLICT (space_id, name) DO UPDATE SET
+                                updated_at = excluded.updated_at,
+                                revision = secrets.revision + 1,
+                                key_id = excluded.key_id,
+                                ciphertext = excluded.ciphertext",
+                        )
+                        // Any unique text serves as the row's id; a secret
+                        // is found by its space and name.
+                        .bind(EventId::new().to_string())
+                        .bind(now)
                         .bind(&space)
-                        .bind(name),
-                    &mut *tx,
-                )
-                .await?;
-                if deleted == 0 {
-                    // Dropping the transaction undoes the space's revisions.
-                    return Err(StoreError::NotFound);
+                        .bind(name)
+                        .bind(key_id)
+                        .bind(ciphertext),
+                        &mut *tx,
+                    )
+                    .await?;
+                }
+                SecretChange::Delete { name } => {
+                    let deleted = execute(
+                        sqlx::query("DELETE FROM secrets WHERE space_id = ? AND name = ?")
+                            .bind(&space)
+                            .bind(name),
+                        &mut *tx,
+                    )
+                    .await?;
+                    if deleted == 0 && strict {
+                        // Dropping the transaction undoes the space's
+                        // revisions.
+                        return Err(StoreError::NotFound);
+                    }
                 }
             }
         }
         tx.commit().await.map_err(map_error)?;
         Ok(secrets_revision)
     }
-}
 
-impl SqliteStore {
     async fn space_on(&self, pool: &sqlx::SqlitePool, id: SpaceId) -> StoreResult<Option<Space>> {
         sqlx::query("SELECT * FROM spaces WHERE id = ?")
             .bind(id.to_string())

@@ -8,9 +8,9 @@ use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::sources::FollowStop;
 use openseat_types::api::tokens::TokenForm;
 use openseat_types::id::{
-    AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, GrantId, GroupId,
-    InstanceId, IntegrationId, InvalidId, MailId, OutputId, RunId, SessionId, SpaceId, SpaceName,
-    TokenId, UserId, VersionId,
+    AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, ForeignBundleId,
+    GrantId, GroupId, InstanceId, IntegrationId, InvalidId, MailId, OutputId, RunId, SessionId,
+    SpaceId, SpaceName, TokenId, UserId, VersionId,
 };
 use openseat_types::plan::VersionPlan;
 use openseat_types::project::Visibility;
@@ -85,9 +85,17 @@ pub struct Space {
     pub updated_at: Millis,
     pub revision: i64,
     pub name: SpaceName,
+    /// Empty while the space has no type (stage 3b): it was created
+    /// without one and nothing has been deployed to it.
     pub content_type: String,
+    /// While the space has no type, `Service`, and stored as the empty
+    /// text; it means nothing then.
     pub kind: SpaceKind,
     pub title: Option<String>,
+    /// The name and number another program knows the space by (stage 3b).
+    /// The store gives the number when the space is inserted; the one
+    /// given to [`crate::SpaceRepo::insert_space`] is ignored.
+    pub external: Option<External>,
     pub owner_id: UserId,
     pub visibility: Visibility,
     /// The settings the space itself sets, before defaults.
@@ -97,6 +105,35 @@ pub struct Space {
     pub secrets_revision: i64,
     /// The node the space's instances run on.
     pub node_id: String,
+}
+
+impl Space {
+    /// Whether the space has a type. One without is given its type by its
+    /// first successful deployment.
+    pub fn has_type(&self) -> bool {
+        !self.content_type.is_empty()
+    }
+}
+
+/// See [`Space::external`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct External {
+    pub name: String,
+    pub id: i64,
+}
+
+/// A foreign bundle a space holds: an archive in another program's format,
+/// kept until a deployment converts it or it expires (stage 3b).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignBundle {
+    pub id: ForeignBundleId,
+    pub created_at: Millis,
+    pub space_id: SpaceId,
+    pub format: String,
+    /// Bytes, as uploaded.
+    pub size: i64,
+    pub uploaded_by: UserId,
+    pub expires_at: Millis,
 }
 
 /// The right to do one named thing, held by one holder until it expires.
@@ -171,6 +208,7 @@ text_enum! {
     /// The state of a deployment.
     DeploymentState {
         Queued => "queued",
+        Converting => "converting",
         Planning => "planning",
         Restoring => "restoring",
         Starting => "starting",
@@ -593,7 +631,13 @@ pub struct Deployment {
     pub updated_at: Millis,
     pub revision: i64,
     pub space_id: SpaceId,
-    pub bundle_id: BundleId,
+    /// `None` while a foreign bundle is converted, and after a conversion
+    /// that did not end.
+    pub bundle_id: Option<BundleId>,
+    /// The held archive the deployment converts (stage 3b).
+    pub foreign_bundle_id: Option<ForeignBundleId>,
+    /// Whether the space keeps its current settings (stage 3b).
+    pub keep_settings: bool,
     pub user_id: UserId,
     pub state: DeploymentState,
     pub error_code: Option<ErrorCode>,

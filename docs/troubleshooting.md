@@ -1117,7 +1117,86 @@ HTTP 409. Fault: caller.
 Only a script or a document has runs that can be mailed about; the space
 is a service.
 
-## Posit Connect's clients
+## Compatibility (stage 3b)
+
+### `space.no_type`
+
+HTTP 409. Fault: caller.
+
+The space has no type yet: it was created without one, and nothing has
+been deployed to it. Only its title can be changed. Deploy a bundle to it;
+the first deployment gives the space its type, and its settings can be
+changed after that.
+
+### `space.external_name_taken`
+
+HTTP 409. Fault: caller.
+
+You already own a space with this external name. External names are the
+names other programs, such as a client written for another server, give a
+space; each owner may use a non-empty name once. Use another name, or
+deploy to the space that has it.
+
+### `foreign.format_unknown`
+
+HTTP 400. Fault: caller.
+
+The Hub has no converter for the format named in `?format=`. Check the
+spelling, or upload a bundle of this Hub instead.
+
+### `foreign.not_held`
+
+HTTP 404. Fault: caller.
+
+The space does not hold this foreign bundle. A held archive is deleted
+when a deployment has used it, when another is uploaded in its place, and
+an hour after its upload. Only the person who uploaded it may deploy it.
+Upload the archive again and deploy the new one.
+
+### `connect.manifest_invalid`
+
+HTTP none. Fault: bundle.
+
+The converted archive's `manifest.json` is missing or cannot be read. The
+deployment log says what is wrong. Publish the content again with a
+current client.
+
+### `connect.mode_unsupported`
+
+HTTP none. Fault: bundle.
+
+The archive is of a kind of content this Hub cannot run. The deployment
+log names the kind.
+
+### `connect.requirements_unsupported`
+
+HTTP none. Fault: bundle.
+
+The archive's package list uses something this Hub cannot install, such as
+an option of the package file it does not read. The deployment log says
+which line.
+
+### `connect.resolve_failed`
+
+HTTP none. Fault: bundle.
+
+The Hub could not choose package versions for the archive's package list.
+The deployment log has the resolver's message. Add a lockfile to the
+content and publish it again.
+
+### `connect.lockfile_missing`
+
+HTTP none. Fault: bundle.
+
+The archive names no package versions and the Hub cannot make a lockfile
+for it. Publish the content with its lockfile.
+
+### `connect.package_source_unsupported`
+
+HTTP none. Fault: bundle.
+
+A package of the archive comes from a source this Hub cannot install from.
+The deployment log names the package.
 
 ### `connect.disabled`
 

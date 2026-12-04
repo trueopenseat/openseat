@@ -960,6 +960,7 @@ async fn bound_space(
         active_version_id: Some(openseat_types::id::VersionId::new()),
         secrets_revision: 0,
         node_id: f.app.deployer.config().node_id.clone(),
+        external: None,
     };
     f.app.store.insert_space(&space).await.unwrap();
     f.app
@@ -1240,7 +1241,9 @@ async fn the_owners_token_needs_every_unit_of_the_space_made_from_the_approved_s
             updated_at: now(),
             revision: 1,
             space_id: space.id,
-            bundle_id: bundle.id,
+            bundle_id: Some(bundle.id),
+            foreign_bundle_id: None,
+            keep_settings: false,
             user_id: f.admin,
             state: model::DeploymentState::Queued,
             error_code: None,

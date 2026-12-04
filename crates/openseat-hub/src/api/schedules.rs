@@ -26,6 +26,7 @@ pub async fn put(
     Json(body): Json<SetSchedule>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    super::spaces::refuse_without_type(&granted.space)?;
     let shown = app
         .deployer
         .set_schedule(

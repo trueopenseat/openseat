@@ -9,6 +9,7 @@ pub mod config;
 pub mod domain;
 pub mod error;
 pub mod event;
+pub mod foreign;
 pub mod helper_protocol;
 pub mod id;
 pub mod mail;

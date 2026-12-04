@@ -64,6 +64,10 @@ pub struct DeployArgs {
     /// With --from-source: the path the source must have (`.` for the root).
     #[arg(long, value_name = "PATH", requires_all = ["from_source", "expect_integration", "expect_repository", "expect_ref"])]
     expect_path: Option<String>,
+    /// Keep the space's settings as they are; only the version changes,
+    /// and openseat.toml's settings are not used.
+    #[arg(long, conflicts_with_all = ["output", "follow", "from_source"])]
+    keep_settings: bool,
 }
 
 /// The last lines of output kept for the report of a failure.
@@ -111,7 +115,8 @@ fn ensure_space(client: &Client, out: &Output, file: &ProjectFile) -> Result<Spa
     let name = &file.space.name;
     match client.get::<Space>(&space_path(name)) {
         Ok(space) => {
-            if space.content_type != file.space.content_type {
+            // A space without a type takes the one of its first deployment.
+            if space.kind.is_some() && space.content_type != file.space.content_type {
                 return Err(Error::new(
                     ErrorCode::DeployTypeMismatch,
                     format!(
@@ -133,6 +138,7 @@ fn ensure_space(client: &Client, out: &Output, file: &ProjectFile) -> Result<Spa
                     content_type: file.space.content_type.clone(),
                     title: file.space.title.clone(),
                     visibility: file.access.visibility,
+                    external: None,
                 },
                 None,
             )?;
@@ -464,6 +470,8 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
             bundle_id: Some(uploaded.id),
             from_source: None,
             wait: args.wait,
+            foreign_bundle_id: None,
+            keep_settings: args.keep_settings,
         },
         None,
     )?;
@@ -584,6 +592,8 @@ fn deploy_from_source(ctx: &Ctx, args: &DeployArgs) -> Result<()> {
             bundle_id: None,
             from_source: Some(expected),
             wait: args.wait,
+            foreign_bundle_id: None,
+            keep_settings: false,
         },
     )?;
     // Remembered once the Hub accepted it: the next deployment from the

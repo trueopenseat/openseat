@@ -9,6 +9,7 @@ use crate::state::App;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
+use openseat_deploy::deployment::DeployFrom;
 use openseat_store::model;
 use openseat_store::repo::{DeploymentRepo, IntegrationRepo};
 use openseat_types::api::deployments::{
@@ -23,6 +24,7 @@ use std::sync::Arc;
 fn state_out(state: model::DeploymentState) -> DeploymentState {
     match state {
         model::DeploymentState::Queued => DeploymentState::Queued,
+        model::DeploymentState::Converting => DeploymentState::Converting,
         model::DeploymentState::Planning => DeploymentState::Planning,
         model::DeploymentState::Restoring => DeploymentState::Restoring,
         model::DeploymentState::Starting => DeploymentState::Starting,
@@ -52,6 +54,8 @@ pub async fn deployment_out(
         id: deployment.id,
         space: space.clone(),
         bundle_id: deployment.bundle_id,
+        foreign_bundle_id: deployment.foreign_bundle_id,
+        keep_settings: deployment.keep_settings,
         run_id: deployment.run_id,
         source: app
             .store
@@ -93,6 +97,35 @@ pub async fn create(
         .with_detail(serde_json::json!({ "missing": names }))
         .into());
     }
+    // A held foreign bundle is converted by the deployment (stage 3b).
+    if let Some(held) = body.foreign_bundle_id {
+        if body.bundle_id.is_some() || body.from_source.is_some() {
+            return Err(super::invalid(
+                "Give one of `bundle_id`, `foreign_bundle_id` and `from_source`.",
+            ));
+        }
+        let deployment = app
+            .deployer
+            .create_deployment_of(
+                granted.space.id,
+                DeployFrom::Foreign(held),
+                caller.user_id(),
+                body.wait,
+                body.keep_settings,
+            )
+            .await?;
+        return Ok(accepted(
+            &deployment_out(&app, deployment, &granted.space.name).await?,
+        ));
+    }
+    if body.keep_settings && body.from_source.is_some() {
+        // A deployment from a source takes the project file's settings,
+        // as following does.
+        return Err(super::invalid(
+            "`keep_settings` applies to an uploaded or a held bundle, not to a deployment from \
+             the space's Git source.",
+        ));
+    }
     let (bundle_id, fetched) = match (body.bundle_id, body.from_source) {
         (Some(bundle_id), None) => {
             // A bundle of another space is not one this caller may deploy
@@ -125,16 +158,27 @@ pub async fn create(
             ));
         }
     };
-    let created = app
-        .deployer
-        .create_deployment_from(
-            granted.space.id,
-            bundle_id,
-            caller.user_id(),
-            body.wait,
-            fetched.as_ref().map(|(source, _)| source.clone()),
-        )
-        .await;
+    let created = if body.keep_settings && fetched.is_none() {
+        app.deployer
+            .create_deployment_of(
+                granted.space.id,
+                DeployFrom::Bundle(bundle_id),
+                caller.user_id(),
+                body.wait,
+                true,
+            )
+            .await
+    } else {
+        app.deployer
+            .create_deployment_from(
+                granted.space.id,
+                bundle_id,
+                caller.user_id(),
+                body.wait,
+                fetched.as_ref().map(|(source, _)| source.clone()),
+            )
+            .await
+    };
     let deployment = match created {
         Ok(deployment) => deployment,
         Err(e) => {

@@ -289,7 +289,9 @@ put in place or approved. The owner's own deployment, rollback, change of
 settings or secrets approves the part it changed, and only that part: a
 part the owner never approved, such as the version a collaborator
 deployed first, stays unapproved however many other parts the owner
-changes. The same changes by a collaborator approve nothing, so the next
+changes. A deployment or rollback with `keep_settings` (`openseat deploy
+--keep-settings`) does not set the settings, so it approves the version
+only: settings a collaborator changed stay unapproved. The same changes by a collaborator approve nothing, so the next
 run is refused with `integration.owner_approval_needed` until the owner
 runs:
 

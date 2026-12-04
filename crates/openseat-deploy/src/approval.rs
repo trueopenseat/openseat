@@ -7,7 +7,9 @@
 //! *   the active version, approved when the owner's deployment or
 //!     rollback activates it;
 //! *   the space's own settings, approved when the owner changes them, and
-//!     with the version, since a deployment and a rollback set them;
+//!     with the version, since a deployment and a rollback set them; not
+//!     by one that keeps the space's settings (`keep_settings`, stage 3b),
+//!     since those may be a collaborator's that the owner never saw;
 //! *   the secrets, by their revision, approved when the owner changes one.
 //!
 //! A change by anyone else leaves the approved parts as they were, so the
@@ -30,6 +32,9 @@ use sha2::{Digest, Sha256};
 pub enum Part {
     /// A deployment or a rollback: the version and the settings.
     Version,
+    /// A deployment or a rollback that kept the space's settings: the
+    /// version alone (stage 3b).
+    VersionAlone,
     Settings,
     Secrets,
 }
@@ -37,7 +42,7 @@ pub enum Part {
 impl Part {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Part::Version => "version",
+            Part::Version | Part::VersionAlone => "version",
             Part::Settings => "settings",
             Part::Secrets => "secrets",
         }
@@ -248,6 +253,10 @@ pub fn after_change(
             next.settings = Some(settings);
             next.settings_at = Some(now);
         }
+        Part::VersionAlone => {
+            next.version_id = space.active_version_id;
+            next.version_at = Some(now);
+        }
         Part::Settings => {
             next.settings = Some(settings);
             next.settings_at = Some(now);
@@ -281,7 +290,7 @@ pub fn approved_at(approved: &Approved, space: &Space, part: Part) -> Option<Mil
         return None;
     }
     match part {
-        Part::Version => approved.version_at,
+        Part::Version | Part::VersionAlone => approved.version_at,
         Part::Settings => approved.settings_at,
         Part::Secrets => approved.secrets_at,
     }
@@ -323,6 +332,7 @@ mod tests {
             content_type: "script-python".into(),
             kind: SpaceKind::Job,
             title: None,
+            external: None,
             owner_id: owner,
             visibility: Visibility::Private,
             settings: SpaceSettings::default(),
@@ -510,6 +520,24 @@ mod tests {
         let after = after_change(&after, &space, owner, Part::Version, 3).unwrap();
         assert!(is_approved(&after, &space, space.active_version_id));
         assert_eq!(after.by, Some(owner));
+    }
+
+    #[test]
+    fn a_deployment_that_keeps_the_settings_approves_the_version_alone() {
+        // A collaborator changed a setting; the owner deploys with the
+        // settings kept: the settings the owner never saw stay unapproved.
+        let owner = UserId::new();
+        let mut space = space(owner);
+        let approved = after_change(&Approved::default(), &space, owner, Part::Version, 1).unwrap();
+        space.settings.job.retries = Some(3);
+        space.active_version_id = Some(VersionId::new());
+        let after = after_change(&approved, &space, owner, Part::VersionAlone, 2).unwrap();
+        assert_eq!(after.version_id, space.active_version_id);
+        assert_eq!(after.settings, approved.settings);
+        assert!(!is_approved(&after, &space, space.active_version_id));
+        // The secrets were never approved here; the version is.
+        assert_eq!(differing(&after, &space), [Part::Settings, Part::Secrets]);
+        assert_eq!(approved_at(&after, &space, Part::VersionAlone), Some(2));
     }
 
     #[test]

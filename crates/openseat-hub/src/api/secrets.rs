@@ -6,7 +6,7 @@ use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_store::repo::AccessRepo;
-use openseat_types::api::secrets::{DeleteSecretQuery, PutSecret, SecretSummary};
+use openseat_types::api::secrets::{DeleteSecretQuery, PutSecret, SecretBatch, SecretSummary};
 use openseat_types::api::tokens::Needed;
 use openseat_types::api::{PageQuery, Timestamp};
 use std::sync::Arc;
@@ -71,6 +71,27 @@ pub async fn delete(
             caller.user_id(),
             &secret,
             query.force.unwrap_or(false),
+        )
+        .await?;
+    Ok(accepted(&change_out(&app, change, &granted.space.name)))
+}
+
+/// `PUT /spaces/{name}/secrets`: several secrets as one change (stage 3b).
+pub async fn batch(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(name): Path<String>,
+    Json(body): Json<SecretBatch>,
+) -> ApiResult<Response> {
+    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    let change = app
+        .deployer
+        .change_secrets(
+            granted.space.id,
+            caller.user_id(),
+            &body.set,
+            &body.unset,
+            body.force,
         )
         .await?;
     Ok(accepted(&change_out(&app, change, &granted.space.name)))

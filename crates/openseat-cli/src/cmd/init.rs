@@ -554,6 +554,7 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
         job: Default::default(),
         resources: Default::default(),
         retention: Default::default(),
+        compat: Default::default(),
         access: AccessTable::default(),
     };
     let text = file.to_toml();

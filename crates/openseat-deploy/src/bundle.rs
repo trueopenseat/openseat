@@ -123,7 +123,7 @@ impl<R: Read> Read for Limited<R> {
 /// The parts of an entry's path, checked. `./` and doubled slashes are
 /// dropped; everything that could name a place outside the bundle is an
 /// error.
-fn components(raw: &[u8]) -> Result<Vec<String>> {
+pub(crate) fn components(raw: &[u8]) -> Result<Vec<String>> {
     let shown = String::from_utf8_lossy(raw).into_owned();
     let Ok(text) = std::str::from_utf8(raw) else {
         return Err(bad_path(&shown, "has a name that is not UTF-8"));
@@ -306,6 +306,25 @@ fn file_mode(header_mode: u32) -> u32 {
 /// and links that stay inside it, and nothing in it is writable. On
 /// failure `dest` may hold part of the archive; the caller removes it.
 pub fn extract<R: Read>(archive: R, dest: &Path, limits: &BundleLimits) -> Result<Unpacked> {
+    extract_tree(archive, dest, limits, true)
+}
+
+/// [`extract`] for an archive in another program's format (stage 3b): the
+/// same checks, without the need for a project file at its root.
+pub fn extract_foreign<R: Read>(
+    archive: R,
+    dest: &Path,
+    limits: &BundleLimits,
+) -> Result<Unpacked> {
+    extract_tree(archive, dest, limits, false)
+}
+
+fn extract_tree<R: Read>(
+    archive: R,
+    dest: &Path,
+    limits: &BundleLimits,
+    needs_project: bool,
+) -> Result<Unpacked> {
     let hit = Rc::new(Cell::new(None));
     let raw = Limited {
         inner: archive,
@@ -482,7 +501,7 @@ pub fn extract<R: Read>(archive: R, dest: &Path, limits: &BundleLimits) -> Resul
             tree.check_link(path, target)?;
         }
     }
-    if !matches!(tree.nodes.get(project::FILE_NAME), Some(Node::File { .. })) {
+    if needs_project && !matches!(tree.nodes.get(project::FILE_NAME), Some(Node::File { .. })) {
         return Err(unusable(format!(
             "the archive has no `{}` at its root. Run `openseat init` in the project \
              directory, then deploy again",
@@ -661,10 +680,20 @@ impl Drop for TempTree {
 }
 
 /// Feeds the chunks of an upload to the thread that unpacks them.
-struct ChunkReader {
+pub(crate) struct ChunkReader {
     rx: mpsc::Receiver<Vec<u8>>,
     chunk: Vec<u8>,
     at: usize,
+}
+
+impl ChunkReader {
+    pub(crate) fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
+        Self {
+            rx,
+            chunk: Vec::new(),
+            at: 0,
+        }
+    }
 }
 
 impl Read for ChunkReader {

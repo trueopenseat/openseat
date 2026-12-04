@@ -3,8 +3,8 @@
 use crate::error::{Error, ErrorCode, Result};
 use crate::id::SpaceName;
 use crate::settings::{
-    CapacitySettings, JobSettings, LaunchSettings, ResourceSettings, RetentionSettings,
-    SessionSettings, SpaceSettings,
+    CapacitySettings, CompatSettings, JobSettings, LaunchSettings, ResourceSettings,
+    RetentionSettings, SessionSettings, SpaceSettings,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -72,6 +72,9 @@ pub struct ProjectFile {
     /// Settings of a job-kind space: scripts and documents.
     #[serde(default, skip_serializing_if = "is_default")]
     pub job: JobSettings,
+    /// Settings for programs written for another server (stage 3b).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub compat: CompatSettings,
     #[serde(default, skip_serializing_if = "is_default")]
     pub access: AccessTable,
 }
@@ -135,6 +138,7 @@ impl ProjectFile {
             resources: self.resources.clone(),
             retention: self.retention.clone(),
             job: self.job.clone(),
+            compat: self.compat.clone(),
         }
     }
 }
@@ -242,6 +246,22 @@ visibility = "all_users"
         assert!(refused(&format!("{head}[surprise]\nx = 1\n")).contains("surprise"));
         assert!(refused(&format!("{head}[runtime]\npython = 3.13\n")).contains("python"));
         assert!(refused(&format!("{head}# {}\n", "x".repeat(MAX_SIZE))).contains("larger"));
+    }
+
+    #[test]
+    fn the_compat_table_holds_connect_identity() {
+        let head = "schema_version = 1\n[space]\nname = \"a\"\ntype = \"fastapi\"\n";
+        let p = ProjectFile::parse(&format!("{head}[compat]\nconnect_identity = true\n")).unwrap();
+        assert_eq!(p.settings().compat.connect_identity, Some(true));
+        assert_eq!(ProjectFile::parse(&p.to_toml()).unwrap(), p);
+        // Unset, it is left out of the stored settings.
+        let plain = ProjectFile::parse(head).unwrap().settings();
+        assert!(!serde_json::to_string(&plain).unwrap().contains("compat"));
+        assert!(
+            refused(&format!("{head}[compat]\nconnect_identity = \"yes\"\n"))
+                .contains("connect_identity")
+        );
+        assert!(refused(&format!("{head}[compat]\nother = true\n")).contains("other"));
     }
 
     #[test]

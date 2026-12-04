@@ -583,6 +583,76 @@ async fn a_rollback_stops_following_and_the_next_push_does_not_undo_it() {
     assert_eq!(f.hub.active_version(f.space.id).await.number, 1);
 }
 
+/// Converts an archive to a `fastapi` bundle of all its files.
+struct AsItIs;
+
+impl openseat_types::foreign::ForeignConverter for AsItIs {
+    fn format(&self) -> &str {
+        "test"
+    }
+
+    fn describe(
+        &self,
+        files: &[openseat_types::ports::FileEntry],
+        _read: openseat_types::foreign::ReadFile<'_>,
+    ) -> std::result::Result<openseat_types::foreign::Conversion, openseat_types::foreign::Refusal>
+    {
+        Ok(openseat_types::foreign::Conversion {
+            content_type: "fastapi".into(),
+            type_settings: BTreeMap::new(),
+            interpreter: None,
+            add_files: Vec::new(),
+            keep_files: files.iter().map(|f| f.path.clone()).collect(),
+            lock: openseat_types::foreign::Lock::InBundle("uv.lock".into()),
+            notes: Vec::new(),
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_of_a_foreign_bundle_stops_following_and_says_so_first() {
+    let f = following().await;
+    f.git.point_at(COMMIT_A, good("sales", MAIN_PY));
+    f.deployed(&f.next_poll().await).await;
+    assert!(f.source().await.follow);
+
+    f.hub.deployer.add_converter(Arc::new(AsItIs));
+    let held = f
+        .hub
+        .deployer
+        .hold_archive(
+            f.space.id,
+            "test",
+            &archive(&[("main.py", MAIN_PY), ("uv.lock", UV_LOCK)]),
+            f.hub.user,
+        )
+        .await
+        .unwrap();
+    let begun = f
+        .hub
+        .deployer
+        .create_deployment_of(
+            f.space.id,
+            openseat_deploy::deployment::DeployFrom::Foreign(held.id),
+            f.hub.user,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let ended = f.hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Succeeded);
+    let source = f.source().await;
+    assert!(!source.follow);
+    assert_eq!(source.stopped_reason, Some(FollowStop::Superseded));
+    // The notice is the first line of the log, which a client shows.
+    let lines = f.hub.log_lines(begun.id);
+    assert!(
+        lines[0].contains("no longer follows its Git source"),
+        "{lines:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rollback_during_a_followed_deployment_wins() {
     let f = following().await;
@@ -850,7 +920,9 @@ async fn a_followed_deployment_cut_off_by_a_restart_counts_as_a_failed_try() {
         updated_at: now,
         revision: 1,
         space_id: f.space.id,
-        bundle_id: bundle,
+        bundle_id: Some(bundle),
+        foreign_bundle_id: None,
+        keep_settings: false,
         user_id: f.hub.user,
         state: DeploymentState::Restoring,
         error_code: None,
