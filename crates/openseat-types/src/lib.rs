@@ -14,6 +14,7 @@ pub mod helper_protocol;
 pub mod id;
 pub mod mail;
 pub mod pam_protocol;
+pub mod params;
 pub mod paths;
 pub mod plan;
 pub mod ports;

@@ -199,6 +199,14 @@ space the client created is removed a day later.
 *   What the manifest asks for and the Hub does not do (a Quarto version
     other than the operator's, parameters, a content category) is logged
     and otherwise ignored.
+*   The Hub does not read a document's own parameters. They are declared
+    in `[params]` of the project file and deployed with the Hub's CLI
+    ([project-file.md](./project-file.md#params)). A bundle published
+    with Connect's clients keeps the declarations of the space's active
+    version. If its type takes no parameters while the active version
+    declares some, every publish fails with `params.invalid`. A
+    deployment with the CLI whose project file has no `[params]` clears
+    the declarations, and the publish then succeeds.
 
 The extension is an optional part of the Hub, off by default; a Hub
 built without it (the Cargo feature `connect`) refuses to start with it

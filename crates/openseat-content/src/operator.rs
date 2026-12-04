@@ -618,6 +618,7 @@ pub fn check(input: &CheckInput<'_>) -> CheckResult {
         let space = SpaceInfo {
             name: "check".to_owned(),
             base_path: String::new(),
+            params: Default::default(),
         };
         match registry.plan_noting(&info.name, project, &runtime, &space, input.platform) {
             Ok((plan, unstable)) => {

@@ -731,6 +731,7 @@ async fn plan_of(
             &SpaceInfo {
                 name: "api".into(),
                 base_path: String::new(),
+                ..Default::default()
             },
             &Platform::default(),
         )
@@ -835,6 +836,7 @@ async fn a_type_whose_detect_or_plan_would_end_the_hub_ends_a_child_and_the_othe
         &SpaceInfo {
             name: "api".into(),
             base_path: String::new(),
+            ..Default::default()
         },
         &Platform::default(),
     )
@@ -870,6 +872,7 @@ async fn a_type_whose_detect_or_plan_would_end_the_hub_ends_a_child_and_the_othe
             &SpaceInfo {
                 name: "api".into(),
                 base_path: String::new(),
+                ..Default::default()
             },
             &Platform::default(),
         )

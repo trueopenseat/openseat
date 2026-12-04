@@ -36,6 +36,7 @@ pub(crate) fn write(
         retention: Default::default(),
         job: Default::default(),
         access: AccessTable::default(),
+        params: Default::default(),
         compat: CompatSettings {
             connect_identity: Some(true),
         },

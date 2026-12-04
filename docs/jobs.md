@@ -157,6 +157,43 @@ A run has the sandbox of an instance, with these differences:
 instance. `[launch] command` is refused for a job: the type decides what a
 run runs.
 
+### Parameters
+
+A job declares parameters in `[params]` of its project file; see
+[project-file.md](./project-file.md#params). Each run gets the default
+values. No value is ever in a run's command line.
+
+| Type | How a run gets the values |
+| --- | --- |
+| `script-python`, `script-r`, `script-bash` | One variable per parameter, `OPENSEAT_PARAM_<name>`, the name as declared. A boolean is `true` or `false`, an integer is in decimal, a number is in its shortest form (`2`, `0.1`, `1e300`), and a date is `YYYY-MM-DD`. |
+| `quarto` | A JSON file, `.openseat-params.json`, at the top of the run's copy of the bundle, passed with `--execute-params`. |
+| `rmarkdown` | The same file, passed to `rmarkdown::render` as `params`. |
+| `static` | None: `[params]` is refused with `params.invalid`. |
+
+The file is written new for each run, after the copy, and a link of that
+name in the bundle is never followed. A bundle with a file or directory
+named `.openseat-params.json` at its top is refused with `params.invalid`.
+
+With parameters declared, these are refused with `params.invalid`, because
+a stored result would show old values:
+
+*   `quarto`: a `_freeze` directory, or a directory whose name ends in
+    `_cache`, or `.jupyter_cache`, anywhere in the bundle.
+*   `rmarkdown`: a directory whose name ends in `_cache`.
+
+`quarto` with Python chunks needs the package `papermill` in the lockfile
+to take parameters; without it the deployment fails with
+`plan.missing_package`.
+
+A version without `[params]` has the plan it had before parameters
+existed. A run of it gets no `OPENSEAT_PARAM_` variable and no file.
+
+A bundle published through Connect's clients has no `[params]` of its own:
+it keeps the declarations of the space's active version. If its type takes
+no parameters and the active version declares some, every such publish
+fails with `params.invalid`. A deployment with the CLI whose project file
+has no `[params]` clears the declarations; the publish then succeeds.
+
 ### The settings: `[job]`
 
 | Key | Type | Default | Meaning |

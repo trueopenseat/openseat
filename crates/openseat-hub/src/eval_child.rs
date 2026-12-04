@@ -1738,6 +1738,7 @@ mod tests {
             space: openseat_content::SpaceInfo {
                 name: "api".into(),
                 base_path: String::new(),
+                ..Default::default()
             },
             platform: Platform::default(),
         });
@@ -1827,6 +1828,7 @@ mod tests {
             space: openseat_content::SpaceInfo {
                 name: "api".into(),
                 base_path: String::new(),
+                ..Default::default()
             },
             platform: Platform::default(),
         });

@@ -180,6 +180,8 @@ codes! {
     ConnectPackageSourceUnsupported => "connect.package_source_unsupported", None, Bundle;
     // Stage 3b, tokens for Posit Connect's clients.
     ConnectDisabled => "connect.disabled", Some(409), Operator;
+    // Stage 3d, parameters of a job.
+    ParamsInvalid => "params.invalid", Some(400), Caller;
 }
 
 /// A text that is not one of the known codes.
@@ -262,7 +264,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 110);
+        assert_eq!(seen.len(), 111);
     }
 
     #[test]

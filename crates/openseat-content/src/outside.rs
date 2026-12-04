@@ -125,3 +125,137 @@ pub(crate) fn mismatched() -> Error {
          it was asked",
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::MemoryBundle;
+    use openseat_types::params::ParamDecls;
+    use openseat_types::plan::ParamDelivery;
+    use std::sync::Arc;
+
+    /// Another process, as far as what crosses to it goes: the call and
+    /// the answer each go through JSON.
+    struct ByJson;
+
+    impl Outside for ByJson {
+        fn call(
+            &self,
+            call: &OutsideCall,
+            facts: &dyn BundleFacts,
+            limits: &Limits,
+        ) -> Result<OutsideAnswer, Error> {
+            let sent: OutsideCall =
+                serde_json::from_str(&serde_json::to_string(call).unwrap()).unwrap();
+            assert_eq!(&sent, call);
+            let answer = answer(&sent, facts, limits);
+            Ok(serde_json::from_str(&serde_json::to_string(&answer).unwrap()).unwrap())
+        }
+    }
+
+    const DEFINITION: &str = r#"
+content_type(name = "nightly", api_version = 1, definition_version = "1.0.0", kind = "job")
+
+def detect(bundle):
+    return None
+
+def plan(ctx):
+    if "forbidden" in ctx.params:
+        fail("params.invalid", "the type has no use for `forbidden`")
+    names = ["%s:%s" % (n, ctx.params[n]) for n in sorted(ctx.params)]
+    return job_plan(
+        environment = no_environment(),
+        run = run(command = ["/bin/echo"] + names),
+        params = params_env() if ctx.params else None,
+    )
+"#;
+
+    fn declared(names: &[&str]) -> ParamDecls {
+        let mut text = "schema_version = 1\n[space]\nname = \"a\"\ntype = \"nightly\"\n".to_owned();
+        for name in names {
+            text.push_str(&format!(
+                "[params.{name}]\ntype = \"integer\"\ndefault = 1\n"
+            ));
+        }
+        openseat_types::project::ProjectFile::parse(&text)
+            .unwrap()
+            .params()
+            .unwrap()
+    }
+
+    fn registries() -> (Registry, Registry) {
+        let source = DefinitionSource::new("nightly.star", DEFINITION).unverified();
+        let limits = Limits::default();
+        let here = Registry::of_one(
+            Registry::evaluate(&source, Origin::Operator, &limits).unwrap(),
+            limits.clone(),
+        );
+        let outside = Registry::of_one(
+            Registry::evaluate(&source, Origin::Operator, &limits).unwrap(),
+            limits,
+        );
+        outside.evaluate_operator_types_outside(Arc::new(ByJson));
+        (here, outside)
+    }
+
+    fn plan(registry: &Registry, params: ParamDecls) -> Result<VersionPlan, Error> {
+        registry.plan(
+            "nightly",
+            &MemoryBundle::new(),
+            &RuntimeTable::new(),
+            &SpaceInfo {
+                name: "a".into(),
+                base_path: String::new(),
+                params,
+            },
+            &Platform::default(),
+        )
+    }
+
+    #[test]
+    fn the_declarations_cross_to_the_child_and_the_delivery_back() {
+        let (here, outside) = registries();
+        let params = declared(&["year", "day"]);
+        let there = plan(&outside, params.clone()).unwrap();
+        assert_eq!(there, plan(&here, params).unwrap());
+        let job = there.into_job();
+        assert_eq!(job.params, Some(ParamDelivery::Env));
+        assert_eq!(
+            job.run.command,
+            ["/bin/echo", "day:integer", "year:integer"]
+        );
+        // Without declarations nothing of them crosses, and the plan has
+        // no delivery.
+        let call = OutsideCall {
+            content_type: "nightly".into(),
+            file_name: "nightly.star".into(),
+            source: DEFINITION.into(),
+            work: OutsideWork::Plan {
+                runtime: RuntimeTable::new(),
+                space: SpaceInfo::default(),
+                platform: Platform::default(),
+            },
+        };
+        let sent = serde_json::to_value(&call).unwrap();
+        assert_eq!(
+            sent["work"]["plan"]["space"],
+            serde_json::json!({"name": "", "base_path": ""})
+        );
+        let plain = plan(&outside, ParamDecls::default()).unwrap().into_job();
+        assert_eq!(plain.params, None);
+        assert_eq!(
+            plain,
+            plan(&here, ParamDecls::default()).unwrap().into_job()
+        );
+    }
+
+    #[test]
+    fn a_refusal_of_the_parameters_reaches_the_deployment_as_that_code() {
+        let (here, outside) = registries();
+        for registry in [&here, &outside] {
+            let e = plan(registry, declared(&["forbidden"])).unwrap_err();
+            assert_eq!(e.code, ErrorCode::ParamsInvalid, "{}", e.message);
+            assert!(e.message.contains("forbidden"), "{}", e.message);
+        }
+    }
+}

@@ -326,6 +326,8 @@ named `main.py`.
     with the environment uv built from the lockfile.
 *   **Settings in `[runtime]`:** `entrypoint` (default `main.py`),
     `python`.
+*   **Parameters:** one variable each, `OPENSEAT_PARAM_<name>`; see
+    [jobs.md](./jobs.md#parameters).
 
 ### `script-r`
 
@@ -334,6 +336,7 @@ named `main.py`.
     [R types](#r-types) do.
 *   **Runs:** `Rscript ./<entrypoint>` with the library renv restored.
 *   **Settings in `[runtime]`:** `entrypoint` (default `main.R`), `r`.
+*   **Parameters:** one variable each, `OPENSEAT_PARAM_<name>`.
 
 ### `script-bash`
 
@@ -342,6 +345,7 @@ named `main.py`.
     system the sandbox shows, `/usr` and little else.
 *   **Runs:** `/bin/bash ./<entrypoint>`.
 *   **Settings in `[runtime]`:** `entrypoint` (default `main.sh`).
+*   **Parameters:** one variable each, `OPENSEAT_PARAM_<name>`.
 
 ### `quarto`
 
@@ -356,6 +360,9 @@ named `main.py`.
     copy of the bundle. With a `_quarto.yml` the whole project is rendered;
     without one, the single `.qmd` file, or the one `input` names.
 *   **Settings in `[runtime]`:** `input`, `python`, `r`.
+*   **Parameters:** with `[params]`, `--execute-params` and the path of
+    the JSON file come after the input. Python chunks need `papermill`.
+    A `_freeze` or cache directory in the bundle is refused.
 *   **Rendered at deployment:** yes.
 *   **Confirmed with:** Quarto 1.11.9, R 4.3.3 with knitr, Python 3.13 with
     Jupyter.
@@ -373,6 +380,9 @@ the render. They run inside the run's sandbox, as the render does.
     Rendering straight into another directory writes absolute paths into
     the page.
 *   **Settings in `[runtime]`:** `input`, `r`.
+*   **Parameters:** with `[params]`, the JSON file is read with jsonlite
+    and passed to `rmarkdown::render`. A cache directory in the bundle is
+    refused.
 *   **Rendered at deployment:** yes.
 *   **Confirmed with:** rmarkdown 2.32, R 4.3.3, pandoc 3.9.
 

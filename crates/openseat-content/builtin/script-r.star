@@ -2,7 +2,7 @@
 # An R script that runs to completion. Run in the run sandbox on R 4.3.3
 # with a library restored from renv.lock.
 content_type(
-    name = "script-r", api_version = 1, definition_version = "1.0.0",
+    name = "script-r", api_version = 1, definition_version = "1.1.0",
     kind = "job",
     settings = {
         "entrypoint": setting(type = "path", default = "main.R",
@@ -28,4 +28,7 @@ def plan(ctx):
         # --vanilla: the bundle's .Rprofile, .Renviron and .RData are not
         # read when R starts.
         run = run(command = ["{r}/Rscript", "--vanilla", "./" + entrypoint]),
+        # Each declared parameter is a variable, OPENSEAT_PARAM_<name>. Only
+        # with parameters declared, so that a plan without them is as it was.
+        params = params_env() if ctx.params else None,
     )

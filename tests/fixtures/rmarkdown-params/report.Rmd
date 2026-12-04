@@ -1,0 +1,20 @@
+---
+title: "An R Markdown document with parameters"
+output: html_document
+params:
+  region: "from the document"
+  year: 1
+  rate: 0.5
+  draft: true
+  day: "2000-01-01"
+---
+
+OPENSEAT_FIXTURE rmarkdown-params
+
+```{r}
+for (name in names(params)) {
+  value <- params[[name]]
+  shown <- if (is.logical(value)) tolower(format(value)) else format(value)
+  cat(paste0("param ", name, "=", shown, " (", class(value)[[1]], ")\n"))
+}
+```

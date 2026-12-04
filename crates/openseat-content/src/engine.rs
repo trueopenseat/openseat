@@ -157,6 +157,8 @@ pub(crate) struct PlanInput {
     pub space_name: String,
     pub base_path: String,
     pub platform: crate::registry::Platform,
+    /// The declared parameters, name to type: `ctx.params`.
+    pub params: std::collections::BTreeMap<String, openseat_types::params::ParamType>,
 }
 
 /// A loaded definition.

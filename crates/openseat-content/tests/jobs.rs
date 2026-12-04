@@ -62,6 +62,7 @@ fn values() -> Placeholders {
             ("quarto".to_owned(), "/opt/quarto/1.11.9/bin".to_owned()),
             ("pandoc".to_owned(), "/opt/pandoc/3.9/bin".to_owned()),
         ])),
+        params: None,
     }
 }
 

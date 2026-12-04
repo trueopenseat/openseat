@@ -182,6 +182,28 @@ part is what the built-in types and the Flask fixture use:
 *   the placeholders `{env}`, `{bundle}`, `{socket}`, `{output}`,
     `{base_path}` and `{tool:<name>}`.
 
+Added in stage 3d, as part of the stable part:
+
+*   `ctx.params`: a dict from the name of each declared parameter to its
+    type, `"string"`, `"integer"`, `"number"`, `"boolean"` or `"date"`.
+    Empty without `[params]`. A definition sees no value: values are given
+    to each run.
+*   `job_plan(params = ...)`: `params_env()` gives each run one variable
+    per parameter, `OPENSEAT_PARAM_<name>`; `params_file()` writes the
+    values as one JSON object to `.openseat-params.json` at the top of the
+    run's working copy, and needs `run(workdir = "copy")`. Absent, the
+    type takes no parameters.
+*   the placeholder `{params}`: the path of that file. Only with
+    `params_file()`, and only in a run's command or variables.
+*   `fail("params.invalid", ...)`: a definition may refuse the
+    declarations.
+
+State a delivery only when `ctx.params` is not empty, as the built-in
+types do: then a space without `[params]` keeps the plan it had. A type
+whose plan states no delivery, or a service, while the project file
+declares parameters, fails with `params.invalid`. A plan that names
+`{params}` while none are declared fails with `plan.script_error`.
+
 The **unstable** part may change in a later release. A definition that uses
 it is loaded, and `check`, `reload` and `content-types list` say which part
 it uses:

@@ -29,6 +29,7 @@ use openseat_types::id::OutputId;
 use openseat_types::id::{
     BundleId, DeploymentId, EnvironmentId, ForeignBundleId, SpaceId, SpaceName, UserId, VersionId,
 };
+use openseat_types::params::ParamDecls;
 use openseat_types::plan::{PLAN_VERSION, VersionPlan};
 use openseat_types::project::{self, ProjectFile, Visibility};
 use openseat_types::settings::{EffectiveSettings, SettingsFor, SpaceSettings, check_schedule};
@@ -153,6 +154,9 @@ struct Planned {
     /// settings are kept: the deployment is of a foreign bundle, and
     /// `[compat]` describes the bundle (stage 3b).
     compat_of_bundle: bool,
+    /// The parameters the new version declares (stage 3d): the project
+    /// file's, or for a foreign bundle the active version's (C20).
+    params: ParamDecls,
 }
 
 impl Planned {
@@ -1076,11 +1080,29 @@ impl<S: Store + 'static> Deployer<S> {
             );
         }
 
+        // A converted project file has no `[params]`: a foreign bundle
+        // takes the declarations of the active version (C20).
+        let params = if from_foreign {
+            match space.active_version_id {
+                Some(id) => inner
+                    .store
+                    .version(id)
+                    .await?
+                    .map(|v| v.params)
+                    .unwrap_or_default(),
+                None => ParamDecls::default(),
+            }
+        } else {
+            project.params()?
+        };
+        let carried = from_foreign && !params.is_empty();
+
         let registry = inner.registry.clone();
         let primary = self.primary_address(space).await?;
         let info = SpaceInfo {
             name: space.name.to_string(),
             base_path: inner.config.space_address(&primary).base_path,
+            params: params.clone(),
         };
         let platform = inner.config.platform.clone();
         let content_type = space.content_type.clone();
@@ -1100,7 +1122,14 @@ impl<S: Store + 'static> Deployer<S> {
         })
         .await
         .map_err(|e| Error::new(ErrorCode::PlanScriptError, format!("planning failed: {e}")))?
-        .map_err(|error| self.without_operator_source(space, error))?;
+        .map_err(|error| self.without_operator_source(space, error))
+        .map_err(|error| {
+            if carried && error.code == ErrorCode::ParamsInvalid {
+                carried_params_refused(&space.content_type)
+            } else {
+                error
+            }
+        })?;
         drop(given_up);
         // A space is a service or a job for good: its address, its
         // instances or its runs depend on it. The set of types can be
@@ -1214,6 +1243,7 @@ impl<S: Store + 'static> Deployer<S> {
             kind: space.kind,
             kept,
             compat_of_bundle: from_foreign,
+            params,
         })
     }
 
@@ -1454,6 +1484,7 @@ impl<S: Store + 'static> Deployer<S> {
             } else {
                 planned.project.settings()
             },
+            params: planned.params.clone(),
         };
         if let VersionPlan::Job(job) = &planned.plan {
             // A job starts no instance. A document is rendered now, so
@@ -1642,6 +1673,7 @@ impl<S: Store + 'static> Deployer<S> {
                 interpreter_version: restored.interpreter_version(),
                 interpreter_path: restored.interpreter_path(),
                 settings: started.settings.clone(),
+                params: planned.params.clone(),
             })
             .await?;
         if version.number != started.number {
@@ -1985,6 +2017,22 @@ impl<S: Store + 'static> Deployer<S> {
 
 /// The settings of the project file as the space keeps them: a schedule
 /// written canonically.
+/// The refusal of a foreign bundle whose type takes no parameters, on a
+/// space whose active version declares some (C36). Its message names the
+/// cure.
+fn carried_params_refused(content_type: &str) -> Error {
+    Error::new(
+        ErrorCode::ParamsInvalid,
+        format!(
+            "the bundle is of the type `{}`, which takes no parameters, and the space's \
+             active version declares some. A bundle published this way keeps the \
+             declarations of the active version. Deploy once with the CLI and a project \
+             file without `[params]` to clear them",
+            content_type.escape_default()
+        ),
+    )
+}
+
 fn own_settings(planned: &Planned) -> SpaceSettings {
     let mut settings = planned.project.settings();
     settings.job = settings.job.with_canonical_schedule();

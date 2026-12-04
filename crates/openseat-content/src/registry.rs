@@ -6,7 +6,8 @@
 
 use crate::convert::{Declaration, SettingInfo, match_from, plan_from};
 use crate::engine::{self, Failed, Failure, Limits, Listing, PlanInput};
-use openseat_types::plan::{SlotUnit, VersionPlan};
+use openseat_types::params::ParamDecls;
+use openseat_types::plan::{ParamDelivery, SlotUnit, VersionPlan};
 use openseat_types::ports::BundleFacts;
 use openseat_types::project::RuntimeTable;
 use openseat_types::{Error, ErrorCode, Result};
@@ -49,12 +50,17 @@ pub struct BuiltinOptions {
     pub limits: Limits,
 }
 
-/// The space a plan is made for: `ctx.space`.
+/// The space a plan is made for: `ctx.space`, and the parameters the
+/// project file declares: `ctx.params`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceInfo {
     pub name: String,
     /// Empty where a space is served at the root of a host.
     pub base_path: String,
+    /// The declared parameters (stage 3d). Empty without `[params]`, and
+    /// then left out of what crosses to another process.
+    #[serde(default, skip_serializing_if = "ParamDecls::is_empty")]
+    pub params: ParamDecls,
 }
 
 /// The host a plan is made for: `ctx.platform`.
@@ -235,7 +241,55 @@ pub const FAIL_CODES: &[ErrorCode] = &[
     ErrorCode::PlanMissingPackage,
     ErrorCode::RestoreUnsupportedSource,
     ErrorCode::RestoreInterpreterUnavailable,
+    ErrorCode::ParamsInvalid,
 ];
+
+/// Refuses a plan that does not fit the declared parameters: a type that
+/// takes none while the project file declares some, and a plan that names
+/// `{params}` while there is nothing to write.
+fn params_fit(subject: &str, plan: &VersionPlan, space: &SpaceInfo) -> Result<()> {
+    let delivery = match plan {
+        VersionPlan::Service(_) => {
+            if space.params.is_empty() {
+                return Ok(());
+            }
+            return Err(Error::new(
+                ErrorCode::ParamsInvalid,
+                "`[params]` is for jobs; a service takes no parameters. Remove the table",
+            ));
+        }
+        VersionPlan::Job(job) => job.params,
+    };
+    if delivery.is_none() && !space.params.is_empty() {
+        return Err(Error::new(
+            ErrorCode::ParamsInvalid,
+            format!(
+                "{subject} takes no parameters, and the project file declares some. Remove \
+                 `[params]`, or deploy with a type that takes them"
+            ),
+        ));
+    }
+    if let VersionPlan::Job(job) = plan
+        && space.params.is_empty()
+        && delivery == Some(ParamDelivery::File)
+        && job
+            .run
+            .command
+            .iter()
+            .chain(job.run.env.values())
+            .any(|text| text.replace("{{", "").contains("{params}"))
+    {
+        return Err(Error::new(
+            ErrorCode::PlanScriptError,
+            format!(
+                "{subject}: the plan names `{{params}}`, and the project file declares no \
+                 parameters, so there is no file; leave `{{params}}` out when `ctx.params` is \
+                 empty"
+            ),
+        ));
+    }
+    Ok(())
+}
 
 fn first_line(text: &str) -> &str {
     text.lines().find(|l| !l.trim().is_empty()).unwrap_or(text)
@@ -556,6 +610,7 @@ impl Registry {
                         error
                     })?;
                     tools_listed(&subject, &plan, platform)?;
+                    params_fit(&subject, &plan, space)?;
                     let unstable = unstable
                         .into_iter()
                         .filter(|part| part.len() <= 100)
@@ -564,7 +619,9 @@ impl Registry {
                     Ok((plan, unstable))
                 }
                 crate::outside::OutsideAnswer::Plan(Err(error)) => {
-                    if error.code.as_str().starts_with("plan.") {
+                    if error.code.as_str().starts_with("plan.")
+                        || error.code == ErrorCode::ParamsInvalid
+                    {
                         Err(error)
                     } else {
                         Err(Error::new(
@@ -582,6 +639,7 @@ impl Registry {
             space_name: space.name.clone(),
             base_path: space.base_path.clone(),
             platform: platform.clone(),
+            params: space.params.types(),
         };
         let listing = Listing::of(facts);
         let returned = engine::plan(
@@ -602,6 +660,7 @@ impl Registry {
             },
         )?;
         tools_listed(&subject, &plan, platform)?;
+        params_fit(&subject, &plan, space)?;
         Ok((plan, unstable))
     }
 

@@ -33,6 +33,7 @@ pub fn space() -> SpaceInfo {
     SpaceInfo {
         name: "demo".to_owned(),
         base_path: String::new(),
+        params: Default::default(),
     }
 }
 

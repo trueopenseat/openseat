@@ -4,7 +4,7 @@
 # R 4.3.3 and pandoc 3.9. The operator installs pandoc and lists it as a
 # tool.
 content_type(
-    name = "rmarkdown", api_version = 1, definition_version = "1.0.0",
+    name = "rmarkdown", api_version = 1, definition_version = "1.1.0",
     kind = "job",
     settings = {
         "input": setting(type = "path", default = None,
@@ -38,17 +38,27 @@ def plan(ctx):
             fail("plan.invalid_project_file",
                  "the bundle has %d .Rmd files at its top; set `[runtime] input` to the document to render" % len(documents))
         input = documents[0]
+    command = ["{r}/Rscript", "--vanilla", "{env}/openseat/render-rmd.R",
+               "./" + input, "{output}"]
+    if ctx.params:
+        # A knitr cache carried in the bundle would show old values.
+        cached = bundle.glob("**/*_cache/**")
+        if cached:
+            fail("params.invalid",
+                 "the bundle carries `%s`, a cached result that would show old values of the parameters; leave cache directories out of the bundle" % cached[0])
+        # The script reads the values from the JSON file the Hub writes.
+        command.append("{params}")
     return job_plan(
         environment = r_renv(lockfile = "renv.lock", r = ctx.settings["r"]),
         run = run(
             # The document is rendered beside its source and the page is
             # then copied to the output: rendering straight into another
             # directory writes absolute paths into the page.
-            command = ["{r}/Rscript", "--vanilla", "{env}/openseat/render-rmd.R",
-                       "./" + input, "{output}"],
+            command = command,
             env = {"RSTUDIO_PANDOC": "{tool:pandoc}"},
             workdir = "copy",
         ),
         outputs = outputs(),
         run_on_deploy = True,
+        params = params_file() if ctx.params else None,
     )

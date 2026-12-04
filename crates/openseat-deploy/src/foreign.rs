@@ -1088,6 +1088,7 @@ fn project_text(name: &str, conversion: &Conversion) -> Result<String> {
                 job: Default::default(),
                 compat: Default::default(),
                 access: Default::default(),
+                params: Default::default(),
             }
         }
     };

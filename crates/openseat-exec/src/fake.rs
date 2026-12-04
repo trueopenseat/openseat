@@ -1177,6 +1177,7 @@ mod tests {
                 loopback: false,
                 timeout: openseat_types::units::Duration::from_secs(60),
                 state: None,
+                params_file: None,
             }
         };
         // The default: success with an index page.

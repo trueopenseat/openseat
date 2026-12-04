@@ -327,7 +327,7 @@ fn the_bundle_value_has_no_members_beyond_the_reference() {
     );
     assert_eq!(
         seen["ctx"],
-        r#"["bundle", "platform", "settings", "space"]"#
+        r#"["bundle", "params", "platform", "settings", "space"]"#
     );
 }
 
@@ -473,7 +473,8 @@ fn fail_returns_each_code_a_definition_may_use() {
             "plan.lockfile_missing",
             "plan.missing_package",
             "restore.unsupported_source",
-            "restore.interpreter_unavailable"
+            "restore.interpreter_unavailable",
+            "params.invalid"
         ]
     );
 }

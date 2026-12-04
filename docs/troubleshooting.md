@@ -1249,6 +1249,23 @@ token works only with the extension. The operator switches it on with
 [from-connect.md](from-connect.md)); until then, publish with the Hub's own
 CLI.
 
+### `params.invalid`
+
+HTTP 400. Fault: caller.
+
+A job's parameters break a rule. As the error of a deployment's plan
+phase, `[params]` in the project file is at fault: a name, a type, a
+default or a choice, more than 32 parameters, `[params]` on a service, a
+content type that takes no parameters, or a bundle that carries a cache,
+Quarto's `_freeze/` or a file `.openseat-params.json` at its top. The
+message names the parameter and the rule, never the value. See
+[project-file.md](project-file.md#params).
+
+A space whose Connect client publishes documents keeps the declarations of
+its active version, and a publish of a type that takes none fails with
+this code each time. A deployment with the Hub's CLI whose project file
+has no `[params]` clears the declarations.
+
 ## Problems without a code
 
 ### The CLI says the Hub does not know Git sources

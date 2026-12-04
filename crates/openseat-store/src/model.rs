@@ -12,6 +12,7 @@ use openseat_types::id::{
     GrantId, GroupId, InstanceId, IntegrationId, InvalidId, MailId, OutputId, RunId, SessionId,
     SpaceId, SpaceName, TokenId, UserId, VersionId,
 };
+use openseat_types::params::ParamDecls;
 use openseat_types::plan::VersionPlan;
 use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
@@ -690,6 +691,9 @@ pub struct Version {
     pub interpreter_path: Option<String>,
     /// The space settings the version was activated with.
     pub settings: SpaceSettings,
+    /// The parameters the version declares (stage 3d). Empty without
+    /// `[params]`.
+    pub params: ParamDecls,
 }
 
 /// A restored environment.

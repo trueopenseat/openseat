@@ -1426,6 +1426,9 @@ impl<S: Store + 'static> Deployer<S> {
                     .clone()
                     .map(std::path::PathBuf::from),
                 secrets,
+                // Each run has the defaults; values given with a run come
+                // with 3d.1-B.
+                params: context.version.params.defaults(),
             },
             &inner.config,
             &inner.layout,

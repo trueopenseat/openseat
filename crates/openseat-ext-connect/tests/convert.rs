@@ -749,7 +749,7 @@ fn r_markdown_renders_the_document_the_manifest_names() {
     assert!(
         c.notes
             .iter()
-            .any(|n| n.contains("renders it with their defaults")),
+            .any(|n| n.contains("keeps the declarations of the active version")),
         "{:?}",
         c.notes
     );

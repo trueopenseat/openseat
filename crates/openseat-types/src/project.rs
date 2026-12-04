@@ -2,6 +2,7 @@
 
 use crate::error::{Error, ErrorCode, Result};
 use crate::id::SpaceName;
+use crate::params::{ParamDecls, ParamEntry};
 use crate::settings::{
     CapacitySettings, CompatSettings, JobSettings, LaunchSettings, ResourceSettings,
     RetentionSettings, SessionSettings, SpaceSettings,
@@ -77,6 +78,10 @@ pub struct ProjectFile {
     pub compat: CompatSettings,
     #[serde(default, skip_serializing_if = "is_default")]
     pub access: AccessTable,
+    /// The parameters of a job (stage 3d), by name, as written. Checked
+    /// by [`ProjectFile::params`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, ParamEntry>,
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -127,6 +132,12 @@ impl ProjectFile {
     /// Writes the file as `openseat init` does.
     pub fn to_toml(&self) -> String {
         toml::to_string(self).expect("a project file serialises to TOML")
+    }
+
+    /// The parameters the file declares, checked. Empty without a
+    /// `[params]` table. A fault is `params.invalid`.
+    pub fn params(&self) -> Result<ParamDecls> {
+        ParamDecls::from_table(&self.params)
     }
 
     /// The space settings the file sets.
@@ -294,5 +305,38 @@ visibility = "all_users"
         assert_eq!(job.missed, Some(crate::schedule::Missed::RunOnce));
         let head = "schema_version = 1\n[space]\nname = \"a\"\ntype = \"quarto\"\n";
         assert!(refused(&format!("{head}[job]\nmissed = \"always\"\n")).contains("always"));
+    }
+
+    #[test]
+    fn the_params_table_declares_parameters() {
+        let head = "schema_version = 1\n[space]\nname = \"report\"\ntype = \"quarto\"\n";
+        let text = format!(
+            "{head}[params.region]\ntype = \"string\"\ndefault = \"EMEA\"\n\
+             choices = [\"EMEA\", \"APAC\"]\n[params.day]\ntype = \"date\"\n\
+             default = 2026-01-01\n"
+        );
+        let p = ProjectFile::parse(&text).unwrap();
+        let params = p.params().unwrap();
+        assert_eq!(params.len(), 2);
+        assert_eq!(params.types()["day"], crate::params::ParamType::Date);
+        assert_eq!(ProjectFile::parse(&p.to_toml()).unwrap(), p);
+        // Without the table nothing changes: no parameters, and nothing
+        // written.
+        let plain = ProjectFile::parse(head).unwrap();
+        assert!(plain.params().unwrap().is_empty());
+        assert!(!plain.to_toml().contains("params"));
+        // An unknown key of a parameter is a fault of the file; a value
+        // that breaks a rule is `params.invalid`.
+        assert!(
+            refused(&format!(
+                "{head}[params.a]\ntype = \"string\"\ndefault = \"x\"\nhelp = 1\n"
+            ))
+            .contains("help")
+        );
+        let wrong = ProjectFile::parse(&format!(
+            "{head}[params.a]\ntype = \"integer\"\ndefault = \"x\"\n"
+        ))
+        .unwrap();
+        assert_eq!(wrong.params().unwrap_err().code, ErrorCode::ParamsInvalid);
     }
 }
