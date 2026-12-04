@@ -186,6 +186,17 @@ What happens, and what the test checks:
     owner's approval. It only adds tables: no space has an integration
     attached, self-access is off, and nothing is approved for an owner's
     token until the owner attaches one.
+    The ninth migration, `0009_scheduler.sql`, adds the table `schedules`
+    (each schedule's mark, pause, next firing and last firing that started
+    a run) and the column `runs.scheduled_for`. It only adds: no space has
+    a schedule until one is deployed or set with `openseat schedule`, and
+    runs of before have no firing. The store's tests apply it to a database
+    of stage 2b
+    (`a_database_of_stage_2b_takes_the_schedules_after_the_ninth_migration`).
+    The way back is the backup taken before the upgrade: a Hub of an
+    earlier release refuses a schema with the ninth migration, and it
+    cannot read the settings of a space that hold a schedule, since it
+    does not know `[job] schedule`, `timezone` or `missed`.
 *   **The helper's protocol.** The Hub of stage 2b, milestone 3, speaks
     version 2 of the helper's protocol, which names each unit's Hub socket
     directory. The new helper answers a request of version 1 in version 1,
@@ -290,3 +301,8 @@ used, in any way other than restoring the backup taken before the upgrade,
 set the primary address of each such space back to its name and remove
 every custom domain. A client of stage 2b or later reads a kind it does not
 know and shows it by its word ([custom-domains.md](./custom-domains.md)).
+
+**Schedules (stage 3a).** A Hub of an earlier release refuses the settings
+of a space that hold `[job] schedule`, `timezone` or `missed`, and the
+ninth migration is not undone. Go back only by restoring the backup taken
+before the upgrade; schedules set since then are lost with it.
