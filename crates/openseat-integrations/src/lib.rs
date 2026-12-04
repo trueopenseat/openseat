@@ -1061,7 +1061,8 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
 
     /// Where a followed ref points, for polling (stage 3a). As
     /// [`Integrations::resolve`], but an answer `403` or `429` is a
-    /// refusal to wait for, as long as its `Retry-After` header says.
+    /// refusal to wait for, as long as its `Retry-After` header says, and
+    /// a `401` says that the connection can no longer be used.
     pub async fn head(
         &self,
         integration: &Integration,
@@ -1082,6 +1083,10 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
                 },
                 ResolveError::Other(e) if e.code == ErrorCode::SourceNotFound => {
                     PollError::NotFound(e.message)
+                }
+                // The token was refused: revoked, or the app uninstalled.
+                ResolveError::Other(e) if e.code == ErrorCode::SourceConnectionMissing => {
+                    PollError::ConnectionMissing
                 }
                 ResolveError::Other(e) => PollError::Unreachable(e.message),
             })
