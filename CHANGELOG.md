@@ -1036,6 +1036,11 @@ Changed after the review:
   space. It renews its lease every ten seconds, not at every look. A
   stored schedule that does not parse is reported once per change of its
   row and then not read again until it changes.
+- A firing is dealt with without a run only for the refusals of
+  `concurrency` and the queue, and for a space without an active version.
+  Any other error of starting its run, such as a failure of the database,
+  leaves the mark, and the next look tries again; it used to lose the
+  firing as if it had been refused.
 
 ### Not in this state
 

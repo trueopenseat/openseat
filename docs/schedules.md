@@ -107,6 +107,12 @@ concurrency` applies as to a request:
     firing starts nothing and records the reason `run.queue_full`.
 *   `allow`: the run starts, or waits for `limits.runs_per_space`.
 
+Only these refusals, and a space without an active version, deal with a
+firing without a run. When the run cannot be started for another reason,
+such as a failure of the database, the firing is kept and the next look,
+five seconds later, tries again; once it is more than 60 seconds late it
+is a missed firing.
+
 A scheduled run that fails is retried as `[job] retries` says. The retry has
 the trigger `retry` and no `scheduled_for`.
 

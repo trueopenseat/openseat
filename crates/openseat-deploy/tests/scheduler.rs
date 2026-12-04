@@ -921,3 +921,44 @@ async fn a_stored_schedule_that_does_not_parse_is_read_once_per_change() {
     let report = tick(&hub).await;
     assert_eq!((report.looked_at, report.missed), (1, 1));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_that_is_not_a_refusal_keeps_the_firing_for_the_next_look() {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-12-01T05:59:00Z"));
+    let space = script(&hub, "nightly", "schedule = \"0 6 * * *\"\n").await;
+    tick(&hub).await;
+    // Settings the run cannot be started with, as a fault of the Hub
+    // would leave them: not one of the refusals of `concurrency`.
+    let good = hub.reload(space.id).await;
+    let mut broken = good.clone();
+    broken.settings.job.retries = Some(99);
+    let broken = hub.store.update_space(&broken).await.unwrap();
+    pass_to(&hub, ms("2026-12-01T06:00:02Z"));
+    assert!(
+        hub.deployer
+            .tick_schedules()
+            .await
+            .unwrap()
+            .started
+            .is_empty()
+    );
+    let row = hub.store.schedule(space.id).await.unwrap().unwrap();
+    assert!(row.mark < ms("2026-12-01T06:00:00Z"), "the mark moved");
+    assert!(
+        hub.events
+            .all()
+            .iter()
+            .all(|e| e.kind != "schedule.firing_refused" && e.kind != "schedule.firings_missed")
+    );
+    // The next look, while the firing is on time, starts it.
+    let mut fixed = broken;
+    fixed.settings = good.settings;
+    hub.store.update_space(&fixed).await.unwrap();
+    pass_to(&hub, ms("2026-12-01T06:00:07Z"));
+    let report = tick(&hub).await;
+    assert_eq!(report.started.len(), 1);
+    let run = hub.deployer.run(report.started[0]).await.unwrap();
+    assert_eq!(run.scheduled_for, Some(ms("2026-12-01T06:00:00Z")));
+    hub.deployer.release_runs();
+}

@@ -107,6 +107,17 @@ fn as_json(shown: Option<&(String, String, Missed)>) -> serde_json::Value {
     }
 }
 
+/// Whether an error of starting a run is one of the refusals after which
+/// a firing is dealt with without a run: a run already active under
+/// `concurrency = "skip"`, a full queue, or no active version. Any other
+/// error leaves the mark where it was.
+fn is_refusal(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::RunAlreadyActive | ErrorCode::RunQueueFull | ErrorCode::SpaceNotDeployed
+    )
+}
+
 fn not_set(space: &Space) -> Error {
     Error::new(
         ErrorCode::ScheduleNotSet,
@@ -309,10 +320,16 @@ impl<S: Store + 'static> Deployer<S> {
             }
             // Another scheduler dealt with the firing.
             Ok(None) => {}
+            Err(error) if !is_refusal(error.code) => {
+                // Not an answer about the firing: the store or the Hub
+                // failed. The mark stays, and the next look tries again;
+                // once the firing is late, `missed` decides.
+                return Err(error);
+            }
             Err(refusal) => {
                 // `concurrency` or a limit refused the run, or the space
-                // cannot run now. The firing is dealt with all the same:
-                // an event, not a run record.
+                // has no version to run. The firing is dealt with all the
+                // same: an event, not a run record.
                 if inner
                     .store
                     .fire_schedule(space.id, &firing, None, now)
