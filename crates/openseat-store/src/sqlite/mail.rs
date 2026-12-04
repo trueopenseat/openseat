@@ -17,6 +17,7 @@ use sqlx::sqlite::SqliteRow;
 fn settings_from(row: &SqliteRow) -> StoreResult<SpaceMail> {
     Ok(SpaceMail {
         space_id: parsed(row, "space_id")?,
+        variant: get(row, "variant")?,
         created_at: get(row, "created_at")?,
         updated_at: get(row, "updated_at")?,
         revision: get(row, "revision")?,
@@ -38,6 +39,7 @@ fn outbox_from(row: &SqliteRow) -> StoreResult<OutboxRow> {
         created_at: get(row, "created_at")?,
         space_id: parsed(row, "space_id")?,
         run_id: run,
+        variant: get(row, "variant")?,
         deployment_id: parsed_opt(row, "deployment_id")?,
         commit: get(row, "commit_id")?,
         entry: get(row, "entry")?,
@@ -67,28 +69,56 @@ fn list_text(list: &[String]) -> String {
     serde_json::to_string(list).unwrap_or_else(|_| "[]".to_owned())
 }
 
-/// Writes one outbox row per entry of the space's list for `kind`, due at
-/// `now`, in the caller's transaction, unless the space would then have
-/// more than [`OUTBOX_PER_SPACE`] rows waiting; the `owner` entry of a failure
-/// is written all the same. Returns how many rows were not written for
-/// that.
+/// The settings of `variant` of `space`, in the caller's transaction.
+async fn settings_of(
+    tx: &mut sqlx::SqliteConnection,
+    space: SpaceId,
+    variant: &str,
+) -> StoreResult<Option<SpaceMail>> {
+    fetch_opt(
+        sqlx::query("SELECT * FROM space_mail WHERE space_id = ? AND variant = ?")
+            .bind(space.to_string())
+            .bind(variant),
+        &mut *tx,
+        settings_from,
+    )
+    .await
+}
+
+/// The entries the end of `run` mails for `kind`: those of the list of
+/// the run's variant. A variant without settings of its own mails its
+/// failures to the `on_failure` list of the default's, and its successes
+/// to nobody (C24): the owner hears of a failing variant, and the readers
+/// of the default report get no other variant's.
+async fn entries_for(
+    tx: &mut sqlx::SqliteConnection,
+    run: &Run,
+    kind: MailKind,
+) -> StoreResult<Vec<String>> {
+    if let Some(own) = settings_of(tx, run.space_id, &run.variant).await? {
+        return Ok(own.list(kind).to_vec());
+    }
+    if run.variant.is_empty() || kind != MailKind::Failure {
+        return Ok(Vec::new());
+    }
+    Ok(settings_of(tx, run.space_id, "")
+        .await?
+        .map(|default| default.on_failure)
+        .unwrap_or_default())
+}
+
+/// Writes one outbox row per entry of the list for `kind` that the run's
+/// variant uses ([`entries_for`]), due at `now`, in the caller's
+/// transaction, unless the space would then have more than
+/// [`OUTBOX_PER_SPACE`] rows waiting; the `owner` entry of a failure is
+/// written all the same. Returns how many rows were not written for that.
 async fn enqueue(
     tx: &mut sqlx::SqliteConnection,
     run: &Run,
     kind: MailKind,
     now: Millis,
 ) -> StoreResult<usize> {
-    let settings = fetch_opt(
-        sqlx::query("SELECT * FROM space_mail WHERE space_id = ? AND variant = ''")
-            .bind(run.space_id.to_string()),
-        &mut *tx,
-        settings_from,
-    )
-    .await?;
-    let Some(settings) = settings else {
-        return Ok(0);
-    };
-    let entries = settings.list(kind);
+    let entries = entries_for(tx, run, kind).await?;
     if entries.is_empty() {
         return Ok(0);
     }
@@ -103,7 +133,7 @@ async fn enqueue(
     let outside = |entry: &String| matches!(kind, MailKind::Failure) && entry == "owner";
     let capped = entries.iter().filter(|e| !outside(e)).count();
     let over = waiting + i64::try_from(capped).unwrap_or(i64::MAX) > OUTBOX_PER_SPACE;
-    for entry in entries {
+    for entry in &entries {
         if over && !outside(entry) {
             continue;
         }
@@ -111,8 +141,8 @@ async fn enqueue(
             sqlx::query(
                 "INSERT INTO mail_outbox (id, created_at, space_id, run_id, deployment_id, entry,
                     kind, attempts, next_attempt_at, version_number, result, reason, started_at,
-                    finished_at, done, given_up)
-                 VALUES (?, ?, ?, ?, NULL, ?, ?, 0, ?, ?, ?, ?, ?, ?, '[]', 0)",
+                    finished_at, done, given_up, variant)
+                 VALUES (?, ?, ?, ?, NULL, ?, ?, 0, ?, ?, ?, ?, ?, ?, '[]', 0, ?)",
             )
             .bind(MailId::new().to_string())
             .bind(now)
@@ -125,7 +155,8 @@ async fn enqueue(
             .bind(run.state.as_str())
             .bind(run.reason.map(|c| c.as_str()))
             .bind(run.started_at)
-            .bind(run.finished_at),
+            .bind(run.finished_at)
+            .bind(&run.variant),
             &mut *tx,
         )
         .await?;
@@ -134,10 +165,15 @@ async fn enqueue(
 }
 
 impl MailRepo for SqliteStore {
-    async fn mail_settings(&self, space: SpaceId) -> StoreResult<Option<SpaceMail>> {
+    async fn variant_mail_settings(
+        &self,
+        space: SpaceId,
+        variant: &str,
+    ) -> StoreResult<Option<SpaceMail>> {
         fetch_opt(
-            sqlx::query("SELECT * FROM space_mail WHERE space_id = ? AND variant = ''")
-                .bind(space.to_string()),
+            sqlx::query("SELECT * FROM space_mail WHERE space_id = ? AND variant = ?")
+                .bind(space.to_string())
+                .bind(variant),
             &self.readers,
             settings_from,
         )
@@ -159,10 +195,12 @@ impl MailRepo for SqliteStore {
         if exists.is_none() {
             return Err(StoreError::NotFound);
         }
+        let variant = settings.variant.as_str();
         let current: Option<i64> = sqlx::query_scalar(
-            "SELECT revision FROM space_mail WHERE space_id = ? AND variant = ''",
+            "SELECT revision FROM space_mail WHERE space_id = ? AND variant = ?",
         )
         .bind(&id)
+        .bind(variant)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_error)?;
@@ -171,7 +209,9 @@ impl MailRepo for SqliteStore {
         }
         if settings.on_success.is_empty() && settings.on_failure.is_empty() {
             execute(
-                sqlx::query("DELETE FROM space_mail WHERE space_id = ? AND variant = ''").bind(&id),
+                sqlx::query("DELETE FROM space_mail WHERE space_id = ? AND variant = ?")
+                    .bind(&id)
+                    .bind(variant),
                 &mut *tx,
             )
             .await?;
@@ -180,14 +220,15 @@ impl MailRepo for SqliteStore {
         }
         execute(
             sqlx::query(
-                "INSERT INTO space_mail (space_id, created_at, updated_at, revision, on_success,
-                    on_failure, set_by)
-                 VALUES (?, ?, ?, 1, ?, ?, ?)
+                "INSERT INTO space_mail (space_id, variant, created_at, updated_at, revision,
+                    on_success, on_failure, set_by)
+                 VALUES (?, ?, ?, ?, 1, ?, ?, ?)
                  ON CONFLICT (space_id, variant) DO UPDATE SET updated_at = excluded.updated_at,
                     revision = space_mail.revision + 1, on_success = excluded.on_success,
                     on_failure = excluded.on_failure, set_by = excluded.set_by",
             )
             .bind(&id)
+            .bind(variant)
             .bind(settings.created_at)
             .bind(settings.updated_at)
             .bind(list_text(&settings.on_success))
@@ -197,7 +238,9 @@ impl MailRepo for SqliteStore {
         )
         .await?;
         let stored = fetch_opt(
-            sqlx::query("SELECT * FROM space_mail WHERE space_id = ? AND variant = ''").bind(&id),
+            sqlx::query("SELECT * FROM space_mail WHERE space_id = ? AND variant = ?")
+                .bind(&id)
+                .bind(variant),
             &mut *tx,
             settings_from,
         )

@@ -1566,6 +1566,40 @@ Departures from the design, where it was silent or simpler was safer:
   `crates/openseat-store/tests/sqlite_conformance.rs` (the upgrade),
   `crates/openseat-deploy/tests/variants.rs`.
 
+### Stage 3d, piece 3d.2-B: schedules and mail of variants
+
+- A variant's schedule (`schedule`, `timezone`, `missed` in
+  `[variants.<name>]`) fires runs of that variant, by the rules of the
+  space's own schedule: its own mark and pause, the same rule for missed
+  firings, `concurrency` for that variant alone, and a firing that finds
+  the queue full is refused (`schedule.firing_refused`, `run.queue_full`)
+  and not made up. The events `schedule.firing_refused`,
+  `schedule.firings_missed`, `schedule.clock_reset`, `schedule.paused`,
+  `schedule.resumed` and `schedule.changed` name the variant. A variant
+  that leaves the settings loses its schedule's row; one that comes back
+  starts afresh, not paused.
+- The schedules of a space, its own and its variants', share one budget
+  of `limits.schedule_firings_per_day` firings a day. A deployment, a
+  rollback or a schedule set through the API that goes beyond it is
+  refused (`schedule.too_frequent`), though each schedule alone would
+  pass. Schedules kept as they were are not checked again after the
+  operator lowers the limit.
+- A variant has mail settings of its own, set by the owner as the
+  space's are. The end of a variant's run uses them. A variant without
+  its own mails its failures to the default's `on_failure` list and its
+  successes to nobody. The mail names the space and the variant in its
+  subject and body and links to the variant's address,
+  `<space address>/.openseat/variants/<name>/`; it names no value. The
+  limits of mail stay the space's, shared by the default and its
+  variants. This replaces the mail of a variant's run of piece 3d.2-A1.
+- The deployer and the store gain the functions the API and the CLI of
+  piece 3d.2-C call: a variant's schedule shown, listed and paused, and
+  its mail settings read and set. No route or command yet.
+- Tests: `crates/openseat-types/src/settings.rs`,
+  `crates/openseat-mail/src/compose.rs`,
+  `crates/openseat-store/src/conformance/schedules.rs` and `mail.rs`,
+  `crates/openseat-deploy/tests/scheduler.rs` and `tests/mail.rs`.
+
 ### Stage 3d, piece 3d.2-C: serving, API, CLI and documents for variants
 
 - A variant is served at `<address>/.openseat/variants/<name>/`, under
@@ -1732,6 +1766,41 @@ Departures from the design, where it was silent or simpler was safer:
   `404` before reading the body.
 - A WebSocket opened through a space is closed when its content session
   or token ends, as known when it opened.
+
+### Stage 3c, piece 3c.1-C: SAML tested against Keycloak, and its documentation
+
+- A CI job, `keycloak`, starts Keycloak 26.8.2 from an image pinned by
+  digest, imports the realms of `tests/e2e/idp/keycloak/`, and runs
+  `crates/openseat-hub/tests/sign_in_keycloak.rs` with Chromium. The tests
+  skip without `OPENSEAT_TEST_KEYCLOAK`; with
+  `OPENSEAT_REQUIRE_KEYCLOAK=1`, as in CI, they fail instead.
+- What the tests sign in through a real browser and a real Hub over HTTPS:
+  groups mapped; a second sign-in that removes a group; sign-out and
+  sign-in again; `ForceAuthn` on the `admin` scope of a device approval,
+  and the scope granted; a changed response, a response posted again and
+  a response of one sign-in posted to another, all refused with their
+  reasons; a sign-out posted from another site refused; the Hub's
+  metadata imported into Keycloak through its administration API; a
+  session that ends at `SessionNotOnOrAfter`; a changed `entityID` in the
+  provider's metadata putting the provider out of use, with
+  `auth.provider_misconfigured`. They check that the cookie
+  `__Host-openseat_saml_<key>` is `SameSite=None`, is sent with the
+  cross-site post, and that the post passes the origin rule with
+  `Origin: null`.
+- Test helpers: `tests/browser/saml_keycloak.cjs`; `common.cjs` takes extra
+  browser arguments; `common::start_command` starts a CLI login from any
+  command.
+- Documentation: the SAML section of `docs/sign-in.md` (set-up, the
+  subject, the entity id, certificate rollover, recent sign-ins, a
+  Keycloak guide, notes for Entra ID and Okta, not tried);
+  the `saml` keys in `docs/configuration.md`; every refusal reason and the
+  `misconfigured` state in `docs/troubleshooting.md`; the fourteenth
+  migration in `docs/upgrade.md`.
+- Found with Keycloak: it sets `AuthnInstant` to the time of each
+  response, even when it answers from its own session without asking for
+  a password. Every sign-in through Keycloak therefore counts as recent.
+  `ForceAuthn` is honoured: Keycloak asks for the password again. The
+  documentation says so.
 
 ### Stage 3a, milestone 3: following a branch
 

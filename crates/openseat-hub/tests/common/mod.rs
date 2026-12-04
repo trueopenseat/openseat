@@ -401,7 +401,12 @@ impl CliLogin {
     pub fn start(config_dir: &Path, server: &str, extra: &[&str]) -> CliLogin {
         let mut args = vec!["login", "--server", server];
         args.extend_from_slice(extra);
-        let mut command = cli_command(config_dir, &args);
+        Self::start_command(cli_command(config_dir, &args))
+    }
+
+    /// As [`CliLogin::start`], with a command the test prepared, such as
+    /// one that trusts a certificate of the test's.
+    pub fn start_command(mut command: Command) -> CliLogin {
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

@@ -227,6 +227,20 @@ What happens, and what the test checks:
     (`a_database_of_milestone_3a2_follows_nothing_after_the_eleventh_migration`).
     The way back is the backup taken before the upgrade: a Hub of an
     earlier release refuses a schema with the eleventh migration.
+    The fourteenth migration, `0014_saml.sql`, adds what sign-in through
+    SAML needs: the tables `saml_requests` (the sign-ins that wait for a
+    provider's answer) and `saml_assertions` (the ids of the answers
+    already used, so none is used twice), and `sessions.not_after`, the
+    end a provider set for a session. The column is empty for every
+    session of before, so those sessions end as they did. Nothing else
+    changes until a `[[auth.providers]]` entry has `kind = "saml"`. The
+    store's tests apply it to a database of stage 3b
+    (`a_database_of_stage_3b_keeps_its_sessions_through_the_fourteenth_migration`).
+    The way back is the backup taken before the upgrade: a Hub of an
+    earlier release refuses a schema with the fourteenth migration. A
+    SAML provider knows the Hub by its entity id, which comes from
+    `hub_host`; after a change of `hub_host`, register the Hub with the
+    provider again (see [Sign-in, SAML](sign-in.md#saml)).
     The fifteenth migration, `0015_params.sql`, adds the parameters of
     jobs: `versions.params` (the declarations, `{}` for every version made
     before it), `runs.params` (the values of a run, empty for every run

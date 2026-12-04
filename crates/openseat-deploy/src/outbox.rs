@@ -37,6 +37,13 @@
 //! runs cannot use up its room. It is tried again and given up as a mail
 //! about a run is.
 //!
+//! A variant of a document (stage 3d) has mail settings of its own, set
+//! as the default's are. The end of a variant's run uses them; a variant
+//! without its own mails its failures to the default's `on_failure` list
+//! and its successes to nobody (C24). Its mail names the variant and links
+//! to the variant's address, never to its values. The limits are the
+//! space's, shared by the default and its variants.
+//!
 //! The Hub hands the deployer the sender, the recipients and the text of a
 //! mail ([`MailParts`]); this crate depends on none of their crates.
 
@@ -54,6 +61,7 @@ use openseat_types::mail::{
     check_list,
 };
 use openseat_types::ports::{MailSender, Recipients};
+use openseat_types::settings::variant_url;
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -124,6 +132,30 @@ pub fn mail_kind(trigger: RunTrigger, state: RunState) -> Option<MailKind> {
         RunState::Failed | RunState::TimedOut | RunState::Lost => Some(MailKind::Failure),
         RunState::Queued | RunState::Running | RunState::Cancelled => None,
     }
+}
+
+/// Checks that the space's settings have the variant `variant`; `""`,
+/// the default, always is.
+///
+/// Errors: `variants.unknown`.
+fn known_variant(space: &openseat_store::model::Space, variant: &str) -> Result<()> {
+    if variant.is_empty()
+        || space
+            .settings
+            .variants
+            .keys()
+            .any(|name| name.as_str() == variant)
+    {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::VariantsUnknown,
+        format!(
+            "space `{}` has no variant `{}`; the variants are those of its project file",
+            space.name,
+            openseat_types::params::shown_name(variant)
+        ),
+    ))
 }
 
 /// The start of the clock hour of `at`.
@@ -204,6 +236,29 @@ impl<S: Store + 'static> Deployer<S> {
         self.settings_view(stored).await
     }
 
+    /// The mail settings of the space's variant `variant` itself (stage
+    /// 3d), with empty lists and revision 0 when it has none of its own;
+    /// `""` is the default's. A variant without its own mails its failures
+    /// to the default's `on_failure` list and its successes to nobody
+    /// (C24).
+    ///
+    /// Errors: `variants.unknown` for a variant the space's settings do
+    /// not have.
+    pub async fn variant_mail_settings(
+        &self,
+        space: SpaceId,
+        variant: &str,
+    ) -> Result<MailSettings> {
+        let space = self.space(space).await?;
+        known_variant(&space, variant)?;
+        let stored = self
+            .inner
+            .store
+            .variant_mail_settings(space.id, variant)
+            .await?;
+        self.settings_view(stored).await
+    }
+
     /// Sets the space's mail settings, if their revision is still
     /// `revision` (0 when none are set). The caller has checked that
     /// `actor` owns the space.
@@ -213,6 +268,27 @@ impl<S: Store + 'static> Deployer<S> {
     pub async fn set_mail_settings(
         &self,
         space: SpaceId,
+        actor: UserId,
+        revision: i64,
+        wanted: &SetMailSettings,
+    ) -> Result<MailSettings> {
+        self.set_variant_mail_settings(space, "", actor, revision, wanted)
+            .await
+    }
+
+    /// Sets the mail settings of the space's variant `variant` (stage
+    /// 3d), as [`Self::set_mail_settings`] sets the default's (`""`), with
+    /// the revision of that variant's own settings (0 when it has none).
+    /// Two empty lists remove them, and the variant falls back on the
+    /// default's `on_failure` again. `space.mail_changed` names the
+    /// variant.
+    ///
+    /// Errors: those of [`Self::set_mail_settings`], and
+    /// `variants.unknown` for a variant the space's settings do not have.
+    pub async fn set_variant_mail_settings(
+        &self,
+        space: SpaceId,
+        variant: &str,
         actor: UserId,
         revision: i64,
         wanted: &SetMailSettings,
@@ -236,6 +312,7 @@ impl<S: Store + 'static> Deployer<S> {
                 ),
             ));
         }
+        known_variant(&space, variant)?;
         let text = |entries: Vec<Entry>| entries.iter().map(Entry::to_string).collect();
         let on_success = text(check_list(
             "on_success",
@@ -254,6 +331,7 @@ impl<S: Store + 'static> Deployer<S> {
             .put_mail_settings(
                 &SpaceMail {
                     space_id: space.id,
+                    variant: variant.to_owned(),
                     created_at: now,
                     updated_at: now,
                     revision: 1,
@@ -265,13 +343,11 @@ impl<S: Store + 'static> Deployer<S> {
             )
             .await?;
         let view = self.settings_view(stored).await?;
-        self.event(
-            "space.mail_changed",
-            space.id,
-            Some(actor),
-            None,
-            json!({ "on_success": view.on_success, "on_failure": view.on_failure }),
-        );
+        let mut detail = json!({ "on_success": view.on_success, "on_failure": view.on_failure });
+        if !variant.is_empty() {
+            detail["variant"] = json!(variant);
+        }
+        self.event("space.mail_changed", space.id, Some(actor), None, detail);
         Ok(view)
     }
 
@@ -483,6 +559,13 @@ impl<S: Store + 'static> Deployer<S> {
             .config
             .space_address(&PrimaryAddress::generated(space.name.as_str()))
             .url;
+        // A variant's mail links to the variant's address and names it,
+        // never its values (C16).
+        let variant = (!first.variant.is_empty()).then(|| first.variant.clone());
+        let url = match &variant {
+            Some(name) => variant_url(&url, name),
+            None => url,
+        };
         for row in &rows {
             let expired = self.now() - row.created_at >= GIVE_UP_AFTER;
             let targets = match self.targets(mail, &space, row).await {
@@ -566,6 +649,7 @@ impl<S: Store + 'static> Deployer<S> {
                 let facts = MailFacts {
                     hub_host: mail.hub_host.clone(),
                     space: space.name.to_string(),
+                    variant: variant.clone(),
                     title: space.title.clone(),
                     version: row.version_number,
                     run,
@@ -652,13 +736,11 @@ impl<S: Store + 'static> Deployer<S> {
         save(&done, given_up).await?;
         let left = store.mail_of_run(run).await?;
         if left.is_empty() && given_up > 0 {
-            self.event(
-                "mail.send_failed",
-                space.id,
-                None,
-                None,
-                json!({ "run": run.to_string(), "given_up": given_up }),
-            );
+            let mut detail = json!({ "run": run.to_string(), "given_up": given_up });
+            if let Some(name) = &variant {
+                detail["variant"] = json!(name);
+            }
+            self.event("mail.send_failed", space.id, None, None, detail);
         }
         Ok(())
     }

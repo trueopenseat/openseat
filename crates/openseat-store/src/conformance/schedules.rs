@@ -36,6 +36,7 @@ async fn write<S: Store>(store: &S, space: &Space, at: i64) -> Space {
 /// later.
 pub(crate) fn firing(key: &str, at: i64) -> Firing {
     Firing {
+        variant: String::new(),
         key: key.to_owned(),
         at,
         next_at: at + MINUTE,
@@ -83,7 +84,7 @@ pub async fn the_row_follows_the_settings<S: Store>(store: &S) {
     assert_eq!(row(store, &nightly).await.unwrap().mark, T0 + 3 * MINUTE);
     // Pausing is kept across a write of the same schedule.
     let paused = store
-        .set_schedule_paused(nightly.id, true, T0 + 4 * MINUTE)
+        .set_schedule_paused(nightly.id, "", true, T0 + 4 * MINUTE)
         .await
         .unwrap()
         .unwrap();
@@ -93,7 +94,7 @@ pub async fn the_row_follows_the_settings<S: Store>(store: &S) {
     assert!(row(store, &nightly).await.unwrap().paused);
     // Resuming moves the mark to the time of the resume, never back.
     let resumed = store
-        .set_schedule_paused(nightly.id, false, T0 + 90 * MINUTE)
+        .set_schedule_paused(nightly.id, "", false, T0 + 90 * MINUTE)
         .await
         .unwrap()
         .unwrap();
@@ -102,17 +103,17 @@ pub async fn the_row_follows_the_settings<S: Store>(store: &S) {
         (T0 + 90 * MINUTE, false, None)
     );
     store
-        .set_schedule_paused(nightly.id, true, T0 + 91 * MINUTE)
+        .set_schedule_paused(nightly.id, "", true, T0 + 91 * MINUTE)
         .await
         .unwrap();
     let resumed = store
-        .set_schedule_paused(nightly.id, false, T0 + 10 * MINUTE)
+        .set_schedule_paused(nightly.id, "", false, T0 + 10 * MINUTE)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(resumed.mark, T0 + 90 * MINUTE);
     store
-        .set_schedule_paused(nightly.id, true, T0 + 92 * MINUTE)
+        .set_schedule_paused(nightly.id, "", true, T0 + 92 * MINUTE)
         .await
         .unwrap();
     // Settings without a schedule delete the row; one set again starts
@@ -126,7 +127,7 @@ pub async fn the_row_follows_the_settings<S: Store>(store: &S) {
     assert_eq!(row(store, &nightly).await, None);
     assert_eq!(
         store
-            .set_schedule_paused(nightly.id, true, T0 + 6 * MINUTE)
+            .set_schedule_paused(nightly.id, "", true, T0 + 6 * MINUTE)
             .await
             .unwrap(),
         None
@@ -240,13 +241,13 @@ pub async fn a_firing_moves_the_mark_once<S: Store>(store: &S) {
     // The mark is reset only from the value it was read with.
     assert!(
         !store
-            .reset_schedule_mark(nightly.id, firing, T0)
+            .reset_schedule_mark(nightly.id, "", firing, T0)
             .await
             .unwrap()
     );
     assert!(
         store
-            .reset_schedule_mark(nightly.id, firing + MINUTE, T0)
+            .reset_schedule_mark(nightly.id, "", firing + MINUTE, T0)
             .await
             .unwrap()
     );
@@ -256,7 +257,7 @@ pub async fn a_firing_moves_the_mark_once<S: Store>(store: &S) {
     // without a run still moves the mark.
     let at = T0 + 3 * MINUTE;
     store
-        .set_schedule_paused(nightly.id, true, at - 1)
+        .set_schedule_paused(nightly.id, "", true, at - 1)
         .await
         .unwrap();
     let paused = fired(&v1, at);
@@ -279,7 +280,7 @@ pub async fn a_firing_moves_the_mark_once<S: Store>(store: &S) {
             .unwrap()
     );
     store
-        .set_schedule_paused(nightly.id, false, at)
+        .set_schedule_paused(nightly.id, "", false, at)
         .await
         .unwrap();
     let mut none = store.space(nightly.id).await.unwrap().unwrap();
@@ -321,20 +322,20 @@ pub async fn a_look_reads_only_the_schedules_that_are_due<S: Store>(store: &S) {
     let read = row(store, &nightly).await.unwrap();
     assert!(
         !store
-            .set_schedule_next(nightly.id, read.revision - 1, T0 + 120 * MINUTE)
+            .set_schedule_next(nightly.id, "", read.revision - 1, T0 + 120 * MINUTE)
             .await
             .unwrap()
     );
     assert!(
         store
-            .set_schedule_next(nightly.id, read.revision, T0 + 120 * MINUTE)
+            .set_schedule_next(nightly.id, "", read.revision, T0 + 120 * MINUTE)
             .await
             .unwrap()
     );
     let hourly_row = row(store, &hourly).await.unwrap();
     assert!(
         store
-            .set_schedule_next(hourly.id, hourly_row.revision, NEVER)
+            .set_schedule_next(hourly.id, "", hourly_row.revision, NEVER)
             .await
             .unwrap()
     );
@@ -367,4 +368,170 @@ pub async fn a_look_reads_only_the_schedules_that_are_due<S: Store>(store: &S) {
     let changed = with_schedule(nightly.clone(), Some("0 3 * * *"), None);
     write(store, &changed, T0 + MINUTE).await;
     assert_eq!(row(store, &nightly).await.unwrap().next_at, None);
+}
+
+/// Variants of `space` (stage 3d): each name with its schedule, or none.
+fn with_variants(mut space: Space, variants: &[(&str, Option<&str>)]) -> Space {
+    space.settings.variants = variants
+        .iter()
+        .map(|(name, fields)| {
+            let settings = match fields {
+                Some(fields) => serde_json::json!({ "schedule": fields }),
+                None => serde_json::json!({}),
+            };
+            (
+                serde_json::from_value(serde_json::json!(name)).unwrap(),
+                serde_json::from_value(settings).unwrap(),
+            )
+        })
+        .collect();
+    space
+}
+
+pub async fn each_variant_has_a_schedule_of_its_own<S: Store>(store: &S) {
+    let alice = user("alice");
+    store.insert_user(&alice).await.unwrap();
+    let mut report = with_schedule(space("report", &alice), Some("0 2 * * *"), None);
+    report.kind = SpaceKind::Job;
+    let report = with_variants(
+        report,
+        &[
+            ("apac", Some("0 6 * * 1")),
+            ("emea", None),
+            ("amer", Some("0 7 * * *")),
+        ],
+    );
+    store.insert_space(&report).await.unwrap();
+    let variant_row =
+        |name: &'static str| async move { store.variant_schedule(report.id, name).await.unwrap() };
+    // One row for the default and one per variant with a schedule.
+    let rows = store.space_schedules(report.id).await.unwrap();
+    let names: Vec<&str> = rows.iter().map(|r| r.variant.as_str()).collect();
+    assert_eq!(names, ["", "amer", "apac"]);
+    assert!(rows.iter().all(|r| r.mark == T0 && !r.paused));
+    assert_eq!(rows[2].key, "0 6 * * 1 UTC");
+    assert_eq!(variant_row("emea").await, None);
+    assert_eq!(store.list_schedules().await.unwrap().len(), 3);
+    assert_eq!(row(store, &report).await.unwrap().variant, "");
+    // A variant's schedule changed moves its mark only.
+    let changed = with_variants(
+        report.clone(),
+        &[
+            ("apac", Some("0 8 * * 1")),
+            ("emea", None),
+            ("amer", Some("0 7 * * *")),
+        ],
+    );
+    write(store, &changed, T0 + MINUTE).await;
+    assert_eq!(variant_row("apac").await.unwrap().mark, T0 + MINUTE);
+    assert_eq!(variant_row("amer").await.unwrap().mark, T0);
+    assert_eq!(row(store, &report).await.unwrap().mark, T0);
+    // Pausing a variant's schedule pauses it alone.
+    let paused = store
+        .set_schedule_paused(report.id, "apac", true, T0 + 2 * MINUTE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((paused.variant.as_str(), paused.paused), ("apac", true));
+    assert!(!row(store, &report).await.unwrap().paused);
+    assert!(!variant_row("amer").await.unwrap().paused);
+    assert_eq!(
+        store
+            .set_schedule_paused(report.id, "emea", true, T0 + 2 * MINUTE)
+            .await
+            .unwrap(),
+        None
+    );
+    // A firing of a variant moves that variant's mark only, and its run
+    // is the last firing of that variant.
+    let v1 = stored_version(store, &report).await;
+    let at = T0 + 60 * MINUTE;
+    let mut of_amer = fired(&v1, at);
+    of_amer.variant = "amer".to_owned();
+    let amer_firing = Firing {
+        variant: "amer".to_owned(),
+        ..firing("0 7 * * * UTC", at)
+    };
+    assert!(
+        store
+            .fire_schedule(report.id, &amer_firing, Some(&of_amer), at)
+            .await
+            .unwrap()
+    );
+    let amer = variant_row("amer").await.unwrap();
+    assert_eq!((amer.mark, amer.last_run_id), (at, Some(of_amer.id)));
+    assert_eq!(row(store, &report).await.unwrap().mark, T0);
+    assert_eq!(
+        store.run(of_amer.id).await.unwrap().unwrap().variant,
+        "amer"
+    );
+    // The same firing for the default, or with the default's key for the
+    // variant, writes nothing.
+    assert!(
+        !store
+            .fire_schedule(report.id, &firing("0 7 * * * UTC", at), None, at)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .fire_schedule(
+                report.id,
+                &Firing {
+                    variant: "amer".to_owned(),
+                    ..firing("0 2 * * * UTC", at + MINUTE)
+                },
+                None,
+                at
+            )
+            .await
+            .unwrap()
+    );
+    // `next_at` and the reset of a mark are per variant.
+    let read = variant_row("amer").await.unwrap();
+    let default = row(store, &report).await.unwrap();
+    assert!(
+        store
+            .set_schedule_next(report.id, "", default.revision, T0 + 120 * MINUTE)
+            .await
+            .unwrap()
+    );
+    assert_eq!(variant_row("amer").await.unwrap(), read);
+    assert!(
+        store
+            .set_schedule_next(report.id, "amer", read.revision, NEVER)
+            .await
+            .unwrap()
+    );
+    assert_eq!(variant_row("amer").await.unwrap().next_at, Some(NEVER));
+    assert!(
+        !store
+            .reset_schedule_mark(report.id, "", at, T0 + 2 * MINUTE)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .reset_schedule_mark(report.id, "amer", at, T0 + 2 * MINUTE)
+            .await
+            .unwrap()
+    );
+    assert_eq!(variant_row("amer").await.unwrap().mark, T0 + 2 * MINUTE);
+    // A variant that leaves the settings, or loses its schedule, loses its
+    // row; one that comes back starts afresh, not paused.
+    let fewer = with_variants(report.clone(), &[("emea", None), ("amer", None)]);
+    write(store, &fewer, T0 + 3 * MINUTE).await;
+    let rows = store.space_schedules(report.id).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].variant, "");
+    write(store, &changed, T0 + 4 * MINUTE).await;
+    let back = variant_row("apac").await.unwrap();
+    assert_eq!((back.mark, back.paused), (T0 + 4 * MINUTE, false));
+    // Deleting the space deletes every row.
+    let stored = store.space(report.id).await.unwrap().unwrap();
+    store
+        .delete_space_cascade(report.id, stored.revision)
+        .await
+        .unwrap();
+    assert!(store.space_schedules(report.id).await.unwrap().is_empty());
 }

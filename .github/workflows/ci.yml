@@ -208,6 +208,58 @@ jobs:
         if: always()
         run: sudo chown -R "$(id -u):$(id -g)" target "$HOME/.cargo" || true
 
+  # Sign-in through a real SAML identity provider (stage 3c, 3c.1-C):
+  # Keycloak's official image of 26.8.2, pinned by digest, with the realms
+  # of tests/e2e/idp/keycloak/, and a real Chromium through it
+  # (sign_in_keycloak.rs). A job of its own: the image is about half a
+  # gigabyte and starts in about forty seconds, which it does here while
+  # the tests are built. OPENSEAT_REQUIRE_KEYCLOAK makes the tests fail,
+  # not skip, when Keycloak or the browser is missing; elsewhere, without
+  # OPENSEAT_TEST_KEYCLOAK, they skip and say so.
+  keycloak:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: keycloak
+      # Keycloak names itself idp.test, which the browser maps to this
+      # machine, so that its post to the Hub is cross-site.
+      - name: Start Keycloak
+        env:
+          KEYCLOAK_IMAGE: quay.io/keycloak/keycloak@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+        run: |
+          docker run --detach --name keycloak --publish 127.0.0.1:8180:8080 \
+            --volume "$GITHUB_WORKSPACE/tests/e2e/idp/keycloak:/opt/keycloak/data/import:ro" \
+            "$KEYCLOAK_IMAGE" start-dev --import-realm --hostname=http://idp.test:8180
+      - name: Install Playwright
+        run: |
+          npm install --global playwright@1.63.0
+          echo "NODE_PATH=$(npm root --global)" >> "$GITHUB_ENV"
+          sudo env "PATH=$PATH" npx playwright install --with-deps chromium
+      - name: Build the tests
+        run: |
+          cargo build --locked -p openseat-cli
+          cargo test --locked -p openseat-hub --test sign_in_keycloak --no-run
+      - name: Wait for Keycloak
+        run: |
+          for _ in $(seq 1 180); do
+            if curl -fsS http://127.0.0.1:8180/realms/openseat-short/protocol/saml/descriptor >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8180/realms/openseat/protocol/saml/descriptor >/dev/null
+          curl -fsS http://127.0.0.1:8180/realms/openseat-short/protocol/saml/descriptor >/dev/null
+          echo "OPENSEAT_TEST_KEYCLOAK=http://127.0.0.1:8180" >> "$GITHUB_ENV"
+      - name: Test
+        env:
+          OPENSEAT_REQUIRE_KEYCLOAK: "1"
+        run: cargo test --locked -p openseat-hub --test sign_in_keycloak
+      - name: Keycloak's log
+        if: failure()
+        run: docker logs keycloak 2>&1 | tail -n 200 || true
+
   # The host tests: the helper and the systemd backend against the runner's
   # own systemd. A hosted runner is a normally booted Ubuntu 24.04 with the
   # memory and process controllers, so this is where resource limits are

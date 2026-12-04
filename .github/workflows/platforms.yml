@@ -105,6 +105,23 @@ jobs:
           cat /etc/os-release | head -2
           systemctl --version | head -1
           pasta --version | head -1 || true
+      # The runner's kernel confines every /usr/sbin/unix_chkpwd, by its
+      # path, with Ubuntu's AppArmor profile. Ubuntu's /etc/shadow is
+      # readable by a group; Rocky's has mode 000 and its helper reads it
+      # with a capability that profile refuses, so no password can be
+      # checked in this container, in any unit or outside one. A Rocky
+      # host has no such profile: it is removed from the runner here.
+      - name: Remove the runner's AppArmor profile of unix_chkpwd
+        if: matrix.name == 'rocky-9'
+        run: |
+          apparmor=/sys/kernel/security/apparmor
+          [ -d "$apparmor" ] || mount -t securityfs securityfs /sys/kernel/security || true
+          if [ -d "$apparmor/policy/profiles" ] && ls "$apparmor/policy/profiles" | grep -q '^unix-chkpwd\.'; then
+            printf unix-chkpwd > "$apparmor/.remove"
+            echo "removed"
+          else
+            echo "no such profile here"
+          fi
       - name: Host tests in a systemd booted in namespaces
         run: >
           env OPENSEAT_SKIP_R_TESTS=1

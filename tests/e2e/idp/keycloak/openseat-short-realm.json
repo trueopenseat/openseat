@@ -1,0 +1,58 @@
+{
+  "realm": "openseat-short",
+  "displayName": "True Open Seat Hub tests, short sessions",
+  "enabled": true,
+  "sslRequired": "none",
+  "registrationAllowed": false,
+  "rememberMe": false,
+  "resetPasswordAllowed": false,
+  "editUsernameAllowed": false,
+  "bruteForceProtected": false,
+  "ssoSessionIdleTimeout": 60,
+  "ssoSessionMaxLifespan": 60,
+  "accessTokenLifespan": 60,
+  "groups": [
+    {
+      "name": "data-team"
+    }
+  ],
+  "users": [
+    {
+      "username": "analyst-two",
+      "enabled": true,
+      "email": "analyst-two@example.test",
+      "emailVerified": true,
+      "firstName": "Analyst",
+      "lastName": "Two",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "analyst-two test password, not a secret",
+          "temporary": false
+        }
+      ],
+      "groups": []
+    },
+    {
+      "username": "test-operator",
+      "enabled": true,
+      "email": "test-operator@example.test",
+      "emailVerified": true,
+      "firstName": "Test",
+      "lastName": "Operator",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "test-operator test password, not a secret",
+          "temporary": false
+        }
+      ],
+      "clientRoles": {
+        "realm-management": [
+          "realm-admin"
+        ]
+      }
+    }
+  ],
+  "clients": []
+}

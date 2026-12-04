@@ -1299,6 +1299,12 @@ impl<S: Store + 'static> Deployer<S> {
             allowed,
             config.runs.queue,
             &config.operator_limits,
+        )?;
+        // The default's and the variants' schedules share one budget (C7).
+        openseat_types::settings::check_schedule_budget_over(
+            settings,
+            current,
+            &config.operator_limits,
         )
     }
 
@@ -1313,6 +1319,12 @@ impl<S: Store + 'static> Deployer<S> {
         mut detail: serde_json::Value,
         log: Option<&DeployLog>,
     ) {
+        let by = if detail.get("change").is_some() {
+            "rollback"
+        } else {
+            "deployment"
+        };
+        self.report_variant_schedule_changes(space, before.0, after.0, actor, by, log);
         let (added, changed, removed) = variants_changed(before.0, before.1, after.0, after.1);
         if added.is_empty() && changed.is_empty() && removed.is_empty() {
             return;
