@@ -10,6 +10,7 @@ pub mod admin;
 pub mod cache;
 pub mod device;
 pub mod flow;
+pub mod follow;
 pub mod limit;
 pub mod local;
 pub mod oauth2;

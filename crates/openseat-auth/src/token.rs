@@ -145,6 +145,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
             signed_in_at,
         };
         self.inner.store.insert_token(&token).await.map_err(db)?;
+        // An interactive token comes from a sign-in in person.
+        if let Some(at) = signed_in_at {
+            self.inner
+                .store
+                .record_sign_in(user.id, at)
+                .await
+                .map_err(db)?;
+        }
         Ok(IssuedToken {
             token,
             scopes,

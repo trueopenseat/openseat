@@ -281,6 +281,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .insert_session(&session)
             .await
             .map_err(db)?;
+        // A session is started only for a person who proved who they are
+        // just now: a sign-in in person, which following looks at (stage
+        // 3a).
+        self.inner
+            .store
+            .record_sign_in(user.id, now)
+            .await
+            .map_err(db)?;
         Ok(SignIn {
             value,
             session,
