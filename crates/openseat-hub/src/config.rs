@@ -635,7 +635,8 @@ mod extension_tests {
     fn an_extension_turned_on_must_be_in_the_build() {
         let text = "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
                     data_dir = \"/tmp/d\"\nkeys_dir = \"/tmp/k\"\n\
-                    [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n";
+                    [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+                    [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n";
         let off = HubConfig::parse(text).unwrap();
         assert_eq!(extension_problem(&off), None);
         let on =

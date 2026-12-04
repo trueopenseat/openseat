@@ -969,6 +969,20 @@ impl openseat_types::ports::MailSender for Unusable {
     }
 }
 
+/// Gives the deployer the converters of the extensions that are on: a
+/// foreign bundle of another format is `foreign.format_unknown`. The
+/// Connect converter has no `static` type to convert to before 3b.2.
+fn register_converters(config: &HubConfig, deployer: &Deployer<SqliteStore>) {
+    #[cfg(feature = "connect")]
+    if config.extensions.connect.enabled {
+        deployer.add_converter(Arc::new(
+            openseat_ext_connect::convert::ConnectConverter::new().with_static_type(false),
+        ));
+    }
+    #[cfg(not(feature = "connect"))]
+    let _ = (config, deployer);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1140,18 +1154,4 @@ mod tests {
         std::fs::write(layout.layout_version_file(), "soon\n").unwrap();
         assert!(ensure_layout(&layout).is_err());
     }
-}
-
-/// Gives the deployer the converters of the extensions that are on: a
-/// foreign bundle of another format is `foreign.format_unknown`. The
-/// Connect converter has no `static` type to convert to before 3b.2.
-fn register_converters(config: &HubConfig, deployer: &Deployer<SqliteStore>) {
-    #[cfg(feature = "connect")]
-    if config.extensions.connect.enabled {
-        deployer.add_converter(Arc::new(
-            openseat_ext_connect::convert::ConnectConverter::new().with_static_type(false),
-        ));
-    }
-    #[cfg(not(feature = "connect"))]
-    let _ = (config, deployer);
 }

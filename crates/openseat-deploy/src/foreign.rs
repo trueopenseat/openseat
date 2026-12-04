@@ -1040,7 +1040,7 @@ fn write_bundle(work: &Path, described: &Described, name: &str) -> Result<(PathB
     if added_bytes > MAX_ADDED_BYTES {
         return Err(internal("the converter added more than 16 MiB of files"));
     }
-    let project = project_text(name, &conversion)?;
+    let project = project_text(name, conversion)?;
     added.insert(project::FILE_NAME.to_owned(), project.as_bytes());
     let mut notes = conversion.notes.clone();
     for path in added.keys() {

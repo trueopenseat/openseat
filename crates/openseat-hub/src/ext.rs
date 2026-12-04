@@ -22,6 +22,7 @@ use openseat_types::event::{Event, EventSink};
 use openseat_types::id::{TokenId, UserId};
 use openseat_types::{Error, ErrorCode};
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "connect")]
 use tower::ServiceExt;
 
 /// The name of the Posit Connect extension, in its audit records.
@@ -194,11 +195,13 @@ pub async fn gate(State(app): State<Arc<App>>, request: Request, next: Next) -> 
 }
 
 /// The Hub's API inside the process, as the extension's routes see it.
+#[cfg(feature = "connect")]
 pub struct InnerClient {
     router: Router,
     extension: &'static str,
 }
 
+#[cfg(feature = "connect")]
 impl InnerClient {
     /// The client of the extension `extension` over the Hub's `router`.
     pub fn new(router: Router, extension: &'static str) -> Self {
