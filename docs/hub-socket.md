@@ -343,6 +343,16 @@ holds at the moment of the request:
     unit of a start that reported an error and could not be stopped. This
     is kept in the database, so it holds across a restart of the Hub.
 
+**A limit of this: the wall clock.** The end of the time a unit of
+unknown state counts is a time of the wall clock, compared with the
+host's clock. A clock set forward, by hand or by a time service
+correcting a large drift, ends that time early: the unit no longer counts
+while it may still run, and the owner's token can be handed out beside
+it. A clock set back makes it count longer. Keep the host's clock
+synchronised, and stop such a unit by hand (`systemctl stop`, see
+[jobs.md](./jobs.md#the-time-limit-and-the-hub)) before changing the
+clock by much.
+
 **What the approval does not cover: the data directory.** The approved
 state is the version, the settings and the secrets. The space's data
 directory (`OPENSEAT_DATA_DIR`) is not part of it: it is shared by every

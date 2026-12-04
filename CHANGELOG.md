@@ -897,6 +897,13 @@ the events and every answer the tests recorded).
   them together with settings that restart the instances (`202`) is
   refused with `400` `request.invalid`. Self-access raises the space's
   revision.
+- `docs/hub-socket.md` says that the time a unit of unknown state counts
+  ends by the wall clock, so a clock set forward ends it early.
+- Tests: a cancelled run whose start fails, a run cancelled while its end
+  is stored, a time limit lowered while a run goes and the Hub restarts,
+  a failed start whose unit cannot be stopped, and the exact bound of
+  such a unit. The Hub socket test no longer polls fast enough to empty
+  the socket's allowance before an exact status.
 
 ### Not in this state
 
