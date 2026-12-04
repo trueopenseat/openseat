@@ -13,10 +13,16 @@
 //! Every other one is missed, and one event says how many. So a Hub that
 //! was stopped, a stall and a clock that jumped forward are one case, and
 //! none of them starts more than one run.
+//!
+//! The row keeps the first firing after the mark (`next_at`), so a look
+//! reads only the schedules that are due, those whose firing is still to
+//! be worked out after a change, and those whose mark is ahead of the
+//! clock. A schedule that does not fire or does not parse is worked out
+//! once per change of its row, and then never read until it changes.
 
 use crate::Deployer;
 use crate::deploy_log::DeployLog;
-use openseat_store::model::{Millis, ScheduleRow, Space, SpaceKind};
+use openseat_store::model::{Firing, Millis, NEVER, ScheduleRow, Space, SpaceKind};
 use openseat_store::repo::Store;
 use openseat_types::api::runs::RunTrigger;
 use openseat_types::api::schedules::{
@@ -38,15 +44,19 @@ pub const ON_TIME: Millis = 60_000;
 /// clock was wrong.
 pub const CLOCK_AHEAD: Millis = 3_600_000;
 
-/// How often the scheduler looks at every schedule: at least once every
-/// five seconds.
-pub const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// How often the scheduler looks at the schedules that are due: every
+/// five seconds, as the specification asks.
+pub const LOOK_EVERY: Duration = Duration::from_secs(5);
 
 /// The lease under which schedules are looked at.
 pub const LEASE: &str = "scheduler";
 
 /// How long the lease is held without being renewed.
 const LEASE_TTL: Millis = 30_000;
+
+/// How long after taking or renewing the lease the holder renews it: a
+/// third of its time, so that two looks can fail before it lapses.
+const LEASE_RENEW_AFTER: Millis = LEASE_TTL / 3;
 
 /// Firings counted one by one before the count stops.
 const COUNT_CAP: u64 = 100_000;
@@ -62,6 +72,9 @@ pub struct TickReport {
     pub refused: usize,
     /// Schedules whose mark was ahead of the clock and was reset.
     pub reset: usize,
+    /// Schedules whose space was read: those that were due, or whose
+    /// next firing was worked out.
+    pub looked_at: usize,
 }
 
 /// The schedule settings as they are shown and compared: the fields, the
@@ -125,11 +138,19 @@ impl<S: Store + 'static> Deployer<S> {
         }
         let deployer = self.clone();
         tokio::spawn(async move {
+            // When this process last took or renewed the lease.
+            let mut held_since: Option<Millis> = None;
             loop {
                 if deployer.inner.jobs.released() {
                     return;
                 }
-                if deployer.hold_scheduler_lease().await
+                let now = deployer.now();
+                let fresh =
+                    held_since.is_some_and(|at| (0..LEASE_RENEW_AFTER).contains(&(now - at)));
+                if !fresh {
+                    held_since = deployer.hold_scheduler_lease().await.then_some(now);
+                }
+                if held_since.is_some()
                     && let Err(e) = deployer.tick_schedules().await
                 {
                     tracing::warn!("the schedules could not be looked at: {e}");
@@ -160,10 +181,16 @@ impl<S: Store + 'static> Deployer<S> {
         }
     }
 
-    /// One look at every schedule, at the clock's time.
+    /// One look at the schedules that are due, at the clock's time.
     pub async fn tick_schedules(&self) -> Result<TickReport> {
         let mut report = TickReport::default();
-        for row in self.inner.store.list_schedules().await? {
+        let now = self.now();
+        let rows = self
+            .inner
+            .store
+            .due_schedules(now, now.saturating_add(CLOCK_AHEAD))
+            .await?;
+        for row in rows {
             let space = row.space_id;
             if let Err(e) = self.tick_one(row, &mut report).await {
                 tracing::warn!(%space, "a schedule could not be looked at: {e}");
@@ -178,38 +205,62 @@ impl<S: Store + 'static> Deployer<S> {
         let Some(space) = inner.store.space(row.space_id).await? else {
             return Ok(());
         };
+        report.looked_at += 1;
+        if space.settings.job.schedule_key().as_deref() != Some(row.key.as_str()) {
+            // The settings changed after the row was read; the next look
+            // reads the row they wrote.
+            return Ok(());
+        }
+        if row.mark > now.saturating_add(CLOCK_AHEAD) {
+            return self.reset_mark(&space, &row, now, report).await;
+        }
         let schedule = match space.settings.job.parsed_schedule() {
             Ok(Some(schedule)) => schedule,
             Ok(None) => return Ok(()),
             Err(e) => {
-                // Only a schedule accepted by an earlier release that this
-                // one reads differently gets here.
-                tracing::warn!(space = %space.name, "the stored schedule is not valid: {e}");
+                // Only a schedule stored by an earlier release that this
+                // one reads differently gets here. It is said once per
+                // change of the row, and then not read again until it
+                // changes.
+                if row.next_at != Some(NEVER) {
+                    tracing::warn!(
+                        space = %space.name,
+                        "the stored schedule is not valid and does not fire: {e}"
+                    );
+                    inner
+                        .store
+                        .set_schedule_next(space.id, row.revision, NEVER)
+                        .await?;
+                }
                 return Ok(());
             }
         };
-        if row.mark > now.saturating_add(CLOCK_AHEAD) {
-            // The mark was written while the clock was ahead. Without this
-            // the schedule would be silent until that time came round.
-            if inner
+        let next_of = |at: Millis| schedule.next_after(at).unwrap_or(NEVER);
+        if row.next_at.is_none() {
+            // Worked out once after each change of the row.
+            let next = next_of(row.mark);
+            inner
                 .store
-                .reset_schedule_mark(space.id, row.mark, now)
-                .await?
-            {
-                report.reset += 1;
-                self.event(
-                    "schedule.clock_reset",
-                    space.id,
-                    None,
-                    None,
-                    json!({ "mark": row.mark, "now": now }),
-                );
+                .set_schedule_next(space.id, row.revision, next)
+                .await?;
+            if next > now {
+                return Ok(());
             }
-            return Ok(());
         }
         let due = schedule.due(row.mark, now, COUNT_CAP);
         let Some(newest) = due.newest else {
+            // `next_at` was stored for a clock that has since been set
+            // back.
+            inner
+                .store
+                .set_schedule_next(space.id, row.revision, next_of(row.mark))
+                .await?;
             return Ok(());
+        };
+        let firing = Firing {
+            key: row.key.clone(),
+            at: newest,
+            next_at: next_of(newest),
         };
         let version = match space.active_version_id {
             Some(id) => inner.store.version(id).await?,
@@ -220,14 +271,14 @@ impl<S: Store + 'static> Deployer<S> {
             // Firings while paused do not happen, and leave no event.
             inner
                 .store
-                .fire_schedule(space.id, newest, None, now)
+                .fire_schedule(space.id, &firing, None, now)
                 .await?;
             return Ok(());
         }
         if version.is_none() {
             if inner
                 .store
-                .fire_schedule(space.id, newest, None, now)
+                .fire_schedule(space.id, &firing, None, now)
                 .await?
             {
                 self.missed(&space, &schedule, due.count, newest, "no_version", report);
@@ -238,7 +289,7 @@ impl<S: Store + 'static> Deployer<S> {
         if !on_time && missed_rule == Missed::Skip {
             if inner
                 .store
-                .fire_schedule(space.id, newest, None, now)
+                .fire_schedule(space.id, &firing, None, now)
                 .await?
             {
                 self.missed(&space, &schedule, due.count, newest, "late", report);
@@ -247,7 +298,7 @@ impl<S: Store + 'static> Deployer<S> {
         }
         // The newest firing starts, by the path of every request.
         match self
-            .enqueue_run(space.id, None, RunTrigger::Schedule, Some(newest))
+            .enqueue_run(space.id, None, RunTrigger::Schedule, Some(&firing))
             .await
         {
             Ok(Some(run)) => {
@@ -264,7 +315,7 @@ impl<S: Store + 'static> Deployer<S> {
                 // an event, not a run record.
                 if inner
                     .store
-                    .fire_schedule(space.id, newest, None, now)
+                    .fire_schedule(space.id, &firing, None, now)
                     .await?
                 {
                     report.refused += 1;
@@ -283,6 +334,33 @@ impl<S: Store + 'static> Deployer<S> {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The mark was written while the clock was ahead. Without a reset the
+    /// schedule would be silent until that time came round.
+    async fn reset_mark(
+        &self,
+        space: &Space,
+        row: &ScheduleRow,
+        now: Millis,
+        report: &mut TickReport,
+    ) -> Result<()> {
+        if self
+            .inner
+            .store
+            .reset_schedule_mark(space.id, row.mark, now)
+            .await?
+        {
+            report.reset += 1;
+            self.event(
+                "schedule.clock_reset",
+                space.id,
+                None,
+                None,
+                json!({ "mark": row.mark, "now": now }),
+            );
         }
         Ok(())
     }

@@ -3,7 +3,7 @@
 
 use super::runs::run;
 use super::{T0, bundle, space, user, version};
-use crate::model::{Run, ScheduleRow, Space, SpaceKind, Version};
+use crate::model::{Firing, NEVER, Run, ScheduleRow, Space, SpaceKind, Version};
 use crate::repo::Store;
 use openseat_types::api::runs::RunTrigger;
 use openseat_types::schedule::Missed;
@@ -31,6 +31,18 @@ async fn write<S: Store>(store: &S, space: &Space, at: i64) -> Space {
     next.updated_at = at;
     store.update_space(&next).await.unwrap()
 }
+
+/// The firing at `at` of the schedule with `key`, the next one a minute
+/// later.
+pub(crate) fn firing(key: &str, at: i64) -> Firing {
+    Firing {
+        key: key.to_owned(),
+        at,
+        next_at: at + MINUTE,
+    }
+}
+
+const EVERY_MINUTE: &str = "* * * * * UTC";
 
 pub(crate) fn fired(of: &Version, at: i64) -> Run {
     let mut run = run(of, &user("nobody"));
@@ -129,7 +141,12 @@ pub async fn a_firing_moves_the_mark_once<S: Store>(store: &S) {
     let first = fired(&v1, firing);
     assert!(
         store
-            .fire_schedule(nightly.id, firing, Some(&first), firing + 10)
+            .fire_schedule(
+                nightly.id,
+                &self::firing(EVERY_MINUTE, firing),
+                Some(&first),
+                firing + 10
+            )
             .await
             .unwrap()
     );
@@ -147,7 +164,12 @@ pub async fn a_firing_moves_the_mark_once<S: Store>(store: &S) {
         let second = fired(&v1, at);
         assert!(
             !store
-                .fire_schedule(nightly.id, at, Some(&second), firing + 20)
+                .fire_schedule(
+                    nightly.id,
+                    &self::firing(EVERY_MINUTE, at),
+                    Some(&second),
+                    firing + 20
+                )
                 .await
                 .unwrap()
         );
@@ -156,13 +178,33 @@ pub async fn a_firing_moves_the_mark_once<S: Store>(store: &S) {
     // A firing without a run moves the mark and keeps the last firing.
     assert!(
         store
-            .fire_schedule(nightly.id, firing + MINUTE, None, firing + MINUTE)
+            .fire_schedule(
+                nightly.id,
+                &self::firing(EVERY_MINUTE, firing + MINUTE),
+                None,
+                firing + MINUTE
+            )
             .await
             .unwrap()
     );
     let skipped = row(store, &nightly).await.unwrap();
     assert_eq!(skipped.mark, firing + MINUTE);
+    assert_eq!(skipped.next_at, Some(firing + 2 * MINUTE));
     assert_eq!(skipped.last_run_id, Some(first.id));
+    // A firing of another key, read before the schedule changed, writes
+    // nothing.
+    assert!(
+        !store
+            .fire_schedule(
+                nightly.id,
+                &self::firing("0 7 * * * UTC", firing + 2 * MINUTE),
+                None,
+                firing + 2 * MINUTE
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(row(store, &nightly).await.unwrap(), skipped);
     // The mark is reset only from the value it was read with.
     assert!(
         !store
@@ -185,9 +227,77 @@ pub async fn a_firing_moves_the_mark_once<S: Store>(store: &S) {
     let late = fired(&v1, T0 + 4 * MINUTE);
     assert!(
         !store
-            .fire_schedule(nightly.id, T0 + 4 * MINUTE, Some(&late), T0 + 4 * MINUTE)
+            .fire_schedule(
+                nightly.id,
+                &self::firing(EVERY_MINUTE, T0 + 4 * MINUTE),
+                Some(&late),
+                T0 + 4 * MINUTE
+            )
             .await
             .unwrap()
     );
     assert_eq!(store.run(late.id).await.unwrap(), None);
+}
+
+pub async fn a_look_reads_only_the_schedules_that_are_due<S: Store>(store: &S) {
+    let alice = user("alice");
+    store.insert_user(&alice).await.unwrap();
+    let mut nightly = with_schedule(space("nightly", &alice), Some("0 2 * * *"), None);
+    nightly.kind = SpaceKind::Job;
+    store.insert_space(&nightly).await.unwrap();
+    let mut hourly = with_schedule(space("hourly", &alice), Some("0 * * * *"), None);
+    hourly.kind = SpaceKind::Job;
+    store.insert_space(&hourly).await.unwrap();
+    let ids = |rows: Vec<ScheduleRow>| rows.into_iter().map(|r| r.space_id).collect::<Vec<_>>();
+    let mut both = vec![nightly.id, hourly.id];
+    both.sort();
+    // Not worked out yet: both are read.
+    let due = store.due_schedules(T0, T0 + 60 * MINUTE).await.unwrap();
+    assert!(due.iter().all(|r| r.next_at.is_none()));
+    assert_eq!(ids(due), both);
+    // Worked out from the revision read; a stale revision writes nothing.
+    let read = row(store, &nightly).await.unwrap();
+    assert!(
+        !store
+            .set_schedule_next(nightly.id, read.revision - 1, T0 + 120 * MINUTE)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .set_schedule_next(nightly.id, read.revision, T0 + 120 * MINUTE)
+            .await
+            .unwrap()
+    );
+    let hourly_row = row(store, &hourly).await.unwrap();
+    assert!(
+        store
+            .set_schedule_next(hourly.id, hourly_row.revision, NEVER)
+            .await
+            .unwrap()
+    );
+    let after = row(store, &nightly).await.unwrap();
+    assert_eq!(after.next_at, Some(T0 + 120 * MINUTE));
+    assert_eq!(after.revision, read.revision);
+    // Nothing is due before the next firing; at it, only that one.
+    assert!(
+        store
+            .due_schedules(T0 + 119 * MINUTE, T0 + 179 * MINUTE)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        ids(store
+            .due_schedules(T0 + 120 * MINUTE, T0 + 180 * MINUTE)
+            .await
+            .unwrap()),
+        [nightly.id]
+    );
+    // A mark ahead of `mark_above` is read whatever `next_at` says.
+    assert_eq!(ids(store.due_schedules(T0, T0 - 1).await.unwrap()), both);
+    // A change of the fields makes it to be worked out again.
+    let changed = with_schedule(nightly.clone(), Some("0 3 * * *"), None);
+    write(store, &changed, T0 + MINUTE).await;
+    assert_eq!(row(store, &nightly).await.unwrap().next_at, None);
 }

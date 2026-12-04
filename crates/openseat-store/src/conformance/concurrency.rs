@@ -549,7 +549,12 @@ pub async fn two_schedulers_one_firing<S: Store + Clone + 'static>(store: &S) {
         let run = super::schedules::fired(&v1, firing);
         tries.push(tokio::spawn(async move {
             let moved = store
-                .fire_schedule(run.space_id, firing, Some(&run), firing)
+                .fire_schedule(
+                    run.space_id,
+                    &super::schedules::firing("0 7 * * * UTC", firing),
+                    Some(&run),
+                    firing,
+                )
                 .await
                 .unwrap();
             (moved, run.id)

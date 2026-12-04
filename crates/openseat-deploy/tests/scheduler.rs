@@ -9,7 +9,7 @@ use common::*;
 use openseat_deploy::{DeployConfig, RunLimits};
 use openseat_exec::fake::RunBehaviour;
 use openseat_store::model::{Run, Space};
-use openseat_store::repo::{RunRepo, ScheduleRepo};
+use openseat_store::repo::{RunRepo, ScheduleRepo, SpaceRepo};
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::schedules::{ScheduleState, SetSchedule};
 use openseat_types::api::{Phase, Timestamp};
@@ -823,4 +823,101 @@ async fn clock_changes_fire_a_fixed_time_once_and_an_interval_in_real_time() {
             assert_eq!(pair[1] - pair[0], 15 * MINUTE, "{day_from}");
         }
     }
+}
+
+/// A space with no version whose schedule is set through the API.
+async fn waiting(hub: &Hub, name: &str, fields: &str) -> Space {
+    let space = hub
+        .deployer
+        .ensure_space(&name.parse().unwrap(), "script-bash", None, None, hub.user)
+        .await
+        .unwrap()
+        .0;
+    hub.deployer
+        .set_schedule(
+            space.id,
+            hub.user,
+            &SetSchedule {
+                schedule: fields.into(),
+                timezone: Some("Europe/Warsaw".into()),
+                missed: None,
+            },
+        )
+        .await
+        .unwrap();
+    space
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_look_with_nothing_due_reads_no_space() {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-12-01T05:00:00Z"));
+    let count = 40;
+    for i in 0..count {
+        waiting(&hub, &format!("report-{i}"), "0 7 * * *").await;
+    }
+    // The first look works out each schedule's next firing once.
+    assert_eq!(tick(&hub).await.looked_at, count);
+    for at in [
+        "2026-12-01T05:00:05Z",
+        "2026-12-01T05:30:00Z",
+        "2026-12-01T05:59:59Z",
+    ] {
+        pass_to(&hub, ms(at));
+        assert_eq!(
+            tick(&hub).await,
+            openseat_deploy::TickReport::default(),
+            "{at}"
+        );
+    }
+    // At the firing every schedule is read once, and then none again.
+    pass_to(&hub, ms("2026-12-01T06:00:02Z"));
+    let report = tick(&hub).await;
+    assert_eq!(report.looked_at, count);
+    assert_eq!(report.missed, u64::try_from(count).unwrap());
+    pass_to(&hub, ms("2026-12-01T06:00:07Z"));
+    assert_eq!(tick(&hub).await, openseat_deploy::TickReport::default());
+    let row = hub
+        .store
+        .schedule(
+            hub.store
+                .space_by_name("report-0")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.next_at, Some(ms("2026-12-02T06:00:00Z")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_schedule_that_does_not_parse_is_read_once_per_change() {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-12-01T05:00:00Z"));
+    let space = waiting(&hub, "old-report", "0 7 * * *").await;
+    // As an earlier release might have stored it.
+    let mut stored = hub.reload(space.id).await;
+    stored.settings.job.schedule = Some("61 7 * * *".into());
+    stored.updated_at = hub.now();
+    hub.store.update_space(&stored).await.unwrap();
+    let report = tick(&hub).await;
+    assert_eq!(report.looked_at, 1);
+    for _ in 0..5 {
+        hub.clock.advance(Duration::from_secs(5));
+        assert_eq!(tick(&hub).await, openseat_deploy::TickReport::default());
+    }
+    pass_to(&hub, ms("2026-12-01T06:00:05Z"));
+    assert_eq!(tick(&hub).await.looked_at, 0);
+    // A valid schedule set again is read and fires.
+    let mut stored = hub.reload(space.id).await;
+    stored.settings.job.schedule = Some("10 7 * * *".into());
+    stored.updated_at = hub.now();
+    hub.store.update_space(&stored).await.unwrap();
+    assert_eq!(tick(&hub).await.looked_at, 1);
+    pass_to(&hub, ms("2026-12-01T06:10:01Z"));
+    let report = tick(&hub).await;
+    assert_eq!((report.looked_at, report.missed), (1, 1));
 }

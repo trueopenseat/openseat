@@ -158,7 +158,9 @@ Each needs the `collaborator` role on the space. The body of `PUT` is
 
 ## One Hub
 
-The scheduler runs in the Hub under the lease `scheduler`. A second Hub
+The scheduler runs in the Hub under the lease `scheduler`. It looks every
+five seconds at the schedules whose next firing is due; the next firing of
+each is kept beside its mark, so a look with nothing due costs one query. A second Hub
 process on the same database does not start a firing a second time: dealing
 with a firing is one database update that succeeds only once.
 

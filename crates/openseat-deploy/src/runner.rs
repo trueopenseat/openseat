@@ -18,7 +18,7 @@ use crate::util::internal;
 use crate::{Deployer, locked};
 use openseat_dispatch::RunReservation;
 use openseat_exec::RunRef;
-use openseat_store::model::{Millis, Output, Run, Space, SpaceKind, StrayUnit, Version};
+use openseat_store::model::{Firing, Millis, Output, Run, Space, SpaceKind, StrayUnit, Version};
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::LogStream;
 use openseat_types::api::runs::{RunState, RunTrigger};
@@ -406,7 +406,7 @@ impl<S: Store + 'static> Deployer<S> {
         space_id: SpaceId,
         user: Option<UserId>,
         trigger: RunTrigger,
-        firing: Option<Millis>,
+        firing: Option<&Firing>,
     ) -> Result<Option<Run>> {
         let inner = &self.inner;
         let space = self.space(space_id).await?;
@@ -471,13 +471,13 @@ impl<S: Store + 'static> Deployer<S> {
             ));
         }
         let mut run = self.new_run(&space, &version, trigger, user);
-        run.scheduled_for = firing;
+        run.scheduled_for = firing.map(|f| f.at);
         match firing {
             None => inner.store.insert_run(&run).await?,
-            Some(at) => {
+            Some(firing) => {
                 if !inner
                     .store
-                    .fire_schedule(space_id, at, Some(&run), self.now())
+                    .fire_schedule(space_id, firing, Some(&run), self.now())
                     .await?
                 {
                     return Ok(None);
@@ -491,8 +491,8 @@ impl<S: Store + 'static> Deployer<S> {
             "version": run.version_number,
             "trigger": trigger.as_str(),
         });
-        if let Some(at) = firing {
-            detail["scheduled_for"] = json!(at);
+        if let Some(firing) = firing {
+            detail["scheduled_for"] = json!(firing.at);
         }
         self.event("run.queued", space_id, user, None, detail);
         inner.jobs.wake.notify_one();

@@ -63,6 +63,7 @@ where
     runs::stray_units(&open().await).await;
     schedules::the_row_follows_the_settings(&open().await).await;
     schedules::a_firing_moves_the_mark_once(&open().await).await;
+    schedules::a_look_reads_only_the_schedules_that_are_due(&open().await).await;
     crud::environments(&open().await).await;
     integrations::integrations_and_connections(&open().await).await;
     integrations::sources_and_removal(&open().await).await;

@@ -16,7 +16,7 @@ use crate::model::{
     AccessRule, Address, AddressAdded, Approved, Attachment, AttemptPolicy, AuthCode, Bundle,
     Change, ChangeState, Connection, ContentSession, Deployment, DeploymentSource, DeploymentState,
     DeviceCode, DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit, Environment,
-    EnvironmentState, Grant, Group, Identity, IdentityId, Integration, Lease, LoginAttempt,
+    EnvironmentState, Firing, Grant, Group, Identity, IdentityId, Integration, Lease, LoginAttempt,
     LoginReservation, Millis, Output, Principal, ProviderRecord, Run, ScheduleRow, SealedTokens,
     Secret, SecretChange, Session, Source, Space, SpaceHub, StrayUnit, Token, User, Version,
 };
@@ -1069,6 +1069,25 @@ pub trait ScheduleRepo: Send + Sync {
     /// Every schedule, in the order of their spaces' ids.
     fn list_schedules(&self) -> impl Future<Output = StoreResult<Vec<ScheduleRow>>> + Send;
 
+    /// The schedules a look at `now` has to deal with, in the order of
+    /// their spaces' ids: those whose `next_at` is not worked out or is
+    /// at or before `now`, and those whose mark is after `mark_above`.
+    fn due_schedules(
+        &self,
+        now: Millis,
+        mark_above: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<ScheduleRow>>> + Send;
+
+    /// Stores `next_at` worked out from the row at `revision`. Returns
+    /// whether the row was still at that revision; nothing is written
+    /// otherwise. The revision does not change.
+    fn set_schedule_next(
+        &self,
+        space: SpaceId,
+        revision: i64,
+        next_at: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
     /// Pauses or resumes the schedule. Returns the row, or `None` when
     /// the space has no schedule.
     fn set_schedule_paused(
@@ -1078,16 +1097,17 @@ pub trait ScheduleRepo: Send + Sync {
         now: Millis,
     ) -> impl Future<Output = StoreResult<Option<ScheduleRow>>> + Send;
 
-    /// Deals with the firing at `firing`, in one update: moves `mark` to
-    /// it on the condition that `mark` is still earlier, and with `run`
-    /// inserts the run and records it as the last firing that started
-    /// one. Returns whether the mark moved. `false` means the firing was
-    /// dealt with already, by this holder or another, or the schedule is
-    /// gone; nothing is written then.
+    /// Deals with `firing`, in one update: moves `mark` to it and
+    /// `next_at` to the firing after it, on the condition that `mark` is
+    /// still earlier and the schedule's key is the firing's, and with
+    /// `run` inserts the run and records it as the last firing that
+    /// started one. Returns whether the mark moved. `false` means the
+    /// firing was dealt with already, by this holder or another, or the
+    /// schedule changed or is gone; nothing is written then.
     fn fire_schedule(
         &self,
         space: SpaceId,
-        firing: Millis,
+        firing: &Firing,
         run: Option<&Run>,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;

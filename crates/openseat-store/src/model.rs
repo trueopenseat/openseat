@@ -705,6 +705,25 @@ pub struct ScheduleRow {
     /// The last firing that started a run, and that run.
     pub last_fired_at: Option<Millis>,
     pub last_run_id: Option<RunId>,
+    /// The first firing after `mark`, as the scheduler worked it out;
+    /// `None` until it is worked out again after a change of the row,
+    /// and [`NEVER`] for a schedule that does not fire or does not parse.
+    pub next_at: Option<Millis>,
+}
+
+/// The `next_at` of a schedule that does not fire or does not parse: it
+/// is never due.
+pub const NEVER: Millis = Millis::MAX;
+
+/// A firing of a schedule being dealt with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Firing {
+    /// The fields and the zone of the schedule it is a firing of.
+    pub key: String,
+    /// When it is due.
+    pub at: Millis,
+    /// The schedule's first firing after it, or [`NEVER`].
+    pub next_at: Millis,
 }
 
 /// A run's unit the Hub stopped looking after while it may still be

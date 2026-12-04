@@ -999,12 +999,12 @@ the events and every answer the tests recorded).
 - `limits.schedule_firings_per_day` in `hub.toml` (default 288, from 1 to
   1440): the most firings on a day without a clock change.
 - Migration 9 (`0009_scheduler.sql`): the `schedules` table with each
-  schedule's mark and pause, and `runs.scheduled_for`. A firing moves the
+  schedule's mark, pause and next firing, and `runs.scheduled_for`. A firing moves the
   mark and creates its run in one transaction, on the condition that the
   mark is still earlier, so a restart or a second Hub process on the same
   database does not start it twice.
-- The Hub's scheduler looks at every schedule each second under the lease
-  `scheduler`. A firing starts a run with the trigger `schedule` and
+- The Hub's scheduler looks every five seconds, under the lease
+  `scheduler`, at the schedules that are due. A firing starts a run with the trigger `schedule` and
   `scheduled_for`, under `[job] concurrency` as a request does; a refused
   firing records `schedule.firing_refused`. Missed firings are skipped or,
   with `missed = "run_once"`, the newest one runs; both record
@@ -1030,6 +1030,12 @@ Changed after the review:
   zone with clock changes (300 firings on the long day) and walked a
   year of firings in the request and the plan phase. A schedule that
   never fires is found from its day and month fields.
+- The scheduler looks every five seconds, not every second, and reads only
+  the schedules whose next firing is due, kept in the new column
+  `schedules.next_at` of migration 9; a look with nothing due reads no
+  space. It renews its lease every ten seconds, not at every look. A
+  stored schedule that does not parse is reported once per change of its
+  row and then not read again until it changes.
 
 ### Not in this state
 
