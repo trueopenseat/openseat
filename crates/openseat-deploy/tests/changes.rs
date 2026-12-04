@@ -244,6 +244,13 @@ async fn dispatch_settings_apply_at_once_and_restart_nothing() {
     settings.session.max_sessions_per_user = Some(4);
     settings.retention.versions_kept = Some(9);
     let revision = hub.reload(space.id).await.revision;
+    // `PATCH /spaces/{name}` asks first, to take a title with them.
+    assert!(
+        !hub.deployer
+            .settings_need_change(space.id, &settings)
+            .await
+            .unwrap()
+    );
     let outcome = hub
         .deployer
         .change_settings(space.id, hub.user, settings.clone(), Some(revision), false)
@@ -329,6 +336,13 @@ async fn launch_settings_replace_instances_ready_first_and_are_kept_only_if_that
         .env
         .insert("LOG_LEVEL".into(), "debug".into());
     settings.resources.cpu = Some(2.0);
+    // `PATCH /spaces/{name}` asks first, and refuses a title with them.
+    assert!(
+        hub.deployer
+            .settings_need_change(space.id, &settings)
+            .await
+            .unwrap()
+    );
     let outcome = hub
         .deployer
         .change_settings(space.id, hub.user, settings.clone(), None, false)
@@ -370,6 +384,12 @@ async fn launch_settings_replace_instances_ready_first_and_are_kept_only_if_that
 
     // Settings of a space that was never deployed are stored as they are.
     let empty = hub.space("empty").await;
+    assert!(
+        !hub.deployer
+            .settings_need_change(empty.id, &settings)
+            .await
+            .unwrap()
+    );
     let outcome = hub
         .deployer
         .change_settings(empty.id, hub.user, settings.clone(), None, false)

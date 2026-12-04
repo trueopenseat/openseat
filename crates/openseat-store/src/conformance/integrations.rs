@@ -551,4 +551,52 @@ pub async fn self_access_and_approval<S: Store>(store: &S) {
     assert!(hub.self_access);
     store.set_self_access(team.id, false, T0).await.unwrap();
     assert_eq!(store.space_hub(team.id).await.unwrap().approved, approved);
+
+    // The title and the self-access go together, on the revision read.
+    let read = store.space(team.id).await.unwrap().unwrap();
+    let mut titled = read.clone();
+    titled.title = Some("Team".to_owned());
+    titled.updated_at = T0 + 1;
+    let stored = store
+        .update_title_and_self_access(&titled, Some(true))
+        .await
+        .unwrap();
+    assert_eq!(stored.revision, read.revision + 1);
+    assert_eq!(store.space(team.id).await.unwrap().unwrap(), stored);
+    assert!(store.space_hub(team.id).await.unwrap().self_access);
+    // A stale revision stores neither.
+    let mut stale = titled.clone();
+    stale.title = Some("Other".to_owned());
+    assert_eq!(
+        store
+            .update_title_and_self_access(&stale, Some(false))
+            .await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        store
+            .space(team.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Team")
+    );
+    assert!(store.space_hub(team.id).await.unwrap().self_access);
+    // Without a self-access, only the title.
+    let mut untitled = stored.clone();
+    untitled.title = None;
+    let stored = store
+        .update_title_and_self_access(&untitled, None)
+        .await
+        .unwrap();
+    assert_eq!(stored.title, None);
+    assert!(store.space_hub(team.id).await.unwrap().self_access);
+    let mut gone = space("gone", &bob);
+    gone.title = Some("x".to_owned());
+    assert_eq!(
+        store.update_title_and_self_access(&gone, None).await,
+        Err(StoreError::NotFound)
+    );
 }

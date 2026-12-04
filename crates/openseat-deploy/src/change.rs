@@ -649,6 +649,32 @@ impl<S: Store + 'static> Deployer<S> {
         Err(StoreError::Conflict.into())
     }
 
+    /// Whether replacing the space's settings with `settings` needs a
+    /// change that replaces its instances, which
+    /// [`Deployer::change_settings`] returns to follow instead of storing
+    /// the settings at once. As the space is now: a deployment in between
+    /// can change the answer.
+    pub async fn settings_need_change(
+        &self,
+        space_id: SpaceId,
+        settings: &SpaceSettings,
+    ) -> Result<bool> {
+        let space = self.space(space_id).await?;
+        if space.kind == SpaceKind::Job {
+            return Ok(false);
+        }
+        let Some(version) = self.active_version(&space).await? else {
+            return Ok(false);
+        };
+        let current = self
+            .spec_for(&space, &version, &space.settings, Default::default(), 0)
+            .await?;
+        let wanted = self
+            .spec_for(&space, &version, settings, Default::default(), 0)
+            .await?;
+        Ok(current.spec_hash != wanted.spec_hash)
+    }
+
     /// Replaces the space's own settings with `settings`.
     ///
     /// A change that touches only dispatch (limits on instances, timeouts,

@@ -5,7 +5,7 @@
 use super::{
     SqliteStore, execute, fetch_list, fetch_opt, get, json, map_error, parsed, parsed_opt,
 };
-use crate::model::{Approved, Attachment, Grant, Millis, SpaceHub};
+use crate::model::{Approved, Attachment, Grant, Millis, Space, SpaceHub};
 use crate::repo::{StoreError, StoreResult};
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::id::{GrantId, IntegrationId, SpaceId, UserId};
@@ -315,6 +315,57 @@ impl SqliteStore {
         )
         .await?;
         Ok(())
+    }
+
+    pub(super) async fn hub_update_title_and_self_access(
+        &self,
+        space: &Space,
+        self_access: Option<bool>,
+    ) -> StoreResult<Space> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let changed = execute(
+            sqlx::query(
+                "UPDATE spaces SET updated_at = ?, revision = revision + 1, title = ?
+                 WHERE id = ? AND revision = ?",
+            )
+            .bind(space.updated_at)
+            .bind(&space.title)
+            .bind(space.id.to_string())
+            .bind(space.revision),
+            &mut *tx,
+        )
+        .await?;
+        if changed == 0 {
+            let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM spaces WHERE id = ?")
+                .bind(space.id.to_string())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_error)?;
+            return Err(match exists {
+                Some(_) => StoreError::Conflict,
+                None => StoreError::NotFound,
+            });
+        }
+        if let Some(on) = self_access {
+            execute(
+                sqlx::query(
+                    "INSERT INTO space_hub (space_id, updated_at, revision, self_access)
+                     VALUES (?, ?, 1, ?)
+                     ON CONFLICT (space_id) DO UPDATE SET self_access = excluded.self_access,
+                        updated_at = excluded.updated_at, revision = revision + 1",
+                )
+                .bind(space.id.to_string())
+                .bind(space.updated_at)
+                .bind(i64::from(on)),
+                &mut *tx,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(Space {
+            revision: space.revision + 1,
+            ..space.clone()
+        })
     }
 
     pub(super) async fn hub_set_approved(

@@ -1007,6 +1007,15 @@ pub trait IntegrationRepo: Send + Sync {
         on: bool,
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Stores the title of `space` and, if given, its self-access,
+    /// together, only if the space's revision is still `space.revision`;
+    /// raises the revision. `Conflict` if it changed, `NotFound` if the
+    /// space is gone; nothing is stored then. Returns the space as stored.
+    fn update_title_and_self_access(
+        &self,
+        space: &Space,
+        self_access: Option<bool>,
+    ) -> impl Future<Output = StoreResult<Space>> + Send;
     fn set_approved(
         &self,
         space: SpaceId,

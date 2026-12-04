@@ -62,6 +62,17 @@ as the Hub's own user, so the socket's directory separates nothing.
 `openseat settings -s <space> --self-access on`, with a recent sign-in.
 A bundle cannot switch it on.
 
+Through the API it is `self_access` in `PATCH /api/v1/spaces/{name}`,
+which takes the revision the caller read in `If-Match`. The title and the
+self-access are stored together, and only on that revision, or on the one
+the request's own settings left: a space changed in between is answered
+`409` `conflict.revision` and nothing more is stored. They are not taken
+together with settings that restart the space's instances (which the API
+answers `202` with a change that can still fail): such a request is
+refused with `400` `request.invalid`; send the settings and the title or
+self-access in separate requests. Self-access counts as a change of the
+space, and raises its revision.
+
 With self-access on, a script or a document can start runs of itself
 with `POST /v1/space/runs`, and each of those can start more. What limits
 this is what limits any run: the space's `concurrency` (with the default

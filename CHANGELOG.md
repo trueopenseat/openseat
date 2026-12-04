@@ -890,6 +890,13 @@ the events and every answer the tests recorded).
   unknown state and does not try the run again.
 - `limits.hub_socket_connections` must be at least 160, 4 times the 40
   connections one space may hold; a configuration with less is refused.
+- `PATCH /api/v1/spaces/{name}` stores the title and the self-access
+  together, in one update that checks the space's revision (the one the
+  caller read, or the one the request's settings left), and no longer
+  reads the space again and retries on a conflict. A request that sets
+  them together with settings that restart the instances (`202`) is
+  refused with `400` `request.invalid`. Self-access raises the space's
+  revision.
 
 ### Not in this state
 

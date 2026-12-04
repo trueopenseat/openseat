@@ -428,18 +428,16 @@ pub fn may_set_self_access(app: &App, caller: &Caller, space: &Space) -> ApiResu
     Ok(())
 }
 
-/// Switches it, once [`may_set_self_access`] allowed it.
-pub async fn set_self_access(app: &App, caller: &Caller, space: &Space, on: bool) -> ApiResult<()> {
-    may_set_self_access(app, caller, space)?;
+/// Records that the owner switched the space's self-access, once it is
+/// stored.
+pub fn self_access_changed(app: &App, caller: &Caller, space: &Space, on: bool) {
     let now = app.now();
-    app.store.set_self_access(space.id, on, now).await?;
     app.events.record(
         Event::new("space.self_access_changed", now)
             .space(space.id)
             .actor(caller.user_id(), Some(caller.ctx.client))
             .detail(json!({ "self_access": on })),
     );
-    Ok(())
 }
 
 pub async fn my_grants(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {

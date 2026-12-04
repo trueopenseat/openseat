@@ -319,14 +319,26 @@ pub async fn update(
     if body.self_access.is_some() {
         super::attachments::may_set_self_access(&app, &caller, &space)?;
     }
-    // All or nothing (L3 of the second review): the settings go first,
-    // with the revision the caller read, because the deployer can still
-    // refuse them (`plan.limit_exceeded`, `conflict.revision`, ...). Only
-    // once they are stored, or need no change, are the title and the
-    // self-access stored, which were checked above and are refused for
-    // nothing but a failing database.
+    // All or nothing (L3 of the second review, L5 of the third): the
+    // settings go first, with the revision the caller read, because the
+    // deployer can still refuse them (`plan.limit_exceeded`,
+    // `conflict.revision`, ...). The title and the self-access are then
+    // stored together, on the revision the settings left, so that nothing
+    // the caller did not see is overwritten. Settings that need a change
+    // replacing the instances, which can still fail after the answer
+    // `202`, are not taken together with a title or a self-access.
+    let title = body.title.clone().filter(|title| *title != space.title);
+    let others = title.is_some() || body.self_access.is_some();
     let mut outcome = None;
     if settings != space.settings {
+        if others
+            && app
+                .deployer
+                .settings_need_change(space.id, &settings)
+                .await?
+        {
+            return Err(mixed_with_a_change(&space.name));
+        }
         let changed = app
             .deployer
             .change_settings(
@@ -337,20 +349,42 @@ pub async fn update(
                 false,
             )
             .await?;
-        if let SettingsOutcome::Applied(stored) = &changed {
-            space = (**stored).clone();
+        match &changed {
+            SettingsOutcome::Applied(stored) => space = (**stored).clone(),
+            // A deployment in between made the settings need a change: it
+            // goes on, and the rest of the request is not stored.
+            SettingsOutcome::Change(change) if others => {
+                app.space_changed(&space);
+                return Err(Error::new(
+                    ErrorCode::ConflictRevision,
+                    format!(
+                        "The settings of space `{}` now need a change that restarts its \
+                         instances, started as change {}; the title and the self-access were \
+                         not stored. Send them in a request of their own.",
+                        space.name, change.id
+                    ),
+                )
+                .into());
+            }
+            SettingsOutcome::Change(_) => {}
         }
         app.space_changed(&space);
         outcome = Some(changed);
     }
-    if let Some(title) = &body.title
-        && *title != space.title
-    {
-        space = store_title(&app, space, title.clone()).await?;
+    if others {
+        let mut next = space.clone();
+        if let Some(title) = title {
+            next.title = title;
+        }
+        next.updated_at = app.now();
+        space = app
+            .store
+            .update_title_and_self_access(&next, body.self_access)
+            .await?;
         app.space_changed(&space);
-    }
-    if let Some(on) = body.self_access {
-        super::attachments::set_self_access(&app, &caller, &space, on).await?;
+        if let Some(on) = body.self_access {
+            super::attachments::self_access_changed(&app, &caller, &space, on);
+        }
     }
     match outcome {
         Some(SettingsOutcome::Change(change)) => {
@@ -360,29 +394,18 @@ pub async fn update(
     }
 }
 
-/// Stores a space's title, on the space as it is now: a change of settings
-/// stored just before it moved the revision on.
-async fn store_title(
-    app: &App,
-    mut space: model::Space,
-    title: Option<String>,
-) -> ApiResult<model::Space> {
-    for _ in 0..3 {
-        space.title = title.clone();
-        space.updated_at = app.now();
-        match app.store.update_space(&space).await {
-            Ok(stored) => return Ok(stored),
-            Err(StoreError::Conflict) => {
-                space = app
-                    .store
-                    .space(space.id)
-                    .await?
-                    .ok_or(StoreError::NotFound)?;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Err(StoreError::Conflict.into())
+/// The refusal of a request that sets a title or the self-access together
+/// with settings that restart the space's instances.
+fn mixed_with_a_change(name: &openseat_types::id::SpaceName) -> super::ApiError {
+    Error::new(
+        ErrorCode::RequestInvalid,
+        format!(
+            "These settings of space `{name}` restart its instances, which can still fail after \
+             the request is answered; change them in a request without a title or \
+             `self_access`, and those in a request of their own."
+        ),
+    )
+    .into()
 }
 
 pub async fn delete(
