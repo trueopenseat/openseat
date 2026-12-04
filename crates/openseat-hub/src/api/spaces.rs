@@ -329,7 +329,7 @@ pub async fn update(
     // given (`request.invalid`), before anything starts; the deployer
     // checks it again where a deployment in between changed the answer.
     let title = body.title.clone().filter(|title| *title != space.title);
-    let with = (title.is_some() || body.self_access.is_some()).then(|| WithSettings {
+    let with = (title.is_some() || body.self_access.is_some()).then_some(WithSettings {
         title,
         self_access: body.self_access,
     });
