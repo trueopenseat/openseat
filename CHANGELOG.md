@@ -902,8 +902,7 @@ the events and every answer the tests recorded).
 - Tests: a cancelled run whose start fails, a run cancelled while its end
   is stored, a time limit lowered while a run goes and the Hub restarts,
   a failed start whose unit cannot be stopped, and the exact bound of
-  such a unit. The Hub socket test no longer polls fast enough to empty
-  the socket's allowance before an exact status.
+  such a unit.
 - The approval keeps the time each part was last approved (columns
   `approved_version_at`, `approved_settings_at` and `approved_secrets_at`
   of `space_hub`, in place of `approved_at`), and the owner is shown every
@@ -930,6 +929,11 @@ the events and every answer the tests recorded).
   space's), what it held, the time since a request last took from it, the
   requests the socket admitted in the last second and the refusals since
   the last such line. No token or identity is in it.
+- The Hub socket test shows the Hub's log with every unexpected answer on
+  a socket, and no longer pauses its polling or waits for the socket's
+  allowance to refill before exact answers: those pauses hid a `429`
+  `request.rate_limited` seen twice on a host without systemd that the
+  test's own requests cannot explain.
 
 ### Not in this state
 
