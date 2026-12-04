@@ -49,10 +49,24 @@ impl Caller<'_> {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<Answer, ConnectError> {
+        self.send_if_match(method, path, body, None).await
+    }
+
+    /// As [`Caller::send`], with `If-Match: <revision>` when one is given.
+    pub async fn send_if_match(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+        if_match: Option<i64>,
+    ) -> Result<Answer, ConnectError> {
         let mut builder = Request::builder().method(method).uri(path);
         let bearer = HeaderValue::from_str(&format!("Bearer {}", self.key))
             .map_err(|_| ConnectError::bad_key())?;
         builder = builder.header(header::AUTHORIZATION, bearer);
+        if let Some(revision) = if_match {
+            builder = builder.header(header::IF_MATCH, format!("\"{revision}\""));
+        }
         let payload = match body {
             Some(value) => {
                 builder = builder.header(header::CONTENT_TYPE, "application/json");

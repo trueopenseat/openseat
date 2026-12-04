@@ -2396,6 +2396,7 @@ name = "openseat-ext-connect"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "getrandom 0.3.4",
  "http",
  "openseat-types",
  "serde",

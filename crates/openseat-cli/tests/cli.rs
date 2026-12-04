@@ -1583,6 +1583,9 @@ fn lists_follow_every_page_and_print_the_api_types() {
                     state: s.state,
                     active_version: s.active_version,
                     updated_at: ts(),
+                    owner_id: None,
+                    created_at: None,
+                    revision: s.revision,
                 }]),
             );
         }

@@ -4,7 +4,7 @@ use super::changes::Change;
 use super::runs::RunState;
 use super::{Method, QueryBuilder, Route, Timestamp, path};
 use crate::error::{Error, ErrorCode};
-use crate::id::{RunId, SpaceId, SpaceName};
+use crate::id::{RunId, SpaceId, SpaceName, UserId};
 use crate::project::Visibility;
 use crate::settings::{SpaceSettings, check_env_name};
 use serde::{Deserialize, Serialize};
@@ -227,6 +227,18 @@ pub struct SpaceSummary {
     pub state: SpaceState,
     pub active_version: Option<u32>,
     pub updated_at: Timestamp,
+    /// The owner's user id (stage 3b). Absent from the answers of older
+    /// Hubs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<UserId>,
+    /// When the space was created (stage 3b). Absent from the answers of
+    /// older Hubs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<Timestamp>,
+    /// The space's revision, for the `If-Match` of an update (stage 3b).
+    /// `0` in the answers of older Hubs.
+    #[serde(default)]
+    pub revision: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -554,13 +566,18 @@ mod tests {
                 state: SpaceState::CrashLoop,
                 active_version: None,
                 updated_at: ts("2026-11-29T12:00:00Z"),
+                owner_id: Some("0193a5b0-0000-7000-8000-000000000001".parse().unwrap()),
+                created_at: Some(ts("2026-11-28T12:00:00Z")),
+                revision: 3,
             },
             json!({
                 "id": "0193a5b0-0000-7000-8000-000000000010", "name": "sales-dashboard",
                 "type": "shiny-r", "kind": "service", "title": null, "owner": "alice",
                 "visibility": "private", "url": "https://sales-dashboard.example-apps.com/",
                 "state": "crash_loop", "active_version": null,
-                "updated_at": "2026-11-29T12:00:00.000Z"
+                "updated_at": "2026-11-29T12:00:00.000Z",
+                "owner_id": "0193a5b0-0000-7000-8000-000000000001",
+                "created_at": "2026-11-28T12:00:00.000Z", "revision": 3
             }),
         );
     }

@@ -80,6 +80,68 @@ pub fn inner_route(method: &http::Method, path: &str) -> Option<&'static Route> 
         .find(|r| r.method.as_str() == method.as_str() && matches(r.path, path))
 }
 
+/// The query keys a marked request may give to each inner route: those
+/// the extension sends, and no other (§7, "Inner routes").
+fn inner_query_keys(route: &Route) -> &'static [&'static str] {
+    if *route == types::spaces::LIST {
+        &[
+            "limit",
+            "after",
+            "owner",
+            "role",
+            "external",
+            "external_name",
+            "external_id",
+            "id",
+        ]
+    } else if *route == types::secrets::LIST {
+        &["limit", "after"]
+    } else if *route == types::foreign_bundles::UPLOAD {
+        &["format"]
+    } else if *route == types::deployments::LOG {
+        &["follow"]
+    } else {
+        &[]
+    }
+}
+
+/// Whether a marked request's path and query are of the form the
+/// extension makes: no `.` or `..` segment, no encoded slash, backslash,
+/// dot or `%` in the path, and only the query keys of
+/// [`inner_query_keys`], each once.
+fn inner_form_ok(route: &Route, uri: &http::Uri) -> bool {
+    let path = uri.path();
+    let lower = path.to_ascii_lowercase();
+    if path
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+        || ["%2f", "%5c", "%25", "%2e"]
+            .iter()
+            .any(|e| lower.contains(e))
+    {
+        return false;
+    }
+    let allowed = inner_query_keys(route);
+    let mut seen = Vec::new();
+    for pair in uri.query().unwrap_or_default().split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        if !allowed.contains(&key) || seen.contains(&key) {
+            return false;
+        }
+        seen.push(key);
+    }
+    true
+}
+
+/// The inner route a marked request is of, if its path and query are of
+/// the extension's form.
+pub fn admitted_route(method: &http::Method, uri: &http::Uri) -> Option<&'static Route> {
+    inner_route(method, uri.path()).filter(|r| inner_form_ok(r, uri))
+}
+
 /// The gate of the Hub's API: a marked request reaches only the inner
 /// routes; any other is `403` `auth.forbidden`. Each marked request leaves
 /// an audit record with the extension, the operation, the client's
@@ -90,7 +152,7 @@ pub async fn gate(State(app): State<Arc<App>>, request: Request, next: Next) -> 
     };
     let ctx = request.extensions().get::<Ctx>().cloned();
     let method = request.method().clone();
-    let route = inner_route(&method, request.uri().path());
+    let route = admitted_route(&method, request.uri());
     let response = match route {
         Some(_) => next.run(request).await,
         None => error_response(
@@ -170,6 +232,7 @@ pub fn mount(app: &App, api: Router) -> Router {
     let info = ServerInfo {
         hub_version: env!("CARGO_PKG_VERSION").to_owned(),
         public_spaces: true,
+        hub_origin: crate::config::hub_origin(&app.config),
     };
     let metrics = app.metrics.clone();
     let connect = openseat_ext_connect::routes(client, info).layer(axum::middleware::from_fn(
@@ -216,5 +279,38 @@ mod tests {
         ] {
             assert!(inner_route(&method, path).is_none(), "{method} {path}");
         }
+    }
+
+    #[test]
+    fn a_marked_request_gives_only_the_query_keys_and_paths_the_extension_makes() {
+        let get = http::Method::GET;
+        let uri = |u: &str| u.parse::<http::Uri>().unwrap();
+        for ok in [
+            "/api/v1/spaces?owner=me&external=true&external_name=a%20b&limit=200",
+            "/api/v1/spaces?id=0193a5b0-0000-7000-8000-000000000010&role=collaborator",
+            "/api/v1/spaces/demo/secrets?limit=200&after=X",
+            "/api/v1/users/me",
+        ] {
+            assert!(admitted_route(&get, &uri(ok)).is_some(), "{ok}");
+        }
+        for bad in [
+            "/api/v1/spaces?q=x",
+            "/api/v1/spaces?owner=me&owner=bob",
+            "/api/v1/spaces?type=shiny-r",
+            "/api/v1/users/me?x=1",
+            "/api/v1/spaces/demo%2F..%2Fx/secrets",
+            "/api/v1/spaces/../secrets",
+            "/api/v1/spaces/%2e%2e/secrets",
+            "/api/v1/spaces/demo/secrets?force=true",
+        ] {
+            assert!(admitted_route(&get, &uri(bad)).is_none(), "{bad}");
+        }
+        assert!(
+            admitted_route(
+                &http::Method::POST,
+                &uri("/api/v1/spaces/demo/foreign-bundles?format=connect")
+            )
+            .is_some()
+        );
     }
 }

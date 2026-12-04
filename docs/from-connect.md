@@ -144,8 +144,10 @@ RStudio, Positron or VS Code with Posit Publisher, and `rsconnect-python`
 can register it as a Connect server.
 
 **What works in this release:** registering the server and checking the
-key. Publishing content through these clients is a later piece of this
-stage; until then, publish with `openseat deploy`.
+key; creating, finding and retitling content items, and setting their
+environment variables, as the clients do before an upload. Uploading and
+deploying a bundle through these clients is a later piece of this stage;
+until then, publish with `openseat deploy`.
 
 ### A token for Connect's clients
 
@@ -202,8 +204,34 @@ session is never read under `/__api__`.
 | `GET /__api__/server_settings` | The same with a key and without: a Connect version of `2025.05.0`. |
 | `GET /__api__/v1/user`, `/__api__/users/current`, `/__api__/me` | Your account. `users/current` and `me` give your account's number as `id`; it never changes. |
 | `GET /__api__/server_settings/applications`, `/scheduler`, `/v1/server_settings/python`, `/r`, `/quarto`, `/v1/oauth/integrations` | What Publisher reads before a deployment: fixed values, and the operator's interpreters. |
+| `POST /__api__/v1/content` | A new content item: a space without a type until its first deployment. |
+| `GET /__api__/v1/content/{guid}`, `GET /__api__/v1/content?name=<name>` | Your content items. Only spaces made through these clients are content items; a space made with `openseat` is not. |
+| `PATCH /__api__/v1/content/{guid}` | Changes the title only. |
+| `GET`, `PATCH /__api__/v1/content/{guid}/environment` | The names of the space's secrets; a variable set here is a secret of the space. Values are never shown. |
+| `GET /__api__/applications`, `/__api__/applications/{id}` | R's lookups of your content by name and by number. |
+| `GET /content/{guid}/` on the Hub's address | The check the clients make after a deployment: `200` when the space serves a version, `404` otherwise. Without a key, a redirect to the space's page on the Hub. |
+| `DELETE /__api__/v1/content/{guid}` | `501`: delete with `openseat delete`. |
 | `POST /__api__/tokens` | `501`, with the steps to register a token. |
 | Anything else | `501` in Connect's form, naming the request. |
+
+### Names of content
+
+A content item keeps the name the client sent; its space gets a name made
+from it once, and never renamed: lower case, any other character a hyphen,
+`c-` in front of a leading digit, at most 50 characters. If a space of that
+name exists, `-2` to `-9` are tried, then a hyphen and six random
+characters. Posit Publisher sends an empty name; such a name, or one
+that is reserved or holds no letter or digit, gives a name `content-` and
+six random characters. The space's name is in its page and in
+`openseat status`; publish again through the same client and it reaches
+the same space.
+
+A token for one space (`--space <name>`) creates content only when the
+name made is exactly that space's name, and changes nothing else.
+
+Variables given to a client (`-E NAME=value` in `rsconnect-python`,
+`envVars` in R, Publisher's environment) become secrets of the space.
+Names beginning with `CONNECT_` or `OPENSEAT_` are refused.
 
 A key that is missing, wrong, revoked or expired gets the same `401`, and
 a thing that does not exist or that you may not see gets the same `404`.
