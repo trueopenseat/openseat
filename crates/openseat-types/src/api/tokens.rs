@@ -143,12 +143,71 @@ impl<'de> Deserialize<'de> for TokenScope {
     }
 }
 
+/// The form of a token's value (stage 3b, §7).
+///
+/// `hub` is `ost_` and 43 characters of base64url, good everywhere the
+/// scopes allow. `connect` is 32 letters and digits, the only shape Posit
+/// Connect's clients accept; it works only on the routes of the Connect
+/// extension.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenForm {
+    #[default]
+    Hub,
+    Connect,
+}
+
+impl TokenForm {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TokenForm::Hub => "hub",
+            TokenForm::Connect => "connect",
+        }
+    }
+
+    /// Whether this is the default form, for leaving it out of JSON.
+    pub fn is_hub(&self) -> bool {
+        *self == TokenForm::Hub
+    }
+}
+
+impl fmt::Display for TokenForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TokenForm {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "hub" => Ok(TokenForm::Hub),
+            "connect" => Ok(TokenForm::Connect),
+            _ => Err(format!("`{s}` is not a token form; use `hub` or `connect`")),
+        }
+    }
+}
+
+/// The length of a token value of the `connect` form.
+pub const CONNECT_TOKEN_LEN: usize = 32;
+
+/// Whether a value has the shape of a `connect` token: exactly 32 ASCII
+/// letters and digits. Such a value never holds `_`, so it is never taken
+/// for an `ost_` or `osc_` value.
+pub fn is_connect_token_shape(value: &str) -> bool {
+    value.len() == CONNECT_TOKEN_LEN && value.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Token {
     pub id: TokenId,
     /// The name of the user it belongs to.
     pub user: String,
     pub label: String,
+    /// The form of its value. Absent in answers of a Hub before stage 3b.
+    #[serde(default)]
+    pub form: TokenForm,
     pub scopes: Vec<TokenScope>,
     pub expires_at: Timestamp,
     pub last_used_at: Option<Timestamp>,
@@ -164,6 +223,7 @@ impl fmt::Debug for Token {
             .field("id", &self.id)
             .field("user", &self.user)
             .field("label", &self.label)
+            .field("form", &self.form)
             .field("scopes", &self.scopes)
             .field("expires_at", &self.expires_at)
             .finish_non_exhaustive()
@@ -196,9 +256,15 @@ impl TokenListQuery {
 #[serde(deny_unknown_fields)]
 pub struct CreateToken {
     pub label: String,
-    /// At least one.
+    /// At least one for the `hub` form. For the `connect` form, empty means
+    /// `deploy`; otherwise `deploy`, or `read` with `deploy:<space>`.
+    #[serde(default)]
     pub scopes: Vec<TokenScope>,
-    /// When absent, 30 days from now.
+    /// The form of the value; `hub` when absent.
+    #[serde(default, skip_serializing_if = "TokenForm::is_hub")]
+    pub form: TokenForm,
+    /// When absent, 30 days from now for the `hub` form and 90 days for
+    /// the `connect` form. Never later than `auth.token_max_lifetime`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Timestamp>,
     /// Create it for another user, by name. `admin` only.
@@ -347,6 +413,7 @@ mod tests {
             id: "0193a5b0-0000-7000-8000-000000000003".parse().unwrap(),
             user: "alice".into(),
             label: "ci".into(),
+            form: TokenForm::Hub,
             scopes: vec![
                 TokenScope::Read,
                 TokenScope::Deploy {
@@ -362,7 +429,7 @@ mod tests {
             &token,
             json!({
                 "id": "0193a5b0-0000-7000-8000-000000000003", "user": "alice", "label": "ci",
-                "scopes": ["read", "deploy:sales"], "expires_at": "2026-12-29T12:00:00.000Z",
+                "form": "hub", "scopes": ["read", "deploy:sales"], "expires_at": "2026-12-29T12:00:00.000Z",
                 "last_used_at": null, "created_at": "2026-11-29T12:00:00.000Z",
                 "value": "ost_secretvalue"
             }),
@@ -388,6 +455,7 @@ mod tests {
             &CreateToken {
                 label: "ci".into(),
                 scopes: vec![TokenScope::DEPLOY],
+                form: TokenForm::Hub,
                 expires_at: Some(ts("2027-01-01T00:00:00Z")),
                 user: None,
             },
@@ -413,5 +481,38 @@ mod tests {
         };
         assert_eq!(q.to_query(), "?user=bob");
         refuses_unknown::<TokenListQuery>(json!({"user": "bob"}));
+    }
+
+    #[test]
+    fn a_connect_token_has_32_letters_and_digits_and_its_form_is_named() {
+        assert!(is_connect_token_shape("aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09"));
+        for bad in [
+            "",
+            "aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ0",
+            "aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09a",
+            "ost_aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
+            "aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ0_",
+            "aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ0é",
+        ] {
+            assert!(!is_connect_token_shape(bad), "{bad}");
+        }
+        round_trip(&TokenForm::Connect, json!("connect"));
+        assert_eq!("hub".parse(), Ok(TokenForm::Hub));
+        assert!("Connect".parse::<TokenForm>().is_err());
+        // A body without a form asks for the `hub` form; one with it says so.
+        let body: CreateToken = serde_json::from_value(json!({"label": "x"})).unwrap();
+        assert_eq!(body.form, TokenForm::Hub);
+        assert!(body.scopes.is_empty());
+        let body = json!({"label": "rstudio", "scopes": [], "form": "connect"});
+        round_trip(
+            &CreateToken {
+                label: "rstudio".into(),
+                scopes: vec![],
+                form: TokenForm::Connect,
+                expires_at: None,
+                user: None,
+            },
+            body,
+        );
     }
 }

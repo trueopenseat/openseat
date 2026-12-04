@@ -1117,6 +1117,19 @@ HTTP 409. Fault: caller.
 Only a script or a document has runs that can be mailed about; the space
 is a service.
 
+## Posit Connect's clients
+
+### `connect.disabled`
+
+HTTP 409. Fault: operator.
+
+A token for Posit Connect's clients (`openseat tokens create --connect`, or
+the account page) was asked for, and the Connect extension is off. Such a
+token works only with the extension. The operator switches it on with
+`[extensions.connect] enabled = true` (see
+[from-connect.md](from-connect.md)); until then, publish with the Hub's own
+CLI.
+
 ## Problems without a code
 
 ### The CLI says the Hub does not know Git sources

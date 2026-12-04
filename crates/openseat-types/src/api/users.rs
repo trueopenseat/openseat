@@ -44,6 +44,11 @@ pub struct User {
     pub mail_off: bool,
     /// The names of the groups the user is in.
     pub groups: Vec<String>,
+    /// The user's number: an integer given in order of creation and
+    /// never given again (stage 3b). Posit Connect's clients know a user
+    /// by it. Absent in answers of a Hub before stage 3b.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<i64>,
     pub revision: i64,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
@@ -133,6 +138,7 @@ mod tests {
             must_change_password: true,
             mail_off: false,
             groups: vec!["data-science".into()],
+            number: None,
             revision: 1,
             created_at: ts("2026-11-29T12:00:00Z"),
             updated_at: ts("2026-11-29T12:00:00Z"),
@@ -155,8 +161,14 @@ mod tests {
         created.one_time_password = Some("otp-value-1234".into());
         let mut with_otp = body;
         with_otp["one_time_password"] = json!("otp-value-1234");
-        round_trip(&created, with_otp);
+        round_trip(&created, with_otp.clone());
         assert!(!format!("{created:?}").contains("otp-value-1234"));
+
+        let mut numbered = created;
+        numbered.number = Some(7);
+        let mut with_number = with_otp;
+        with_number["number"] = json!(7);
+        round_trip(&numbered, with_number);
     }
 
     #[test]

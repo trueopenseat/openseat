@@ -164,6 +164,8 @@ codes! {
     MailRecipientNotAllowed => "mail.recipient_not_allowed", Some(400), Caller;
     MailNotConfigured => "mail.not_configured", Some(409), Operator;
     MailNotJob => "mail.not_job", Some(409), Caller;
+    // Stage 3b, tokens for Posit Connect's clients.
+    ConnectDisabled => "connect.disabled", Some(409), Operator;
 }
 
 /// A text that is not one of the known codes.
@@ -246,7 +248,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 97);
+        assert_eq!(seen.len(), 98);
     }
 
     #[test]

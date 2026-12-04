@@ -261,6 +261,9 @@ events = "90d"
 local = "all"
 # The longest a sign-in session lasts. 5 minutes to 30 days.
 session_max = "7d"
+# The longest any token may live from its creation, of either form. At
+# least a day. Tokens made before an upgrade keep their expiry.
+token_max_lifetime = "365d"
 
 # A sign-in provider; any number, each with an id of its own. To enable
 # one, remove the leading "#   " of its lines. Register this address at
@@ -296,6 +299,13 @@ session_max = "7d"
 #   scopes = ["read:user"]
 #   subject_claim = "id"
 #   username_claim = "login"
+
+[extensions.connect]
+# Lets Posit Connect's publishing clients (RStudio, Positron, rsconnect,
+# rsconnect-python) register this Hub, under /__api__/ on the Hub host,
+# and lets users create tokens of the form those clients take. See
+# docs/from-connect.md.
+enabled = false
 
 [telemetry]
 # No export when unset.

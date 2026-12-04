@@ -779,6 +779,9 @@ pub struct AuthSection {
     pub session_max: Duration,
     /// The sign-in providers, in the order the sign-in page lists them.
     pub providers: Vec<ProviderConfig>,
+    /// The longest a token may live from its creation, of either form
+    /// (stage 3b). At least one day.
+    pub token_max_lifetime: Duration,
 }
 
 impl Default for AuthSection {
@@ -787,8 +790,25 @@ impl Default for AuthSection {
             local: LocalSignIn::All,
             session_max: Duration::from_secs(7 * 24 * 3600),
             providers: Vec::new(),
+            token_max_lifetime: Duration::from_secs(365 * 24 * 3600),
         }
     }
+}
+
+/// The `[extensions]` table: foreign APIs the Hub can answer (stage 3b).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExtensionsConfig {
+    pub connect: ConnectExtensionConfig,
+}
+
+/// `[extensions.connect]`: Posit Connect's publishing clients.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConnectExtensionConfig {
+    /// Mounts the extension at `/__api__/` on the Hub host, and lets
+    /// users create tokens of the `connect` form.
+    pub enabled: bool,
 }
 
 /// Claims that name a person today and may name another tomorrow. None of
@@ -1048,6 +1068,7 @@ pub struct HubConfig {
     pub integrations: IntegrationsConfig,
     pub email: EmailConfig,
     pub sources: SourcesConfig,
+    pub extensions: ExtensionsConfig,
     /// Without the table: one backend named `default` of kind `systemd`.
     pub backends: Vec<BackendConfig>,
 }
@@ -1075,6 +1096,7 @@ impl Default for HubConfig {
             integrations: IntegrationsConfig::default(),
             email: EmailConfig::default(),
             sources: SourcesConfig::default(),
+            extensions: ExtensionsConfig::default(),
             backends: one_systemd_backend(),
         }
     }
@@ -1876,6 +1898,11 @@ impl HubConfig {
             "auth.session_max",
             "must be between 5 minutes and 30 days, for example \"7d\"",
         )?;
+        ensure(
+            auth.token_max_lifetime.as_millis() >= 24 * 3600 * 1000,
+            "auth.token_max_lifetime",
+            "must be at least one day, for example \"365d\"",
+        )?;
         let mut ids: Vec<&str> = Vec::new();
         // Hub group name to the provider whose map names it.
         let mut mapped: BTreeMap<&str, &str> = BTreeMap::new();
@@ -2564,6 +2591,36 @@ path = "/usr/bin/python3.12"
                 "{err}"
             );
         }
+        let auth = parse("").unwrap().auth;
+        assert_eq!(auth.token_max_lifetime, Duration::from_secs(365 * 24 * 3600));
+        assert_eq!(
+            parse("token_max_lifetime = \"30d\"")
+                .unwrap()
+                .auth
+                .token_max_lifetime,
+            Duration::from_secs(30 * 24 * 3600)
+        );
+        let err = parse("token_max_lifetime = \"23h\"").unwrap_err().message;
+        assert!(
+            err.starts_with("auth.token_max_lifetime: must be at least one day"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_connect_extension_is_off_unless_switched_on() {
+        let off = HubConfig::parse(&minimal()).unwrap();
+        assert!(!off.extensions.connect.enabled);
+        let on = HubConfig::parse(&format!(
+            "{}\n[extensions.connect]\nenabled = true\n",
+            minimal()
+        ))
+        .unwrap();
+        assert!(on.extensions.connect.enabled);
+        assert!(
+            HubConfig::parse(&format!("{}\n[extensions.posit]\nenabled = true\n", minimal()))
+                .is_err()
+        );
     }
 
     #[test]
