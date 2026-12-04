@@ -247,6 +247,9 @@ fn only_a_hub_token_is_taken_from_the_authorization_header() {
         // So is a comma, between credentials in one value.
         "Basic dXNlcjpwYXNz,Bearer ost_x",
         "Basic dXNlcjpwYXNz, Key aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09",
+        // Inside the marks of a parameter too.
+        "Token token=\"ost_abc\"",
+        "Digest username=\"ost_\"",
     ] {
         let out = rewritten(&[("authorization", hub)], None, true, false);
         assert!(!out.contains_key("authorization"), "{hub}");
@@ -254,7 +257,7 @@ fn only_a_hub_token_is_taken_from_the_authorization_header() {
     for own in [
         "Basic dXNlcjpwYXNz",
         "Bearer eyJhbGciOi.app.token",
-        "Digest username=\"ost_\"",
+        "Digest username=\"lost_\"",
         // `Key` with any other shape is the application's.
         "Key abc",
         "Key aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ0",

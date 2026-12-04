@@ -112,13 +112,19 @@ pub fn strip_hub_cookies<'a>(values: impl Iterator<Item = &'a [u8]>) -> Option<V
 
 /// The pieces of an `Authorization` value: split on ASCII whitespace and
 /// commas, so that neither a tab after the scheme nor a list of
-/// credentials hides one. A value that is not text has none: the Hub never
-/// issues one.
+/// credentials hides one, and on the marks that surround a parameter's
+/// value (`token="…"`, `a=b;c`, `user:password`). The Hub's credentials are
+/// ASCII, so the value is split as bytes and a piece that is not text is no
+/// credential of the Hub's; the bytes around it cannot hide one.
 fn pieces(value: &[u8]) -> impl Iterator<Item = &str> {
-    std::str::from_utf8(value)
-        .unwrap_or("")
-        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+    value
+        .split(|b| {
+            !b.is_ascii()
+                || b.is_ascii_whitespace()
+                || matches!(b, b',' | b'"' | b'=' | b';' | b':')
+        })
         .filter(|piece| !piece.is_empty())
+        .filter_map(|piece| std::str::from_utf8(piece).ok())
 }
 
 /// Whether an `Authorization` value holds a Hub credential: a piece that
