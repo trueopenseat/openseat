@@ -7,13 +7,16 @@
 //! (C25).
 
 use crate::auth;
+use crate::bundles::{self, Uploads};
 use crate::check;
 use crate::content;
+use crate::deploy;
 use crate::environment;
 use crate::error::{CODE_OTHER, ConnectError, json};
 use crate::inner::{Caller, InnerApi};
 use crate::legacy;
 use crate::settings::{self, Runtime};
+use crate::tasks;
 use crate::users;
 use axum::Router;
 use axum::body::Body;
@@ -63,6 +66,12 @@ enum Known {
     EnvironmentGet,
     /// `PATCH /v1/content/{guid}/environment`.
     EnvironmentUpdate,
+    /// `POST /v1/content/{guid}/bundles`.
+    BundleUpload,
+    /// `POST /v1/content/{guid}/deploy`.
+    Deploy,
+    /// `GET /v1/tasks/{id}`.
+    Task,
     /// `GET /applications`: R's lookup of a name.
     ApplicationsList,
     /// `GET /applications/{id}`.
@@ -99,6 +108,9 @@ impl Known {
             Known::ContentUpdate => "v1_content_update",
             Known::EnvironmentGet => "v1_content_environment_get",
             Known::EnvironmentUpdate => "v1_content_environment_update",
+            Known::BundleUpload => "v1_content_bundles_upload",
+            Known::Deploy => "v1_content_deploy",
+            Known::Task => "v1_tasks",
             Known::ApplicationsList => "applications_list",
             Known::ApplicationsGet => "applications_get",
             Known::ContentCheck => "content_check",
@@ -160,6 +172,9 @@ fn classify(method: &Method, path: &str) -> Known {
         (["v1", "content", _], _) if patch => Known::ContentUpdate,
         (["v1", "content", _, "environment"], _) if get => Known::EnvironmentGet,
         (["v1", "content", _, "environment"], _) if patch => Known::EnvironmentUpdate,
+        (["v1", "content", _, "bundles"], _) if post => Known::BundleUpload,
+        (["v1", "content", _, "deploy"], _) if post => Known::Deploy,
+        (["v1", "tasks", _], _) if get => Known::Task,
         (["applications"], _) if get => Known::ApplicationsList,
         (["applications", _], _) if get => Known::ApplicationsGet,
         (["applications"], _) if post => Known::Legacy("applications_create"),
@@ -191,6 +206,7 @@ pub fn route_label(method: &Method, path: &str) -> &'static str {
 struct Shared {
     api: Arc<dyn InnerApi>,
     info: Arc<ServerInfo>,
+    uploads: Arc<Uploads>,
 }
 
 /// The routes of the extension, to be mounted on the Hub host. Every
@@ -199,6 +215,7 @@ pub fn routes(api: Arc<dyn InnerApi>, info: ServerInfo) -> Router {
     let shared = Shared {
         api,
         info: Arc::new(info),
+        uploads: Arc::default(),
     };
     Router::new()
         .route(PREFIX, any(handle))
@@ -238,7 +255,7 @@ async fn read_body(body: Body, limit: usize) -> Result<Vec<u8>, ConnectError> {
 }
 
 /// The first value of `key` in a query, decoded.
-fn query_param(query: Option<&str>, key: &str) -> Result<Option<String>, ConnectError> {
+pub(crate) fn query_param(query: Option<&str>, key: &str) -> Result<Option<String>, ConnectError> {
     for pair in query.unwrap_or_default().split('&') {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         if legacy::decode(k).as_deref() == Some(key) {
@@ -345,6 +362,25 @@ async fn answer(
             let body = read_body(body, environment::MAX_BODY_BYTES).await?;
             let guid = segment(request, 2);
             Ok(ok(&environment::update(&caller, &guid, &body).await?))
+        }
+        Known::BundleUpload => {
+            let guid = segment(request, 2);
+            let answer = bundles::upload(&caller, &shared.uploads, &guid, headers, body).await?;
+            Ok(ok(&answer))
+        }
+        Known::Deploy => {
+            let guid = segment(request, 2);
+            let body = read_body(body, deploy::MAX_BODY_BYTES).await?;
+            Ok(json(
+                StatusCode::ACCEPTED,
+                &deploy::deploy(&caller, &guid, &body).await?,
+            ))
+        }
+        Known::Task => {
+            let id = segment(request, 2);
+            Ok(ok(
+                &tasks::get(&caller, info, &id, request.uri.query()).await?
+            ))
         }
         Known::ApplicationsList => Ok(ok(&legacy::list(&caller, request.uri.query()).await?)),
         Known::ApplicationsGet => Ok(ok(&legacy::get(&caller, &segment(request, 1)).await?)),
@@ -474,6 +510,15 @@ mod tests {
             ),
             (&Method::PUT, "/__api__/v1/content/abc/environment", "other"),
             (&get, "/__api__/applications", "applications_list"),
+            (
+                &post,
+                "/__api__/v1/content/abc/bundles",
+                "v1_content_bundles_upload",
+            ),
+            (&get, "/__api__/v1/content/abc/bundles", "other"),
+            (&post, "/__api__/v1/content/abc/deploy", "v1_content_deploy"),
+            (&get, "/__api__/v1/tasks/abc", "v1_tasks"),
+            (&post, "/__api__/v1/tasks/abc", "other"),
             (&get, "/__api__/applications/9", "applications_get"),
             (&get, "/content/abc/", "content_check"),
             (&get, "/content/abc/_bundle2/x", "content_check"),

@@ -12,7 +12,13 @@ publish.workspace = true
 default = []
 # The routes Connect's clients call. The converter is always built; the CLI
 # uses it without this feature, so that it does not link a server.
-server = ["dep:axum", "dep:http", "dep:getrandom"]
+server = [
+    "dep:axum",
+    "dep:http",
+    "dep:getrandom",
+    "dep:tokio",
+    "dep:futures-util",
+]
 
 [dependencies]
 openseat-types.workspace = true
@@ -21,6 +27,9 @@ serde_json.workspace = true
 axum = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
+# The time limits of an upload and of a task's wait.
+tokio = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
 
 [lints]
 workspace = true

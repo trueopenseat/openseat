@@ -418,6 +418,7 @@ impl StoreResolver {
             // Not a space setting in this release.
             allowed_origins: Vec::new(),
             pass_authorization: false,
+            connect_identity: false,
         };
         // A script or a document has no instance to route to: its output
         // is served as files, and these values are not used either.
@@ -430,6 +431,7 @@ impl StoreResolver {
                 route.request_timeout = settings.request_timeout.as_std();
                 route.pass_authorization = settings.pass_authorization;
             }
+            route.connect_identity = space.settings.compat.connect_identity.unwrap_or(false);
         }
         Ok(Some(route))
     }
@@ -504,6 +506,7 @@ mod route_cache_tests {
             request_timeout: Duration::from_secs(60),
             allowed_origins: Vec::new(),
             pass_authorization: false,
+            connect_identity: false,
         }
     }
 

@@ -885,6 +885,7 @@ pub fn route(name: &str) -> SpaceRoute {
         request_timeout: Duration::from_secs(5),
         allowed_origins: Vec::new(),
         pass_authorization: false,
+        connect_identity: false,
     }
 }
 

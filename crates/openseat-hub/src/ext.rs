@@ -95,6 +95,8 @@ fn inner_query_keys(route: &Route) -> &'static [&'static str] {
             "external_name",
             "external_id",
             "id",
+            // A task's space, found by the name its deployment gives.
+            "q",
         ]
     } else if *route == types::secrets::LIST {
         &["limit", "after"]
@@ -313,13 +315,14 @@ mod tests {
         for ok in [
             "/api/v1/spaces?owner=me&external=true&external_name=a%20b&limit=200",
             "/api/v1/spaces?id=0193a5b0-0000-7000-8000-000000000010&role=collaborator",
+            "/api/v1/spaces?q=demo&role=collaborator&external=true",
             "/api/v1/spaces/demo/secrets?limit=200&after=X",
             "/api/v1/users/me",
         ] {
             assert!(admitted_route(&get, &uri(ok)).is_some(), "{ok}");
         }
         for bad in [
-            "/api/v1/spaces?q=x",
+            "/api/v1/spaces?q=x&q=y",
             "/api/v1/spaces?owner=me&owner=bob",
             "/api/v1/spaces?type=shiny-r",
             "/api/v1/users/me?x=1",

@@ -77,6 +77,7 @@ fn rewritten_under(
             websocket: ws,
             now_s: 1_800_000_000,
             authorization,
+            connect_identity: false,
         },
     );
     map
@@ -415,6 +416,7 @@ fn the_viewer_is_named_in_headers_and_in_a_signed_token() {
             websocket: false,
             now_s: 1_800_000_000,
             authorization: AuthorizationRule::Hub,
+            connect_identity: false,
         },
     );
     assert_eq!(get(&map, "x-openseat-user"), Some("alice"));
@@ -522,6 +524,7 @@ fn an_instance_started_for_a_user_gets_the_identity_token_only() {
             websocket: false,
             now_s: 1_800_000_000,
             authorization: AuthorizationRule::Hub,
+            connect_identity: false,
         },
     );
     assert!(!map.contains_key("x-openseat-user"));
@@ -545,6 +548,7 @@ fn an_instance_started_for_a_user_gets_the_identity_token_only() {
             websocket: false,
             now_s: 1_800_000_000,
             authorization: AuthorizationRule::Hub,
+            connect_identity: false,
         },
     );
     assert!(!map.contains_key("x-openseat-identity"));
@@ -699,6 +703,7 @@ fn under_a_path_prefix_the_instance_is_told_the_prefix_and_a_client_cannot_say_i
         websocket: false,
         now_s: 1_800_000_000,
         authorization: AuthorizationRule::Hub,
+        connect_identity: false,
     };
     request_headers(&mut map, &outgoing("/s/sales"));
     let sent: Vec<&str> = map
@@ -928,4 +933,59 @@ fn x_openseat_auth_is_read_as_one_bearer_token_or_a_bare_one() {
         read(&[("x-openseat-auth", "ost_a"), ("x-openseat-auth", "ost_a")]),
         AltAuth::Malformed
     );
+}
+
+#[test]
+fn connect_s_credentials_name_the_viewer_only_when_the_space_asks() {
+    let forwarded = forwarded();
+    let renee = viewer("renée", &["data-science", "finance"]);
+    let outgoing = |viewer, connect_identity| Outgoing {
+        viewer,
+        identity_headers: true,
+        identity_token: false,
+        space_id: SpaceId::new(),
+        signer: &TestSigner,
+        forwarded: &forwarded,
+        prefix: "",
+        request_id: "req-1",
+        websocket: false,
+        now_s: 1_800_000_000,
+        authorization: AuthorizationRule::Hub,
+        connect_identity,
+    };
+    let forged = || {
+        let mut map = HeaderMap::new();
+        for name in [
+            "rstudio-connect-credentials",
+            "rstudio_connect_credentials",
+            "RSTUDIO-CONNECT-CREDENTIALS",
+        ] {
+            map.append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_static("{\"user\":\"mallory\"}"),
+            );
+        }
+        map
+    };
+
+    let mut map = forged();
+    request_headers(&mut map, &outgoing(Some(&renee), true));
+    let sent: Vec<_> = map.get_all("rstudio-connect-credentials").iter().collect();
+    assert_eq!(sent.len(), 1);
+    let value = sent[0].to_str().unwrap();
+    assert!(value.is_ascii(), "{value}");
+    let parsed: serde_json::Value = serde_json::from_str(value).unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!({"user": "renée", "groups": ["data-science", "finance"]})
+    );
+    assert!(!map.contains_key("rstudio_connect_credentials"));
+
+    // Off, or for an anonymous visitor: none at all, and none forged.
+    for (viewer, on) in [(Some(&renee), false), (None, true), (None, false)] {
+        let mut map = forged();
+        request_headers(&mut map, &outgoing(viewer, on));
+        assert!(!map.contains_key("rstudio-connect-credentials"), "{on}");
+        assert!(!map.contains_key("rstudio_connect_credentials"), "{on}");
+    }
 }

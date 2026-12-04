@@ -834,6 +834,7 @@ impl ProxyService {
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs()),
                 authorization,
+                connect_identity: route.connect_identity,
             },
         );
         if let Ok(value) = HeaderValue::from_str(&forwarded.host) {

@@ -18,9 +18,13 @@ pub use convert::ConnectConverter;
 #[cfg(feature = "server")]
 pub mod auth;
 #[cfg(feature = "server")]
+pub mod bundles;
+#[cfg(feature = "server")]
 pub mod check;
 #[cfg(feature = "server")]
 pub mod content;
+#[cfg(feature = "server")]
+pub mod deploy;
 #[cfg(feature = "server")]
 pub mod environment;
 #[cfg(feature = "server")]
@@ -35,6 +39,8 @@ pub mod names;
 pub mod router;
 #[cfg(feature = "server")]
 pub mod settings;
+#[cfg(feature = "server")]
+pub mod tasks;
 #[cfg(feature = "server")]
 pub mod users;
 

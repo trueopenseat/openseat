@@ -1236,6 +1236,42 @@ Departures from the design, where it was silent or simpler was safer:
 - The content check answers `GET` and `HEAD` only; other methods get the
   not-found form.
 
+### Stage 3b, milestone 1, piece D: upload, deploy, tasks, identity
+
+- `POST /__api__/v1/content/{guid}/bundles`: the archive is passed to
+  `POST /spaces/{name}/foreign-bundles?format=connect` as it arrives, never
+  kept in memory, raw or chunked, with any `Content-Type` or none. A
+  `multipart/form-data` body is `400` `connect.upload_unsupported` (C15);
+  a body that does not begin as gzip is `400`; the size is bounded by
+  `limits.bundle_size`, refused before a byte is read when
+  `Content-Length` says so. An upload may take at most 30 minutes and wait
+  at most a minute for its next bytes; a user sends at most two at once.
+  An upload that ends early or is refused leaves nothing held.
+- `POST /__api__/v1/content/{guid}/deploy` `{bundle_id}`: a deployment
+  from the held bundle with `keep_settings`; the answer `202`
+  `{"task_id": <deployment id>}`. `"activate": false` is `400`
+  `connect.draft_unsupported` (C15); a missing `bundle_id` is `400`.
+- `GET /__api__/v1/tasks/{id}?first=&wait=`: the deployment's log as
+  lines (the space's name first, then the conversion's lines, each
+  phase's start and end, and the build's lines), `last`, `finished`,
+  `code` and `error` (`<hub code>: <message>`). When the deployment has
+  ended, the last lines name the version, its address and the space's
+  page, or the error and the page's log. `wait` follows the log until a
+  new line or the end, for at most 20 seconds; it counts towards the
+  Hub's limit of followed streams per user, past which a poll answers at
+  once. A task is found only for an extension-made space the caller may
+  deploy to; anything else is the uniform `404`.
+- `[compat] connect_identity`: the proxy adds
+  `RStudio-Connect-Credentials: {"user": …, "groups": […]}` for a
+  signed-in viewer of a space that has it on (every space published
+  through the extension). Names beyond ASCII are written as JSON escapes.
+  Connect's variables (`CONNECT_SERVER` and the rest) are still not set.
+- The inner route `GET /spaces` takes the query key `q`, with which a
+  task finds its space by the name its deployment gives.
+- Tests: `crates/openseat-hub/tests/connect_deploy.rs`, with the recorded
+  publishing journeys replayed, and the real `rsconnect-python` and R
+  `rsconnect` when `OPENSEAT_RSCONNECT` and `OPENSEAT_RSCRIPT` name them.
+
 ### Stage 3a, milestone 3: following a branch
 
 - A space can follow its Git source: `openseat source set ... --follow`
