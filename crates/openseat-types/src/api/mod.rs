@@ -873,7 +873,13 @@ mod tests {
         let with: Vec<_> = ROUTES.iter().filter(|r| r.if_match).collect();
         assert_eq!(
             with,
-            [&spaces::UPDATE, &access::PUT, &users::UPDATE, &groups::PUT]
+            [
+                &spaces::UPDATE,
+                &access::PUT,
+                &users::UPDATE,
+                &groups::PUT,
+                &mail::PUT
+            ]
         );
     }
 
