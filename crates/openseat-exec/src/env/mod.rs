@@ -2335,7 +2335,7 @@ mod tests {
         let lines = lines.lock().unwrap().join("\n");
         assert!(lines.contains("choosing package versions"), "{lines}");
         assert!(
-            lines.contains("pip compile requirements.txt --format pylock.toml --python /usr/bin/python3 --python-version 3.13 --no-header -o"),
+            lines.contains("pip compile requirements.txt --format pylock.toml --python /usr/bin/python3 --python-version 3.13 --no-header --quiet -o"),
             "{lines}"
         );
         assert!(

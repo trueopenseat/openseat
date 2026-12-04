@@ -294,6 +294,15 @@ fn resolve_failed(error: Error) -> Error {
     }
 }
 
+/// How many packages a `pylock.toml` lists.
+fn listed_count(lockfile: &str) -> usize {
+    lockfile
+        .parse::<toml::Table>()
+        .ok()
+        .and_then(|root| root.get("packages")?.as_array().map(Vec::len))
+        .unwrap_or(0)
+}
+
 /// The packages a `pylock.toml` lists, one line each, for the log.
 fn chosen(lockfile: &str) -> Vec<String> {
     let Ok(root) = lockfile.parse::<toml::Table>() else {
@@ -846,12 +855,15 @@ impl<S: Store + 'static> Deployer<S> {
                 return Err(resolve_failed(e));
             }
         };
+        let packages = chosen(&resolved.lockfile);
         log.hub(&format!(
-            "versions chosen for Python {python}, with the server's interpreter {} ({}):",
+            "{} package versions chosen today for Python {python}, with the server's \
+             interpreter {} ({}):",
+            listed_count(&resolved.lockfile),
             resolved.interpreter.path.display(),
             resolved.interpreter.version
         ));
-        for line in chosen(&resolved.lockfile) {
+        for line in packages {
             log.hub(&line);
         }
         Ok(format!("{mark}\n{}", resolved.lockfile))

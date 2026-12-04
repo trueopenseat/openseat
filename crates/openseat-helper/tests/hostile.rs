@@ -3957,6 +3957,8 @@ fn a_resolution_reads_only_requirement_lines_and_runs_in_a_build_sandbox() {
     let compile = argv.iter().position(|a| a == "compile").unwrap();
     assert_eq!(argv[compile + 1], "requirements.txt");
     assert!(!argv.contains(&"--no-build".to_owned()));
+    // The lockfile goes to the output file only, not into the log.
+    assert!(argv.contains(&"--quiet".to_owned()));
     // What uv reads is the helper's copy of the checked bytes: root's,
     // read-only, not the build user's file any more.
     let meta = std::fs::symlink_metadata(&package_file).unwrap();

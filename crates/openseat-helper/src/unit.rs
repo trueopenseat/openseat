@@ -1410,6 +1410,7 @@ fn build_commands(p: &BuildParams<'_>) -> Result<Vec<Exec>, String> {
                 "--python-version",
                 python_version,
                 "--no-header",
+                "--quiet",
                 "-o",
                 &out,
             ]),
@@ -2715,6 +2716,7 @@ mod tests {
                 "--python-version",
                 "3.12.4",
                 "--no-header",
+                "--quiet",
                 "-o",
                 "/data/envs/k/pylock.toml",
             ]
