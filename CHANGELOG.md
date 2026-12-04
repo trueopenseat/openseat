@@ -1041,6 +1041,9 @@ Changed after the review:
   Any other error of starting its run, such as a failure of the database,
   leaves the mark, and the next look tries again; it used to lose the
   firing as if it had been refused.
+- Resuming a schedule moves its mark to the time of the resume in the
+  same update. A firing of the paused time could start when no look had
+  come during the pause.
 
 ### Not in this state
 

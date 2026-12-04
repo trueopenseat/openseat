@@ -962,3 +962,32 @@ async fn an_error_that_is_not_a_refusal_keeps_the_firing_for_the_next_look() {
     assert_eq!(run.scheduled_for, Some(ms("2026-12-01T06:00:00Z")));
     hub.deployer.release_runs();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resuming_without_a_look_during_the_pause_starts_no_firing_of_it() {
+    let hub = Hub::new().await;
+    set_wall(&hub, ms("2026-12-01T06:50:00Z"));
+    let space = script(
+        &hub,
+        "hourly",
+        "schedule = \"0 * * * *\"\nmissed = \"run_once\"\n",
+    )
+    .await;
+    tick(&hub).await;
+    hub.deployer.pause_schedule(space.id, true).await.unwrap();
+    // No look while paused: 07:00 and 08:00 pass.
+    pass_to(&hub, ms("2026-12-01T08:00:30Z"));
+    hub.deployer.pause_schedule(space.id, false).await.unwrap();
+    let report = tick(&hub).await;
+    assert!(report.started.is_empty(), "{report:?}");
+    assert_eq!(report.missed, 0);
+    assert!(missed_events(&hub).is_empty());
+    assert!(runs(&hub, space.id).await.is_empty());
+    // The next firing after the resume starts.
+    pass_to(&hub, ms("2026-12-01T09:00:02Z"));
+    let report = tick(&hub).await;
+    assert_eq!(report.started.len(), 1);
+    let run = hub.deployer.run(report.started[0]).await.unwrap();
+    assert_eq!(run.scheduled_for, Some(ms("2026-12-01T09:00:00Z")));
+    hub.deployer.release_runs();
+}

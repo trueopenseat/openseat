@@ -88,8 +88,33 @@ pub async fn the_row_follows_the_settings<S: Store>(store: &S) {
         .unwrap()
         .unwrap();
     assert!(paused.paused);
+    assert_eq!(paused.mark, T0 + 3 * MINUTE);
     write(store, &later, T0 + 5 * MINUTE).await;
     assert!(row(store, &nightly).await.unwrap().paused);
+    // Resuming moves the mark to the time of the resume, never back.
+    let resumed = store
+        .set_schedule_paused(nightly.id, false, T0 + 90 * MINUTE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (resumed.mark, resumed.paused, resumed.next_at),
+        (T0 + 90 * MINUTE, false, None)
+    );
+    store
+        .set_schedule_paused(nightly.id, true, T0 + 91 * MINUTE)
+        .await
+        .unwrap();
+    let resumed = store
+        .set_schedule_paused(nightly.id, false, T0 + 10 * MINUTE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.mark, T0 + 90 * MINUTE);
+    store
+        .set_schedule_paused(nightly.id, true, T0 + 92 * MINUTE)
+        .await
+        .unwrap();
     // Settings without a schedule delete the row; one set again starts
     // afresh.
     write(

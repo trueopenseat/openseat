@@ -129,11 +129,16 @@ impl ScheduleRepo for SqliteStore {
     ) -> StoreResult<Option<ScheduleRow>> {
         execute(
             sqlx::query(
-                "UPDATE schedules SET paused = ?, updated_at = ?, revision = revision + 1
+                "UPDATE schedules SET paused = ?, updated_at = ?, revision = revision + 1,
+                    mark = CASE WHEN ? THEN mark ELSE MAX(mark, ?) END,
+                    next_at = CASE WHEN ? THEN next_at ELSE NULL END
                  WHERE space_id = ? AND paused <> ?",
             )
             .bind(i64::from(paused))
             .bind(now)
+            .bind(paused)
+            .bind(now)
+            .bind(paused)
             .bind(space.to_string())
             .bind(i64::from(paused)),
             &self.writer,

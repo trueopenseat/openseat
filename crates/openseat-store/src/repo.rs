@@ -1088,8 +1088,10 @@ pub trait ScheduleRepo: Send + Sync {
         next_at: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 
-    /// Pauses or resumes the schedule. Returns the row, or `None` when
-    /// the space has no schedule.
+    /// Pauses or resumes the schedule. Resuming moves `mark` to `now`
+    /// when it is earlier, in the same update, so that no firing of the
+    /// paused time starts, whether or not a look came during the pause.
+    /// Returns the row, or `None` when the space has no schedule.
     fn set_schedule_paused(
         &self,
         space: SpaceId,
