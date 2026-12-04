@@ -370,7 +370,8 @@ pub struct HeldUpload<'a, S> {
     task: Option<Checked>,
     received: u64,
     failed: Option<Error>,
-    /// The upload counts as in progress for the clean-up while this lives.
+    /// The upload counts as in progress for the clean-up while this lives,
+    /// and while its thread runs.
     _uploading: Counted<SpaceId>,
 }
 
@@ -489,10 +490,25 @@ impl<S: Store + 'static> Deployer<S> {
     /// checked while it arrives, on a thread of its own. Must be called
     /// inside a tokio runtime.
     pub fn begin_held(&self, space: SpaceId) -> HeldUpload<'_, S> {
+        self.begin_held_holding(space, ())
+    }
+
+    /// [`Deployer::begin_held`], and `guard` is dropped when the thread
+    /// that checks the archive ends, which may be after the upload is
+    /// dropped. The upload counts as in progress for the clean-up until
+    /// then too, since the thread writes in the space's directory.
+    pub fn begin_held_holding<G: Send + 'static>(
+        &self,
+        space: SpaceId,
+        guard: G,
+    ) -> HeldUpload<'_, S> {
         let (tx, rx) = mpsc::channel::<Vec<u8>>(16);
         let dir = self.inner.layout.held_dir(space);
         let limits = self.inner.config.bundle_limits;
+        let writing = self.inner.held_uploads.add(space);
         let task = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let _writing = writing;
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)

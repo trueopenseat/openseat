@@ -878,11 +878,13 @@ fn the_recorded_registrations_of_connect_s_clients_get_connect_s_statuses() {
 }
 
 /// `rsconnect add` of rsconnect-python, run for real where
-/// `OPENSEAT_RSCONNECT` names the program. Skipped where it is not set.
+/// `OPENSEAT_RSCONNECT` names the program. Skipped where it is not set,
+/// unless `OPENSEAT_REQUIRE_CLIENTS=1`.
 #[test]
 fn rsconnect_add_registers_the_hub_where_rsconnect_python_is_installed() {
-    let Some(program) = std::env::var_os("OPENSEAT_RSCONNECT").map(std::path::PathBuf::from) else {
-        eprintln!("skipped: OPENSEAT_RSCONNECT is not set");
+    let Some(program) = common::client_program("OPENSEAT_RSCONNECT", "rsconnect-python's program")
+        .map(std::path::PathBuf::from)
+    else {
         return;
     };
     assert!(program.is_file(), "no rsconnect at {}", program.display());

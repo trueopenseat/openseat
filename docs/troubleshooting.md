@@ -101,6 +101,12 @@ It also answers a detection (`openseat init`, `POST
 waiting already, or when the server examines two projects and four more
 wait. The response has `Retry-After`; try again in a few seconds.
 
+And it answers an upload of a bundle when the same user sends
+`limits.uploads_per_user` (2) of that kind already, or the Hub takes
+`limits.concurrent_uploads` (32) of that kind from everyone. Bundles of
+this Hub and archives of other programs (the Connect extension) are
+counted apart. Wait for an upload to end, then send it again.
+
 ### `auth.password_change_required`
 
 HTTP 403. Fault: caller.
@@ -1055,9 +1061,11 @@ a token until its `expires_at` instead of asking for every page.
 
 HTTP 408. Fault: caller.
 
-An upload stopped sending: no bytes for 60 seconds, or the whole archive
-took longer than 30 minutes. Nothing of it was kept. Send it again, from a
-faster or steadier connection.
+An upload was too slow: no bytes in its first minute, less than
+`limits.upload_min_per_minute` (64 KiB) in a minute after that, or longer
+than `limits.upload_time` (30 minutes) in all. Nothing of it was kept.
+Send it again, from a faster or steadier connection, or ask the operator
+to change those limits.
 
 ## Schedules
 

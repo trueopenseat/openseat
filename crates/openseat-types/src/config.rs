@@ -244,6 +244,15 @@ pub struct LimitsConfig {
     pub host_memory: Option<ByteSize>,
     pub bundle_size: ByteSize,
     pub bundle_files: u32,
+    /// Uploads of bundles one user sends at once, of each kind: bundles
+    /// of this Hub, and archives in another program's format.
+    pub uploads_per_user: u32,
+    /// Uploads the Hub takes at once of each kind, of everyone.
+    pub concurrent_uploads: u32,
+    /// The longest an upload may take, start to end.
+    pub upload_time: Duration,
+    /// The least an upload must send in each minute after its first.
+    pub upload_min_per_minute: ByteSize,
     /// Runs of jobs across the server at once.
     pub concurrent_runs: u32,
     /// Runs of one space at once.
@@ -293,6 +302,10 @@ impl Default for LimitsConfig {
             host_memory: None,
             bundle_size: ByteSize::from_gib(1),
             bundle_files: 50_000,
+            uploads_per_user: 2,
+            concurrent_uploads: 32,
+            upload_time: Duration::from_mins(30),
+            upload_min_per_minute: ByteSize::from_bytes(64 * 1024),
             concurrent_runs: 4,
             runs_per_space: 2,
             run_queue: 10,
@@ -310,6 +323,10 @@ impl Default for LimitsConfig {
         }
     }
 }
+
+/// The range of `limits.upload_time`, in seconds: at least one minute,
+/// the window `limits.upload_min_per_minute` counts in.
+pub const UPLOAD_TIME_RANGE: (u64, u64) = (60, 24 * 60 * 60);
 
 /// The range of `limits.source_download_time`: the CLI waits a little
 /// longer than the most for a deployment from a source.
@@ -1607,6 +1624,27 @@ impl HubConfig {
             "must be at least 1",
         )?;
         ensure(
+            l.uploads_per_user >= 1,
+            "limits.uploads_per_user",
+            "must be at least 1",
+        )?;
+        ensure(
+            l.concurrent_uploads >= l.uploads_per_user,
+            "limits.concurrent_uploads",
+            "must be at least limits.uploads_per_user",
+        )?;
+        let (low, high) = UPLOAD_TIME_RANGE;
+        ensure(
+            (low..=high).contains(&(l.upload_time.as_millis() / 1000)),
+            "limits.upload_time",
+            "must be from 1 minute to 24 hours",
+        )?;
+        ensure(
+            l.upload_min_per_minute.as_bytes() >= 1 && l.upload_min_per_minute <= l.bundle_size,
+            "limits.upload_min_per_minute",
+            "must be at least 1B and not more than limits.bundle_size",
+        )?;
+        ensure(
             l.concurrent_runs >= 1,
             "limits.concurrent_runs",
             "must be at least 1",
@@ -2826,6 +2864,34 @@ path = "/usr/bin/python3.12"
             "10 seconds",
         );
         assert!(HubConfig::parse(&with("limits", "source_download_time = \"20m\"")).is_ok());
+        refused(
+            &with("limits", "upload_time = \"30s\""),
+            "limits.upload_time",
+            "1 minute",
+        );
+        refused(
+            &with("limits", "upload_time = \"2d\""),
+            "limits.upload_time",
+            "24 hours",
+        );
+        refused(
+            &with("limits", "uploads_per_user = 3\nconcurrent_uploads = 2"),
+            "limits.concurrent_uploads",
+            "uploads_per_user",
+        );
+        refused(
+            &with("limits", "upload_min_per_minute = \"2GiB\""),
+            "limits.upload_min_per_minute",
+            "bundle_size",
+        );
+        assert!(
+            HubConfig::parse(&with(
+                "limits",
+                "uploads_per_user = 1\nconcurrent_uploads = 1\nupload_time = \"1m\"\n\
+                 upload_min_per_minute = \"1B\""
+            ))
+            .is_ok()
+        );
         // Several times what one space may hold (40 connections).
         refused(
             &with("limits", "hub_socket_connections = 159"),
@@ -3384,6 +3450,12 @@ path = "/usr/bin/python3.12"
             ("limits", "host_memory = \"0B\"", "limits.host_memory"),
             ("limits", "bundle_size = \"0B\"", "limits.bundle_size"),
             ("limits", "bundle_files = 0", "limits.bundle_files"),
+            ("limits", "uploads_per_user = 0", "limits.uploads_per_user"),
+            (
+                "limits",
+                "upload_min_per_minute = \"0B\"",
+                "limits.upload_min_per_minute",
+            ),
             ("defaults.resources", "cpu = 0", "defaults.resources.cpu"),
             ("defaults.resources", "cpu = 9", "defaults.resources.cpu"),
             (

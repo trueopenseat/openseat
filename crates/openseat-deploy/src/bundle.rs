@@ -785,11 +785,20 @@ impl<S: DeploymentRepo + 'static> Bundles<S> {
     /// arrives, on a thread of its own. Must be called inside a tokio
     /// runtime.
     pub fn begin(&self, space: SpaceId) -> Upload<'_, S> {
+        self.begin_holding(space, ())
+    }
+
+    /// [`Bundles::begin`], and `guard` is dropped when the thread that
+    /// unpacks the archive ends, which may be after the upload is dropped:
+    /// a place among the uploads in progress is held as long as the
+    /// thread it bounds.
+    pub fn begin_holding<G: Send + 'static>(&self, space: SpaceId, guard: G) -> Upload<'_, S> {
         let (tx, rx) = mpsc::channel::<Vec<u8>>(16);
         let parent = self.layout.bundle(space, BundleId::new());
         let parent = parent.parent().map(Path::to_path_buf).unwrap_or_default();
         let limits = self.limits;
         let task = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
             fs::create_dir_all(&parent)
                 .map_err(|e| io_error("cannot create the space's bundle directory", &e))?;
             let tmp = TempTree {

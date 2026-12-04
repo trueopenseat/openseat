@@ -82,8 +82,11 @@ pub struct App {
     pub open_addresses: Arc<openseat_proxy::OpenAddresses>,
     /// The streams users follow, to bound them.
     pub follows: Arc<crate::api::follow::Follows>,
-    /// The uploads of foreign bundles in progress, to bound them.
-    pub held_uploads: Arc<crate::api::foreign_bundles::HeldUploads>,
+    /// The uploads of bundles in progress, to bound them.
+    pub bundle_uploads: Arc<crate::api::uploads::Uploads>,
+    /// The uploads of foreign bundles in progress, to bound them apart
+    /// from those of bundles.
+    pub held_uploads: Arc<crate::api::uploads::Uploads>,
     /// Who may ask for a detection now.
     pub detects: Arc<crate::api::content_types::DetectGate>,
     /// Checks a submitted content type definition in a process of its

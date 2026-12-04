@@ -30,6 +30,7 @@ pub mod sources;
 pub mod spaces;
 pub mod sse;
 pub mod tokens;
+pub mod uploads;
 pub mod users;
 pub mod versions;
 

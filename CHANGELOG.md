@@ -1272,6 +1272,50 @@ Departures from the design, where it was silent or simpler was safer:
   publishing journeys replayed, and the real `rsconnect-python` and R
   `rsconnect` when `OPENSEAT_RSCONNECT` and `OPENSEAT_RSCRIPT` name them.
 
+### Hardening: deployment logs, uploads, task polls
+
+- Following a deployment's log (`GET /deployments/{id}/log?follow=true`)
+  no longer reads the whole log: the follower reads it a page of 1 MiB at
+  a time on a thread for blocking work, then the events as they are
+  written, without losing or repeating one between the two; a follower
+  too slow for the channel, or one that sees a gap, reads the file again
+  from its last id. A read without `follow` finds its first event by a
+  binary search over the file that reads only each line's id, and reads
+  off the runtime's threads, so a page costs the same at the end of a long
+  log as at its start. Reopening a log after a restart counts its events
+  without keeping them. The logs of instances, builds and runs are
+  separate code, read from a byte offset, and were not affected.
+- Uploads of bundles of this Hub (`POST /spaces/{name}/bundles`) are
+  bounded as those of foreign bundles were, by one mechanism for both,
+  with places of their own for each kind: `limits.uploads_per_user` (2)
+  of one user and `limits.concurrent_uploads` (32, up from 16 for foreign
+  bundles) of everyone, `429` `auth.throttled` beyond. An upload takes at
+  most `limits.upload_time` (30 minutes), sends some bytes in its first
+  minute and at least `limits.upload_min_per_minute` (64 KiB) in every
+  minute after it, in place of the bare minute without bytes, which let a
+  byte a minute hold a place for half an hour; a slower one is `408`
+  `request.timeout`, and what arrived is removed. A place is held until
+  the thread that unpacks or checks the archive has ended. The settings
+  are in `[limits]`, checked by `openseat-hub check`.
+- A connection the Hub closes is closed politely: after its answer, what
+  the client still sends is read and dropped (at most 64 MiB, for at most
+  10 seconds) before the socket is closed, so that a client which sends a
+  large body before it reads gets an early refusal and not a reset. The
+  refusals of uploads no longer read a part of the body themselves.
+- Connect extension: a user's ninth task poll at once waits up to three
+  seconds (never more than its `wait`) for a place and otherwise answers
+  that nothing is new, instead of `429`, which the clients take as the
+  end of the deployment. When a deployment's log is gone, the end
+  lines of a task begin where the client asks and are no longer lost.
+- CI installs rsconnect-python and its dependencies at exact versions with
+  hashes (`.github/requirements/rsconnect-python.txt`) and R's `rsconnect`
+  and `shiny` from a dated Package Manager snapshot. The tests of the
+  real clients fail instead of skipping where `OPENSEAT_REQUIRE_CLIENTS=1`,
+  which the CI step that runs them sets.
+- Not changed: the `name` filter of the spaces list reads access rules
+  only for a space that exists; the small difference in time this makes
+  is accepted.
+
 ### Stage 3b, milestone 2: documents and the `static` type
 
 - A built-in job type `static` (in the Hub's core, not the extension):

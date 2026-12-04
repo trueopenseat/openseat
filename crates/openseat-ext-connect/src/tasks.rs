@@ -22,7 +22,10 @@
 //! stream ends with nothing new (a deployment that ended moments ago
 //! without its `result`), the poll sleeps out its `wait`, so that a client
 //! that asks again at once does not spin. One user polls at most
-//! [`MAX_POLLS_PER_USER`] tasks at once.
+//! [`MAX_POLLS_PER_USER`] tasks at once; one more poll waits a little for
+//! a place ([`MAX_SLOT_WAIT`], and never more than its `wait`) and, when
+//! none is given back, answers that nothing is new, since Connect's
+//! clients take any error of a poll as the end of the deployment.
 
 use crate::content::{self, invalid};
 use crate::error::{CODE_OTHER, ConnectError};
@@ -55,6 +58,9 @@ pub const MAX_POLL_BYTES: usize = 1024 * 1024;
 
 /// The most tasks one user polls at once.
 pub const MAX_POLLS_PER_USER: usize = 8;
+
+/// The longest a poll waits for a place among a user's polls.
+pub const MAX_SLOT_WAIT: Duration = Duration::from_secs(3);
 
 /// The most bytes of the Hub's answer one read of the log takes in.
 const MAX_READ_BYTES: usize = 4 * MAX_POLL_BYTES;
@@ -171,17 +177,6 @@ fn unreadable() -> ConnectError {
         StatusCode::INTERNAL_SERVER_ERROR,
         CODE_OTHER,
         "hub.error: The Hub's answer about the deployment could not be read. Try again.",
-    )
-}
-
-fn throttled() -> ConnectError {
-    ConnectError::new(
-        StatusCode::TOO_MANY_REQUESTS,
-        CODE_OTHER,
-        format!(
-            "auth.throttled: You are following {MAX_POLLS_PER_USER} deployments already, which \
-             is the most one user may at once. Wait for one to end."
-        ),
     )
 }
 
@@ -401,6 +396,56 @@ fn end_lines(deployment: &Deployment, space: &SpaceSummary, info: &ServerInfo) -
     }
 }
 
+/// The index of the first end line: after the `result` event's line, or
+/// after the last event read. Without a read event: where the client is
+/// when the log is gone (`gone`), so that none of the end lines is lost;
+/// otherwise the client is past the end of the log, whose end lines were
+/// before `from`, the first line read.
+fn end_start(read: &Read, first: u64, from: u64, gone: bool) -> u64 {
+    read.result
+        .or(read.last_id.map(|last| last + 1))
+        .unwrap_or(if gone { first.max(1) } else { from })
+}
+
+/// Whether the log has no event at all: it is gone, or was never written.
+/// Only the start of the Hub's answer is read.
+async fn log_is_empty(caller: &Caller<'_>, id: DeploymentId) -> Result<bool, ConnectError> {
+    let response = caller
+        .raw(Method::GET, &log_path(id), Vec::new(), Body::empty())
+        .await?;
+    if !response.status().is_success() {
+        return Err(inner::answer(response)
+            .await
+            .err()
+            .unwrap_or_else(unreadable));
+    }
+    let mut decoder = SseDecoder::new();
+    let mut data = response.into_body().into_data_stream();
+    while let Some(Ok(chunk)) = data.next().await {
+        let Ok(frames) = decoder.push(&chunk) else {
+            return Ok(false);
+        };
+        if frames.iter().any(|f| f.id.is_some()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The answer of a poll that has nothing new: the task goes on from
+/// `first`.
+fn nothing_new(id: DeploymentId, first: u64) -> Value {
+    json!({
+        "id": id.to_string(),
+        "output": [],
+        "last": first,
+        "finished": false,
+        "code": 0,
+        "error": "",
+        "result": null,
+    })
+}
+
 /// `GET /v1/tasks/{id}`.
 pub async fn get(
     caller: &Caller<'_>,
@@ -415,7 +460,11 @@ pub async fn get(
     let mut deployment = fetch_deployment(caller, id).await?;
     let space = space_of(caller, &deployment).await?;
     let user = crate::users::id(caller).await?;
-    let _slot = polls.open(&user).ok_or_else(throttled)?;
+    let asked = tokio::time::Instant::now();
+    let Some(_slot) = polls.open_by(&user, asked + wait.min(MAX_SLOT_WAIT)).await else {
+        return Ok(nothing_new(id, first));
+    };
+    let wait = wait.saturating_sub(asked.elapsed());
 
     let from = first.saturating_sub(LOOKBACK).max(1);
     let mut read = read_log(caller, id, from - 1, first).await?;
@@ -435,10 +484,9 @@ pub async fn get(
             format!("Deploying to space `{}` of True Open Seat Hub.", space.name),
         ));
     }
-    let end_start = read
-        .result
-        .or(read.last_id.map(|last| last + 1))
-        .unwrap_or(from);
+    // Told apart only when it matters: an ended task, nothing read.
+    let gone = done && read.last_id.is_none() && first > 0 && log_is_empty(caller, id).await?;
+    let end_start = end_start(&read, first, from, gone);
     lines.append(&mut read.lines);
     let mut last = lines.last().map_or(first, |(index, _)| index + 1);
     if done {
@@ -561,6 +609,27 @@ mod tests {
             taken += 1;
         }
         assert!(read.bytes >= MAX_POLL_BYTES && read.bytes < MAX_POLL_BYTES + 5000);
+    }
+
+    #[test]
+    fn the_end_lines_begin_after_the_log_or_where_the_client_is() {
+        let mut read = Read::default();
+        // The log is gone: the first end line is the one the client asks
+        // for, not one of those before it, which it never got.
+        assert_eq!(end_start(&read, 12, 8, true), 12);
+        assert_eq!(end_start(&read, 0, 1, true), 1);
+        // Past the end of a log that is there: its end lines were before.
+        assert_eq!(end_start(&read, 12, 8, false), 8);
+        read.last_id = Some(9);
+        assert_eq!(end_start(&read, 12, 8, false), 10);
+        read.result = Some(7);
+        assert_eq!(end_start(&read, 12, 3, true), 7);
+        let empty = nothing_new(DeploymentId::new(), 5);
+        assert_eq!(empty["output"], json!([]));
+        assert_eq!(
+            (empty["last"].as_u64(), empty["finished"].as_bool()),
+            (Some(5), Some(false))
+        );
     }
 
     fn deployment(state: DeploymentState, phase: Option<Phase>, foreign: bool) -> Deployment {
