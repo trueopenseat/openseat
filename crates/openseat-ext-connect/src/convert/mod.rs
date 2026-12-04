@@ -120,10 +120,17 @@ impl ConnectConverter {
 
         // The files the manifest lists, checked, and those the settings name.
         let mut keep = BTreeSet::new();
+        let mut reserved = 0_usize;
         for raw in &manifest.files {
             let path = paths::normalise(raw);
-            if let Some(problem) = paths::manifest_path_problem(path) {
+            if let Some(problem) = paths::relative_problem(path) {
                 return Err(paths::field_refusal("files", raw, problem));
+            }
+            if paths::is_reserved(path) {
+                // A project's own Hub files, such as `.openseatignore`:
+                // left out, not a reason to refuse the bundle.
+                reserved += 1;
+                continue;
             }
             if !archive.has(path) {
                 return Err(refusal(
@@ -136,6 +143,11 @@ impl ConnectConverter {
                 ));
             }
             keep.insert(path.to_owned());
+        }
+        if reserved > 0 {
+            notes.push(format!(
+                "{reserved} listed files with names the Hub reserves (`.openseat…`) were left out"
+            ));
         }
         keep.extend(target.needs.iter().cloned());
         keep.insert(MANIFEST.to_owned());

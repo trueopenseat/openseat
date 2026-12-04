@@ -245,8 +245,18 @@ impl Manifest {
         m.files = files.keys().cloned().collect();
 
         if let Some(environment) = object(top.get("environment"), "environment")? {
+            // The keys the Hub does not know, named in one note: a
+            // manifest must not be able to fill the log.
+            let mut unknown = Vec::new();
             for (key, value) in environment {
                 if !asks(Some(value)) {
+                    continue;
+                }
+                if !matches!(
+                    key.as_str(),
+                    "image" | "environment_management" | "python" | "r" | "quarto"
+                ) {
+                    unknown.push(key);
                     continue;
                 }
                 m.ignored.push(match key.as_str() {
@@ -261,8 +271,23 @@ impl Manifest {
                         "manifest.json's `environment.{key}` requirements are not used; the \
                          version is the one the manifest names, matched against the server's"
                     ),
-                    _ => format!("manifest.json's `environment.{}` is not used", shown(key)),
+                    _ => continue,
                 });
+            }
+            if !unknown.is_empty() {
+                let named: Vec<String> = unknown
+                    .iter()
+                    .take(20)
+                    .map(|key| format!("`{}`", shown(key)))
+                    .collect();
+                let more = match unknown.len().saturating_sub(named.len()) {
+                    0 => String::new(),
+                    n => format!(" and {n} more"),
+                };
+                m.ignored.push(format!(
+                    "manifest.json's `environment` keys {}{more} are not used",
+                    named.join(", ")
+                ));
             }
         }
         if asks(top.get("nodejs")) {

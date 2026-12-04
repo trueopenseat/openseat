@@ -257,7 +257,14 @@ pub(crate) fn generate(m: &Manifest) -> Result<Generated, Refusal> {
                  CRAN-like repository, or publish with an renv.lock",
                 names(&refused)
             ),
-            Some(refused.join(",")),
+            Some(
+                refused
+                    .iter()
+                    .take(NAMED)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
         ));
     }
     let mut notes = vec![format!(

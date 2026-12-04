@@ -226,8 +226,13 @@ fn python_entrypoint(
     let (module, object) = raw.split_once(':').unwrap_or((raw, "app"));
     // A file name, as a publisher may write it: `app.py` is the module
     // `app` when the file is there.
+    // `src/main.py` is the module `src.main`.
+    let from_file;
     let module = match module.strip_suffix(".py") {
-        Some(stem) if archive.has(module) => stem,
+        Some(stem) if archive.has(module) => {
+            from_file = stem.replace('/', ".");
+            from_file.as_str()
+        }
         _ => module,
     };
     if !dotted_name(module) || !dotted_name(object) {
