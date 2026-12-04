@@ -172,6 +172,9 @@ put 0644 packaging/openseat-helper.service usr/lib/systemd/system/openseat-helpe
 put 0644 packaging/openseat-helper.socket usr/lib/systemd/system/openseat-helper.socket
 put 0644 packaging/openseat.sysusers usr/lib/sysusers.d/openseat.conf
 put 0644 packaging/openseat.tmpfiles usr/lib/tmpfiles.d/openseat.conf
+# pasta's AppArmor profile in the network units; a configuration file
+# (deb/conffiles), loaded by the post-installation script.
+put 0644 packaging/openseat-pasta.apparmor etc/apparmor.d/openseat-pasta
 doc="usr/share/doc/openseat-hub"
 # Not under /usr/share/doc: the post-installation script copies it, and
 # an installation may be set to leave documentation out.
@@ -212,6 +215,7 @@ awk -v size="$installed_kib" -v version="$version" '
 install -m 0755 packaging/deb/postinst "$pkg/DEBIAN/postinst"
 install -m 0755 packaging/deb/prerm "$pkg/DEBIAN/prerm"
 install -m 0755 packaging/deb/postrm "$pkg/DEBIAN/postrm"
+install -m 0644 packaging/deb/conffiles "$pkg/DEBIAN/conffiles"
 find "$pkg" -exec touch -h -d "@$epoch" {} +
 
 deb="$out/openseat-hub_${version}_${DEB_ARCH}.deb"

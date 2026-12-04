@@ -1,0 +1,37 @@
+# AppArmor profile for pasta (package passt) in the network units of True
+# Open Seat Hub, installed as /etc/apparmor.d/openseat-pasta.
+#
+# The helper's network unit for an instance, openseat-n-<unit>.service,
+# asks systemd to run pasta under this profile (AppArmorProfile=-openseat-pasta).
+# The profile has no path of its own: nothing else runs under it.
+#
+# Why: Ubuntu 26.04's passt confines /usr/bin/pasta by its own profile
+# (/etc/apparmor.d/usr.bin.pasta), which does not let pasta open a network
+# namespace under /run/openseat-netns: "Couldn't open network namespace
+# ...: Permission denied", with apparmor="DENIED" in the kernel log. On one
+# Ubuntu 26.04 host, adding the line `/run/openseat-netns/{,*} r,` to that
+# profile by hand made every probe of `openseat-hub check` pass. This
+# profile is that profile's rules and the same line, so that no file of
+# another package is changed.
+# This file itself has not been parsed or loaded on an AppArmor host yet.
+#
+# Loaded by the package's postinst; by hand:
+#   apparmor_parser -r /etc/apparmor.d/openseat-pasta
+
+abi <abi/4.0>,
+
+include <tunables/global>
+
+profile openseat-pasta flags=(attach_disconnected) {
+  include <abstractions/pasta>
+
+  # As /etc/apparmor.d/usr.bin.pasta of Ubuntu 26.04.
+  /tmp/**				rw,
+  owner @{HOME}/**			w,
+
+  # The network namespaces the helper binds, and their directory: pasta
+  # was refused both. The directory is beside the helper's runtime
+  # directory: /run/openseat-netns for /run/openseat (the host tests use
+  # others of the same form).
+  /run/openseat*-netns/{,*}		r,
+}

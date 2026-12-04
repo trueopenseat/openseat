@@ -177,6 +177,50 @@ fn the_package_brings_pasta_and_the_helper_can_write_the_namespace_directory() {
 }
 
 #[test]
+fn the_package_brings_the_apparmor_profile_the_network_units_ask_for() {
+    use openseat_helper::unit::{PASTA_APPARMOR_FILE, PASTA_APPARMOR_PROFILE};
+    // The profile pasta runs under: named as the network unit names it,
+    // with the rules of pasta's own profile and the namespace directory.
+    let profile = packaged("openseat-pasta.apparmor");
+    assert!(
+        profile.contains(&format!(
+            "\nprofile {PASTA_APPARMOR_PROFILE} flags=(attach_disconnected) {{\n"
+        )),
+        "{profile}"
+    );
+    assert!(profile.contains("\n  include <abstractions/pasta>\n"));
+    let rule = profile
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("/run/openseat"))
+        .expect("a rule for the namespace directory");
+    assert_eq!(
+        rule.split_whitespace().collect::<Vec<_>>(),
+        ["/run/openseat*-netns/{,*}", "r,"]
+    );
+    // Installed where AppArmor loads profiles at boot, kept as a
+    // configuration file, and loaded at installation.
+    let build = std::fs::read_to_string(root().join("scripts/build-release.sh")).unwrap();
+    let target = PASTA_APPARMOR_FILE.trim_start_matches('/');
+    assert!(
+        build.contains(&format!(
+            "put 0644 packaging/openseat-pasta.apparmor {target}\n"
+        )),
+        "scripts/build-release.sh does not install the profile"
+    );
+    assert!(build.contains("packaging/deb/conffiles \"$pkg/DEBIAN/conffiles\""));
+    assert_eq!(
+        packaged("deb/conffiles"),
+        format!("{PASTA_APPARMOR_FILE}\n")
+    );
+    let postinst = packaged("deb/postinst");
+    assert!(
+        postinst.contains(&format!("apparmor_parser -r -T -W {PASTA_APPARMOR_FILE}")),
+        "{postinst}"
+    );
+}
+
+#[test]
 fn the_helper_can_write_the_accounts_of_unit_users_and_the_name_service_can_read_them() {
     // Found on systemd 255: a unit does not start as an id without an
     // account. The helper writes accounts to this directory, so its own

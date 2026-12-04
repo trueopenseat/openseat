@@ -7,6 +7,12 @@ set -e
 
 case "$1" in
 remove | purge)
+    # The profile of pasta in the network units, which no unit uses now.
+    # On removal the file stays (a configuration file); it is unloaded.
+    if [ "$1" = remove ] && [ -e /sys/kernel/security/apparmor/profiles ] &&
+        [ -e /etc/apparmor.d/openseat-pasta ] && command -v apparmor_parser >/dev/null; then
+        apparmor_parser -R /etc/apparmor.d/openseat-pasta 2>/dev/null || true
+    fi
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload || true
     fi

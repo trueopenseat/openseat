@@ -20,6 +20,15 @@ configure)
             /usr/share/openseat/hub.toml.example /etc/openseat/hub.toml
     fi
 
+    # The AppArmor profile pasta runs under in the network units of
+    # instances (see /etc/apparmor.d/openseat-pasta). Where AppArmor is
+    # off, or the profile cannot be loaded, systemd runs pasta without it,
+    # and `openseat-hub check` says when pasta is then refused.
+    if [ -e /sys/kernel/security/apparmor/profiles ] && command -v apparmor_parser >/dev/null; then
+        apparmor_parser -r -T -W /etc/apparmor.d/openseat-pasta ||
+            echo "openseat-hub: could not load /etc/apparmor.d/openseat-pasta; 'openseat-hub check' says whether pasta needs it" >&2
+    fi
+
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
         systemctl enable openseat-helper.socket openseat-hub.service
