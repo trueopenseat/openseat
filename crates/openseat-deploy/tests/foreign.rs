@@ -782,3 +782,17 @@ async fn a_typeless_space_with_an_upload_under_way_is_kept() {
     assert_eq!(report.typeless_spaces, 1, "{report:?}");
     assert!(hub.store.space(space.id).await.unwrap().is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_without_a_type_becomes_a_service_by_an_ordinary_bundle() {
+    let hub = with_converter(None).await;
+    let space = typeless(&hub, "sales", Some("Sales")).await;
+    let project = project("sales", "");
+    hub.deploy(space.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    let space = hub.reload(space.id).await;
+    assert_eq!(space.content_type, "fastapi");
+    assert_eq!(space.kind, openseat_store::model::SpaceKind::Service);
+    let version = hub.active_version(space.id).await;
+    hub.assert_serving(space.id, &version).await;
+}

@@ -507,6 +507,16 @@ fn a_space_without_a_type_takes_one_from_its_first_deployment() {
     let titled = w.patch(&alice, "report", r#"{"title": "The report"}"#);
     assert_eq!(titled.status, 200, "{}", titled.text());
 
+    // Its page says it has no type yet, and that nothing was deployed.
+    let id = created["id"].as_str().unwrap().to_owned();
+    let jar = w.browser_sign_in("alice");
+    let shown = w.page("GET", &format!("/auth/spaces/{id}"), Some(&jar));
+    assert_eq!(shown.status, 200, "{}", shown.text());
+    let text = shown.text();
+    assert!(text.contains("none yet"), "{text}");
+    assert!(text.contains("None yet."), "{text}");
+    assert!(!text.contains("service"), "{text}");
+
     // The first deployment, from a held archive, gives it its type.
     let reply = w.upload(&alice, "report", "test", &script_archive());
     assert_eq!(reply.status, 201, "{}", reply.text());
