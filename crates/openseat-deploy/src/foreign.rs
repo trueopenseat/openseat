@@ -329,6 +329,19 @@ impl<S: Store + 'static> Deployer<S> {
         let mut gone = 0;
         for held in self.inner.store.list_foreign_bundles().await? {
             if held.expires_at <= now {
+                // A deployment that is converting it keeps it; the
+                // deployment deletes it when done with it.
+                let newest = self
+                    .inner
+                    .store
+                    .list_deployments(held.space_id, None, 1)
+                    .await?;
+                if newest
+                    .iter()
+                    .any(|d| !d.state.is_terminal() && d.foreign_bundle_id == Some(held.id))
+                {
+                    continue;
+                }
                 self.drop_held(&held).await;
                 gone += 1;
             }

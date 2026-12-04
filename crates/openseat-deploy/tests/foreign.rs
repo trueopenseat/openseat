@@ -1,0 +1,488 @@
+//! Foreign bundles (stage 3b): a held archive, the `convert` phase with a
+//! converter of the test, a restart during it, who may deploy a held
+//! archive and for how long, and the clean-up of spaces without a type.
+
+mod common;
+
+use common::*;
+use openseat_deploy::deployment::DeployFrom;
+use openseat_store::model::{DeploymentState, ServerRole, Space, User};
+use openseat_store::repo::{DeploymentRepo, ForeignBundleRepo, SpaceRepo, UserRepo};
+use openseat_types::api::Phase;
+use openseat_types::api::deployments::{DeploymentLogEvent, PhaseStatus};
+use openseat_types::error::ErrorCode;
+use openseat_types::foreign::{Conversion, ForeignConverter, Lock, ReadFile, Refusal};
+use openseat_types::id::{DeploymentId, UserId};
+use openseat_types::ports::FileEntry;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+const FORMAT: &str = "test";
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// While closed, a conversion waits in the converter.
+#[derive(Default)]
+struct Door {
+    open: Mutex<bool>,
+    opened: Condvar,
+    entered: Mutex<usize>,
+}
+
+impl Door {
+    fn closed() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+
+    fn entered(&self) -> usize {
+        *self.entered.lock().unwrap()
+    }
+}
+
+/// Converts an archive with `manifest.json` to a `fastapi` bundle of its
+/// other files. An archive with a file `refuse` is refused.
+struct TestConverter {
+    door: Option<Arc<Door>>,
+}
+
+impl ForeignConverter for TestConverter {
+    fn format(&self) -> &str {
+        FORMAT
+    }
+
+    fn describe(&self, files: &[FileEntry], read: ReadFile<'_>) -> Result<Conversion, Refusal> {
+        if let Some(door) = &self.door {
+            *door.entered.lock().unwrap() += 1;
+            // A test that fails before it opens the door must still end.
+            let open = door.open.lock().unwrap();
+            let _ = door
+                .opened
+                .wait_timeout_while(open, Duration::from_secs(60), |open| !*open)
+                .unwrap();
+        }
+        if files.iter().any(|f| f.path == "refuse") {
+            return Err(Refusal::new(
+                ErrorCode::ConnectManifestInvalid,
+                "the manifest says no",
+            ));
+        }
+        if read("manifest.json", 1024).is_none() {
+            return Err(Refusal::new(
+                ErrorCode::ConnectManifestInvalid,
+                "there is no manifest.json",
+            ));
+        }
+        Ok(Conversion {
+            content_type: "fastapi".into(),
+            type_settings: BTreeMap::new(),
+            interpreter: None,
+            add_files: Vec::new(),
+            keep_files: files
+                .iter()
+                .map(|f| f.path.clone())
+                .filter(|p| p != "manifest.json")
+                .collect(),
+            lock: Lock::InBundle("uv.lock".into()),
+            notes: vec!["converted by the test converter".into()],
+        })
+    }
+}
+
+/// An archive as a Connect client writes it: members begin with `./`, and
+/// directories are members too. It holds a project file of its own.
+fn connect_archive(more: &[(&str, &str)]) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    let mut dir = tar::Header::new_gnu();
+    dir.set_entry_type(tar::EntryType::Directory);
+    dir.set_size(0);
+    dir.set_mode(0o755);
+    dir.set_cksum();
+    builder
+        .append_data(&mut dir.clone(), "./", std::io::empty())
+        .unwrap();
+    let project = "schema_version = 1\n[space]\nname = \"elsewhere\"\ntype = \"bash\"\n";
+    let mut files = vec![
+        ("./manifest.json", "{\"version\": 1}"),
+        ("./openseat.toml", project),
+        ("./main.py", MAIN_PY),
+        ("./uv.lock", UV_LOCK),
+    ];
+    files.extend_from_slice(more);
+    for (path, text) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(text.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, path, text.as_bytes())
+            .unwrap();
+    }
+    builder
+        .append_data(&mut dir, "./static/", std::io::empty())
+        .unwrap();
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+async fn with_converter(door: Option<Arc<Door>>) -> Hub {
+    let hub = Hub::new().await;
+    hub.deployer.add_converter(Arc::new(TestConverter { door }));
+    hub
+}
+
+/// A space without a type, as a Connect client makes it.
+async fn typeless(hub: &Hub, name: &str, external: Option<&str>) -> Space {
+    hub.deployer
+        .ensure_space_with(
+            &name.parse().unwrap(),
+            "",
+            None,
+            None,
+            hub.user,
+            external.map(str::to_owned),
+        )
+        .await
+        .unwrap()
+        .0
+}
+
+fn phases(hub: &Hub, id: DeploymentId) -> Vec<Phase> {
+    hub.deployer
+        .logs()
+        .read(id, 0)
+        .into_iter()
+        .filter_map(|record| match record.event {
+            DeploymentLogEvent::Phase(p) if p.status == PhaseStatus::Started => Some(p.name),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn other_user(hub: &Hub) -> UserId {
+    let now = hub.now();
+    let user = User {
+        id: UserId::new(),
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        name: "bob".into(),
+        email: None,
+        role: ServerRole::Publisher,
+        password_hash: Some("x".into()),
+        must_change_password: false,
+        otp_expires_at: None,
+        disabled: false,
+        mail_off: false,
+        email_verified: true,
+    };
+    hub.store.insert_user(&user).await.unwrap();
+    user.id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_bundle_is_converted_before_the_plan_and_gives_the_space_its_type() {
+    let hub = with_converter(None).await;
+    let space = typeless(&hub, "sales", Some("Sales report")).await;
+    assert!(!space.has_type());
+    let held = hub
+        .deployer
+        .hold_archive(space.id, FORMAT, &connect_archive(&[]), hub.user)
+        .await
+        .unwrap();
+    let begun = hub
+        .deployer
+        .create_deployment_of(
+            space.id,
+            DeployFrom::Foreign(held.id),
+            hub.user,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(begun.bundle_id, None);
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(
+        ended.state,
+        DeploymentState::Succeeded,
+        "{:?}",
+        hub.deployer.deployment_error(&ended)
+    );
+    let shown = phases(&hub, begun.id);
+    assert_eq!(&shown[..2], [Phase::Convert, Phase::Plan], "{shown:?}");
+    let lines = hub.log_lines(begun.id).join("\n");
+    assert!(lines.contains("converted by the test converter"), "{lines}");
+    assert!(
+        lines.contains("the archive's `openseat.toml` was replaced by a generated one"),
+        "{lines}"
+    );
+
+    // The space has the type of its first deployment.
+    let space = hub.reload(space.id).await;
+    assert!(space.has_type());
+    assert_eq!(space.content_type, "fastapi");
+    // The held archive is gone once used.
+    assert_eq!(hub.store.foreign_bundle(held.id).await.unwrap(), None);
+    assert!(!hub.layout.held(space.id, held.id).exists());
+
+    // The stored bundle is an ordinary one: it deploys again as it is.
+    let bundle = ended.bundle_id.expect("the converted bundle");
+    let again = hub
+        .deployer
+        .create_deployment_of(space.id, DeployFrom::Bundle(bundle), hub.user, false, false)
+        .await
+        .unwrap();
+    let again = hub.finish(again.id).await;
+    assert_eq!(again.state, DeploymentState::Succeeded);
+    assert_eq!(hub.active_version(space.id).await.number, 2);
+    assert_eq!(phases(&hub, again.id)[0], Phase::Plan);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conversion_that_is_refused_fails_and_keeps_the_archive() {
+    let hub = with_converter(None).await;
+    let space = typeless(&hub, "sales", None).await;
+    let held = hub
+        .deployer
+        .hold_archive(
+            space.id,
+            FORMAT,
+            &connect_archive(&[("./refuse", "")]),
+            hub.user,
+        )
+        .await
+        .unwrap();
+    let begun = hub
+        .deployer
+        .create_deployment_of(
+            space.id,
+            DeployFrom::Foreign(held.id),
+            hub.user,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Failed);
+    let error = hub.deployer.deployment_error(&ended).unwrap();
+    assert_eq!(error.code, ErrorCode::ConnectManifestInvalid);
+    assert_eq!(error.phase, Some(Phase::Convert));
+    assert!(!hub.reload(space.id).await.has_type());
+    // The client may try again without uploading.
+    hub.deployer
+        .held_for(space.id, held.id, hub.user)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_during_convert_interrupts_the_deployment_and_keeps_the_archive() {
+    let door = Door::closed();
+    let hub = with_converter(Some(door.clone())).await;
+    let space = typeless(&hub, "sales", Some("Sales")).await;
+    let held = hub
+        .deployer
+        .hold_archive(space.id, FORMAT, &connect_archive(&[]), hub.user)
+        .await
+        .unwrap();
+    let begun = hub
+        .deployer
+        .create_deployment_of(
+            space.id,
+            DeployFrom::Foreign(held.id),
+            hub.user,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    hub.until("the conversion to begin", || async { door.entered() == 1 })
+        .await;
+    assert_eq!(
+        hub.deployment(begun.id).await.state,
+        DeploymentState::Converting
+    );
+
+    // The Hub stops while the converter works; the next one recovers.
+    let next = Hub::on(hub.host.clone(), config());
+    next.deployer
+        .add_converter(Arc::new(TestConverter { door: None }));
+    let report = next.deployer.recover().await.unwrap();
+    assert_eq!(report.deployments, vec![begun.id]);
+    let ended = next.deployment(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Failed);
+    assert_eq!(ended.error_code, Some(ErrorCode::DeployInterrupted));
+    let kept = next
+        .deployer
+        .held_for(space.id, held.id, next.user)
+        .await
+        .unwrap();
+    assert_eq!(kept.id, held.id);
+
+    // The client deploys again without uploading.
+    let again = next
+        .deployer
+        .create_deployment_of(
+            space.id,
+            DeployFrom::Foreign(held.id),
+            next.user,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let again = next.finish(again.id).await;
+    assert_eq!(
+        again.state,
+        DeploymentState::Succeeded,
+        "{:?}",
+        next.deployer.deployment_error(&again)
+    );
+    door.open();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_archive_is_for_its_uploader_for_an_hour_and_a_new_upload_replaces_it() {
+    let hub = with_converter(None).await;
+    let space = typeless(&hub, "sales", None).await;
+    let first = hub
+        .deployer
+        .hold_archive(space.id, FORMAT, &connect_archive(&[]), hub.user)
+        .await
+        .unwrap();
+    let second = hub
+        .deployer
+        .hold_archive(space.id, FORMAT, &connect_archive(&[]), hub.user)
+        .await
+        .unwrap();
+    assert!(!hub.layout.held(space.id, first.id).exists());
+    let gone = hub
+        .deployer
+        .create_deployment_of(
+            space.id,
+            DeployFrom::Foreign(first.id),
+            hub.user,
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(gone.code, ErrorCode::ForeignNotHeld);
+
+    // Someone else, even one who may deploy, cannot use it.
+    let bob = other_user(&hub).await;
+    let refused = hub
+        .deployer
+        .held_for(space.id, second.id, bob)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::ForeignNotHeld);
+
+    // An hour later it is not held, and the clean-up deletes it.
+    hub.clock.advance(HOUR);
+    let late = hub
+        .deployer
+        .create_deployment_of(
+            space.id,
+            DeployFrom::Foreign(second.id),
+            hub.user,
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(late.code, ErrorCode::ForeignNotHeld);
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert_eq!(report.held, 1, "{report:?}");
+    assert!(!hub.layout.held(space.id, second.id).exists());
+    assert_eq!(hub.store.list_foreign_bundles().await.unwrap(), []);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_typeless_space_of_a_client_is_deleted_a_day_after_its_last_upload() {
+    let hub = with_converter(None).await;
+    let early = typeless(&hub, "early", Some("Early")).await;
+    let uploaded = typeless(&hub, "uploaded", Some("Uploaded")).await;
+    let own = typeless(&hub, "own", None).await;
+    let typed = hub.space("typed").await;
+
+    hub.clock.advance(HOUR * 23);
+    hub.deployer
+        .hold_archive(uploaded.id, FORMAT, &connect_archive(&[]), hub.user)
+        .await
+        .unwrap();
+    hub.clock.advance(HOUR * 2);
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.typeless_spaces, 1);
+    let left = |names: &[&str]| {
+        let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+        names
+    };
+    let names = async || -> Vec<String> {
+        hub.store
+            .list_spaces()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name.to_string())
+            .collect()
+    };
+    // At 25 hours: the one uploaded to at 23 hours is still there.
+    assert_eq!(names().await, left(&["own", "typed", "uploaded"]));
+    assert!(hub.store.space(early.id).await.unwrap().is_none());
+
+    // A day after its upload it is gone; one the person made is kept.
+    hub.clock.advance(HOUR * 23);
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert_eq!(report.typeless_spaces, 1);
+    assert_eq!(names().await, left(&["own", "typed"]));
+    assert!(!hub.layout.held_dir(uploaded.id).exists());
+    assert!(hub.store.space(own.id).await.unwrap().is_some());
+    assert!(hub.store.space(typed.id).await.unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_typeless_space_with_a_deployment_in_progress_is_kept() {
+    let door = Door::closed();
+    let hub = with_converter(Some(door.clone())).await;
+    let space = typeless(&hub, "sales", Some("Sales")).await;
+    let held = hub
+        .deployer
+        .hold_archive(space.id, FORMAT, &connect_archive(&[]), hub.user)
+        .await
+        .unwrap();
+    let begun = hub
+        .deployer
+        .create_deployment_of(
+            space.id,
+            DeployFrom::Foreign(held.id),
+            hub.user,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    hub.until("the conversion to begin", || async { door.entered() == 1 })
+        .await;
+    // The clean-up runs 30 hours on; the clock stays, so that the
+    // conversion does not time out.
+    let later = hub.now() + 30 * 3_600_000;
+    let report = hub.deployer.run_once(later).await;
+    assert_eq!(report.typeless_spaces, 0, "{report:?}");
+    // Its archive outlives its hour while it is converted.
+    assert_eq!(report.held, 0, "{report:?}");
+    door.open();
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Succeeded);
+    assert!(hub.store.space(space.id).await.unwrap().is_some());
+    let deployments = hub.store.list_deployments(space.id, None, 5).await.unwrap();
+    assert_eq!(deployments.len(), 1);
+}
