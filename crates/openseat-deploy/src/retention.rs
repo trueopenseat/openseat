@@ -28,6 +28,8 @@ pub struct RetentionReport {
     /// Published outputs of jobs beyond `outputs_kept`.
     pub outputs: u64,
     pub log_files: u64,
+    /// Hourly mail counts older than a day.
+    pub mail_counts: u64,
     /// What could not be done, as text for the Hub's log. The rest of the
     /// clean-up went on.
     pub errors: Vec<String>,
@@ -278,6 +280,15 @@ impl<S: Store + 'static> Deployer<S> {
             events,
             "old events",
             store.delete_events_before(events_cutoff).await
+        );
+
+        part!(
+            mail_counts,
+            "mail counts",
+            // A count is read only in its own hour; a day is plenty.
+            store
+                .delete_mail_counts_before(now.saturating_sub(86_400_000))
+                .await
         );
 
         match store.list_spaces().await {
