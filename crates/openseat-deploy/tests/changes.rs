@@ -210,6 +210,70 @@ async fn secrets_are_set_deleted_and_forced() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_of_one_is_lenient_and_a_batch_that_changes_nothing_replaces_nothing() {
+    use std::collections::BTreeMap;
+    let hub = Hub::new().await;
+    let (space, _) = deployed(&hub, "").await;
+    let first = only_ready(&hub, &space);
+    let none = BTreeMap::new();
+
+    // Removing a secret that is not set, alone: no error, no new instance,
+    // no new revision.
+    let nothing = hub
+        .deployer
+        .change_secrets(space.id, hub.user, &none, &["NOT_SET".into()], false)
+        .await
+        .unwrap();
+    hub.succeeded(&nothing).await;
+    assert_eq!(only_ready(&hub, &space), first);
+    assert!(!hub.stops().contains(&first));
+    assert_eq!(hub.reload(space.id).await.secrets_revision, 0);
+
+    // One name to set goes through the batch too.
+    let one = BTreeMap::from([("API_KEY".to_owned(), "a".to_owned())]);
+    let set = hub
+        .deployer
+        .change_secrets(space.id, hub.user, &one, &[], false)
+        .await
+        .unwrap();
+    hub.succeeded(&set).await;
+    let second = replaced(&hub, &space, &first).await;
+    assert_eq!(hub.spec_of(&second).env["API_KEY"], "a");
+    assert_eq!(hub.reload(space.id).await.secrets_revision, 1);
+
+    // A removal of a set secret beside one that is not set removes the
+    // first.
+    let gone = hub
+        .deployer
+        .change_secrets(
+            space.id,
+            hub.user,
+            &none,
+            &["API_KEY".into(), "NOT_SET".into()],
+            false,
+        )
+        .await
+        .unwrap();
+    hub.succeeded(&gone).await;
+    let third = replaced(&hub, &space, &second).await;
+    assert!(!hub.spec_of(&third).env.contains_key("API_KEY"));
+    assert!(hub.store.list_secrets(space.id).await.unwrap().is_empty());
+    assert_in_step(&hub, &space).await;
+
+    // At most 100 names in one request.
+    let many: Vec<String> = (0..=openseat_deploy::change::MAX_BATCH_SECRETS)
+        .map(|n| format!("S{n}"))
+        .collect();
+    let error = hub
+        .deployer
+        .change_secrets(space.id, hub.user, &none, &many, false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RequestInvalid);
+    assert!(error.message.contains("100"), "{error:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_secret_of_a_space_that_was_never_deployed_is_stored_and_used_by_its_first_version() {
     let hub = Hub::new().await;
     let space = hub.space("sales").await;

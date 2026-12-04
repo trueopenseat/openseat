@@ -835,6 +835,27 @@ fn several_secrets_change_in_one_change_or_not_at_all() {
     assert_eq!(ended["state"], "succeeded", "{ended}");
     assert_eq!(names(), ["API_KEY", "TOKEN"]);
     assert_eq!(revision(), before + 1);
+
+    // One name that is not set, to remove: the change succeeds and
+    // changes nothing.
+    let reply = w.api(
+        &alice,
+        "PUT",
+        "/api/v1/spaces/report/secrets",
+        Some(r#"{"unset": ["NOT_SET"]}"#),
+    );
+    assert_eq!(reply.status, 202, "{}", reply.text());
+    let id = reply.json()["id"].as_str().unwrap().to_owned();
+    let ended = w.until_over(&alice, &format!("/api/v1/changes/{id}"), "change");
+    assert_eq!(ended["state"], "succeeded", "{ended}");
+    assert_eq!(revision(), before + 1);
+
+    // At most 100 names.
+    let many: Vec<String> = (0..101).map(|n| format!("S{n}")).collect();
+    let body = serde_json::json!({ "unset": many }).to_string();
+    let refused = w.api(&alice, "PUT", "/api/v1/spaces/report/secrets", Some(&body));
+    assert_eq!(refused.status, 400, "{}", refused.text());
+    assert_eq!(code(&refused), "request.invalid");
 }
 
 #[test]

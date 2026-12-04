@@ -1064,6 +1064,13 @@ Departures from the design, where it was silent or simpler was safer:
   `deploy.interrupted` or an internal error. A conversion that takes too
   long fails with the new code `foreign.convert_timeout`, not
   `plan.script_limit`.
+- The batch secret request goes through the batch's own rules whatever the
+  number of names: `{"unset": ["X"]}` with `X` not set succeeds instead of
+  replacing the instances and then failing with `request.not_found`. A
+  batch that only removes secrets that are not set changes nothing,
+  replaces no instance and approves nothing. One request names at most 100
+  secrets (`400 request.invalid`). The single-secret routes keep their
+  strict answers.
 
 ### Stage 3a, milestone 3: following a branch
 
