@@ -1139,11 +1139,14 @@ pub trait MailRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Option<SpaceMail>>> + Send;
 
     /// Stores a space's settings, replacing those it had; with two empty
-    /// lists, removes them. `NotFound` if the space is gone. Returns the
-    /// stored row, or `None` when they were removed.
+    /// lists, removes them. `expected` is the revision the caller read, 0
+    /// for none: `Conflict` when the stored one is another. `NotFound` if
+    /// the space is gone. Returns the stored row, or `None` when they were
+    /// removed.
     fn put_mail_settings(
         &self,
         settings: &SpaceMail,
+        expected: i64,
     ) -> impl Future<Output = StoreResult<Option<SpaceMail>>> + Send;
 
     /// Writes the end of a run as `update_run` does and, in the same

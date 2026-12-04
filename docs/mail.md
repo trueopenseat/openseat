@@ -78,6 +78,10 @@ openseat mail sales-report             # show them
 openseat mail sales-report --clear     # mail nobody
 ```
 
+The CLI reads the settings and sends their revision with the change, so a
+change someone made meanwhile is not undone: the command fails with
+`conflict.revision`, and is run again.
+
 Each list holds entries:
 
 | Entry | Who |
@@ -209,8 +213,8 @@ the Hub would send you, from every space.
 
 | Request | Who | Body and answer |
 | --- | --- | --- |
-| `GET /api/v1/spaces/{name}/mail` | collaborator, scope `read` | `{on_success, on_failure, set_by}`, empty lists when none are set |
-| `PUT /api/v1/spaces/{name}/mail` | owner, scope `deploy` | `{on_success, on_failure}`; two empty lists remove them |
+| `GET /api/v1/spaces/{name}/mail` | collaborator, scope `read` | `{on_success, on_failure, set_by, revision}`, empty lists and revision `0` when none are set |
+| `PUT /api/v1/spaces/{name}/mail` | owner, scope `deploy` | `If-Match` with the `revision` read; `{on_success, on_failure}`; two empty lists remove them. A revision that is no longer the stored one is refused with `409` `conflict.revision` |
 | `PUT /api/v1/users/me/mail` | any user, scope `deploy` | `{off}`; answers the user, with `mail_off` |
 | `POST /api/v1/admin/mail/test` | admin | `{to}`; answers `{accepted, answer}` or `{accepted, error}`, or `409` `mail.not_configured` |
 

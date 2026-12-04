@@ -101,7 +101,11 @@ impl MailRepo for SqliteStore {
         .await
     }
 
-    async fn put_mail_settings(&self, settings: &SpaceMail) -> StoreResult<Option<SpaceMail>> {
+    async fn put_mail_settings(
+        &self,
+        settings: &SpaceMail,
+        expected: i64,
+    ) -> StoreResult<Option<SpaceMail>> {
         let id = settings.space_id.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let exists: Option<String> = sqlx::query_scalar("SELECT id FROM spaces WHERE id = ?")
@@ -111,6 +115,15 @@ impl MailRepo for SqliteStore {
             .map_err(map_error)?;
         if exists.is_none() {
             return Err(StoreError::NotFound);
+        }
+        let current: Option<i64> =
+            sqlx::query_scalar("SELECT revision FROM space_mail WHERE space_id = ?")
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        if current.unwrap_or(0) != expected {
+            return Err(StoreError::Conflict);
         }
         if settings.on_success.is_empty() && settings.on_failure.is_empty() {
             execute(

@@ -495,8 +495,32 @@ impl World {
         self.clock.forward((now / hour + 1) * hour + 1_000 - now);
     }
 
+    /// `PUT .../mail` with the revision just read.
     fn set_mail(&self, body: &str) -> Reply {
-        self.api("PUT", &format!("/api/v1/spaces/{SPACE}/mail"), Some(body))
+        self.set_mail_of(SPACE, &self.token, body)
+    }
+
+    fn set_mail_of(&self, space: &str, token: &str, body: &str) -> Reply {
+        let path = format!("/api/v1/spaces/{space}/mail");
+        let read = self.api("GET", &path, None);
+        let revision = if read.status == 200 {
+            read.json()["revision"].to_string()
+        } else {
+            "0".to_owned()
+        };
+        let bearer = format!("Bearer {token}");
+        http(
+            self.port,
+            "PUT",
+            "localhost",
+            &path,
+            &[
+                ("Authorization", bearer.as_str()),
+                ("Content-Type", "application/json"),
+                ("If-Match", revision.as_str()),
+            ],
+            Some(body.as_bytes()),
+        )
     }
 }
 
@@ -581,11 +605,7 @@ fn g3_mail_goes_to_the_right_people() {
         Some(r#"{"name": "api-service", "type": "fastapi"}"#),
     );
     assert_eq!(reply.status, 201, "{}", reply.text());
-    let reply = w.api(
-        "PUT",
-        "/api/v1/spaces/api-service/mail",
-        Some(r#"{"on_failure": ["owner"]}"#),
-    );
+    let reply = w.set_mail_of("api-service", &w.token, r#"{"on_failure": ["owner"]}"#);
     assert_eq!(reply.status, 409, "{}", reply.text());
     assert_eq!(code(&reply), "mail.not_job");
 
@@ -613,12 +633,7 @@ fn g3_mail_goes_to_the_right_people() {
     assert_eq!(shown["mail_off"], true, "{shown}");
 
     // A collaborator may read the settings but not set them.
-    let reply = w.api_as(
-        &carl,
-        "PUT",
-        &format!("/api/v1/spaces/{SPACE}/mail"),
-        Some(r#"{"on_failure": ["owner"]}"#),
-    );
+    let reply = w.set_mail_of(SPACE, &carl, r#"{"on_failure": ["owner"]}"#);
     assert_eq!(reply.status, 403, "{}", reply.text());
     assert_eq!(code(&reply), "auth.forbidden");
 
@@ -643,6 +658,36 @@ fn g3_mail_goes_to_the_right_people() {
     let shown = w.api_as(&carl, "GET", &format!("/api/v1/spaces/{SPACE}/mail"), None);
     assert_eq!(shown.status, 200, "{}", shown.text());
     assert_eq!(shown.json()["set_by"], "admin");
+    // A change sent with a revision that is no longer the stored one is
+    // refused: it would undo the change made meanwhile. Without one, the
+    // request is refused too.
+    let stale = (shown.json()["revision"].as_i64().unwrap() - 1).to_string();
+    let bearer = format!("Bearer {}", w.token);
+    let path = format!("/api/v1/spaces/{SPACE}/mail");
+    for (if_match, status, expected) in [
+        (Some(stale.as_str()), 409, "conflict.revision"),
+        (None, 400, "request.invalid"),
+    ] {
+        let mut headers = vec![
+            ("Authorization", bearer.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+        if let Some(revision) = if_match {
+            headers.push(("If-Match", revision));
+        }
+        let reply = http(
+            w.port,
+            "PUT",
+            "localhost",
+            &path,
+            &headers,
+            Some(br#"{"on_failure": []}"#),
+        );
+        assert_eq!(reply.status, status, "{}", reply.text());
+        assert_eq!(code(&reply), expected);
+    }
+    let shown = w.api("GET", &path, None).json();
+    assert_eq!(shown["on_failure"], serde_json::json!(["owner"]), "{shown}");
 
     // A run that succeeded: four mails, one recipient each.
     let run = w.run_to_end("ok");
@@ -767,7 +812,11 @@ fn g3_mail_goes_to_the_right_people() {
     // that cannot be reached.
     let ran = w.cli(&dir, &["admin", "mail", "test", "ops@example.com"]);
     assert_eq!(ran.code, 1, "{}", ran.all());
-    assert!(ran.stdout.contains("The mail was not sent"), "{}", ran.all());
+    assert!(
+        ran.stdout.contains("The mail was not sent"),
+        "{}",
+        ran.all()
+    );
     // Not to the administrator alone.
     let reply = w.api_as(
         &carl,

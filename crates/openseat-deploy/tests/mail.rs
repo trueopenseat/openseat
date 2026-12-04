@@ -190,6 +190,18 @@ async fn script(hub: &Hub, name: &str, more: &str) -> Space {
     hub.reload(space.id).await
 }
 
+/// Sets the lists with the revision just read.
+async fn set_lists(
+    hub: &Hub,
+    space: SpaceId,
+    wanted: &SetMailSettings,
+) -> openseat_types::Result<openseat_types::api::mail::MailSettings> {
+    let revision = hub.deployer.mail_settings(space).await?.revision;
+    hub.deployer
+        .set_mail_settings(space, hub.user, revision, wanted)
+        .await
+}
+
 fn lists(success: &[&str], failure: &[&str]) -> SetMailSettings {
     SetMailSettings {
         on_success: success.iter().map(|s| (*s).to_owned()).collect(),
@@ -227,9 +239,7 @@ async fn outbox(hub: &Hub, run: RunId) -> Vec<OutboxRow> {
 async fn settings_need_mail_on_a_job_and_allowed_addresses() {
     let hub = Hub::new().await;
     let space = script(&hub, "nightly", "").await;
-    let refused = hub
-        .deployer
-        .set_mail_settings(space.id, hub.user, &lists(&["owner"], &[]))
+    let refused = set_lists(&hub, space.id, &lists(&["owner"], &[]))
         .await
         .unwrap_err();
     assert_eq!(refused.code, ErrorCode::MailNotConfigured);
@@ -237,11 +247,7 @@ async fn settings_need_mail_on_a_job_and_allowed_addresses() {
     let mail = with_mail(200, 2000).await;
     let hub = &mail.hub;
     let space = script(hub, "nightly", "").await;
-    let set = |l: SetMailSettings| {
-        let deployer = hub.deployer.clone();
-        let user = hub.user;
-        async move { deployer.set_mail_settings(space.id, user, &l).await }
-    };
+    let set = |l: SetMailSettings| async move { set_lists(hub, space.id, &l).await };
     for (list, code) in [
         (vec!["x@other.org"], ErrorCode::MailRecipientNotAllowed),
         (
@@ -286,16 +292,34 @@ async fn settings_need_mail_on_a_job_and_allowed_addresses() {
         .await
         .unwrap()
         .0;
-    let error = hub
-        .deployer
-        .set_mail_settings(service.id, hub.user, &lists(&["owner"], &[]))
+    let error = set_lists(hub, service.id, &lists(&["owner"], &[]))
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::MailNotJob);
 
+    // A change made with a revision read before another change is
+    // refused, and changes nothing.
+    let stale = view.revision;
+    set(lists(&["owner"], &["owner"])).await.unwrap();
+    let error = hub
+        .deployer
+        .set_mail_settings(space.id, hub.user, stale, &lists(&[], &["viewers"]))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ConflictRevision);
+    assert_eq!(
+        hub.deployer
+            .mail_settings(space.id)
+            .await
+            .unwrap()
+            .on_failure,
+        ["owner"]
+    );
+
     // Two empty lists remove them.
     let view = set(lists(&[], &[])).await.unwrap();
     assert!(view.on_success.is_empty() && view.set_by.is_none());
+    assert_eq!(view.revision, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -303,8 +327,7 @@ async fn the_outbox_is_written_with_the_last_end_of_a_run_only() {
     let mail = with_mail(200, 2000).await;
     let hub = &mail.hub;
     let space = script(hub, "nightly", "[job]\nretries = 1\n").await;
-    hub.deployer
-        .set_mail_settings(space.id, hub.user, &lists(&["viewers"], &["owner"]))
+    set_lists(hub, space.id, &lists(&["viewers"], &["owner"]))
         .await
         .unwrap();
 
@@ -374,8 +397,7 @@ async fn mailed_run(mail: &Mail, success: &[&str], failure: &[&str], ok: bool) -
         Ok(Some(space)) => space,
         _ => script(hub, "nightly", "").await,
     };
-    hub.deployer
-        .set_mail_settings(space.id, hub.user, &lists(success, failure))
+    set_lists(hub, space.id, &lists(success, failure))
         .await
         .unwrap();
     let behaviour = if ok {

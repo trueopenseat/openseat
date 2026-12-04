@@ -1044,6 +1044,10 @@ Departures from the specification:
   relay a mail on to another address with them (`mail.invalid`).
 - `openseat admin mail test` ends with exit code 1, not 4, when the mail
   was not sent: 4 means that the Hub cannot be reached.
+- A space's mail settings have a `revision`, `0` when none are set.
+  `PUT /api/v1/spaces/{name}/mail` takes it in `If-Match` and answers
+  `409` `conflict.revision` when it is no longer the stored one;
+  `openseat mail` sends the revision it read.
 
 ### Stage 3a, milestone 1: the scheduler
 

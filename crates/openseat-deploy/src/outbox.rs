@@ -149,15 +149,17 @@ impl<S: Store + 'static> Deployer<S> {
         self.settings_view(stored).await
     }
 
-    /// Sets the space's mail settings. The caller has checked that `actor`
-    /// owns the space.
+    /// Sets the space's mail settings, if their revision is still
+    /// `revision` (0 when none are set). The caller has checked that
+    /// `actor` owns the space.
     ///
     /// Errors: `mail.not_configured`, `mail.not_job`, `mail.invalid`,
-    /// `mail.recipient_not_allowed`.
+    /// `mail.recipient_not_allowed`, `conflict.revision`.
     pub async fn set_mail_settings(
         &self,
         space: SpaceId,
         actor: UserId,
+        revision: i64,
         wanted: &SetMailSettings,
     ) -> Result<MailSettings> {
         let Some(mail) = self.mail() else {
@@ -191,15 +193,18 @@ impl<S: Store + 'static> Deployer<S> {
         let stored = self
             .inner
             .store
-            .put_mail_settings(&SpaceMail {
-                space_id: space.id,
-                created_at: now,
-                updated_at: now,
-                revision: 1,
-                on_success,
-                on_failure,
-                set_by: Some(actor),
-            })
+            .put_mail_settings(
+                &SpaceMail {
+                    space_id: space.id,
+                    created_at: now,
+                    updated_at: now,
+                    revision: 1,
+                    on_success,
+                    on_failure,
+                    set_by: Some(actor),
+                },
+                revision,
+            )
             .await?;
         let view = self.settings_view(stored).await?;
         self.event(
@@ -224,6 +229,7 @@ impl<S: Store + 'static> Deployer<S> {
             on_success: stored.on_success,
             on_failure: stored.on_failure,
             set_by,
+            revision: stored.revision,
         })
     }
 

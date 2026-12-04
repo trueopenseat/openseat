@@ -9,12 +9,13 @@ use serde::{Deserialize, Serialize};
 /// with [`MailSettings`], with empty lists when none are set.
 pub const GET: Route = Route::new(Method::Get, "/api/v1/spaces/{name}/mail");
 
-/// `PUT /spaces/{name}/mail`. `owner`, scope `deploy`. Body
+/// `PUT /spaces/{name}/mail`. `owner`, scope `deploy`. Takes `If-Match`
+/// with the `revision` read, `0` when none are set. Body
 /// [`SetMailSettings`]; answers `200` with [`MailSettings`]. Refused with
 /// `400` `mail.invalid` or `mail.recipient_not_allowed`, `409`
-/// `mail.not_configured` or `mail.not_job`. Two empty lists remove the
-/// settings.
-pub const PUT: Route = Route::new(Method::Put, "/api/v1/spaces/{name}/mail");
+/// `mail.not_configured`, `mail.not_job` or `conflict.revision`. Two
+/// empty lists remove the settings.
+pub const PUT: Route = Route::new(Method::Put, "/api/v1/spaces/{name}/mail").with_if_match();
 
 /// `PUT /users/me/mail`. Any role, scope `deploy`. Body [`SetMailOff`];
 /// answers `200` with the caller's `User`.
@@ -39,6 +40,9 @@ pub struct MailSettings {
     /// The name of the user who set them last; null when none are set, or
     /// when that account was deleted.
     pub set_by: Option<String>,
+    /// Raised by each change; `0` when none are set. A change sends it in
+    /// `If-Match`.
+    pub revision: i64,
 }
 
 /// The body of `PUT .../mail`. A list that is absent is empty.
@@ -93,9 +97,10 @@ mod tests {
                 on_success: vec!["viewers".into(), "finance@example.com".into()],
                 on_failure: vec!["owner".into()],
                 set_by: Some("bob".into()),
+                revision: 3,
             },
             json!({"on_success": ["viewers", "finance@example.com"],
-                   "on_failure": ["owner"], "set_by": "bob"}),
+                   "on_failure": ["owner"], "set_by": "bob", "revision": 3}),
         );
         let set: SetMailSettings =
             serde_json::from_value(json!({"on_failure": ["owner"]})).unwrap();

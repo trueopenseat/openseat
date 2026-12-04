@@ -1,7 +1,7 @@
 //! Mail (stage 3a): a space's mail settings, a user's own switch, and the
 //! administrator's test mail.
 
-use super::{ApiResult, Caller, Json, Role, ok, space_for, users::user_out};
+use super::{ApiResult, Caller, IfMatch, Json, Role, ok, space_for, users::user_out};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
@@ -25,12 +25,13 @@ pub async fn put(
     State(app): State<Arc<App>>,
     caller: Caller,
     Path(name): Path<String>,
+    IfMatch(revision): IfMatch,
     Json(body): Json<SetMailSettings>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
     Ok(ok(&app
         .deployer
-        .set_mail_settings(granted.space.id, caller.user_id(), &body)
+        .set_mail_settings(granted.space.id, caller.user_id(), revision, &body)
         .await?))
 }
 

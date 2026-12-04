@@ -45,7 +45,7 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
     assert_eq!(store.mail_settings(report.id).await.unwrap(), None);
     let gone = settings(SpaceId::new(), alice.id, &["owner"], &[]);
     assert_eq!(
-        store.put_mail_settings(&gone).await.unwrap_err(),
+        store.put_mail_settings(&gone, 0).await.unwrap_err(),
         StoreError::NotFound
     );
 
@@ -55,13 +55,20 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
         &["viewers", "finance@example.com"],
         &["owner"],
     );
-    let stored = store.put_mail_settings(&first).await.unwrap().unwrap();
+    let stored = store.put_mail_settings(&first, 0).await.unwrap().unwrap();
     assert_eq!(stored.on_success, first.on_success);
     assert_eq!(stored.revision, 1);
+    // A change made with a revision that is not the stored one is refused.
+    for stale in [0, 2] {
+        assert_eq!(
+            store.put_mail_settings(&first, stale).await.unwrap_err(),
+            StoreError::Conflict
+        );
+    }
     let mut second = first.clone();
     second.on_failure = vec!["owner".into(), "collaborators".into()];
     second.updated_at = T0 + 1;
-    let stored = store.put_mail_settings(&second).await.unwrap().unwrap();
+    let stored = store.put_mail_settings(&second, 1).await.unwrap().unwrap();
     assert_eq!(stored.revision, 2);
     assert_eq!(stored.created_at, T0);
     assert_eq!(stored.on_failure, second.on_failure);
@@ -146,12 +153,12 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
 
     // Two empty lists remove the settings; the outbox stays.
     let none = settings(report.id, alice.id, &[], &[]);
-    assert_eq!(store.put_mail_settings(&none).await.unwrap(), None);
+    assert_eq!(store.put_mail_settings(&none, 2).await.unwrap(), None);
     assert_eq!(store.mail_settings(report.id).await.unwrap(), None);
     assert_eq!(store.mail_of_run(succeeded.id).await.unwrap().len(), 2);
 
     // Deleting the space takes its settings, outbox and counts.
-    store.put_mail_settings(&first).await.unwrap();
+    store.put_mail_settings(&first, 0).await.unwrap();
     store
         .add_mail_count(Some(report.id), T0, 1, 0)
         .await
