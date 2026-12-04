@@ -20,6 +20,7 @@ pub mod identities;
 pub mod instances;
 pub mod integrations;
 pub mod logs;
+pub mod mail;
 pub mod meta;
 pub mod runs;
 pub mod schedules;
@@ -814,6 +815,11 @@ pub const ROUTES: &[Route] = &[
     schedules::DELETE,
     schedules::PAUSE,
     schedules::RESUME,
+    // Stage 3a.2.
+    mail::GET,
+    mail::PUT,
+    mail::ME,
+    mail::TEST,
 ];
 
 #[cfg(test)]
@@ -859,7 +865,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 76);
+        assert_eq!(ROUTES.len(), 80);
     }
 
     #[test]

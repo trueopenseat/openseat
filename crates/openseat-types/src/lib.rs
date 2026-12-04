@@ -11,6 +11,7 @@ pub mod error;
 pub mod event;
 pub mod helper_protocol;
 pub mod id;
+pub mod mail;
 pub mod paths;
 pub mod plan;
 pub mod ports;

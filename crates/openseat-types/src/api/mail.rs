@@ -1,0 +1,118 @@
+//! Mail (stage 3a): whom a space's runs are mailed to, a user's own
+//! switch, and the administrator's test mail.
+
+use super::{Method, Route, path};
+use crate::id::SpaceName;
+use serde::{Deserialize, Serialize};
+
+/// `GET /spaces/{name}/mail`. `collaborator`, scope `read`. Answers `200`
+/// with [`MailSettings`], with empty lists when none are set.
+pub const GET: Route = Route::new(Method::Get, "/api/v1/spaces/{name}/mail");
+
+/// `PUT /spaces/{name}/mail`. `owner`, scope `deploy`. Body
+/// [`SetMailSettings`]; answers `200` with [`MailSettings`]. Refused with
+/// `400` `mail.invalid` or `mail.recipient_not_allowed`, `409`
+/// `mail.not_configured` or `mail.not_job`. Two empty lists remove the
+/// settings.
+pub const PUT: Route = Route::new(Method::Put, "/api/v1/spaces/{name}/mail");
+
+/// `PUT /users/me/mail`. Any role, scope `deploy`. Body [`SetMailOff`];
+/// answers `200` with the caller's `User`.
+pub const ME: Route = Route::new(Method::Put, "/api/v1/users/me/mail");
+
+/// `POST /admin/mail/test`. `admin`. Body [`TestMail`]; answers `200` with
+/// [`TestMailResult`], or `409` `mail.not_configured`.
+pub const TEST: Route = Route::new(Method::Post, "/api/v1/admin/mail/test");
+
+pub fn mail_path(space: &SpaceName) -> String {
+    path(&GET, &[space.as_str()])
+}
+
+/// A space's mail settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailSettings {
+    /// Whom a run that succeeded is mailed to: `owner`, `collaborators`,
+    /// `viewers` or addresses.
+    pub on_success: Vec<String>,
+    /// Whom a run that failed, timed out or was lost is mailed to.
+    pub on_failure: Vec<String>,
+    /// The name of the user who set them last; null when none are set, or
+    /// when that account was deleted.
+    pub set_by: Option<String>,
+}
+
+/// The body of `PUT .../mail`. A list that is absent is empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetMailSettings {
+    #[serde(default)]
+    pub on_success: Vec<String>,
+    #[serde(default)]
+    pub on_failure: Vec<String>,
+}
+
+/// The body of `PUT /users/me/mail`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetMailOff {
+    /// True: the Hub sends this user no mail at all.
+    pub off: bool,
+}
+
+/// The body of `POST /admin/mail/test`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestMail {
+    /// One plain address.
+    pub to: String,
+}
+
+/// What became of a test mail.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestMailResult {
+    /// Whether the server accepted the mail.
+    pub accepted: bool,
+    /// The server's answer when it accepted the mail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// What went wrong when it did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::*;
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mail_shapes_round_trip() {
+        round_trip(
+            &MailSettings {
+                on_success: vec!["viewers".into(), "finance@example.com".into()],
+                on_failure: vec!["owner".into()],
+                set_by: Some("bob".into()),
+            },
+            json!({"on_success": ["viewers", "finance@example.com"],
+                   "on_failure": ["owner"], "set_by": "bob"}),
+        );
+        let set: SetMailSettings = serde_json::from_value(json!({"on_failure": ["owner"]})).unwrap();
+        assert!(set.on_success.is_empty());
+        refuses_unknown::<SetMailSettings>(json!({"on_success": []}));
+        refuses_unknown::<SetMailOff>(json!({"off": true}));
+        refuses_unknown::<TestMail>(json!({"to": "a@example.com"}));
+        round_trip(
+            &TestMailResult {
+                accepted: false,
+                answer: None,
+                error: Some("connection refused".into()),
+            },
+            json!({"accepted": false, "error": "connection refused"}),
+        );
+        assert_eq!(
+            mail_path(&"sales-report".parse().unwrap()),
+            "/api/v1/spaces/sales-report/mail"
+        );
+    }
+}
