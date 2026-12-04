@@ -254,7 +254,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         client_addr: IpAddr,
     ) -> Result<SignIn> {
         let user = self.verified_user(username, password, client_addr).await?;
-        let signed_in = self.create_session(user).await?;
+        let signed_in = self.create_session(user, true).await?;
         let mut event =
             Event::new("sign_in.succeeded", self.now()).actor(signed_in.user.id, Some(client_addr));
         event.detail = serde_json::json!({ "user": signed_in.user.name, "by": "password" });
@@ -263,7 +263,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
     }
 
     /// Starts a sign-in session for an account that has proved who it is.
-    pub(crate) async fn create_session(&self, user: User) -> Result<SignIn> {
+    ///
+    /// `proved_now` says whether the person proved who they are just now:
+    /// by a password, or at a provider that says so. A provider that signs
+    /// a person in from its own older session proves less, and the session
+    /// then has no time of sign-in, so that what needs a recent one asks
+    /// for it.
+    pub(crate) async fn create_session(&self, user: User, proved_now: bool) -> Result<SignIn> {
         let now = self.now();
         let value = random_value()?;
         let session = Session {
@@ -275,8 +281,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             value_hash: openseat_secrets::token_hash(&value),
             expires_at: session_expiry(now, now, self.session_max()),
             last_seen_at: now,
-            // Every session is made by a sign-in, just now.
-            signed_in_at: Some(now),
+            signed_in_at: proved_now.then_some(now),
         };
         self.inner
             .store

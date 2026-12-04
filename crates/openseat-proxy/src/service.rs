@@ -41,6 +41,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 use tracing::Instrument;
 
+/// How many different pieces of the shape of a Connect key one request's
+/// `Authorization` may hold and still be passed to the application.
+const MAX_CHECKED_KEYS: usize = 4;
+
 /// What the listener knows about the connection a request came on.
 #[derive(Clone, Debug)]
 pub struct ConnInfo {
@@ -749,10 +753,9 @@ impl ProxyService {
         }
 
         // Which `Authorization` the application gets: its own when the
-        // caller sent the Hub token apart, or when the space passes it.
-        let authorization = if alt_present {
-            rewrite::AuthorizationRule::Application
-        } else if route.pass_authorization {
+        // caller sent the Hub token apart, or when the space passes it. A
+        // key the Hub knows is removed in both cases.
+        let authorization = if alt_present || route.pass_authorization {
             self.passed_authorization(request.headers()).await
         } else {
             rewrite::AuthorizationRule::Hub
@@ -1180,15 +1183,27 @@ impl ProxyService {
     /// the application's, unless a piece of shape of a Connect key is one
     /// the Hub knows, in any state, or cannot be checked. Only such pieces
     /// are looked up. A Hub credential is removed by the rule itself.
+    ///
+    /// At most [`MAX_CHECKED_KEYS`] different pieces are looked up, so that
+    /// one request cannot cost many reads; a header with more is removed.
     async fn passed_authorization(&self, headers: &http::HeaderMap) -> rewrite::AuthorizationRule {
+        let mut shaped: Vec<&str> = Vec::new();
         for value in headers.get_all(AUTHORIZATION) {
             if rewrite::has_hub_credential(value.as_bytes()) {
                 return rewrite::AuthorizationRule::Application;
             }
             for piece in rewrite::connect_shaped(value.as_bytes()) {
-                if self.inner.access.connect_key_known(piece).await != Some(false) {
-                    return rewrite::AuthorizationRule::Remove;
+                if !shaped.contains(&piece) {
+                    if shaped.len() == MAX_CHECKED_KEYS {
+                        return rewrite::AuthorizationRule::Remove;
+                    }
+                    shaped.push(piece);
                 }
+            }
+        }
+        for piece in shaped {
+            if self.inner.access.connect_key_known(piece).await != Some(false) {
+                return rewrite::AuthorizationRule::Remove;
             }
         }
         rewrite::AuthorizationRule::Application

@@ -422,7 +422,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 let user = self
                     .account_of(provider, &identity, callback.client_addr)
                     .await?;
-                let sign_in = self.create_session(user).await?;
+                let proved_now = signed_in_just_now(identity.auth_time, now);
+                let sign_in = self.create_session(user, proved_now).await?;
                 let mut event = Event::new("sign_in.succeeded", self.now())
                     .actor(sign_in.user.id, Some(callback.client_addr));
                 event.detail = json!({ "user": sign_in.user.name, "by": provider.id() });
