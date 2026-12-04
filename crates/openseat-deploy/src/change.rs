@@ -985,6 +985,8 @@ impl<S: Store + 'static> Deployer<S> {
                     ),
                 )
             })?;
+        // The next push would undo the rollback.
+        self.follow_superseded(space_id, user).await?;
         self.begin_change(
             space_id,
             user,

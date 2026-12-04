@@ -20,6 +20,12 @@
 //! given up. When mails of a run were given up, one `mail.send_failed`
 //! event names the space, the run and how many, and no address.
 //!
+//! A mail to a source owner about a commit that following gave up on
+//! (`follow_failed`, stage 3a) is one row with no run. It goes only to a
+//! person who is still the owner or a collaborator of the space and has
+//! not switched mail off. It is exempt from the space's limit, counts
+//! against the Hub's, and is tried again as a mail about a run is.
+//!
 //! The Hub hands the deployer the sender, the recipients and the text of a
 //! mail ([`MailParts`]); this crate depends on none of their crates.
 
@@ -31,7 +37,8 @@ use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{RunId, SpaceId, UserId};
 use openseat_types::mail::{
-    Address, Entry, MailFacts, MailMessage, MailReason, MailResult, MailRole, check_list,
+    Address, Entry, FollowMailFacts, MailFacts, MailMessage, MailReason, MailResult, MailRole,
+    check_list,
 };
 use openseat_types::ports::{MailSender, Recipients};
 use serde_json::json;
@@ -42,12 +49,17 @@ use std::sync::atomic::Ordering;
 /// Writes the text of one mail. The Hub passes `openseat_mail::compose`.
 pub type Compose = Arc<dyn Fn(&MailFacts) -> MailMessage + Send + Sync>;
 
+/// Writes the text of a mail about a commit that following gave up on.
+/// The Hub passes `openseat_mail::compose_follow_failed`.
+pub type ComposeFollow = Arc<dyn Fn(&FollowMailFacts) -> MailMessage + Send + Sync>;
+
 /// What mail needs from the Hub. Without it, mail is off: nothing goes to
 /// the outbox and settings are refused with `mail.not_configured`.
 pub struct MailParts {
     pub sender: Arc<dyn MailSender>,
     pub recipients: Arc<dyn Recipients>,
     pub compose: Compose,
+    pub compose_follow: ComposeFollow,
     /// `server.hub_host`, for the subject.
     pub hub_host: String,
     /// `email.allowed_domains`.
@@ -271,15 +283,21 @@ impl<S: Store + 'static> Deployer<S> {
         let rows = self.inner.store.due_mail(started, BATCH).await?;
         // The rows of each run, in the order the runs came.
         let mut runs: Vec<(RunId, Vec<OutboxRow>)> = Vec::new();
+        // The rows about commits that following gave up on.
+        let mut follows: Vec<OutboxRow> = Vec::new();
         for row in rows {
-            match runs.iter_mut().find(|(id, _)| *id == row.run_id) {
+            let Some(run) = row.run_id else {
+                follows.push(row);
+                continue;
+            };
+            match runs.iter_mut().find(|(id, _)| *id == run) {
                 Some((_, list)) => list.push(row),
-                None => runs.push((row.run_id, vec![row])),
+                None => runs.push((run, vec![row])),
             }
         }
         // Set once the server could not be reached: the rest wait.
         let mut server_down = false;
-        let mut dropped: BTreeMap<SpaceId, (RunId, i64)> = BTreeMap::new();
+        let mut dropped: BTreeMap<SpaceId, (Option<RunId>, i64)> = BTreeMap::new();
         for (run, rows) in runs {
             if self.now() - started > LOOK_BUDGET {
                 break;
@@ -298,6 +316,18 @@ impl<S: Store + 'static> Deployer<S> {
                 tracing::warn!(%run, "the mail of a run could not be dealt with: {e}");
             }
         }
+        for row in follows {
+            if self.now() - started > LOOK_BUDGET {
+                break;
+            }
+            let space = row.space_id;
+            if let Err(e) = self
+                .mail_follow(&mail, row, &mut server_down, &mut dropped, &mut report)
+                .await
+            {
+                tracing::warn!(%space, "a mail about a followed commit could not be dealt with: {e}");
+            }
+        }
         // One event per space and hour, from the look that first dropped.
         let hour = hour_of(started);
         for (space, (run, count)) in dropped {
@@ -312,7 +342,11 @@ impl<S: Store + 'static> Deployer<S> {
                     space,
                     None,
                     None,
-                    json!({ "run": run.to_string(), "dropped": count, "hour": hour }),
+                    json!({
+                        "run": run.map(|r| r.to_string()),
+                        "dropped": count,
+                        "hour": hour,
+                    }),
                 );
             }
         }
@@ -326,7 +360,7 @@ impl<S: Store + 'static> Deployer<S> {
         run: RunId,
         mut rows: Vec<OutboxRow>,
         server_down: &mut bool,
-        dropped: &mut BTreeMap<SpaceId, (RunId, i64)>,
+        dropped: &mut BTreeMap<SpaceId, (Option<RunId>, i64)>,
         report: &mut OutboxReport,
     ) -> Result<()> {
         let store = &self.inner.store;
@@ -378,7 +412,7 @@ impl<S: Store + 'static> Deployer<S> {
                         || dropped.contains_key(&space.id));
                 if over_hub || over_space {
                     done.insert(key);
-                    dropped.entry(space.id).or_insert((run, 0)).1 += 1;
+                    dropped.entry(space.id).or_insert((Some(run), 0)).1 += 1;
                     report.dropped += 1;
                     continue;
                 }
@@ -473,6 +507,117 @@ impl<S: Store + 'static> Deployer<S> {
                 None,
                 json!({ "run": run.to_string(), "given_up": given_up }),
             );
+        }
+        Ok(())
+    }
+
+    /// Deals with one row about a commit that following gave up on.
+    async fn mail_follow(
+        &self,
+        mail: &MailParts,
+        row: OutboxRow,
+        server_down: &mut bool,
+        dropped: &mut BTreeMap<SpaceId, (Option<RunId>, i64)>,
+        report: &mut OutboxReport,
+    ) -> Result<()> {
+        let store = &self.inner.store;
+        let Some(space) = store.space(row.space_id).await? else {
+            return Ok(store.delete_mail(&[row.id]).await?);
+        };
+        // The source owner, if they are still the space's owner or one of
+        // its collaborators, and want mail.
+        let owner: Option<UserId> = row.entry.parse().ok();
+        let mut to = None;
+        for role in [MailRole::Owner, MailRole::Collaborators] {
+            let found = mail.recipients.resolve(space.id, role).await?;
+            if let Some(found) = found.into_iter().find(|r| Some(r.user) == owner) {
+                to = Some(found.address);
+                break;
+            }
+        }
+        let Some(to) = to else {
+            return Ok(store.delete_mail(&[row.id]).await?);
+        };
+        let commit = row.commit.clone().unwrap_or_default();
+        let now = self.now();
+        let given_up = |report: &mut OutboxReport| {
+            report.given_up += 1;
+            self.event(
+                "mail.send_failed",
+                space.id,
+                None,
+                None,
+                json!({ "run": null, "commit": commit, "given_up": 1 }),
+            );
+        };
+        if now - row.created_at >= GIVE_UP_AFTER {
+            given_up(report);
+            return Ok(store.delete_mail(&[row.id]).await?);
+        }
+        if *server_down {
+            report.postponed += 1;
+            return Ok(());
+        }
+        let hour = hour_of(now);
+        if store.mail_count(None, hour).await?.sent >= i64::from(mail.per_hour) {
+            dropped.entry(space.id).or_insert((None, 0)).1 += 1;
+            report.dropped += 1;
+            return Ok(store.delete_mail(&[row.id]).await?);
+        }
+        // What the deployment fetched, or else the source as it is.
+        let fetched = match row.deployment_id {
+            Some(id) => store.deployment_source(id).await?,
+            None => None,
+        };
+        let (repository, git_ref) = match fetched {
+            Some(fetched) => (fetched.repository, fetched.git_ref),
+            None => match store.source(space.id).await? {
+                Some(source) => (source.repository, source.git_ref),
+                None => (String::new(), String::new()),
+            },
+        };
+        let facts = FollowMailFacts {
+            hub_host: mail.hub_host.clone(),
+            space: space.name.to_string(),
+            title: space.title.clone(),
+            repository,
+            git_ref,
+            commit: commit.clone(),
+            reason: row
+                .reason
+                .map_or("deploy.failed", |c| c.as_str())
+                .to_owned(),
+            deployment: row.deployment_id,
+            to,
+        };
+        let message = (mail.compose_follow)(&facts);
+        match mail.sender.send(&message).await {
+            Ok(_) => {
+                report.sent += 1;
+                store.add_mail_count(None, hour, 1, 0).await?;
+                store.delete_mail(&[row.id]).await?;
+            }
+            Err(error) if error.for_good => {
+                tracing::warn!(
+                    space = %space.name,
+                    "the mail server refused a mail about a followed commit for good: {}",
+                    error.message
+                );
+                given_up(report);
+                store.delete_mail(&[row.id]).await?;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    space = %space.name,
+                    "a mail about a followed commit could not be sent now: {}", error.message
+                );
+                *server_down |= error.server;
+                let attempts = row.attempts + 1;
+                store
+                    .postpone_mail(&[row.id], attempts, now + backoff(attempts), &[], 0)
+                    .await?;
+                report.postponed += 1;
+            }
         }
         Ok(())
     }

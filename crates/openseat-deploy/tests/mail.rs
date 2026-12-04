@@ -156,6 +156,7 @@ async fn with_mail(per_space: u32, per_hour: u32) -> Mail {
         sender: sender.clone(),
         recipients: recipients.clone(),
         compose,
+        compose_follow: Arc::new(openseat_mail_stand_in),
         hub_host: "hub.example.com".into(),
         allowed_domains: vec!["example.com".into()],
         per_space_per_hour: per_space,
@@ -166,6 +167,14 @@ async fn with_mail(per_space: u32, per_hour: u32) -> Mail {
         sender,
         recipients,
         facts,
+    }
+}
+
+fn openseat_mail_stand_in(f: &openseat_types::mail::FollowMailFacts) -> MailMessage {
+    MailMessage {
+        to: f.to.clone(),
+        subject: format!("{}: commit {}", f.space, f.commit),
+        body: String::new(),
     }
 }
 
@@ -455,6 +464,7 @@ async fn a_listed_address_whose_domain_was_removed_is_not_mailed() {
             subject: String::new(),
             body: String::new(),
         }),
+        compose_follow: Arc::new(openseat_mail_stand_in),
         hub_host: "hub.example.com".into(),
         allowed_domains: vec!["example.org".into()],
         per_space_per_hour: 200,

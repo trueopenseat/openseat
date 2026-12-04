@@ -19,7 +19,9 @@ use openseat_store::model::{
     Space, SpaceKind, Version,
 };
 use openseat_store::repo::{Store, StoreError};
-use openseat_types::api::deployments::{DeploymentState as ApiState, PhaseStatus};
+use openseat_types::api::deployments::{
+    DeploymentState as ApiState, DeploymentTrigger, PhaseStatus,
+};
 use openseat_types::api::runs::RunTrigger;
 use openseat_types::api::{ErrorBody, LogStream, Phase};
 use openseat_types::error::{Error, ErrorCode, Result};
@@ -278,6 +280,24 @@ impl<S: Store + 'static> Deployer<S> {
         wait: bool,
         source: Option<openseat_store::model::DeploymentSource>,
     ) -> Result<Deployment> {
+        self.create_deployment_with(space_id, bundle_id, user, wait, source, Default::default())
+            .await
+    }
+
+    /// [`Deployer::create_deployment_from`] with what started it. A
+    /// deployment of an upload stops the space's following
+    /// (`superseded`). One that following started is created only while
+    /// the source is still followed by `user` with this commit as the one
+    /// tried; otherwise `source.changed`.
+    pub(crate) async fn create_deployment_with(
+        &self,
+        space_id: SpaceId,
+        bundle_id: BundleId,
+        user: UserId,
+        wait: bool,
+        source: Option<openseat_store::model::DeploymentSource>,
+        trigger: DeploymentTrigger,
+    ) -> Result<Deployment> {
         let inner = &self.inner;
         let space = self.space(space_id).await?;
         let bundle = inner
@@ -326,15 +346,32 @@ impl<S: Store + 'static> Deployer<S> {
                 node_id: inner.config.node_id.clone(),
                 run_id: None,
                 source: source.clone(),
+                trigger,
             };
             match inner.store.lock_space(&row).await {
                 Ok(()) => break inner.store.deployment(row.id).await?.unwrap_or(row),
                 Err(StoreError::InProgress) if wait && inner.clock.now() < deadline => {
                     self.wait_for_space(space_id).await;
                 }
+                Err(StoreError::Conflict) if trigger == DeploymentTrigger::Follow => {
+                    return Err(Error::new(
+                        ErrorCode::SourceChanged,
+                        format!(
+                            "space `{}` no longer follows its source with this commit",
+                            space.name
+                        ),
+                    ));
+                }
                 Err(e) => return Err(e.into()),
             }
         };
+        if row.source.is_none()
+            && let Err(e) = self.follow_superseded(space_id, user).await
+        {
+            // The deployment goes ahead; following may undo it at the
+            // next push.
+            tracing::warn!(space = %space.name, "following could not be stopped: {e}");
+        }
 
         let log = match inner.logs.open(row.id) {
             Ok(log) => log,
@@ -548,6 +585,11 @@ impl<S: Store + 'static> Deployer<S> {
             }
         };
 
+        let failed = error.as_ref().map(|body| {
+            let mut e = Error::new(body.code, body.message.clone());
+            e.fault = body.fault;
+            e
+        });
         let expected = run.row.state;
         let mut last = run.row.clone();
         last.state = state;
@@ -601,6 +643,9 @@ impl<S: Store + 'static> Deployer<S> {
             }),
         );
         run.log.result(api_state(state), error);
+        if let Some(failed) = failed {
+            self.source_deployment_failed(&run.row, &failed).await;
+        }
         if state == DeploymentState::Succeeded {
             // Versions beyond `versions_kept` go now, not an hour later.
             let _ = self.prune_versions(run.row.space_id).await;
@@ -662,6 +707,14 @@ impl<S: Store + 'static> Deployer<S> {
             async { Ok(gate.lock().await) },
         )
         .await?;
+        // A rollback, an upload or a change of the source that came first
+        // wins over following.
+        if run.row.trigger == DeploymentTrigger::Follow && !self.still_followed(&run.row).await? {
+            return Err(Error::new(
+                ErrorCode::DeployCancelled,
+                "the space no longer follows its source with this commit; nothing was changed",
+            ));
+        }
         let started = self.start(run, &planned, &restored).await?;
 
         self.enter(run, DeploymentState::Activating).await?;
@@ -1195,9 +1248,13 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// A deployment by the space's owner puts its state in place (B13).
     /// A deployment from a source counts as the owner's only if the owner
-    /// also set the source.
+    /// also set the source. One that following started never counts: its
+    /// code was put in place by whoever pushed (C14).
     async fn record_approval(&self, row: &Deployment) {
         let inner = &self.inner;
+        if row.trigger == DeploymentTrigger::Follow {
+            return;
+        }
         let Ok(space) = self.space(row.space_id).await else {
             return;
         };

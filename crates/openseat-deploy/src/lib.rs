@@ -16,6 +16,7 @@
 //! * [`scheduler`]: schedules, and the loop that starts their firings.
 //! * [`output`]: what a run published, and what a space serves.
 //! * [`outbox`]: mail about runs, and a space's mail settings.
+//! * [`follower`]: following a branch of a space's Git source.
 //! * [`retention`]: the hourly clean-up, and deleting a space.
 //!
 //! At start the Hub calls [`Deployer::recover`], then
@@ -28,6 +29,7 @@ pub mod change;
 pub mod config;
 pub mod deploy_log;
 pub mod deployment;
+pub mod follower;
 pub mod outbox;
 pub mod output;
 pub mod retention;
@@ -44,7 +46,8 @@ pub use config::{
 };
 pub use deploy_log::{DeployLog, DeployLogs, LogFollower, LogRecord};
 pub use deployment::{RecoveryReport, StartupSpecs};
-pub use outbox::{Compose, MailParts, OutboxReport};
+pub use follower::{FollowParts, FollowReport};
+pub use outbox::{Compose, ComposeFollow, MailParts, OutboxReport};
 pub use output::OutputIndex;
 pub use retention::RetentionReport;
 pub use runner::{JobStatus, ResumeReport, SweepReport};
@@ -234,6 +237,11 @@ pub(crate) struct Inner<S> {
     pub(crate) mail: std::sync::OnceLock<Arc<outbox::MailParts>>,
     /// Set once the task that sends mail was started.
     pub(crate) outbox_started: std::sync::atomic::AtomicBool,
+    /// Set when following is on.
+    pub(crate) follow: std::sync::OnceLock<Arc<follower::FollowParts>>,
+    /// Set once the task that polls followed sources was started.
+    pub(crate) follow_started: std::sync::atomic::AtomicBool,
+    pub(crate) follow_state: Mutex<follower::FollowState>,
 }
 
 /// Deployments, changes and retention for one Hub. Cheap to clone.
@@ -284,6 +292,9 @@ impl<S: Store + 'static> Deployer<S> {
                 scheduler_started: std::sync::atomic::AtomicBool::new(false),
                 mail: std::sync::OnceLock::new(),
                 outbox_started: std::sync::atomic::AtomicBool::new(false),
+                follow: std::sync::OnceLock::new(),
+                follow_started: std::sync::atomic::AtomicBool::new(false),
+                follow_state: Mutex::new(follower::FollowState::default()),
             }),
         }
     }
