@@ -1058,6 +1058,12 @@ Departures from the design, where it was silent or simpler was safer:
   itself a service. A deployment that fails before a typeless space has a
   type is counted with the content type `none` in the metrics.
 - `/auth/spaces/<id>` reads only the end of the newest deployment's log.
+- The `convert` phase: a path in the archive's description that cannot be
+  in a bundle, and a link named among the files kept, refuse the archive
+  with `deploy.bundle_rejected` and a message for the publisher, instead of
+  `deploy.interrupted` or an internal error. A conversion that takes too
+  long fails with the new code `foreign.convert_timeout`, not
+  `plan.script_limit`.
 
 ### Stage 3a, milestone 3: following a branch
 

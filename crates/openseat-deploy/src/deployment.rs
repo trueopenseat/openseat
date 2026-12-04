@@ -824,9 +824,14 @@ impl<S: Store + 'static> Deployer<S> {
                 timeouts.plan,
                 || {
                     Error::new(
-                        ErrorCode::PlanScriptLimit,
-                        "converting the archive took too long and was given up; deploy again, \
-                         and tell the operator if it happens every time",
+                        ErrorCode::ForeignConvertTimeout,
+                        format!(
+                            "converting the archive took longer than {} seconds and was given \
+                             up; the archive is still held. Leave out files the content does \
+                             not need and publish again; if a small archive takes this long, \
+                             tell the operator",
+                            timeouts.plan.as_secs()
+                        ),
                     )
                 },
                 self.convert(&space, held, &run.log),

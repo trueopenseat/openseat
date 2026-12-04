@@ -1153,6 +1153,17 @@ when a deployment has used it, when another is uploaded in its place, and
 an hour after its upload. Only the person who uploaded it may deploy it.
 Upload the archive again and deploy the new one.
 
+### `foreign.convert_timeout`
+
+HTTP none. Fault: bundle.
+
+The `convert` phase of a deployment took longer than the time a plan may
+take (60 seconds by default) and was given up. The held archive is kept,
+so the deployment can be started again without an upload within its hour.
+A large archive takes longest: leave out files the content does not need
+and publish again. If a small archive takes this long, the operator looks
+at the host's load.
+
 ### `connect.manifest_invalid`
 
 HTTP none. Fault: bundle.

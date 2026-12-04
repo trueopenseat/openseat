@@ -169,6 +169,7 @@ codes! {
     SpaceExternalNameTaken => "space.external_name_taken", Some(409), Caller;
     ForeignFormatUnknown => "foreign.format_unknown", Some(400), Caller;
     ForeignNotHeld => "foreign.not_held", Some(404), Caller;
+    ForeignConvertTimeout => "foreign.convert_timeout", None, Bundle;
     // The errors of a deployment's `convert` phase (stage 3b).
     ConnectManifestInvalid => "connect.manifest_invalid", None, Bundle;
     ConnectModeUnsupported => "connect.mode_unsupported", None, Bundle;
@@ -258,7 +259,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 107);
+        assert_eq!(seen.len(), 108);
     }
 
     #[test]

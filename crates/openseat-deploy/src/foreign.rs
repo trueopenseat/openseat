@@ -447,18 +447,31 @@ impl<S: Store + 'static> Deployer<S> {
     }
 }
 
+/// The refusal of a path a converter named that cannot be in a bundle.
+/// Such a path comes from the archive's own description of its files.
+fn unusable_path(path: &str, detail: Option<serde_json::Value>) -> Error {
+    let error = Error::new(
+        ErrorCode::DeployBundleRejected,
+        format!(
+            "the archive's list of files (for Connect, `files` in manifest.json) names `{}`, \
+             which cannot be in a bundle: name only files inside the content's directory, \
+             without `..` or a leading `/`, and publish again",
+            path.escape_default()
+        ),
+    );
+    match detail {
+        Some(detail) => error.with_detail(detail),
+        None => error.with_detail(BundleRejection::PathTraversal),
+    }
+}
+
 /// A path a converter named: relative, without `..`, written as the
 /// bundle writes it.
 fn checked_path(path: &str) -> Result<String> {
-    let parts = components(path.as_bytes()).map_err(|e| {
-        Error::new(
-            ErrorCode::DeployInterrupted,
-            format!("the converter named an unusable path: {}", e.message),
-        )
-    })?;
+    let parts = components(path.as_bytes()).map_err(|e| unusable_path(path, e.detail))?;
     let joined = parts.join("/");
     if joined.is_empty() {
-        return Err(internal("the converter named an empty path"));
+        return Err(unusable_path(path, None));
     }
     Ok(joined)
 }
@@ -588,6 +601,20 @@ fn assemble(
             continue;
         }
         let Some(entry) = facts.files().iter().find(|f| f.path == path) else {
+            // Links are not kept in a converted bundle (nor anything else
+            // that is no plain file); naming one refuses the archive.
+            let is_link =
+                fs::symlink_metadata(source.join(&path)).is_ok_and(|m| m.file_type().is_symlink());
+            if is_link {
+                return Err(Error::new(
+                    ErrorCode::DeployBundleRejected,
+                    format!(
+                        "the archive's `{}` is a link, and a converted bundle keeps no links. \
+                         Put the file itself in its place and publish again",
+                        path.escape_default()
+                    ),
+                ));
+            }
             return Err(internal(format!(
                 "the converter kept `{}`, which is not a file of the archive",
                 path.escape_default()
@@ -757,6 +784,32 @@ mod tests {
     }
 
     #[test]
+    fn keeping_a_link_refuses_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = crate::bundle::testing::Tar::new()
+            .file_mode("run.sh", 0o755, b"echo hi\n")
+            .file("data.csv", b"1,2\n")
+            .link("latest.csv", "data.csv")
+            .gz();
+        let held = dir.path().join("held.tar.gz");
+        fs::write(&held, bytes).unwrap();
+        let mut keeps_link = conversion();
+        keeps_link.add_files = Vec::new();
+        keeps_link.keep_files = vec!["run.sh".into(), "latest.csv".into()];
+        let error = assemble(
+            &held,
+            &dir.path().join("work"),
+            &limits(),
+            "sales",
+            &Fixed(keeps_link),
+            |_| true,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::DeployBundleRejected, "{error:?}");
+        assert!(error.message.contains("latest.csv"), "{error:?}");
+    }
+
+    #[test]
     fn a_description_that_reaches_outside_or_needs_a_resolution_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let held = archive(dir.path());
@@ -775,7 +828,12 @@ mod tests {
         };
         let mut outside = conversion();
         outside.keep_files = vec!["../etc/passwd".into()];
-        assert!(refused(outside).message.contains(".."));
+        let error = refused(outside);
+        assert_eq!(error.code, ErrorCode::DeployBundleRejected, "{error:?}");
+        assert!(error.message.contains(".."));
+        let mut empty = conversion();
+        empty.add_files = vec![("./".into(), b"x".to_vec())];
+        assert_eq!(refused(empty).code, ErrorCode::DeployBundleRejected);
         let mut absent = conversion();
         absent.keep_files = vec!["nowhere.txt".into()];
         assert!(refused(absent).message.contains("nowhere.txt"));
