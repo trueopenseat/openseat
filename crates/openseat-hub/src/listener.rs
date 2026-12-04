@@ -13,7 +13,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use openseat_proxy::resolve::normalize_host;
-use openseat_proxy::{ConnInfo, Guarded, ProxyService};
+use openseat_proxy::{ConnInfo, FramingWatch, Guarded, ProxyService};
 use openseat_telemetry::request_id;
 use openseat_types::api::meta::ContentMode;
 use openseat_types::config::HubConfig;
@@ -21,6 +21,7 @@ use openseat_types::{Error, ErrorCode};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -45,6 +46,53 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// sends, and for how long. See [`Lingering`].
 pub const LINGER_BYTES: u64 = 64 * 1024 * 1024;
 pub const LINGER_TIME: Duration = Duration::from_secs(10);
+/// The most connections that linger at once, in the whole Hub. Beyond it
+/// a connection is closed at once.
+pub const LINGER_MAX: usize = 256;
+/// The buffer one lingering connection reads into.
+const LINGER_BUFFER: usize = 8 * 1024;
+
+/// The connections that linger now, and the most that may.
+#[derive(Debug)]
+pub struct LingerPlaces {
+    open: AtomicUsize,
+    max: usize,
+}
+
+/// One lingering connection's place. Dropping it gives the place back.
+struct LingerPlace(&'static LingerPlaces);
+
+impl LingerPlaces {
+    pub const fn new(max: usize) -> Self {
+        Self {
+            open: AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    /// How many connections linger now.
+    pub fn open(&self) -> usize {
+        self.open.load(Ordering::SeqCst)
+    }
+
+    fn take(&'static self) -> Option<LingerPlace> {
+        self.open
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < self.max).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| LingerPlace(self))
+    }
+}
+
+impl Drop for LingerPlace {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The places of the Hub's connections.
+static LINGERING: LingerPlaces = LingerPlaces::new(LINGER_MAX);
 
 /// What serves every connection.
 pub struct Server {
@@ -455,17 +503,30 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 /// still sends is read and dropped on a task of its own, at most
 /// [`LINGER_BYTES`] for at most [`LINGER_TIME`], before the socket is
 /// closed.
+///
+/// Only a connection closed in the middle of a request body lingers: the
+/// framing guard, which reads every byte before the library does, knows
+/// where the requests end ([`FramingWatch::in_body`]). An idle connection,
+/// or one whose bodies were read, is closed at once, and so is one that
+/// was upgraded (a WebSocket), which no longer carries HTTP. At most
+/// [`LINGER_MAX`] connections linger at once; beyond, one is closed at
+/// once. The buffer is allocated only when lingering begins.
 struct Lingering<I: AsyncRead + Unpin + Send + 'static> {
     io: Option<I>,
     /// Whether the sending side was shut.
     shut: bool,
+    /// What the framing guard of the connection has seen.
+    watch: FramingWatch,
+    places: &'static LingerPlaces,
 }
 
 impl<I: AsyncRead + Unpin + Send + 'static> Lingering<I> {
-    fn new(io: I) -> Self {
+    fn new(io: I, watch: FramingWatch, places: &'static LingerPlaces) -> Self {
         Self {
             io: Some(io),
             shut: false,
+            watch,
+            places,
         }
     }
 
@@ -544,12 +605,20 @@ impl<I: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for Lingerin
 impl<I: AsyncRead + Unpin + Send + 'static> Drop for Lingering<I> {
     fn drop(&mut self) {
         let Some(io) = self.io.take() else { return };
-        if !self.shut {
+        if !self.shut || self.watch.is_opaque() || !self.watch.in_body() {
             return;
         }
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(linger(io));
-        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        // Without a place, the socket is closed here.
+        let Some(place) = self.places.take() else {
+            return;
+        };
+        runtime.spawn(async move {
+            let _place = place;
+            linger(io).await;
+        });
     }
 }
 
@@ -558,7 +627,7 @@ impl<I: AsyncRead + Unpin + Send + 'static> Drop for Lingering<I> {
 async fn linger<I: AsyncRead + Unpin>(mut io: I) {
     use tokio::io::AsyncReadExt;
     let deadline = tokio::time::Instant::now() + LINGER_TIME;
-    let mut buffer = vec![0u8; 64 * 1024];
+    let mut buffer = vec![0u8; LINGER_BUFFER];
     let mut read = 0u64;
     while read < LINGER_BYTES {
         match tokio::time::timeout_at(deadline, io.read(&mut buffer)).await {
@@ -566,6 +635,16 @@ async fn linger<I: AsyncRead + Unpin>(mut io: I) {
             _ => return,
         }
     }
+}
+
+/// A connection with its framing guard, closed politely.
+fn polite<I>(io: I, places: &'static LingerPlaces) -> (Guarded<Lingering<I>>, FramingWatch)
+where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let watch = FramingWatch::default();
+    let lingering = Lingering::new(io, watch.clone(), places);
+    (Guarded::with_watch(lingering, watch.clone()), watch)
 }
 
 async fn connection<I>(
@@ -579,14 +658,23 @@ async fn connection<I>(
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     // The guard sees the bytes before the HTTP library does.
-    let (guarded, watch) = Guarded::new(Lingering::new(io));
+    let (guarded, watch) = polite(io, &LINGERING);
     let info = ConnInfo::new(peer, tls)
         .server_name(server_name)
-        .framing(watch);
+        .framing(watch.clone());
     let service = service_fn(move |request: Request<Incoming>| {
         let server = Arc::clone(&server);
         let info = info.clone();
-        async move { Ok::<_, Infallible>(server.handle(request, info).await) }
+        let watch = watch.clone();
+        async move {
+            let response = server.handle(request, info).await;
+            // An upgraded connection no longer carries HTTP: the guard
+            // stops reading it, and it does not linger when it closes.
+            if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+                watch.set_opaque();
+            }
+            Ok::<_, Infallible>(response)
+        }
     });
     let conn = http1::Builder::new()
         .timer(TokioTimer::new())
@@ -744,5 +832,110 @@ mod tests {
             plain[header::CONTENT_SECURITY_POLICY],
             "default-src 'none'; frame-ancestors 'none'"
         );
+    }
+
+    /// Serves connections on a port of its own as the Hub's listener does,
+    /// with an answer that never reads the request body.
+    async fn refusing_server(places: &'static LingerPlaces) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let (guarded, _) = polite(stream, places);
+                    let service = service_fn(|_: Request<Incoming>| async {
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::BAD_REQUEST)
+                                .body(Body::from("no"))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(guarded), service)
+                        .await;
+                });
+            }
+        });
+        address
+    }
+
+    /// Whether the server end of the connection is closed within `within`:
+    /// what is written then is answered with a reset. A lingering
+    /// connection reads it instead.
+    async fn closed_within(stream: &mut tokio::net::TcpStream, within: Duration) -> bool {
+        use tokio::io::AsyncWriteExt;
+        let deadline = tokio::time::Instant::now() + within;
+        while tokio::time::Instant::now() < deadline {
+            if stream.write_all(&[0u8; 1024]).await.is_err() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(tokio::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_connection_closed_by_the_hub_does_not_linger() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        static PLACES: LingerPlaces = LingerPlaces::new(4);
+        let address = refusing_server(&PLACES).await;
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 400"));
+        let started = std::time::Instant::now();
+        assert!(
+            closed_within(&mut stream, Duration::from_secs(2)).await,
+            "the connection lingered"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(PLACES.open(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_body_left_unread_lingers_up_to_the_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        static PLACES: LingerPlaces = LingerPlaces::new(2);
+        let address = refusing_server(&PLACES).await;
+        let head = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000000\r\n\
+                     Connection: close\r\n\r\n0123456789";
+        let mut lingering = Vec::new();
+        for n in 1..=2 {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream.write_all(head).await.unwrap();
+            let mut answer = Vec::new();
+            stream.read_to_end(&mut answer).await.unwrap();
+            assert!(answer.starts_with(b"HTTP/1.1 400"));
+            wait_for("the connection lingers", || PLACES.open() == n).await;
+            lingering.push(stream);
+        }
+        // The cap is reached: the next one is closed at once.
+        let mut third = tokio::net::TcpStream::connect(address).await.unwrap();
+        third.write_all(head).await.unwrap();
+        assert!(closed_within(&mut third, Duration::from_secs(3)).await);
+        assert_eq!(PLACES.open(), 2);
+        // The two that linger still take what is sent.
+        for stream in &mut lingering {
+            assert!(!closed_within(stream, Duration::from_millis(300)).await);
+        }
+        // When their clients close, the places are given back.
+        drop(lingering);
+        wait_for("the places were given back", || PLACES.open() == 0).await;
     }
 }

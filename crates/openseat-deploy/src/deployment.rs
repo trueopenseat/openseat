@@ -525,7 +525,7 @@ impl<S: Store + 'static> Deployer<S> {
             false
         };
 
-        let log = match inner.logs.open(row.id) {
+        let log = match inner.logs.open(row.id).await {
             Ok(log) => log,
             Err(error) => {
                 // Without its log the deployment does not run; the lock
@@ -1758,7 +1758,7 @@ impl<S: Store + 'static> Deployer<S> {
         if let Some(phase) = api_state(expected).phase() {
             body = body.phase(phase);
         }
-        if let Ok(log) = inner.logs.open(row.id) {
+        if let Ok(log) = inner.logs.open(row.id).await {
             if let Some(phase) = body.phase {
                 log.phase(phase, PhaseStatus::Failed, None);
             }

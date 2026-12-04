@@ -41,6 +41,9 @@ pub struct ServerInfo {
     /// The Hub's own origin, for example `https://hub.example.com`, for
     /// the address of a space's page.
     pub hub_origin: String,
+    /// The operator's `limits.uploads_per_user`: the most uploads one
+    /// user sends through the extension at once.
+    pub uploads_per_user: usize,
 }
 
 /// A request of the table.
@@ -216,8 +219,8 @@ struct Shared {
 pub fn routes(api: Arc<dyn InnerApi>, info: ServerInfo) -> Router {
     let shared = Shared {
         api,
+        uploads: Arc::new(PerUser::new(info.uploads_per_user.max(1))),
         info: Arc::new(info),
-        uploads: Arc::new(PerUser::new(bundles::MAX_UPLOADS_PER_USER)),
         polls: Arc::new(PerUser::new(tasks::MAX_POLLS_PER_USER)),
     };
     Router::new()

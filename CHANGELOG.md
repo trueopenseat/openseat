@@ -1316,6 +1316,45 @@ Departures from the design, where it was silent or simpler was safer:
   only for a space that exists; the small difference in time this makes
   is accepted.
 
+### Hardening, follow-up: uploads, polite close, logs, task polls
+
+- Changed for the CLI: `openseat deploy` uploads are bounded by
+  `limits.upload_time` like all others. Its default is now 2 hours (it
+  was 30 minutes), so that a bundle of 1 GiB arrives over a slow link.
+  The Hub warns at start, and does not refuse, when `limits.bundle_size`
+  divided by `limits.upload_time` is above 1 MiB a second. When the
+  connection is reset or closed during an upload, the CLI says that the
+  Hub may have refused it as too slow or too long and where the limits
+  are set; a `408` it can read shows the Hub's message, which now names
+  the settings.
+- The pace of an upload counts only the time spent waiting on the
+  client: the time the Hub spends passing bytes to the thread that
+  unpacks them no longer counts against the client.
+- The polite close lingers only when a request body was left unread, as
+  the framing guard knows where each request ends; never for an upgraded
+  connection (a WebSocket); for at most 256 connections at once, beyond
+  which a connection is closed at once; and with a buffer of 8 KiB made
+  only when lingering begins. An idle connection is closed at once.
+- Connect extension: the most uploads of one user is
+  `limits.uploads_per_user`, no longer a fixed 2. Its own reading of the
+  rest of a refused body (2 seconds, 1 MiB) is removed; the listener's
+  polite close covers it.
+- Connect extension: a poll beyond the per-user limit always waits the 3
+  seconds for a place before it answers that nothing is new, even with
+  `wait=0`, so that a client cannot spin. A Hub answer that breaks off
+  while the extension checks whether a log is empty is an error of the
+  poll, not an empty log.
+- Deployment logs: a read of a page that fails on its thread is tried
+  once more, then logged; the follower ends with an error and the stream
+  ends, so that the client resumes after its last event, instead of the
+  failure reading as the end of the log. A read without `follow` answers
+  an error. Reopening a log counts its events on a thread for blocking
+  work, and a file that does not end with a line break gets one first,
+  so that the next event is not joined to a partial line.
+- Accepted: a client that keeps to exactly `limits.upload_min_per_minute`
+  holds its place until `limits.upload_time` ends. Raise
+  `upload_min_per_minute` to free places sooner.
+
 ### Stage 3b, milestone 2: documents and the `static` type
 
 - A built-in job type `static` (in the Hub's core, not the extension):

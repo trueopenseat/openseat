@@ -317,7 +317,7 @@ pub async fn log(
             .deployer
             .logs()
             .read_page(id, after, MAX_UNFOLLOWED_BYTES)
-            .await
+            .await?
             .iter()
             .map(|record| record.to_frame())
             .collect();
@@ -326,7 +326,9 @@ pub async fn log(
     let mut follower = app.deployer.logs().follow(id, after);
     let space = deployment.space_id;
     super::follow::stream(&app, &caller, space, move |sender: Sender| async move {
-        while let Some(record) = sender.until_closed(follower.next()).await.flatten() {
+        // A read of the log that failed ends the stream (the follower has
+        // logged it); the client resumes after the last id it got.
+        while let Some(Ok(record)) = sender.until_closed(follower.next()).await.flatten() {
             if !sender.send(&record.to_frame()).await {
                 break;
             }

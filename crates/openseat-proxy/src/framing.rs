@@ -176,6 +176,13 @@ impl Scanner {
         }
     }
 
+    /// Whether the client is in the middle of a request body: bytes of it
+    /// are still to come. After a violation the framing is not known, and
+    /// this is `true` as well.
+    pub fn in_body(&self) -> bool {
+        !matches!(self.state, State::Head)
+    }
+
     /// Takes the next bytes the client sent. Returns the violation, once,
     /// when these bytes complete one.
     pub fn feed(&mut self, mut rest: &[u8]) -> Option<Violation> {
@@ -375,6 +382,7 @@ fn head_end(buf: &[u8]) -> Result<Option<(usize, State)>, Violation> {
 struct WatchInner {
     violation: Mutex<Option<Violation>>,
     opaque: AtomicBool,
+    in_body: AtomicBool,
 }
 
 /// What the guard of one connection has seen. The handler gets it with
@@ -402,6 +410,18 @@ impl FramingWatch {
         self.inner.opaque.store(true, Ordering::SeqCst);
     }
 
+    /// Whether the connection was upgraded (see [`FramingWatch::set_opaque`]).
+    pub fn is_opaque(&self) -> bool {
+        self.inner.opaque.load(Ordering::SeqCst)
+    }
+
+    /// Whether the bytes read so far end inside a request body: the
+    /// client still has some of it to send, or the framing is broken. A
+    /// connection closed now leaves bytes unread.
+    pub fn in_body(&self) -> bool {
+        self.inner.in_body.load(Ordering::SeqCst)
+    }
+
     fn note(&self, violation: Violation) {
         self.inner
             .violation
@@ -425,12 +445,17 @@ impl<I> Guarded<I> {
     /// every request of this connection.
     pub fn new(io: I) -> (Self, FramingWatch) {
         let watch = FramingWatch::default();
-        let guarded = Self {
+        (Self::with_watch(io, watch.clone()), watch)
+    }
+
+    /// As [`Guarded::new`], with a watch made before, for a wrapper of
+    /// `io` that needs it too.
+    pub fn with_watch(io: I, watch: FramingWatch) -> Self {
+        Self {
             io,
             scanner: Scanner::new(),
-            watch: watch.clone(),
-        };
-        (guarded, watch)
+            watch,
+        }
     }
 }
 
@@ -443,11 +468,15 @@ impl<I: AsyncRead + Unpin> AsyncRead for Guarded<I> {
         let before = buf.filled().len();
         let this = &mut *self;
         let polled = Pin::new(&mut this.io).poll_read(cx, buf);
-        if matches!(polled, Poll::Ready(Ok(())))
-            && !this.watch.inner.opaque.load(Ordering::SeqCst)
-            && let Some(violation) = this.scanner.feed(&buf.filled()[before..])
+        if matches!(polled, Poll::Ready(Ok(()))) && !this.watch.inner.opaque.load(Ordering::SeqCst)
         {
-            this.watch.note(violation);
+            if let Some(violation) = this.scanner.feed(&buf.filled()[before..]) {
+                this.watch.note(violation);
+            }
+            this.watch
+                .inner
+                .in_body
+                .store(this.scanner.in_body(), Ordering::SeqCst);
         }
         polled
     }
@@ -509,6 +538,27 @@ mod tests {
             5\r\nhello\r\na;ext=1\r\n0123456789\r\n0\r\nTrailer: x\r\n\r\n\
             GET /z HTTP/1.1\r\nHost: a\r\nX-Tab: a\tb\r\n\r\n";
         assert_eq!(scan(stream), None);
+    }
+
+    #[test]
+    fn the_scanner_knows_when_a_body_is_still_to_come() {
+        let mut scanner = Scanner::new();
+        assert!(!scanner.in_body());
+        scanner.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+        assert!(!scanner.in_body(), "no body");
+        scanner.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhel");
+        assert!(scanner.in_body(), "two bytes to come");
+        scanner.feed(b"lo");
+        assert!(!scanner.in_body());
+        scanner.feed(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n");
+        assert!(scanner.in_body(), "a chunked body begins");
+        scanner.feed(b"3\r\nabc\r\n0\r\n\r\n");
+        assert!(!scanner.in_body());
+        scanner.feed(b"GET / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n");
+        assert!(
+            scanner.in_body(),
+            "after a violation the framing is not known"
+        );
     }
 
     #[test]
