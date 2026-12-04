@@ -234,6 +234,14 @@ async fn events_are_read_forward_from_an_id_and_a_time() {
     assert_eq!(kinds(since), ["e3", "e4"]);
 }
 
+/// Undoes the fourteenth migration: the tables and the column it added go.
+const UNDO_14: [&str; 4] = [
+    "DROP TABLE saml_requests",
+    "DROP TABLE saml_assertions",
+    "ALTER TABLE sessions DROP COLUMN not_after",
+    "DELETE FROM schema_migrations WHERE number = 14",
+];
+
 /// Undoes the fifteenth migration: the columns of parameters go.
 const UNDO_15: [&str; 4] = [
     "ALTER TABLE runs DROP COLUMN params_given",
@@ -548,7 +556,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(applied, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15]);
+    assert_eq!(applied, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
     let broken = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&pool)
         .await
@@ -612,55 +620,61 @@ async fn a_device_code_that_waits_through_the_fifth_migration_gets_its_network_a
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
         .await
         .unwrap();
-    for sql in UNDO_15.into_iter().chain(UNDO_13).chain(UNDO_12).chain([
-        "DROP INDEX sources_follow",
-        "ALTER TABLE sources DROP COLUMN follow",
-        "ALTER TABLE sources DROP COLUMN tried_commit",
-        "ALTER TABLE sources DROP COLUMN tries",
-        "ALTER TABLE sources DROP COLUMN tried_given_up",
-        "ALTER TABLE sources DROP COLUMN stopped_reason",
-        "ALTER TABLE deployments DROP COLUMN trigger",
-        "ALTER TABLE users DROP COLUMN last_signin_at",
-        "ALTER TABLE mail_outbox DROP COLUMN commit_id",
-        "ALTER TABLE mail_counts DROP COLUMN follow",
-        "DELETE FROM schema_migrations WHERE number = 11",
-        "DROP TABLE mail_counts",
-        "DROP TABLE mail_outbox",
-        "DROP TABLE space_mail",
-        "ALTER TABLE users DROP COLUMN email_verified",
-        "ALTER TABLE users DROP COLUMN mail_off",
-        "DELETE FROM schema_migrations WHERE number = 10",
-        "DROP TABLE schedules",
-        "ALTER TABLE runs DROP COLUMN scheduled_for",
-        "DELETE FROM schema_migrations WHERE number = 9",
-        "DROP TABLE stray_units",
-        "ALTER TABLE runs DROP COLUMN time_limit",
-        "DROP TABLE space_hub",
-        "DROP TABLE grants",
-        "DROP TABLE space_integrations",
-        "DELETE FROM schema_migrations WHERE number = 8",
-        "DROP TABLE sources",
-        "DROP TABLE connections",
-        "DROP TABLE integrations",
-        "ALTER TABLE deployments DROP COLUMN source_repository",
-        "ALTER TABLE deployments DROP COLUMN source_ref",
-        "ALTER TABLE deployments DROP COLUMN source_commit",
-        "ALTER TABLE tokens DROP COLUMN interactive",
-        "ALTER TABLE tokens DROP COLUMN signed_in_at",
-        "ALTER TABLE device_codes DROP COLUMN decided_at",
-        "DELETE FROM schema_migrations WHERE number = 7",
-        "DROP INDEX addresses_space_id_kind",
-        "DELETE FROM schema_migrations WHERE number = 6",
-        "DROP INDEX device_codes_pending_prefix",
-        "ALTER TABLE device_codes DROP COLUMN client_prefix",
-        "DELETE FROM schema_migrations WHERE number = 5",
-        "INSERT INTO device_codes (id, created_at, updated_at, revision, device_code_hash,
+    for sql in UNDO_15
+        .into_iter()
+        .chain(UNDO_14)
+        .chain(UNDO_13)
+        .chain(UNDO_12)
+        .chain([
+            "DROP INDEX sources_follow",
+            "ALTER TABLE sources DROP COLUMN follow",
+            "ALTER TABLE sources DROP COLUMN tried_commit",
+            "ALTER TABLE sources DROP COLUMN tries",
+            "ALTER TABLE sources DROP COLUMN tried_given_up",
+            "ALTER TABLE sources DROP COLUMN stopped_reason",
+            "ALTER TABLE deployments DROP COLUMN trigger",
+            "ALTER TABLE users DROP COLUMN last_signin_at",
+            "ALTER TABLE mail_outbox DROP COLUMN commit_id",
+            "ALTER TABLE mail_counts DROP COLUMN follow",
+            "DELETE FROM schema_migrations WHERE number = 11",
+            "DROP TABLE mail_counts",
+            "DROP TABLE mail_outbox",
+            "DROP TABLE space_mail",
+            "ALTER TABLE users DROP COLUMN email_verified",
+            "ALTER TABLE users DROP COLUMN mail_off",
+            "DELETE FROM schema_migrations WHERE number = 10",
+            "DROP TABLE schedules",
+            "ALTER TABLE runs DROP COLUMN scheduled_for",
+            "DELETE FROM schema_migrations WHERE number = 9",
+            "DROP TABLE stray_units",
+            "ALTER TABLE runs DROP COLUMN time_limit",
+            "DROP TABLE space_hub",
+            "DROP TABLE grants",
+            "DROP TABLE space_integrations",
+            "DELETE FROM schema_migrations WHERE number = 8",
+            "DROP TABLE sources",
+            "DROP TABLE connections",
+            "DROP TABLE integrations",
+            "ALTER TABLE deployments DROP COLUMN source_repository",
+            "ALTER TABLE deployments DROP COLUMN source_ref",
+            "ALTER TABLE deployments DROP COLUMN source_commit",
+            "ALTER TABLE tokens DROP COLUMN interactive",
+            "ALTER TABLE tokens DROP COLUMN signed_in_at",
+            "ALTER TABLE device_codes DROP COLUMN decided_at",
+            "DELETE FROM schema_migrations WHERE number = 7",
+            "DROP INDEX addresses_space_id_kind",
+            "DELETE FROM schema_migrations WHERE number = 6",
+            "DROP INDEX device_codes_pending_prefix",
+            "ALTER TABLE device_codes DROP COLUMN client_prefix",
+            "DELETE FROM schema_migrations WHERE number = 5",
+            "INSERT INTO device_codes (id, created_at, updated_at, revision, device_code_hash,
             user_code_hash, label, client_addr, client_net, scopes, user_id, state,
             last_polled_at, expires_at)
          VALUES ('018f0000-0000-7000-8000-0000000000d1', 1, 1, 1, 'device-hash',
             'user-hash', 'laptop', '2001:db8:1:2::7', '2001:db8:1:2::/64', '[\"read\"]',
             NULL, 'pending', NULL, 600001)",
-    ]) {
+        ])
+    {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
     pool.close().await;
@@ -695,46 +709,52 @@ async fn a_database_of_stage_2a_takes_custom_domains_after_the_sixth_migration()
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
         .await
         .unwrap();
-    for sql in UNDO_15.into_iter().chain(UNDO_13).chain(UNDO_12).chain([
-        "DROP INDEX sources_follow",
-        "ALTER TABLE sources DROP COLUMN follow",
-        "ALTER TABLE sources DROP COLUMN tried_commit",
-        "ALTER TABLE sources DROP COLUMN tries",
-        "ALTER TABLE sources DROP COLUMN tried_given_up",
-        "ALTER TABLE sources DROP COLUMN stopped_reason",
-        "ALTER TABLE deployments DROP COLUMN trigger",
-        "ALTER TABLE users DROP COLUMN last_signin_at",
-        "ALTER TABLE mail_outbox DROP COLUMN commit_id",
-        "ALTER TABLE mail_counts DROP COLUMN follow",
-        "DELETE FROM schema_migrations WHERE number = 11",
-        "DROP TABLE mail_counts",
-        "DROP TABLE mail_outbox",
-        "DROP TABLE space_mail",
-        "ALTER TABLE users DROP COLUMN email_verified",
-        "ALTER TABLE users DROP COLUMN mail_off",
-        "DELETE FROM schema_migrations WHERE number = 10",
-        "DROP TABLE schedules",
-        "ALTER TABLE runs DROP COLUMN scheduled_for",
-        "DELETE FROM schema_migrations WHERE number = 9",
-        "DROP TABLE stray_units",
-        "ALTER TABLE runs DROP COLUMN time_limit",
-        "DROP TABLE space_hub",
-        "DROP TABLE grants",
-        "DROP TABLE space_integrations",
-        "DELETE FROM schema_migrations WHERE number = 8",
-        "DROP TABLE sources",
-        "DROP TABLE connections",
-        "DROP TABLE integrations",
-        "ALTER TABLE deployments DROP COLUMN source_repository",
-        "ALTER TABLE deployments DROP COLUMN source_ref",
-        "ALTER TABLE deployments DROP COLUMN source_commit",
-        "ALTER TABLE tokens DROP COLUMN interactive",
-        "ALTER TABLE tokens DROP COLUMN signed_in_at",
-        "ALTER TABLE device_codes DROP COLUMN decided_at",
-        "DELETE FROM schema_migrations WHERE number = 7",
-        "DROP INDEX addresses_space_id_kind",
-        "DELETE FROM schema_migrations WHERE number = 6",
-    ]) {
+    for sql in UNDO_15
+        .into_iter()
+        .chain(UNDO_14)
+        .chain(UNDO_13)
+        .chain(UNDO_12)
+        .chain([
+            "DROP INDEX sources_follow",
+            "ALTER TABLE sources DROP COLUMN follow",
+            "ALTER TABLE sources DROP COLUMN tried_commit",
+            "ALTER TABLE sources DROP COLUMN tries",
+            "ALTER TABLE sources DROP COLUMN tried_given_up",
+            "ALTER TABLE sources DROP COLUMN stopped_reason",
+            "ALTER TABLE deployments DROP COLUMN trigger",
+            "ALTER TABLE users DROP COLUMN last_signin_at",
+            "ALTER TABLE mail_outbox DROP COLUMN commit_id",
+            "ALTER TABLE mail_counts DROP COLUMN follow",
+            "DELETE FROM schema_migrations WHERE number = 11",
+            "DROP TABLE mail_counts",
+            "DROP TABLE mail_outbox",
+            "DROP TABLE space_mail",
+            "ALTER TABLE users DROP COLUMN email_verified",
+            "ALTER TABLE users DROP COLUMN mail_off",
+            "DELETE FROM schema_migrations WHERE number = 10",
+            "DROP TABLE schedules",
+            "ALTER TABLE runs DROP COLUMN scheduled_for",
+            "DELETE FROM schema_migrations WHERE number = 9",
+            "DROP TABLE stray_units",
+            "ALTER TABLE runs DROP COLUMN time_limit",
+            "DROP TABLE space_hub",
+            "DROP TABLE grants",
+            "DROP TABLE space_integrations",
+            "DELETE FROM schema_migrations WHERE number = 8",
+            "DROP TABLE sources",
+            "DROP TABLE connections",
+            "DROP TABLE integrations",
+            "ALTER TABLE deployments DROP COLUMN source_repository",
+            "ALTER TABLE deployments DROP COLUMN source_ref",
+            "ALTER TABLE deployments DROP COLUMN source_commit",
+            "ALTER TABLE tokens DROP COLUMN interactive",
+            "ALTER TABLE tokens DROP COLUMN signed_in_at",
+            "ALTER TABLE device_codes DROP COLUMN decided_at",
+            "DELETE FROM schema_migrations WHERE number = 7",
+            "DROP INDEX addresses_space_id_kind",
+            "DELETE FROM schema_migrations WHERE number = 6",
+        ])
+    {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
     pool.close().await;
@@ -823,34 +843,40 @@ async fn a_database_of_milestone_2b2_takes_the_hub_socket_tables_after_the_eight
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
         .await
         .unwrap();
-    for sql in UNDO_15.into_iter().chain(UNDO_13).chain(UNDO_12).chain([
-        "DROP INDEX sources_follow",
-        "ALTER TABLE sources DROP COLUMN follow",
-        "ALTER TABLE sources DROP COLUMN tried_commit",
-        "ALTER TABLE sources DROP COLUMN tries",
-        "ALTER TABLE sources DROP COLUMN tried_given_up",
-        "ALTER TABLE sources DROP COLUMN stopped_reason",
-        "ALTER TABLE deployments DROP COLUMN trigger",
-        "ALTER TABLE users DROP COLUMN last_signin_at",
-        "ALTER TABLE mail_outbox DROP COLUMN commit_id",
-        "ALTER TABLE mail_counts DROP COLUMN follow",
-        "DELETE FROM schema_migrations WHERE number = 11",
-        "DROP TABLE mail_counts",
-        "DROP TABLE mail_outbox",
-        "DROP TABLE space_mail",
-        "ALTER TABLE users DROP COLUMN email_verified",
-        "ALTER TABLE users DROP COLUMN mail_off",
-        "DELETE FROM schema_migrations WHERE number = 10",
-        "DROP TABLE schedules",
-        "ALTER TABLE runs DROP COLUMN scheduled_for",
-        "DELETE FROM schema_migrations WHERE number = 9",
-        "DROP TABLE stray_units",
-        "ALTER TABLE runs DROP COLUMN time_limit",
-        "DROP TABLE space_hub",
-        "DROP TABLE grants",
-        "DROP TABLE space_integrations",
-        "DELETE FROM schema_migrations WHERE number = 8",
-    ]) {
+    for sql in UNDO_15
+        .into_iter()
+        .chain(UNDO_14)
+        .chain(UNDO_13)
+        .chain(UNDO_12)
+        .chain([
+            "DROP INDEX sources_follow",
+            "ALTER TABLE sources DROP COLUMN follow",
+            "ALTER TABLE sources DROP COLUMN tried_commit",
+            "ALTER TABLE sources DROP COLUMN tries",
+            "ALTER TABLE sources DROP COLUMN tried_given_up",
+            "ALTER TABLE sources DROP COLUMN stopped_reason",
+            "ALTER TABLE deployments DROP COLUMN trigger",
+            "ALTER TABLE users DROP COLUMN last_signin_at",
+            "ALTER TABLE mail_outbox DROP COLUMN commit_id",
+            "ALTER TABLE mail_counts DROP COLUMN follow",
+            "DELETE FROM schema_migrations WHERE number = 11",
+            "DROP TABLE mail_counts",
+            "DROP TABLE mail_outbox",
+            "DROP TABLE space_mail",
+            "ALTER TABLE users DROP COLUMN email_verified",
+            "ALTER TABLE users DROP COLUMN mail_off",
+            "DELETE FROM schema_migrations WHERE number = 10",
+            "DROP TABLE schedules",
+            "ALTER TABLE runs DROP COLUMN scheduled_for",
+            "DELETE FROM schema_migrations WHERE number = 9",
+            "DROP TABLE stray_units",
+            "ALTER TABLE runs DROP COLUMN time_limit",
+            "DROP TABLE space_hub",
+            "DROP TABLE grants",
+            "DROP TABLE space_integrations",
+            "DELETE FROM schema_migrations WHERE number = 8",
+        ])
+    {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
     pool.close().await;
@@ -878,28 +904,34 @@ async fn a_database_of_stage_2b_takes_the_schedules_after_the_ninth_migration() 
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
         .await
         .unwrap();
-    for sql in UNDO_15.into_iter().chain(UNDO_13).chain(UNDO_12).chain([
-        "DROP INDEX sources_follow",
-        "ALTER TABLE sources DROP COLUMN follow",
-        "ALTER TABLE sources DROP COLUMN tried_commit",
-        "ALTER TABLE sources DROP COLUMN tries",
-        "ALTER TABLE sources DROP COLUMN tried_given_up",
-        "ALTER TABLE sources DROP COLUMN stopped_reason",
-        "ALTER TABLE deployments DROP COLUMN trigger",
-        "ALTER TABLE users DROP COLUMN last_signin_at",
-        "ALTER TABLE mail_outbox DROP COLUMN commit_id",
-        "ALTER TABLE mail_counts DROP COLUMN follow",
-        "DELETE FROM schema_migrations WHERE number = 11",
-        "DROP TABLE mail_counts",
-        "DROP TABLE mail_outbox",
-        "DROP TABLE space_mail",
-        "ALTER TABLE users DROP COLUMN email_verified",
-        "ALTER TABLE users DROP COLUMN mail_off",
-        "DELETE FROM schema_migrations WHERE number = 10",
-        "DROP TABLE schedules",
-        "ALTER TABLE runs DROP COLUMN scheduled_for",
-        "DELETE FROM schema_migrations WHERE number = 9",
-    ]) {
+    for sql in UNDO_15
+        .into_iter()
+        .chain(UNDO_14)
+        .chain(UNDO_13)
+        .chain(UNDO_12)
+        .chain([
+            "DROP INDEX sources_follow",
+            "ALTER TABLE sources DROP COLUMN follow",
+            "ALTER TABLE sources DROP COLUMN tried_commit",
+            "ALTER TABLE sources DROP COLUMN tries",
+            "ALTER TABLE sources DROP COLUMN tried_given_up",
+            "ALTER TABLE sources DROP COLUMN stopped_reason",
+            "ALTER TABLE deployments DROP COLUMN trigger",
+            "ALTER TABLE users DROP COLUMN last_signin_at",
+            "ALTER TABLE mail_outbox DROP COLUMN commit_id",
+            "ALTER TABLE mail_counts DROP COLUMN follow",
+            "DELETE FROM schema_migrations WHERE number = 11",
+            "DROP TABLE mail_counts",
+            "DROP TABLE mail_outbox",
+            "DROP TABLE space_mail",
+            "ALTER TABLE users DROP COLUMN email_verified",
+            "ALTER TABLE users DROP COLUMN mail_off",
+            "DELETE FROM schema_migrations WHERE number = 10",
+            "DROP TABLE schedules",
+            "ALTER TABLE runs DROP COLUMN scheduled_for",
+            "DELETE FROM schema_migrations WHERE number = 9",
+        ])
+    {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
     pool.close().await;
@@ -931,30 +963,36 @@ async fn a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration() {
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
         .await
         .unwrap();
-    for sql in UNDO_15.into_iter().chain(UNDO_13).chain(UNDO_12).chain([
-        "DROP INDEX sources_follow",
-        "ALTER TABLE sources DROP COLUMN follow",
-        "ALTER TABLE sources DROP COLUMN tried_commit",
-        "ALTER TABLE sources DROP COLUMN tries",
-        "ALTER TABLE sources DROP COLUMN tried_given_up",
-        "ALTER TABLE sources DROP COLUMN stopped_reason",
-        "ALTER TABLE deployments DROP COLUMN trigger",
-        "ALTER TABLE users DROP COLUMN last_signin_at",
-        "ALTER TABLE mail_outbox DROP COLUMN commit_id",
-        "ALTER TABLE mail_counts DROP COLUMN follow",
-        "DELETE FROM schema_migrations WHERE number = 11",
-        "DROP TABLE mail_counts",
-        "DROP TABLE mail_outbox",
-        "DROP TABLE space_mail",
-        "ALTER TABLE users DROP COLUMN email_verified",
-        "ALTER TABLE users DROP COLUMN mail_off",
-        "DELETE FROM schema_migrations WHERE number = 10",
-        // Bob's account came from a provider, with an address.
-        "UPDATE users SET email = 'bob@example.com' WHERE name = 'bob'",
-        "INSERT INTO identities (id, created_at, user_id, provider, subject)
+    for sql in UNDO_15
+        .into_iter()
+        .chain(UNDO_14)
+        .chain(UNDO_13)
+        .chain(UNDO_12)
+        .chain([
+            "DROP INDEX sources_follow",
+            "ALTER TABLE sources DROP COLUMN follow",
+            "ALTER TABLE sources DROP COLUMN tried_commit",
+            "ALTER TABLE sources DROP COLUMN tries",
+            "ALTER TABLE sources DROP COLUMN tried_given_up",
+            "ALTER TABLE sources DROP COLUMN stopped_reason",
+            "ALTER TABLE deployments DROP COLUMN trigger",
+            "ALTER TABLE users DROP COLUMN last_signin_at",
+            "ALTER TABLE mail_outbox DROP COLUMN commit_id",
+            "ALTER TABLE mail_counts DROP COLUMN follow",
+            "DELETE FROM schema_migrations WHERE number = 11",
+            "DROP TABLE mail_counts",
+            "DROP TABLE mail_outbox",
+            "DROP TABLE space_mail",
+            "ALTER TABLE users DROP COLUMN email_verified",
+            "ALTER TABLE users DROP COLUMN mail_off",
+            "DELETE FROM schema_migrations WHERE number = 10",
+            // Bob's account came from a provider, with an address.
+            "UPDATE users SET email = 'bob@example.com' WHERE name = 'bob'",
+            "INSERT INTO identities (id, created_at, user_id, provider, subject)
          VALUES ('018f0000-0000-7000-8000-0000000000e1', 30,
              '018f0000-0000-7000-8000-000000000002', 'corp', 'sub-bob')",
-    ]) {
+        ])
+    {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
     pool.close().await;
@@ -998,19 +1036,25 @@ async fn a_database_of_milestone_3a2_follows_nothing_after_the_eleventh_migratio
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
         .await
         .unwrap();
-    for sql in UNDO_15.into_iter().chain(UNDO_13).chain(UNDO_12).chain([
-        "DROP INDEX sources_follow",
-        "ALTER TABLE sources DROP COLUMN follow",
-        "ALTER TABLE sources DROP COLUMN tried_commit",
-        "ALTER TABLE sources DROP COLUMN tries",
-        "ALTER TABLE sources DROP COLUMN tried_given_up",
-        "ALTER TABLE sources DROP COLUMN stopped_reason",
-        "ALTER TABLE deployments DROP COLUMN trigger",
-        "ALTER TABLE users DROP COLUMN last_signin_at",
-        "ALTER TABLE mail_outbox DROP COLUMN commit_id",
-        "ALTER TABLE mail_counts DROP COLUMN follow",
-        "DELETE FROM schema_migrations WHERE number = 11",
-    ]) {
+    for sql in UNDO_15
+        .into_iter()
+        .chain(UNDO_14)
+        .chain(UNDO_13)
+        .chain(UNDO_12)
+        .chain([
+            "DROP INDEX sources_follow",
+            "ALTER TABLE sources DROP COLUMN follow",
+            "ALTER TABLE sources DROP COLUMN tried_commit",
+            "ALTER TABLE sources DROP COLUMN tries",
+            "ALTER TABLE sources DROP COLUMN tried_given_up",
+            "ALTER TABLE sources DROP COLUMN stopped_reason",
+            "ALTER TABLE deployments DROP COLUMN trigger",
+            "ALTER TABLE users DROP COLUMN last_signin_at",
+            "ALTER TABLE mail_outbox DROP COLUMN commit_id",
+            "ALTER TABLE mail_counts DROP COLUMN follow",
+            "DELETE FROM schema_migrations WHERE number = 11",
+        ])
+    {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
     pool.close().await;
@@ -1046,7 +1090,12 @@ async fn a_database_of_stage_3a_keeps_its_deployments_through_the_twelfth_migrat
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
         .await
         .unwrap();
-    for sql in UNDO_15.into_iter().chain(UNDO_13).chain(UNDO_12) {
+    for sql in UNDO_15
+        .into_iter()
+        .chain(UNDO_14)
+        .chain(UNDO_13)
+        .chain(UNDO_12)
+    {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
     // A deployment of a run's document, and one that following started
@@ -1149,4 +1198,32 @@ async fn a_database_before_the_fifteenth_migration_keeps_its_versions_and_runs()
     assert!(version.params.is_empty());
     let kept = store.run(run).await.unwrap().expect("the run");
     assert_eq!(kept.version_id.to_string(), version_id);
+}
+
+#[tokio::test]
+async fn a_database_of_stage_3b_keeps_its_sessions_through_the_fourteenth_migration() {
+    use openseat_store::repo::{SamlRepo, SessionRepo};
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    stage_1_database(&path).await;
+    {
+        let store = SqliteStore::open(&path, NOW).await.unwrap();
+        store.close().await;
+    }
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    for sql in UNDO_15.into_iter().chain(UNDO_14) {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    let session = store
+        .session_by_hash("value-1")
+        .await
+        .unwrap()
+        .expect("the session of stage 1");
+    assert_eq!(session.not_after, None);
+    assert_eq!(store.saml_request("any").await.unwrap(), None);
+    assert_eq!(store.delete_expired_saml_rows(NOW).await.unwrap(), 0);
 }

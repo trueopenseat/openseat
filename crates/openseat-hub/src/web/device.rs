@@ -16,7 +16,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use openseat_auth::Principal;
 use openseat_auth::device::{AdminGrant, Approved, DeviceDecision, DeviceRequestView};
-use openseat_auth::session::CookieKind;
 use openseat_types::api::device::display_user_code;
 use openseat_types::api::encode_segment;
 use openseat_types::api::tokens::TokenScope;
@@ -229,11 +228,7 @@ pub async fn submit(
             "<p>The sign-in was denied. Nothing was granted.</p>",
         ),
         Ok(DeviceDecision::SignInAgain(start)) => {
-            let Some(cookie) =
-                app.auth
-                    .cookies()
-                    .set(CookieKind::Flow, &start.flow_cookie, ctx.https)
-            else {
+            let Some(cookie) = app.auth.cookies().start(&start, ctx.https) else {
                 return page(
                     &app,
                     &ctx,

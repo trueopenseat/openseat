@@ -8,7 +8,7 @@ use openseat_exec::Interpreter;
 use openseat_exec::env::BuildSettings;
 use openseat_telemetry::TelemetryConfig;
 use openseat_types::api::meta::{Addressing, ContentMode};
-use openseat_types::config::{BackendKind, HubConfig};
+use openseat_types::config::{BackendKind, HubConfig, ProviderConfig, ProviderKind};
 use openseat_types::paths::{DEFAULT_RUN_DIR, Layout};
 use std::path::Path;
 
@@ -155,16 +155,78 @@ pub fn auth_config(config: &HubConfig) -> AuthConfig {
     auth.session_max = config.auth.session_max.as_std();
     auth.token_max_lifetime = config.auth.token_max_lifetime.as_std();
     auth.connect_tokens = config.extensions.connect.enabled;
-    auth.providers = config
-        .auth
-        .providers
-        .iter()
-        .map(|provider| ProviderSetup {
-            config: provider.clone(),
-            client_secret: read_client_secret(&provider.client_secret_file),
-        })
-        .collect();
+    auth.providers = config.auth.providers.iter().map(provider_setup).collect();
     auth
+}
+
+/// A provider of the configuration and the files it names, read.
+pub fn provider_setup(provider: &ProviderConfig) -> ProviderSetup {
+    let (client_secret, metadata) = match provider.kind {
+        ProviderKind::Saml => {
+            let file = provider.idp_metadata_file.as_deref();
+            (
+                Ok(String::new()),
+                Some(file.map_or_else(
+                    || Err("it has no `idp_metadata_file`".to_owned()),
+                    read_idp_metadata,
+                )),
+            )
+        }
+        ProviderKind::Oidc | ProviderKind::Oauth2 => (
+            provider.client_secret_file.as_deref().map_or_else(
+                || Err("it has no `client_secret_file`".to_owned()),
+                read_client_secret,
+            ),
+            None,
+        ),
+    };
+    ProviderSetup {
+        config: provider.clone(),
+        client_secret,
+        metadata,
+    }
+}
+
+/// Reads a SAML provider's metadata. It is no secret, but it holds the
+/// certificates the Hub trusts: the file must not be one that another
+/// user of the host can change. A failure makes the one provider
+/// unusable; the Hub starts all the same.
+pub fn read_idp_metadata(path: &Path) -> Result<Vec<u8>, String> {
+    let key = "its `idp_metadata_file`";
+    let shown = path.display();
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("{key} {shown} cannot be read ({e})"))?;
+    let limit = u64::try_from(openseat_auth::saml::MAX_METADATA_BYTES).unwrap_or(u64::MAX);
+    if !meta.is_file() || meta.len() > limit {
+        return Err(format!(
+            "{key} {shown} is not a file of metadata of at most 1 MiB"
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+        if !owner_may_hold_secret(meta.uid(), rustix::process::geteuid().as_raw()) {
+            return Err(format!(
+                "{key} {shown} belongs to another user (uid {}), who can change the \
+                 certificates the Hub trusts; make root or the Hub's user its owner with `chown`",
+                meta.uid()
+            ));
+        }
+        if meta.permissions().mode() & 0o022 != 0 {
+            return Err(format!(
+                "{key} {shown} can be changed by other users of the host; run `chmod 644 \
+                 {shown}`"
+            ));
+        }
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{key} {shown} cannot be read ({e})"))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
+        return Err(format!(
+            "{key} {shown} is not a file of metadata of at most 1 MiB"
+        ));
+    }
+    Ok(bytes)
 }
 
 /// The longest client secret read.

@@ -42,9 +42,23 @@ pub const AUTHORIZE_PATH: &str = "/auth/authorize";
 const STATE_TAG: &str = "openseat.state.v2";
 
 /// When a session that was used at `now` ends if it is not used again.
-/// `max` is `auth.session_max`.
-pub(crate) fn session_expiry(created_at: Millis, now: Millis, max: Millis) -> Millis {
-    (now + SESSION_IDLE).min(created_at + max)
+/// `max` is `auth.session_max`; `not_after` the end its provider set, if
+/// any (a SAML assertion's `SessionNotOnOrAfter`).
+pub(crate) fn session_expiry(
+    created_at: Millis,
+    now: Millis,
+    max: Millis,
+    not_after: Option<Millis>,
+) -> Millis {
+    let end = (now + SESSION_IDLE).min(created_at + max);
+    not_after.map_or(end, |at| end.min(at))
+}
+
+/// The latest a content session of `session` may end: with the longest
+/// life of its sign-in session.
+fn content_session_end(session: &Session, max: Millis) -> Millis {
+    let end = session.created_at + max;
+    session.not_after.map_or(end, |at| end.min(at))
 }
 
 /// The cookies of §8.
@@ -161,21 +175,82 @@ impl Cookies {
         https: bool,
     ) -> Option<&'a str> {
         let name = self.name(kind, https)?;
-        let mut found = None;
-        for pair in cookie_header.split(';') {
-            let Some((n, v)) = pair.trim().split_once('=') else {
-                continue;
-            };
-            if n == name {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(v);
-            }
+        read_named(cookie_header, &name)
+    }
+
+    /// The `Set-Cookie` value of the cookie a start of a sign-in sets.
+    /// `None` when it may not be set on this request.
+    pub fn start(&self, start: &crate::accounts::ProviderStart, https: bool) -> Option<String> {
+        match &start.cookie {
+            crate::accounts::StartCookie::Flow(value) => self.set(CookieKind::Flow, value, https),
+            crate::accounts::StartCookie::Saml { key, nonce } => self.set_saml(key, nonce, https),
         }
-        found.filter(|v| !v.is_empty())
+    }
+
+    /// The name of the cookie of the waiting SAML sign-in with this key
+    /// (stage 3c, §1.4). Only over HTTPS: the cookie must be `Secure` to
+    /// be sent with the provider's cross-site post, and only a `__Host-`
+    /// cookie cannot be set by a space on a sibling host. A key that is not
+    /// one of the Hub's has no cookie.
+    fn saml_name(key: &str, https: bool) -> Option<String> {
+        (https && crate::saml::is_relay_state(key)).then(|| format!("{SAML_COOKIE_PREFIX}{key}"))
+    }
+
+    /// The `Set-Cookie` value of the cookie of a waiting SAML sign-in, which
+    /// holds its nonce. `None` over plain HTTP.
+    pub fn set_saml(&self, key: &str, nonce: &str, https: bool) -> Option<String> {
+        let name = Self::saml_name(key, https)?;
+        let plain = !nonce.is_empty()
+            && nonce
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        plain.then(|| {
+            format!(
+                "{name}={nonce}; Path=/; Secure; HttpOnly; SameSite=None; Max-Age={}",
+                STATE_LIFE / SECOND
+            )
+        })
+    }
+
+    /// The `Set-Cookie` value that removes the cookie of a SAML sign-in.
+    pub fn clear_saml(&self, key: &str, https: bool) -> Option<String> {
+        let name = Self::saml_name(key, https)?;
+        Some(format!(
+            "{name}=; Path=/; Secure; HttpOnly; SameSite=None; Max-Age=0"
+        ))
+    }
+
+    /// The nonce in the cookie of the SAML sign-in with this key, as
+    /// [`Cookies::read`] reads a cookie: only the `__Host-` name counts,
+    /// so a cookie of another name planted for the parent domain is never
+    /// read.
+    pub fn read_saml<'a>(&self, cookie_header: &'a str, key: &str, https: bool) -> Option<&'a str> {
+        let name = Self::saml_name(key, https)?;
+        read_named(cookie_header, &name)
     }
 }
+
+/// The value of the cookie `name`: `None` when it is absent, empty, or sent
+/// twice.
+fn read_named<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
+    let mut found = None;
+    for pair in cookie_header.split(';') {
+        let Some((n, v)) = pair.trim().split_once('=') else {
+            continue;
+        };
+        if n == name {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(v);
+        }
+    }
+    found.filter(|v| !v.is_empty())
+}
+
+/// The start of the name of a waiting SAML sign-in's cookie; the key
+/// follows.
+pub const SAML_COOKIE_PREFIX: &str = "__Host-openseat_saml_";
 
 /// A new sign-in session.
 #[derive(Clone, PartialEq, Eq)]
@@ -270,6 +345,24 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// then has no time of sign-in, so that what needs a recent one asks
     /// for it.
     pub(crate) async fn create_session(&self, user: User, proved_now: bool) -> Result<SignIn> {
+        let sign_in = self.new_session(user, proved_now, None)?;
+        self.inner
+            .store
+            .insert_session(&sign_in.session)
+            .await
+            .map_err(db)?;
+        self.signed_in(&sign_in).await?;
+        Ok(sign_in)
+    }
+
+    /// A new session and its value, not stored yet. `not_after` is the end
+    /// the provider set, if any.
+    pub(crate) fn new_session(
+        &self,
+        user: User,
+        proved_now: bool,
+        not_after: Option<Millis>,
+    ) -> Result<SignIn> {
         let now = self.now();
         let value = random_value()?;
         let session = Session {
@@ -279,28 +372,28 @@ impl<S: Store + Clone + 'static> Auth<S> {
             revision: 1,
             user_id: user.id,
             value_hash: openseat_secrets::token_hash(&value),
-            expires_at: session_expiry(now, now, self.session_max()),
+            expires_at: session_expiry(now, now, self.session_max(), not_after),
             last_seen_at: now,
             signed_in_at: proved_now.then_some(now),
+            not_after,
         };
-        self.inner
-            .store
-            .insert_session(&session)
-            .await
-            .map_err(db)?;
-        // A session is started only for a person who proved who they are
-        // just now: a sign-in in person, which following looks at (stage
-        // 3a).
-        self.inner
-            .store
-            .record_sign_in(user.id, now)
-            .await
-            .map_err(db)?;
         Ok(SignIn {
             value,
             session,
             user,
         })
+    }
+
+    /// What follows the storing of a new session.
+    pub(crate) async fn signed_in(&self, sign_in: &SignIn) -> Result<()> {
+        // A session is started only for a person who proved who they are
+        // just now: a sign-in in person, which following looks at (stage
+        // 3a).
+        self.inner
+            .store
+            .record_sign_in(sign_in.user.id, sign_in.session.created_at)
+            .await
+            .map_err(db)
     }
 
     /// The session with this cookie value and its user, if the session is
@@ -324,7 +417,12 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Ok(None);
         };
         if now - session.last_seen_at >= TOUCH_INTERVAL {
-            let expires_at = session_expiry(session.created_at, now, self.session_max());
+            let expires_at = session_expiry(
+                session.created_at,
+                now,
+                self.session_max(),
+                session.not_after,
+            );
             store
                 .touch_session(session.id, now, expires_at)
                 .await
@@ -589,7 +687,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             }),
             value_hash: openseat_secrets::token_hash(&value),
             // It cannot outlive its sign-in session, and ends with it.
-            expires_at: session.created_at + self.session_max(),
+            expires_at: content_session_end(&session, self.session_max()),
         };
         store
             .insert_content_session(&content_session)
@@ -682,7 +780,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             // each space on each request.
             at: None,
             value_hash: openseat_secrets::token_hash(&value),
-            expires_at: session.created_at + self.session_max(),
+            expires_at: content_session_end(&session, self.session_max()),
         };
         store
             .insert_content_session(&content_session)

@@ -191,6 +191,84 @@ fn valid_until_is_checked_at_load_start_and_response() {
 }
 
 #[test]
+fn the_earliest_valid_until_of_the_file_counts() {
+    // An aggregate whose root is valid for a year, around an entity that
+    // has expired: the entity's counts.
+    let md = metadata();
+    let entity = md
+        .trim_start_matches("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+        .replacen(
+            "entityID=",
+            "validUntil=\"2026-12-04T11:00:00Z\" entityID=",
+            1,
+        );
+    let aggregate = |inner: &str| {
+        format!(
+            "<md:EntitiesDescriptor xmlns:md=\"urn:oasis:names:tc:SAML:2.0:metadata\" \
+             validUntil=\"2027-12-04T12:00:00Z\">{inner}</md:EntitiesDescriptor>"
+        )
+    };
+    assert_eq!(
+        load(&aggregate(&entity)).unwrap_err(),
+        MetadataError::Expired
+    );
+    // An inner EntitiesDescriptor ancestor.
+    let nested = format!(
+        "<md:EntitiesDescriptor validUntil=\"2026-12-04T12:00:00Z\">{}</md:EntitiesDescriptor>",
+        md.trim_start_matches("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    );
+    assert_eq!(
+        load(&aggregate(&nested)).unwrap_err(),
+        MetadataError::Expired
+    );
+    // All later than now: the earliest is kept.
+    let later = md
+        .trim_start_matches("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+        .replacen(
+            "entityID=",
+            "validUntil=\"2026-12-04T12:05:00Z\" entityID=",
+            1,
+        );
+    assert_eq!(
+        load(&aggregate(&later)).unwrap().valid_until(),
+        Some(NOW + 300 * SECOND)
+    );
+    // A value that is not a date and time is refused: where the library
+    // reads it, and on an ancestor, where it does not.
+    assert!(matches!(
+        load(&valid_until("next year")).unwrap_err(),
+        MetadataError::Malformed(_)
+    ));
+    let bad_ancestor = nested.replacen("2026-12-04T12:00:00Z", "next year", 1);
+    assert_eq!(
+        load(&aggregate(&bad_ancestor)).unwrap_err(),
+        MetadataError::BadValidUntil
+    );
+}
+
+/// The base64 of a PEM certificate, on one line.
+fn certificate_base64(pem: &str) -> String {
+    pem.lines().filter(|l| !l.starts_with("-----")).collect()
+}
+
+#[test]
+fn a_short_rsa_signing_key_is_refused() {
+    let md = only_certificate(0);
+    let strong = certificate_base64(&text("keys-test-only/idp.crt.pem"));
+    assert!(md.contains(&strong));
+    let weak = certificate_base64(&text("keys-test-only/weak-rsa1024.crt.pem"));
+    let with_weak = md.replace(&strong, &weak);
+    assert_eq!(load(&with_weak).unwrap_err(), MetadataError::WeakKey(1024));
+    // Also beside a strong one: every signing key counts.
+    let both = metadata().replace(&strong, &weak);
+    assert_eq!(load(&both).unwrap_err(), MetadataError::WeakKey(1024));
+    // The research's keys are 2048 bits, the large fixture's 4096.
+    assert!(load(&md).is_ok());
+    assert!(load(&text("metadata-4096.xml")).is_ok());
+    assert!(!MetadataError::WeakKey(1024).to_string().contains("example"));
+}
+
+#[test]
 fn oversized_malformed_and_typed_documents_are_refused() {
     let md = metadata();
     let padded = md.replacen(
@@ -234,6 +312,9 @@ fn oversized_malformed_and_typed_documents_are_refused() {
         MetadataError::IdentityProviders(2),
         MetadataError::Expired,
         MetadataError::TooLarge,
+        MetadataError::BadValidUntil,
+        MetadataError::WeakKey(1024),
+        MetadataError::WeakKey(0),
     ] {
         assert!(!e.to_string().contains("example"), "{e}");
     }

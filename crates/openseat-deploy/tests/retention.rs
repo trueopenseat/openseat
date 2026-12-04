@@ -209,6 +209,7 @@ async fn expired_rows_old_events_and_old_logs_are_removed() {
                 expires_at,
                 last_seen_at: now - DAY,
                 signed_in_at: Some(now - DAY),
+                not_after: None,
             })
             .await
             .unwrap();

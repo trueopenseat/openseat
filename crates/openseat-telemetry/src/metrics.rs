@@ -24,6 +24,8 @@ pub mod names {
     pub const TELEMETRY_DROPPED: &str = "openseat.telemetry.dropped";
     pub const INTEGRATION_TOKEN_REQUESTS: &str = "openseat.integration.token_requests";
     pub const CONNECT_REQUESTS: &str = "openseat.connect.requests";
+    pub const SIGN_IN_ATTEMPTS: &str = "openseat.sign_in.attempts";
+    pub const SAML_REFUSALS: &str = "openseat.saml.refusals";
 
     /// Every metric name.
     pub const ALL: &[&str] = &[
@@ -41,6 +43,8 @@ pub mod names {
         TELEMETRY_DROPPED,
         INTEGRATION_TOKEN_REQUESTS,
         CONNECT_REQUESTS,
+        SIGN_IN_ATTEMPTS,
+        SAML_REFUSALS,
     ];
 }
 
@@ -63,6 +67,8 @@ pub mod attr {
     pub const INTEGRATION: &str = "openseat.integration";
     pub const ROUTE: &str = "route";
     pub const STATUS: &str = "status";
+    pub const PROVIDER: &str = "openseat.provider";
+    pub const OUTCOME: &str = "outcome";
 }
 
 /// The span names.
@@ -139,6 +145,8 @@ pub struct Metrics {
     pub environment_reused: Counter<u64>,
     pub integration_token_requests: Counter<u64>,
     pub connect_requests: Counter<u64>,
+    pub sign_in_attempts: Counter<u64>,
+    pub saml_refusals: Counter<u64>,
     /// `openseat.telemetry.dropped` is observed from these counts.
     pub telemetry_dropped: Arc<DropCounts>,
 }
@@ -234,6 +242,14 @@ impl Metrics {
             connect_requests: counter(
                 names::CONNECT_REQUESTS,
                 "Requests to the Connect extension, by route and status class.",
+            ),
+            sign_in_attempts: counter(
+                names::SIGN_IN_ATTEMPTS,
+                "Sign-ins, by provider and outcome.",
+            ),
+            saml_refusals: counter(
+                names::SAML_REFUSALS,
+                "SAML responses refused, by provider and reason.",
             ),
             telemetry_dropped: dropped,
         }
@@ -358,6 +374,30 @@ impl Metrics {
         );
     }
 
+    /// A sign-in ended. `provider` is `local` or a configured provider's
+    /// id; `outcome` is `succeeded`, `refused`, `throttled` or
+    /// `unavailable`.
+    pub fn sign_in_attempt(&self, provider: &str, outcome: &'static str) {
+        self.sign_in_attempts.add(
+            1,
+            &[
+                KeyValue::new(attr::PROVIDER, provider.to_owned()),
+                KeyValue::new(attr::OUTCOME, outcome),
+            ],
+        );
+    }
+
+    /// A SAML response was refused. `reason` is one of a fixed list.
+    pub fn saml_refusal(&self, provider: &str, reason: &str) {
+        self.saml_refusals.add(
+            1,
+            &[
+                KeyValue::new(attr::PROVIDER, provider.to_owned()),
+                KeyValue::new(attr::REASON, reason.to_owned()),
+            ],
+        );
+    }
+
     /// Telemetry was dropped.
     pub fn dropped(&self, signal: Signal, n: u64) {
         self.telemetry_dropped.add(signal, n);
@@ -477,6 +517,19 @@ mod tests {
             "",
             &["route", "status"],
         ),
+        // Stage 3c, sign-in.
+        (
+            "openseat.sign_in.attempts",
+            "counter",
+            "",
+            &["openseat.provider", "outcome"],
+        ),
+        (
+            "openseat.saml.refusals",
+            "counter",
+            "",
+            &["openseat.provider", "reason"],
+        ),
     ];
 
     struct Seen {
@@ -499,6 +552,8 @@ mod tests {
         m.dropped(Signal::Logs, 7);
         m.token_request("team", "github", "ok");
         m.connect_request("server_settings", 200);
+        m.sign_in_attempt("corp", "succeeded");
+        m.saml_refusal("corp", "signature");
     }
 
     fn collect(exporter: &InMemoryMetricExporter) -> BTreeMap<String, Seen> {

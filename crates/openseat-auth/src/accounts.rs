@@ -32,11 +32,23 @@ const MAX_EMAIL_BYTES: usize = 254;
 pub struct ProviderStart {
     /// The address at the provider.
     pub redirect: String,
-    /// The value of the flow cookie ([`crate::session::CookieKind::Flow`]).
-    pub flow_cookie: String,
+    /// The cookie that binds the answer to this browser.
+    pub cookie: StartCookie,
 }
 
-// Both carry the `state`.
+/// The cookie a start of a sign-in sets; set with
+/// [`crate::session::Cookies::start`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum StartCookie {
+    /// The sealed flow of an `oidc` or `oauth2` provider
+    /// ([`crate::session::CookieKind::Flow`]).
+    Flow(String),
+    /// The nonce of a waiting SAML sign-in, in the cookie named after its
+    /// key ([`crate::session::Cookies::set_saml`]).
+    Saml { key: String, nonce: String },
+}
+
+// Both carry the `state`, or the nonce.
 impl std::fmt::Debug for ProviderStart {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProviderStart").finish_non_exhaustive()
@@ -153,7 +165,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     async fn provider_fault(&self, provider: &External) -> Result<Option<String>> {
         let store = &self.inner.store;
-        let configured = provider.config.recorded_issuer();
+        // A SAML provider whose metadata cannot be read is faulty already.
+        let Some(configured) = provider.recorded_issuer() else {
+            return Ok(None);
+        };
         if let Some(record) = store.provider_record(provider.id()).await.map_err(db)?
             && record.issuer != configured
         {
@@ -229,8 +244,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
         return_to: &str,
         reauth: Option<Reauthentication>,
         fresh: bool,
+        client_addr: IpAddr,
     ) -> Result<ProviderStart> {
         provider.usable()?;
+        if provider.config.kind == ProviderKind::Saml {
+            return self
+                .start_saml(provider, return_to, reauth, fresh, client_addr)
+                .await;
+        }
         // Fail here, and not after the person signed in at the provider.
         provider.secret()?;
         let now = self.now();
@@ -245,10 +266,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     .await?
             }
             ProviderKind::Oauth2 => provider.oauth2_authorize_url(&flow, &redirect_uri),
+            ProviderKind::Saml => return Err(crate::internal("a SAML provider has no flow")),
         };
         Ok(ProviderStart {
             redirect,
-            flow_cookie: flow.seal(&self.inner.sealer)?,
+            cookie: StartCookie::Flow(flow.seal(&self.inner.sealer)?),
         })
     }
 
@@ -272,16 +294,18 @@ impl<S: Store + Clone + 'static> Auth<S> {
         {
             return Err(crate::local::throttled(START_WINDOW));
         }
-        self.start_flow(&provider, return_to, None, false).await
+        self.start_flow(&provider, return_to, None, false, client_addr)
+            .await
     }
 
-    /// Sends `user` to sign in again, in person, at an `oidc` provider
-    /// linked to the account, for an action that needs a recent sign-in
-    /// (a token for Posit Connect's clients from the account page). The
-    /// provider is asked with `prompt=login` and `max_age=0`, as for the
-    /// device flow's `admin` scope, and the callback refuses an answer
-    /// that does not show a sign-in made just now. `None` when the account
-    /// has no such provider: it signs in again on the sign-in page.
+    /// Sends `user` to sign in again, in person, at an `oidc` or `saml`
+    /// provider linked to the account, for an action that needs a recent
+    /// sign-in (a token for Posit Connect's clients from the account
+    /// page). The provider is asked with `prompt=login` and `max_age=0`,
+    /// or `ForceAuthn`, as for the device flow's `admin` scope, and the
+    /// answer is refused unless it shows a sign-in made just now. `None`
+    /// when the account has no such provider: it signs in again on the
+    /// sign-in page.
     pub async fn begin_fresh_sign_in(
         &self,
         user: &User,
@@ -298,18 +322,19 @@ impl<S: Store + Clone + 'static> Auth<S> {
         {
             return Err(crate::local::throttled(START_WINDOW));
         }
-        self.start_flow(&provider, return_to, None, true)
+        self.start_flow(&provider, return_to, None, true, client_addr)
             .await
             .map(Some)
     }
 
-    /// Sends `user` to sign in again at an `oidc` provider linked to the
-    /// account, to approve the device code `device`.
+    /// Sends `user` to sign in again at an `oidc` or `saml` provider
+    /// linked to the account, to approve the device code `device`.
     pub(crate) async fn begin_reauthentication(
         &self,
         user: &User,
         device: String,
         return_to: &str,
+        client_addr: IpAddr,
     ) -> Result<ProviderStart> {
         let Some(provider) = self.reauthentication_provider(user).await? else {
             return Err(Error::new(
@@ -322,12 +347,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
             device,
             user: user.id.to_string(),
         };
-        self.start_flow(&provider, return_to, Some(reauth), false)
+        self.start_flow(&provider, return_to, Some(reauth), false, client_addr)
             .await
     }
 
-    /// An `oidc` provider that the account is linked to and that can be
-    /// used. An `oauth2` provider cannot say when the person signed in.
+    /// An `oidc` or `saml` provider that the account is linked to and that
+    /// can be used. An `oauth2` provider cannot say when the person signed
+    /// in.
     pub(crate) async fn reauthentication_provider(
         &self,
         user: &User,
@@ -343,7 +369,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .providers
             .iter()
             .find(|p| {
-                p.config.kind == ProviderKind::Oidc
+                matches!(p.config.kind, ProviderKind::Oidc | ProviderKind::Saml)
                     && p.fault().is_none()
                     && identities.iter().any(|i| i.provider == p.id())
             })
@@ -368,6 +394,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
     }
 
     async fn finish(&self, provider: &External, callback: Callback<'_>) -> Result<CallbackOutcome> {
+        if provider.config.kind == ProviderKind::Saml {
+            return Err(provider.refused("a SAML provider answers at its own address"));
+        }
         let now = self.now();
         let flow = callback
             .flow_cookie
@@ -410,6 +439,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     .await?
             }
             ProviderKind::Oauth2 => provider.oauth2_identity(code, &flow, &redirect_uri).await?,
+            ProviderKind::Saml => return Err(crate::internal("a SAML provider has no code")),
         };
         self.check_issuer(provider).await?;
         match &flow.reauth {
@@ -433,17 +463,33 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     return_to: flow.return_to,
                 })
             }
-            Some(reauth) => self
-                .approve_after_reauthentication(provider, &identity, reauth, callback)
+            Some(reauth) => {
+                let signed_in = match callback.session {
+                    Some(value) => self.live_session(value).await?.map(|(_, user)| user),
+                    None => None,
+                };
+                self.approve_after_reauthentication(
+                    provider,
+                    &identity,
+                    reauth,
+                    signed_in,
+                    callback.client_addr,
+                )
                 .await
-                .map(CallbackOutcome::DeviceApproved),
+                .map(CallbackOutcome::DeviceApproved)
+            }
         }
     }
 
     /// Records the provider's issuer at its first use, and refuses the
     /// provider if another one is recorded under its id.
-    async fn check_issuer(&self, provider: &External) -> Result<()> {
-        let configured = provider.config.recorded_issuer();
+    pub(crate) async fn check_issuer(&self, provider: &External) -> Result<()> {
+        let Some(configured) = provider.recorded_issuer() else {
+            return Err(provider
+                .usable()
+                .err()
+                .unwrap_or_else(|| provider.misconfigured("its metadata cannot be read")));
+        };
         let record = self
             .inner
             .store
@@ -460,7 +506,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// The account an identity signs in as, created if the provider's
     /// configuration allows, with the provider's groups set.
-    async fn account_of(
+    pub(crate) async fn account_of(
         &self,
         provider: &External,
         identity: &ExternalIdentity,
@@ -610,7 +656,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 Event::new("sign_in.groups_unchanged", now).actor(user.id, Some(client_addr));
             event.detail = json!({
                 "user": user.name, "provider": provider.id(),
-                "claim": provider.config.groups_claim,
+                "claim": if provider.config.kind == ProviderKind::Saml {
+                    provider.config.groups_attribute.as_deref().unwrap_or_default()
+                } else {
+                    provider.config.groups_claim.as_str()
+                },
             });
             self.record(event);
             return Ok(());
@@ -833,17 +883,21 @@ fn group_of_another_source(group: &Group) -> String {
 /// it does not: the issuer recorded under its id, and the sources of the
 /// groups its `group_map` names. For `openseat-hub check`, which reads the
 /// database without the running Hub's help; the Hub itself finds the same
-/// in [`Auth::prepare_providers`].
+/// in [`Auth::prepare_providers`]. `configured_issuer` is what the
+/// configuration gives now: [`ProviderConfig::recorded_issuer`], or for a
+/// `saml` provider the entity id of its metadata, `None` when that cannot
+/// be read.
 pub fn conflict_with_database(
     config: &ProviderConfig,
+    configured_issuer: Option<&str>,
     recorded_issuer: Option<&str>,
     groups: &[Group],
 ) -> Option<String> {
-    let configured = config.recorded_issuer();
     if let Some(recorded) = recorded_issuer
+        && let Some(configured) = configured_issuer
         && recorded != configured
     {
-        return Some(issuer_changed(&config.id, recorded, &configured));
+        return Some(issuer_changed(&config.id, recorded, configured));
     }
     config.group_map.values().find_map(|name| {
         groups

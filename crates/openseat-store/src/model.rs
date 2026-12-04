@@ -503,6 +503,46 @@ pub struct Session {
     /// never changed by its renewal (stage 3b, C30). `None` for a session
     /// made before migration 13.
     pub signed_in_at: Option<Millis>,
+    /// When the session ends whatever its use: the `SessionNotOnOrAfter`
+    /// of the SAML assertion it was made from. `None` for any other.
+    pub not_after: Option<Millis>,
+}
+
+/// A sign-in through a SAML provider that waits for its response (stage
+/// 3c, §1.4). Only the hash of the browser's nonce is stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SamlRequest {
+    /// The `RelayState`: 22 base64url characters.
+    pub key: String,
+    pub provider_id: String,
+    pub nonce_hash: String,
+    /// The id of the `AuthnRequest`.
+    pub request_id: String,
+    /// The SAML library's record of the request.
+    pub tracker: Vec<u8>,
+    /// Where the browser goes after sign-in. The hub checked it.
+    pub return_to: String,
+    /// For an action that needs a recent sign-in.
+    pub fresh: bool,
+    /// The device code the sign-in approves, and the user approving it.
+    pub reauth_device: Option<String>,
+    pub reauth_user: Option<String>,
+    /// The client's address, an IPv6 address by its /64.
+    pub client_net: String,
+    pub created_at: Millis,
+    pub expires_at: Millis,
+}
+
+/// How the one transaction of a SAML sign-in ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SamlFinish {
+    /// The request was used, the assertion recorded and the session, if
+    /// any, inserted.
+    Done,
+    /// The request no longer waits: used, expired, or of another provider.
+    RequestGone,
+    /// The assertion was used before. Nothing changed.
+    Replayed,
 }
 
 /// One address of a space: the one made from its name, an alias, or a

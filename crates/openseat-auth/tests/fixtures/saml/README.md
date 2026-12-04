@@ -16,8 +16,8 @@ identity provider. Their certificates name `idp.example.test`.
 | `cases.sha256` | SHA-256 of the 61 documents, as the research published them. |
 | `metadata-two-idps.xml` | Metadata describing two identity providers (refused). |
 | `metadata-4096.xml` | Metadata with two 4096-bit certificates, for the tracker's size. |
-| `cases/hub/*.xml`, `cases/hub/hub-cases.tsv` | Signed responses for checks 9 to 11: mapping, single values, groups, `AuthnInstant`, `SessionNotOnOrAfter`, `OneTimeUse`, no `InResponseTo`. |
-| `keys-test-only/` | The test keys and certificates: the IdP's, the rollover key, an attacker's. |
+| `cases/hub/*.xml`, `cases/hub/hub-cases.tsv` | Signed responses for checks 9 to 11: mapping, single values, groups, `AuthnInstant`, `SessionNotOnOrAfter`, `OneTimeUse`, no `InResponseTo`; later sign-ins of the same person without groups or with none, and another person, each with an assertion id of its own. |
+| `keys-test-only/` | The test keys and certificates: the IdP's, the rollover key, an attacker's, and a 1024-bit RSA certificate (`weak-rsa1024.crt.pem`, no key kept) that metadata must not name. |
 | `make_cases.py`, `keys.py`, `check_valid.sh` | The research's generator, key maker and `xmlsec1` cross-check, unchanged from `docs/research/data/sign-in/saml/` of the specification repository. |
 | `make_hub_cases.py` | The generator of `cases/hub/`; it reuses `make_cases.py`'s signer. |
 | `make_metadata_4096.py` | The generator of `metadata-4096.xml` (fresh keys, not kept). |

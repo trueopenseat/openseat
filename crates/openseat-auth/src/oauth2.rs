@@ -38,7 +38,7 @@ impl External {
         redirect_uri: &str,
     ) -> Result<Tokens> {
         let secret = self.secret()?;
-        let client_id = self.config.client_id.as_str();
+        let client_id = self.client_id();
         let basic = STANDARD.encode(format!("{}:{}", url_encode(client_id), url_encode(secret)));
         let body = url_pairs(&[
             ("grant_type", "authorization_code"),
@@ -97,7 +97,7 @@ impl External {
         let challenge = flow.challenge();
         let query = url_pairs(&[
             ("response_type", "code"),
-            ("client_id", self.config.client_id.as_str()),
+            ("client_id", self.client_id()),
             ("redirect_uri", redirect_uri),
             ("scope", scopes.as_str()),
             ("state", flow.state.as_str()),

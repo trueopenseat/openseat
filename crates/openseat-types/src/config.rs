@@ -656,6 +656,8 @@ pub enum ProviderKind {
     Oidc,
     /// Plain OAuth 2.0, for a service without OIDC.
     Oauth2,
+    /// SAML 2.0: the identity provider's metadata is a file (stage 3c).
+    Saml,
 }
 
 impl ProviderKind {
@@ -663,6 +665,7 @@ impl ProviderKind {
         match self {
             ProviderKind::Oidc => "oidc",
             ProviderKind::Oauth2 => "oauth2",
+            ProviderKind::Saml => "saml",
         }
     }
 }
@@ -757,9 +760,13 @@ pub struct ProviderConfig {
     pub token_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub userinfo_url: Option<String>,
-    pub client_id: String,
-    /// The file that holds the client secret. Only the Hub may read it.
-    pub client_secret_file: PathBuf,
+    /// `oidc` and `oauth2`: the client id registered at the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// `oidc` and `oauth2`: the file that holds the client secret. Only
+    /// the Hub may read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_file: Option<PathBuf>,
     #[serde(default = "default_provider_scopes")]
     pub scopes: Vec<String>,
     /// Where the person's unchanging identifier is found. `sub` for
@@ -780,6 +787,83 @@ pub struct ProviderConfig {
     /// ignored.
     #[serde(default)]
     pub group_map: BTreeMap<String, String>,
+    /// `saml`: the identity provider's metadata, as a file the Hub reads
+    /// at start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idp_metadata_file: Option<PathBuf>,
+    /// `saml`: where the person's fixed identifier is found: `name_id`
+    /// (the persistent name id), or the name of an attribute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// `saml`: the attribute a new account's name is made from. Without
+    /// it, the subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username_attribute: Option<String>,
+    /// `saml`: the attribute that holds the e-mail address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_attribute: Option<String>,
+    /// `saml`: the attribute that holds the display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name_attribute: Option<String>,
+    /// `saml`: the attribute that holds the groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_attribute: Option<String>,
+    /// `saml`: whether the e-mail attribute counts as verified, so that
+    /// the Hub sends mail to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trust_email: bool,
+}
+
+/// The `subject` of a `saml` provider that names the persistent name id.
+pub const SAML_NAME_ID: &str = "name_id";
+
+/// The keys of `[[auth.providers]]` that only a provider of type `saml`
+/// takes, and those it does not take.
+const SAML_ONLY_KEYS: &[&str] = &[
+    "idp_metadata_file",
+    "subject",
+    "username_attribute",
+    "email_attribute",
+    "display_name_attribute",
+    "groups_attribute",
+    "trust_email",
+];
+const NOT_FOR_SAML_KEYS: &[&str] = &[
+    "client_id",
+    "client_secret_file",
+    "issuer",
+    "authorize_url",
+    "token_url",
+    "userinfo_url",
+    "scopes",
+    "subject_claim",
+    "username_claim",
+    "email_claim",
+    "groups_claim",
+];
+
+/// Ends of SAML attribute names that name a person today and may name
+/// another tomorrow (§1.1 of stage 3c). `check` warns about a subject so
+/// named.
+const CHANGEABLE_ATTRIBUTE_ENDS: &[&str] = &[
+    "emailaddress",
+    "email",
+    "mail",
+    "name",
+    "upn",
+    "givenname",
+    "surname",
+    "displayname",
+];
+
+/// Whether a SAML attribute named `name` is known to change or to pass to
+/// another person.
+pub fn is_changeable_attribute(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "uid"
+        || CHANGEABLE_ATTRIBUTE_ENDS
+            .iter()
+            .any(|end| lower.ends_with(end))
 }
 
 impl ProviderConfig {
@@ -793,7 +877,8 @@ impl ProviderConfig {
     /// an `oauth2` one the token address and the user-info address, with
     /// a space between them. The user-info address is the one that says
     /// who signed in, so another one under the same id is another
-    /// provider.
+    /// provider. A `saml` provider's is the entity id of its metadata
+    /// file, which only the Hub reads: here it is empty.
     pub fn recorded_issuer(&self) -> String {
         match self.kind {
             ProviderKind::Oidc => self.issuer.clone().unwrap_or_default(),
@@ -802,7 +887,13 @@ impl ProviderConfig {
                 self.token_url.as_deref().unwrap_or_default(),
                 self.userinfo_url.as_deref().unwrap_or_default()
             ),
+            ProviderKind::Saml => String::new(),
         }
+    }
+
+    /// `saml`: whether the subject is the persistent name id.
+    pub fn subject_is_name_id(&self) -> bool {
+        self.subject.as_deref().is_none_or(|s| s == SAML_NAME_ID)
     }
 }
 
@@ -1213,6 +1304,41 @@ fn positive_cpu(key: &str, cpu: f64) -> Check {
     )
 }
 
+/// Refuses, in the file as written, a key of `[[auth.providers]]` that the
+/// provider's type does not take. Keys with a default cannot be told apart
+/// from absent ones once the file is read.
+fn refuse_keys_of_other_kinds(table: &toml::Table) -> Check {
+    let providers = table
+        .get("auth")
+        .and_then(|auth| auth.get("providers"))
+        .and_then(toml::Value::as_array);
+    for provider in providers.into_iter().flatten() {
+        let Some(provider) = provider.as_table() else {
+            continue;
+        };
+        let id = provider
+            .get("id")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("");
+        let kind = provider
+            .get("type")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("");
+        let refused = if kind == ProviderKind::Saml.as_str() {
+            NOT_FOR_SAML_KEYS
+        } else {
+            SAML_ONLY_KEYS
+        };
+        if let Some(key) = refused.iter().find(|key| provider.contains_key(**key)) {
+            return Err(fail(
+                &format!("auth.providers[{id}].{key}"),
+                format!("is not used by a provider of type \"{kind}\"; remove it"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl HubConfig {
     /// Reads and checks a configuration file. The error names the key and
     /// says what to change.
@@ -1245,6 +1371,7 @@ impl HubConfig {
                 ));
             }
         }
+        refuse_keys_of_other_kinds(&table)?;
         let config: HubConfig = toml::from_str(text).map_err(|e| {
             let at = e
                 .span()
@@ -1998,101 +2125,10 @@ impl HubConfig {
                 &key("name"),
                 "must be 1 to 100 characters: it is shown on the sign-in page",
             )?;
-            ensure(
-                !provider.client_id.is_empty() && !provider.client_id.chars().any(char::is_control),
-                &key("client_id"),
-                "is required: the client id registered at the provider",
-            )?;
-            absolute(&key("client_secret_file"), &provider.client_secret_file)?;
-            let url = |name: &str, value: Option<&String>, wanted: bool| -> Check {
-                match (value, wanted) {
-                    (Some(value), true) => ensure(
-                        is_provider_url(value),
-                        &key(name),
-                        "must be an https URL without a fragment (http is accepted for a loopback address only)",
-                    ),
-                    (None, true) => Err(fail(
-                        &key(name),
-                        format!(
-                            "is required for a provider of type \"{}\"",
-                            provider.kind.as_str()
-                        ),
-                    )),
-                    (Some(_), false) => Err(fail(
-                        &key(name),
-                        format!(
-                            "is not used by a provider of type \"{}\"; remove it",
-                            provider.kind.as_str()
-                        ),
-                    )),
-                    (None, false) => Ok(()),
-                }
-            };
-            let oidc = provider.kind == ProviderKind::Oidc;
-            url("issuer", provider.issuer.as_ref(), oidc)?;
-            url("authorize_url", provider.authorize_url.as_ref(), !oidc)?;
-            url("token_url", provider.token_url.as_ref(), !oidc)?;
-            url("userinfo_url", provider.userinfo_url.as_ref(), !oidc)?;
-            if let Some(issuer) = &provider.issuer {
-                ensure(
-                    !issuer.contains('?'),
-                    &key("issuer"),
-                    "must not have a query",
-                )?;
-            }
-            for scope in &provider.scopes {
-                ensure(
-                    !scope.is_empty()
-                        && scope
-                            .bytes()
-                            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\'),
-                    &key("scopes"),
-                    "each scope is a word without spaces, for example [\"openid\", \"profile\", \"email\"]",
-                )?;
-            }
-            if oidc {
-                ensure(
-                    provider.scopes.iter().any(|s| s == "openid"),
-                    &key("scopes"),
-                    "must include \"openid\" for a provider of type \"oidc\"",
-                )?;
+            if provider.kind == ProviderKind::Saml {
+                self.validate_saml_provider(provider)?;
             } else {
-                ensure(
-                    provider.subject_claim.is_some(),
-                    &key("subject_claim"),
-                    "is required for a provider of type \"oauth2\": name a value that never changes for a user, such as a numeric id",
-                )?;
-                // Without a signed token nothing says who the provider
-                // lets in; an administrator links each account.
-                ensure(
-                    provider.create_accounts != CreateAccounts::Always,
-                    &key("create_accounts"),
-                    "\"always\" is not allowed for a provider of type \"oauth2\"; use \"never\" or a list of groups",
-                )?;
-            }
-            let subject = provider.subject_claim();
-            ensure(
-                is_claim_name(subject),
-                &key("subject_claim"),
-                "must be the name of a claim",
-            )?;
-            ensure(
-                !CHANGEABLE_CLAIMS.contains(&subject.to_ascii_lowercase().as_str()),
-                &key("subject_claim"),
-                &format!(
-                    "`{subject}` can change or be given to another person; name a value that never changes for a user, such as `sub` or a numeric id"
-                ),
-            )?;
-            for (name, claim) in [
-                ("username_claim", &provider.username_claim),
-                ("email_claim", &provider.email_claim),
-                ("groups_claim", &provider.groups_claim),
-            ] {
-                ensure(
-                    is_claim_name(claim),
-                    &key(name),
-                    "must be the name of a claim",
-                )?;
+                self.validate_oauth_provider(provider)?;
             }
             if let CreateAccounts::Groups(groups) = &provider.create_accounts {
                 ensure(
@@ -2128,6 +2164,197 @@ impl HubConfig {
             }
         }
         Ok(())
+    }
+
+    /// The keys of an `oidc` or `oauth2` provider.
+    fn validate_oauth_provider(&self, provider: &ProviderConfig) -> Check {
+        let id = provider.id.as_str();
+        let key = |name: &str| format!("auth.providers[{id}].{name}");
+        ensure(
+            provider
+                .client_id
+                .as_deref()
+                .is_some_and(|c| !c.is_empty() && !c.chars().any(char::is_control)),
+            &key("client_id"),
+            "is required: the client id registered at the provider",
+        )?;
+        match &provider.client_secret_file {
+            Some(path) => absolute(&key("client_secret_file"), path)?,
+            None => {
+                return Err(fail(
+                    &key("client_secret_file"),
+                    "is required: the file that holds the client secret".to_owned(),
+                ));
+            }
+        }
+        for name in SAML_ONLY_KEYS {
+            let given = match *name {
+                "idp_metadata_file" => provider.idp_metadata_file.is_some(),
+                "subject" => provider.subject.is_some(),
+                "username_attribute" => provider.username_attribute.is_some(),
+                "email_attribute" => provider.email_attribute.is_some(),
+                "display_name_attribute" => provider.display_name_attribute.is_some(),
+                "groups_attribute" => provider.groups_attribute.is_some(),
+                _ => provider.trust_email,
+            };
+            ensure(
+                !given,
+                &key(name),
+                &format!(
+                    "is not used by a provider of type \"{}\"; remove it",
+                    provider.kind.as_str()
+                ),
+            )?;
+        }
+        let url = |name: &str, value: Option<&String>, wanted: bool| -> Check {
+            match (value, wanted) {
+                (Some(value), true) => ensure(
+                    is_provider_url(value),
+                    &key(name),
+                    "must be an https URL without a fragment (http is accepted for a loopback address only)",
+                ),
+                (None, true) => Err(fail(
+                    &key(name),
+                    format!(
+                        "is required for a provider of type \"{}\"",
+                        provider.kind.as_str()
+                    ),
+                )),
+                (Some(_), false) => Err(fail(
+                    &key(name),
+                    format!(
+                        "is not used by a provider of type \"{}\"; remove it",
+                        provider.kind.as_str()
+                    ),
+                )),
+                (None, false) => Ok(()),
+            }
+        };
+        let oidc = provider.kind == ProviderKind::Oidc;
+        url("issuer", provider.issuer.as_ref(), oidc)?;
+        url("authorize_url", provider.authorize_url.as_ref(), !oidc)?;
+        url("token_url", provider.token_url.as_ref(), !oidc)?;
+        url("userinfo_url", provider.userinfo_url.as_ref(), !oidc)?;
+        if let Some(issuer) = &provider.issuer {
+            ensure(
+                !issuer.contains('?'),
+                &key("issuer"),
+                "must not have a query",
+            )?;
+        }
+        for scope in &provider.scopes {
+            ensure(
+                !scope.is_empty()
+                    && scope
+                        .bytes()
+                        .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\'),
+                &key("scopes"),
+                "each scope is a word without spaces, for example [\"openid\", \"profile\", \"email\"]",
+            )?;
+        }
+        if oidc {
+            ensure(
+                provider.scopes.iter().any(|s| s == "openid"),
+                &key("scopes"),
+                "must include \"openid\" for a provider of type \"oidc\"",
+            )?;
+        } else {
+            ensure(
+                provider.subject_claim.is_some(),
+                &key("subject_claim"),
+                "is required for a provider of type \"oauth2\": name a value that never changes for a user, such as a numeric id",
+            )?;
+            // Without a signed token nothing says who the provider
+            // lets in; an administrator links each account.
+            ensure(
+                provider.create_accounts != CreateAccounts::Always,
+                &key("create_accounts"),
+                "\"always\" is not allowed for a provider of type \"oauth2\"; use \"never\" or a list of groups",
+            )?;
+        }
+        let subject = provider.subject_claim();
+        ensure(
+            is_claim_name(subject),
+            &key("subject_claim"),
+            "must be the name of a claim",
+        )?;
+        ensure(
+            !CHANGEABLE_CLAIMS.contains(&subject.to_ascii_lowercase().as_str()),
+            &key("subject_claim"),
+            &format!(
+                "`{subject}` can change or be given to another person; name a value that never changes for a user, such as `sub` or a numeric id"
+            ),
+        )?;
+        for (name, claim) in [
+            ("username_claim", &provider.username_claim),
+            ("email_claim", &provider.email_claim),
+            ("groups_claim", &provider.groups_claim),
+        ] {
+            ensure(
+                is_claim_name(claim),
+                &key(name),
+                "must be the name of a claim",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The keys of a `saml` provider (stage 3c, §1.1), and the rule that
+    /// its sign-in cookie needs an HTTPS address.
+    fn validate_saml_provider(&self, provider: &ProviderConfig) -> Check {
+        let id = provider.id.as_str();
+        let key = |name: &str| format!("auth.providers[{id}].{name}");
+        for (name, given) in [
+            ("client_id", provider.client_id.is_some()),
+            ("client_secret_file", provider.client_secret_file.is_some()),
+            ("issuer", provider.issuer.is_some()),
+            ("authorize_url", provider.authorize_url.is_some()),
+            ("token_url", provider.token_url.is_some()),
+            ("userinfo_url", provider.userinfo_url.is_some()),
+            ("subject_claim", provider.subject_claim.is_some()),
+        ] {
+            ensure(
+                !given,
+                &key(name),
+                "is not used by a provider of type \"saml\"; remove it",
+            )?;
+        }
+        match &provider.idp_metadata_file {
+            Some(path) => absolute(&key("idp_metadata_file"), path)?,
+            None => {
+                return Err(fail(
+                    &key("idp_metadata_file"),
+                    "is required for a provider of type \"saml\": the identity provider's \
+                     metadata, as a file"
+                        .to_owned(),
+                ));
+            }
+        }
+        for (name, value) in [
+            ("subject", &provider.subject),
+            ("username_attribute", &provider.username_attribute),
+            ("email_attribute", &provider.email_attribute),
+            ("display_name_attribute", &provider.display_name_attribute),
+            ("groups_attribute", &provider.groups_attribute),
+        ] {
+            if let Some(value) = value {
+                ensure(
+                    !value.is_empty()
+                        && value.len() <= 1024
+                        && !value.chars().any(|c| c.is_control() || c.is_whitespace()),
+                    &key(name),
+                    "must be the name of an attribute, of 1 to 1024 characters without spaces",
+                )?;
+            }
+        }
+        // The cookie of a sign-in in progress is `Secure` and
+        // `SameSite=None`: a browser keeps it only over HTTPS.
+        ensure(
+            self.server.tls_cert.is_some() || !self.server.allow_insecure_cookies,
+            &key("type"),
+            "a provider of type \"saml\" needs the Hub's public address to be https; remove \
+             server.allow_insecure_cookies, or serve the Hub over TLS",
+        )
     }
 
     fn validate_backends(&self) -> Check {
@@ -2258,6 +2485,16 @@ impl HubConfig {
             if urls.into_iter().flatten().any(is_loopback_http_url) {
                 warnings.push(format!(
                     "auth provider `{}` is reached over plain HTTP on this machine. For development only.",
+                    provider.id
+                ));
+            }
+            if provider.kind == ProviderKind::Saml
+                && let Some(subject) = provider.subject.as_deref()
+                && subject != SAML_NAME_ID
+                && is_changeable_attribute(subject)
+            {
+                warnings.push(format!(
+                    "auth provider `{}` takes the subject from the attribute `{subject}`, which can change or be given to another person; the account would then pass to them. Use the persistent name id or the provider's fixed object id.",
                     provider.id
                 ));
             }
@@ -2422,9 +2659,16 @@ path = "/usr/bin/python3.12"
         let config = HubConfig::parse(&example_with_providers()).unwrap();
         assert_eq!(config.auth.local, LocalSignIn::All);
         assert_eq!(config.auth.session_max, Duration::from_secs(7 * 24 * 3600));
-        let [corp, code] = &config.auth.providers[..] else {
-            panic!("two providers: {:?}", config.auth.providers);
+        let [corp, code, idp] = &config.auth.providers[..] else {
+            panic!("three providers: {:?}", config.auth.providers);
         };
+        assert_eq!(idp.kind, ProviderKind::Saml);
+        assert!(idp.subject_is_name_id());
+        assert_eq!(
+            idp.idp_metadata_file.as_deref(),
+            Some(Path::new("/etc/openseat/saml/idp.xml"))
+        );
+        assert_eq!(idp.groups_attribute.as_deref(), Some("groups"));
         assert_eq!(corp.id, "corp");
         assert_eq!(corp.kind, ProviderKind::Oidc);
         assert_eq!(corp.subject_claim(), "sub");
@@ -2599,6 +2843,146 @@ path = "/usr/bin/python3.12"
             err.contains("the Hub group `data` is also mapped by provider `corp`"),
             "{err}"
         );
+    }
+
+    const SAML: &str = "id = \"idp\"\nname = \"Single sign-on\"\ntype = \"saml\"\n\
+        idp_metadata_file = \"/etc/openseat/saml/idp.xml\"\n";
+
+    #[test]
+    fn a_saml_provider_takes_its_own_keys_and_no_others() {
+        let config = HubConfig::parse(&with_provider(&format!(
+            "{SAML}subject = \"oid\"\nusername_attribute = \"user\"\n\
+             email_attribute = \"mail\"\ndisplay_name_attribute = \"cn\"\n\
+             groups_attribute = \"memberOf\"\ntrust_email = true\n\
+             create_accounts = \"always\"\n"
+        )))
+        .unwrap();
+        let idp = &config.auth.providers[0];
+        assert_eq!(idp.kind, ProviderKind::Saml);
+        assert_eq!(idp.subject.as_deref(), Some("oid"));
+        assert!(!idp.subject_is_name_id());
+        assert!(idp.trust_email);
+        assert_eq!(idp.client_id, None);
+        assert_eq!(idp.recorded_issuer(), "");
+        let minimal = HubConfig::parse(&with_provider(SAML)).unwrap();
+        assert!(minimal.auth.providers[0].subject_is_name_id());
+        assert!(!minimal.auth.providers[0].trust_email);
+
+        // The keys of OAuth are refused, those with a default too.
+        for line in [
+            "client_id = \"x\"",
+            "client_secret_file = \"/etc/x\"",
+            "issuer = \"https://login.example.com\"",
+            "scopes = [\"openid\"]",
+            "subject_claim = \"sub\"",
+            "username_claim = \"preferred_username\"",
+            "email_claim = \"email\"",
+            "groups_claim = \"groups\"",
+        ] {
+            let err = provider_error(&format!("{SAML}{line}\n"));
+            let key = line.split(' ').next().unwrap();
+            assert!(
+                err.starts_with(&format!(
+                    "auth.providers[idp].{key}: is not used by a provider of type \"saml\""
+                )),
+                "{line}: {err}"
+            );
+        }
+        // And the keys of SAML for the others.
+        for line in [
+            "idp_metadata_file = \"/etc/x.xml\"",
+            "subject = \"name_id\"",
+            "groups_attribute = \"groups\"",
+            "trust_email = false",
+        ] {
+            let err = provider_error(&format!("{OIDC}{line}\n"));
+            let key = line.split(' ').next().unwrap();
+            assert!(
+                err.starts_with(&format!(
+                    "auth.providers[corp].{key}: is not used by a provider of type \"oidc\""
+                )),
+                "{line}: {err}"
+            );
+        }
+        let err = provider_error(
+            &SAML.replace("idp_metadata_file = \"/etc/openseat/saml/idp.xml\"\n", ""),
+        );
+        assert!(
+            err.starts_with("auth.providers[idp].idp_metadata_file: is required"),
+            "{err}"
+        );
+        let err = provider_error(&SAML.replace("/etc/openseat/saml/idp.xml", "idp.xml"));
+        assert!(err.contains("must be an absolute path"), "{err}");
+        let err = provider_error(&format!("{SAML}subject = \"\"\n"));
+        assert!(err.starts_with("auth.providers[idp].subject: "), "{err}");
+        // Without client_id an OIDC provider is refused as before.
+        let err = provider_error(&OIDC.replace("client_id = \"openseat\"\n", ""));
+        assert!(
+            err.starts_with("auth.providers[corp].client_id: is required"),
+            "{err}"
+        );
+        let err = provider_error(
+            &OIDC.replace("client_secret_file = \"/etc/openseat/corp.secret\"\n", ""),
+        );
+        assert!(
+            err.starts_with("auth.providers[corp].client_secret_file: is required"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_saml_provider_needs_an_https_hub() {
+        let insecure = format!(
+            "{}\n[[auth.providers]]\n{SAML}",
+            minimal().replace(
+                "hub_host = \"hub.example.com\"\n",
+                "hub_host = \"hub.example.com\"\nallow_insecure_cookies = true\n"
+            )
+        );
+        let err = HubConfig::parse(&insecure).unwrap_err().message;
+        assert!(
+            err.starts_with("auth.providers[idp].type: a provider of type \"saml\" needs"),
+            "{err}"
+        );
+        // Behind a proxy that ends TLS, the public address is https.
+        HubConfig::parse(&with_provider(SAML)).unwrap();
+    }
+
+    #[test]
+    fn a_saml_subject_that_can_pass_to_another_person_is_warned_about() {
+        for subject in [
+            "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress",
+            "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name",
+            "urn:oid:0.9.2342.19200300.100.1.3:mail",
+            "uid",
+            "UPN",
+            "displayName",
+        ] {
+            let config =
+                HubConfig::parse(&with_provider(&format!("{SAML}subject = \"{subject}\"\n")))
+                    .unwrap();
+            assert!(
+                config
+                    .warnings()
+                    .iter()
+                    .any(|w| w.contains("can change or be given to another person")),
+                "{subject}: {:?}",
+                config.warnings()
+            );
+        }
+        for subject in [
+            "name_id",
+            "http://schemas.microsoft.com/identity/claims/objectidentifier",
+        ] {
+            let config =
+                HubConfig::parse(&with_provider(&format!("{SAML}subject = \"{subject}\"\n")))
+                    .unwrap();
+            assert!(
+                config.warnings().is_empty(),
+                "{subject}: {:?}",
+                config.warnings()
+            );
+        }
     }
 
     #[test]

@@ -372,7 +372,8 @@ impl<D: AccessSource> AccessCache<D> {
         // does. A failed write only means the next read tries again.
         let mut sign_in_ends = session.expires_at;
         if now - session.last_seen_at >= TOUCH_INTERVAL {
-            let extended = session_expiry(session.created_at, now, self.session_max);
+            let extended =
+                session_expiry(session.created_at, now, self.session_max, session.not_after);
             if self
                 .source
                 .touch_session(session.id, now, extended)

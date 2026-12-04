@@ -392,7 +392,7 @@ impl External {
         let challenge = flow.challenge();
         let mut pairs = vec![
             ("response_type", "code"),
-            ("client_id", self.config.client_id.as_str()),
+            ("client_id", self.client_id()),
             ("redirect_uri", redirect_uri),
             ("scope", scopes.as_str()),
             ("state", flow.state.as_str()),
@@ -451,14 +451,7 @@ impl External {
             cache.loaded = true;
         }
         let verify = |keys: &[Jwk]| {
-            verify_id_token(
-                id_token,
-                keys,
-                self.issuer(),
-                &self.config.client_id,
-                nonce,
-                now,
-            )
+            verify_id_token(id_token, keys, self.issuer(), self.client_id(), nonce, now)
         };
         let mut verified = verify(&cache.keys);
         if verified == Err(IdTokenError::UnknownKey) {
@@ -816,10 +809,15 @@ mod tests {
             "client_id": CLIENT, "client_secret_file": "/nonexistent",
         }))
         .unwrap();
-        let provider = External::build(vec![ProviderSetup {
-            config,
-            client_secret: Ok("secret".to_owned()),
-        }])
+        let provider = External::build(
+            vec![ProviderSetup {
+                config,
+                client_secret: Ok("secret".to_owned()),
+                metadata: None,
+            }],
+            "https://hub.example.test",
+            0,
+        )
         .pop()
         .unwrap();
         Issuer {

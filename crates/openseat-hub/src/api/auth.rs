@@ -26,8 +26,12 @@ pub async fn token(
     ctx: Ctx,
     Json(request): Json<TokenRequest>,
 ) -> ApiResult<Response> {
-    let issued = app.auth.exchange_password(&request, ctx.client).await?;
-    Ok(ok(&issued))
+    let issued = app.auth.exchange_password(&request, ctx.client).await;
+    if let Some(metrics) = &app.metrics {
+        let result = issued.as_ref().map(|_| ()).map_err(|e| e.code);
+        metrics.sign_in_attempt("local", crate::web::saml::outcome(result));
+    }
+    Ok(ok(&issued?))
 }
 
 pub async fn password(

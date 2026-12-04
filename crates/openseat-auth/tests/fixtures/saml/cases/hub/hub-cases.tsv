@@ -14,3 +14,6 @@ hub-long-subject	A persistent name id of 256 bytes
 hub-no-inresponseto	Neither the assertion's confirmation nor the response names a request
 hub-one-time-use	Conditions with OneTimeUse
 hub-second-assertion-id	As hub-mapping without SessionNotOnOrAfter, another assertion id
+hub-later-no-groups	As hub-no-groups, another assertion id
+hub-later-empty-groups	As hub-empty-groups, another assertion id
+hub-other-subject	As hub-mapping for the name id member-0099, another assertion id

@@ -33,7 +33,7 @@ pub struct CallbackQuery {
 
 /// Neither the provider's address nor the code in the callback's address
 /// may be stored by a cache or travel on in a referrer.
-fn private(response: &mut Response) {
+pub(super) fn private(response: &mut Response) {
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(
@@ -85,11 +85,7 @@ pub async fn begin(
         Ok(start) => start,
         Err(error) => return failed(&app, &ctx, &error, &return_to),
     };
-    let Some(cookie) = app
-        .auth
-        .cookies()
-        .set(CookieKind::Flow, &start.flow_cookie, ctx.https)
-    else {
+    let Some(cookie) = app.auth.cookies().start(&start, ctx.https) else {
         return page(
             &app,
             &ctx,
@@ -128,6 +124,10 @@ pub async fn callback(
             client_addr: ctx.client,
         })
         .await;
+    if let Some(metrics) = &app.metrics {
+        let result = outcome.as_ref().map(|_| ()).map_err(|e| e.code);
+        metrics.sign_in_attempt(&id, super::saml::outcome(result));
+    }
     let mut response = match outcome {
         Ok(CallbackOutcome::SignedIn { sign_in, return_to }) => {
             match cookies.set(CookieKind::Session, &sign_in.value, ctx.https) {

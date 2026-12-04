@@ -12,6 +12,7 @@ use openseat_auth::saml::{
 };
 use saml_common::*;
 use std::collections::HashSet;
+use std::ops::Range;
 
 fn hub(case: &str) -> Vec<u8> {
     read(&format!("cases/hub/{case}.xml"))
@@ -50,7 +51,7 @@ fn every_value_comes_from_its_attribute() {
         }
     );
     assert_eq!(a.issuer, "https://idp.example.test/metadata");
-    assert_eq!(a.authn_instant, Some(NOW - 10 * SECOND));
+    assert_eq!(a.authn_instant, NOW - 10 * SECOND);
     assert_eq!(a.session_not_on_or_after, Some(NOW + 3600 * SECOND));
     assert_eq!(a.assertion_id, "_a-0001");
     assert_eq!(a.in_response_to, REQUEST);
@@ -156,26 +157,20 @@ fn a_request_with_force_authn_needs_a_sign_in_of_the_last_five_minutes() {
         refused(consume_xml(&by_name_id, &v01, &fresh, NOW + 291 * SECOND)),
         Reason::NotFresh
     );
-    // Without an authentication statement there is no sign-in time; the
-    // library's fallback to IssueInstant is not taken.
-    let none = consume_xml(
-        &setup,
-        &hub("hub-no-authn-statement"),
-        &tracker(&setup, false),
-        NOW,
-    )
-    .unwrap();
-    assert_eq!(none.authn_instant, None);
-    assert_eq!(none.identity.auth_time, None);
-    assert_eq!(
-        refused(consume_xml(
-            &setup,
-            &hub("hub-no-authn-statement"),
-            &tracker(&setup, true),
-            NOW
-        )),
-        Reason::NotFresh
-    );
+    // Without an authentication statement there is no sign-in time: the
+    // assertion is refused, and the library's fallback to IssueInstant is
+    // never taken as one.
+    for force_authn in [false, true] {
+        assert_eq!(
+            refused(consume_xml(
+                &setup,
+                &hub("hub-no-authn-statement"),
+                &tracker(&setup, force_authn),
+                NOW
+            )),
+            Reason::Structure
+        );
+    }
 }
 
 #[test]
@@ -381,27 +376,227 @@ fn encoded_len_xml(n: usize) -> Vec<u8> {
     e
 }
 
+/// The byte range of the signed element (the assertion of v01, the
+/// response of v02), and of its `ds:KeyInfo`, which XML signatures do not
+/// cover: the Hub checks a signature with the metadata's keys only.
+fn signed_ranges(case: &str, xml: &[u8]) -> (Range<usize>, Range<usize>) {
+    let (open, close): (&[u8], &[u8]) = if case.starts_with("v01") {
+        (b"<saml:Assertion ", b"</saml:Assertion>")
+    } else {
+        (b"<samlp:Response ", b"</samlp:Response>")
+    };
+    let find = |what: &[u8]| xml.windows(what.len()).position(|w| w == what).unwrap();
+    let close_key = b"</ds:KeyInfo>";
+    (
+        find(open)..find(close) + close.len(),
+        find(b"<ds:KeyInfo>")..find(close_key) + close_key.len(),
+    )
+}
+
+/// A result that is a refusal, but not a panic of the library, or exactly
+/// the signed identity.
+fn refused_or_signed(
+    result: Result<Assertion, Refusal>,
+    signed: &ExternalIdentity,
+    what: &str,
+) -> bool {
+    match result {
+        Ok(a) => {
+            assert_eq!(&a.identity, signed, "{what}");
+            true
+        }
+        Err(r) => {
+            assert_ne!(r.reason, Reason::LibraryPanic, "{what}");
+            false
+        }
+    }
+}
+
 #[test]
 fn no_change_of_one_byte_gives_another_identity() {
     // Each byte of v01 and v02 changed in turn: a refusal, or an
-    // acceptance with exactly the signed identity (a change the signature
-    // does not cover, such as in the unsigned response's whitespace).
+    // acceptance with exactly the signed identity. A change inside the
+    // signed element is never accepted, but in its `ds:KeyInfo`: every
+    // other byte there is covered by the digest or the signature, or makes
+    // the document malformed.
     let setup = setup(mapping());
     let tracker = tracker(&setup, false);
-    let mut accepted = 0;
+    let mut accepted = Vec::new();
     for case in ["v01-signed-assertion", "v02-signed-response"] {
         let xml = read(&format!("cases/{case}.xml"));
         let signed = consume_xml(&setup, &xml, &tracker, NOW).unwrap().identity;
+        let (element, key_info) = signed_ranges(case, &xml);
+        let (mut outside, mut in_key_info) = (0, 0);
         for at in 0..xml.len() {
             for flip in [0x01, 0x20] {
                 let mut changed = xml.clone();
                 changed[at] ^= flip;
-                if let Ok(a) = consume_xml(&setup, &changed, &tracker, NOW) {
-                    accepted += 1;
-                    assert_eq!(a.identity, signed, "{case}: byte {at} ^ {flip:#x}");
+                let what = format!("{case}: byte {at} ^ {flip:#x}");
+                let result = consume_xml(&setup, &changed, &tracker, NOW);
+                if refused_or_signed(result, &signed, &what) {
+                    if key_info.contains(&at) {
+                        in_key_info += 1;
+                    } else {
+                        assert!(
+                            !element.contains(&at),
+                            "accepted inside the signed element: {what}"
+                        );
+                        outside += 1;
+                    }
                 }
             }
         }
+        accepted.push((case, outside, in_key_info));
     }
-    println!("{accepted} changed documents accepted, all with the signed identity");
+    assert_eq!(accepted, ACCEPTED_ONE_BYTE_CHANGES);
+}
+
+/// How many one-byte changes of v01 and v02 are accepted, all with the
+/// signed identity: outside the signed element, and in its `ds:KeyInfo`.
+/// A change of these counts is a change of the library's or the Hub's
+/// parsing, to be looked at.
+const ACCEPTED_ONE_BYTE_CHANGES: [(&str, usize, usize); 2] = [
+    ("v01-signed-assertion", 115, 1902),
+    ("v02-signed-response", 64, 1902),
+];
+
+/// v01 with its signed assertion taken out, and the assertion.
+fn v01_parts() -> (String, String) {
+    let xml = String::from_utf8(v01()).unwrap();
+    let start = xml.find("<saml:Assertion ").unwrap();
+    let end = xml.find("</saml:Assertion>").unwrap() + "</saml:Assertion>".len();
+    let assertion = xml[start..end].to_owned();
+    (format!("{}{{}}{}", &xml[..start], &xml[end..]), assertion)
+}
+
+/// An unsigned copy of the assertion for another person.
+fn forged(assertion: &str) -> String {
+    let start = assertion.find("<ds:Signature").unwrap();
+    let end = assertion.find("</ds:Signature>").unwrap() + "</ds:Signature>".len();
+    format!("{}{}", &assertion[..start], &assertion[end..])
+        .replace("_a-0001", "_a-forged")
+        .replace("member-0042", "member-0666")
+        .replace(">member<", ">intruder<")
+}
+
+#[test]
+fn no_change_of_structure_gives_another_identity() {
+    let setup = setup(mapping());
+    let tracker = tracker(&setup, false);
+    let signed = consume_xml(&setup, &v01(), &tracker, NOW).unwrap().identity;
+    let (frame, assertion) = v01_parts();
+    let with = |body: &str| frame.replacen("{}", body, 1);
+    let forged = forged(&assertion);
+    let extensions = |inner: &str| format!("<samlp:Extensions>{inner}</samlp:Extensions>");
+    let status = "<samlp:Status>";
+    let advice = |outer: &str, inner: &str| {
+        outer.replacen(
+            "</saml:Conditions>",
+            &format!("</saml:Conditions><saml:Advice>{inner}</saml:Advice>"),
+            1,
+        )
+    };
+    let cases: Vec<(&str, String)> = vec![
+        // Moved into the response's Extensions, alone or with a forged one
+        // where it was.
+        (
+            "in Extensions",
+            with("").replacen(status, &format!("{}{status}", extensions(&assertion)), 1),
+        ),
+        (
+            "in Extensions, forged outside",
+            with(&forged).replacen(status, &format!("{}{status}", extensions(&assertion)), 1),
+        ),
+        // Moved into the Advice of a forged assertion, or of itself.
+        (
+            "in the Advice of a forged one",
+            with(&advice(&forged, &assertion)),
+        ),
+        ("in its own Advice", with(&advice(&assertion, &forged))),
+        // Twice, and beside a forged one.
+        ("duplicated", with(&format!("{assertion}{assertion}"))),
+        ("forged before", with(&format!("{forged}{assertion}"))),
+        ("forged after", with(&format!("{assertion}{forged}"))),
+        // The `saml` prefix the assertion uses, rebound on the response.
+        (
+            "prefix rebound",
+            with(&assertion).replacen(
+                "xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\"",
+                "xmlns:saml=\"urn:example:test:other\"",
+                1,
+            ),
+        ),
+        (
+            "prefix rebound, declared again on the assertion",
+            with(&assertion.replacen(
+                "<saml:Assertion ",
+                "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ",
+                1,
+            ))
+            .replacen(
+                "xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\"",
+                "xmlns:saml=\"urn:example:test:other\"",
+                1,
+            ),
+        ),
+        (
+            "default namespace added on the response",
+            with(&assertion).replacen(
+                "<samlp:Response ",
+                "<samlp:Response xmlns=\"urn:example:test:other\" ",
+                1,
+            ),
+        ),
+        // Whitespace in the signed element: inside a tag (the same
+        // canonical form), between elements and in text (another digest),
+        // and in the base64 of the signature value.
+        (
+            "space inside a tag",
+            with(&assertion.replacen("<saml:Subject>", "<saml:Subject >", 1)),
+        ),
+        (
+            "newline between elements",
+            with(&assertion.replacen("<saml:Subject>", "<saml:Subject>\n", 1)),
+        ),
+        (
+            "space in the subject",
+            with(&assertion.replacen(">member-0042<", "> member-0042<", 1)),
+        ),
+        (
+            "space after the subject",
+            with(&assertion.replacen(">member-0042<", ">member-0042 <", 1)),
+        ),
+        (
+            "newline in the signature value",
+            with(&assertion.replacen("<ds:SignatureValue>", "<ds:SignatureValue>\n", 1)),
+        ),
+        (
+            "space before the end of an empty tag",
+            with(&assertion.replacen(
+                "\"/></saml:SubjectConfirmation>",
+                "\" /></saml:SubjectConfirmation>",
+                1,
+            )),
+        ),
+        (
+            "space between attributes removed",
+            with(&assertion.replacen("\" Version=", "\"Version=", 1)),
+        ),
+    ];
+    let mut outcomes = Vec::new();
+    for (what, xml) in &cases {
+        assert_ne!(xml.as_bytes(), v01().as_slice(), "{what}: unchanged");
+        let result = consume_xml(&setup, xml.as_bytes(), &tracker, NOW);
+        let reason = result.as_ref().err().map(|r| r.reason);
+        let accepted = refused_or_signed(result, &signed, what);
+        outcomes.push(format!(
+            "{what}: {}",
+            if accepted {
+                "signed identity".to_owned()
+            } else {
+                format!("{reason:?}")
+            }
+        ));
+    }
+    println!("{}", outcomes.join("\n"));
 }

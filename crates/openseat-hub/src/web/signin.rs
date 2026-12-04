@@ -167,6 +167,10 @@ pub async fn submit(
         .auth
         .sign_in(&form.username, &form.password, ctx.client)
         .await;
+    if let Some(metrics) = &app.metrics {
+        let result = signed_in.as_ref().map(|_| ()).map_err(|e| e.code);
+        metrics.sign_in_attempt("local", super::saml::outcome(result));
+    }
     let error = match signed_in {
         Ok(signed_in) => {
             let Some(cookie) = app

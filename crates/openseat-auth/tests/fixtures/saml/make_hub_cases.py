@@ -117,6 +117,17 @@ case("hub-one-time-use", "Conditions with OneTimeUse", signed(a))
 a = assertion(aid="_a-0002"); attrs(a, FULL)
 case("hub-second-assertion-id", "As hub-mapping without SessionNotOnOrAfter, another assertion id", signed(a))
 
+# For the Hub's in-process tests, which sign in more than once and so need
+# assertion ids not used before.
+a = assertion(aid="_a-0003"); attrs(a, FULL[:4])
+case("hub-later-no-groups", "As hub-no-groups, another assertion id", signed(a))
+
+a = assertion(aid="_a-0004"); attrs(a, FULL[:4] + [("groups", [])])
+case("hub-later-empty-groups", "As hub-empty-groups, another assertion id", signed(a))
+
+a = assertion(aid="_a-0005", subject="member-0099"); attrs(a, FULL)
+case("hub-other-subject", "As hub-mapping for the name id member-0099, another assertion id", signed(a))
+
 with open(f"{OUT}/hub-cases.tsv", "w") as f:
     for n, d in CASES:
         f.write(f"{n}\t{d}\n")
