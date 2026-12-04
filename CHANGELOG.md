@@ -1047,6 +1047,13 @@ Departures from the design, where it was silent or simpler was safer:
 - A held upload marks the space as used (`updated_at`), so that the
   clean-up counts from the last upload after the archive is gone.
 
+#### Changed after the review
+
+- `openseat secrets set` with one malformed name fails with
+  `settings.invalid` again, as before the batch. With several names, a
+  malformed one is a usage error (exit 2), since it is most likely a value
+  given as an argument.
+
 ### Stage 3a, milestone 3: following a branch
 
 - A space can follow its Git source: `openseat source set ... --follow`

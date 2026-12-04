@@ -234,8 +234,6 @@ async fn events_are_read_forward_from_an_id_and_a_time() {
     assert_eq!(kinds(since), ["e3", "e4"]);
 }
 
-/// A database as stage 1 left it: migration 1 only, with rows in the
-/// tables migration 2 rebuilds and in tables that refer to them.
 /// Undoes the twelfth migration as far as the upgrade tests need: the
 /// columns and tables it added go; `deployments.bundle_id` stays nullable.
 const UNDO_12: [&str; 9] = [
@@ -250,6 +248,8 @@ const UNDO_12: [&str; 9] = [
     "DELETE FROM schema_migrations WHERE number = 12",
 ];
 
+/// A database as stage 1 left it: migration 1 only, with rows in the
+/// tables migration 2 rebuilds and in tables that refer to them.
 async fn stage_1_database(path: &std::path::Path) {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)

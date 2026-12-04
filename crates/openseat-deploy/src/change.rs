@@ -1425,14 +1425,14 @@ impl<S: Store + 'static> Deployer<S> {
     }
 }
 
-/// One instance per user needs a user: a public space is open to visitors
-/// who are not signed in, and there is nobody to start their instance for.
 fn secret_name(change: &SecretChange) -> &str {
     match change {
         SecretChange::Set { name, .. } | SecretChange::Delete { name } => name,
     }
 }
 
+/// One instance per user needs a user: a public space is open to visitors
+/// who are not signed in, and there is nobody to start their instance for.
 pub(crate) fn per_user_needs_sign_in(identity: Identity, visibility: Visibility) -> Result<()> {
     if identity == Identity::Start && visibility == Visibility::Public {
         return Err(Error::new(
