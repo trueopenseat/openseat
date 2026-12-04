@@ -1421,6 +1421,15 @@ Departures from the design, where it was silent or simpler was safer:
   declarations.
 - Migration 0015 (named 14 in the design; stage 3c took 14):
   `versions.params`, `runs.params` and `runs.params_given`.
+- A parameter may not be named `n`, `y`, `yes`, `no`, `on`, `off`,
+  `true` or `false`, in any case, which R's YAML reader turns into
+  booleans. A date is of a year from 0001 to 9999. A directory named
+  `.openseat-params.json` at the top of a bundle fails the plan phase.
+  Stored declarations are read by their structure only, so a rule added
+  later leaves old versions readable.
+- The Hub refuses to start on a database that has a migration but lacks
+  one numbered below it (made by a development build), and names the
+  missing number.
 - Tests: `crates/openseat-types/src/params.rs`,
   `crates/openseat-content/tests/params.rs`,
   `crates/openseat-deploy/tests/params.rs` (values, refusals, the owner's

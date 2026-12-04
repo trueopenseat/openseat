@@ -1124,13 +1124,32 @@ impl<S: Store + 'static> Deployer<S> {
         .map_err(|e| Error::new(ErrorCode::PlanScriptError, format!("planning failed: {e}")))?
         .map_err(|error| self.without_operator_source(space, error))
         .map_err(|error| {
-            if carried && error.code == ErrorCode::ParamsInvalid {
+            // Only the refusal that the type takes no parameters has the
+            // cure of a deployment without `[params]`; every other
+            // `params.invalid` says what it says.
+            if carried && openseat_content::is_takes_no_params(&error) {
                 carried_params_refused(&space.content_type)
             } else {
                 error
             }
         })?;
         drop(given_up);
+        // The type sees the bundle's files only, so a directory of the
+        // name the Hub writes the values to, even an empty one, is looked
+        // for here: the file could not be written into the copy.
+        if let VersionPlan::Job(job) = &plan
+            && job.params == Some(openseat_types::plan::ParamDelivery::File)
+            && std::fs::symlink_metadata(bundle_dir.join(openseat_types::params::FILE_NAME)).is_ok()
+        {
+            return Err(Error::new(
+                ErrorCode::ParamsInvalid,
+                format!(
+                    "the bundle has an entry `{}` at its top; the Hub writes the values of the \
+                     parameters there. Rename or remove it",
+                    openseat_types::params::FILE_NAME
+                ),
+            ));
+        }
         // A space is a service or a job for good: its address, its
         // instances or its runs depend on it. The set of types can be
         // replaced between the creation of a space and its plan, so the

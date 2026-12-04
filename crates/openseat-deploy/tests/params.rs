@@ -688,3 +688,134 @@ async fn a_collaborators_values_withhold_the_owners_token_and_so_do_their_retrie
     assert_eq!(ended_run(&hub, owners.id).await, RunState::Succeeded);
     assert!(spec_of(&hub, owners.id).state.is_some());
 }
+
+/// Converts an archive to a `quarto` bundle of its other files.
+struct ToQuarto;
+
+impl ForeignConverter for ToQuarto {
+    fn format(&self) -> &str {
+        "quarto-test"
+    }
+
+    fn describe(&self, files: &[FileEntry], _read: ReadFile<'_>) -> Result<Conversion, Refusal> {
+        Ok(Conversion {
+            content_type: "quarto".into(),
+            type_settings: BTreeMap::new(),
+            interpreter: None,
+            add_files: Vec::new(),
+            keep_files: files
+                .iter()
+                .map(|f| f.path.clone())
+                .filter(|p| p != "manifest.json")
+                .collect(),
+            lock: Lock::None,
+            notes: Vec::new(),
+        })
+    }
+}
+
+/// A foreign bundle of a type that takes parameters keeps every refusal of
+/// its own: only the refusal that a type takes none gets the cure of a
+/// deployment without `[params]`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_bundles_other_refusals_of_parameters_pass_unchanged() {
+    let hub = Hub::new().await;
+    hub.deployer.add_converter(Arc::new(ToQuarto));
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", PARAMS);
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("report.html", "<p>one</p>")]));
+    hub.deploy(
+        space.id,
+        &[("openseat.toml", &project), ("report.qmd", "# One\n")],
+    )
+    .await;
+    assert_eq!(hub.active_version(space.id).await.params.len(), 5);
+    let files = [
+        ("manifest.json", "{\"version\": 1}"),
+        ("report.qmd", "# Two\n"),
+        ("_freeze/report/execute-results/html.json", "{}"),
+    ];
+    let held = hub
+        .deployer
+        .hold_archive(space.id, "quarto-test", &archive(&files), hub.user)
+        .await
+        .unwrap();
+    let begun = hub
+        .deployer
+        .create_deployment_of(
+            space.id,
+            DeployFrom::Foreign(held.id),
+            hub.user,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let ended = hub.finish(begun.id).await;
+    let error = hub
+        .assert_failed(&ended, ErrorCode::ParamsInvalid, Phase::Plan)
+        .await;
+    assert!(error.message.contains("_freeze"), "{}", error.message);
+    assert!(
+        !error.message.contains("without `[params]`"),
+        "{}",
+        error.message
+    );
+}
+
+/// A directory named as the file of values, even an empty one, is refused
+/// at planning: the type sees files only, and the file could not be
+/// written into the run's copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_directory_named_as_the_file_of_values_is_refused_at_planning() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", PARAMS);
+    let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    for (path, text) in [
+        ("openseat.toml", project.as_str()),
+        ("report.qmd", "# One\n"),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(text.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, path, text.as_bytes())
+            .unwrap();
+    }
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Directory);
+    header.set_size(0);
+    header.set_mode(0o755);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, ".openseat-params.json/", std::io::empty())
+        .unwrap();
+    let bytes = builder.into_inner().unwrap().finish().unwrap();
+    let bundle = hub
+        .deployer
+        .bundles()
+        .store_archive(space.id, &bytes, hub.now())
+        .await
+        .unwrap()
+        .bundle
+        .id;
+    let begun = hub
+        .deployer
+        .create_deployment(space.id, bundle, hub.user, false)
+        .await
+        .unwrap();
+    let ended = hub.finish(begun.id).await;
+    let error = hub
+        .assert_failed(&ended, ErrorCode::ParamsInvalid, Phase::Plan)
+        .await;
+    assert!(
+        error.message.contains(".openseat-params.json"),
+        "{}",
+        error.message
+    );
+}

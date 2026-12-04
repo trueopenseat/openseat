@@ -248,6 +248,11 @@ async fn migrate(writer: &SqlitePool, now: Millis) -> StoreResult<()> {
              it was written by a newer release"
         )));
     }
+    let recorded: Vec<i64> = sqlx::query_scalar("SELECT number FROM schema_migrations")
+        .fetch_all(writer)
+        .await
+        .map_err(map_error)?;
+    missing_below(&recorded, applied)?;
     let pending: Vec<&(i64, &str)> = MIGRATIONS.iter().filter(|(n, _)| *n > applied).collect();
     if pending.is_empty() {
         return Ok(());
@@ -276,6 +281,25 @@ async fn migrate(writer: &SqlitePool, now: Millis) -> StoreResult<()> {
     }
     done?;
     enforced
+}
+
+/// Refuses a database that lacks a migration this release knows, numbered
+/// below the newest one it has. Migrations are applied in order, so only a
+/// development build that lacked the migration can have made it; applying
+/// the missing one late could meet a schema it was not written for.
+fn missing_below(recorded: &[i64], applied: i64) -> StoreResult<()> {
+    match MIGRATIONS
+        .iter()
+        .map(|(n, _)| *n)
+        .find(|n| *n < applied && !recorded.contains(n))
+    {
+        None => Ok(()),
+        Some(missing) => Err(StoreError::Unavailable(format!(
+            "the database has migration {applied} but not migration {missing}, which comes \
+             before it: it was made by a development build that lacked migration {missing}. \
+             Restore a backup made by a release, or start with a new database"
+        ))),
+    }
 }
 
 /// Turns the enforcement of references on for a connection, and reads the
@@ -486,5 +510,53 @@ mod tests {
             matches!(&refused, StoreError::Unavailable(why) if why.contains("enforce references")),
             "{refused:?}"
         );
+    }
+
+    #[test]
+    fn the_migrations_are_listed_in_strictly_ascending_order() {
+        assert!(MIGRATIONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(MIGRATIONS[0].0 >= 1);
+    }
+
+    #[tokio::test]
+    async fn a_database_without_a_lower_migration_is_refused_and_left_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let store = SqliteStore::open(&path, 1).await.unwrap();
+        store.close().await;
+        drop(store);
+        // As a development build would have left it: the newest migration
+        // applied, one before it never.
+        let missing = MIGRATIONS[MIGRATIONS.len() - 2].0;
+        let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM schema_migrations WHERE number = ?")
+            .bind(missing)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        let refused = match SqliteStore::open(&path, 2).await {
+            Err(error) => error,
+            Ok(_) => panic!("a database without migration {missing} was opened"),
+        };
+        assert!(
+            matches!(&refused, StoreError::Unavailable(why)
+                if why.contains(&format!("not migration {missing}"))
+                    && why.contains("development build")),
+            "{refused:?}"
+        );
+        // Nothing was applied late.
+        let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        let recorded: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE number = ?")
+                .bind(missing)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(recorded, 0);
     }
 }
