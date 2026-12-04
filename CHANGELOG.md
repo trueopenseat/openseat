@@ -1071,6 +1071,12 @@ Departures from the design, where it was silent or simpler was safer:
   replaces no instance and approves nothing. One request names at most 100
   secrets (`400 request.invalid`). The single-secret routes keep their
   strict answers.
+- `[compat]` describes the bundle, not the owner's choice: a deployment
+  from a foreign bundle takes it from the generated project file even with
+  `keep_settings`, so a Connect publish to a space first deployed with the
+  Hub's CLI turns `connect_identity` on. An ordinary deployment with
+  `keep_settings` keeps it. `[compat]` is no part of the settings the
+  owner approves: it changes only what the proxy tells the application.
 
 ### Stage 3a, milestone 3: following a branch
 

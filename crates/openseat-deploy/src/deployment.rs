@@ -147,6 +147,10 @@ struct Planned {
     /// and the space has an active version (stage 3b). The project file's
     /// space settings are then replaced by the space's own.
     kept: bool,
+    /// Whether `[compat]` comes from the project file even when the
+    /// settings are kept: the deployment is of a foreign bundle, and
+    /// `[compat]` describes the bundle (stage 3b).
+    compat_of_bundle: bool,
 }
 
 impl Planned {
@@ -857,7 +861,13 @@ impl<S: Store + 'static> Deployer<S> {
                      operator if it happens every time",
                 )
             },
-            self.plan(&space, &bundle_dir, &run.log, run.row.keep_settings),
+            self.plan(
+                &space,
+                &bundle_dir,
+                &run.log,
+                run.row.keep_settings,
+                run.row.foreign_bundle_id.is_some(),
+            ),
         )
         .await?;
         let space = planned.typed(space);
@@ -960,6 +970,7 @@ impl<S: Store + 'static> Deployer<S> {
         bundle_dir: &std::path::Path,
         log: &DeployLog,
         keep_settings: bool,
+        from_foreign: bool,
     ) -> Result<Planned> {
         let inner = &self.inner;
         let text = std::fs::read_to_string(bundle_dir.join(project::FILE_NAME)).map_err(|e| {
@@ -1003,15 +1014,22 @@ impl<S: Store + 'static> Deployer<S> {
             &typed
         };
         // Kept settings replace the project file's, which are ignored.
+        // `[compat]` describes a converted bundle, not the owner's choice:
+        // a deployment from a foreign bundle takes it from the generated
+        // project file even then.
         let kept = keep_settings && space.active_version_id.is_some();
         if kept {
-            if project.settings() != space.settings {
+            let mut settings = space.settings.clone();
+            if from_foreign {
+                settings.compat = project.compat.clone();
+            }
+            if project.settings() != settings {
                 log.hub(
                     "notice: the space keeps its current settings; the settings of the \
                      project file are ignored",
                 );
             }
-            replace_settings(&mut project, &space.settings);
+            replace_settings(&mut project, &settings);
         } else if keep_settings {
             log.hub(
                 "notice: the space has no active version, so there are no settings to keep; \
@@ -1156,6 +1174,7 @@ impl<S: Store + 'static> Deployer<S> {
             content_type: space.content_type.clone(),
             kind: space.kind,
             kept,
+            compat_of_bundle: from_foreign,
         })
     }
 
@@ -1362,7 +1381,11 @@ impl<S: Store + 'static> Deployer<S> {
         // Kept settings are read here, under the space's gate, so that
         // a change that ended meanwhile is kept and not undone.
         let settings = if planned.kept {
-            space.settings.clone()
+            let mut kept = space.settings.clone();
+            if planned.compat_of_bundle {
+                kept.compat = planned.project.compat.clone();
+            }
+            kept
         } else {
             own_settings(planned)
         };

@@ -238,4 +238,6 @@ The next `openseat deploy` applies the project file again.
 `openseat deploy --keep-settings` deploys the new version with the space's
 settings as they are, and leaves out the project file's tables of space
 settings. On a space without an active version there is nothing to keep,
-and the project file's settings are taken.
+and the project file's settings are taken. `[compat]` is kept too, except
+at a deployment from a foreign bundle (a Connect client's publish), which
+takes `[compat]` from the project file it generates.

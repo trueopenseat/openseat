@@ -77,11 +77,23 @@ impl ForeignConverter for TestConverter {
                 "there is no manifest.json",
             ));
         }
+        // An archive with a file `identity` asks for the viewer's identity
+        // in the project file the converter writes.
+        let add_files = if files.iter().any(|f| f.path == "identity") {
+            vec![(
+                "openseat.toml".to_owned(),
+                b"schema_version = 1\n[space]\nname = \"x\"\ntype = \"fastapi\"\n\
+                  [compat]\nconnect_identity = true\n"
+                    .to_vec(),
+            )]
+        } else {
+            Vec::new()
+        };
         Ok(Conversion {
             content_type: "fastapi".into(),
             type_settings: BTreeMap::new(),
             interpreter: None,
-            add_files: Vec::new(),
+            add_files,
             keep_files: files
                 .iter()
                 .map(|f| f.path.clone())
@@ -485,4 +497,70 @@ async fn a_typeless_space_with_a_deployment_in_progress_is_kept() {
     assert!(hub.store.space(space.id).await.unwrap().is_some());
     let deployments = hub.store.list_deployments(space.id, None, 5).await.unwrap();
     assert_eq!(deployments.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_bundle_brings_its_compat_table_even_with_kept_settings() {
+    let hub = with_converter(None).await;
+    let space = hub.space("sales").await;
+    // First deployed with the Hub's own CLI, without `[compat]`, and a
+    // setting changed since.
+    let first = project("sales", "[capacity]\nmax_instances = 2\n");
+    hub.deploy(space.id, &fastapi_files(&first, MAIN_PY)).await;
+    let mut space = hub.reload(space.id).await;
+    assert_eq!(space.settings.compat.connect_identity, None);
+    space.settings.capacity.max_instances = Some(3);
+    hub.store.update_space(&space).await.unwrap();
+
+    // A Connect publish keeps the settings and takes `[compat]`.
+    let held = hub
+        .deployer
+        .hold_archive(
+            space.id,
+            FORMAT,
+            &connect_archive(&[("./identity", "")]),
+            hub.user,
+        )
+        .await
+        .unwrap();
+    let begun = hub
+        .deployer
+        .create_deployment_of(
+            space.id,
+            DeployFrom::Foreign(held.id),
+            hub.user,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(
+        ended.state,
+        DeploymentState::Succeeded,
+        "{:?}",
+        hub.deployer.deployment_error(&ended)
+    );
+    let space = hub.reload(space.id).await;
+    assert_eq!(space.settings.compat.connect_identity, Some(true));
+    assert_eq!(space.settings.capacity.max_instances, Some(3));
+
+    // An ordinary deployment with kept settings keeps `[compat]` as well.
+    let bundle = hub.upload(space.id, &fastapi_files(&first, MAIN_PY)).await;
+    let begun = hub
+        .deployer
+        .create_deployment_of(space.id, DeployFrom::Bundle(bundle), hub.user, false, true)
+        .await
+        .unwrap();
+    assert_eq!(hub.finish(begun.id).await.state, DeploymentState::Succeeded);
+    let space = hub.reload(space.id).await;
+    assert_eq!(space.settings.compat.connect_identity, Some(true));
+    assert_eq!(space.settings.capacity.max_instances, Some(3));
+
+    // Without kept settings the project file's tables win, `[compat]`
+    // among them.
+    hub.deploy(space.id, &fastapi_files(&first, MAIN_PY)).await;
+    let space = hub.reload(space.id).await;
+    assert_eq!(space.settings.compat.connect_identity, None);
+    assert_eq!(space.settings.capacity.max_instances, Some(2));
 }

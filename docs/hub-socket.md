@@ -291,7 +291,12 @@ part the owner never approved, such as the version a collaborator
 deployed first, stays unapproved however many other parts the owner
 changes. A deployment or rollback with `keep_settings` (`openseat deploy
 --keep-settings`) does not set the settings, so it approves the version
-only: settings a collaborator changed stay unapproved. The same changes by a collaborator approve nothing, so the next
+only: settings a collaborator changed stay unapproved. `[compat]` is no
+part of the approved settings: it describes the bundle and changes only
+what the proxy tells the application, so a change of it needs no approval
+beyond the version's. A deployment from a foreign bundle takes `[compat]`
+from the generated project file even with `keep_settings`. The same
+changes by a collaborator approve nothing, so the next
 run is refused with `integration.owner_approval_needed` until the owner
 runs:
 
